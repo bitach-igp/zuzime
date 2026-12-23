@@ -8,6 +8,8 @@ export interface PayoutContractOptions {
   failingPayee: Payee;
   outagePayee?: Payee;
   nextWebhook: (port: PayoutPort, payoutId: string) => Promise<{ headers: Record<string, string>; rawBody: string }>;
+  /** Moves the port's clock on, where the port has one to move. */
+  later?: (port: PayoutPort, ms: number) => void | Promise<void>;
 }
 
 export function payoutContract(name: string, make: () => PayoutPort, opts: PayoutContractOptions): void {
@@ -33,6 +35,15 @@ export function payoutContract(name: string, make: () => PayoutPort, opts: Payou
       await expect(port.createPayout({ payee: { iban: 'IL000', name: 'x' }, amount, reference: 'r' }, 'po-2')).rejects.toMatchObject({ code: 'INVALID_PAYEE' });
       await expect(port.createPayout({ payee: opts.goodPayee, amount: money(100n, 'USD'), reference: 'r' }, 'po-3')).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
     });
+
+    if (opts.later) {
+      it('the same key answers the same payout 12 hours later (REQ-PO-002)', async () => {
+        const port = make();
+        const first = await port.createPayout({ payee: opts.goodPayee, amount, reference: 'r' }, 'po-later-1');
+        await opts.later!(port, 12 * 60 * 60_000);
+        expect((await port.createPayout({ payee: opts.goodPayee, amount, reference: 'r' }, 'po-later-1')).payoutId).toBe(first.payoutId);
+      });
+    }
 
     it('status webhooks settle or fail the payout, deduped, with a failure reason (REQ-PO-002)', async () => {
       const port = make();

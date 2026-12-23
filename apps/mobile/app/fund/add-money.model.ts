@@ -7,8 +7,10 @@
 // The key and request are recorded before they are sent (T-1769): while a payment is pending the form is not
 // shown, and opening the screen again, also after a restart, repeats that same request.
 // Coming back to the app checks it, and a payment page past its expiry is said to be expired (T-1770); only the server's answer ends a payment.
+// A member the server cannot place is asked which institution the payment is for (T-1781): none is chosen for them, nothing is sent until
+// they pick, a pick is a new request under a new key, and the kept request carries it, so a repeat names the same one.
 import { format, fromWire, money, parseMajor, toWire, type Currency, type Money } from '@zuz/domain';
-import { errorIs, problemOf, type FundApi, type FundMember, type FxApi, type Load } from '../../src/api.ts';
+import { errorIs, problemOf, type FundApi, type FundMember, type FxApi, type Load, type PerDiemApi } from '../../src/api.ts';
 import type { Opener } from '../../src/linking.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -25,6 +27,8 @@ export const HOSTED_DETAILS = {
   off: ['Payment-page loads are not enabled', 'Hosted loads are not enabled'],
   accountPrefix: 'Your funding account is ',
   pageUnusable: 'The funding provider sent an unusable payment page',
+  enrolment: 'Choose one of your own institutions',
+  institution: 'Per-diem accounts are not available for this institution',
 } as const;
 
 /** How long a load request may take, the passkey step included, before its outcome is taken as unknown. */
@@ -51,6 +55,17 @@ export interface Receipt {
   holdUntil?: string | undefined;
 }
 
+/** The question which institution a payment is for (T-1781), from the refusal that raised it until the member is changed. */
+export interface InstitutionChoice {
+  status: 'loading' | 'ready' | 'failed' | 'support';
+  /** The member's own enrolments in the server's order; a name is another party's text, shown as text only. */
+  items: readonly { enrolmentId: string; name: string }[];
+  /** The one named before was refused: a single one left is then shown, for the member to pick. */
+  again: boolean;
+  /** Why there is nothing to choose from; set with `support`. */
+  line?: CopyKey;
+}
+
 export interface AddMoneyState {
   mode: 'loading' | 'ready' | 'error';
   members: FundMember[];
@@ -66,6 +81,9 @@ export interface AddMoneyState {
   sheetBound: boolean;
   /** The payer agrees to pay on the payment page; only ever sent with a hosted load. */
   consent: boolean;
+  institutions?: InstitutionChoice | undefined;
+  /** The institution the member picked, always one of `institutions`; sent only with a hosted load. */
+  enrolmentId?: string | undefined;
   /** The payment page opened for the attempt in flight; the form is replaced by Check payment while set. */
   pending?: { url: string; expiresAt?: string; expired?: boolean } | undefined;
   achEnabled: boolean;
@@ -86,6 +104,8 @@ export interface AddMoneyState {
 
 export interface AddMoneyDeps {
   fund: FundApi;
+  /** The member's own enrolments, read only when the server asks which one. */
+  perDiem: Pick<PerDiemApi, 'list'>;
   fx: Pick<FxApi, 'quote'>;
   capabilities: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
   paymentSheet?: PaymentSheet;
@@ -120,6 +140,9 @@ const pickMethod = (current: Method | undefined, offered: readonly Method[]): Me
   return offered.includes('hosted') ? 'hosted' : offered[0];
 };
 
+/** The payment page waits for the member to pick an institution. */
+export const institutionNeeded = (s: Pick<AddMoneyState, 'method' | 'institutions' | 'enrolmentId'>): boolean => s.method === 'hosted' && s.institutions !== undefined && s.enrolmentId === undefined;
+
 const isHttps = (url: string): boolean => {
   try {
     return new URL(url).protocol === 'https:';
@@ -128,7 +151,8 @@ const isHttps = (url: string): boolean => {
   }
 };
 
-export function problemFor(e: unknown, method?: Method): Problem | 'stepUp' | 'expired' {
+/** `named`: the request named an institution. */
+export function problemFor(e: unknown, method?: Method, named = false): Problem | 'stepUp' | 'expired' {
   const p = problemOf(e);
   if (p?.['detailsRequired'] === true) return { key: 'fund.hosted.details' };
   if (errorIs(e, { code: 'VALIDATION_FAILED' }) && p?.['field'] === 'consent') return { key: 'fund.hosted.consent.needed' };
@@ -136,6 +160,8 @@ export function problemFor(e: unknown, method?: Method): Problem | 'stepUp' | 'e
     const detail = p?.detail;
     const code = typeof e === 'object' && e !== null ? (e as { code?: unknown }).code : undefined;
     if (code === 'VALIDATION_FAILED' && p?.['enrolmentRequired'] === true) return { key: 'fund.hosted.enrolment' };
+    if (code === 'VALIDATION_FAILED' && p?.['field'] === 'enrolmentId') return { key: 'fund.hosted.enrolment.gone' };
+    if (code === 'FEATURE_OFF' && named && detail === HOSTED_DETAILS.institution) return { key: 'fund.hosted.enrolment.gone' };
     if (code === 'VALIDATION_FAILED' && detail === HOSTED_DETAILS.address) return { key: 'fund.hosted.address' };
     if (code === 'FEATURE_OFF' && (HOSTED_DETAILS.off as readonly (string | undefined)[]).includes(detail)) return { key: 'fund.hosted.off' };
     if (code === 'FEATURE_OFF' && detail?.startsWith(HOSTED_DETAILS.accountPrefix)) return { key: 'fund.hosted.account' };
@@ -160,6 +186,10 @@ export function problemFor(e: unknown, method?: Method): Problem | 'stepUp' | 'e
 function lets(e: unknown, first: boolean, hosted: boolean): boolean {
   const p = problemOf(e);
   if (p?.['detailsRequired'] === true || p?.['enrolmentRequired'] === true || p?.['field'] === 'consent' || errorIs(e, { code: 'LIMIT_EXCEEDED' })) return true;
+  // Only in the words of the check a load already made never meets; the field alone is also a check that every request meets.
+  if (p?.['field'] === 'enrolmentId' && p.detail === HOSTED_DETAILS.enrolment) return true;
+  // The institution's own refusal is that same check's; any other FEATURE_OFF may come before the key is looked up.
+  if (errorIs(e, { code: 'FEATURE_OFF' }) && p?.detail === HOSTED_DETAILS.institution) return true;
   if (first && (e instanceof PasskeyCancelled || e instanceof NoPasskey || errorIs(e, { code: 'QUOTE_EXPIRED' }))) return true;
   const status = typeof e === 'object' && e !== null ? (e as { status?: unknown }).status : undefined;
   if (typeof status !== 'number' || status < 400 || status >= 500 || status === 408 || status === 409) return false;
@@ -194,6 +224,10 @@ export interface AddMoneyModel {
   setPurse(c: Currency): Promise<void>;
   setMethod(m: Method): void;
   setConsent(on: boolean): void;
+  /** Picks one of the institutions shown; nothing while a payment is out or pending. */
+  chooseInstitution(enrolmentId: string): void;
+  /** Reads the institutions again after a read that failed. */
+  retryInstitutions(): Promise<void>;
   /** The screen is open: returning to the app checks a pending payment. The returned function says the screen closed. */
   watch(): () => void;
   /** Re-posts the pending load under its own key; the bank's answer settles it or keeps it pending. */
@@ -241,6 +275,40 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     const parsed = parseAmount(s.amountText, s.currency);
     return 'problem' in parsed ? undefined : askFor(s, parsed.amount);
   };
+
+  /** Another member's payment is not for this one's institution. */
+  const forMember = (partyId: string): Partial<AddMoneyState> => (partyId === store.get().memberPartyId ? {} : { institutions: undefined, enrolmentId: undefined });
+
+  /** Drops the choice and reads the member's institutions; `again` after a refusal of the one they had named. */
+  const ask = async (again: boolean): Promise<void> => {
+    const asked: InstitutionChoice = { status: 'loading', items: [], again };
+    store.patch({ institutions: asked, enrolmentId: undefined });
+    let next: InstitutionChoice;
+    try {
+      const { items } = await within(deps.perDiem.list());
+      next = { status: 'ready', items: items.map((i) => ({ enrolmentId: i.enrolmentId, name: i.institutionName })), again };
+    } catch (e) {
+      // With the list switched off there is nothing to read again.
+      next = { status: errorIs(e, { code: 'FEATURE_OFF' }) ? 'ready' : 'failed', items: [], again };
+    }
+    const s = store.get();
+    if (s.institutions !== asked) return; // the member was changed, or this was asked anew
+    if (next.status === 'failed' || next.items.length >= (again ? 1 : 2)) return store.patch({ institutions: next });
+    const asking = s.error?.key === 'fund.hosted.enrolment' || s.error?.key === 'fund.hosted.enrolment.gone';
+    store.patch({ institutions: { status: 'support', items: [], again, line: again ? 'fund.hosted.account' : 'fund.hosted.enrolment.support' }, ...(asking ? { error: undefined } : {}) });
+  };
+
+  /** Shows why a request was refused. A question about the institution is put to the member only on the form of the member it was for. */
+  const refused = (p: Problem, record: PendingLoad): void => {
+    const again = p.key === 'fund.hosted.enrolment.gone';
+    if (!again && p.key !== 'fund.hosted.enrolment') return store.patch({ error: p });
+    // A payment still held keeps its institution, so there is nothing to choose.
+    if (store.get().held) return store.patch({ error: { key: again ? 'fund.hosted.account' : 'fund.hosted.enrolment.support' } });
+    if (store.get().memberPartyId !== record.body.memberPartyId) return;
+    store.patch({ error: p });
+    void ask(again);
+  };
+
   const requote = async (): Promise<boolean> => {
     const s = store.get();
     if (!crossCurrency(s)) return true;
@@ -271,7 +339,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     }
   };
 
-  const body = (s: AddMoneyState, amount: Money) => ({ memberPartyId: s.memberPartyId!, amount: toWire(amount), method: s.method!, purseCurrency: s.purse, ...(s.method === 'hosted' && s.consent ? { consent: true } : {}) });
+  const body = (s: AddMoneyState, amount: Money) => ({ memberPartyId: s.memberPartyId!, amount: toWire(amount), method: s.method!, purseCurrency: s.purse, ...(s.method === 'hosted' && s.consent ? { consent: true } : {}), ...(s.method === 'hosted' && s.enrolmentId ? { enrolmentId: s.enrolmentId } : {}) });
 
   /** Opens the payment page of a hosted load; only an https url is ever used or kept. */
   const showPage = async (url: string, expiresAt: string | undefined, checking: boolean): Promise<void> => {
@@ -329,7 +397,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     take(record);
     const { memberPartyId } = record.body;
     // The form, should it return, is on the account the payment was for, while that account is still offered.
-    if (store.get().members.some((m) => m.partyId === memberPartyId)) store.patch({ memberPartyId });
+    if (store.get().members.some((m) => m.partyId === memberPartyId)) store.patch({ ...forMember(memberPartyId), memberPartyId });
     store.patch({ held: heldFrom(record, true), attemptKey: record.key, pending: undefined, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false });
   };
 
@@ -342,8 +410,9 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     pending.done(record.key);
     if (kept?.key !== record.key) return;
     release();
-    const p = problemFor(e, record.body.method);
-    if (p !== 'expired') store.patch(p === 'stepUp' ? { error: undefined, needsStepUp: true } : { error: p });
+    const p = problemFor(e, record.body.method, record.body.enrolmentId !== undefined);
+    if (p === 'stepUp') store.patch({ error: undefined, needsStepUp: true });
+    else if (p !== 'expired') refused(p, record);
   };
 
   /** Sends `record`, the first time or again. `checking` leaves the payment page closed; `byMember` is false for the repeat on opening. */
@@ -384,7 +453,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       }
       await settle(load, fromWire(record.body.amount), method, checking, byMember);
     } catch (e) {
-      const p = problemFor(e, method);
+      const p = problemFor(e, method, record.body.enrolmentId !== undefined);
       // An answer past the bound is not shown: a load it proves is still recorded (T-1769), and a refusal of the first post still counts.
       if (e instanceof NoAnswer) void request?.then(() => theirs() && keep(record), (late: unknown) => first && theirs() && unsent(record, late));
       if (!theirs()) return store.patch({ busy: false });
@@ -408,7 +477,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
         return;
       }
       // The key stays: retrying this attempt after a network error replays it rather than paying twice.
-      store.patch({ busy: false, error: p, ...(p.key === 'fund.hosted.consent.needed' ? { consent: false } : {}) });
+      store.patch({ busy: false, ...(p.key === 'fund.hosted.consent.needed' ? { consent: false } : {}) });
+      refused(p, record);
     }
   };
 
@@ -450,7 +520,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
 
     setMember(partyId) {
       const s = store.get();
-      changed({ memberPartyId: partyId, method: pickMethod(s.method, offeredMethods({ ...s, memberPartyId: partyId })) });
+      changed({ ...forMember(partyId), memberPartyId: partyId, method: pickMethod(s.method, offeredMethods({ ...s, memberPartyId: partyId })) });
     },
 
     setAmount(text) {
@@ -474,6 +544,18 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
 
     setConsent(on) {
       store.patch({ consent: on, error: undefined });
+    },
+
+    chooseInstitution(enrolmentId) {
+      const s = store.get();
+      if (s.busy || s.held || s.enrolmentId === enrolmentId || !s.institutions?.items.some((i) => i.enrolmentId === enrolmentId)) return;
+      // A new request, so a new key; the amount, its quote and the consent are not about the institution and stay.
+      store.patch({ enrolmentId, attemptKey: undefined, error: undefined, notice: undefined, needsStepUp: false });
+    },
+
+    async retryInstitutions() {
+      const asked = store.get().institutions;
+      if (asked?.status === 'failed') await ask(asked.again);
     },
 
     watch() {
@@ -517,7 +599,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       const other = me ? pending.read(me) : undefined;
       if (other) return adopt(other);
       if (!s.memberPartyId) return store.patch({ error: { key: 'fund.member.none' } });
-      if (!s.method) return;
+      if (!s.method || institutionNeeded(s)) return;
       const parsed = parseAmount(s.amountText, s.currency);
       if ('problem' in parsed) return store.patch({ error: { key: parsed.problem } });
       if (crossCurrency(s) && secondsLeft(s.quote, deps.now()) === 0) {

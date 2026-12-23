@@ -9,9 +9,10 @@ import type { FundApi, FundMember, Load } from '../../src/api.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
-import { ApiProvider, type Api } from '../../src/api.ts';
+import { ApiProvider, type Api, type MyPerDiem } from '../../src/api.ts';
 import { OpenerProvider } from '../../src/linking.ts';
 import { SessionProvider, memorySession } from '../../src/session.ts';
 import { NowProvider } from '../../src/clock.ts';
@@ -24,10 +25,11 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 
 const router = memoryRouter('/fund/add-money');
 
-function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale; sheet?: false; members?: FundMember[]; pending?: PendingLoadStore; now?: () => Date } = {}) {
+function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale; sheet?: false; members?: FundMember[]; pending?: PendingLoadStore; now?: () => Date; list?: () => readonly MyPerDiem[] } = {}) {
   const fund: FundApi = { members: async () => opts.members ?? [{ partyId: 'p1', self: true }], createLoad: async () => (typeof load === 'function' ? load() : load) };
   const model = createAddMoneyModel({
     fund,
+    perDiem: { list: async () => ({ items: opts.list?.() ?? [] }) },
     fx: { quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + 30_000).toISOString() }) },
     capabilities: async () => ({ features: { 'funding.ach': opts.ach ?? false } }),
     ...(opts.sheet === false ? {} : { paymentSheet: { present: async () => 'completed' as const } }),
@@ -431,6 +433,7 @@ describe('TST-WAL-002 the end of adding money (T-1958)', () => {
     const end = createStore<FlowEnd | undefined>(undefined);
     const model = createAddMoneyModel({
       fund: { members: async () => [{ partyId: 'p1', self: true }], createLoad: async (_, key) => (calls.push(key), answer()) },
+      perDiem: { list: async () => ({ items: [] }) },
       fx: { quote: async () => Promise.reject(new Error('no quote')) },
       capabilities: async () => ({ features: { 'funding.ach': true } }),
       paymentSheet: { present: async () => 'completed' as const },
@@ -516,6 +519,86 @@ describe('TST-WAL-002 the end of adding money (T-1958)', () => {
     const again = open(page, pending);
     await screen.findByTestId('fund-hosted-pending');
     expect(again.calls).toEqual(['key-00000001']);
+  });
+});
+
+describe('TST-WAL-002 the choice of institution on the screen (T-1781)', () => {
+  const page: Load = { id: 'l1', amount: { minor: '10000', currency: 'USD' }, state: 'requires_action', action: { type: 'payment_page', url: 'https://pay.simulator.invalid/l1' } };
+  const item = (enrolmentId: string, institutionName: string): MyPerDiem => ({ enrolmentId, institutionId: `i-${enrolmentId}`, institutionName, hasCard: false });
+  const TWO = [item('e1', 'North <b>Seminary</b>'), item('e2', 'ישיבת הדרום (Beit Shemesh)')];
+  const which = () => new ApiError(422, { type: 'about:blank', title: 'x', status: 422, code: 'VALIDATION_FAILED', enrolmentRequired: true } as ApiProblem);
+  const disabled = (id: string) => screen.getByTestId(id).getAttribute('aria-disabled') === 'true';
+  const press = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
+
+  async function confirming(answer: Load | (() => Load), locale: Locale, list: () => readonly MyPerDiem[] = () => TWO) {
+    const m = mount(answer, { ach: true, sheet: false, locale, list });
+    await screen.findByTestId('fund-hosted-consent');
+    await act(async () => m.setAmount('100'));
+    await press('fund-hosted-consent');
+    expect(screen.queryByTestId('fund-institutions')).toBeNull();
+    await press('fund-confirm');
+    return m;
+  }
+  const askedFirst = () => {
+    let posts = 0;
+    return () => {
+      if (++posts === 1) throw which();
+      return page;
+    };
+  };
+
+  it.each(['en', 'he'] as const)('names both as plain text in their own direction, marks the one picked, and only then lets Confirm go (%s)', async (locale) => {
+    await confirming(askedFirst(), locale);
+    expect(screen.getByTestId('fund-error').textContent).toContain(COPY[locale]['fund.hosted.enrolment']);
+    expect(screen.getByTestId('fund-institutions').textContent).toContain(COPY[locale]['fund.hosted.enrolment.label']);
+    for (const i of TWO) expect(screen.getByTestId(`fund-institution-${i.enrolmentId}`).textContent).toBe(`\u2068${i.institutionName}\u2069`);
+    const picked = () => TWO.map((i) => screen.getByTestId(`fund-institution-${i.enrolmentId}`).getAttribute('aria-pressed'));
+    expect([picked(), disabled('fund-confirm')]).toEqual([['false', 'false'], true]);
+    await press('fund-institution-e2');
+    expect([picked(), disabled('fund-confirm')]).toEqual([['false', 'true'], false]);
+    expect(screen.queryByTestId('fund-error')).toBeNull();
+    await press('fund-confirm');
+    expect(screen.getByTestId('fund-hosted-pending')).toBeTruthy();
+    expect(screen.queryByTestId('fund-institutions')).toBeNull();
+  });
+
+  it.each(['en', 'he'] as const)('a list that fails says so with Retry, which shows the names (%s)', async (locale) => {
+    let reads = 0;
+    await confirming(askedFirst(), locale, () => {
+      if (++reads === 1) throw new TypeError('Failed to fetch');
+      return TWO;
+    });
+    expect(screen.getByTestId('fund-institutions-failed').textContent).toContain(COPY[locale]['fund.hosted.enrolment.failed']);
+    expect(disabled('fund-confirm')).toBe(true);
+    await press('fund-institutions-retry');
+    expect(screen.getByTestId('fund-institution-e1')).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('with fewer than two to choose from the support line stays, also after a new amount (%s)', async (locale) => {
+    const m = await confirming(askedFirst(), locale, () => TWO.slice(0, 1));
+    await act(async () => m.setAmount('50'));
+    await act(async () => m.setConsent(true));
+    expect(screen.getByTestId('fund-institutions-support').textContent).toContain(COPY[locale]['fund.hosted.enrolment.support']);
+    expect(screen.queryByTestId('fund-institution-e1')).toBeNull();
+    expect(disabled('fund-confirm')).toBe(true);
+  });
+
+  it('a member with one enrolment never sees it', async () => {
+    await confirming(page, 'en', () => TWO.slice(0, 1));
+    expect(screen.getByTestId('fund-hosted-pending')).toBeTruthy();
+    expect(screen.queryByTestId('fund-institutions')).toBeNull();
+  });
+
+  it('the choice is drawn only with the payment page', async () => {
+    const m = mount(askedFirst(), { ach: true, list: () => TWO });
+    await screen.findByTestId('fund-method-hosted');
+    await act(async () => m.setAmount('100'));
+    await act(async () => m.setConsent(true));
+    await act(async () => m.confirm());
+    expect(screen.getByTestId('fund-institutions')).toBeTruthy();
+    await act(async () => m.setMethod('card'));
+    expect(screen.queryByTestId('fund-institutions')).toBeNull();
+    expect(disabled('fund-confirm')).toBe(false);
   });
 });
 

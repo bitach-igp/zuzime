@@ -15,7 +15,8 @@ import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useOpener } from '../../src/linking.ts';
 import { markupPercent } from '../convert/fx.model.ts';
-import { createAddMoneyModel, crossCurrency, fmt, offeredMethods, parseAmount, type AddMoneyModel } from './add-money.model.ts';
+import { isolate, oneLine } from '../(tabs)/home.model.ts';
+import { createAddMoneyModel, crossCurrency, fmt, institutionNeeded, offeredMethods, parseAmount, type AddMoneyModel } from './add-money.model.ts';
 
 const CURRENCIES: readonly Currency[] = ['USD', 'ILS'];
 
@@ -33,7 +34,7 @@ export function useAddMoneyModel(): AddMoneyModel {
   const now = useNow();
   const opener = useOpener();
   const session = useSession();
-  return useMemo(() => createAddMoneyModel({ fund: api.fund, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()), onActive: (listener) => onAppActive(listener) }), [api, now, opener, session]);
+  return useMemo(() => createAddMoneyModel({ fund: api.fund, perDiem: api.perDiem, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()), onActive: (listener) => onAppActive(listener) }), [api, now, opener, session]);
 }
 
 export default function AddMoneyScreen() {
@@ -65,6 +66,30 @@ function Choice<T extends string>({ name, options, value, label, onChoose, testI
         <ListRow key={o} title={label(o)} selected={o === value} onPress={() => onChoose(o)} testID={`${testID}-${o}`} />
       ))}
     </View>
+  );
+}
+
+/** T-1781: which institution the payment is for, once the server has asked. A name is the institution's own text: drawn as text, in its own direction. */
+function Institutions({ model }: { model: AddMoneyModel }) {
+  const s = useStore(model.store);
+  const locale = useLocale();
+  const choice = s.institutions;
+  if (!choice) return null;
+  if (choice.status === 'support') return <Banner tone="warning" body={t(choice.line ?? 'fund.hosted.enrolment.support', locale)} testID="fund-institutions-support" />;
+  return (
+    <Card testID="fund-institutions">
+      <Txt variant="caption" tone="secondary">{t('fund.hosted.enrolment.label', locale)}</Txt>
+      {choice.status === 'loading' ? <Skeleton lines={2} /> : null}
+      {choice.status === 'failed' ? (
+        <>
+          <Banner tone="warning" body={t('fund.hosted.enrolment.failed', locale)} testID="fund-institutions-failed" />
+          <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.retryInstitutions()} testID="fund-institutions-retry" />
+        </>
+      ) : null}
+      {choice.items.map((i) => (
+        <ListRow key={i.enrolmentId} title={isolate(oneLine(i.name))} selected={i.enrolmentId === s.enrolmentId} accessibilityState={{ disabled: s.busy }} onPress={() => model.chooseInstitution(i.enrolmentId)} testID={`fund-institution-${i.enrolmentId}`} />
+      ))}
+    </Card>
   );
 }
 
@@ -110,7 +135,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   ) : !s.method ? undefined : needsQuote ? (
     <Button label={t('fund.quote.get', locale)} onPress={() => void model.requote()} loading={s.busy} disabled={!s.amountText.trim()} testID="fund-quote" />
   ) : (
-    <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent)} wholeNumbers testID="fund-confirm" />
+    <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent) || institutionNeeded(s)} wholeNumbers testID="fund-confirm" />
   );
 
   return (
@@ -174,6 +199,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
                   <Txt variant="caption" tone="secondary" testID="fund-countdown">{t('fund.quote.countdown', locale, { s: s.secondsLeft })}</Txt>
                 </Card>
               ) : null}
+              {s.method === 'hosted' ? <Institutions model={model} /> : null}
               <Card>
                 <Txt variant="caption" tone="secondary">{t('fund.method.label', locale)}</Txt>
                 {offered.length === 1 ? (
