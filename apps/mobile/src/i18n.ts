@@ -1303,7 +1303,7 @@ const en = {
   'home.openSettings': 'Settings',
   'settings.title': 'Settings',
   'settings.edit': 'Edit',
-  'settings.name.hint': 'The name people see when you pay or get paid',
+  'settings.name.hint': 'How people see you',
   'settings.name.none': 'Add your name',
   'settings.group.money': 'Money',
   'settings.group.you': 'About you',
@@ -2742,8 +2742,8 @@ const he: Record<CopyKey, string> = {
   'home.openSettings': 'הגדרות',
   'settings.title': 'הגדרות',
   'settings.edit': 'עריכה',
-  // DRAFT, unreviewed (T-1748): joins the open Hebrew copy review.
-  'settings.name.hint': 'השם שאנשים רואים כשאתם משלמים או מקבלים תשלום',
+  // DRAFT, unreviewed (T-1945): joins the open Hebrew copy review.
+  'settings.name.hint': 'כך רואים אתכם',
   'settings.name.none': 'הוסיפו את השם שלכם',
   'settings.group.money': 'כסף',
   'settings.group.you': 'עליכם',
