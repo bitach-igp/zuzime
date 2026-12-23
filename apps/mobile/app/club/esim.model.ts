@@ -2,12 +2,13 @@
 // add-on order (T-0711) charged to the wallet or covered by the monthly credit (REQ-ESIM-002).
 import { fromWire, zero, type Money } from '@zuz/domain';
 import type { EsimUsage } from '@zuz/ports';
-import { errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
+import { definiteRefusal, errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { finish, href, type Router } from '../../src/navigation.ts';
+import { createAskGate, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 
 export interface PlanRow {
   sku: string;
@@ -80,6 +81,9 @@ export interface EsimDeps {
   router: Router;
   now: () => Date;
   newKey: () => string;
+  /** The signed-in party, whose keys these are. */
+  member?: () => string;
+  asks?: UnansweredAsks;
 }
 
 const GB = /(\d+(?:\.\d+)?)\s*GB/i;
@@ -118,21 +122,30 @@ export function usageView(u: EsimUsage, now: Date): UsageView {
 /** A purchased order: `n` counts the purchases as they were asked, `unseen` is one answered after its screen had closed. */
 export interface HeldOrder {
   order: OrderView;
+  sku: string;
   n: number;
   unseen: boolean;
 }
+
+/** What is said of a purchase that was answered where no screen could say so. */
+export type LateWord = 'esim.was.bought' | 'esim.unconfirmed' | 'esim.refunded' | 'esim.failed';
+/** The screen that was attached last: an answer to an earlier one is not in front of the member. */
+let newestScreen = 0;
 
 /**
  * The orders bought in this run, newest first (T-1958, T-1963): every screen makes its own model, so the install screen and the
  * plans read them here. `open` is the one the install screen shows. Held in memory only; "Installed" drops its order, a new
  * purchase that went through drops those the member had seen when it was asked, a sign-out drops all.
  */
-export const heldPurchases = createStore<{ orders: readonly HeldOrder[]; open?: string | undefined; failed?: boolean | undefined }>({ orders: [] });
+export const heldPurchases = createStore<{ orders: readonly HeldOrder[]; open?: string | undefined }>({ orders: [] });
 let purchases = 0;
 let signOuts = 0;
+/** Orders "Installed" has dropped: a late second answer about one does not bring it back. */
+const installedOrders = new Set<string>();
 /** For a sign-out: an answer that arrives after it is not kept. */
 export const forgetEsimPurchase = (): void => {
   signOuts += 1;
+  installedOrders.clear();
   heldPurchases.set({ orders: [] });
 };
 
@@ -148,6 +161,12 @@ export interface EsimModel {
   installed(): void;
   /** The plans screen closed: no answer still on its way moves the member. */
   close(): void;
+  /** The plans screen is up; the returned call closes it. */
+  attach(): () => void;
+  /** What was answered where no screen could say so. A screen that asks for these shows them. */
+  lateWords(): { id: string; sku: string; word: LateWord }[];
+  /** Whether a purchase has no answer: of the plan at checkout (`this`), or only of another one. */
+  openLine(): 'this' | 'other' | undefined;
   /** Opens the install screen for a held order. */
   openOrder(id: string): void;
   /** The install screen showed its order. */
@@ -161,6 +180,13 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
   let checkoutKey: string | undefined;
   /** Moves on each close. */
   let screen = 0;
+  const asks = deps.asks ?? unansweredAsks;
+  const gate = createAskGate(asks, () => deps.now().getTime());
+  const member = () => deps.member?.() ?? 'local';
+  const askFor = (sku: string): Ask => ({ member: member(), kind: 'esim', intent: [sku] });
+  let mine: number | undefined;
+  /** The keys whose words this screen has shown. */
+  const shownWords = new Set<string>();
 
   const failure = (e: unknown): CopyKey =>
     errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : errorIs(e, { code: 'NOT_FOUND' }) ? 'checkout.notFound' : 'common.error.generic';
@@ -176,14 +202,42 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
   const install = bought ? installFor(bought) : undefined;
   if (bought) store.patch({ order: bought, ...(install ? { install } : {}) });
 
+  /** The steps on the screen, or "Installed", say it: no word is owed of the purchase of that plan. */
+  const tellBought = (id: string | undefined) => {
+    const sku = heldPurchases.get().orders.find((h) => h.order.id === id)?.sku;
+    asks.words(member(), 'esim').forEach((w) => w.word === 'esim.was.bought' && w.intent[0] === sku && asks.told(w.key));
+  };
+
+  const close = () => {
+    screen += 1;
+    shownWords.forEach((key) => asks.told(key));
+    shownWords.clear();
+    // A late order with no install details has no row to open: the line on this screen was all there is to say of it.
+    const cur = heldPurchases.get();
+    if (cur.orders.some((h) => h.unseen && !h.order.installUrl)) heldPurchases.set({ ...cur, orders: cur.orders.map((h) => (h.order.installUrl ? h : { ...h, unseen: false })) });
+  };
+
   return {
     store,
 
-    close() {
-      screen += 1;
-      // A late order with no install details has no row to open: the line on this screen was all there is to say of it.
-      const cur = heldPurchases.get();
-      if (cur.orders.some((h) => h.unseen && !h.order.installUrl)) heldPurchases.set({ ...cur, orders: cur.orders.map((h) => (h.order.installUrl ? h : { ...h, unseen: false })) });
+    attach() {
+      mine = ++newestScreen;
+      return close;
+    },
+
+    lateWords() {
+      return asks.words(member(), 'esim').map((w) => {
+        shownWords.add(w.key);
+        return { id: w.key, sku: w.intent[0]!, word: w.word as LateWord };
+      });
+    },
+
+    close,
+
+    openLine() {
+      if (!asks.open(member(), 'esim')) return undefined;
+      const sku = store.get().checkout?.plan.sku;
+      return !sku || asks.keyOf(askFor(sku)) !== undefined ? 'this' : 'other';
     },
 
     openOrder(id) {
@@ -194,6 +248,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     shown() {
       const id = store.get().order?.id;
       const cur = heldPurchases.get();
+      tellBought(id);
       if (cur.orders.some((h) => h.unseen && h.order.id === id)) heldPurchases.set({ ...cur, orders: cur.orders.map((h) => (h.order.id === id ? { ...h, unseen: false } : h)) });
     },
 
@@ -226,36 +281,85 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     async buy() {
       const s = store.get();
       if (!s.checkout || !checkoutKey || s.busy) return;
+      const { sku } = s.checkout.plan;
+      const ask = askFor(sku);
+      if (asks.full(ask)) return store.patch({ error: 'esim.full' });
+      // The line may have promised to finish a purchase that has been answered since: this press says how it went and buys nothing.
+      const owed = asks.words(ask.member, 'esim').find((w) => w.intent[0] === sku);
+      if (owed) {
+        store.patch({ error: owed.word as LateWord });
+        asks.told(owed.key);
+        checkoutKey = deps.newKey();
+        gate.pause();
+        return;
+      }
+      if (!gate.press(ask)) return;
+      // Finishing an earlier try is not a new purchase.
+      const repeat = asks.keyOf(ask) !== undefined;
       store.patch({ busy: true, error: undefined });
       const asked = screen;
+      const current = () => asked === screen && (mine === undefined || mine === newestScreen);
       const signedIn = signOuts;
       const n = ++purchases;
       const before = heldPurchases.get().orders;
       const seen = new Set(before.filter((h) => !h.unseen).map((h) => h.n));
       heldPurchases.set({ orders: before });
       const hold = (order: OrderView, unseen: boolean) => {
-        if (signedIn !== signOuts) return;
+        if (signedIn !== signOuts || (unseen && installedOrders.has(order.id))) return;
         const cur = heldPurchases.get();
+        const known = cur.orders.find((h) => h.order.id === order.id);
+        // Only a new order with its install details takes the place of those seen before it, never of the one the member opened.
+        const replaces = !repeat && !known && order.installUrl !== undefined;
+        const rest = cur.orders.filter((h) => h.order.id !== order.id && !(replaces && seen.has(h.n) && h.order.id !== cur.open));
         // By the order of asking: an older answer that arrives last never takes a newer order's place.
-        // Only now do the orders seen before it go: one that fails or is lost takes no install details with it.
-        heldPurchases.set({ ...cur, orders: [...cur.orders.filter((h) => !seen.has(h.n)), { order, n, unseen }].sort((a, b) => b.n - a.n) });
-      };
-      const unconfirmed = () => {
-        if (signedIn === signOuts) heldPurchases.set({ ...heldPurchases.get(), failed: true });
+        const entry = { order, sku, n: known?.n ?? n, unseen: unseen && (known?.unseen ?? true) };
+        // Answered in front of the member, it is the order the install screen shows, whatever was asked after it.
+        heldPurchases.set({ orders: [...rest, entry].sort((a, b) => b.n - a.n), open: unseen ? cur.open : order.id });
       };
       const plan = s.checkout.plan.title;
+      const quoted = checkoutKey;
       try {
-        const o = await deps.club.createAddonOrder({ sku: s.checkout.plan.sku }, checkoutKey);
+        const o = await asks.send(
+          ask,
+          () => quoted,
+          (key) => {
+            // The key that goes out is this checkout's from here on: a second press answers the same order.
+            checkoutKey = key;
+            return deps.club.createAddonOrder({ sku }, key);
+          },
+          (a) => typeof a?.id === 'string' && a.id !== '' && typeof a.state === 'string',
+          {
+            gone: () => !current(),
+            word: (ending): LateWord => {
+              if ('error' in ending) return errorIs(ending.error, { code: 'IDEMPOTENCY_CONFLICT' }) ? 'esim.unconfirmed' : 'esim.failed';
+              return ending.answer.state === 'refunded' ? 'esim.refunded' : ending.answer.state === 'failed' ? 'esim.failed' : 'esim.was.bought';
+            },
+          },
+        );
         const order: OrderView = { id: o.id, state: o.state, plan, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}) };
+        if (o.state === 'failed' || o.state === 'refunded') {
+          // Nothing was bought, so the next press is a new purchase, once this has been read.
+          if (checkoutKey !== undefined) checkoutKey = deps.newKey();
+          gate.pause();
+          store.patch({ busy: false, order: undefined, install: undefined, copied: false, error: o.state === 'refunded' ? 'esim.refunded' : 'esim.failed' });
+          return;
+        }
         const install = installFor(order);
         store.patch({ busy: false, order, ...(install ? { install } : { install: undefined }), copied: false });
-        if (o.state === 'failed' || o.state === 'refunded') return asked !== screen ? unconfirmed() : store.patch({ error: 'common.error.generic' });
-        hold(order, asked !== screen);
-        if (asked !== screen) return;
+        hold(order, !current());
+        if (!current()) return;
         deps.router.push('/club/esim/install');
       } catch (e) {
-        store.patch({ busy: false, error: failure(e) });
-        if (asked !== screen) unconfirmed();
+        const conflict = errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) && definiteRefusal(e) !== undefined;
+        if (conflict) {
+          if (checkoutKey !== undefined) checkoutKey = deps.newKey();
+          gate.pause();
+        }
+        // With the key open, the screen's own line says there was no answer, here or on return.
+        const open = asks.keyOf(ask) !== undefined && !definiteRefusal(e);
+        // Another try may have answered it meanwhile: its word is what to say.
+        const answered = asks.words(ask.member, 'esim').some((w) => w.intent[0] === sku);
+        store.patch({ busy: false, error: conflict ? 'esim.unconfirmed' : open || answered ? undefined : failure(e) });
       }
     },
 
@@ -277,10 +381,12 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     },
 
     installed() {
+      tellBought(store.get().order?.id);
       const iccid = store.get().order?.iccid;
       // Where the member lands: the usage screen, or the club. Nothing of the purchase stays behind it (T-1958).
       const to = iccid ? href('/club/esim/usage', { iccid }) : '/club';
       const id = store.get().order?.id;
+      if (id) installedOrders.add(id);
       heldPurchases.set({ ...heldPurchases.get(), orders: heldPurchases.get().orders.filter((h) => h.order.id !== id), open: undefined });
       finish(deps.router, '/club');
       if (to !== '/club') deps.router.push(to);
