@@ -101,6 +101,8 @@ describe('T-1206: an unclear FX conversion case in the queue (TST-FX-CASE)', () 
       const items = await list(SUPPORT, '?kind=fx_conversion_unclear');
       expect(items.map((c) => [c.id, c.kind, c.severity, c.summary])).toEqual([[id, 'fx_conversion_unclear', 'high', 'USD 1000 · sim-a · vendor unanswered · reserve held']]);
       expect((await call(ADMIN, 'GET', '/admin/cases?kind=fx_conversion_unclear_x')).status).toBe(422);
+      await db.query(`update ops.case set payload = jsonb_set(payload, '{reason}', '"reserve_returned"') where id = $1`, [id]);
+      expect((await list(SUPPORT, '?kind=fx_conversion_unclear'))[0]!.summary).toBe('USD 1000 · sim-a · reserve returned');
     } finally {
       await db.query(`delete from ops.case where id = $1`, [id]);
     }
