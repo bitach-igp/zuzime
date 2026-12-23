@@ -254,7 +254,7 @@ export class LoadService implements LoadActivities {
       else {
         // A load that has begun carries its pinned enrolment and is never re-admitted: a later enrolment or KYB change cannot refuse it (T-1450).
         const begun = await this.d.transfers.byKey(key);
-        if (!begun || (await getMarker(this.d.db, ENROLMENT_MARKER, begun.id)) === undefined) input = { ...input, hostedEnrolment: await payer.admit(input.payerPartyId) };
+        if (!begun || (await getMarker(this.d.db, ENROLMENT_MARKER, begun.id)) === undefined) input = { ...input, hostedEnrolment: await payer.admit(input.payerPartyId, input.enrolmentId) };
       }
     }
     const run = await runLoad(this, input, key, now);
@@ -282,6 +282,8 @@ export class LoadService implements LoadActivities {
     if (!(await putMarker(this.d.db, { kind: FAMILY_MARKER, subjectId: t.id, value: family })) && (await getMarker(this.d.db, FAMILY_MARKER, t.id)) !== family) throw KEY_REUSED();
     // Last, after every check above, so a refused request pins nothing; first writer wins and a later value is ignored. Before `submit`: no pull without the pin.
     if (input.hostedEnrolment) await putMarker(this.d.db, { kind: ENROLMENT_MARKER, subjectId: t.id, value: input.hostedEnrolment });
+    // A request that names an enrolment goes on only with the one pinned (T-1780), read back after the write: of two requests at once, the one whose pin lost stops here.
+    if (input.enrolmentId !== undefined && (await getMarker(this.d.db, ENROLMENT_MARKER, t.id)) !== input.enrolmentId) throw KEY_REUSED();
     return t;
   }
 
