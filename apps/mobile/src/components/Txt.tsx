@@ -3,7 +3,7 @@
 // React Native scales the glyphs but not a fixed lineHeight, and a 200% label would clip. Alignment is
 // natural (start), so Hebrew sits on the right under native RTL; never a physical left or right.
 import type { ComponentProps } from 'react';
-import { Text, useWindowDimensions, type TextProps, type TextStyle } from 'react-native';
+import { Platform, Text, useWindowDimensions, type TextProps, type TextStyle } from 'react-native';
 import { useTheme, type Theme } from '../theme.ts';
 import { useLocale } from '../i18n.ts';
 
@@ -53,5 +53,7 @@ export function Txt({ variant = 'body', tone = 'primary', tabular = false, style
     // The money styles carry tabular figures in the token.
     ...(tabular || 'fontVariant' in type ? { fontVariant: ['tabular-nums'] } : {}),
   };
-  return <Text allowFontScaling maxFontSizeMultiplier={MAX_FONT_SCALE} style={[base, style]} {...rest} />;
+  // A browser knows nothing of a cap on the text size. The screenshot tool, which imitates large text there, reads it (T-1951).
+  const cap = Platform.OS === 'web' && rest.maxFontSizeMultiplier != null ? ({ dataSet: { fontCap: String(rest.maxFontSizeMultiplier) } } as object) : null;
+  return <Text allowFontScaling maxFontSizeMultiplier={MAX_FONT_SCALE} style={[base, style]} {...cap} {...rest} />;
 }
