@@ -4,7 +4,7 @@
 // amount. TST-PAY-005: two POSTs with one key → one transfer, one journal, one notification. TST-PAY-003: a
 // first ₪600 to a new counterparty holds two hours with cancel (T-0506). TST-PAY-006: a send to a member who
 // receives in the other currency converts at the club rate with their plan markup, once, at the start (T-0515).
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, money, uuidv7, type Money } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -18,7 +18,7 @@ import type { Transfer } from '../transfers/service.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { HOLD_MS, holdKey, releaseKey } from './holds.ts';
 import { claimRequest, payKey, REQUEST_TTL_MS } from './requests.ts';
-import { RECEIVED_TEMPLATE, runSend, settleKey, type P2pSendService, type SendActivities, type SendRun } from './send.ts';
+import { RECEIVED_TEMPLATE, runSend, settleKey, usageKey, type P2pSendService, type SendActivities, type SendRun } from './send.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -464,7 +464,8 @@ describe('T-0543: a send left in pending is finished once, never posted twice (F
     // The cancel reversed the hold (the money is back with the sender) and died before the transfer was marked cancelled.
     await app.services.ledger.reverse(t.journalId!, `${holdKey(key)}:reversal`);
     expect(await available(a.partyId)).toBe(100_000n);
-    await expect(app.services.p2p.send(a.partyId, body, key, new Date(NOW.getTime() + HOLD_MS))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    // The next run records the cancel (T-1994).
+    expect(await app.services.p2p.send(a.partyId, body, key, new Date(NOW.getTime() + HOLD_MS))).toMatchObject({ id, state: 'cancelled' });
     expect(await journalCount(releaseKey(key))).toBe(0);
     expect(await available(b.partyId)).toBe(0n);
     expect(await available(a.partyId)).toBe(100_000n);
@@ -1164,5 +1165,93 @@ describe('one answer per key (T-1993, REQ-PAY-005)', () => {
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
     expect((await byKey(key)).state).toBe('submitted');
+  });
+});
+
+describe('a converted held send ends once: released or cancelled (T-1994, REQ-PAY-003, REQ-LED-001)', () => {
+  const HELD = 20_000n;
+  const AT = new Date(NOW.getTime() + 5 * 60_000);
+  const LATER = new Date(AT.getTime() + HOLD_MS);
+  const CONFLICT = { code: 'IDEMPOTENCY_CONFLICT' };
+  const returnKey = (key: string) => `${holdKey(key)}:reversal`;
+  let seq = 0;
+  const p2p = () => app.services.p2p;
+  const count = async (key: string) => (await db.query(`select 1 from ledger.journal where idempotency_key = $1`, [key])).rows.length;
+  const journalId = async (key: string) => (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key])).rows[0]?.id;
+  async function held() {
+    const [a, b] = [await register(`+97250198${String(1000 + seq++)}`), await register(`+97250198${String(1000 + seq++)}`)];
+    await fund(a, HELD, 'USD');
+    await app.services.preferences.set(b.partyId, { receiveCurrency: 'ILS' }, NOW);
+    const key = `one-end-xccy-${seq}`;
+    const body = { toPartyId: b.partyId, amount: usd(HELD.toString()) };
+    const view = await p2p().send(a.partyId, body, key, AT);
+    expect(view.state).toBe('pending_hold');
+    return { a, b, key, id: view.id, received: BigInt(view.received!.minor), resume: () => p2p().send(a.partyId, body, key, LATER) };
+  }
+  type Held = Awaited<ReturnType<typeof held>>;
+  const purses = async (h: Held) => {
+    const p = (await app.services.accounts.purses(h.a.partyId)).find((x) => x.currency === 'USD')!;
+    return { available: p.available.minor, holds: p.holds.minor, received: await available(h.b.partyId, 'ILS') };
+  };
+  const told = (h: Held) => notifySim().sent.filter((x) => x.data['transferId'] === h.id).length;
+  async function expectReleased(h: Held) {
+    expect(await app.services.transfers.get(h.id)).toMatchObject({ state: 'settled', journalId: await journalId(releaseKey(h.key)) });
+    expect([await count(releaseKey(h.key)), await count(returnKey(h.key))]).toEqual([1, 0]);
+    expect(await purses(h)).toEqual({ available: 0n, holds: 0n, received: h.received });
+    expect(told(h)).toBe(1);
+  }
+  async function expectCancelled(h: Held) {
+    expect(await app.services.transfers.get(h.id)).toMatchObject({ state: 'cancelled', journalId: await journalId(holdKey(h.key)), reversalJournalId: await journalId(returnKey(h.key)) });
+    expect([await count(releaseKey(h.key)), await count(returnKey(h.key))]).toEqual([0, 1]);
+    expect(await purses(h)).toEqual({ available: HELD, holds: 0n, received: 0n });
+    expect(told(h)).toBe(0);
+  }
+  const stopsBefore = async (event: string, call: () => Promise<unknown>) => {
+    const { transfers } = app.services;
+    const real = transfers.apply.bind(transfers);
+    const spy = vi.spyOn(transfers, 'apply').mockImplementation(async (id, e, at, extra) => {
+      if (e === event) throw new Error('stopped');
+      return real(id, e, at, extra);
+    });
+    await expect(call()).rejects.toThrow('stopped');
+    spy.mockRestore();
+  };
+  beforeAll(async () => { await app.services.rates.publishFromPort('USD/ILS', 3_750_000n, AT); });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('a release that stopped after its journal is finished by the next release; a cancel in between is refused and moves nothing', async () => {
+    const h = await held();
+    await stopsBefore('release_hold', h.resume);
+    for (let i = 0; i < 2; i += 1) await expect(p2p().cancel(h.a.partyId, h.id, LATER)).rejects.toMatchObject(CONFLICT);
+    for (let i = 0; i < 2; i += 1) expect(await h.resume()).toMatchObject({ id: h.id, state: 'settled' });
+    await expectReleased(h);
+  });
+
+  it('a cancel that stopped after its journal is recorded by the release run or by the next cancel, with the plan usage given back once', async () => {
+    for (const next of ['release', 'cancel'] as const) {
+      const h = await held();
+      const back = vi.spyOn(app.services.p2pLimits, 'giveBack');
+      await stopsBefore('cancel', () => p2p().cancel(h.a.partyId, h.id, AT));
+      expect(back).not.toHaveBeenCalled();
+      const go = () => (next === 'release' ? h.resume() : p2p().cancel(h.a.partyId, h.id, AT));
+      expect(await go()).toMatchObject({ id: h.id, state: 'cancelled' });
+      expect(back.mock.calls).toEqual([[usageKey(h.key)]]);
+      expect(await go()).toMatchObject({ id: h.id, state: 'cancelled' });
+      await expectCancelled(h);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('a release about to post when the sender cancels is refused and pays nobody', async () => {
+    const h = await held();
+    const { ledger } = app.services;
+    const real = ledger.post.bind(ledger);
+    vi.spyOn(ledger, 'post').mockImplementation(async (input, guard) => {
+      if (input.idempotencyKey === releaseKey(h.key)) await p2p().cancel(h.a.partyId, h.id, LATER);
+      return real(input, guard);
+    });
+    await expect(h.resume()).rejects.toMatchObject({ ...CONFLICT, message: 'The hold was already returned to the sender' });
+    vi.restoreAllMocks();
+    await expectCancelled(h);
   });
 });
