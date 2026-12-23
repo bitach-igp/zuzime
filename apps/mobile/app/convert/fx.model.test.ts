@@ -925,3 +925,198 @@ describe('M11 no word about the rate over a conversion that was sent (T-2032)', 
     expect(t.m.store.get()).toMatchObject({ quote: undefined, notice: undefined });
   });
 });
+
+describe('M11 dead ends: fx.enabled off and on (T-1279)', () => {
+  const caps = (on: boolean) => async () => ({ features: { 'fx.enabled': on } });
+  const featureOff = () => problem('FEATURE_OFF', 404);
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  async function screenOf(opts: { capabilities?: () => Promise<{ features: Readonly<Record<string, boolean>> }>; api?: Partial<FxApi & FxCloseApi & FxListApi>; asks?: ReturnType<typeof createUnansweredAsks> } = {}) {
+    const f = fakeFx();
+    let k = 0;
+    const m = createFxModel({ fx: { ...f.api, ...opts.api }, accounts: f.accounts, asks: opts.asks ?? createUnansweredAsks(), newKey: () => `key-000000${++k}`, now: f.nowRef, ...(opts.capabilities ? { capabilities: opts.capabilities } : {}) });
+    await m.load();
+    await flush();
+    const pass = () => f.setNow(new Date(f.nowRef().getTime() + 31_000));
+    return { m, f, pass };
+  }
+
+  it('with the flag on the screen is open', async () => {
+    const t = await screenOf({ capabilities: caps(true) });
+    expect(t.m.closed()).toBe(false);
+  });
+
+  it('with the flag off the screen is closed before any tap, and no quote is asked for', async () => {
+    const t = await screenOf({ capabilities: caps(false) });
+    expect(t.m.closed()).toBe(true);
+    expect(t.f.quotes).toEqual([]);
+  });
+
+  it('a capabilities read that fails changes nothing', async () => {
+    const t = await screenOf({ capabilities: async () => Promise.reject(new TypeError('Network request failed')) });
+    expect(t.m.closed()).toBe(false);
+  });
+
+  it('a capabilities read that never answers holds nothing up', async () => {
+    const t = await screenOf({ capabilities: () => new Promise(() => undefined) });
+    expect(t.m.store.get().mode).toBe('ready');
+    expect(t.m.closed()).toBe(false);
+  });
+
+  it('a later read that says on opens the screen again', async () => {
+    let on = false;
+    const t = await screenOf({ capabilities: () => caps(on)() });
+    expect(t.m.closed()).toBe(true);
+    on = true;
+    await t.m.load();
+    await flush();
+    expect(t.m.closed()).toBe(false);
+  });
+
+  it('a quote refused FEATURE_OFF closes the screen, with no other error beside it', async () => {
+    const t = await screenOf({ api: { quote: async () => Promise.reject(featureOff()) } });
+    t.m.setAmount('100');
+    await t.m.getQuote();
+    expect(t.m.closed()).toBe(true);
+    expect(t.m.store.get()).toMatchObject({ busy: false, quote: undefined, error: undefined });
+  });
+
+  it('a rate that ran out and cannot be asked again does not say "ask for a new one"', async () => {
+    let off = false;
+    const f = fakeFx();
+    const t = await screenOf({ api: { quote: (...a) => (off ? Promise.reject(featureOff()) : f.api.quote(...a)) } });
+    t.m.setAmount('100');
+    await t.m.getQuote();
+    off = true;
+    t.pass();
+    await t.m.confirm();
+    expect(t.m.closed()).toBe(true);
+    expect(t.m.store.get()).toMatchObject({ quote: undefined, notice: undefined });
+  });
+
+  it('a quote that ran out on the screen is not asked for again once the flag reads off', async () => {
+    let on = true;
+    const t = await screenOf({ capabilities: () => caps(on)() });
+    t.m.setAmount('100');
+    await t.m.getQuote();
+    t.pass();
+    t.m.tick();
+    expect(t.m.store.get().notice).toEqual({ key: 'fx.ranOut' });
+    on = false;
+    await t.m.load();
+    await flush();
+    expect(t.m.store.get().notice).toBeUndefined();
+  });
+
+  it('a conversion refused FEATURE_OFF drops the quote and closes the screen', async () => {
+    const t = await screenOf({ api: { convert: async () => Promise.reject(featureOff()) } });
+    t.m.setAmount('100');
+    await t.m.getQuote();
+    await t.m.confirm();
+    expect(t.m.closed()).toBe(true);
+    expect(t.m.store.get()).toMatchObject({ busy: false, converting: false, quote: undefined, convertKey: undefined });
+  });
+
+  it('with the flag off a conversion with no answer can still be checked, and then the screen closes', async () => {
+    const asks = createUnansweredAsks();
+    const lost = await screenOf({
+      asks,
+      api: {
+        convert: async () => {
+          throw new TypeError('Network request failed');
+        },
+      },
+    });
+    lost.m.setAmount('100');
+    await lost.m.getQuote();
+    await lost.m.confirm();
+
+    const checked: string[] = [];
+    const back = await screenOf({ asks, capabilities: caps(false), api: { quote: async () => Promise.reject(featureOff()), closeKey: async (key) => (checked.push(key), { closed: true }) } });
+    expect(back.m.closed()).toBe(false);
+    back.m.setAmount('100');
+    await back.m.getQuote();
+    expect(checked).toHaveLength(1);
+    expect(back.m.store.get().notice).toEqual({ key: 'fx.nothingConverted' });
+    expect(back.m.closed()).toBe(true);
+  });
+
+  it('a closed screen does not ask for the passkey', async () => {
+    let on = true;
+    const t = await screenOf({ capabilities: () => caps(on)(), api: { convert: async () => Promise.reject(problem('STEP_UP_REQUIRED', 401)) } });
+    t.m.setAmount('100');
+    await t.m.getQuote();
+    await t.m.confirm();
+    expect(t.m.store.get().needsStepUp).toBe(true);
+    // A step-up leaves its key open, which keeps the form up; the passkey line goes with the flag either way.
+    on = false;
+    await t.m.load();
+    await flush();
+    expect(t.m.store.get().needsStepUp).toBe(false);
+  });
+
+  it('reading the balances again keeps the words about an earlier conversion', async () => {
+    let down = true;
+    const asks = createUnansweredAsks();
+    const lost = await screenOf({ asks, api: { convert: async () => Promise.reject(new TypeError('Network request failed')) } });
+    lost.m.setAmount('100');
+    await lost.m.getQuote();
+    await lost.m.confirm();
+
+    const f = fakeFx();
+    const m = createFxModel({
+      fx: { ...f.api, closeKey: async () => Promise.reject(problem('IDEMPOTENCY_CONFLICT', 409, { reason: 'other_operation' })) },
+      accounts: async () => {
+        if (down) throw problem('PROVIDER_UNAVAILABLE', 503);
+        return f.accounts();
+      },
+      asks,
+      newKey: () => 'key-00000009',
+      now: f.nowRef,
+    });
+    await m.load();
+    m.setAmount('100');
+    await m.getQuote();
+    expect(m.store.get().error).toEqual({ key: 'fx.unconfirmed' });
+    down = false;
+    await m.load();
+    expect(m.store.get()).toMatchObject({ mode: 'ready', error: { key: 'fx.unconfirmed' } });
+  });
+
+  it('a quote that arrives takes the off reading back', async () => {
+    const asks = createUnansweredAsks();
+    const lost = await screenOf({ asks, api: { convert: async () => Promise.reject(new TypeError('Network request failed')) } });
+    lost.m.setAmount('100');
+    await lost.m.getQuote();
+    await lost.m.confirm();
+
+    const back = await screenOf({ asks, capabilities: caps(false) });
+    back.m.setAmount('100');
+    await back.m.getQuote();
+    expect(back.m.store.get()).toMatchObject({ off: false });
+    expect(back.m.store.get().quote).toBeDefined();
+  });
+
+  it('a conversion refused for the recovery hold says so, not "try again"', async () => {
+    const hold = () => problem('RECOVERY_HOLD', 403, { restrictedUntil: '2026-09-02T00:00:00.000Z' });
+    expect(problemFor(hold(), 'en')).toEqual({ key: 'fx.recoveryHold' });
+    const t = await screenOf({ api: { convert: async () => Promise.reject(hold()) } });
+    t.m.setAmount('100');
+    await t.m.getQuote();
+    await t.m.confirm();
+    expect(t.m.store.get().error).toEqual({ key: 'fx.recoveryHold' });
+  });
+
+  it('a quote refused for want of a rate can be asked again (REQ-FX-004)', async () => {
+    let down = true;
+    const f = fakeFx();
+    const t = await screenOf({ api: { quote: (...a) => (down ? Promise.reject(problem('PROVIDER_UNAVAILABLE', 503)) : f.api.quote(...a)) } });
+    t.m.setAmount('100');
+    await t.m.getQuote();
+    expect(t.m.store.get()).toMatchObject({ busy: false, error: { key: 'common.error.unavailable' } });
+    expect(t.m.closed()).toBe(false);
+    down = false;
+    await t.m.getQuote();
+    expect(t.m.store.get().quote).toBeDefined();
+  });
+});

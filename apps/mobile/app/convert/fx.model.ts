@@ -2,6 +2,8 @@
 // and counts down its 30 seconds; confirming an expired quote answers QUOTE_EXPIRED and the screen
 // fetches a fresh one on its own. One amount keeps one convert key until its answer is known (T-1962): a
 // repeat at the live quote sends it again, and no other quote is asked for that amount before it is closed.
+// With `fx.enabled` off the screen says so and offers no new quote; an unanswered conversion can still be
+// checked, which needs no flag (T-1279).
 import { format, fromWire, money, parseMajor, toWire, type Currency, type Money } from '@zuz/domain';
 import { definiteRefusal, errorIs, isConversion, problemMoney, type Account, type FxApi, type FxCloseApi, type FxConversion, type FxListApi, type FxListItem } from '../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
@@ -33,11 +35,15 @@ export interface FxState {
   /** The server's list (T-1966); absent until it is read, and after a read that failed. */
   conversions?: readonly FxListItem[] | undefined;
   listFailed?: boolean;
+  /** `fx.enabled` is off for this member, as the capabilities or a refusal said it. */
+  off?: boolean;
 }
 
 export interface FxDeps {
   fx: FxApi & FxCloseApi & FxListApi;
   accounts: () => Promise<{ items: readonly Account[] }>;
+  /** The member's flags; a read that fails changes nothing. */
+  capabilities?: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
   newKey: () => string;
   now: () => Date;
   locale?: Locale;
@@ -76,6 +82,7 @@ export const markupPercent = (bps: number): string => `${(bps / 100).toFixed(2).
 export function problemFor(e: unknown, locale: Locale): Problem | 'stepUp' | 'expired' {
   if (errorIs(e, { code: 'STEP_UP_REQUIRED' })) return 'stepUp';
   if (errorIs(e, { code: 'QUOTE_EXPIRED' })) return 'expired';
+  if (errorIs(e, { code: 'RECOVERY_HOLD' })) return { key: 'fx.recoveryHold' };
   if (errorIs(e, { code: 'INSUFFICIENT_FUNDS' })) {
     const m = problemMoney(e, 'available');
     return m ? { key: 'fx.insufficient', vars: { available: format(m, intlLocale(locale)) } } : { key: 'fx.insufficientNoAmount' };
@@ -103,6 +110,8 @@ export interface FxModel {
   stepUpDone(): void;
   /** Whether a conversion has no answer: of the amount typed (`this`), or only of another one. */
   openLine(): 'this' | 'other' | undefined;
+  /** No form to offer: the flag is off and no conversion is waiting to be checked. */
+  closed(): boolean;
   /** What was answered where no screen could say so. A screen that asks for these shows them. */
   lateWords(): (Problem & { id: string })[];
   /** The screen is up; the returned call says it was left. */
@@ -151,6 +160,17 @@ export function createFxModel(deps: FxDeps): FxModel {
     }
     return gate.press(ask);
   };
+  /** The flag is off: no quote stays up, and no words ask for another. */
+  const goOff = () => {
+    clearQuote();
+    const { notice } = store.get();
+    store.patch({ off: true, needsStepUp: false, notice: notice?.key === 'fx.ranOut' ? undefined : notice });
+  };
+  const readFlag = () =>
+    void deps.capabilities?.().then(
+      ({ features }) => (features['fx.enabled'] === true ? store.patch({ off: false }) : goOff()),
+      () => undefined,
+    );
   /** Moves with each read of the list: only the latest one is shown. */
   let listed = 0;
   const loadConversions = async (): Promise<void> => {
@@ -235,9 +255,10 @@ export function createFxModel(deps: FxDeps): FxModel {
       if (!sameAsTyped(ask)) return store.patch({ busy: false }), false;
       quotedFor = ask;
       const held = hold(quote, deps.now());
-      store.patch({ busy: false, quote: held, convertKey: deps.newKey(), secondsLeft: secondsLeft(held, deps.now()), result: undefined });
+      store.patch({ busy: false, off: false, quote: held, convertKey: deps.newKey(), secondsLeft: secondsLeft(held, deps.now()), result: undefined });
       return true;
     } catch (e) {
+      if (errorIs(e, { code: 'FEATURE_OFF' })) return store.patch({ busy: false }), goOff(), false;
       if (!sameAsTyped(ask)) return store.patch({ busy: false }), false;
       const p = problemFor(e, locale);
       store.patch({ busy: false, error: p === 'stepUp' || p === 'expired' ? { key: 'common.error.generic' } : p });
@@ -255,15 +276,16 @@ export function createFxModel(deps: FxDeps): FxModel {
     store,
     loadConversions,
     async load() {
-      store.patch({ mode: 'loading', error: undefined });
-      // Beside the balances: a list that does not answer holds nothing up.
+      store.patch({ mode: 'loading' });
+      // Beside the balances: a list or a flag read that does not answer holds nothing up.
       void loadConversions();
+      readFlag();
       try {
         const { items } = await deps.accounts();
         store.patch({ mode: 'ready', accounts: [...items] });
-      } catch (e) {
-        const p = problemFor(e, locale);
-        store.patch({ mode: 'error', error: typeof p === 'string' ? { key: 'common.error.generic' } : p });
+      } catch {
+        // The screen says it with a way to read them again, for as long as the mode says so.
+        store.patch({ mode: 'error' });
       }
     },
     setFrom(c) {
@@ -325,6 +347,7 @@ export function createFxModel(deps: FxDeps): FxModel {
         if (!current()) return;
         const p = problemFor(e, locale);
         if (p === 'stepUp') return store.patch({ needsStepUp: true });
+        if (errorIs(e, { code: 'FEATURE_OFF' })) return goOff();
         if (isFinal(e)) {
           store.patch({ notice: { key: 'fx.notConverted' } });
           clearQuote();
@@ -350,6 +373,9 @@ export function createFxModel(deps: FxDeps): FxModel {
       if (!asks.open(member(), 'convert')) return undefined;
       const ask = typed();
       return ask && asks.keyOf(ask) !== undefined ? 'this' : 'other';
+    },
+    closed() {
+      return store.get().off === true && !asks.open(member(), 'convert');
     },
     lateWords() {
       return asks.words(member(), 'convert').map((w) => {
