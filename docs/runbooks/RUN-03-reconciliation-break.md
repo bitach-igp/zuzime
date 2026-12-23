@@ -4,7 +4,7 @@ Alert: `recon_break` (a break over $50, or any break aged over 24 h); `balance_p
 Related: REQ-LED-001, REQ-LED-004; flags `payouts.nium`, `wallet.enabled`; ports `FundingPort`, `PayoutPort`, `CardIssuingPort`
 
 ## First five minutes
-1. Open the case: `/admin/alerts` lists it (kind `recon_break`); the `ops.recon_break` row names the provider, the external id, the journal if any, both amounts and the reason (`missing_journal`, `missing_partner`, `amount_mismatch`, `currency_mismatch`; the nightly `refund-recon` writes `refund_unbooked`, `refund_failed_after_booking`, `refund_amount_mismatch`, `refund_unknown_at_vendor`, `refund_stuck`, `refund_unlinked` and the run case `run_errors` (refunds read without an answer, counts only) to the case payload, with the refund id and both amounts).
+1. Open the case: `/admin/alerts` lists it (kind `recon_break`); the `ops.recon_break` row names the provider, the external id, the journal if any, both amounts and the reason (`missing_journal`, `missing_partner`, `amount_mismatch`, `currency_mismatch`; the nightly `refund-recon` writes `refund_unbooked`, `refund_failed_after_booking`, `refund_amount_mismatch`, `refund_unknown_at_vendor`, `refund_stuck`, `refund_unlinked` and the run case `run_errors` (refunds read without an answer, counts only) to the case payload, with the refund id and both amounts; `load-sweep` writes `refund_not_sent`, `refund_unlinked` and `refund_stuck`, see "A refund that stays under way").
 2. Freeze the payout queue for the affected accounts: in the admin console set the `PayoutPort` binding to `degraded` if the break is on payouts, otherwise leave payouts alone. Nothing else moves money on its own.
 3. Pull the processor or partner record for the external id and put it on the case.
 4. If the break is a `balance_break` from the proof, stop here and page the engineer: a cached balance that disagrees with its postings is a code problem, not a provider one.
@@ -15,10 +15,11 @@ Related: REQ-LED-001, REQ-LED-004; flags `payouts.nium`, `wallet.enabled`; ports
 - A journal of a transfer is corrected only once that transfer has ended (`settled`, `failed`, `cancelled` or `reversed`). While it is open the proposal and the last approval answer 409 and post nothing. After the end, any finance user other than the proposer repeats the same approval. When the transfer has a settle or a release over a hold or a reserve, correct the settle or release first; the refusal names it. To put them back in force, start with the hold or reserve. A hold or reserve put back in force for a transfer that has ended keeps the money set aside until another correction returns it. A currency conversion is the exception: once its reserve was returned, by the conversion itself or by a correction, neither the reserve nor the settlement can be put back in force, so check both before approving the correction of a conversion's reserve.
 - After correcting a conversion's settlement, finance MUST correct its reserve next: between the two the member has neither currency.
 - The journals of a load are not corrected while a refund of that load is under way or once it was made; the 409 says which and gives the refund's transfer id. Read that refund by its id:
-  - Under way (`created` or `submitted`): give it a day. The refund of a closing account goes on at the member's next Close.
-  - Still under way after a day: look the refund up in the provider's records by the refund transfer's idempotency key. When the provider shows it as pending, look again the next day. When the provider shows it as paid or refused, or has no such refund, page the on-call engineer with the refund's id and what the provider shows; the engineer brings the refund to its end by that record. Until it has ended, do not correct the load another way: the provider may have paid.
+  - Under way (`created` or `submitted`): give it a day. The worker follows the refund to its end, for a closing account and for a closed member's load.
+  - Still under way after a day: the worker opens a case; work from it, as in "A refund that stays under way" below. Until the refund has ended, do not correct the load another way: the provider may have paid.
   - Ended `failed` or `cancelled`: any finance user other than the proposer repeats the same approval.
   - Made: the load is closed for correction. The money went back to its source, and a correction of the refund's own journals does not open the load again.
+- The refund of a closed member's load that was refused because the load was returned (`load_member_closed_refund_failed`, the refund `failed`) leaves its amount in `suspense`. The load's `:closed` journal can then be corrected.
 - A load that finance corrected is not refunded when the member closes the account, unless the correction was itself corrected.
 - A provider dispute goes through the provider's process with the case id as the reference.
 - A `balance_break`: do not touch the cache in production. The fix is in code; the cache is rebuilt only by RUN-08's restore path (`rebuildBalanceCache` under `club_migrator`, money flags off).
@@ -35,6 +36,22 @@ Related: REQ-LED-001, REQ-LED-004; flags `payouts.nium`, `wallet.enabled`; ports
   - No payment: nothing is owed. The member's repeat of the same request completes the load. An auto-reload rule starts no new load until this one has ended: page the on-call engineer.
 - A payment found after a load failed `NO_CHARGE_FOUND` opens `load_paid_after_failure`; the wallet is not credited. Agree with finance whether it is refunded or credited.
 - Close the case when the load has ended.
+
+## A refund that stays under way (`refund_not_sent`, `refund_unlinked`, `refund_stuck`, T-2014)
+- Meaning: the refund of a closing account's load has not ended. The worker asks about it every hour and goes on after the case is opened or decided. A refund has one case. Its payload holds the refund's id, state, key (`idempotencyKey`), amount and time, the load's id, the party's id, the provider that holds the load, and the code of the last error. The reason says how far it came:
+  - `refund_not_sent`: `created` for 24 hours. The provider was not asked for it.
+  - `refund_unlinked`: `submitted` for 24 hours, counted from the submit, with no reference of the provider. The provider may have made it.
+  - `refund_stuck`: the provider has it and it has not ended 10 days after it was made, or does not know the reference we hold (`lastError` is `UNKNOWN_REFUND`; this one opens 24 hours after it was made).
+- For a closed member's load the case is `load_member_closed_refund_failed` with `REFUND_UNCONFIRMED`, 24 hours after the refund was made, with the refund's state (`refundState`). When the load has a case `load_member_closed` with the stage `after_credit`, the worker does not ask for the refund, because the member may have the money: page the on-call engineer, and decide on the load's case.
+- Read the refund by its id first: it may have ended since. If not, look it up in the provider's records by its key.
+  - Pending there: look again the next day.
+  - Paid, refused or not there, while ours is still under way: page the on-call engineer with the refund's id and what the provider shows. Do not refund the load by hand: the worker may still ask for it.
+  - The provider of the load is no longer the one bound to `funding`: page the on-call engineer, who has it bound again. The worker then ends the refund.
+- Close the case when the refund has ended. After a refund that settled, the account closes by itself when nothing is left in it. An empty account stays open until the member's next Close when:
+  - the refund was made before the member's latest account recovery, also after the recovery hold ended. What counts is when the refund was made, not the latest Close: one that was sent before the recovery and settles after the member's new Close leaves the account open too, and the member closes once more. One that was not sent ends `cancelled` after the hold, with its amount back in the wallet;
+  - a per-diem account of the member is still open, or its money is on the way (case `per_diem_closure_blocked`);
+  - the closing met an outage;
+  - the worker stopped between the settling of the last refund and the closing.
 
 ## An unclear FX conversion (`fx_conversion_unclear`, T-1206)
 - Meaning: the FX vendor was asked to fill a conversion and it is still `submitted`. For `reserve_returned` the case opens at once and the member's reserve is no longer held. For every other reason the vendor was first asked over an hour ago and the reserve stays held until a definite vendor answer. The case itself moves no money: it failed, returned and settled nothing. `reason` says why:

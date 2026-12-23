@@ -7,19 +7,24 @@ import type { ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { createApp } from '@zuz/api/app';
 import { PostgresIdentityRepository } from '@zuz/api/auth/pg-repository';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
-import { loadRegistry, type FeatureFlags } from '@zuz/api/billing/capabilities';
+import { loadRegistry, StaticFlags, type FeatureFlags } from '@zuz/api/billing/capabilities';
 import { decideKyb } from '@zuz/api/test-institution';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
+import { linkRef } from '@zuz/api/ops/external-ref';
 import type { Transfer } from '@zuz/api/transfers/service';
+import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
 import { NoticeGate, type GateNotice } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { createRegistry } from '@zuz/api/registry';
+import { runLoad } from '@zuz/api/wallet/loads';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
+import { LoadNoticesStep } from './wallet/load-notices.ts';
+import { LoadWorkflow } from './wallet/load-workflow.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
-import { fixedClock, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
+import { BillingSimulator, EsimSimulator, fixedClock, FundingError, MemberAccountSimulator, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
 const SRC = new URL('./', import.meta.url);
@@ -158,6 +163,11 @@ describe('buildJobs (T-0022)', () => {
     expect(jobs.filter((j) => j.name.includes('notice')).map((j) => j.name)).toEqual(['notice-release', 'per-diem-notices']);
   });
 
+  it('the load sweep answers the counts of the followed refunds beside its report (T-2014)', () => {
+    expect(results.get('load-sweep')).toMatchObject({ refunds: { read: 0 }, followed: { taken: 0, settled: 0, failed: 0, cancelled: 0, open: 0, cases: 0, outage: false, errors: [] } });
+    expect(results.get('load-sweep')).not.toHaveProperty('followErrors');
+  });
+
   it('the outbox drain answers its own counts beside the webhook deliveries, none of them on the simulator (T-1826)', () => {
     expect(results.get('outbox-publish')).toEqual({ published: 0, failed: 0, delivered: 0, retried: 0, exhausted: 0, unrecorded: 0, deferred: 0 });
   });
@@ -235,6 +245,58 @@ describe('partner-recon (T-0684)', () => {
     expect(await job.run()).toMatchObject({ runDate: '2026-11-12', breaks: 0 });
     expect((await rdb.query(`select 1 from ops.job_run where job = 'IL:partner-recon' and run_date = '2026-11-12'`)).rowCount).toBe(1);
   });
+});
+
+// T-2014 (TST-WAL-005): `load-sweep` runs the loads, then the refunds of loads that stopped part way, then the notices, on the app's own services.
+describe('load-sweep follows the refunds of loads (T-2014)', () => {
+  it('a closure refund that stopped after its create is ended and the account closed, after the loads and before the notices', async () => {
+    const sdb = await createTestDatabase();
+    try {
+      let now = new Date('2026-11-10T09:00:00Z');
+      const { registry, simulators } = createRegistry('sim', fixedClock(now.toISOString()) as AdvanceableClock);
+      const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+      const app = createApp({ db: sdb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, pii, identity: new PostgresIdentityRepository(sdb, pii) });
+      const { loads, closure, transfers, identity } = app.services;
+      const party = uuidv7(now);
+      await identity.createUser({ partyId: party, phone: '+972501250114', status: 'active', roles: [], createdAt: now.toISOString() });
+      const { transfer } = await runLoad(loads, { payerPartyId: party, memberPartyId: party, method: 'card', amount: money(3_000n, 'USD'), paymentMethodId: 'pm_ok' }, 't2014-worker-load', now);
+      const refund = await transfers.create({ idempotencyKey: `closure:${party}:${transfer.id}`, kind: 'refund', fromPartyId: party, amount: money(3_000n, 'USD') }, now);
+
+      const order: string[] = [];
+      const seen = <T extends object>(on: T, method: keyof T & string, name: string): void => {
+        const real = on[method] as (...a: unknown[]) => Promise<unknown>;
+        vi.spyOn(on as Record<string, (...a: unknown[]) => Promise<unknown>>, method).mockImplementation(async function (this: unknown, ...a) {
+          order.push(name);
+          return real.apply(this, a);
+        });
+      };
+      seen(LoadWorkflow.prototype, 'sweep', 'loads');
+      seen(closure, 'follow', 'refunds');
+      seen(LoadNoticesStep.prototype, 'run', 'notices');
+      const sweep = buildJobs({ app, db: sdb, registry, market: 'IL', clock: () => now, runs: pgRunLog(sdb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'load-sweep')!;
+      now = new Date(now.getTime() + 10 * 60_000);
+      // The provider answers nobody: the errors are counted on the job's log line, and only their number is there.
+      const down = vi.spyOn(simulators.simulators.funding, 'refund').mockRejectedValue(new FundingError('PROVIDER_UNAVAILABLE', 'never logged'));
+      const lines: Record<string, unknown>[] = [];
+      const scheduler = new Scheduler([sweep], noLock, (event, fields) => void lines.push({ event, ...fields }));
+      scheduler.start();
+      await vi.waitFor(() => expect(lines).toHaveLength(1), { timeout: 10_000 });
+      await scheduler.stop();
+      expect(lines).toEqual([{ event: 'job_ran', job: 'load-sweep', ms: expect.any(Number) as number, vendorReads: 0, failed: 0, followErrors: 1 }]);
+      down.mockRestore();
+      order.length = 0;
+
+      now = new Date(now.getTime() + 10 * 60_000);
+      expect(await sweep.run()).toMatchObject({ attempted: 0, followed: { taken: 1, settled: 1, errors: [] }, notices: {} });
+      expect(order).toEqual(['loads', 'refunds', 'notices']);
+      expect((await transfers.get(refund.id))!.state).toBe('settled');
+      expect(simulators.simulators.funding.refundCount((await loads.vendorLoadOf(transfer.id))!)).toBe(1);
+      expect((await identity.findUser(party))!.status).toBe('closed');
+    } finally {
+      vi.restoreAllMocks();
+      await sdb.close();
+    }
+  }, 60_000);
 });
 
 // ---- T-1465 (TST-LED-004): the card-authorization sweep runs once per 6-hour bucket across the club ----------------------
@@ -864,5 +926,156 @@ describe('notice-release (T-1852)', () => {
       await ndb.query('alter table notify.away rename to queued_notice');
     }
     expect(events).toEqual(['job_failed']);
+  });
+});
+
+// ---- T-2010 (REQ-NOT-001, TST-NOT-001): the jobs that tell a member read the zone of the phone's country ------------------------
+describe("the notices of the composed app keep the quiet hours of a +1 member's country (T-2010)", () => {
+  const NIGHT = new Date('2026-11-10T10:00:00Z'); // 05:00 in New York, 12:00 in Israel
+  const MORNING = new Date('2026-11-10T12:00:00Z'); // 07:00 in New York
+  const PROVIDER = 't2010-bank';
+  let zdb: TestDatabase;
+  let app: ReturnType<typeof createApp>;
+  let jobs: Job[];
+  let now = NIGHT;
+  const sent: Notification[] = [];
+  const bank = new MemberAccountSimulator(fixedClock(NIGHT.toISOString()) as AdvanceableClock);
+  const run = (name: string) => jobs.find((j) => j.name === name)!.run();
+
+  beforeAll(async () => {
+    zdb = await createTestDatabase();
+    const { registry } = createRegistry('sim', fixedClock(NIGHT.toISOString()) as AdvanceableClock);
+    const port: NotifyPort = { send: async (n) => ({ messageId: `m-${sent.push(n)}`, channel: n.channel, status: 'sent' }), getDelivery: () => Promise.reject(new Error('not used')) };
+    registry.register('notify', 't2010-notify', () => port);
+    registry.bind({ capability: 'notify', market: 'US', provider: 't2010-notify', mode: 'sim' });
+    registry.register('member-account', PROVIDER, () => bank);
+    registry.bind({ capability: 'member-account', market: 'US', provider: PROVIDER, mode: 'sim' });
+    const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true, 'wallet.perDiem': true });
+    app = createApp({ db: zdb, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
+    jobs = buildJobs({ app, db: zdb, registry, market: 'US', clock: () => now, runs: pgRunLog(zdb), catalogue: loadCatalogueConfig() });
+  }, 60_000);
+  afterAll(async () => zdb.close());
+  beforeEach(() => {
+    now = NIGHT;
+    sent.length = 0;
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  let members = 0;
+  async function member() {
+    const [partyId, phone] = [uuidv7(), `+1212555${String(2_010 + ++members)}`];
+    await app.services.identity.createUser({ partyId, phone, status: 'active', roles: [], createdAt: NIGHT.toISOString() });
+    return { partyId, phone };
+  }
+
+  it('the load notices', async () => {
+    const m = await member();
+    await app.services.loads.request(m.partyId, { memberPartyId: m.partyId, amount: { minor: '10000', currency: 'USD' }, method: 'ach', paymentMethodId: 'pm_declined' }, 't2010-load-1', now);
+    now = new Date(NIGHT.getTime() + 60_000);
+    expect(await run('load-sweep')).toMatchObject({ notices: { scanned: 1, deferred: 1, sent: 0 } });
+    expect(sent).toEqual([]);
+    now = MORNING;
+    expect(await run('load-sweep')).toMatchObject({ notices: { scanned: 1, deferred: 0, sent: 1 } });
+    expect(sent).toMatchObject([{ channel: 'sms', to: m.phone, template: 'wallet.load.failed' }]);
+  });
+
+  it('the per-diem notices', async () => {
+    const m = await member();
+    const [institution, enrolment] = [uuidv7(), uuidv7()];
+    await zdb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'US')`, [institution]);
+    await zdb.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [enrolment, institution, m.partyId]);
+    bank.fundHome('h:t2010', money(100_000n, 'USD'));
+    const opened = await bank.openAccount({ subjectId: enrolment, homeRef: 'h:t2010', owner: { firstName: 'Test', lastName: 'Owner', email: 'o@example.test', mobile: '+14155552010' } }, `perdiem-account:${enrolment}`);
+    if (opened.status === 'owner_rejected') throw new Error('unexpected');
+    await linkRef(zdb, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider: PROVIDER, externalId: opened.accountRef });
+    bank.credit(opened.accountRef, money(700n, 'USD'));
+    now = new Date(NIGHT.getTime() + 60_000);
+    expect(await run('per-diem-notices')).toMatchObject({ scanned: 1, deferred: 1, sent: 0 });
+    expect(sent).toEqual([]);
+    now = MORNING;
+    expect(await run('per-diem-notices')).toMatchObject({ scanned: 1, deferred: 0, sent: 1 });
+    expect(sent).toMatchObject([{ channel: 'sms', to: m.phone, template: 'wallet.perdiem.credit' }]);
+  });
+
+  it('the release of a stored text', async () => {
+    const m = await member();
+    await zdb.query(
+      `insert into notify.queued_notice (id, party_id, channel, template, category, data, idempotency_key, release_at, give_up_at, created_at)
+       values ($1, $2, 'sms', 'p2p.recipient_claimable', 'service', '{}', 't2010-stored', $3, $3::timestamptz + interval '48 hours', $3)`,
+      [uuidv7(), m.partyId, now],
+    );
+    expect(await run('notice-release')).toEqual({ sent: 0, dropped: 0, moved: 1, failed: 0 });
+    expect(await run('notice-release')).toEqual({ sent: 0, dropped: 0, moved: 0, failed: 0 });
+    now = MORNING;
+    expect(await run('notice-release')).toEqual({ sent: 1, dropped: 0, moved: 0, failed: 0 });
+    expect(sent.map((n) => n.to)).toEqual([m.phone]);
+  });
+});
+
+// ---- T-1854 (REQ-NOT-001, REQ-ESIM-003): the eSIM and billing jobs of the composed app tell through the gate --------------------
+describe('the eSIM usage and billing jobs tell through the gate (T-1854)', () => {
+  const NIGHT = new Date('2026-11-02T00:00:00Z'); // 02:00 in Israel
+  let gdb: TestDatabase;
+  let app: ReturnType<typeof createApp>;
+  let jobs: Job[];
+  const sent: Notification[] = [];
+  const esim = new EsimSimulator(() => NIGHT);
+  const run = (name: string) => jobs.find((j) => j.name === name)!.run();
+
+  beforeAll(async () => {
+    gdb = await createTestDatabase();
+    const { registry } = createRegistry('sim', fixedClock(NIGHT.toISOString()) as AdvanceableClock);
+    const port: NotifyPort = { send: async (n) => ({ messageId: `m-${sent.push(n)}`, channel: n.channel, status: 'sent' }), getDelivery: () => Promise.reject(new Error('not used')) };
+    const billing = new BillingSimulator();
+    for (const [capability, double, mode] of [['notify', port, 'sim'], ['esim', esim, 'sim'], ['billing', billing, 'sandbox']] as const) {
+      registry.register(capability, `t1854-${capability}`, () => double);
+      registry.bind({ capability, market: 'IL', provider: `t1854-${capability}`, mode });
+    }
+    const flags = new StaticFlags(undefined, { 'billing.stripe': true });
+    app = createApp({ db: gdb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NIGHT, flags });
+    jobs = buildJobs({ app, db: gdb, registry, market: 'IL', clock: () => NIGHT, runs: pgRunLog(gdb), catalogue: loadCatalogueConfig() });
+  }, 60_000);
+  afterAll(async () => gdb.close());
+  beforeEach(() => void (sent.length = 0));
+
+  let devices = 0;
+  /** A member with two devices, and the two tokens. */
+  async function member() {
+    const partyId = uuidv7();
+    const tokens = [1, 2].map(() => `ExponentPushToken[t1854-${++devices}]`);
+    for (const pushToken of tokens) await app.services.identity.upsertDevice({ partyId, deviceId: pushToken.slice(18, -1), firstSeenAt: NIGHT.toISOString(), lastSeenAt: NIGHT.toISOString(), pushToken });
+    return { partyId, tokens };
+  }
+
+  it('low data on an eSIM: a push to each device at 02:00, and none to a member who turned service messages off', async () => {
+    const [told, off] = [await member(), await member()];
+    await new PostgresPreferenceStore(gdb).set(off.partyId, { optOut: ['service'] }, NIGHT);
+    await gdb.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, cost_minor, price_minor, currency, synced_at) values ('esim:t1854', 'esim', 'simulator', 'IL-5GB-30D', 'IL 5 GB', 950, 1199, 'USD', $1)`, [NIGHT]);
+    for (const m of [told, off]) {
+      const { iccid } = await esim.order('IL-5GB-30D', `o-${m.partyId}`);
+      esim.setUsage(iccid, 5_000);
+      const id = uuidv7();
+      await gdb.query(`insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, state, cost_minor, price_minor, list_price_minor, currency, fulfilment, market) values ($1, $2, $3, 'esim:t1854', 'esim', 'simulator', 'fulfilled', 950, 1199, 1199, 'USD', $4, 'IL')`, [id, `k-${id}`, m.partyId, JSON.stringify({ iccid })]);
+    }
+    expect(await run('esim-usage')).toEqual({ polled: 2, lowData: 1, expiring: 0, errors: 0 });
+    expect(sent.map((n) => [n.template, n.to]).sort()).toEqual(told.tokens.map((to) => ['esim.low_data', to]));
+    expect(await run('esim-usage')).toMatchObject({ polled: 2, lowData: 0 });
+    expect(sent).toHaveLength(2);
+  });
+
+  it('a failed membership payment: a push to each device of the funder at 02:00, and none to a funder who turned money messages off', async () => {
+    const [told, off] = [await member(), await member()];
+    await new PostgresPreferenceStore(gdb).set(off.partyId, { optOut: ['money'] }, NIGHT);
+    await app.services.plans.ensurePlan('club', 'Club');
+    await app.services.plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+    for (const m of [told, off]) {
+      const membership = await app.services.memberships.create({ idempotencyKey: `m-${m.partyId}`, memberPartyId: uuidv7(), funderPartyId: m.partyId, funderEmail: 'funder@example.com', planCode: 'club' }, NIGHT);
+      const subscriptionId = (await gdb.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'membership' and entity_id = $1`, [membership.id])).rows[0]!.external_id;
+      const eventId = `evt_t1854_${m.partyId.slice(-12)}`;
+      await app.services.inbound.record({ provider: 'stripe', eventId, signatureOk: true, payload: { event: { eventId, type: 'invoice.payment_failed', subscriptionId, attempt: 1 } }, receivedAt: NIGHT });
+    }
+    for (const applied of [2, 0]) expect(await run('billing-events')).toMatchObject({ active: true, applied, failed: [] });
+    expect(sent.map((n) => [n.template, n.to]).sort()).toEqual(told.tokens.map((to) => ['billing.payment_failed', to]));
   });
 });

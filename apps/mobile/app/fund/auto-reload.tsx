@@ -4,7 +4,7 @@ import { useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { uuidv7, type Currency } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
-import { Badge, Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
+import { Badge, Banner, Button, Card, ListRow, Screen, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useTheme } from '../../src/theme.ts';
@@ -49,10 +49,10 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
   }
 
   const footer = (
-    <View style={{ gap: 8 }}>
+    <>
       <Button label={t('reload.save', locale)} onPress={() => void model.save()} loading={s.busy} disabled={!s.paymentMethodId} testID="reload-save" />
       {s.rule?.enabled ? <Button label={t('reload.turnOff', locale)} variant="secondary" onPress={() => void model.turnOff()} disabled={s.busy} testID="reload-turn-off" /> : null}
-    </View>
+    </>
   );
 
   return (
@@ -60,11 +60,7 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('reload.stepUp', locale)} testID="reload-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="reload-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="reload-notice" /> : null}
-      <Row>
-        {CURRENCIES.map((c) => (
-          <Button key={c} label={t(`fund.purse.${c}`, locale)} variant={c === s.purse ? 'primary' : 'secondary'} onPress={() => void model.setPurse(c)} testID={`reload-purse-${c}`} />
-        ))}
-      </Row>
+      <SegmentedControl plainNames label={t('fund.purse.label', locale)} value={s.purse} onChange={(c) => void model.setPurse(c)} options={CURRENCIES.map((c) => ({ value: c, label: t(`fund.purse.${c}`, locale), testID: `reload-purse-${c}` }))} />
       <Card testID="reload-rule">
         <Row>
           <Badge label={t(s.rule?.enabled ? 'reload.status.on' : 'reload.status.off', locale)} tone={s.rule?.enabled ? 'success' : 'neutral'} testID="reload-status" />
@@ -79,19 +75,15 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
       </Card>
       <Card>
         <Txt variant="caption" tone="secondary">{t('reload.method.label', locale)}</Txt>
-        <Row>
-          {RELOAD_METHODS.map((m) => (
-            <Button key={m} label={t(`fund.method.${m}`, locale)} variant={m === s.method ? 'primary' : 'secondary'} onPress={() => model.setMethod(m)} testID={`reload-method-${m}`} />
-          ))}
-        </Row>
+        <SegmentedControl plainNames label={t('reload.method.label', locale)} value={s.method} onChange={model.setMethod} options={RELOAD_METHODS.map((m) => ({ value: m, label: t(`fund.method.${m}`, locale), testID: `reload-method-${m}` }))} />
         {s.savedMethods.length === 0 && !s.paymentMethodId ? (
           <Banner tone="warning" body={t('reload.method.none', locale)} testID="reload-no-method" />
         ) : (
-          <Row>
+          <View>
             {s.savedMethods.map((pm) => (
-              <Button key={pm.id} label={pm.label} variant={pm.id === s.paymentMethodId ? 'primary' : 'secondary'} onPress={() => model.setPaymentMethod(pm.id)} testID={`reload-pm-${pm.id}`} />
+              <ListRow key={pm.id} title={pm.label} selected={pm.id === s.paymentMethodId} onPress={() => model.setPaymentMethod(pm.id)} testID={`reload-pm-${pm.id}`} />
             ))}
-          </Row>
+          </View>
         )}
       </Card>
     </Screen>

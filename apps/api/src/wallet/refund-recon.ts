@@ -15,6 +15,7 @@ import { openCase } from '../ops/cases.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { CROWDED_PROVIDER } from '../webhooks/crowded.ts';
+import { refundCaseKey } from './load-refunds.ts';
 import { RECON_ATTEMPTS, RECON_BOOK_GRACE_MS, RECON_ERROR_STOP, RECON_MAX_READS, RECON_OUTAGE_AFTER, RECON_READ_GAP_MS, RECON_RUN_BUDGET_MS, RECON_STOP_AT, RECON_WINDOW_MS } from './load-recon.ts';
 
 /** Longer than ACH return processing (a refund to a bank account is an ACH credit), as T-1473's `vendor_stuck`; its own constant so load timing never moves it. */
@@ -109,7 +110,7 @@ export class RefundRecon {
 
     const open: Open = async (reason, transferId, payload, severity = 'high') => {
       try {
-        const opened = await openCase(db, { kind: 'recon_break', dedupeKey: `refund-recon:${market}:${transferId}:${reason}`, severity, payload: { reason, transferId, provider: CROWDED_PROVIDER, day, ...payload }, now });
+        const opened = await openCase(db, { kind: 'recon_break', dedupeKey: refundCaseKey(market, transferId, reason), severity, payload: { reason, transferId, provider: CROWDED_PROVIDER, day, ...payload }, now });
         if (opened) report.breaks[reason] = (report.breaks[reason] ?? 0) + 1;
       } catch {
         report.caseWriteFailed = true;
