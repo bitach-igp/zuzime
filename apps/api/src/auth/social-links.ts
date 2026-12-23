@@ -3,11 +3,12 @@
 // Apple keeps the refresh token that T-0692 must revoke when the account closes. The token is sealed with the PII
 // cipher (AES-256-GCM, the column name as associated data) before it reaches the repository, so no table, log or error
 // holds it in clear. Google refresh tokens are out of scope: a token passed for Google is not kept.
-// A service only: there is no route yet. Adding a sign-in method needs a fresh step-up, and that check belongs to the
-// route card that calls `link`; this service trusts its caller to have made it.
+// Adding a sign-in method needs a fresh step-up, and that check belongs to the routes (social-link-handlers.ts, T-1918);
+// this service trusts its caller to have made it.
 import { DomainError } from '@zuz/domain';
 import type { PiiCipher } from '../crypto/pii.ts';
-import type { FederatedLinkProvider, IdentityRepository } from './repository.ts';
+import type { SqlClient } from '../db.ts';
+import type { FederatedLinkProvider, FlowToken, IdentityRepository } from './repository.ts';
 
 /** The cipher's associated data: a sealed token only opens in this column. */
 export const FEDERATED_TOKEN_COLUMN = 'identity.federated_token.refresh_token_sealed';
@@ -16,6 +17,9 @@ export const FEDERATED_TOKEN_COLUMN = 'identity.federated_token.refresh_token_se
 export const SOCIAL_FLOW_TOKEN_COLUMN = 'identity.social_flow.refresh_token_sealed';
 
 const PROVIDERS: readonly FederatedLinkProvider[] = ['apple', 'google'];
+
+/** One text for both conflicts: which of the two it is would tell about another member. */
+export const linkConflict = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This sign-in method cannot be linked');
 
 export interface SocialLinksDeps {
   identity: IdentityRepository;
@@ -40,9 +44,13 @@ export class SocialLinks {
     return this.d.identity.endSocialLink(partyId, provider);
   }
 
-  /** Removes the member's unfinished link flows. */
-  async dropFlows(partyId: string): Promise<void> {
-    await this.d.identity.dropSocialFlows(partyId);
+  /** Removes the flows `take` names and answers their tokens; `record` runs for each in the same transaction, so none leaves its row unrecorded (T-1918). */
+  async takeFlows(take: (tx: IdentityRepository) => Promise<readonly FlowToken[]>, record: (sql: SqlClient, token: FlowToken) => Promise<void>): Promise<readonly FlowToken[]> {
+    return this.d.identity.withTransaction(async (tx, sql) => {
+      const tokens = await take(tx);
+      if (sql) for (const token of tokens) await record(sql, token);
+      return tokens;
+    });
   }
 
   /** Opens a sealed token read from the link's own row: for a caller that read it and then ended the link (T-1917). */
@@ -59,25 +67,26 @@ export class SocialLinks {
     return this.d.pii.open(sealed, SOCIAL_FLOW_TOKEN_COLUMN);
   }
 
-  /** Links the member to the IdP subject. A second link for the member and provider, or a subject another member holds, is a 409. */
-  async link(partyId: string, provider: FederatedLinkProvider, input: { subject: string; refreshToken?: string }): Promise<void> {
+  /**
+   * Links the member to the IdP subject. A second link for the member and provider, or a subject another member holds, is one and the same
+   * 409. `on` is the repository to write through: a transaction's (T-1918), so the link commits with it; this service's own by default.
+   */
+  async link(partyId: string, provider: FederatedLinkProvider, input: { subject: string; refreshToken?: string }, on: IdentityRepository = this.d.identity): Promise<void> {
     if (!PROVIDERS.includes(provider)) throw new DomainError('VALIDATION_FAILED', 'provider must be apple or google');
     if (typeof input.subject !== 'string' || input.subject.length < 1 || input.subject.length > 255) throw new DomainError('VALIDATION_FAILED', 'subject is required: 1 to 255 characters');
     if (input.refreshToken !== undefined && (typeof input.refreshToken !== 'string' || input.refreshToken.length < 1 || input.refreshToken.length > 4096)) {
       throw new DomainError('VALIDATION_FAILED', 'refreshToken must be 1 to 4096 characters');
     }
-    if (!(await this.d.identity.findUser(partyId))) throw new DomainError('NOT_FOUND', 'No such member');
+    if (!(await on.findUser(partyId))) throw new DomainError('NOT_FOUND', 'No such member');
 
-    const result = await this.d.identity.linkFederated({
+    const result = await on.linkFederated({
       partyId,
       provider,
       subject: input.subject,
       ...(provider === 'apple' && input.refreshToken ? { refreshTokenSealed: this.d.pii.seal(input.refreshToken, FEDERATED_TOKEN_COLUMN) } : {}),
       createdAt: this.d.clock.now().toISOString(),
     });
-    // The messages name the provider only: never the subject or the token.
-    if (result === 'member_already_linked') throw new DomainError('IDEMPOTENCY_CONFLICT', `This member is already linked to ${provider}`);
-    if (result === 'subject_taken') throw new DomainError('IDEMPOTENCY_CONFLICT', `This ${provider} identity is already linked to another member`);
+    if (result !== 'linked') throw linkConflict();
   }
 
   /**
