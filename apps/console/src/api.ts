@@ -135,6 +135,8 @@ export function memberApi(baseUrl: string, accessToken: string, opts: { fetch?: 
     preferences: (signal?: AbortSignal) => c.get('/me/preferences', signal ? { signal } : {}),
     setTheme: (theme: Schemas['Preferences']['theme']) => c.patch('/me/preferences', { body: { theme } }),
     myApplication: () => c.get('/me/institution-application'),
+    /** T-1896: what a staff invite is for, before the person accepts it. */
+    staffInvite: (token: string, signal?: AbortSignal) => c.get('/staff-invites/{token}', { path: { token }, ...(signal ? { signal } : {}) }),
     /** T-1802: the person joins an institution's staff with their own token. */
     acceptStaffInvite: (token: string, signal?: AbortSignal) => c.post('/staff-invites/{token}/accept', { path: { token }, ...(signal ? { signal } : {}) }),
     createApplication: (body: Schemas['InstitutionApplicationRequest'], idempotencyKey: string) => c.post('/institution-applications', { body, idempotencyKey }),
