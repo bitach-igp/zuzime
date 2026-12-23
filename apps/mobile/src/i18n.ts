@@ -960,7 +960,7 @@ const en = {
   'devices.useSignOut': 'To sign out of this device, use "{signOut}" in Settings.',
   'devices.signOut': 'Sign out',
   'devices.signOut.ask': '{name}: sign it out?',
-  'devices.signOut.about': 'Its passkeys are not removed, and can sign in there again. To stop that, remove them too.',
+  'devices.signOut.about': 'Its passkeys stay and can sign in there again. You can remove them above.',
   'devices.done': 'The device was signed out.',
   'devices.error.inUse': 'This is the device you are using, so it was not signed out here.',
   'devices.error.gone': 'That device was already signed out.',
@@ -2483,7 +2483,7 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
   'devices.signOut.ask': '{name}: לנתק את המכשיר?',
   // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
-  'devices.signOut.about': 'מפתחות הגישה שלו לא יוסרו, ואפשר יהיה להיכנס איתם שם שוב. כדי למנוע את זה, הסירו גם אותם.',
+  'devices.signOut.about': 'מפתחות הגישה שלו נשארים, ואפשר להיכנס איתם שם שוב. אפשר להסיר אותם למעלה.',
   // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
   'devices.done': 'המכשיר נותק.',
   // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.

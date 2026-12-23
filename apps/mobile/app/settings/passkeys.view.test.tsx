@@ -89,6 +89,33 @@ for (const locale of ['en', 'he'] as const) {
       expect(screen.getByTestId('screen-passkeys').querySelector('a')).toBeNull();
     });
 
+    // What a row that is not the one in use is called when `stored` is its name.
+    const calledAs = async (stored: string) => {
+      await mount(locale, { passkeys: [phone, { ...laptop, deviceName: stored }], devices: [here, { ...there, name: stored }] });
+      const titles = [text('passkeys-passkey-1').split(say('passkeys.added', { date: day(laptop.createdAt) }))[0], text('passkeys-device-1').split(say('devices.lastSeen', { date: day(there.lastSeenAt) }))[0]];
+      await press('passkeys-remove-1');
+      const asks = [text('passkeys-confirm')];
+      await press('passkeys-sign-out-1');
+      asks.push(text('passkeys-confirm'));
+      cleanup();
+      return { titles, asks };
+    };
+    const hintName = say('passkeys.unnamed', { hint: '\u2066bbb222\u2069' });
+
+    it.each([['the name the server stores when none was sent', 'This device'], ['only invisible characters', '\u200B\u2069 \u202E']])('%s is no name, on a passkey and on a device', async (_what, stored) => {
+      const { titles, asks } = await calledAs(stored);
+      expect(titles).toEqual([hintName, c['devices.unnamed']]);
+      expect(asks[0]).toContain(say('passkeys.remove.ask', { name: hintName }));
+      expect(asks[1]).toContain(say('devices.signOut.ask', { name: c['devices.unnamed'] }));
+    });
+
+    it('a name is one line, without control or direction characters', async () => {
+      const { titles, asks } = await calledAs('\u2069\u202EOld\n\u200Blaptop\u0007');
+      expect(titles).toEqual([own('Old laptop'), own('Old laptop')]);
+      expect(asks[0]).toContain(say('passkeys.remove.ask', { name: own('Old laptop') }));
+      expect(asks[1]).toContain(say('devices.signOut.ask', { name: own('Old laptop') }));
+    });
+
     it('the device in use has no sign-out, and a line points to the one in Settings', async () => {
       await mount(locale);
       expect(gone('passkeys-sign-out-0')).toBeNull();
@@ -213,6 +240,11 @@ describe('Passkeys and devices, the screen itself (T-1746)', () => {
 });
 
 describe('the words of Passkeys and devices (T-1746)', () => {
+  it('what a sign-out says of the passkeys is a fact about them, not a way to keep the device out', () => {
+    expect(COPY.en['devices.signOut.about']).toBe('Its passkeys stay and can sign in there again. You can remove them above.');
+    expect(COPY.he['devices.signOut.about']).toBe('מפתחות הגישה שלו נשארים, ואפשר להיכנס איתם שם שוב. אפשר להסיר אותם למעלה.');
+  });
+
   it('no line says a device was "last used", and the unknown end claims neither', () => {
     expect(COPY.en['devices.lastSeen']).toMatch(/sign-in.*passkey/i);
     expect(COPY.en['devices.lastSeen']).not.toMatch(/used|active/i);

@@ -1,5 +1,5 @@
 // Settings, "Passkeys and devices" (T-1746, REQ-AUTH-006, REQ-AUTH-007): the member's passkeys, then the devices signed in, each with the
-// one action it has. The question opens under its own row and says what ends and what stays. A name is the member's own text, shown as written.
+// one action it has. The question opens under its own row and says what ends and what stays. A name is the member's own text, never a link.
 import { useEffect, useMemo, type ReactElement } from 'react';
 import { View } from 'react-native';
 import { useApi, type MemberDevice, type MemberPasskey } from '../../src/api.ts';
@@ -8,6 +8,7 @@ import { intlLocale, t, useLocale, type CopyKey, type Locale } from '../../src/i
 import { useStore } from '../../src/model.ts';
 import { useSession } from '../../src/session.ts';
 import { useTheme } from '../../src/theme.ts';
+import { memberName } from '../(tabs)/home.model.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { canRemovePasskey, createPasskeysModel, passkeyKey, type PasskeysModel, type Section, type Target } from './passkeys.model.ts';
 
@@ -21,10 +22,12 @@ export default function PasskeysScreen() {
 
 const day = (iso: string, locale: Locale): string => new Date(iso).toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'short', year: 'numeric' });
 
-/** Its own run, so a name in the other writing direction keeps its order. */
-const asWritten = (name: string): string => `\u2068${name}\u2069`;
-const passkeyName = (p: MemberPasskey, locale: Locale): string => (p.deviceName?.trim() ? asWritten(p.deviceName) : t('passkeys.unnamed', locale, { hint: `\u2066${p.credentialIdHint}\u2069` }));
-const deviceName = (d: MemberDevice, locale: Locale): string => (d.name?.trim() ? asWritten(d.name) : t(d.current ? 'passkeys.thisDevice' : 'devices.unnamed', locale));
+/** What the server stores for a registration that sends no `deviceName`, as a browser's: on a list of devices it names none of them. */
+const STORED_WITHOUT_A_NAME = 'This device';
+/** The name a member gave, drawn as every member's name is; undefined when there is none. */
+const givenName = (name: string | undefined): string | undefined => (name === undefined || name === STORED_WITHOUT_A_NAME ? undefined : memberName({ counterparty: name }));
+const passkeyName = (p: MemberPasskey, locale: Locale): string => givenName(p.deviceName) ?? t('passkeys.unnamed', locale, { hint: `\u2066${p.credentialIdHint}\u2069` });
+const deviceName = (d: MemberDevice, locale: Locale): string => givenName(d.name) ?? t(d.current ? 'passkeys.thisDevice' : 'devices.unnamed', locale);
 
 /** What a row's action is called, what it asks, and what it does. */
 interface Action {
