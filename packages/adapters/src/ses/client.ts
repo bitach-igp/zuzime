@@ -2,6 +2,7 @@
 // default credential chain (the task IAM role in AWS; no keys, no secrets, nothing in config).
 // Everything vendor-shaped stays in this file; the adapter sees only `SesClientLike`.
 import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2';
+import { awsTimeout, SEND_TIMEOUT_MS, withinLimit } from '../time-limit.ts';
 
 interface SesContent {
   Data: string;
@@ -23,13 +24,14 @@ export interface SesClientLike {
 
 /** The part of `SESv2Client` that `wrapSesV2` needs. */
 export interface SesV2Sender {
-  send(command: SendEmailCommand): Promise<{ MessageId?: string | undefined }>;
+  send(command: SendEmailCommand, options: { abortSignal: AbortSignal }): Promise<{ MessageId?: string | undefined }>;
 }
 
-export function wrapSesV2(sdk: SesV2Sender): SesClientLike {
+/** A send that has no answer after `timeoutMs` throws an error named `timeout`; the message may have been taken. */
+export function wrapSesV2(sdk: SesV2Sender, timeoutMs: number = SEND_TIMEOUT_MS): SesClientLike {
   return {
     async sendEmail(input) {
-      const res = await sdk.send(new SendEmailCommand(input));
+      const res = await withinLimit(timeoutMs, (abortSignal) => sdk.send(new SendEmailCommand(input), { abortSignal }), awsTimeout);
       if (!res.MessageId) throw new Error('SES accepted the message but returned no MessageId');
       return { messageId: res.MessageId };
     },
@@ -42,6 +44,6 @@ export function sesV2Client(opts: { region: string }): SESv2Client {
 }
 
 /** Builds the client without a network call; credentials are resolved lazily by the default chain. */
-export function createSesClient(opts: { region: string }): SesClientLike {
-  return wrapSesV2(sesV2Client(opts));
+export function createSesClient(opts: { region: string; timeoutMs?: number }): SesClientLike {
+  return wrapSesV2(sesV2Client(opts), opts.timeoutMs);
 }
