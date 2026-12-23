@@ -1356,4 +1356,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2021](T-2021.md) | CRD | Two runs that record one virtual card at once answer the same row (after T-1777; reviewer-money) | REQ-CRD-001 | phase 1 · BUILT 2026-12-23 (#1436). |
 | [T-1972](T-1972.md) | UX | eSIM usage and credit wording, Hebrew units and two card paths: what is shown, and where Back leads (after T-1950; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-CRD-001, REQ-CRD-005, REQ-UX-001 | phase 1 · CODED 2026-12-23 (#1443); the review is owed. |
 | [T-2022](T-2022.md) | OPS | The worker's app seals, opens and indexes personal data under the configured keys (after T-0022, T-0024; reviewer-money) | — | phase 1 · BUILT 2026-12-23 (#1438). |
-| [T-1976](T-1976.md) | CRD | A funder's card change is admitted and answered as the funder's read is (after T-1973; reviewer-money) | REQ-CRD-005 | phase 1 · CODED 2026-12-23; the review is owed. |
+| [T-1976](T-1976.md) | CRD | A funder's card change is admitted and answered as the funder's read is (after T-1973; reviewer-money) | REQ-CRD-005 | phase 1 · CODED 2026-12-23 (#1453); the review is owed. |
