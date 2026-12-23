@@ -64,6 +64,17 @@ describe('ProfileView', () => {
     expect(router.current()).toBe('/');
   });
 
+  it('the chosen category has the check icon, said as selected, and no tick character (T-1949)', async () => {
+    mount('en');
+    await act(async () => undefined);
+    const checks = (id: string) => screen.getByTestId(id).querySelectorAll('img[src$="check.png"]').length;
+    expect(checks('profile-category-rabbi')).toBe(0);
+    fireEvent.click(screen.getByTestId('profile-category-rabbi'));
+    expect([checks('profile-category-rabbi'), checks('profile-category-other')]).toEqual([1, 0]);
+    expect(screen.getByTestId('screen-profile-onboarding').textContent).not.toContain('✓');
+    expect(screen.getByRole('heading', { name: COPY.en['profile.category.label'] })).toBeTruthy();
+  });
+
   it('renders Hebrew copy', async () => {
     mount('he');
     await act(async () => undefined);

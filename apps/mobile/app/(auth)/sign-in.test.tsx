@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import type * as ReactNative from 'react-native';
+import { mobileTheme } from '@zuz/tokens';
 import { AuthenticatorProvider, fakeAuthenticator } from '../../src/passkeys.ts';
 import { RouterProvider, memoryRouter } from '../../src/navigation.ts';
 import { SessionProvider, memorySession } from '../../src/session.ts';
@@ -242,5 +243,45 @@ describe('the Apple and Google buttons (T-1919, TST-AUTH-004)', () => {
     expect(screen.queryByTestId('recovery-hold')).toBeNull();
     await act(async () => void fireEvent.click(button('apple')));
     expect(screen.getByTestId('recovery-hold')).toBeTruthy();
+  });
+});
+
+describe('the code step in the new look (T-1949, TST-UX-001)', () => {
+  it('draws the code boxes on the surface colour in dark, and Continue is in the footer, outside what scrolls', async () => {
+    cleanup();
+    phone.scheme = 'dark';
+    try {
+      const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter(), now: () => new Date(), locale: 'en' });
+      render(<SignInView model={model} />);
+      await act(async () => model.startSignUp());
+      await act(async () => model.setPhone('+972501234567'));
+      await act(async () => model.sendCode());
+      const box = (screen.getByTestId('otp').previousElementSibling as HTMLElement).children[1]!;
+      const hex = mobileTheme.dark.color.bg.surface;
+      expect(getComputedStyle(box).backgroundColor).toBe(`rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`);
+      const scroll = screen.getByTestId('screen-header').parentElement!.parentElement!.parentElement!;
+      expect(getComputedStyle(scroll).overflowY).toBe('auto');
+      expect(scroll.contains(screen.getByTestId('otp'))).toBe(true);
+      expect(scroll.contains(screen.getByTestId('verify-submit'))).toBe(false);
+    } finally {
+      phone.scheme = 'light';
+    }
+  });
+});
+
+describe('phone numbers in Hebrew (T-1949)', () => {
+  it('keeps the number on the code step and the example on sign-up left to right', async () => {
+    cleanup();
+    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter(), now: () => new Date(), locale: 'he' });
+    const view = render(
+      <LocaleProvider value="he">
+        <SignInView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => model.startSignUp());
+    expect(view.container.textContent).toContain('\u200E+972 50 123 4567');
+    await act(async () => model.setPhone('+972501234567'));
+    await act(async () => model.sendCode());
+    expect(view.container.textContent).toContain('\u2066+972501234567\u2069');
   });
 });
