@@ -1,9 +1,10 @@
 // M04 invite accept: institution, roster name and programme, accept. Edge states: expired, already accepted.
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { useHeld } from '../../src/components/Screen.tsx';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
+import { useDeclineLink } from '../../src/held-link.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
@@ -26,8 +27,20 @@ export function InviteView({ model }: { model: InviteModel }) {
   useEffect(() => void model.load(), [model]);
   // T-1949: this screen has no header back or tab bar, so a state with no control that leads away offers "Not now". It writes
   // nothing, and waits while an acceptance is out.
+  const decline = useDeclineLink();
+  // Gone by any route, a late answer moves nobody.
+  const shown = useRef(model);
+  shown.current = model;
+  useEffect(() => () => shown.current.leave(), []);
   const stays = s.mode !== 'expired' && s.mode !== 'accepted';
-  const leave = useFlowEnd({ ...(stays ? { href: FLOW_HOME } : {}), blocked: s.busy });
+  const leave = useFlowEnd({
+    ...(stays ? { href: FLOW_HOME } : {}),
+    blocked: s.busy,
+    onEnd: () => {
+      model.leave();
+      decline();
+    },
+  });
   const held = useHeld(s.busy);
   const notNow = <Button label={t('common.notNow', locale)} variant="tertiary" onPress={leave} disabled={held} testID="invite-leave" />;
 

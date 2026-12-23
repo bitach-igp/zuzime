@@ -305,6 +305,30 @@ describe('TST-UX-001 Toggle', () => {
   });
 });
 
+describe('TST-UX-001 the switch takes its colours from the tokens (T-1949)', () => {
+  const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+  it.each(['light', 'dark'] as const)('%s: track and knob, on, off and disabled', (mode) => {
+    const th = mobileTheme[mode];
+    show(
+      <>
+        <Toggle label="a" value onChange={nothing} testID="on" />
+        <Toggle label="b" value={false} onChange={nothing} testID="off" />
+        <Toggle label="c" value disabled onChange={nothing} testID="on-disabled" />
+        <Toggle label="d" value={false} disabled onChange={nothing} testID="off-disabled" />
+      </>,
+      mode,
+    );
+    // react-native-web draws a switch as its track, its knob and the input.
+    const colours = (id: string) => {
+      const [track, knob] = Array.from(screen.getByTestId(id).querySelector('input')!.parentElement!.children);
+      return [css(track!).backgroundColor, css(knob!).backgroundColor];
+    };
+    const on = [rgb(th.color.action.primary), rgb(th.color.text.onAction)];
+    const off = [rgb(th.color.border.strong), rgb(th.color.bg.surface)];
+    expect(['on', 'off', 'on-disabled', 'off-disabled'].map(colours)).toEqual([on, off, on, off]);
+  });
+});
+
 describe('TST-UX-001 Hebrew order', () => {
   it.each([
     ['en', 'ltr'],

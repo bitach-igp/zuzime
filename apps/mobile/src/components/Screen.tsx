@@ -8,6 +8,7 @@ import { useInsets } from '../insets';
 import { useBack } from '../navigation.ts';
 import { useTheme } from '../theme.ts';
 import { Icon } from './Icon.tsx';
+import type { IconName } from './icons.generated.ts';
 import { ListRow } from './ListRow.tsx';
 import { scaledLineHeight, Txt } from './Txt.tsx';
 
@@ -164,11 +165,14 @@ export function Card({ children, testID }: { children: ReactNode; testID?: strin
   );
 }
 
-export function EmptyState({ title, body, action }: { title: string; body: string; action?: ReactNode }) {
+/** An icon in a tinted circle (the screen's own, or a sheet of paper), then what is empty and what to do (T-1949). */
+export function EmptyState({ title, body, action, icon = 'file-text' }: { title: string; body: string; action?: ReactNode; icon?: IconName }) {
   const th = useTheme();
   return (
     <View style={{ alignItems: 'center', gap: th.space[3], paddingVertical: th.space[8] }} accessibilityRole="summary">
-      <View accessibilityElementsHidden style={{ width: 120, height: 120, borderRadius: th.radius.full, backgroundColor: th.color.tint.blue.fill }} />
+      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden style={{ width: 120, height: 120, borderRadius: th.radius.full, backgroundColor: th.color.tint.blue.fill, alignItems: 'center', justifyContent: 'center' }}>
+        <Icon name={icon} size="lg" color={th.color.tint.blue.ink} />
+      </View>
       <Txt variant="title2" style={{ textAlign: 'center' }}>
         {title}
       </Txt>

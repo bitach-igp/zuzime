@@ -1,11 +1,12 @@
 // The `link?token=` screen (T-1373): who the link is from, in one sentence that also says accepting shows no money, and Accept.
 // Read signed in; a signed-out person signs in or up first and comes back here. No amount, account or card is ever shown.
 import { uuidv7 } from '@zuz/domain';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { useHeld } from '../../src/components/Screen.tsx';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
+import { useDeclineLink } from '../../src/held-link.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
@@ -29,8 +30,20 @@ export function LinkView({ model }: { model: LinkModel }) {
   const title = t('link.title', locale);
   // T-1949: this screen has no header back or tab bar, so a state with no control that leads away offers "Not now". It writes
   // nothing, and waits while an acceptance is out.
+  const decline = useDeclineLink();
+  // Gone by any route, a late answer moves nobody.
+  const shown = useRef(model);
+  shown.current = model;
+  useEffect(() => () => shown.current.leave(), []);
   const stays = s.mode === 'loading' || s.mode === 'signin' || s.mode === 'verify' || s.mode === 'error' || s.mode === 'open';
-  const leave = useFlowEnd({ ...(stays ? { href: FLOW_HOME } : {}), blocked: s.busy });
+  const leave = useFlowEnd({
+    ...(stays ? { href: FLOW_HOME } : {}),
+    blocked: s.busy,
+    onEnd: () => {
+      model.leave();
+      decline();
+    },
+  });
   const held = useHeld(s.busy);
   const notNow = <Button label={t('common.notNow', locale)} variant="tertiary" onPress={leave} disabled={held} testID="link-leave" />;
 
@@ -44,7 +57,7 @@ export function LinkView({ model }: { model: LinkModel }) {
   if (s.mode === 'signin') {
     return (
       <Screen title={title} testID="screen-link-signin" footer={notNow}>
-        <EmptyState title={title} body={t('invite.signIn', locale)} action={<Button label={t('invite.signIn', locale)} onPress={model.signIn} testID="link-signin" />} />
+        <EmptyState icon="lock" title={title} body={t('invite.signIn', locale)} action={<Button label={t('invite.signIn', locale)} onPress={model.signIn} testID="link-signin" />} />
       </Screen>
     );
   }

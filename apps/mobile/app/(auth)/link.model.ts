@@ -36,6 +36,8 @@ export interface LinkModel {
   store: Store<LinkState>;
   load(): Promise<void>;
   accept(): Promise<void>;
+  /** The member has left the screen (T-1949): an answer still out may settle, and takes them nowhere. */
+  leave(): void;
   signIn(): void;
   verify(): void;
   /** Back from identity verification (the screen offers it as Try again): reads the link again with the same token. */
@@ -62,9 +64,16 @@ export function createLinkModel(deps: LinkDeps): LinkModel {
     }
   };
 
+  let left = false;
   return {
     store,
-    load,
+    leave() {
+      left = true;
+    },
+    load() {
+      left = false;
+      return load();
+    },
 
     async accept() {
       const s = store.get();
@@ -74,7 +83,7 @@ export function createLinkModel(deps: LinkDeps): LinkModel {
       try {
         await deps.api.accept(token, key);
         store.patch({ mode: 'done', busy: false });
-        deps.router.replace('/settings/funding-links');
+        if (!left) deps.router.replace('/settings/funding-links');
       } catch (e) {
         store.patch({ busy: false });
         if (errorIs(e, { code: 'FEATURE_OFF' })) return store.patch({ mode: 'off' });

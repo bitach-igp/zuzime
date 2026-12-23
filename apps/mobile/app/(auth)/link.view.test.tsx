@@ -177,6 +177,43 @@ describe.each(['en', 'he'] as const)('invitations have a way out that changes no
   });
 });
 
+describe('an answer that comes after "Not now" (T-1949)', () => {
+  const token = 'tok-1234567890abcdef';
+  it.each((['invite', 'join', 'link'] as const).flatMap((name) => [{ name, by: 'Not now' }, { name, by: 'the screen going away' }]))('$name, left by $by: moves nobody', async ({ name, by }) => {
+    vi.useFakeTimers();
+    try {
+      let answer!: () => void;
+      const accept = () => new Promise<never>((done) => (answer = () => done({} as never)));
+      const router = memoryRouter('/(tabs)/home');
+      router.push(`/(auth)/${name}`);
+      const signedIn = () => true;
+      const view =
+        name === 'invite' ? (
+          <InviteView model={createInviteModel({ api: { preview: async () => ({ status: 'open', institutionName: 'Y', memberName: 'D' }), accept } as unknown as InvitesApi, router, token, signedIn })} />
+        ) : name === 'join' ? (
+          <JoinView model={createJoinModel({ api: { joinPreview: async () => ({ status: 'open', funderName: 'B', planName: 'P', price: { minor: '100', currency: 'USD' }, termMonths: 12 }), joinAccept: accept } as unknown as FunderApi, router, token, signedIn })} />
+        ) : (
+          <LinkView model={createLinkModel({ api: { preview: async () => from({ funderName: 'Ben' }), accept } as unknown as FundingLinkApi, router, token, signedIn, newKey: () => 'key-0123456789' })} />
+        );
+      const page = render(
+        <LocaleProvider value="en">
+          <RouterProvider value={router}>{view}</RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      await act(async () => void fireEvent.click(screen.getByTestId(`${name}-accept`)));
+      await act(async () => void vi.advanceTimersByTime(30_000));
+      if (by === 'Not now') await act(async () => void fireEvent.click(screen.getByTestId(`${name}-leave`)));
+      else page.unmount();
+      const before = [...router.history];
+      await act(async () => answer());
+      expect(router.history).toEqual(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('a link that needs verification or is off (T-1949)', () => {
   it('the verify state offers "Not now" as well', async () => {
     const { router } = mount('en', from({ kind: 'from_institution', institutionName: 'Yeshiva', memberName: 'Dana E.', needsVerification: true }));
