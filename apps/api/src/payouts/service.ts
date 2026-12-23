@@ -28,6 +28,7 @@ import type { WebhookVerifier } from '../webhooks/verify.ts';
 import { checkPayee, type PayeeCheck } from './iban.ts';
 import type { KybGate } from '../institutions/kyb-gate.ts';
 import type { PayoutAccounts } from '../institutions/payout-account.ts';
+import { noticeAmount } from '../notify/amount.ts';
 import { memberLanguage } from '../notify/language.ts';
 
 export const PAYOUT_FLAG = 'payouts.nium';
@@ -649,7 +650,8 @@ export class PayoutService implements PayoutActivities {
     if (posted) reversalJournalId = (await this.d.ledger.reverse(posted, `${settleKey(transfer.idempotencyKey)}:reversal`)).id;
     await this.unreserve(transfer);
     const t = await this.d.transfers.apply(transfer.id, 'fail', now, { failureCode: code, reason, ...(reversalJournalId ? { reversalJournalId } : {}) });
-    await this.tellPayer(t, FAILED_TEMPLATE, `${t.idempotencyKey}:failed`, code);
+    // The payout has ended and its money is back: a notice that fails does not turn that into an error.
+    await this.tellPayer(t, FAILED_TEMPLATE, `${t.idempotencyKey}:failed`, code).catch(() => undefined);
     return t;
   }
 
@@ -963,7 +965,7 @@ export class PayoutService implements PayoutActivities {
     const locale = await memberLanguage(this.d.db, t.fromPartyId!);
     for (const d of devices) {
       if (!d.pushToken) continue;
-      await this.d.notify.send({ channel: 'push', to: d.pushToken, template, locale, data: { amount: t.amount.minor.toString(), currency: t.amount.currency, ...(reason ? { reason } : {}), transferId: t.id }, category: 'money' }, `${key}:${d.deviceId}`);
+      await this.d.notify.send({ channel: 'push', to: d.pushToken, template, locale, data: { amount: noticeAmount(t.amount, locale), ...(reason ? { reason } : {}), transferId: t.id }, category: 'money' }, `${key}:${d.deviceId}`);
     }
   }
 }

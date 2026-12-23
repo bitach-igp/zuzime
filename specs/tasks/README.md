@@ -1229,7 +1229,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1845](T-1845.md) | NOT | Money and service notices to a member go out in that member's language (after T-1842; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1325). |
 | [T-1846](T-1846.md) | NOT | Per-diem, card and security notices go out in the member's language (after T-1845; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1344). |
 | [T-1847](T-1847.md) | NOT | Invites to people without an account pick a language by one rule (after T-1845; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1352). |
-| [T-1848](T-1848.md) | NOT | Every amount in a notice is formatted once, by one helper, in the notice's language (after T-1845, T-1846; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1848](T-1848.md) | NOT | Every amount in a notice is formatted once, by one helper, in the notice's language (after T-1845, T-1846; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1360). |
 | [T-1849](T-1849.md) | NOT | The words of every SMS and push notice, in English and Hebrew, in one checked file (after T-1847, T-1848, T-1627; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1850](T-1850.md) | NOT | Email copy in the same file, and a tool that writes the template maps from it (after T-1849; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1851](T-1851.md) | NOT | A stored queue for notices in quiet hours, behind one gate that applies a member's preferences (after T-1842, T-1848, T-1910; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
@@ -1286,6 +1286,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1925](T-1925.md) | PAY | Account closure waits while a payout of the member has no final state (after T-1907; reviewer-money) | REQ-WAL-005, REQ-PO-002 | fix · SLICED 2026-12-22 |
 | [T-1926](T-1926.md) | PAY | The worker starts a per-diem send whose caller went away, records the end, and runs the release (after T-1736, T-1323; reviewer-money) | REQ-PAY-003, REQ-PAY-012, REQ-AUTH-003 | later · SLICED 2026-12-22. |
 | [T-1932](T-1932.md) | INS | Removing an institution's staff member and changing a role are whole (after T-0924, T-1199; reviewer-money) | REQ-INS-020, REQ-ADM-004 | fix · BUILT 2026-12-22 (#1340). |
+| [T-1990](T-1990.md) | ADM | A flag change, a KYB decision and each proposal are one transaction with what they write (after T-1894; reviewer-money) | REQ-ADM-001, REQ-ADM-002, REQ-INS-008 | fix · BUILT 2026-12-22 (#1357). |
 | [T-1933](T-1933.md) | APP | The Send button can pay from the member's per-diem: a source on the amount step, and the bank's answer on the confirm sheet (after T-1937, T-1948; reviewer-money) | REQ-PAY-001, REQ-PAY-003, REQ-PAY-005, REQ-PAY-006 | later · READY 2026-12-23 (build-ready). |
 | [T-1934](T-1934.md) | INS | Every path of a provider webhook takes the provider allow-list (after T-1928; reviewer-money) | REQ-INS-025 | fix · CODED 2026-12-23; the review is owed. Was: SLICED 2026-12-23. |
 | [T-1935](T-1935.md) | FIX | The code field has focus, keeps the order typed, and the sign-in steps start in their first field | — | phase 1 |

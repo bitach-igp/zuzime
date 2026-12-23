@@ -3,7 +3,7 @@
 // T-0932: a version finance proposes waits `proposed` until a second finance member approves it
 // (plan-catalogue.ts); only an `active` version is offered to a new member.
 import { DomainError, type Currency, type Money } from '@zuz/domain';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 
 export type EntitlementPeriod = 'month' | 'term' | 'none';
 
@@ -53,16 +53,21 @@ export class PlanService {
     this.db = db;
   }
 
-  async ensurePlan(code: string, name: string): Promise<void> {
-    await this.db.query('insert into billing.plan (code, name) values ($1, $2) on conflict (code) do nothing', [code, name]);
+  /** With `db` a caller's transaction (T-1990), the plan commits or rolls back with it. */
+  async ensurePlan(code: string, name: string, db: SqlClient = this.db): Promise<void> {
+    await db.query('insert into billing.plan (code, name) values ($1, $2) on conflict (code) do nothing', [code, name]);
   }
 
-  /** Appends the next version. Never updates an existing one. */
-  async createVersion(input: { planCode: string; price: Money; termMonths: number; entitlements: EntitlementTemplates; fxMarkupBps?: bigint; effectiveFrom: Date; proposal?: Proposal }): Promise<PlanVersion> {
+  /**
+   * Appends the next version. Never updates an existing one. Writers of one plan take turns on its first version, held to the end of
+   * the transaction (proposals of a new plan on the insert of the plan itself), so each reads the number the one before committed.
+   */
+  async createVersion(input: { planCode: string; price: Money; termMonths: number; entitlements: EntitlementTemplates; fxMarkupBps?: bigint; effectiveFrom: Date; proposal?: Proposal }, db: Database = this.db): Promise<PlanVersion> {
     for (const [key, t] of Object.entries(input.entitlements)) {
       if (!/^\d+$/.test(t.limit)) throw new DomainError('VALIDATION_FAILED', `Entitlement ${key} limit must be an integer string`);
     }
-    return this.db.transaction(async (tx) => {
+    return db.transaction(async (tx) => {
+      await tx.query('select 1 from billing.plan_version where plan_code = $1 order by version limit 1 for no key update', [input.planCode]);
       const last = await tx.query<{ v: number | null }>('select max(version) as v from billing.plan_version where plan_code = $1', [input.planCode]);
       const version = (last.rows[0]?.v ?? 0) + 1;
       await tx.query(
