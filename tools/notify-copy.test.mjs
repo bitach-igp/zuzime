@@ -3,7 +3,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadApiConfig, loadWorkerConfig, STAFF_MAIL_TEMPLATES } from '../apps/api/src/config.ts';
@@ -137,4 +139,18 @@ test('--list prints template, channel and byte size', () => {
     ...STAFF_MAIL_TEMPLATES.map((name) => [name, 'email', String(Buffer.byteLength(JSON.stringify(staff[name])))]),
   ];
   assert.deepEqual(rows.sort(), expected.sort());
+});
+
+test('the tool started through a linked path prints the same map', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'notify-copy-'));
+  try {
+    const link = join(dir, 'link.mjs');
+    symlinkSync(TOOL, link);
+    const { stdout, status } = spawnSync(process.execPath, [link, '--target', 'ses'], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+    assert.equal(status, 0);
+    assert.equal(stdout, tool('--target', 'ses').stdout);
+    assert.notEqual(stdout, '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -7,7 +7,7 @@
 // draft, go to standard error. Exit codes: 0 printed; 1 the map is over the bytes the configuration takes, or a file cannot be read; 2 a wrong call.
 // The SES map also has the staff mails, read from docs/setup/notify-aws.md. It reads those two files and no environment value, writes no file and
 // calls no service.
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { loadNoticeCopy } from '../apps/api/src/notify/copy.ts';
 
@@ -56,7 +56,7 @@ export function run(args, copy, doc) {
   return { code: 0, out: JSON.stringify(map), err: `${draft}${size}\n` };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const { code, out, err } = run(process.argv.slice(2), loadNoticeCopy(), readFileSync(DOC, 'utf8'));
     process.stderr.write(err);

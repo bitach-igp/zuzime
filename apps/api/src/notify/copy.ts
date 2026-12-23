@@ -9,7 +9,7 @@
 //
 // An email's `html` is a fragment. The SES adapter puts it in a document and escapes each value for HTML, so a value may stand in text or as the
 // whole of a quoted `href`, and nowhere else; an `href` takes only `inviteUrl`, which the service builds. `<bdi>`, `dir="auto"` and `dir="ltr"` keep a
-// name, a member's own words and an id in their own direction. `staffMails` names the mails to the staff mailbox: their words are in
+// name, a member's own words and an id in their own direction. `staffMails` names the `zuz_staff.*` mails, whose words are in
 // docs/setup/notify-aws.md ("Zuz staff mails").
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
