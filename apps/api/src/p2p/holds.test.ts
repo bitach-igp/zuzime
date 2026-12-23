@@ -2,7 +2,7 @@
 // pair at ₪600 lands in pending_hold with holdReleasesAt +2 h and the money reserved; a cancel reverses
 // the hold once; the release settles an expired hold once; a second send to the same pair does not hold;
 // ₪500 exactly, or a pair that already settled, goes straight through.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { BillingSimulator, KycSimulator, NotifySimulator, fixedClock } from '@zuz/ports';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
@@ -234,5 +234,153 @@ describe('one outcome per request: the held send (T-1885, REQ-PAY-003, REQ-PAY-0
     await credit(b, 70_000n);
     await expect(send.hold((await transfers.byKey(k))!, k, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(await journals(holdKey(k))).toBe(0);
+  });
+});
+
+describe('a held send ends once: released or cancelled (T-1994, REQ-PAY-003, REQ-LED-001)', () => {
+  let n = 500;
+  const HELD = 60_000n;
+  const LATER = new Date(NOW.getTime() + HOLD_MS);
+  const returnKey = (key: string) => `${holdKey(key)}:reversal`;
+  const CONFLICT = { code: 'IDEMPOTENCY_CONFLICT' };
+  /** A held send of the whole wallet. */
+  async function held() {
+    const [a, b] = [await member(`+972502000${n++}`), await member(`+972502000${n++}`)];
+    await credit(a, HELD);
+    const key = `one-end-${a}`;
+    const resume = (svc: P2pSendService = send) => runSend(svc, { fromPartyId: a, toPartyId: b, amount: money(HELD, 'ILS') }, key, LATER);
+    const { transfer } = await runSend(send, { fromPartyId: a, toPartyId: b, amount: money(HELD, 'ILS') }, key, NOW);
+    expect(transfer.state).toBe('pending_hold');
+    return { a, b, key, id: transfer.id, transfer, resume };
+  }
+  type Held = Awaited<ReturnType<typeof held>>;
+  const journalId = async (key: string) => (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key])).rows[0]?.id;
+  const statesOf = async (h: Held) => (await transfers.history(h.id)).map((e) => e.to);
+  /** The recipient has the money, once; the row carries the release. */
+  async function expectReleased(h: Held) {
+    expect(await transfers.get(h.id)).toMatchObject({ state: 'settled', journalId: await journalId(releaseKey(h.key)) });
+    expect((await transfers.get(h.id))!.reversalJournalId).toBeUndefined();
+    expect([await journals(releaseKey(h.key)), await journals(returnKey(h.key))]).toEqual([1, 0]);
+    expect(await purse(h.a)).toEqual({ available: 0n, holds: 0n });
+    expect(await purse(h.b)).toEqual({ available: HELD, holds: 0n });
+    expect(await statesOf(h)).toEqual(['created', 'submitted', 'pending_hold', 'pending', 'settled']);
+    expect(told(h.id)).toBe(1);
+  }
+  /** The sender has the money back, once; the row carries the hold and the journal that returned it. */
+  async function expectCancelled(h: Held) {
+    expect(await transfers.get(h.id)).toMatchObject({ state: 'cancelled', journalId: await journalId(holdKey(h.key)), reversalJournalId: await journalId(returnKey(h.key)) });
+    expect([await journals(releaseKey(h.key)), await journals(returnKey(h.key))]).toEqual([0, 1]);
+    expect(await purse(h.a)).toEqual({ available: HELD, holds: 0n });
+    expect(await purse(h.b)).toEqual({ available: 0n, holds: 0n });
+    expect(await statesOf(h)).toEqual(['created', 'submitted', 'pending_hold', 'cancelled']);
+    expect(told(h.id)).toBe(0);
+  }
+  /** `during` runs once, right before the first call of `event` is applied. */
+  function beforeApply(event: string, during: () => Promise<unknown>) {
+    const real = transfers.apply.bind(transfers);
+    let done = false;
+    return vi.spyOn(transfers, 'apply').mockImplementation(async (id, e, at, extra) => {
+      if (e === event && !done) {
+        done = true;
+        await during();
+      }
+      return real(id, e, at, extra);
+    });
+  }
+  const stopsBefore = async (event: string, call: () => Promise<unknown>) => {
+    const spy = beforeApply(event, () => Promise.reject(new Error('stopped')));
+    await expect(call()).rejects.toThrow('stopped');
+    spy.mockRestore();
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  it('a release that stopped after its journal is finished by the next release; a cancel in between is refused and moves nothing', async () => {
+    const h = await held();
+    await stopsBefore('release_hold', () => h.resume());
+    expect((await transfers.get(h.id))!.state).toBe('pending_hold');
+    for (let i = 0; i < 2; i += 1) await expect(holds.cancel(h.id, h.a, LATER)).rejects.toMatchObject(CONFLICT);
+    expect(await journals(returnKey(h.key))).toBe(0);
+    expect((await h.resume()).transfer.state).toBe('settled');
+    await expectReleased(h);
+    await expect(holds.cancel(h.id, h.a, LATER)).rejects.toMatchObject(CONFLICT);
+    expect(await h.resume()).toMatchObject({ replayed: true, notified: false, transfer: { state: 'settled' } });
+    await expectReleased(h);
+  });
+
+  it('a cancel that stopped after its journal is recorded by the next cancel', async () => {
+    const h = await held();
+    await stopsBefore('cancel', () => holds.cancel(h.id, h.a, NOW));
+    expect((await transfers.get(h.id))!.state).toBe('pending_hold');
+    for (let i = 0; i < 2; i += 1) expect((await holds.cancel(h.id, h.a, NOW)).state).toBe('cancelled');
+    await expectCancelled(h);
+  });
+
+  it('a cancel that stopped after its journal is recorded by the release run, which pays and tells nobody', async () => {
+    const h = await held();
+    await stopsBefore('cancel', () => holds.cancel(h.id, h.a, NOW));
+    expect(await h.resume()).toMatchObject({ notified: false, held: false, transfer: { state: 'cancelled' } });
+    await expectCancelled(h);
+    expect(await h.resume()).toMatchObject({ replayed: true, notified: false, transfer: { state: 'cancelled' } });
+    expect((await holds.cancel(h.id, h.a, LATER)).state).toBe('cancelled');
+    await expectCancelled(h);
+  });
+
+  it('a cancel that finds its own cancel already recorded answers it', async () => {
+    const h = await held();
+    const spy = beforeApply('cancel', () => h.resume());
+    expect((await holds.cancel(h.id, h.a, LATER)).state).toBe('cancelled');
+    spy.mockRestore();
+    await expectCancelled(h);
+  });
+
+  it('a release about to post when the sender cancels is refused and pays nobody', async () => {
+    const h = await held();
+    const real = ledger.post.bind(ledger);
+    vi.spyOn(ledger, 'post').mockImplementation(async (input, guard) => {
+      if (input.idempotencyKey === releaseKey(h.key)) await holds.cancel(h.id, h.a, LATER);
+      return real(input, guard);
+    });
+    await expect(h.resume()).rejects.toMatchObject({ ...CONFLICT, message: 'The hold was already returned to the sender' });
+    vi.restoreAllMocks();
+    await expectCancelled(h);
+  });
+
+  it('a cancel about to return the hold when the release posts is refused and returns nothing', async () => {
+    const h = await held();
+    const real = ledger.reverse.bind(ledger);
+    vi.spyOn(ledger, 'reverse').mockImplementation(async (id, key, opts) => {
+      await stopsBefore('release_hold', () => h.resume());
+      return real(id, key, opts);
+    });
+    await expect(holds.cancel(h.id, h.a, LATER)).rejects.toMatchObject({ ...CONFLICT, message: 'The hold was already released to the recipient' });
+    vi.restoreAllMocks();
+    await h.resume();
+    await expectReleased(h);
+  });
+
+  it('neither journal is posted for a send whose state no longer waits for it', async () => {
+    const h = await held();
+    await transfers.apply(h.id, 'cancel', LATER);
+    await expect(holds.release(h.transfer, h.key, LATER)).rejects.toMatchObject(CONFLICT);
+    expect(await journals(releaseKey(h.key))).toBe(0);
+
+    const k = await held();
+    const real = ledger.reverse.bind(ledger);
+    vi.spyOn(ledger, 'reverse').mockImplementation(async (id, key, opts) => {
+      await transfers.apply(k.id, 'release_hold', LATER);
+      return real(id, key, opts);
+    });
+    await expect(holds.cancel(k.id, k.a, LATER)).rejects.toMatchObject(CONFLICT);
+    expect(await journals(returnKey(k.key))).toBe(0);
+    expect(await purse(k.a)).toEqual({ available: 0n, holds: HELD });
+  });
+
+  it('a send with a release journal is never recorded as cancelled', async () => {
+    const h = await held();
+    await stopsBefore('release_hold', () => h.resume());
+    await ledger.reverse(h.transfer.journalId!, returnKey(h.key));
+    await expect(holds.cancel(h.id, h.a, LATER)).rejects.toMatchObject(CONFLICT);
+    await expect(h.resume()).rejects.toMatchObject(CONFLICT);
+    expect((await transfers.get(h.id))!.state).toBe('pending_hold');
   });
 });

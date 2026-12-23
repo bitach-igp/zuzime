@@ -1764,6 +1764,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/auth/sign-out": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Sign out of this device; its sessions and refresh tokens end
+         * @description REQ-AUTH-007 (T-1742). Authenticated by the refresh token, so an expired access token never stops a sign-out. No body: the member and the device are those of the session the token belongs to. Every live session of the member on that device ends with its access tokens, step-ups and refresh tokens, and the device's push token is cleared. The member's other devices and connected assistants stay, as does any other member who uses the device. 204 for a current or rotated token, an unknown one, one whose session has already ended (a session begun on the device since then stays) and a repeated call, so a retry is harmless and no Idempotency-Key is needed. Errors: 401 UNAUTHENTICATED without a bearer token, or with an access token that does not verify; 429 RATE_LIMITED past a per-address limit of its own, with `retryAfterSeconds`.
+         */
+        readonly post: operations["signOut"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/auth/social/callback": {
         readonly parameters: {
             readonly query?: never;
@@ -2038,6 +2058,26 @@ export interface paths {
          * @description REQ-CRD-009, REQ-CRD-010. Needs T2 identity verification and the card.physical flag. A country the card issuer does not ship to answers 422 VALIDATION_FAILED with `countries` (the ones it does) before the issuer is called and before anything is written. The address goes to the processor and is not stored; tracking comes back on the card. One physical card at a time. Idempotent by key.
          */
         readonly post: operations["orderPhysicalCard"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/cards/virtual": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Replace the member's closed virtual card with a new one
+         * @description REQ-CRD-001/004/005. No body. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), T2 identity verification and the card.virtual flag. The card closed last is replaced, once. The new card has its controls and the funder's locks, and what was spent today and this month on the cards it replaces counts toward its limits. Answers 409 IDEMPOTENCY_CONFLICT when no virtual card is closed or one is not. Idempotent by key.
+         */
+        readonly post: operations["replaceVirtualCard"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -10853,6 +10893,25 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly signOut: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Signed out */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly socialCallback: {
         readonly parameters: {
             readonly query?: {
@@ -11242,6 +11301,32 @@ export interface operations {
         };
         readonly responses: {
             /** @description The ordered card, inactive until activation */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Card"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly replaceVirtualCard: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The new card */
             readonly 201: {
                 headers: {
                     readonly [name: string]: unknown;

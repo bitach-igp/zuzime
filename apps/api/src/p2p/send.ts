@@ -33,11 +33,12 @@ import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import type { PreferenceService } from '../me/preferences.ts';
 import type { Transfer, TransferConversion, TransferService } from '../transfers/service.ts';
+import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import { claimSendKey } from '../wallet/per-diem-send-store.ts';
 import { RELEASE_JOURNAL_KIND, releaseKey, type P2pHoldService } from './holds.ts';
 import type { P2pLimitService } from './limits.ts';
-import { claimRequest } from './requests.ts';
+import { claimRequest, RequestClosedError } from './requests.ts';
 import { noticeAmount } from '../notify/amount.ts';
 import { memberLanguage } from '../notify/language.ts';
 
@@ -146,26 +147,62 @@ export interface SendRun {
  * The workflow body: created → submitted → settled, or → pending_hold and, once the time passes, →
  * settled by way of the release (pending_hold → pending → settled); each step safe to repeat. A run on a hold that has not
  * expired returns it; a run on a pending one finishes the release.
+ *
+ * Two runs under one key (T-1993): a refused step reads the transfer again and goes on from the state it finds, so both runs answer the
+ * one transfer. The refusals themselves, and what may post or end a transfer, stay where they are: under the locks of each step.
  */
 export async function runSend(a: SendActivities, input: SendInput, workflowId: string, now: Date): Promise<SendRun> {
   let t = await a.begin(input, workflowId, now);
-  if (t.state === 'settled' || t.state === 'failed' || t.state === 'cancelled' || t.state === 'reversed') return { workflowId, transfer: t, replayed: true, notified: false, held: false };
-  const replayed = t.state !== 'created';
-  if (t.state === 'pending_hold' || t.state === 'pending') {
-    // `pending` is a release that began (the hold left, its journal is posted) and did not finish: it is finished, never posted
-    // again. A hold that has not expired is returned as it is.
+  let replayed = t.state !== 'created';
+  const tried: TransferState[] = [];
+  for (;;) {
+    if (TERMINAL_STATES.has(t.state)) return { workflowId, transfer: t, replayed: true, notified: false, held: false };
+    // A hold that has not expired is returned as it is.
     if (t.state === 'pending_hold' && (!t.holdReleasesAt || Date.parse(t.holdReleasesAt) > now.getTime())) return { workflowId, transfer: t, replayed, notified: false, held: false };
-    t = await a.release(t, workflowId, now);
-  } else {
-    if (t.state === 'created') t = await a.submit(t, now);
-    if (t.state === 'submitted' && (await a.shouldHold(t))) return { workflowId, transfer: await a.hold(t, workflowId, now), replayed, notified: false, held: true };
-    const { journalId } = await a.post(t, workflowId, now);
-    t = await a.settle(t, journalId, now);
+    let done: { transfer: Transfer; held: boolean };
+    try {
+      done = await advance(a, t, workflowId, now);
+    } catch (e) {
+      if (!(e instanceof DomainError)) throw e;
+      tried.push(t.state);
+      const found = await a.begin(input, workflowId, now);
+      if (!goesOn(e, t.state, found, tried)) throw e;
+      t = found;
+      replayed = true;
+      continue;
+    }
+    // Held, or a hold whose return to the sender was recorded: the recipient has nothing to be told.
+    if (done.transfer.state !== 'settled') return { workflowId, transfer: done.transfer, replayed, notified: false, held: done.held };
+    // The money has moved: nothing from here on may turn the answer into an error. A failed notification is not re-driven (T-1431, O2).
+    // Only the run that settled the transfer gets here, so the recipient is told at most once.
+    const notified = await a.notify(done.transfer, workflowId, now).then(() => true, () => false);
+    return { workflowId, transfer: done.transfer, replayed, notified, held: false };
   }
-  // The money has moved: nothing from here on may turn the answer into an error. A failed notification is not re-driven (T-1431, O2).
-  const notified = await a.notify(t, workflowId, now).then(() => true, () => false);
-  return { workflowId, transfer: t, replayed, notified, held: false };
 }
+
+/** From a state that is not an end to the hold, to settled, or to cancelled when the hold's money is back with the sender. */
+async function advance(a: SendActivities, t: Transfer, workflowId: string, now: Date): Promise<{ transfer: Transfer; held: boolean }> {
+  // `pending` is a release that began (the hold left, its journal is posted) and did not finish: it is finished, never posted again.
+  if (t.state === 'pending_hold' || t.state === 'pending') return { transfer: await a.release(t, workflowId, now), held: false };
+  const submitted = t.state === 'created' ? await a.submit(t, now) : t;
+  if (await a.shouldHold(submitted)) return { transfer: await a.hold(submitted, workflowId, now), held: true };
+  const { journalId } = await a.post(submitted, workflowId, now);
+  return { transfer: await a.settle(submitted, journalId, now), held: false };
+}
+
+/**
+ * Whether a run refused with `e` while the transfer was `from` goes on from the transfer as it now is. A refusal that is also why the
+ * transfer failed stays the answer, and so does that of a release whose hold ended without being paid. Otherwise each state is worked on
+ * once, so this ends; `submitted` twice, because the other run may have posted its journal and not have moved the transfer yet.
+ */
+function goesOn(e: DomainError, from: TransferState, found: Transfer, tried: readonly TransferState[]): boolean {
+  if (endedBy(e, found)) return false;
+  if ((from === 'pending_hold' || from === 'pending') && TERMINAL_STATES.has(found.state) && found.state !== 'settled') return false;
+  return tried.filter((s) => s === found.state).length < (found.state === 'submitted' ? 2 : 1);
+}
+
+/** The transfer failed for the reason `e` gives (the codes of `endRefused`). */
+const endedBy = (e: DomainError, t: Transfer): boolean => t.state === 'failed' && t.failureCode === (e instanceof RequestClosedError ? 'REQUEST_CLOSED' : e.code);
 
 export { settleKey };
 
@@ -275,10 +312,18 @@ export class P2pSendService implements SendActivities {
     }
     // A send that does not exist yet is judged now; a replay of one that does was judged when it was made.
     if (contextOn && !wizardOn && opts.requireContext && !recipientContext && this.contextRequired(input.amount)) throw new DomainError('VALIDATION_FAILED', 'recipientContext is required for an amount this size', { field: 'recipientContext' });
-    await this.eligible(input);
-    await this.d.limits.check(fromPartyId, input.amount, now);
-    const purse = (await this.d.accounts.purses(fromPartyId)).find((p) => p.currency === input.amount.currency)!;
-    if (purse.available.minor < input.amount.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse for this transfer', { available: purse.available.minor.toString(), currency: purse.currency });
+    try {
+      await this.eligible(input);
+      await this.d.limits.check(fromPartyId, input.amount, now);
+      const purse = (await this.d.accounts.purses(fromPartyId)).find((p) => p.currency === input.amount.currency)!;
+      if (purse.available.minor < input.amount.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse for this transfer', { available: purse.available.minor.toString(), currency: purse.currency });
+    } catch (e) {
+      // Another run under this key may have made the transfer since the read above, and its own money is what a check met (T-1993): it was
+      // judged when it was made, so this call is its replay. The transfer exists now, so the replay does not come back here.
+      const made = e instanceof DomainError ? await this.d.transfers.byKey(key) : undefined;
+      if (!made || made.fromPartyId !== fromPartyId || endedBy(e as DomainError, made)) throw e;
+      return this.send(fromPartyId, body, key, now, opts);
+    }
     const run = await runSend(this, input, key, now);
     return this.withContext(view(run.transfer), run.transfer, fromPartyId);
   }
@@ -400,7 +445,14 @@ export class P2pSendService implements SendActivities {
       if (existing.state === 'created' && input.wizardContext) await this.storeWizard(existing.id, input.wizardContext, now);
       return existing; // a replay keeps the price it was created at
     }
-    const conversion = await this.price(input, now);
+    let conversion: TransferConversion | undefined;
+    try {
+      conversion = await this.price(input, now);
+    } catch (e) {
+      // Made and priced by another run since the read above (T-1993): that price stands.
+      if (await this.d.transfers.byKey(workflowId)) return this.begin(input, workflowId, now);
+      throw e;
+    }
     // One key, one rail (T-1731): a key that names a per-diem send, or that was closed, is refused in the transaction of the insert.
     const t = await this.d.transfers.create(
       { idempotencyKey: workflowId, kind: 'p2p', fromPartyId: input.fromPartyId, toPartyId: input.toPartyId, amount: input.amount, ...(input.note ? { note: input.note } : {}), ...(conversion ? { conversion } : {}) },
@@ -532,6 +584,12 @@ export class P2pSendService implements SendActivities {
 
   /** A converted hold releases here, at the price fixed when it began; a same-currency one through the hold service. */
   async release(transfer: Transfer, workflowId: string, now: Date): Promise<Transfer> {
+    // The sender's cancel returned the money and stopped before its state (T-1994): it is recorded as `cancel` does, and nothing is paid.
+    // The row is read again: a cancel that has ended the send refuses this release, below.
+    if ((await this.d.holds.holdReversed(workflowId)) && (await this.d.transfers.get(transfer.id))?.state === 'pending_hold') {
+      await this.d.limits.giveBack(usageKey(workflowId));
+      return this.d.holds.cancel(transfer.id, transfer.fromPartyId!, now);
+    }
     if (!transfer.conversion) return this.d.holds.release(transfer, workflowId, now);
     if (transfer.state !== 'pending_hold' && transfer.state !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot release a transfer that is ${transfer.state}`);
     if (transfer.state === 'pending_hold' && (!transfer.holdReleasesAt || Date.parse(transfer.holdReleasesAt) > now.getTime())) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The hold has not expired yet');
@@ -544,7 +602,7 @@ export class P2pSendService implements SendActivities {
       effectiveAt: now,
       postings: await this.legs(transfer, pending),
       metadata: { workflowId, heldUntil: transfer.holdReleasesAt, ...conversionMetadata(transfer) },
-    });
+    }, this.d.holds.endsOnce(transfer, 'release'));
     // A pending row already left its hold (a release that died before it settled): the journal above is the one already posted, and only the settle is left.
     const released = transfer.state === 'pending' ? transfer : await this.d.transfers.apply(transfer.id, 'release_hold', now, { reason: 'hold expired' });
     return this.d.transfers.apply(released.id, 'settle', now, { journalId: journal.id });

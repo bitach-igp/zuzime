@@ -9,7 +9,8 @@ import { intlLocale, t, useLocale } from '../../src/i18n.ts';
 import { useOpener } from '../../src/linking.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { createEsimModel, type EsimModel } from './esim.model.ts';
+import { useFlowEnd } from '../../src/flow-end.ts';
+import { createEsimModel, heldPurchases, type EsimModel, type HeldOrder } from './esim.model.ts';
 import { uuidv7 } from '@zuz/domain';
 
 export function useEsimModel(): EsimModel {
@@ -29,6 +30,29 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => void model.loadPlans(), [model]);
+  useEffect(() => () => model.close(), [model]);
+  // While the purchase is out, back waits for its answer (T-1958).
+  useFlowEnd(s.busy ? { href: '/club', blocked: true } : {});
+  const held = useStore(heldPurchases);
+  const installable = s.busy ? [] : held.orders.filter((h) => h.order.installUrl);
+  /** The plan, and which purchase of it when more than one is held, the first one asked for being 1. */
+  const heldName = (h: HeldOrder, plan: string): string => {
+    const same = held.orders.filter((o) => o.order.plan === plan);
+    return same.length > 1 ? t('esim.late.nth', locale, { plan, n: same.length - same.indexOf(h) }) : plan;
+  };
+  const bought = (
+    <>
+      {held.orders.some((h) => h.unseen) ? <Banner tone="success" body={t('esim.late.bought', locale)} testID="esim-late" /> : null}
+      {held.failed ? <Banner tone="warning" body={t('esim.late.unconfirmed', locale)} testID="esim-unconfirmed" /> : null}
+      {installable.length ? (
+        <Card>
+          {installable.map((h, i) => (
+            <ListRow key={h.order.id} title={t('esim.late.install', locale)} {...(h.order.plan ? { subtitle: heldName(h, h.order.plan) } : {})} onPress={() => model.openOrder(h.order.id)} last={i === installable.length - 1} testID={`esim-held-${h.order.id}`} />
+          ))}
+        </Card>
+      ) : null}
+    </>
+  );
 
   if (s.checkout) {
     const c = s.checkout;
@@ -44,6 +68,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
           </>
         }
       >
+        {bought}
         {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
         <Card>
           <ListRow title={t('checkout.price', locale)} trailing={format(c.plan.price, intlLocale(locale))} />
@@ -57,6 +82,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
 
   return (
     <Screen title={t('esim.title', locale)} subtitle={t('esim.subtitle', locale)} testID="screen-esim-plans">
+      {bought}
       {s.status === 'loading' ? <Skeleton /> : null}
       {s.notCapable ? <Banner tone="warning" title={t('esim.notCapable.title', locale)} body={t('esim.notCapable.body', locale)} testID="esim-not-capable" /> : null}
       {s.status === 'empty' ? (

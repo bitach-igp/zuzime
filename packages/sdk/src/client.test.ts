@@ -120,6 +120,15 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(asked()).toBe(0);
   });
 
+  it('replacing a closed virtual card always steps up and sends the key the caller kept (T-1777)', async () => {
+    const { api, calls, asked } = setup();
+    await api.post('/cards/virtual', { idempotencyKey: 'replace-key-1' });
+    expect(operationHeaders['post /cards/virtual']).toEqual({ idempotency: true, stepUp: true });
+    expect(asked()).toBe(1);
+    expect(headersOf(calls[0]!)).toMatchObject({ 'x-step-up': 'su-secret-1', 'idempotency-key': 'replace-key-1' });
+    expect(calls[0]!.init.body).toBeUndefined();
+  });
+
   it('passkey registration sends x-step-up only when asked, and no idempotency key (T-1740)', async () => {
     const { api, calls, asked } = setup();
     await api.post('/auth/passkeys/register', { body: { deviceId: 'd-1', purpose: 'register' } });
@@ -127,6 +136,20 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(asked()).toBe(1);
     expect(calls.map((c) => headersOf(c)['x-step-up'])).toEqual([undefined, 'su-secret-1']);
     expect(headersOf(calls[1]!)['idempotency-key']).toBeUndefined();
+  });
+
+  it('sign-out sends the bearer alone: no idempotency key, no step-up, no body; its 204 reads as undefined (T-1742)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 204 }));
+    let asked = 0;
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'rt_1', getStepUpToken: () => (asked++, 'su'), newIdempotencyKey: () => 'generated-key' });
+    const out = await api.post('/auth/sign-out');
+    expectTypeOf(out).toEqualTypeOf<void>();
+    expect(out).toBeUndefined();
+    expect(calls[0]!.url).toBe('https://api.zuz.example/v1/auth/sign-out');
+    expect(headersOf(calls[0]!)).toEqual({ accept: 'application/json, application/problem+json', authorization: 'Bearer rt_1' });
+    expect(calls[0]!.init.body).toBeUndefined();
+    expect(asked).toBe(0);
+    expect(operationHeaders).not.toHaveProperty('post /auth/sign-out');
   });
 
   it('stepUp: true with no getStepUpToken on a when-asked operation rejects before any fetch', async () => {

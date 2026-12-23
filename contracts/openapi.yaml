@@ -124,6 +124,22 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/TokenPair" }
         default: { $ref: "#/components/responses/Problem" }
+  /auth/sign-out:
+    post:
+      operationId: signOut
+      summary: Sign out of this device; its sessions and refresh tokens end
+      description: >-
+        REQ-AUTH-007 (T-1742). Authenticated by the refresh token, so an expired access token never stops a sign-out. No body: the member
+        and the device are those of the session the token belongs to. Every live session of the member on that device ends with its access
+        tokens, step-ups and refresh tokens, and the device's push token is cleared. The member's other devices and connected assistants
+        stay, as does any other member who uses the device. 204 for a current or rotated token, an unknown one, one whose session has
+        already ended (a session begun on the device since then stays) and a repeated call, so a retry is harmless and no Idempotency-Key
+        is needed. Errors: 401 UNAUTHENTICATED without a bearer token, or with an access token that does not verify; 429 RATE_LIMITED past a per-address limit of its own, with
+        `retryAfterSeconds`.
+      security: [{ refresh: [] }]
+      responses:
+        "204": { description: Signed out }
+        default: { $ref: "#/components/responses/Problem" }
   /auth/social/providers:
     get:
       operationId: listSocialProviders
@@ -2360,6 +2376,21 @@ paths:
       responses:
         "201":
           description: The ordered card, inactive until activation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Card" }
+        default: { $ref: "#/components/responses/Problem" }
+  /cards/virtual:
+    post:
+      operationId: replaceVirtualCard
+      summary: Replace the member's closed virtual card with a new one
+      description: REQ-CRD-001/004/005. No body. Requires a step-up token younger than 5 minutes (REQ-AUTH-006), T2 identity verification and the card.virtual flag. The card closed last is replaced, once. The new card has its controls and the funder's locks, and what was spent today and this month on the cards it replaces counts toward its limits. Answers 409 IDEMPOTENCY_CONFLICT when no virtual card is closed or one is not. Idempotent by key.
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+        - { $ref: "#/components/parameters/StepUp" }
+      responses:
+        "201":
+          description: The new card
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Card" }

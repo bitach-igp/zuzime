@@ -150,13 +150,42 @@ export class TokenService {
     return { partyId: String(payload.sub), roles, sessionId, deviceId: String(payload['did']), ...(restrictedUntil ? { restrictedUntil } : {}) };
   }
 
-  /** Ends every session of one device (used by refresh reuse, "not you? lock", and recovery). */
-  async revokeDevice(partyId: string, deviceId: string, reason = 'revoked'): Promise<number> {
+  /**
+   * Signs the calling device out (T-1742): every live session of the member on the device the token's family belongs to ends, and the push
+   * token of the member's own row for that device is cleared, in one transaction. A token rotated out of a live family counts like its
+   * current one. An unknown token and a family that has ended (revoked, or past its 30 days) end nothing else, so a session begun on the
+   * device since then stays. It answers nothing in every case: the caller learns nothing about the token.
+   *
+   * The account row is locked first, `for update`, as recovery and closure lock it: `issue` and `refresh` share it, so each commits either
+   * before the family is read again here, and is ended with it, or after the sign-out, and then a refresh finds its session ended.
+   */
+  async signOut(refreshToken: string): Promise<void> {
+    const found = await this.repo.findSessionByRefreshHash(sha256Url(refreshToken));
+    if (!found || found.session.revokedAt) return;
+    const { sessionId, partyId, deviceId } = found.session;
+    await this.repo.withTransaction(async (tx) => {
+      const user = await tx.findUser(partyId);
+      if (user) await tx.lockUserByPhone(user.phone);
+      const family = await tx.findSession(sessionId);
+      if (!family || family.revokedAt) return;
+      const now = this.clock.now();
+      if (Date.parse(family.refreshExpiresAt) <= now.getTime()) {
+        await tx.revokeSession(sessionId, 'expired', now.toISOString());
+        return;
+      }
+      await this.revokeDevice(partyId, deviceId, 'signed_out', tx);
+      const pushToken = (await tx.listDevices(partyId)).find((d) => d.deviceId === deviceId)?.pushToken;
+      if (pushToken) await tx.clearPushTokenIf(partyId, deviceId, pushToken);
+    });
+  }
+
+  /** Ends every session of one device. `on` is the repository to revoke through, as in `revokeAll`. */
+  async revokeDevice(partyId: string, deviceId: string, reason = 'revoked', on: IdentityRepository = this.repo): Promise<number> {
     const at = this.clock.now().toISOString();
     let n = 0;
-    for (const s of await this.repo.listSessions(partyId)) {
+    for (const s of await on.listSessions(partyId)) {
       if (s.deviceId === deviceId && !s.revokedAt) {
-        await this.repo.revokeSession(s.sessionId, reason, at);
+        await on.revokeSession(s.sessionId, reason, at);
         n += 1;
       }
     }
