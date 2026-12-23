@@ -1338,3 +1338,99 @@ describe('logging a complaint and recording a phone opt-out (T-1805)', () => {
     expect(audit).not.toContain('Charged twice');
   });
 });
+
+describe('the ledger reads (T-1809)', () => {
+  const ID = '01932e5a-0000-7000-8000-0000000e0001';
+  const WHO = { subject: 'zvi', roles: ['finance'] };
+  const wire = {
+    id: ID, kind: 'load', effectiveAt: '2026-11-10T09:00:00Z', createdAt: '2026-11-10T09:00:05Z', transferId: ANOTHER, reversedById: NOA,
+    postings: [
+      { accountId: ANOTHER, accountType: 'suspense', currency: 'USD', amountMinor: '9007199254740993' },
+      { accountId: ID, accountType: 'wallet', ownerPartyId: NOA, currency: 'USD', amountMinor: '-9007199254740993' },
+    ],
+  };
+  const shown = {
+    id: ID, kind: 'load', effectiveAt: '2026-11-10T09:00:00Z', createdAt: '2026-11-10T09:00:05Z', transferId: ANOTHER, reversedById: NOA,
+    postings: [
+      { accountId: ANOTHER, accountType: 'suspense', amount: money(9_007_199_254_740_993n, 'USD') },
+      { accountId: ID, accountType: 'wallet', ownerPartyId: NOA, amount: money(-9_007_199_254_740_993n, 'USD') },
+    ],
+  };
+
+  async function ledger(answer: () => Response | Promise<Response>) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const calls: string[] = [];
+    const data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      fetch: async (url, init) => {
+        calls.push(`${init?.method ?? 'GET'} ${String(url)}`);
+        return answer();
+      },
+    });
+    return { data, calls };
+  }
+
+  it('reads one journal, its amounts in bigint past what a number holds', async () => {
+    const { data, calls } = await ledger(() => Response.json(wire));
+    expect(await data.getLedgerJournal(ID, WHO)).toEqual(shown);
+    expect(calls).toEqual([`GET https://api-il.zuz.example/v1/admin/ledger/journals/${ID}`]);
+  });
+
+  it('lists by transfer, party and account, each with its one filter and the cursor', async () => {
+    const { data, calls } = await ledger(() => Response.json({ items: [wire], nextCursor: 'c1' }));
+    expect(await data.listLedgerJournals({ by: 'transferId', id: ID }, undefined, WHO)).toEqual({ items: [shown], nextCursor: 'c1' });
+    await data.listLedgerJournals({ by: 'partyId', id: NOA }, undefined, WHO);
+    await data.listLedgerJournals({ by: 'accountId', id: ID }, 'c1', WHO);
+    const at = 'GET https://api-il.zuz.example/v1/admin/ledger/journals';
+    expect(calls).toEqual([`${at}?transferId=${ID}`, `${at}?partyId=${NOA}`, `${at}?accountId=${ID}&cursor=c1`]);
+  });
+
+  it('maps NOT_FOUND, FORBIDDEN and a refused cursor', async () => {
+    const { data: missing } = await ledger(() => problemOf(404, 'NOT_FOUND', 'Journal not found'));
+    await expect(missing.getLedgerJournal(ID, WHO)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const { data: refused } = await ledger(() => problemOf(403, 'FORBIDDEN', 'Needs one of: finance'));
+    await expect(refused.getLedgerJournal(ID, WHO)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(refused.listLedgerJournals({ by: 'partyId', id: NOA }, undefined, WHO)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const { data: stale } = await ledger(() => problemOf(422, 'VALIDATION_FAILED', 'cursor'));
+    await expect(stale.listLedgerJournals({ by: 'partyId', id: NOA }, 'x', WHO)).rejects.toMatchObject({ code: 'INVALID' });
+  });
+
+  it('reads no answer, a gateway page and an amount that is not a whole number as unavailable', async () => {
+    const lost = async (): Promise<Response> => {
+      throw new TypeError('fetch failed');
+    };
+    const odd = { ...wire, postings: [{ ...wire.postings[0], amountMinor: '1.5' }] };
+    for (const answer of [lost, () => new Response('gateway', { status: 502 }), () => new Response('gone', { status: 404 }), () => problemOf(500, 'INTERNAL', 'x'), () => Response.json({}), () => Response.json(odd), () => Response.json({ items: [odd] })]) {
+      const { data } = await ledger(answer);
+      await expect(data.listLedgerJournals({ by: 'partyId', id: NOA }, undefined, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+      await expect(data.getLedgerJournal(ID, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    }
+  });
+
+  it('the memory binding holds a balanced journal, its reversal and a two-page list, for finance only', async () => {
+    const mem = memoryAdminData();
+    const by = { by: 'partyId', id: NOA } as const;
+    const first = await mem.listLedgerJournals(by, undefined, WHO);
+    const second = await mem.listLedgerJournals(by, first.nextCursor, WHO);
+    expect(first.items).toHaveLength(50);
+    expect(second.items.length).toBeGreaterThan(0);
+    expect(second.nextCursor).toBeUndefined();
+    const all = [...first.items, ...second.items];
+    expect(new Set(all.map((j) => j.id)).size).toBe(all.length);
+    expect(all.map((j) => j.createdAt)).toEqual(all.map((j) => j.createdAt).sort().reverse());
+    for (const j of all) expect(j.postings.reduce((n, p) => n + p.amount.minor, 0n), j.id).toBe(0n);
+    const reversal = all.find((j) => j.reversesId)!;
+    const reversed = await mem.getLedgerJournal(reversal.reversesId!, WHO);
+    expect(reversed.reversedById).toBe(reversal.id);
+    expect(reversal.postings.map((p) => [p.accountId, p.amount.minor])).toEqual(reversed.postings.map((p) => [p.accountId, -p.amount.minor]));
+    expect((await mem.listLedgerJournals({ by: 'transferId', id: reversed.transferId! }, undefined, WHO)).items.map((j) => j.id)).toContain(reversed.id);
+    expect((await mem.listLedgerJournals({ by: 'accountId', id: reversed.postings[0]!.accountId }, undefined, WHO)).items.length).toBeGreaterThan(0);
+    await expect(mem.listLedgerJournals({ by: 'accountId', id: NOA }, first.nextCursor, WHO)).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(mem.getLedgerJournal(NOA, WHO)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const support = { subject: 's', roles: ['support', 'admin'] };
+    await expect(mem.listLedgerJournals(by, undefined, support)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(mem.getLedgerJournal(reversed.id, support)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+});
