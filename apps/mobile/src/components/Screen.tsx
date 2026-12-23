@@ -57,15 +57,15 @@ export function Screen({ title, subtitle, headerEnd, children, footer, testID }:
   // The title's first line and the 44-point button share a middle, whichever is the higher with the text size.
   const line = scaledLineHeight(th.typography.title1.lineHeight, fontScale);
   const beside = back !== undefined || headerEnd !== undefined;
-  // On native the row mirrors with I18nManager; react-native-web needs the direction.
-  const webDirection = Platform.OS === 'web' ? { direction: locale === 'he' ? ('rtl' as const) : ('ltr' as const) } : null;
+  // On native the row mirrors with I18nManager. react-native-web needs `dir`, which also turns `marginStart` to the right side.
+  const webDirection: object = Platform.OS === 'web' ? { dir: locale === 'he' ? 'rtl' : 'ltr' } : {};
   const canvas: ViewStyle = { backgroundColor: th.color.bg.canvas };
   return (
     // Android draws edge to edge and no longer shrinks the window for the keyboard, so it pads as iOS does; a browser does neither.
     <KeyboardAvoidingView style={[styles.fill, canvas]} behavior={Platform.OS === 'web' ? undefined : 'padding'} testID={testID}>
       <ScrollView contentContainerStyle={{ padding: gutter, paddingTop: gutter + top, paddingBottom: gutter + (footer ? 0 : bottom), gap: th.layout.sectionGap }} keyboardShouldPersistTaps="handled">
         <View style={{ gap: th.space[2] }}>
-          <View testID="screen-header" style={[styles.header, { gap: th.space[2] }, webDirection]}>
+          <View testID="screen-header" {...webDirection} style={[styles.header, { gap: th.space[2] }]}>
             {back ? (
               <Pressable
                 testID="screen-back"
@@ -103,16 +103,37 @@ export function Screen({ title, subtitle, headerEnd, children, footer, testID }:
   );
 }
 
+const isRow = (node: ReactNode): boolean => isValidElement(node) && node.type === ListRow;
+
+/** Rows that follow one another stay together, so that a heading above them does not space them apart. */
+function rowsTogether(children: ReactNode): ReactNode[] {
+  const out: ReactNode[] = [];
+  let run: ReactNode[] = [];
+  const close = () => {
+    if (run.length) out.push(<View key={`rows-${out.length}`}>{run}</View>);
+    run = [];
+  };
+  for (const child of Children.toArray(children)) {
+    if (isRow(child)) run.push(child);
+    else {
+      close();
+      out.push(child);
+    }
+  }
+  close();
+  return out;
+}
+
 /**
  * A surface with the large radius. A card of rows has 4 points above and below them and no gap, since a row has its own height; one
  * that holds anything else (a heading, a field, a button) keeps that off the edges too.
  */
 export function Card({ children, testID }: { children: ReactNode; testID?: string }) {
   const th = useTheme();
-  const rows = Children.toArray(children).every((child) => isValidElement(child) && child.type === ListRow);
+  const rows = Children.toArray(children).every(isRow);
   return (
     <View testID={testID} style={{ backgroundColor: th.color.bg.surface, borderRadius: th.radius.lg, paddingHorizontal: th.space[4], paddingVertical: rows ? th.space[1] : th.space[4], gap: rows ? 0 : th.space[3] }}>
-      {children}
+      {rows ? children : rowsTogether(children)}
     </View>
   );
 }

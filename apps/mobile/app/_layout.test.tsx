@@ -2300,6 +2300,36 @@ describe('a finished flow has one way out: Done and the header back are the same
     expect(router.history).toEqual(['/pay', '/pay/amount', '/pay/confirm']);
   });
 
+  // The other calls a screen says to hold back for (T-1958), and one it says nothing about: the busy button holds then.
+  it.each([
+    ['a conversion', '/convert', async () => {
+      const { ConvertView } = await import('./convert/index.tsx');
+      const model = await still({ mode: 'ready', from: 'USD', amountText: '1', accounts: [], busy: true, converting: true });
+      return () => <ConvertView model={model} />;
+    }],
+    ['an eSIM purchase', '/club/esim', async () => {
+      const { EsimPlansView } = await import('./club/esim.tsx');
+      const model = await still({ status: 'ready', plans: [], busy: true, checkout: { plan: { sku: 's', title: 'p', price: money(100n, 'USD') }, total: money(100n, 'USD'), creditApplied: false } });
+      return () => <EsimPlansView model={model} />;
+    }],
+    ['a card report', '/card/lost', async () => {
+      const { LostCardView } = await import('./card/lost.tsx');
+      const model = await still({ mode: 'ready', busy: true }, { selected: () => undefined });
+      return () => <LostCardView model={model} />;
+    }],
+    ['adding money', '/fund/add-money', async () => {
+      const { AddMoneyView } = await import('./fund/add-money.tsx');
+      const model = await still({ mode: 'ready', currency: 'USD', purse: 'USD', amountText: '1', members: [], busy: true, method: 'card', methods: ['card'] });
+      return () => <AddMoneyView model={model} />;
+    }],
+  ])('%s on its way turns the header back off', async (_name, at, page) => {
+    const { router } = await stack(['/(tabs)/home', at], async () => ({ [at]: await page() }));
+    const back = screen.getByTestId('screen-back');
+    expect(back.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(back);
+    expect(router.history).toEqual(['/(tabs)/home', at]);
+  });
+
   it('leaving the confirm sheet with the header back goes one step back and closes the sheet, as the phone\'s back does', async () => {
     const closeConfirm = vi.fn();
     const { router } = await stack(['/pay', '/pay/amount', '/pay/confirm'], async () => {

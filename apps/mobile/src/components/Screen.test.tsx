@@ -74,6 +74,8 @@ describe('the header (T-1943)', () => {
     show(<Screen title="t">{null}</Screen>, back(), 'he');
     expect(chevron()).toContain('scaleX(-1)');
     expect(button().getAttribute('aria-label')).toBe('חזרה');
+    // The pull into the gutter is on the reading start: the right in Hebrew.
+    expect([getComputedStyle(button()).marginRight, getComputedStyle(button()).marginLeft || '0px']).toEqual(['-12px', '0px']);
   });
 
   it('is not there without a handler', () => {
@@ -192,6 +194,13 @@ describe('the card, the empty state and the skeleton (T-1943)', () => {
   it('a card that holds anything else keeps its content off the edges', () => {
     show(<Card testID="c"><Txt>a title</Txt><ListRow title="row" /></Card>);
     expect([style('c').paddingTop, style('c').paddingBottom, style('c').paddingLeft, style('c').gap]).toEqual(['16px', '16px', '16px', '12px']);
+  });
+
+  it('rows that follow a heading stay together, with no gap between them', () => {
+    show(<Card testID="c"><Txt>a title</Txt>{[1, 2].map((i) => <ListRow key={i} title={`row ${i}`} testID={`r${i}`} />)}</Card>);
+    const rows = screen.getByTestId('r1').parentElement!;
+    expect(screen.getByTestId('r2').parentElement).toBe(rows);
+    expect([screen.getByTestId('c').children.length, getComputedStyle(rows).gap || '0px']).toEqual([2, '0px']);
   });
 
   it('the empty state keeps its circle, in the blue tint; the skeleton keeps its role and takes the new radius', () => {
