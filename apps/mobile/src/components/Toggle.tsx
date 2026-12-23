@@ -19,6 +19,8 @@ export function Toggle({ label, hint, value, onChange, disabled = false, testID 
   const locale = useLocale();
   // On native the row mirrors with I18nManager; react-native-web needs the direction.
   const webDirection = Platform.OS === 'web' ? { direction: locale === 'he' ? ('rtl' as const) : ('ltr' as const) } : null;
+  // react-native-web places the knob wrongly right to left, off its track: there the switch is drawn left to right and mirrored (T-1949).
+  const webMirrored = Platform.OS === 'web' && locale === 'he' ? { style: { direction: 'ltr' as const, transform: [{ scaleX: -1 }] } } : {};
   return (
     <Pressable accessibilityRole="switch" accessibilityLabel={label} {...(hint !== undefined ? { accessibilityHint: hint } : {})} accessibilityState={{ checked: value, disabled }} aria-checked={value} aria-disabled={disabled} disabled={disabled} onPress={() => onChange(!value)} testID={testID} style={[styles.row, { gap: th.space[3], minHeight: hint ? th.size.rowTwoLine : th.size.row, paddingVertical: th.space[2], opacity: disabled ? 0.4 : 1 }, webDirection]}>
       <View style={styles.text}>
@@ -32,7 +34,7 @@ export function Toggle({ label, hint, value, onChange, disabled = false, testID 
         ) : null}
       </View>
       {/* Track and knob from the tokens in every state: react-native-web's own knob is green when on (T-1949). `thumbColor` is both states' on a phone, and the off one on the web. */}
-      <Switch value={value} disabled={disabled} onValueChange={onChange} trackColor={{ true: th.color.action.primary, false: th.color.border.strong }} thumbColor={value ? th.color.text.onAction : th.color.bg.surface} {...(Platform.OS === 'web' ? { activeThumbColor: th.color.text.onAction } : {})} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" />
+      <Switch value={value} disabled={disabled} onValueChange={onChange} trackColor={{ true: th.color.action.primary, false: th.color.border.strong }} thumbColor={value ? th.color.text.onAction : th.color.bg.surface} {...(Platform.OS === 'web' ? { activeThumbColor: th.color.text.onAction } : {})} {...webMirrored} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" />
     </Pressable>
   );
 }

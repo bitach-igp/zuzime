@@ -171,7 +171,7 @@ export function EmptyState({ title, body, action, icon = 'file-text' }: { title:
   return (
     <View style={{ alignItems: 'center', gap: th.space[3], paddingVertical: th.space[8] }} accessibilityRole="summary">
       <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" aria-hidden style={{ width: 120, height: 120, borderRadius: th.radius.full, backgroundColor: th.color.tint.blue.fill, alignItems: 'center', justifyContent: 'center' }}>
-        <Icon name={icon} size="lg" color={th.color.tint.blue.ink} />
+        <Icon name={icon} size={th.icon.size.lg} color={th.color.tint.blue.ink} />
       </View>
       <Txt variant="title2" style={{ textAlign: 'center' }}>
         {title}

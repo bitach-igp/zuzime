@@ -330,6 +330,18 @@ describe('TST-UX-001 the switch takes its colours from the tokens (T-1949)', () 
   });
 });
 
+// The browser only: a phone mirrors its own switch.
+describe('TST-UX-001 the switch right to left (T-1949)', () => {
+  it.each([
+    ['he', 'ltr', 'scaleX(-1)'],
+    ['en', 'ltr', 'none'],
+  ] as const)('%s: the knob is laid out left to right on its track, and mirrored only in Hebrew', (locale, direction, transform) => {
+    show(<Toggle label="a" value onChange={nothing} testID="on" />, 'light', locale);
+    const root = screen.getByTestId('on').querySelector('input')!.parentElement!;
+    expect([css(root).direction, css(root).transform]).toEqual([direction, transform]);
+  });
+});
+
 describe('TST-UX-001 Hebrew order', () => {
   it.each([
     ['en', 'ltr'],
