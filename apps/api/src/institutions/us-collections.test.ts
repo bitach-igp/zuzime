@@ -245,7 +245,7 @@ describe('fees to US funders (TST-INS-023, T-0652)', () => {
   });
 });
 
-// TST-INS-022, REQ-INS-022: one payment of a fee counts; every further one is recorded and opens its own case.
+// TST-INS-023, REQ-INS-023: one payment of a fee counts; every further one is recorded and opens its own case.
 describe('a further payment of a US fee (T-2015)', () => {
   type Payment = CollectedPayment;
   type Counts = { marked: number; cases: number };
