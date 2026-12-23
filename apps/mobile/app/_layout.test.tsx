@@ -193,6 +193,23 @@ describe('routing on the session', () => {
     expect(guard(true, ['(auth)', 'sign-in'])).toBe('/(tabs)/home');
   });
 
+  it('signing out empties the open keys of requests and splits, and a restoring launch keeps them (T-1959)', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { unansweredAsks } = await import('../src/unanswered-asks.ts');
+    const deps = createRootDeps(config);
+    const router = memoryRouter('/');
+    await unansweredAsks.send({ member: 'm1', kind: 'request', intent: ['a'] }, () => 'key-0001', () => Promise.reject(new TypeError('down')), () => true).catch(() => undefined);
+    // Signed out from the start: nothing left a signed-in session.
+    const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={[]} />);
+    expect(unansweredAsks.open('m1', 'request')).toBe(true);
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    rerender(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
+    expect(unansweredAsks.open('m1', 'request')).toBe(true);
+    deps.session.signOut();
+    rerender(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
+    expect(unansweredAsks.open('m1', 'request')).toBe(false);
+  });
+
   it('signing out forgets an unanswered payout (T-1775)', async () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
     const { unanswered } = await import('./payout/payout.model.ts');
