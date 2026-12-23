@@ -7,6 +7,9 @@
 // TST-WAL-009 the household reads a card spend as the member's own rows do (T-1891): the amount charged once cleared
 // (late, after a release, included), the amount held until then, nothing for one released and never cleared, each in
 // the month it was authorised.
+//
+// TST-WAL-009 a funder reads that a member's send is waiting, done or returned (T-1748), and never the other member, the
+// note, the transfer or the time a hold ends.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
@@ -15,7 +18,9 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import type { Household } from './household.ts';
+import type { Household, MemberActivity } from './household.ts';
+import type { MemberTransaction } from './transactions.ts';
+import { runSend } from '../p2p/send.ts';
 import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
@@ -161,5 +166,69 @@ describe('a funder reads the same card spend as the member (TST-WAL-009, T-1891)
     await clearLate('late', 650n, nextMonth);
     expect(await read(later(30))).toMatchObject({ byCategory: { shopping: '650' }, lastSpend: { amount: { minor: '650', currency: 'USD' }, at: later(20).toISOString() } });
     expect((await read(nextMonth)).byCategory).toEqual({});
+  });
+});
+
+describe("a funder reads the state of a member's sends and nothing else about them (TST-WAL-009, T-1748)", () => {
+  const NOTE = 'for the flat, thanks';
+  const later = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+
+  it('a held, a cancelled, a released and a noted send have their states; the answer holds no counterparty, note, transfer or release time', async () => {
+    const s = app.services;
+    for (const who of ['uri', 'maya', 'omer', 'shir']) {
+      const partyId = uuidv7(NOW);
+      people[who] = { partyId, token: (await s.tokens.issue({ partyId: await signedUp(s.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };
+    }
+    await s.displayNames.set(party('omer'), { firstName: 'Omer', lastName: 'Quill' }, NOW);
+    await s.displayNames.set(party('shir'), { firstName: 'Shir', lastName: 'Quill' }, NOW);
+    await s.memberships.create({ idempotencyKey: 'seed-uri-maya', memberPartyId: party('maya'), funderPartyId: party('uri'), funderEmail: 'uri@example.com', planCode: 'demo-club-us' }, NOW);
+    const wallet = async (who: string) => s.accounts.memberAccount(party(who), 'wallet', 'USD');
+    const partner = await s.accounts.systemAccount('partner_settlement', 'USD');
+    for (const who of ['maya', 'omer']) await s.ledger.post({ idempotencyKey: `test-${who}-load`, kind: 'load', effectiveAt: NOW, postings: [{ accountId: partner, currency: 'USD', amountMinor: 90_000n }, { accountId: await wallet(who), currency: 'USD', amountMinor: -90_000n }] });
+    const send = (from: string, to: string, minor: bigint, key: string, at: Date) => runSend(s.p2p, { fromPartyId: party(from), toPartyId: party(to), amount: money(minor, 'USD'), note: NOTE }, key, at);
+
+    expect((await send('omer', 'maya', 16_000n, 'omer-to-maya', later(1))).held).toBe(true);
+    const cancelled = await send('maya', 'shir', 17_000n, 'maya-to-shir-1', later(2));
+    await s.p2p.cancel(party('maya'), cancelled.transfer.id, later(3));
+    await send('maya', 'omer', 500n, 'maya-to-omer', later(4));
+    expect((await send('omer', 'maya', 16_000n, 'omer-to-maya', later(130))).transfer.state).toBe('settled');
+    const held = await send('maya', 'shir', 18_000n, 'maya-to-shir-2', later(131));
+    expect(held.held).toBe(true);
+
+    // The member's own page has all of it, so the test below reads rows that have something to keep back.
+    const own = await dispatch(app, { method: 'GET', url: `/v1/accounts/${await wallet('maya')}/transactions`, headers: { authorization: `Bearer ${people['maya']!.token}` }, rawBody: '', now: NOW });
+    expect((own.body as { items: MemberTransaction[] }).items.find((t) => t.state === 'pending')).toMatchObject({ counterparty: 'Shir Q.', untrusted: { note: NOTE }, transferId: held.transfer.id, holdReleasesAt: later(251).toISOString() });
+
+    const r = await dispatch(app, { method: 'GET', url: `/v1/households/${party('uri')}/members/${party('maya')}`, headers: { authorization: `Bearer ${people['uri']!.token}` }, rawBody: '', now: NOW });
+    expect(r.status).toBe(200);
+    const activity = r.body as MemberActivity;
+    // A cancel's reversal is dated by the real clock, not the test's, so its place is not asserted.
+    expect(activity.transactions.filter((t) => t.kind !== 'reversal').map((t) => [t.kind, t.direction, t.amount.minor, t.state])).toEqual([
+      ['p2p', 'out', '18000', 'pending'],
+      ['p2p', 'in', '16000', 'settled'],
+      ['p2p', 'out', '500', 'settled'],
+      ['p2p', 'out', '17000', 'reversed'],
+      ['load', 'in', '90000', 'settled'],
+    ]);
+    for (const t of activity.transactions) expect(Object.keys(t).sort()).toEqual(['amount', 'at', 'direction', 'id', 'kind', 'state']);
+    const text = JSON.stringify(r.body);
+    expect(text).not.toMatch(/counterparty|note|transferId|holdReleasesAt|untrusted/i);
+    const ids = await db.query<{ id: string }>('select id from ops.transfer where from_party_id = $1 or to_party_id = $1', [party('maya')]);
+    expect(ids.rows).toHaveLength(4);
+    for (const secret of [NOTE, 'Omer', 'Shir', 'Quill', party('omer'), party('shir'), later(251).toISOString(), ...ids.rows.map((x) => x.id)]) expect(text).not.toContain(secret);
+  });
+
+  it("the type of a funder's row takes none of the four fields", () => {
+    type Row = MemberActivity['transactions'][number];
+    const row: Row = { id: 'x', kind: 'p2p', direction: 'in', amount: { minor: '1', currency: 'USD' }, at: '', state: 'settled' };
+    // @ts-expect-error a funder's row takes no counterparty
+    const counterparty: Row = { ...row, counterparty: 'Shir Q.' };
+    // @ts-expect-error a funder's row takes no note
+    const untrusted: Row = { ...row, untrusted: { note: NOTE } };
+    // @ts-expect-error a funder's row takes no transfer id
+    const transferId: Row = { ...row, transferId: 't' };
+    // @ts-expect-error a funder's row takes no release time
+    const holdReleasesAt: Row = { ...row, holdReleasesAt: '' };
+    expect([counterparty, untrusted, transferId, holdReleasesAt]).toHaveLength(4);
   });
 });
