@@ -2832,6 +2832,7 @@ const he: Record<CopyKey, string> = {
   'tx.state.pending': 'בהמתנה',
   'tx.state.settled': 'הושלם',
   'tx.state.reversed': 'בוטל',
+  // DRAFT, unreviewed (T-1947): joins the open Hebrew copy review.
   'tx.state.unknown': 'מצב לא ידוע',
   'tx.counterparty': 'עם',
   'tx.when': 'מתי',

@@ -280,3 +280,22 @@ describe('the tab labels with large text (T-1943)', () => {
     expect(screen.getByRole('tab').getAttribute('aria-label')).toBe('מועדון');
   });
 });
+
+describe('the title (T-1954)', () => {
+  const size = () => parseFloat(getComputedStyle(screen.getByRole('heading')).fontSize);
+  it('at the usual text size it has the type\u2019s size', () => {
+    show(<Screen title="Emergency">{null}</Screen>, back());
+    expect(size()).toBe(mobileLight.typography.title1.fontSize);
+  });
+
+  it('with large text a long word gets smaller, and no word is broken inside itself', () => {
+    phone.fontScale = 2;
+    show(<Screen title="Emergency">{null}</Screen>, back());
+    expect(getComputedStyle(screen.getByRole('heading')).overflowWrap).toBe('normal');
+    expect(size()).toBeLessThan(mobileLight.typography.title1.fontSize);
+    expect(size() * 2).toBeGreaterThanOrEqual(mobileLight.typography.title1.fontSize);
+    cleanup();
+    show(<Screen title="Pay a friend now">{null}</Screen>, back());
+    expect(size()).toBe(mobileLight.typography.title1.fontSize);
+  });
+});
