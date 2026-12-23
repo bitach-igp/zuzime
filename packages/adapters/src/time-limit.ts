@@ -1,0 +1,37 @@
+// The time limit of a request to a text, push or mail provider (T-1995, REQ-NOT-001).
+//
+// A call that ends at the limit may have reached the provider, so it is answered as a lost connection is, PROVIDER_UNAVAILABLE, and no client
+// sends again by itself. What happens next is the caller's: a one-time code is closed and the member asks for another, `NoticeGate` tries a
+// stored text again after its wait.
+
+/**
+ * How long one request may take, the reading of its answer included. It is under the ten seconds the API gives its open requests at a
+ * shutdown (`DRAIN_MS` in apps/api/src/main.ts), so a request that waits on a provider still gets its answer.
+ */
+export const SEND_TIMEOUT_MS = 8_000;
+
+/**
+ * Runs `call`, and at the limit answers what `atLimit` returns or throws and aborts the signal `call` was given. The answer does not wait
+ * for the abort, so a step that has no signal (the AWS SDK finding its credentials) is bounded too. The timer never keeps the process alive.
+ */
+export function withinLimit<T>(ms: number, call: (signal: AbortSignal) => Promise<T>, atLimit: () => T): Promise<T> {
+  const abort = new AbortController();
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      // Settled before the abort: what the aborted request then throws changes nothing.
+      try {
+        resolve(atLimit());
+      } catch (e) {
+        reject(e);
+      }
+      abort.abort();
+    }, ms);
+    timer.unref();
+    call(abort.signal).then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
+/** The end of an AWS call at the limit. The adapters read only the `name` of an error, and put it in their own. */
+export function awsTimeout(): never {
+  throw Object.assign(new Error('timeout'), { name: 'timeout' });
+}
