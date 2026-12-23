@@ -1721,6 +1721,24 @@ describe('TST-WAL-002 choose the institution (T-1781)', () => {
       expect(names(t)).toEqual([B.institutionName]);
     });
 
+    it('a repeat of a request with no answer yet into an institution that takes no payment is let go, and the member is asked', async () => {
+      const t = await restarted(lost(), [refuse(404, 'FEATURE_OFF', HOSTED_DETAILS.institution), pageLoad()], { lists: [TWO] });
+      expect(t.pending.read(SELF)).toBeUndefined();
+      expect(t.model.store.get()).toMatchObject({ held: undefined, attemptKey: undefined, enrolmentId: undefined, error: { key: 'fund.hosted.enrolment.gone' } });
+      expect(names(t)).toEqual([A.institutionName, B.institutionName]);
+    });
+
+    it.each([
+      ['other words', refuse(404, 'FEATURE_OFF', 'The wallet is not enabled')],
+      ['the words of an institution under another code', refuse(403, 'FORBIDDEN', HOSTED_DETAILS.institution)],
+    ])('a repeat refused with %s keeps the request as it is and asks nothing', async (_name, refusal) => {
+      const t = await restarted(lost(), [refusal, pageLoad()]);
+      expect(t.model.store.get()).toMatchObject({ held: { restored: true }, attemptKey: 'key-2' });
+      expect([t.pending.read(SELF)?.key, t.reads.lists]).toEqual(['key-2', 0]);
+      await t.model.checkPending();
+      expect(t.loads).toEqual([t.first, t.first]);
+    });
+
     it('the same field with other words may hide a load that was made, so the request is kept as it is', async () => {
       const t = await restarted(lost(), [refuse(422, 'VALIDATION_FAILED', 'Some other text', { field: 'enrolmentId' }), pageLoad()]);
       expect(t.model.store.get()).toMatchObject({ held: { restored: true }, attemptKey: 'key-2', error: { key: 'fund.hosted.account' }, institutions: undefined });

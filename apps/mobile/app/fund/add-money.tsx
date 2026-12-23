@@ -14,7 +14,6 @@ import { Banner, Button, Card, ListRow, Screen, SegmentedControl, Skeleton, Text
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useOpener } from '../../src/linking.ts';
-import { useTheme } from '../../src/theme.ts';
 import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { createAddMoneyModel, crossCurrency, fmt, institutionNeeded, offeredMethods, parseAmount, type AddMoneyModel } from './add-money.model.ts';
 

@@ -188,6 +188,8 @@ function lets(e: unknown, first: boolean, hosted: boolean): boolean {
   if (p?.['detailsRequired'] === true || p?.['enrolmentRequired'] === true || p?.['field'] === 'consent' || errorIs(e, { code: 'LIMIT_EXCEEDED' })) return true;
   // Only in the words of the check a load already made never meets; the field alone is also a check that every request meets.
   if (p?.['field'] === 'enrolmentId' && p.detail === HOSTED_DETAILS.enrolment) return true;
+  // The institution's own refusal is that same check's; any other FEATURE_OFF may come before the key is looked up.
+  if (errorIs(e, { code: 'FEATURE_OFF' }) && p?.detail === HOSTED_DETAILS.institution) return true;
   if (first && (e instanceof PasskeyCancelled || e instanceof NoPasskey || errorIs(e, { code: 'QUOTE_EXPIRED' }))) return true;
   const status = typeof e === 'object' && e !== null ? (e as { status?: unknown }).status : undefined;
   if (typeof status !== 'number' || status < 400 || status >= 500 || status === 408 || status === 409) return false;
