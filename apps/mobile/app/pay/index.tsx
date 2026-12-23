@@ -12,9 +12,10 @@ import { useOpener } from '../../src/linking.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
 import { useSession } from '../../src/session.ts';
+import { spentFlows } from '../../src/spent-flows.ts';
 import { available, createPayModel, formatMoney, inboxView, partyIdOf, type PayModel, type Problem } from './pay.model.ts';
 
-/** One model per screen, seeded from the URL (`to`, `amount`, `currency`, `note`). */
+/** One model per screen, seeded from the URL (`to`, `amount`, `currency`, `note`, and the pass's id `flow`, T-1957). */
 export function usePayModel(): PayModel {
   const api = useApi();
   const router = useRouter();
@@ -26,8 +27,8 @@ export function usePayModel(): PayModel {
   return useMemo(
     () =>
       createPayModel(
-        { pay: api.pay, router, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), locale },
-        { ...(params['to'] ? { recipient: params['to'] } : {}), ...(params['amount'] ? { amountText: params['amount'] } : {}), ...(params['note'] ? { note: params['note'] } : {}), ...(params['currency'] === 'USD' || params['currency'] === 'ILS' ? { currency: params['currency'] } : {}) },
+        { pay: api.pay, router, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale },
+        { ...(params['flow'] ? { flow: params['flow'] } : {}), ...(params['to'] ? { recipient: params['to'] } : {}), ...(params['amount'] ? { amountText: params['amount'] } : {}), ...(params['note'] ? { note: params['note'] } : {}), ...(params['currency'] === 'USD' || params['currency'] === 'ILS' ? { currency: params['currency'] } : {}) },
       ),
     [api, router, device, session, locale, now, params],
   );

@@ -3,6 +3,7 @@
 // Keeping the seam lets the view models and tests run without the Expo SDK.
 import { createContext, useContext } from 'react';
 import type { ServiceStatus } from './api.ts';
+import type { TabIconName } from './components/Icon.tsx';
 import type { CopyKey } from './i18n.ts';
 
 export type Href = string;
@@ -14,6 +15,14 @@ export interface Router {
   push(href: Href): void;
   replace(href: Href): void;
   back(): void;
+  /** Goes to a screen and leaves nothing of the flow behind it (T-1957). The app and `memoryRouter` always have it; call `finish()`. */
+  finish?(href: Href): void;
+}
+
+/** Leaves a finished flow through `router.finish`; a stand-in without it has no stack to empty, so it replaces. */
+export function finish(router: Router, to: Href): void {
+  if (router.finish) router.finish(to);
+  else router.replace(to);
 }
 
 export const RouterContext = createContext<Router | undefined>(undefined);
@@ -31,7 +40,7 @@ export const ParamsProvider = ParamsContext.Provider;
 export const useParams = (): Readonly<Record<string, string | undefined>> => useContext(ParamsContext);
 
 /** In-memory router for tests and previews. */
-export function memoryRouter(initial: Href = '/'): Router & { history: Href[]; current: () => Href } {
+export function memoryRouter(initial: Href = '/'): Required<Router> & { history: Href[]; current: () => Href } {
   const history: Href[] = [initial];
   return {
     history,
@@ -39,6 +48,7 @@ export function memoryRouter(initial: Href = '/'): Router & { history: Href[]; c
     push: (href) => void history.push(href),
     replace: (href) => void history.splice(history.length - 1, 1, href),
     back: () => void (history.length > 1 && history.pop()),
+    finish: (href) => void history.splice(0, history.length, href),
   };
 }
 
@@ -58,14 +68,14 @@ export interface TabDef {
   root: string;
   href: Href;
   label: CopyKey;
-  glyph: string;
+  icon: TabIconName;
 }
 export const TABS: readonly TabDef[] = [
-  { key: 'home', root: '(tabs)', href: '/(tabs)/home', label: 'tabs.home', glyph: '⌂' },
-  { key: 'card', root: 'card', href: '/card', label: 'tabs.card', glyph: '▭' },
-  { key: 'club', root: 'club', href: '/club', label: 'tabs.club', glyph: '◇' },
-  { key: 'pay', root: 'pay', href: '/pay', label: 'tabs.pay', glyph: '↗' },
-  { key: 'help', root: 'help', href: '/help', label: 'tabs.help', glyph: '?' },
+  { key: 'home', root: '(tabs)', href: '/(tabs)/home', label: 'tabs.home', icon: 'tab-home' },
+  { key: 'card', root: 'card', href: '/card', label: 'tabs.card', icon: 'tab-card' },
+  { key: 'club', root: 'club', href: '/club', label: 'tabs.club', icon: 'tab-club' },
+  { key: 'pay', root: 'pay', href: '/pay', label: 'tabs.pay', icon: 'tab-pay' },
+  { key: 'help', root: 'help', href: '/help', label: 'tabs.help', icon: 'tab-help' },
 ];
 
 /** The tab a route belongs to, or undefined for a screen outside the tabs (sign-in, add money, wallet detail, settings). */

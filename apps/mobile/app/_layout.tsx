@@ -13,6 +13,7 @@ import { uuidv7 } from '@zuz/domain';
 import { createClient } from '@zuz/sdk';
 import { ApiProvider, SEND_CALL_TIMEOUT_MS, sdkApi, subjectOf, surfaceOn, type Api, type Capabilities, type SavedPaymentMethod, type ServiceStatus } from '../src/api.ts';
 import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
+import { BrowserSignInProvider, type BrowserSignIn } from '../src/browser-sign-in.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
 import { DeviceProvider, type Device } from '../src/device.ts';
@@ -25,15 +26,17 @@ import { forgetNotificationSaves } from './settings/notifications.model.ts';
 import { CONSENT_HREF, ConsentGateProvider, createConsentGate, legalBuild, type ConsentGate } from '../src/consent.ts';
 import { useStore } from '../src/model.ts';
 import { NO_SUPPORT, SupportProvider, type SupportContacts } from '../src/support.ts';
-import { activeTab, ParamsProvider, RouterProvider, visibleTabs, type Router, type TabDef } from '../src/navigation.ts';
+import { activeTab, finish, ParamsProvider, RouterProvider, visibleTabs, type Router, type TabDef } from '../src/navigation.ts';
 import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type Authenticator, type SeededDevice } from '../src/passkeys.ts';
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
 import { expectedRpId, nativeAuthenticator } from '../src/native-passkeys.ts';
 import { createOpenSends, OpenSendsProvider, type OpenSends } from '../src/open-send.ts';
 import { pendingLoad } from '../src/pending-load.ts';
+import { createPerDiemSends, PerDiemSendsProvider, type PerDiemSends, type WebLocks } from '../src/per-diem-send.ts';
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
+import { spentFlows } from '../src/spent-flows.ts';
 import type { IntentSeenStore } from './intent.model.ts';
 import { withPush, type PushRegistrar } from '../src/push.ts';
 import { createSessionRefresher, sdkRefresh } from '../src/session-refresh.ts';
@@ -64,12 +67,16 @@ export interface RootDeps {
   session: Session;
   /** The key of a per-diem send that got no answer, for each member (T-1900). Kept through sign-out. */
   openSends: OpenSends;
+  /** The one service for per-diem sends and the lock while one is unanswered (T-1937). */
+  perDiemSends: PerDiemSends;
   authenticator: Authenticator;
   opener: Opener;
   locale: Locale;
   device: Device;
   /** The phone's scanner sheet (T-1922); absent on web: no camera. */
   scanSheet?: ComponentType | undefined;
+  /** The phone's sign-in browser (T-1919); absent on web. */
+  browserSignIn?: BrowserSignIn | undefined;
   /** Where the one-time prompts are remembered (T-1758); absent: in memory for the run. */
   seenStore?: IntentSeenStore | undefined;
   /** Held while the member owes a consent (T-0062). */
@@ -112,8 +119,8 @@ export function guard(signedIn: boolean, segments: readonly string[], resume?: s
     return `${CONSENT_HREF}?returnTo=${encodeURIComponent(here)}`;
   }
   // An invite link is read signed out and accepted signed in (T-0626), and a funder's invite (T-0309) and a funding link (T-1373) are read and
-  // accepted signed in, and the profile step (T-1102) follows sign-in: the auth screens that keep a member.
-  if (inAuth && (segments[1] === 'invite' || segments[1] === 'join' || segments[1] === 'link' || segments[1] === 'consent' || segments[1] === 'profile')) return undefined;
+  // accepted signed in, the profile step (T-1102) follows sign-in, and the identity check (T-1957) is opened from Home: the auth screens that keep a member.
+  if (inAuth && (segments[1] === 'kyc' || segments[1] === 'invite' || segments[1] === 'join' || segments[1] === 'link' || segments[1] === 'consent' || segments[1] === 'profile')) return undefined;
   const nowhere = segments.length === 0 || segments[0]!.startsWith('+') || segments[0]!.startsWith('[');
   return inAuth || nowhere ? (resume ?? HOME_HREF) : undefined;
 }
@@ -151,9 +158,12 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       // Only on leaving a signed-in session (T-1769): a launch that is still restoring keeps the pending payment.
       pendingLoad.clear();
       forgetNotificationSaves();
+      deps.perDiemSends.dropIntents();
     }
     wasSignedIn.current = signedIn;
-  }, [signedIn, entry]);
+  }, [signedIn, entry, deps.perDiemSends]);
+  // The lock of whoever is signed in now, not the last member's (T-1937).
+  useEffect(() => void deps.perDiemSends.refresh(), [account, deps.perDiemSends]);
   // A request link (T-1136): held in memory when the app opens on one, claimed once the member is signed in, owes no consent and
   // is past the sign-up screens (consent, profile, verification are (auth) screens), and T1 is approved. The token never enters a
   // route, a query string or a log, so the sign-in redirect does not carry it: this holder does.
@@ -225,8 +235,10 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
             <ConsentGateProvider value={deps.consent}>
               <SessionProvider value={deps.session}>
                <OpenSendsProvider value={deps.openSends}>
+               <PerDiemSendsProvider value={deps.perDiemSends}>
                <SeenStoreProvider value={deps.seenStore}>
                 <AuthenticatorProvider value={deps.authenticator}>
+                 <BrowserSignInProvider value={deps.browserSignIn}>
                   <OpenerProvider value={deps.opener}>
                     <DeviceProvider value={deps.device}>
                      <SupportProvider value={deps.support ?? NO_SUPPORT}>
@@ -254,8 +266,10 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                      </SupportProvider>
                     </DeviceProvider>
                   </OpenerProvider>
+                 </BrowserSignInProvider>
                 </AuthenticatorProvider>
                </SeenStoreProvider>
+               </PerDiemSendsProvider>
                </OpenSendsProvider>
               </SessionProvider>
             </ConsentGateProvider>
@@ -311,7 +325,7 @@ function useLinkEntry(deps: RootDeps, router: Router, account: { current: string
     const base = deps.linkBase;
     let entry: LinkEntry | undefined;
     if (base) {
-      const model = createRequestLinkModel({ links: deps.api.requestLinks, share: () => Promise.resolve(), router: { push: (h) => latest.current.push(h), replace: (h) => latest.current.replace(h), back: () => latest.current.back() }, linkBase: base, locale: deps.locale });
+      const model = createRequestLinkModel({ links: deps.api.requestLinks, share: () => Promise.resolve(), router: { push: (h) => latest.current.push(h), replace: (h) => latest.current.replace(h), back: () => latest.current.back(), finish: (h) => finish(latest.current, h) }, linkBase: base, locale: deps.locale });
       entry = createLinkEntry({ model, kyc: deps.api.kyc, base, scrub: deps.scrubUrl });
     }
     made.current = { deps, entry };
@@ -365,10 +379,10 @@ function Chrome({ signedIn, segments, router, tabs, children }: { signedIn: bool
       <TabBar
         testID="tab-bar"
         active={active}
-        items={tabs.map((x) => ({ key: x.key, label: t(x.label, locale), glyph: x.glyph }))}
+        items={tabs.map((x) => ({ key: x.key, label: t(x.label, locale), icon: x.icon }))}
         onSelect={(key) => {
           const tab = tabs.find((x) => x.key === key);
-          if (tab) router.replace(tab.href);
+          if (tab) finish(router, tab.href);
         }}
       />
     </View>
@@ -448,6 +462,8 @@ export interface Platform {
   language?: string | undefined;
   /** The browser's navigator, for the device binding (T-0528). */
   navigator?: BrowserNavigator | undefined;
+  /** The browser's locks, which keep two tabs from sending at once (T-1937); a phone needs none. */
+  locks?: WebLocks | undefined;
   /** The native modules of a phone build (T-1250); absent on web and in tests. */
   native?: NativeBindings | undefined;
   /** The clock the session refresh reads expiry from (T-1251); the real one when absent. */
@@ -461,6 +477,8 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   const secure = platform.native?.secureStore;
   // A store failure is reported in fixed words that hold nothing of the record.
   pendingLoad.bind(secure, (e) => console.warn(e.message));
+  // The passes through the pay flow that left the phone (T-1957): this device only, kept through sign-out.
+  spentFlows.bind(secure ? secureInstallIdStore(secure) : platform.storage, platform.now);
   const stored = secure ? secureSession(secure, installId(secureInstallIdStore(secure), () => uuidv7())) : memorySession(installId(platform.storage, () => uuidv7()));
   // Not available in this build yet (the eSIM usage has no operation in the contract). Same pattern as `extras` below.
   const unbound = () => Promise.reject(new Error('Not available in this build yet'));
@@ -512,11 +530,13 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   // A per-diem send takes its step-up before it pins the token (T-1738), and a step-up that never answers must not hold the send for ever.
   const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
   const opener: Opener = { openURL: (url) => Linking.openURL(url).then(() => undefined), openSettings: () => Linking.openSettings() };
+  // This device only, as the install id; the browser's storage on web (T-1900).
+  const openSends = createOpenSends(secure ? secureInstallIdStore(secure) : platform.storage);
   return {
     api,
     session,
-    // This device only, as the install id; the browser's storage on web (T-1900).
-    openSends: createOpenSends(secure ? secureInstallIdStore(secure) : platform.storage),
+    openSends,
+    perDiemSends: createPerDiemSends({ api: api.perDiem, openSends, session, locks: secure ? 'one_screen' : platform.locks }),
     authenticator,
     opener,
     // A phone's own language (T-1931), which holds a choice made for this app in the phone's settings; a browser's on web.
@@ -524,6 +544,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     // A phone answers from its own modules (T-1254); web and tests keep the browser's.
     device: platform.native?.device ?? webDevice(platform.navigator),
     ...(platform.native?.scanSheet ? { scanSheet: platform.native.scanSheet } : {}),
+    ...(platform.native?.browserSignIn ? { browserSignIn: platform.native.browserSignIn } : {}),
     seenStore: createSeenStore({ secure, storage: platform.storage }),
     consent: createConsentGate(),
     appearance: createSharedAppearance(),
@@ -550,13 +571,26 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
 
 const first = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
 
+/** The app's `Router` over expo-router's. `dismissAll` is asked for only with something to close: with nothing, no screen handles it. */
+export function bindRouter(expo: ReturnType<typeof useExpoRouter>): Required<Router> {
+  return {
+    push: (h) => expo.push(h as ExpoHref),
+    replace: (h) => expo.replace(h as ExpoHref),
+    back: () => expo.back(),
+    finish: (h) => {
+      if (expo.canDismiss()) expo.dismissAll();
+      expo.replace(h as ExpoHref);
+    },
+  };
+}
+
 export default function RootLayout() {
   const expo = useExpoRouter();
   const segments = useSegments();
   const search = useGlobalSearchParams();
   const ready = useRootNavigationState()?.key !== undefined;
   const params = useMemo(() => Object.fromEntries(Object.entries(search).map(([k, v]) => [k, first(v)])), [search]);
-  const router = useMemo<Router>(() => ({ push: (h) => expo.push(h as ExpoHref), replace: (h) => expo.replace(h as ExpoHref), back: () => expo.back() }), [expo]);
+  const router = useMemo<Router>(() => bindRouter(expo), [expo]);
   const deps = useRef<RootDeps | undefined>(undefined);
   const [, setSessionTick] = useState(0);
   deps.current ??= createRootDeps(parseMobileConfig(buildEnv()), {
@@ -565,6 +599,7 @@ export default function RootLayout() {
     persona: params['persona'],
     language: globalThis.navigator?.language,
     navigator: globalThis.navigator,
+    locks: globalThis.navigator?.locks,
     native: nativeBindings(),
   });
   const root = deps.current;

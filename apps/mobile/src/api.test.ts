@@ -52,6 +52,26 @@ describe('passkey binding (T-0120)', () => {
   });
 });
 
+describe('browser sign-in binding (T-1919, TST-AUTH-004)', () => {
+  it('reads the providers, and sends the install id with the start and with the exchange', async () => {
+    const seen: { method: string; path: string; body: unknown; headers: Headers }[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ method: init?.method ?? 'GET', path: new URL(url).pathname + new URL(url).search, body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: new Headers(init?.headers) });
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    await api.social.providers();
+    await api.social.start({ provider: 'apple', challenge: 'C' });
+    await api.social.exchange({ code: 'K', verifier: 'V' });
+    expect(seen.map(({ method, path, body }) => ({ method, path, body }))).toEqual([
+      { method: 'GET', path: '/v1/auth/social/providers', body: undefined },
+      { method: 'POST', path: '/v1/auth/social/start', body: { provider: 'apple', deviceId: 'install-7f3a', challenge: 'C' } },
+      { method: 'POST', path: '/v1/auth/social/exchange', body: { code: 'K', verifier: 'V', deviceId: 'install-7f3a' } },
+    ]);
+    for (const { headers } of seen) for (const h of ['x-step-up', 'idempotency-key']) expect(headers.has(h), h).toBe(false);
+  });
+});
+
 // T-1136: request links and recipient invites over the SDK. Paths, methods and bodies are exact; the claim token travels in the BODY and
 // never in a URL; FEATURE_OFF and the one dead-link 404 stay two different codes the screens read.
 describe('request links and recipient invites binding (T-1136)', () => {

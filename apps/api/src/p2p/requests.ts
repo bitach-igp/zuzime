@@ -6,10 +6,16 @@
 //
 // One outcome per request (T-1885): a request leaves `open` for `paid` inside the transaction that posts or holds its send
 // (`claimRequest`, the send's guard), and for `declined`, `cancelled` or `expired` only while the row is still `open`.
+//
+// Texts (T-1752, request-notices.ts): a request tells its payer once, and the call that moved one to `declined` tells its requester, each after
+// the write is committed. The replay of a create or a split tells the payers an earlier run did not reach. A claimed link, a cancel and an
+// expiry tell nobody.
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database, SqlClient } from '../db.ts';
+import type { DisplayNameService } from '../me/display-name.ts';
 import type { Transfer } from '../transfers/service.ts';
+import type { PaymentRequestNotices } from './request-notices.ts';
 import { isLedgerSend, type P2pSendService, type TransferView } from './send.ts';
 
 export const REQUEST_TTL_MS = 14 * 24 * 60 * 60_000;
@@ -44,6 +50,8 @@ export interface PaymentRequestView {
   transferId?: string;
   createdAt: string;
   expiresAt: string;
+  /** Untrusted member text (T-1751): the name the requester set, only from `inbox` and only to the member asked to pay. */
+  requesterName?: string;
 }
 
 export interface SplitView {
@@ -117,14 +125,20 @@ export class PaymentRequestService {
   private readonly db: Database;
   private readonly send: P2pSendService;
   private readonly identity: IdentityRepository;
+  private readonly names: Pick<DisplayNameService, 'getMany'>;
+  private readonly notices: Pick<PaymentRequestNotices, 'received' | 'declined'>;
   constructor(
     db: Database,
     send: P2pSendService,
     identity: IdentityRepository,
+    names: Pick<DisplayNameService, 'getMany'>,
+    notices: Pick<PaymentRequestNotices, 'received' | 'declined'>,
   ) {
     this.db = db;
     this.send = send;
     this.identity = identity;
+    this.names = names;
+    this.notices = notices;
   }
 
   /** POST /requests. Idempotent by key. */
@@ -137,12 +151,15 @@ export class PaymentRequestService {
     const existing = await this.byKey(key);
     if (existing) {
       if (existing.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+      await this.notices.received([existing], now);
       return view(existing);
     }
-    return view(await this.insert({ key, requester: requesterPartyId, payer, amount, note, now }));
+    const request = await this.insert({ key, requester: requesterPartyId, payer, amount, note, now });
+    await this.notices.received([request], now);
+    return view(request);
   }
 
-  /** POST /splits: one request per other participant. Idempotent by key (the split id is derived from it). */
+  /** POST /splits: one request per other participant, all stored together or none. Idempotent by key (the split id is derived from it). */
   async split(requesterPartyId: string, body: unknown, key: string, now: Date): Promise<SplitView> {
     const b = (body ?? {}) as { total?: unknown; participants?: unknown; note?: unknown };
     const total = parseAmount(b.total);
@@ -161,38 +178,55 @@ export class PaymentRequestService {
     const existing = await this.bySplitKey(key);
     if (existing.length > 0) {
       if (existing[0]!.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+      await this.notices.received(existing, now);
       return { id: existing[0]!.splitId!, total: toWire(total), share: toWire(existing[0]!.amount), requests: existing.map(view) };
     }
     const splitId = uuidv7(now);
-    const requests: PaymentRequest[] = [];
-    for (const [i, payer] of others.entries()) requests.push(await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }));
+    const requests = await this.db.transaction(async (tx) => {
+      const stored: PaymentRequest[] = [];
+      for (const [i, payer] of others.entries()) stored.push(await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }, tx));
+      return stored;
+    });
+    await this.notices.received(requests, now);
     return { id: splitId, total: toWire(total), share: toWire(share), requests: requests.map(view) };
   }
 
   /**
    * A request link was claimed (T-1109): the ordinary request, addressed to the claimer, inside the caller's transaction so
    * the link and the request change together. The key is derived from the link, so a replay is the same request. The 14 days
-   * run from the claim; nothing here moves money.
+   * run from the claim; nothing here moves money. The claimer is the payer and is looking at it, so no text goes.
    */
   async createForClaim(tx: SqlClient, i: { key: string; requester: string; payer: string; amount: Money; note?: string | undefined; now: Date }): Promise<PaymentRequest> {
     return this.insert(i, tx);
   }
 
-  /** GET /requests: what the member owes and what they asked for, open first, newest first. */
+  /**
+   * GET /requests: what the member owes and what they asked for, open first, newest first. A request the member is asked to pay, in any
+   * state, says who asked (T-1751) when the requester has set a name and their account is not closed.
+   */
   async inbox(partyId: string, now: Date): Promise<{ items: PaymentRequestView[] }> {
     await this.expireDue(now);
     const r = await this.db.query<Row>(
       `select * from ops.payment_request where payer_party_id = $1 or requester_party_id = $1 order by (status = 'open') desc, created_at desc, id desc limit 200`,
       [partyId],
     );
-    return { items: r.rows.map(toRequest).map(view) };
+    const requests = r.rows.map(toRequest);
+    const asked = (x: PaymentRequest): boolean => x.payerPartyId === partyId && x.requesterPartyId !== partyId;
+    // A name that cannot be read is left out: the member still sees what they are asked to pay.
+    const names = await this.namesOf(requests.filter(asked).map((x) => x.requesterPartyId)).catch(() => undefined);
+    return {
+      items: requests.map((x) => {
+        const name = asked(x) ? names?.get(x.requesterPartyId)?.displayName : undefined;
+        return { ...view(x), ...(name ? { requesterName: name } : {}) };
+      }),
+    };
   }
 
   /** POST /requests/{id}/pay: the payer sends the amount through the ordinary send; paying twice is one transfer. */
   async pay(payerPartyId: string, requestId: string, now: Date): Promise<PaymentRequestView & { transfer: TransferView }> {
     let req = await this.mine(requestId, payerPartyId, 'payer');
     if (req.status === 'open' && Date.parse(req.expiresAt) <= now.getTime()) {
-      req = await this.close(req.id, 'expired', now);
+      req = (await this.close(req.id, 'expired', now)).request;
     }
     if (req.status === 'paid' && req.transferId) return this.answerPaid(req, now);
     if (req.status !== 'open') throw new RequestClosedError(req.status);
@@ -249,6 +283,12 @@ export class PaymentRequestService {
 
   // ---- internals ----
 
+  /** The set names of these requesters: one read of the accounts, then one of the names. A closed account is not named, as in the recipient lookup. */
+  private async namesOf(partyIds: readonly string[]): ReturnType<DisplayNameService['getMany']> {
+    const users = await this.identity.findUsers(partyIds);
+    return this.names.getMany([...users.values()].filter((u) => u.status !== 'closed').map((u) => u.partyId));
+  }
+
   private async mine(requestId: string, partyId: string, role: 'payer' | 'requester'): Promise<PaymentRequest> {
     const req = await this.get(requestId);
     if (!req || (role === 'payer' ? req.payerPartyId : req.requesterPartyId) !== partyId) throw new DomainError('NOT_FOUND', 'Request not found');
@@ -282,15 +322,16 @@ export class PaymentRequestService {
     return r.rows.map(toRequest);
   }
 
-  /** `open` to the given state, and the row as it then stands (another answer may have got there first). */
-  private async close(id: string, status: RequestStatus, now: Date): Promise<PaymentRequest> {
-    await this.db.query(`update ops.payment_request set status = $2, updated_at = $3 where id = $1 and status = 'open'`, [id, status, now]);
-    return (await this.get(id))!;
+  /** `open` to the given state, and the row as it then stands (another answer may have got there first); `moved` is true for the one call that moved it. */
+  private async close(id: string, status: RequestStatus, now: Date): Promise<{ request: PaymentRequest; moved: boolean }> {
+    const r = await this.db.query(`update ops.payment_request set status = $2, updated_at = $3 where id = $1 and status = 'open' returning id`, [id, status, now]);
+    return { request: (await this.get(id))!, moved: r.rows.length > 0 };
   }
 
   private async refuse(req: PaymentRequest, status: 'declined' | 'cancelled', now: Date): Promise<PaymentRequestView> {
-    const found = req.status === 'open' ? await this.close(req.id, status, now) : req;
+    const { request: found, moved } = req.status === 'open' ? await this.close(req.id, status, now) : { request: req, moved: false };
     if (found.status !== status) throw new RequestClosedError(found.status);
+    if (moved && status === 'declined') await this.notices.declined(found);
     return view(found);
   }
 

@@ -7,6 +7,12 @@ export type Locale = 'en' | 'he';
 const en = {
   'common.retry': 'Try again',
   'common.back': 'Back',
+  'common.done': 'Done',
+  'common.notNow': 'Not now',
+  'pay.amount.unanswered': 'We did not get an answer about your last payment. Check your activity before you send again.',
+  'pay.confirm.nothing': 'There is nothing to send here.',
+  'pay.unchecked': 'We could not check your last payment on this device. Check your activity, then start the payment again if it is not there.',
+  'pay.send.notSent': 'Your passkey was not confirmed, so nothing was sent. You can try again.',
   'common.cancel': 'Cancel',
   'common.continue': 'Continue',
   'common.loading': 'Loading',
@@ -38,6 +44,11 @@ const en = {
   'signin.error.locked': 'This account is locked for now. Try again later or contact support.',
   'signin.error.rateLimited': 'Too many attempts. Wait a minute and try again.',
   'signin.error.phoneUnsupported': "We can't send a code to this phone number. Try a different number.",
+  'signin.social.apple': 'Continue with Apple',
+  'signin.social.google': 'Continue with Google',
+  'signin.social.notLinked': 'No member is linked to this Apple or Google account. Sign in with your passkey first, then you can add it in Settings.',
+  'signin.social.refused': 'This sign-in was not accepted. Try again, or sign in with your passkey.',
+  'signin.social.unavailable': 'Signing in with Apple or Google is unavailable right now. Sign in with your passkey.',
 
   'verify.title': 'Enter the code',
   'verify.subtitle': 'We sent a 6-digit code to {phone}.',
@@ -490,6 +501,8 @@ const en = {
   'pay.inbox.title': 'Requests',
   'pay.inbox.owed': 'You owe',
   'pay.inbox.asked': 'You asked',
+  'pay.inbox.asks': '{name} asks for {amount}',
+  'pay.inbox.askedBy': 'Asked by {name}',
   'pay.inbox.empty.title': 'No requests',
   'pay.inbox.empty.body': 'Requests you send or receive show up here for 14 days.',
   'pay.inbox.pay': 'Pay {amount}',
@@ -868,7 +881,7 @@ const en = {
   'connect.gone': 'This request has expired or was already answered. Go back to the assistant and start again.',
   'connect.revokeLater': 'You can disconnect it any time in Settings, Assistants.',
   'name.title': 'Your name',
-  'name.subtitle': 'People who pay you see your first name and the first letter of your last name.',
+  'name.subtitle': 'People who pay you, or whom you ask to pay, see your first name and the first letter of your last name.',
   'name.first': 'First name',
   'name.last': 'Last name',
   'name.lastHelper': 'Only its first letter is kept. Clear it to show your first name alone.',
@@ -1227,6 +1240,35 @@ const en = {
   'payout.cancel.no': 'Keep it',
   'payout.cancel.unknown': 'We did not get an answer, so we do not know if this payout was cancelled.',
   'payout.cancel.moved': 'This payout has moved on and can no longer be cancelled.',
+  // The new screens of the redesign (T-1942; used by T-1944 to T-1948).
+  'home.action.add': 'Add',
+  'home.action.send': 'Send',
+  'home.action.requests': 'Request',
+  'home.action.convert': 'Convert',
+  'home.purse.available.ILS': 'Shekels available',
+  'home.purse.available.USD': 'Dollars available',
+  'home.openSettings': 'Settings',
+  'settings.title': 'Settings',
+  'settings.edit': 'Edit',
+  'settings.name.hint': 'The name people see when they pay you',
+  'settings.name.none': 'Add your name',
+  'settings.group.money': 'Money',
+  'settings.group.you': 'About you',
+  'settings.group.app': 'App',
+  'settings.group.more': 'More',
+  'settings.value.ILS': 'Shekels',
+  'settings.value.USD': 'Dollars',
+  'settings.value.as_sent': 'As sent',
+  'settings.qualification.pending': 'In review',
+  'settings.qualification.verified': 'Approved',
+  'settings.qualification.needs_more': 'More needed',
+  'settings.qualification.rejected': 'Not approved',
+  'tx.when.stateAndTime': '{state} · {when}',
+  'pay.amount.dollars': 'Dollars',
+  'pay.amount.shekels': 'Shekels',
+  'pay.amount.member': 'Zuz member',
+  'pay.amount.change': 'Change',
+  'pay.amount.requestInstead': 'Request it instead',
 } as const;
 
 export type CopyKey = keyof typeof en;
@@ -1234,6 +1276,12 @@ export type CopyKey = keyof typeof en;
 const he: Record<CopyKey, string> = {
   'common.retry': 'נסו שוב',
   'common.back': 'חזרה',
+  'common.done': 'סיום',
+  'common.notNow': 'לא עכשיו',
+  'pay.amount.unanswered': 'לא קיבלנו תשובה על התשלום האחרון. בדקו את הפעילות לפני שתשלחו שוב.',
+  'pay.confirm.nothing': 'אין כאן מה לשלוח.',
+  'pay.unchecked': 'לא הצלחנו לבדוק את התשלום האחרון במכשיר הזה. בדקו את הפעילות, ואם הוא לא מופיע שם, התחילו את התשלום מחדש.',
+  'pay.send.notSent': 'מפתח הגישה לא אושר, ולכן לא נשלח דבר. אפשר לנסות שוב.',
   'common.cancel': 'ביטול',
   'common.continue': 'המשך',
   'common.loading': 'טוען',
@@ -1265,6 +1313,16 @@ const he: Record<CopyKey, string> = {
   'signin.error.locked': 'החשבון נעול כרגע. נסו מאוחר יותר או פנו לתמיכה.',
   'signin.error.rateLimited': 'יותר מדי ניסיונות. המתינו דקה ונסו שוב.',
   'signin.error.phoneUnsupported': 'לא ניתן לשלוח קוד למספר הטלפון הזה. נסו מספר אחר.',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.apple': 'המשך עם Apple',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.google': 'המשך עם Google',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.notLinked': 'אין חבר שמקושר לחשבון Apple או Google הזה. היכנסו קודם עם מפתח הגישה, ואז אפשר להוסיף אותו בהגדרות.',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.refused': 'הכניסה הזו לא התקבלה. נסו שוב, או היכנסו עם מפתח הגישה.',
+  // DRAFT, unreviewed (T-1919): joins the open Hebrew copy review.
+  'signin.social.unavailable': 'הכניסה עם Apple או Google לא זמינה כרגע. היכנסו עם מפתח הגישה.',
 
   'verify.title': 'הזינו את הקוד',
   'verify.subtitle': 'שלחנו קוד בן 6 ספרות אל {phone}.',
@@ -1764,6 +1822,10 @@ const he: Record<CopyKey, string> = {
   'pay.inbox.title': 'בקשות',
   'pay.inbox.owed': 'אתם חייבים',
   'pay.inbox.asked': 'ביקשתם',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'pay.inbox.asks': 'בקשה מאת {name}: {amount}',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'pay.inbox.askedBy': 'לבקשת {name}',
   'pay.inbox.empty.title': 'אין בקשות',
   'pay.inbox.empty.body': 'בקשות שאתם שולחים או מקבלים מופיעות כאן במשך 14 ימים.',
   'pay.inbox.pay': 'תשלום {amount}',
@@ -2168,7 +2230,8 @@ const he: Record<CopyKey, string> = {
   'connect.gone': 'הבקשה פגה או שכבר נענתה. חזרו לעוזר והתחילו מחדש.',
   'connect.revokeLater': 'אפשר לנתק בכל עת בהגדרות, עוזרים.',
   'name.title': 'השם שלכם',
-  'name.subtitle': 'מי שמשלם לכם רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'name.subtitle': 'מי שמשלם לכם, או שביקשתם ממנו לשלם, רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
   'name.first': 'שם פרטי',
   'name.last': 'שם משפחה',
   'name.lastHelper': 'נשמרת רק האות הראשונה. מחיקה תשאיר את השם הפרטי בלבד.',
@@ -2527,6 +2590,35 @@ const he: Record<CopyKey, string> = {
   'payout.cancel.no': 'להשאיר',
   'payout.cancel.unknown': 'לא קיבלנו תשובה, ולכן איננו יודעים אם המשיכה בוטלה.',
   'payout.cancel.moved': 'המשיכה התקדמה ואי אפשר עוד לבטל אותה.',
+  // The new screens of the redesign (T-1942; used by T-1944 to T-1948).
+  'home.action.add': 'הוספה',
+  'home.action.send': 'שליחה',
+  'home.action.requests': 'בקשה',
+  'home.action.convert': 'המרה',
+  'home.purse.available.ILS': 'שקלים זמינים',
+  'home.purse.available.USD': 'דולרים זמינים',
+  'home.openSettings': 'הגדרות',
+  'settings.title': 'הגדרות',
+  'settings.edit': 'עריכה',
+  'settings.name.hint': 'השם שאנשים רואים כשהם משלמים לכם',
+  'settings.name.none': 'הוסיפו את השם שלכם',
+  'settings.group.money': 'כסף',
+  'settings.group.you': 'עליכם',
+  'settings.group.app': 'האפליקציה',
+  'settings.group.more': 'עוד',
+  'settings.value.ILS': 'שקלים',
+  'settings.value.USD': 'דולרים',
+  'settings.value.as_sent': 'כפי שנשלח',
+  'settings.qualification.pending': 'בבדיקה',
+  'settings.qualification.verified': 'אושר',
+  'settings.qualification.needs_more': 'נדרש מידע נוסף',
+  'settings.qualification.rejected': 'לא אושר',
+  'tx.when.stateAndTime': '{state} · {when}',
+  'pay.amount.dollars': 'דולרים',
+  'pay.amount.shekels': 'שקלים',
+  'pay.amount.member': 'חבר בזוז',
+  'pay.amount.change': 'שינוי',
+  'pay.amount.requestInstead': 'לבקש במקום זאת',
 };
 
 const maps: Record<Locale, Record<CopyKey, string>> = { en, he };
@@ -2570,3 +2662,12 @@ export const intlLocale = (locale: Locale): 'en-US' | 'he-IL' => (locale === 'he
 export const LocaleContext = createContext<Locale>('en');
 export const LocaleProvider = LocaleContext.Provider;
 export const useLocale = (): Locale => useContext(LocaleContext);
+
+/**
+ * The letter an avatar shows for a name (T-1942): its first whole character in upper case, so that a mark, a skin
+ * tone, a flag or a joined emoji is not cut off. Empty for a name with nothing to show. The name is member text.
+ */
+export function initialOf(name: string): string {
+  const first = /^(?:[\u{1F1E6}-\u{1F1FF}]{2}|.\p{M}*[\u{1F3FB}-\u{1F3FF}]?(?:\u200D.\p{M}*[\u{1F3FB}-\u{1F3FF}]?)*)/u.exec(name.replace(/^[\s\p{Cf}]+/u, ''));
+  return first ? first[0].toUpperCase() : '';
+}

@@ -1,12 +1,17 @@
 export { Txt } from './Txt.tsx';
 export { Button } from './Button.tsx';
+export { ProviderButton, type ProviderButtonProps } from './ProviderButton.tsx';
 export { TextField } from './TextField.tsx';
 export { OtpInput, OTP_LENGTH } from './OtpInput.tsx';
 export { Banner } from './Banner.tsx';
 export { Badge } from './Badge.tsx';
 export { ListRow } from './ListRow.tsx';
+export { IconTile, type TileTint } from './IconTile.tsx';
+export { Avatar } from './Avatar.tsx';
+export { SectionTitle } from './SectionTitle.tsx';
 export { Screen, Card, EmptyState, Skeleton } from './Screen.tsx';
 export { Toggle } from './Toggle.tsx';
 export { QrCode } from './QrCode.tsx';
 export { BalanceHero, type HeroPurse } from './BalanceHero.tsx';
 export { TabBar, type TabItem } from './TabBar.tsx';
+export { Icon, type IconName, type TabIconName } from './Icon.tsx';
