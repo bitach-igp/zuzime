@@ -401,7 +401,7 @@ describe('the form (TST-INS-023, T-1813)', () => {
     fill(A);
     fill(B, { ...contact, email: 'ari@funder.example' });
     await press();
-    expect(note()).toBe("The payment page for Ari's fee (Tuition <b>) is not ready yet. Pages for the other fees were made: they are shown when you press “Make the payment pages” again. Wait five minutes and press it with the same details, or leave that row blank to see the others now. If it is still not ready, contact Zuz support.");
+    expect(note()).toBe("The payment page for Ari's fee (Tuition <b>) is not ready yet. The pages already made for other fees are shown when you press “Make the payment pages” again. Wait five minutes and press it with the same details, or leave that row blank to see the others now. If it is still not ready, contact Zuz support.");
     await press();
     const c = calls(COLLECT);
     expect(c[1]!.headers['idempotency-key']).toBe(c[0]!.headers['idempotency-key']);
