@@ -3,11 +3,12 @@
 // React Native scales the glyphs but not a fixed lineHeight, and a 200% label would clip. Alignment is
 // natural (start), so Hebrew sits on the right under native RTL; never a physical left or right.
 import { Text, useWindowDimensions, type TextProps, type TextStyle } from 'react-native';
-import { useTheme } from '../theme.ts';
+import { useTheme, type Theme } from '../theme.ts';
 import { useLocale } from '../i18n.ts';
 
-type Variant = 'display' | 'title1' | 'title2' | 'headline' | 'body' | 'callout' | 'caption' | 'micro';
-type Tone = 'primary' | 'secondary' | 'disabled' | 'action' | 'danger' | 'success' | 'warning' | 'onAction';
+/** Every style of the app's type scale. */
+type Variant = keyof Theme['typography'];
+type Tone = 'primary' | 'secondary' | 'disabled' | 'action' | 'danger' | 'success' | 'warning' | 'onAction' | 'onSubtle' | 'heroText' | 'heroLabel';
 
 export interface TxtProps extends TextProps {
   variant?: Variant;
@@ -33,6 +34,9 @@ export function Txt({ variant = 'body', tone = 'primary', tabular = false, style
     : tone === 'danger' ? th.color.status.danger
     : tone === 'success' ? th.color.status.success
     : tone === 'warning' ? th.color.status.warning
+    : tone === 'onSubtle' ? th.color.action.onSubtle
+    : tone === 'heroText' ? th.color.hero.text
+    : tone === 'heroLabel' ? th.color.hero.label
     : th.color.text[tone];
   const base: TextStyle = {
     fontFamily: locale === 'he' ? th.font.family.hebrew : type.fontFamily,
@@ -43,7 +47,8 @@ export function Txt({ variant = 'body', tone = 'primary', tabular = false, style
     writingDirection: locale === 'he' ? 'rtl' : 'ltr',
     textAlign: 'auto',
     ...('letterSpacing' in type ? { letterSpacing: type.letterSpacing } : {}),
-    ...(tabular ? { fontVariant: ['tabular-nums'] } : {}),
+    // The money styles carry tabular figures in the token.
+    ...(tabular || 'fontVariant' in type ? { fontVariant: ['tabular-nums'] } : {}),
   };
   return <Text allowFontScaling maxFontSizeMultiplier={MAX_FONT_SCALE} style={[base, style]} {...rest} />;
 }
