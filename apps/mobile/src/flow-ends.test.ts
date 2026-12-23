@@ -90,7 +90,7 @@ const listed = [...ENDS.flatMap((e) => e.split(':')), ...ORDINARY_BACK, ...SHARE
 
 describe('every writing screen has a decided way out (T-1958)', () => {
   it('the writing operations are read from sdkApi', () => {
-    for (const name of ['send', 'createLoad', 'convert', 'create', 'setStatus', 'updateControls', 'activate', 'orderPhysical', 'close', 'createAddonOrder', 'invite', 'cancelMembership', 'set', 'record']) expect(WRITES, name).toContain(name);
+    for (const name of ['send', 'createLoad', 'convert', 'create', 'setStatus', 'updateControls', 'activate', 'orderPhysical', 'replaceVirtual', 'close', 'createAddonOrder', 'invite', 'cancelMembership', 'set', 'record']) expect(WRITES, name).toContain(name);
     for (const name of ['listCards', 'getCard', 'listAccounts', 'members', 'memberships', 'getUsage']) expect(WRITES, name).not.toContain(name);
     expect(screens.length).toBeGreaterThanOrEqual(50);
   });
