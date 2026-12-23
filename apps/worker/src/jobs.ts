@@ -199,12 +199,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const preferences = new MemberPreferences(new PostgresPreferenceStore(db), s.identity);
   const tokenEvents = new TokenEventsJob(s.inbound, cardIssuingProcessor({ provisioning: s.provisioning, settlement: s.settlement }), clock);
   // Billing events (T-0795): stored Stripe deliveries feed DunningService. Idle unless `billing.stripe` is on and billing is bound to a real vendor
-  // (read on every run); the notice goes to the funder's most recently seen device with a push token, and nowhere when there is none.
-  const dunning = new DunningService(db, s.memberships, registry.resolve<BillingPort>('billing', market), registry.resolve<NotifyPort>('notify', market), async (partyId) => {
-    const devices = await s.identity.listDevices(partyId);
-    const to = devices.filter((d) => d.pushToken).sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))[0]?.pushToken;
-    return to ? { channel: 'push', to } : undefined;
-  }, market);
+  // (read on every run); the notice goes to the funder through the gate (T-1854).
+  const dunning = new DunningService(db, s.memberships, registry.resolve<BillingPort>('billing', market), s.noticeGate, market);
   const billingEvents = new BillingEventsJob(s.inbound, dunning, async () => {
     const mode = registry.bindingFor('billing', market)?.mode;
     return mode !== undefined && mode !== 'sim' && (await s.flags.isOn('billing.stripe'));
@@ -251,11 +247,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
   const foundingAlert = new FoundingAlertJob({ db, notify: registry.resolve<NotifyPort>('notify', market), alertTo: () => staffAlertEmail?.trim() || undefined, clock });
   const monitoring = new MonitoringJob(db, s.flags, clock);
-  // One eSIM binding per market; the alert goes to the member's most recently seen device with a push token.
-  const esim = new EsimUsagePoller(db, () => registry.resolve<EsimPort>('esim', market), registry.resolve<NotifyPort>('notify', market), async (partyId) => {
-    const devices = await s.identity.listDevices(partyId);
-    return devices.filter((d) => d.pushToken).sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))[0]?.pushToken;
-  }, market);
+  // One eSIM binding per market; the alert goes to the member through the gate (T-1854).
+  const esim = new EsimUsagePoller(db, () => registry.resolve<EsimPort>('esim', market), s.noticeGate, market);
   // Per-diem notices (T-1224): the `member-account` binding and its provider name are read when the run starts, and only with `wallet.perDiem` on.
   const perDiemNotices = new PerDiemNoticesJob({
     db,

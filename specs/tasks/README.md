@@ -1235,7 +1235,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1851](T-1851.md) | NOT | A stored queue for notices in quiet hours, behind one gate that applies a member's preferences (after T-1842, T-1848, T-1910; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1367). |
 | [T-1852](T-1852.md) | NOT | The worker releases queued notices every minute (after T-1851; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-23 (#1380). |
 | [T-1853](T-1853.md) | NOT | The payment, payout and invite-ready notices go through the gate (after T-1852; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-23 (#1413). |
-| [T-1854](T-1854.md) | NOT | The eSIM usage and billing notices go through the gate, and a scan keeps every member notice behind it (after T-1853; reviewer-money) | REQ-NOT-001, REQ-ESIM-003 | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1854](T-1854.md) | NOT | The eSIM usage and billing notices go through the gate, and a scan keeps every member notice behind it (after T-1853; reviewer-money) | REQ-NOT-001, REQ-ESIM-003 | phase 1 · BUILT 2026-12-23 (#1451). |
 | [T-1855](T-1855.md) | NOT | Tapping a notice opens the screen it is about (after T-1255, T-1256, T-1837; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
 | [T-1856](T-1856.md) | MKT | The emergency screen offers only what works: the call, with no case, location or funder option (after T-1267; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1274). |
 | [T-1857](T-1857.md) | MKT | Help cases: a member's case and its messages, kept through the concierge port on the simulator (after T-0730; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1283). |
