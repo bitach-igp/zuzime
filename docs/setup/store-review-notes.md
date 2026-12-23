@@ -41,7 +41,7 @@ What is off, and why you do not see it
 These are switched off for every account and the app hides them: no button and no placeholder text appears for them. Adding money, wallet, sending to a person, cards, donation receipts, invitations, request links, referral codes, eSIM, insurance, concierge, subscription billing and the assistant. Every account sees the same features. If you need to see a money feature, please ask us and we will send a demo video recorded on staging.
 
 Account deletion
-You can close your account in the app (Home, Close account).
+You can close your account in the app (Home, Settings, Close account).
 
 Support: [[H: support address]]
 Contact for questions: [[H: contact name]], [[H: contact phone]], [[H: contact e-mail]]
@@ -63,7 +63,7 @@ User name: none. Password: none. Zuz has no user name or password. An account is
 
 <!-- block:play-app-access:start -->
 ```text
-Test build on our staging environment: sample data, no real money. No user name or password; sign in with a passkey. Choose Create account, enter any phone number, enter the one-time code [[H: staging one-time code]], accept "Create a passkey" (screen lock needed). Same features for every account. Recording: [[H: screen-recording link]]. Close account: Home, Close account. Contact: [[H: contact name]], [[H: contact e-mail]]
+Test build on our staging environment: sample data, no real money. No user name or password; sign in with a passkey. Choose Create account, enter any phone number, enter the one-time code [[H: staging one-time code]], accept "Create a passkey" (screen lock needed). Same features for every account. Recording: [[H: screen-recording link]]. Close account: Home, Settings, Close account. Contact: [[H: contact name]], [[H: contact e-mail]]
 ```
 <!-- block:play-app-access:end -->
 
@@ -101,7 +101,7 @@ The notes claim only the "on" rows; the "off" rows are listed as off. The test r
 | Terms and privacy policy in the app | — | on |
 | Set your name, light or dark look | — | on |
 | Help tab | — | on |
-| Close account (Home, Close account) | — | on |
+| Close account (Home, Settings, Close account) | — | on |
 | Invitations | `phase1.recipientInvite` | off |
 | Request links | `phase1.requestLink` | off |
 | Referral codes | `growth.referral` | off |

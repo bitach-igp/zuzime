@@ -12,6 +12,9 @@
 // TST-WAL-008 a member's own page of P2P rows (T-1748, REQ-WAL-008, REQ-PAY-003, REQ-PAY-008): a row's state follows its
 // send; it names the other member as they named themselves, and carries the note under `untrusted`, both as data. The rows
 // a funder and an assistant read are of another type and hold none of it.
+//
+// TST-WAL-008 the category of a card spend (T-1773): one word of the funder view's closed list, on the member's own page
+// only, for a row whose merchant category code is one.
 import { randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -120,6 +123,54 @@ describe("a purse's transactions (TST-WAL-008, T-0536)", () => {
     expect((await list('dana', 'not-an-id')).status).toBe(404);
     const r = await list('dana', wallet, '', off);
     expect([r.status, (r.body as { code: string }).code]).toEqual([404, 'FEATURE_OFF']);
+  });
+});
+
+describe("a card spend's category on the member's own page (TST-WAL-008, T-1773)", () => {
+  let dana: string;
+  let purse: string;
+  let pending: string;
+  let partner: string;
+  let minute = 0;
+  const mine = async () => ((await list('dana', purse)).body as { items: MemberTransaction[] }).items;
+  /** One more card authorisation with this metadata, as the member's page shows it. */
+  async function spend(metadata: Record<string, unknown>): Promise<MemberTransaction> {
+    minute += 1;
+    await post('auth_hold', `tx-category-${minute}`, [[purse, 100n], [pending, -100n]], at(minute), { authId: `c${minute}`, ...metadata }, 'ILS');
+    return (await mine())[0]!;
+  }
+
+  beforeAll(async () => {
+    dana = people['dana']!.partyId;
+    const { accounts } = app.services;
+    purse = await accounts.memberAccount(dana, 'wallet', 'ILS');
+    pending = await accounts.memberAccount(dana, 'pending', 'ILS');
+    partner = await accounts.systemAccount('partner_settlement', 'ILS');
+  });
+
+  it('a known code has its word and an unknown code reads other; the code and the country stay beside it', async () => {
+    expect(await spend({ mcc: '5812', country: 'IL' })).toMatchObject({ kind: 'card', category: 'food_drink', mcc: '5812', country: 'IL' });
+    expect(await spend({ mcc: '6011', country: 'IL' })).toMatchObject({ category: 'other', mcc: '6011' });
+  });
+
+  it('no code, or a value that is not a merchant category code, has no category', async () => {
+    for (const metadata of [{}, { mcc: '' }, { mcc: 5812 }, { mcc: ' 5812' }, { mcc: '5812.0' }, { mcc: '0x16B4' }, { mcc: '<b>food_drink</b>' }]) expect(await spend(metadata), JSON.stringify(metadata)).not.toHaveProperty('category');
+  });
+
+  it('a load, a p2p and an fx row have none, whatever their journal carries', async () => {
+    for (const [i, kind] of ['load', 'p2p', 'fx'].entries()) await post(kind, `tx-category-${kind}`, [[partner, 100n], [purse, -100n]], at(100 + i), { mcc: '5812', country: 'IL' }, 'ILS');
+    const rows = (await mine()).slice(0, 3);
+    expect(rows.map((t) => t.kind)).toEqual(['fx', 'p2p', 'load']);
+    for (const row of rows) expect(row, row.kind).not.toHaveProperty('category');
+  });
+
+  it('the rows a funder or an assistant reads keep the code and the country and have no category', async () => {
+    await spend({ mcc: '5812', country: 'IL' });
+    const { transactions } = app.services;
+    for (const { items } of [await transactions.forAccount(purse, undefined), await transactions.page(purse, dana, undefined)]) {
+      expect(items.some((t) => t.mcc === '5812' && t.country === 'IL')).toBe(true);
+      for (const row of items) expect(row).not.toHaveProperty('category');
+    }
   });
 });
 
@@ -429,13 +480,14 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
         ['load', 'in', '500', 'settled'],
         ['load', 'in', '500', 'settled'],
       ].map(([kind, direction, minor, state], i) => ({ id: expect.any(String), kind, direction, amount: { minor, currency: 'ILS' }, at: step(10 - i).toISOString(), state, ...(kind === 'card' ? { mcc: '5411', country: 'IL' } : {}) }));
-      expect((await own(who)).items).toEqual(expected);
+      const mine = expected.map((t) => (t.kind === 'card' ? { ...t, category: 'groceries' } : t));
+      expect((await own(who)).items).toEqual(mine);
       expect(await rows(who)).toEqual(expected);
       // The hold ends, so no later test finds it open.
       const hold = (await store.query<{ idempotency_key: string }>(`select idempotency_key from ledger.journal where transfer_id = $1 and kind = 'auth_hold'`, [other.id])).rows[0]!.idempotency_key;
       const pending = await il.services.accounts.memberAccount(who.partyId, 'pending', 'ILS');
       await il.services.ledger.post({ idempotencyKey: `${hold}:end`, kind: 'auth_release', transferId: other.id, effectiveAt: now, postings: [{ accountId: pending, currency: 'ILS', amountMinor: 10n }, { accountId: who.wallet.ILS, currency: 'ILS', amountMinor: -10n }] });
-      expect((await own(who)).items).toEqual(expected.map((t) => (t.kind === 'card' ? { ...t, state: 'reversed' } : t)));
+      expect((await own(who)).items).toEqual(mine.map((t) => (t.kind === 'card' ? { ...t, state: 'reversed' } : t)));
     });
 
     it('pages of mixed rows have no repeat and no gap, also when a send on hold ends between two pages', async () => {

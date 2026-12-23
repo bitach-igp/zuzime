@@ -320,3 +320,65 @@ describe('TST-UX-001 the shared index', () => {
     expect([index.IconTile, index.Avatar, index.SectionTitle]).toEqual([IconTile, Avatar, SectionTitle]);
   });
 });
+
+describe('TST-UX-001 a row never breaks a word (T-1946)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const row = <ListRow title="Notifications" subtitle="A short line" icon={{ name: 'bell', tint: 'orange', small: true }} onPress={nothing} testID="r" />;
+  const sizeOf = (text: string) => parseFloat(css(screen.getByText(text)).fontSize);
+  // The points the words have at 320 wide: less the gutters, the card's sides, the icon, the chevron and the gaps.
+  const room = 320 - 2 * light.layout.gutter.mobile - 2 * light.space[4] - light.size.tileSm - light.icon.size.sm - 2 * light.space[3];
+
+  it('at 320 and twice the text size a long title gets a size at which it fits, and never under the usual size', () => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    show(row);
+    const size = sizeOf('Notifications');
+    expect(size).toBeLessThan(16);
+    expect(size * 2 * 'Notifications'.length * 0.58).toBeLessThanOrEqual(room);
+    expect(size * 2).toBeGreaterThanOrEqual(16);
+    // Words that fit keep their size; the line height follows the size.
+    expect(sizeOf('A short line')).toBe(13);
+    expect(parseFloat(css(screen.getByText('Notifications')).lineHeight)).toBeLessThan(44);
+  });
+
+  it('a word too long even for that stays at the usual size on the screen', () => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    show(<ListRow title={'a'.repeat(60)} onPress={nothing} />);
+    expect(sizeOf('a'.repeat(60))).toBe(8);
+  });
+
+  it('keeps the usual sizes at the usual text size, and where the words have room', () => {
+    phone.width = 320;
+    show(row);
+    expect(sizeOf('Notifications')).toBe(16);
+    cleanup();
+    phone.width = 430;
+    phone.fontScale = 1.4;
+    show(row);
+    expect(sizeOf('Notifications')).toBe(16);
+  });
+
+  it('cuts nothing, and a browser that draws a word wider than its line shrinks it', () => {
+    const checks: (() => void)[] = [];
+    vi.stubGlobal('ResizeObserver', class {
+      check: (entries: []) => void;
+      constructor(check: (entries: []) => void) {
+        this.check = check;
+      }
+      observe() {
+        checks.push(() => this.check([]));
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    show(row);
+    const title = screen.getByText('Notifications');
+    expect(title.style.overflowWrap || title.style.wordWrap).toBe('normal');
+    expect(css(title).textOverflow).not.toBe('ellipsis');
+    expect(css(title).whiteSpace).not.toBe('nowrap');
+    Object.defineProperties(title, { clientWidth: { configurable: true, value: 172 }, scrollWidth: { configurable: true, value: 215 } });
+    checks.forEach((check) => check());
+    expect(title.style.fontSize).toBe(`${Math.floor((16 * 172) / 215)}px`);
+  });
+});

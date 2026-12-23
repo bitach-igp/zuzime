@@ -1,6 +1,6 @@
 // Balance card (T-0671, purses T-0679, the new look T-1944): a gradient with facets, the shekel balance large and the dollar
 // balance in a panel when the member holds one. Amounts go through `format(Money, locale)`, never a Number, so a bigint stays
-// exact, and none is cut or shortened: the size follows the width and the phone's text size, and a line still too long wraps.
+// exact, and none is cut, shortened or broken inside a number: the size follows the width and the phone's text size (T-1946).
 // Without `purses` the card reads as one line to a screen reader. With `purses` (Home) each purse is one button that opens that
 // currency's activity, named with its label, balance, what is on hold and "See all"; then the card is not one accessible node.
 import { format, type Currency, type Money } from '@zuz/domain';
@@ -9,8 +9,9 @@ import facets from '../../assets/hero/facets.png';
 import { fitFontSize } from '../fit-text.ts';
 import { intlLocale, isRtl, useLocale } from '../i18n.ts';
 import { useTheme, useThemeMode } from '../theme.ts';
+import { useWholeWords, WHOLE_WORDS } from '../whole-words.ts';
 import { Icon } from './Icon.tsx';
-import { MAX_FONT_SCALE, scaledLineHeight, Txt } from './Txt.tsx';
+import { scaledLineHeight, Txt, type TxtProps } from './Txt.tsx';
 
 export interface HeroPurse {
   currency: Currency;
@@ -37,9 +38,16 @@ const INSET = 22;
 const INSET_END = 18;
 /** The other purse's amount: size, line height and tracking in em. */
 const PANEL_AMOUNT = { size: 22, line: 28, tracking: -0.02 };
-/** An amount shrinks to stay on one line down to this many points on the screen, and wraps only past that. */
-const LEAST = 24;
-const PANEL_LEAST = 14;
+/** For a browser; a plain object, so that it is written on the element and wins over react-native-web's own wrapping. */
+const ONE_LINE = { whiteSpace: 'nowrap' } as TextStyle;
+
+/** An amount on its own line: it shrinks as far as it takes to stay whole. */
+function Amount({ style, ...rest }: TxtProps) {
+  const ref = useWholeWords();
+  // The sign stays with its number: a browser may otherwise break before it, and then nothing is measured as too wide.
+  return <Txt ref={ref} style={[style, WHOLE_WORDS, Platform.OS === 'web' ? ONE_LINE : null]} {...rest} />;
+}
+
 /** The share of the card's width where the labels keep their contrast on the gradient (T-1938). */
 const TEXT_SHARE = 0.6;
 
@@ -63,12 +71,12 @@ export function BalanceHero({ label, ils, usd, purses, testID }: BalanceHeroProp
   /** Holds a line that starts `inset` points in to the first part of the card. */
   const short = (inset: number) => ({ maxWidth: cardWidth * TEXT_SHARE - inset });
   /** The size of an amount that has `room` points: `base`, or less to stay on one line, with its line height and tracking. */
-  const fitted = (text: string, type: { size: number; line: number; tracking: number }, room: number, least: number) => {
-    const size = fitFontSize({ text, base: type.size, width: room, fontScale, min: Math.ceil(least / Math.min(Math.max(fontScale, 1), MAX_FONT_SCALE)) });
+  const fitted = (text: string, type: { size: number; line: number; tracking: number }, room: number) => {
+    const size = fitFontSize({ text, base: type.size, width: room, fontScale, min: 1 });
     return { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.line) / type.size), fontScale), letterSpacing: size * type.tracking };
   };
   const money = th.typography.moneyHero;
-  const mainSize = (text: string) => fitted(text, { size: money.fontSize, line: money.lineHeight, tracking: money.letterSpacing / money.fontSize }, amountWidth, LEAST);
+  const mainSize = (text: string) => fitted(text, { size: money.fontSize, line: money.lineHeight, tracking: money.letterSpacing / money.fontSize }, amountWidth);
   const medium = { fontWeight: String(th.font.weight.medium) as TextStyle['fontWeight'] };
 
   // The gradient and the facets, one layer behind the text. In Hebrew it alone is mirrored, so the bright side stays at the
@@ -130,9 +138,9 @@ export function BalanceHero({ label, ils, usd, purses, testID }: BalanceHeroProp
               <Txt variant="label" tone="heroLabel" style={[medium, short(INSET)]}>
                 {first.availableLabel}
               </Txt>
-              <Txt variant="moneyHero" tone="heroText" style={mainSize(amount)}>
+              <Amount variant="moneyHero" tone="heroText" style={mainSize(amount)}>
                 {amount}
-              </Txt>
+              </Amount>
               {held(first, short(INSET).maxWidth, short(INSET))}
             </View>
           </Pressable>
@@ -155,9 +163,9 @@ export function BalanceHero({ label, ils, usd, purses, testID }: BalanceHeroProp
                   <Txt variant="caption" tone="heroLabel" style={short(panelInset)}>
                     {p.availableLabel}
                   </Txt>
-                  <Txt variant="title2" tone="heroText" tabular style={fitted(other, PANEL_AMOUNT, panelAmountWidth, PANEL_LEAST)}>
+                  <Amount variant="title2" tone="heroText" tabular style={fitted(other, PANEL_AMOUNT, panelAmountWidth)}>
                     {other}
-                  </Txt>
+                  </Amount>
                   {/* The dark panel holds the contrast everywhere (T-1938): no cap on this line. */}
                   {held(p, panelAmountWidth, null)}
                 </View>
@@ -177,13 +185,13 @@ export function BalanceHero({ label, ils, usd, purses, testID }: BalanceHeroProp
         <Txt variant="label" tone="heroLabel" style={[medium, short(INSET)]}>
           {label}
         </Txt>
-        <Txt variant="moneyHero" tone="heroText" style={mainSize(main)}>
+        <Amount variant="moneyHero" tone="heroText" style={mainSize(main)}>
           {main}
-        </Txt>
+        </Amount>
         {side ? (
-          <Txt variant="title2" tone="heroText" tabular style={fitted(side, PANEL_AMOUNT, amountWidth, PANEL_LEAST)}>
+          <Amount variant="title2" tone="heroText" tabular style={fitted(side, PANEL_AMOUNT, amountWidth)}>
             {side}
-          </Txt>
+          </Amount>
         ) : null}
       </View>
     </View>

@@ -53,14 +53,14 @@
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "eSIM purchase",
-    "turnOnTrigger": "Airalo agreement + sandbox certification"
+    "turnOnTrigger": "Airalo agreement + sandbox certification; T-1962 is merged"
   },
   {
     "key": "esim.holafly",
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "Unlimited eSIM SKU",
-    "turnOnTrigger": "Holafly agreement"
+    "turnOnTrigger": "Holafly agreement; T-1962 is merged"
   },
   {
     "key": "insurance.coverGenius",
@@ -151,7 +151,7 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "USD/ILS conversion",
-    "turnOnTrigger": "ILS purse or Nium FX live"
+    "turnOnTrigger": "ILS purse or Nium FX live; T-1965, T-1962 and T-1966 are merged and the API with T-1965 is deployed first"
   },
   {
     "key": "payouts.nium",
