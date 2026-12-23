@@ -1,8 +1,8 @@
-// T-1894 (REQ-ADM-001, REQ-ADM-003, REQ-INS-008) on real Postgres, two connections as `club_app`: the second approval of a money
-// setting and its effect are one transaction. Each race holds side A inside its transaction after a marked statement, sees side B's
+// T-1894, T-1940 (REQ-ADM-001, REQ-ADM-002, REQ-ADM-003, REQ-INS-008) on real Postgres, two connections as `club_app`: the second
+// approval of a money setting, a flag or a KYB decision and its effect are one transaction, and so is each proposal. Each race holds side A inside its transaction after a marked statement, sees side B's
 // own backend blocked by it (T-1433 `waitForLockWait`), then releases A. PGlite is one connection and cannot show any of it. Runs only
 // when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres (CI's `postgres` job).
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { approvalSubject as ruleSubject, parseRule, PriceRules } from '../addons/price-rules.ts';
@@ -10,6 +10,7 @@ import { AuditService } from '../audit/service.ts';
 import { approvalSubject as versionSubject, parseVersion, PlanCatalogue } from '../billing/plan-catalogue.ts';
 import { PlanService } from '../billing/plans.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { FlagService } from '../flags/service.ts';
 import { RateService } from '../fx/rates.ts';
 import { InstitutionCredit } from '../institutions/credit.ts';
 import { KybGate } from '../institutions/kyb-gate.ts';
@@ -27,16 +28,24 @@ const NOW = new Date('2026-12-10T09:00:00Z');
 const later = (ms: number): Date => new Date(NOW.getTime() + ms);
 /** The statement in `decide` that takes the request's row. */
 const REQUEST_ROW = 'where r.id = $1 for update';
+/** The statements that take an institution's credit lock and a flag's lock (the audit chain's lock is written differently). */
+const CREDIT_LOCK = "hashtextextended('institution-credit:";
+const FLAG_LOCK = "hashtextextended('flag-state:";
+/** A flag no other suite on this database reads. */
+const FLAG = 'esim.holafly';
 
 const person = (role: string): Approver & { subject: string } => ({ partyId: uuidv7(NOW), role, subject: `auth0|t1894-${uuidv7(NOW)}` });
 
 function services(db: Database) {
   const approvals = new ApprovalService(db);
   const audit = new AuditService(db);
+  const kyb = new InstitutionKyb(db, approvals, audit);
   return {
     approvals,
+    flags: new FlagService(db, approvals, audit),
+    kyb,
     rates: new RateService(db, approvals, audit),
-    credit: new InstitutionCredit(db, approvals, audit, new KybGate(new InstitutionKyb(db, approvals, audit))),
+    credit: new InstitutionCredit(db, approvals, audit, new KybGate(kyb)),
     rules: new PriceRules(db, approvals, audit),
     plans: new PlanCatalogue(db, new PlanService(db), approvals, audit),
   };
@@ -47,10 +56,13 @@ run('T-1894 an approval and its effect on two real connections', () => {
   let owner: PgDatabase;
   let app: PgDatabase;
   const providers: string[] = [];
+  /** The flag back at its registry default (off), with no row. */
+  const resetFlag = () => owner.query('delete from ops.flag_state where key = $1', [FLAG]);
 
   beforeAll(() => void ((owner = createPgDatabase(url!, { max: 2 })), (app = createPgDatabase(appUrl!, { max: 8 }))));
   afterAll(async () => {
     await owner.query(`update ops.fx_rate set status = 'superseded', superseded_at = now() where pair = 'USD/ILS' and status = 'active'`);
+    await resetFlag();
     await owner.query('update addons.price_rule set active = false where provider = any($1::text[])', [providers]);
     await app.close();
     await owner.close();
@@ -122,6 +134,27 @@ run('T-1894 an approval and its effect on two real connections', () => {
   const proposeLimit = async (inst: string, minor: string): Promise<string> =>
     (await services(app).credit.propose({ idempotencyKey: `t1894-${uuidv7()}`, institutionId: inst, limit: { minor, currency: 'ILS' }, reason: 'T-1894 line' }, person('admin'), NOW)).id;
 
+  /** A flag request names its day: each run starts from a day of its own, so it meets no request of an earlier run on the same database. */
+  let day = Date.now() + randomInt(1, 36_500) * 86_400_000;
+  const now = (days = 0): Date => new Date(day + days * 86_400_000);
+  const proposeFlag = async (value: boolean, days = 0): Promise<string> => (await services(app).flags.propose(FLAG, value, person('admin'), 'T-1940', now(days))).id;
+  const flagAudits = (requests: string[]) => count(`audit.entry where action = 'flag.flip' and payload->>'approvalId' = any($1::text[])`, [requests]);
+  const flagRow = async () => (await owner.query<{ value: boolean; approval_id: string }>('select value, approval_id from ops.flag_state where key = $1', [FLAG])).rows;
+
+  /** An institution whose record supports an approval. */
+  async function cleared(): Promise<string> {
+    const inst = uuidv7();
+    const party = uuidv7();
+    await owner.query(`insert into org.institution (id, name, market) values ($1, 'T-1940 institution', 'IL')`, [inst]);
+    await owner.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T2', 'IL', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${party}`, party, NOW]);
+    const { kyb } = services(app);
+    const chair = (await kyb.addPerson(inst, { fullName: 'Rav Chair', roles: ['control'], partyId: party }, `t1940-${party}`, person('compliance'), NOW)).id;
+    for (const kind of ['registry', 'identifier', 'exempt_status', 'sanctions', 'pep'] as const) await kyb.recordCheck(inst, { kind, result: 'clear', provider: 'simulator' }, undefined, NOW);
+    for (const kind of ['sanctions', 'pep'] as const) await kyb.recordCheck(inst, { kind, personId: chair, result: 'clear', provider: 'simulator' }, undefined, NOW);
+    return inst;
+  }
+  const requestStatus = async (id: string) => (await services(app).approvals.get(id))!;
+
   /** One request of each kind, ready for its second approval: how to approve it, and how many effects and audit rows it has. */
   interface Ready {
     request: string;
@@ -130,7 +163,29 @@ run('T-1894 an approval and its effect on two real connections', () => {
     effects: () => Promise<number>;
     audits: () => Promise<number>;
   }
-  const kinds: Record<'credit_limit' | 'fx_rate' | 'price_rule' | 'plan_version', () => Promise<Ready>> = {
+  const kinds: Record<'credit_limit' | 'fx_rate' | 'price_rule' | 'plan_version' | 'flag_flip' | 'kyb_decision', () => Promise<Ready>> = {
+    flag_flip: async () => {
+      await resetFlag();
+      const request = await proposeFlag(true);
+      return {
+        request,
+        role: 'admin',
+        approve: (s: Services, by: Approver) => s.flags.approve(request, by, now()),
+        effects: () => count('ops.flag_state where approval_id = $1 and value', [request]),
+        audits: () => flagAudits([request]),
+      };
+    },
+    kyb_decision: async () => {
+      const inst = await cleared();
+      const request = (await services(app).kyb.decide(inst, { status: 'approved', risk: 'high' }, `t1940-${uuidv7()}`, person('compliance'), NOW)).approval!.id;
+      return {
+        request,
+        role: 'compliance',
+        approve: (s: Services, by: Approver) => s.kyb.approveDecision(request, by, NOW),
+        effects: () => count('org.kyb_decision where institution_id = $1', [inst]),
+        audits: () => count(`audit.entry where action = 'institution.kyb.decide' and subject = $1`, [inst]),
+      };
+    },
     credit_limit: async () => {
       const inst = await institution();
       const request = await proposeLimit(inst, '500000');
@@ -180,7 +235,7 @@ run('T-1894 an approval and its effect on two real connections', () => {
     },
   };
 
-  it.each(['credit_limit', 'fx_rate', 'price_rule', 'plan_version'] as const)('two approvers at once on one %s request: one decision completes it, with one effect and one audit row', async (kind) => {
+  it.each(['credit_limit', 'fx_rate', 'price_rule', 'plan_version', 'flag_flip', 'kyb_decision'] as const)('two approvers at once on one %s request: one decision completes it, with one effect and one audit row', async (kind) => {
     const k = await kinds[kind]();
     const [a, b] = await race(REQUEST_ROW, REQUEST_ROW, (s) => k.approve(s, person(k.role)), (s) => k.approve(s, person(k.role)));
     expect(a.status).toBe('fulfilled');
@@ -226,4 +281,85 @@ run('T-1894 an approval and its effect on two real connections', () => {
     const audit = await owner.query<{ from: string; to: string }>(`select payload->>'fromMinor' as "from", payload->>'toMinor' as "to" from audit.entry where action = 'institution.credit.set' and subject = $1 order by seq`, [inst]);
     expect(audit.rows).toEqual([{ from: '0', to: '500000' }, { from: '500000', to: '700000' }]);
   }, 20_000);
+
+  describe('T-1940', () => {
+    it.each(['at its registry default', 'changed before'] as const)('two requests for one flag at once, the flag %s: the second waits, finds the flag changed, and stays undecided', async (from) => {
+      await resetFlag();
+      day += 30 * 86_400_000;
+      if (from === 'changed before') await services(app).flags.approve(await proposeFlag(true), person('admin'), now());
+      const to = from !== 'changed before';
+      const [first, second] = [await proposeFlag(to, 1), await proposeFlag(to, 2)];
+      expect(second).not.toBe(first);
+      const [a, b] = await race('insert into ops.flag_state', FLAG_LOCK, (s) => s.flags.approve(first, person('admin'), now(3)), (s) => s.flags.approve(second, person('admin'), now(3)));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect(await flagRow()).toEqual([{ value: to, approval_id: first }]);
+      expect(await requestStatus(second)).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+      expect(await flagAudits([first, second])).toBe(1);
+    }, 20_000);
+
+    /** Every way a decision closes credit: one person's two, and the lapse of an approval past its review date. */
+    const closing = {
+      'a rejection': (s: Services, inst: string) => s.kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, `t1940-${uuidv7()}`, person('compliance'), NOW),
+      'an approval with limits': (s: Services, inst: string) => s.kyb.decide(inst, { status: 'approved_with_limits', risk: 'low' }, `t1940-${uuidv7()}`, person('compliance'), NOW),
+      'the lapse of an overdue approval': (s: Services) => s.kyb.refreshOverdue(NOW),
+    };
+    it.each(Object.keys(closing) as (keyof typeof closing)[])('%s first, then the approval of a credit limit: the approval waits, is refused, and stays undecided', async (what) => {
+      const inst = await cleared();
+      await owner.query(`insert into org.kyb_decision (id, institution_id, status, risk, reasons, decided_by, decided_at) values ($1, $2, 'approved', 'low', '{}', $3, '2020-01-01T00:00:00Z')`, [uuidv7(), inst, uuidv7()]);
+      const request = await proposeLimit(inst, '500000');
+      const [a, b] = await race<unknown, unknown>('insert into org.kyb_decision', CREDIT_LOCK, (s) => closing[what](s, inst), (s) => s.credit.approve(request, person('admin'), NOW));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject({ status: 'rejected', reason: { code: 'FEATURE_OFF' } });
+      expect(await count('ops.institution_credit_limit where institution_id = $1', [inst])).toBe(0);
+      expect(await requestStatus(request)).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+    }, 20_000);
+
+    it('the approval of a credit limit first, then a KYB rejection: the rejection waits and is applied after the limit', async () => {
+      const inst = await institution();
+      const request = await proposeLimit(inst, '500000');
+      const [a, b] = await race('insert into ops.institution_credit_limit', CREDIT_LOCK, (s) => s.credit.approve(request, person('admin'), NOW), (s) => s.kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, `t1940-${uuidv7()}`, person('compliance'), NOW));
+      expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+      expect(await count('ops.institution_credit_limit where institution_id = $1', [inst])).toBe(1);
+      const trail = await owner.query<{ action: string }>(`select action from audit.entry where subject = $1 and action in ('institution.credit.set', 'institution.kyb.decide') order by seq`, [inst]);
+      expect(trail.rows.map((r) => r.action)).toEqual(['institution.credit.set', 'institution.kyb.decide']);
+      expect((await services(app).kyb.current(inst)).status).toBe('rejected');
+    }, 20_000);
+
+    it('a second review of a high-risk approval waits for a rejection of the same institution', async () => {
+      const inst = await cleared();
+      const request = (await services(app).kyb.decide(inst, { status: 'approved', risk: 'high' }, `t1940-${uuidv7()}`, person('compliance'), NOW)).approval!.id;
+      const [a, b] = await race('insert into org.kyb_decision', CREDIT_LOCK, (s) => s.kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, `t1940-${uuidv7()}`, person('compliance'), NOW), (s) => s.kyb.approveDecision(request, person('compliance'), NOW));
+      expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+      const trail = await owner.query<{ from: string; to: string }>(`select payload->>'from' as "from", payload->>'to' as "to" from audit.entry where subject = $1 and action = 'institution.kyb.decide' order by seq`, [inst]);
+      expect(trail.rows).toEqual([{ from: 'needs_more_info', to: 'rejected' }, { from: 'rejected', to: 'approved' }]);
+    }, 20_000);
+
+    it('one proposal sent twice at once: the second waits, answers the same request and writes nothing', async () => {
+      const inst = await institution();
+      const [by, key] = [person('admin'), `t1940-${uuidv7()}`];
+      const propose = (s: Services) => s.credit.propose({ idempotencyKey: key, institutionId: inst, limit: { minor: '500000', currency: 'ILS' }, reason: 'T-1940 line' }, by, NOW);
+      const [a, b] = await race('insert into ops.approval_request', 'insert into ops.approval_request', propose, propose);
+      if (a.status !== 'fulfilled' || b.status !== 'fulfilled') throw new Error('both answer the request');
+      expect(b.value).toMatchObject({ id: a.value.id, status: 'awaiting_second_approval', approvals: 1 });
+      expect(await count('ops.approval_decision where request_id = $1', [a.value.id])).toBe(1);
+      expect(await count(`audit.entry where action = 'institution.credit.propose' and subject = $1`, [inst])).toBe(1);
+    }, 20_000);
+
+    it('two manual rates proposed at once are numbered one after the other', async () => {
+      await freshPortRate();
+      const propose = (s: Services) => s.rates.propose('USD/ILS', 3_800_000n, person('finance'), 'T-1940 fixing', NOW);
+      const [a, b] = await race('insert into ops.fx_rate', 'ops.fx_rate', propose, propose);
+      if (a.status !== 'fulfilled' || b.status !== 'fulfilled') throw new Error('both are proposed');
+      expect(b.value.rate.version).toBe(a.value.rate.version + 1);
+    }, 20_000);
+
+    it.each(['a new plan', 'a plan with a version'] as const)('two versions of %s proposed at once are numbered one after the other', async (which) => {
+      const planCode = `club-t1940-${randomBytes(4).toString('hex')}`;
+      const propose = (s: Services) => s.plans.propose(parseVersion({ planCode, name: 'T-1940', market: 'IL', price: { minor: '18000', currency: 'ILS' }, termMonths: 10, reason: 'T-1940 price' }, NOW), person('finance'), NOW);
+      const start = which === 'a new plan' ? 0 : (await propose(services(app))).version.version;
+      const out = await race('insert into billing.plan_version', 'billing.plan', propose, propose);
+      expect(out.map((o) => (o.status === 'fulfilled' ? o.value.version.version : o.reason))).toEqual([start + 1, start + 2]);
+    }, 20_000);
+  });
 });

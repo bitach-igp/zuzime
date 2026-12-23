@@ -8,7 +8,7 @@ import { DomainError, money, toWire, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requirePrincipal, route, type Handler } from '../http.ts';
 import { DEFAULT_FX_MARKUP_BPS, type EntitlementTemplates, type PlanService } from './plans.ts';
 import { iso } from '../dates.ts';
@@ -185,19 +185,26 @@ export class PlanCatalogue {
     });
   }
 
-  async get(planCode: string, version: number, now: Date): Promise<PlanVersionView | undefined> {
-    const r = await this.db.query<Row>(`${SELECT} where v.plan_code = $2 and v.version = $3`, [now, planCode, version]);
+  async get(planCode: string, version: number, now: Date, client: SqlClient = this.db): Promise<PlanVersionView | undefined> {
+    const r = await client.query<Row>(`${SELECT} where v.plan_code = $2 and v.version = $3`, [now, planCode, version]);
     return r.rows[0] ? view(r.rows[0]) : undefined;
   }
 
-  /** Finance proposes; the proposer counts as the first approver, and the version waits, offered to no one. */
+  /**
+   * Finance proposes; the proposer counts as the first approver, and the version waits, offered to no one. The plan (when new), the
+   * version, its request and the proposer's approval are one transaction. Lock order: the plan's first version (so versions are
+   * numbered one after the other), then rows this proposal makes.
+   */
   async propose(input: VersionInput, by: Approver & { subject: string }, now: Date): Promise<{ version: PlanVersionView; approval: ApprovalRequest }> {
-    await this.plans.ensurePlan(input.planCode, input.name);
-    const v = await this.plans.createVersion({ planCode: input.planCode, price: money(input.priceMinor, input.currency), termMonths: input.termMonths, entitlements: input.entitlements, fxMarkupBps: input.fxMarkupBps, effectiveFrom: input.effectiveFrom, proposal: { by: by.subject, reason: input.reason, market: input.market } });
-    const req = await this.approvals.request({ kind: 'plan_version', subject: approvalSubject(v.planCode, v.version), scope: 'platform', requestedBy: by, amount: v.price, payload: { planCode: v.planCode, version: v.version, market: input.market, termMonths: v.termMonths, reason: input.reason } }, now);
-    await this.db.query('update billing.plan_version set approval_id = $3 where plan_code = $1 and version = $2', [v.planCode, v.version, req.id]);
-    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'plan_version', reason: input.reason }) : req;
-    return { version: (await this.get(v.planCode, v.version, now))!, approval };
+    return this.db.transaction(async (tx) => {
+      const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+      await this.plans.ensurePlan(input.planCode, input.name, txDb);
+      const v = await this.plans.createVersion({ planCode: input.planCode, price: money(input.priceMinor, input.currency), termMonths: input.termMonths, entitlements: input.entitlements, fxMarkupBps: input.fxMarkupBps, effectiveFrom: input.effectiveFrom, proposal: { by: by.subject, reason: input.reason, market: input.market } }, txDb);
+      const req = await this.approvals.request({ kind: 'plan_version', subject: approvalSubject(v.planCode, v.version), scope: 'platform', requestedBy: by, amount: v.price, payload: { planCode: v.planCode, version: v.version, market: input.market, termMonths: v.termMonths, reason: input.reason } }, now, { tx });
+      await tx.query('update billing.plan_version set approval_id = $3 where plan_code = $1 and version = $2', [v.planCode, v.version, req.id]);
+      const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'plan_version', reason: input.reason, tx });
+      return { version: (await this.get(v.planCode, v.version, now, tx))!, approval };
+    });
   }
 
   /**
