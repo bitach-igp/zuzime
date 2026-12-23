@@ -2,9 +2,9 @@
 // page: each funder gets a page, created once; the money goes to the institution's own US account and nothing posts to the ledger. An item is paid
 // only when the provider says so (a re-read, never an event body), exactly once however often it is told; a payment of another amount, one for a
 // fee the purse already paid, and a refund open a case and do not mark the fee paid. The flag off and an unapproved link answer 404 and 422.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
-import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type InstitutionBankingPort } from '@zuz/ports';
+import { fixedClock, InstitutionBankingError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type InstitutionBankingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -127,6 +127,53 @@ describe('fees to US funders (TST-INS-023, T-0652)', () => {
     expect(JSON.stringify((await db.query('select * from org.fee_us_collect')).rows)).not.toContain('example.org');
     await expect(main.services.collections.pay((await db.query<{ member_party_id: string }>('select member_party_id from org.fee_item where id = $1', [items[0]])).rows[0]!.member_party_id, items[0]!, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(await journals()).toBe(before);
+  });
+
+  it('another contact for a fee that has a page is refused by name, and the other fees go through without it (T-1813)', async () => {
+    const first = (await collect('fin', BATCH, [funder(0), funder(1)], 'collect-key-0010')).body as { items: { paymentUrl: string }[] };
+    const third = funder(4, 'pay_refunded Funder 4');
+    for (const other of [{ email: 'other@example.org' }, { name: 'Other Name' }, { mobile: '+14155559999' }]) {
+      const r = await collect('fin', BATCH, [funder(0), { ...funder(1), ...other }, third], 'collect-key-0011');
+      expect(r.body).toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT', feeItemId: items[1], reason: 'other_contact' });
+      expect(JSON.stringify(r.body)).not.toMatch(/example\.org|Funder|Other Name|4155/);
+    }
+    const without = await collect('fin', BATCH, [funder(0), third], 'collect-key-0012');
+    expect(without.status).toBe(201);
+    expect((without.body as typeof first).items[0]!.paymentUrl).toBe(first.items[0]!.paymentUrl);
+    // The same contact, its mobile typed with spaces and dashes, is the same page.
+    const again = await collect('fin', BATCH, [{ ...funder(1), mobile: '+1 (415) 555-0101' }], 'collect-key-0013');
+    expect((again.body as typeof first).items[0]!.paymentUrl).toBe(first.items[1]!.paymentUrl);
+  });
+
+  it('a fee that is not due carries no reason; a provider that does not answer, and a conflict over the collection, stay 503 (T-1813)', async () => {
+    await db.query(`update org.fee_item set status = 'waived' where id = $1`, [items[5]]);
+    const r = await collect('fin', BATCH, [funder(5)], 'collect-key-0014');
+    await db.query(`update org.fee_item set status = 'due' where id = $1`, [items[5]]);
+    expect(r.body).toMatchObject({ status: 409, feeItemId: items[5] });
+    expect(r.body).not.toHaveProperty('reason');
+    const page = vi.spyOn(sim(), 'createPaymentPage').mockRejectedValueOnce(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down'));
+    expect((await collect('fin', BATCH, [funder(0)], 'collect-key-0015')).status).toBe(503);
+    page.mockRestore();
+    const made = vi.spyOn(sim(), 'createCollection').mockRejectedValueOnce(new InstitutionBankingError('IDEMPOTENCY_CONFLICT', 'key reused'));
+    expect((await collect('fin', OTHER_BATCH, [funder(6)], 'collect-key-0016')).status).toBe(503);
+    made.mockRestore();
+  });
+
+  it('a collection\'s title is at most 50 characters, keeps the batch id and never ends in half a character (T-1813)', async () => {
+    const made = vi.spyOn(sim(), 'createCollection');
+    const titles: string[] = [];
+    for (const [n, description] of [[13, 'a'.repeat(39)], [14, `${'a'.repeat(38)}\u{1F600} and more words`], [15, 'b'.repeat(120)]] as const) {
+      const batch = uuidv7(NOW);
+      items[n] = uuidv7(NOW);
+      await db.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, $2, $3, $4, 10000, 'USD', '2026-12-01', 1, 'h', $5, $6)`, [batch, `batch-${batch}`, INST, description, uuidv7(NOW), NOW]);
+      await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, $4, 10000, 'USD', 'due', '2026-12-01', $5, $6)`, [items[n], INST, uuidv7(NOW), description, NOW, batch]);
+      expect((await collect('fin', batch, [funder(n)], `collect-title-${n}`)).status).toBe(201);
+      const { title } = made.mock.lastCall![0];
+      expect(title.length).toBeLessThanOrEqual(50);
+      titles.push(title.replace(batch.slice(-8), 'ID'));
+    }
+    expect(titles).toEqual([`${'a'.repeat(39)} (ID)`, `${'a'.repeat(38)} (ID)`, `${'b'.repeat(39)} (ID)`]);
+    made.mockRestore();
   });
 
   it('a payment marks its item paid once, from the provider\'s re-read, however often it is told', async () => {

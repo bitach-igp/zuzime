@@ -2845,8 +2845,10 @@ export interface paths {
          * Collect a USD fee batch from US funders on the provider's payment page
          * @description REQ-INS-023 (T-0652). Finance staff and admins of the institution; the US account must be approved and open in KYB. Each listed fee item
          *     of the batch gets a payment page for its funder; the money lands in the institution's own US account and nothing posts to Zuz's ledger.
-         *     Safe to repeat: the provider's keys are the item and the batch. The funder's contact is sent to the provider and not stored. An item is
-         *     marked paid only when the provider says so (never from a webhook body).
+         *     Safe to repeat with the same contacts: the provider's keys are the item and the batch. The funder's contact is sent to the provider and
+         *     not stored. An item is marked paid only when the provider says so (never from a webhook body). A 409 IDEMPOTENCY_CONFLICT about one fee
+         *     names it in `feeItemId`: with `reason: other_contact` a page was already made for it with another contact, without a `reason` it is no
+         *     longer due.
          */
         readonly post: operations["collectFeeBatchInUs"];
         readonly delete?: never;
@@ -5780,6 +5782,11 @@ export interface components {
             /** @description Fee items still due, whatever month they fall due in, the oldest first (T-0611). No spend detail, consented or not (REQ-INS-005). */
             readonly owed: readonly {
                 readonly amount: components["schemas"]["Money"];
+                /**
+                 * Format: uuid
+                 * @description The batch the fee was billed in; absent on a fee made outside a batch
+                 */
+                readonly batchId?: string;
                 /** @description Staff-entered text */
                 readonly description: string;
                 /** Format: date */
@@ -5788,6 +5795,11 @@ export interface components {
                 readonly feeItemId: string;
                 /** @description Roster name; untrusted display text */
                 readonly memberName: string;
+                /**
+                 * @description Present when a payment page was already made for the fee (collectFeeBatchInUs)
+                 * @enum {boolean}
+                 */
+                readonly usCollection?: true;
             }[];
             readonly owedTotal: readonly components["schemas"]["Money"][];
             readonly total: readonly components["schemas"]["Money"][];
