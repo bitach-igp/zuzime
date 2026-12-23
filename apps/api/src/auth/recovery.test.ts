@@ -308,6 +308,35 @@ describe('RecoveryService completes on any instance, all or nothing (T-1884, REQ
         expect((await s.a.repo.findOtpSession(token))?.purpose).toBe('recovery');
       });
 
+      it('a credential that is stored for another account is refused and nothing of either account ends; the same OTP session then recovers with a new one (T-2017)', async () => {
+        const s = await stackOn(make());
+        const token = await s.session();
+        const other = randomUUID();
+        const device = new SimPasskeyDevice();
+        const stored = { credentialId: device.credentialId, partyId: other, publicKey: 'cGs', counter: 3, deviceId: 'pixel-1', deviceName: 'Pixel', createdAt: s.clock.now().toISOString() };
+        await s.a.repo.addPasskey(stored);
+        const step = await s.a.recovery.recover(s.input(token));
+        await expect(s.a.recovery.recover({ ...s.input(token), response: await device.register(step.options!) })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'That passkey is already on your account' });
+        expect(await s.account()).toEqual(before);
+        expect(await s.a.repo.listPasskeys(other)).toEqual([stored]);
+        expect(s.notify.sent).toEqual([]);
+        expect((await s.a.repo.findOtpSession(token))?.purpose).toBe('recovery');
+
+        expect((await s.a.recovery.recover(await s.begin(s.a, token))).tokens?.restrictedUntil).toBeDefined();
+        expect((await s.account()).passkeys).toEqual(['iphone-new']);
+        expect(await s.a.repo.listPasskeys(other)).toEqual([stored]);
+      });
+
+      it('a passkey the recovery ends may be registered in the same recovery (T-2017)', async () => {
+        const s = await stackOn(make());
+        const device = new SimPasskeyDevice();
+        await s.a.repo.addPasskey({ credentialId: device.credentialId, partyId: s.partyId, publicKey: 'cGs', counter: 3, deviceId: 'pixel-1', deviceName: 'Pixel', createdAt: s.clock.now().toISOString() });
+        const token = await s.session();
+        const step = await s.a.recovery.recover(s.input(token));
+        await s.a.recovery.recover({ ...s.input(token), response: await device.register(step.options!) });
+        expect((await s.a.repo.listPasskeys(s.partyId)).map((p) => [p.credentialId, p.deviceId])).toEqual([[device.credentialId, 'iphone-new']]);
+      });
+
       it('a passkey removed between the recovery and its session answers 401 and writes no session (T-1889)', async () => {
         const s = await stackOn(make());
         const token = await s.session();
