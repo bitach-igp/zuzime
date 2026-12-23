@@ -596,6 +596,58 @@ describe('payout.status_changed for an institution\'s own payouts (T-1819, REQ-N
   });
 });
 
+describe('member.onboarded, roster.import.completed and collection.paid reach their own institution (T-1818, REQ-NOT-002)', () => {
+  const NOW = new Date('2026-11-10T09:00:00Z');
+  const TYPES = ['member.onboarded', 'roster.import.completed', 'collection.paid'] as const;
+  let edb: TestDatabase;
+  let host: SimulatorHost;
+  let app: App;
+
+  beforeAll(async () => {
+    edb = await createTestDatabase();
+    host = new SimulatorHost();
+    app = createApp({ db: edb, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'webhooks.outbound': true, 'institutions.money': true }) });
+  }, 60_000);
+  afterAll(async () => edb.close());
+
+  const drain = () => new OutboxPublisher(edb, app.services.outbound).publishBatch();
+  const received = (url: string) => host.simulators.events.delivered.filter((d) => d.url === url).map((d) => JSON.parse(d.body) as { type: string; data: Record<string, string> });
+
+  it('each payload is sent as it was written, with its aggregate id, to an endpoint of that institution only', async () => {
+    const s = app.services;
+    const [inst, other] = [uuidv7(NOW), uuidv7(NOW)];
+    const urlOf = (id: string) => `https://hooks.example/${id}`;
+    for (const id of [inst, other]) {
+      await edb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Events', 'IL')`, [id]);
+      await s.outbound.createEndpoint({ institutionId: id, url: urlOf(id), eventTypes: TYPES, createdBy: staff }, NOW);
+    }
+    const { importId } = await s.roster.import({ idempotencyKey: 'ev-roster-1', institutionId: inst, csv: 'Student,Parent email\nNoa Example,noa@example.test', mapping: { memberName: 'Student', funderEmail: 'Parent email' }, commit: true, createdBy: staff }, NOW);
+    await s.invites.fanOut(importId, NOW);
+    const party = uuidv7(NOW);
+    const token = new URL(host.simulators.notify.sent.find((n) => n.to === 'noa@example.test')!.data['inviteUrl']!).searchParams.get('token')!;
+    const { memberId } = await s.invites.accept(token, { memberPartyId: party }, NOW);
+    await s.invites.onIdentityApproved(party, NOW);
+    await s.accounts.provisionMember(party);
+    await s.ledger.post({ idempotencyKey: 'ev-load-1', kind: 'load', postings: [{ accountId: await s.accounts.systemAccount('partner_settlement', 'ILS'), currency: 'ILS', amountMinor: 5_000n }, { accountId: await s.accounts.memberAccount(party, 'wallet', 'ILS'), currency: 'ILS', amountMinor: -5_000n }] });
+    const fee = uuidv7(NOW);
+    await edb.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at) values ($1, $2, $3, 'Trip', 5000, 'ILS', 'due', '2026-11-30')`, [fee, inst, party]);
+    await s.collections.pay(party, fee, NOW);
+
+    const written = (await edb.query<{ type: string; aggregate_id: string; payload: Record<string, string> }>('select type, aggregate_id, payload from ops.outbox where type = any($1::text[]) order by id', [TYPES])).rows;
+    expect((await drain()).failed).toBe(0);
+    const byType = (a: { type: string }, b: { type: string }) => a.type.localeCompare(b.type);
+    const got = received(urlOf(inst)).sort(byType);
+    expect(got.map(({ type, data }) => ({ type, data }))).toEqual([
+      { type: 'collection.paid', data: { institutionId: inst, feeItemId: fee, status: 'paid', aggregateId: fee } },
+      { type: 'member.onboarded', data: { institutionId: inst, memberId, status: 'active', aggregateId: memberId } },
+      { type: 'roster.import.completed', data: { institutionId: inst, importId, status: 'committed', count: '1', aggregateId: importId } },
+    ]);
+    expect(got.map((g) => g.data)).toEqual(written.sort(byType).map((w) => ({ ...w.payload, aggregateId: w.aggregate_id })));
+    expect(JSON.stringify(got)).not.toContain(party);
+    expect(received(urlOf(other))).toEqual([]);
+  });
+});
+
 // T-1825: with webhooks.outbound off nothing is written or sent, and each outbox row is decided once. The events port here is the in-house
 // adapter on its Postgres records, so "nothing" is read from the tables.
 describe('publish while webhooks.outbound is off (T-1825, REQ-NOT-002)', () => {

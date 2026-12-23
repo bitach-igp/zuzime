@@ -266,6 +266,80 @@ describe('TST-INS-006: a fee is paid only from what the purse holds (T-2012)', (
   });
 });
 
+describe('REQ-NOT-002: collection.paid is written with the fee that becomes paid from the purse (T-1818)', () => {
+  const inst = uuidv7(NOW);
+  beforeAll(() => db.query(`insert into org.institution (id, name, market) values ($1, 'Seminar Events', 'IL')`, [inst]));
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A member holding exactly their one fee of 50 shekels. */
+  async function due() {
+    const s = app.services;
+    const [party, fee] = [uuidv7(NOW), uuidv7(NOW)];
+    await s.accounts.provisionMember(party);
+    await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at) values ($1, $2, $3, 'Trip', 5000, 'ILS', 'due', '2026-11-30')`, [fee, inst, party]);
+    const load = (n: number) => s.accounts.memberAccount(party, 'wallet', 'ILS').then(async (wallet) => s.ledger.post({ idempotencyKey: `t1818:${fee}:${n}`, kind: 'load', postings: [{ accountId: await s.accounts.systemAccount('partner_settlement', 'ILS'), currency: 'ILS', amountMinor: 5_000n }, { accountId: wallet, currency: 'ILS', amountMinor: -5_000n }] }));
+    const read = async () => ({
+      fee: (await db.query<{ status: string }>('select status from org.fee_item where id = $1', [fee])).rows[0]!.status,
+      journals: (await db.query('select 1 from ledger.journal where idempotency_key = $1', [feeKey(fee)])).rows.length,
+      events: (await db.query(`select aggregate_id, payload from ops.outbox where type = 'collection.paid' and (aggregate_id = $1 or payload->>'feeItemId' = $1::text)`, [fee])).rows,
+    });
+    const event = { aggregate_id: fee, payload: { institutionId: inst, feeItemId: fee, status: 'paid' } };
+    return { load, read, event, pay: () => s.collections.pay(party, fee, NOW) };
+  }
+
+  it('one event when the fee is paid, none while it is not, and none when it is paid again', async () => {
+    const f = await due();
+    await expect(f.pay()).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect(await f.read()).toEqual({ fee: 'due', journals: 0, events: [] });
+    await f.load(1);
+    const receipt = await f.pay();
+    expect(await f.read()).toEqual({ fee: 'paid', journals: 1, events: [f.event] });
+    expect(await f.pay()).toEqual(receipt);
+    expect(await f.read()).toEqual({ fee: 'paid', journals: 1, events: [f.event] });
+  });
+
+  it('a fee paid twice at once: both callers have the receipt, with one journal and one event', async () => {
+    const f = await due();
+    await f.load(1);
+    const { transfers } = app.services;
+    const real = transfers.apply.bind(transfers);
+    let first: unknown;
+    let raced = false;
+    // The other request runs whole after this one's journal, before it marks the fee.
+    vi.spyOn(transfers, 'apply').mockImplementation(async (id, event, when, extra) => {
+      if (event === 'settle' && !raced) {
+        raced = true;
+        first = await f.pay();
+      }
+      return real(id, event, when, extra);
+    });
+    expect(await f.pay()).toEqual(first);
+    expect(await f.read()).toEqual({ fee: 'paid', journals: 1, events: [f.event] });
+  });
+
+  it('a transaction that fails after the event leaves the fee due and no event; the next pay writes both, with nothing moved twice', async () => {
+    const f = await due();
+    await f.load(1);
+    const real = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementation((fn) =>
+      real((tx) =>
+        fn({
+          query: async (sql, args) => {
+            const r = await tx.query(sql, args);
+            if (sql.includes('ops.outbox') && args?.includes('collection.paid')) throw new Error('connection lost');
+            return r as never;
+          },
+        }),
+      ),
+    );
+    await expect(f.pay()).rejects.toThrow('connection lost');
+    expect(await f.read()).toEqual({ fee: 'due', journals: 1, events: [] });
+    vi.restoreAllMocks();
+    await f.pay();
+    expect(await f.read()).toEqual({ fee: 'paid', journals: 1, events: [f.event] });
+  });
+});
+
 describe('TST-AUTH-003: the 24-hour recovery hold covers paying a fee item (T-1883)', () => {
   // The last minute of a hold: it started RECOVERY_HOLD_MS before `until`.
   const started = NOW.getTime() + 60_000 - RECOVERY_HOLD_MS;

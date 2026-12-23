@@ -27,6 +27,10 @@ export interface Payout {
 
 export interface PayoutPort {
   validatePayee(payee: Payee): Promise<PayeeValidation>;
+  /**
+   * Asks for one payout. The same key MUST answer the same payout, and make no second one, for at least 24 hours after the first call with it: the
+   * PayoutWorkflow repeats an unanswered call for up to 12 hours. An adapter proves its vendor's window before it is bound to a market.
+   */
   createPayout(input: { payee: Payee; amount: Money; reference: string }, idempotencyKey: string): Promise<Payout>;
   getPayout(payoutId: string): Promise<Payout>;
   /**
