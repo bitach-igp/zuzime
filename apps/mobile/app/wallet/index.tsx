@@ -3,7 +3,7 @@
 // amount) with the time only, day titles stand outside the cards, and with two purses a control picks one.
 import { useEffect } from 'react';
 import { View } from 'react-native';
-import { Button, Card, EmptyState, ListRow, Screen, SectionTitle, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
@@ -34,7 +34,21 @@ export function WalletView({ model, accountId }: { model: HomeModel; accountId: 
       </Screen>
     );
   }
+  if (s.mode === 'error') {
+    return (
+      <Screen title={t('wallet.title', locale)} testID="screen-wallet-error" footer={<Button label={t('common.retry', locale)} onPress={() => void model.load()} testID="wallet-retry" />}>
+        <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} />
+      </Screen>
+    );
+  }
   const purses = purseRows(s.accounts);
+  if (!purses.length) {
+    return (
+      <Screen title={t('wallet.title', locale)} testID="screen-wallet">
+        <EmptyState title={t('wallet.empty.title', locale)} body={t('wallet.empty.body', locale)} />
+      </Screen>
+    );
+  }
   const id = s.selectedAccountId ?? accountId;
   const purse = purses.find((p) => p.accountId === id);
   const groups = model.groups(id);

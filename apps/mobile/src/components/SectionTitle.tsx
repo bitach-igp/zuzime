@@ -41,6 +41,8 @@ export function SectionTitle({ title, small = false, action, testID }: SectionTi
 
 const styles = StyleSheet.create({
   row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' },
-  title: { flexShrink: 1 },
-  action: { alignItems: 'flex-end', justifyContent: 'center', marginStart: 'auto' },
+  // The title takes almost all the free space, so the action is at the far edge, and an action wrapped to its own line takes the
+  // whole line. No side margin: react-native-web resolves one without the `direction` set above (T-1947).
+  title: { flexShrink: 1, flexGrow: 1000 },
+  action: { flexGrow: 1, alignItems: 'flex-end', justifyContent: 'center' },
 });

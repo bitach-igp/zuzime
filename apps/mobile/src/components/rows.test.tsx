@@ -241,7 +241,18 @@ describe('TST-UX-001 SectionTitle', () => {
     expect(onPress).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['en', 'he'] as const)('puts the action at the far edge in either direction, by growth and not by a side margin (%s)', (locale) => {
+    show(<SectionTitle title="Recent activity" action={{ label: 'See all', onPress: nothing, testID: 'all' }} />, 'light', locale);
+    const action = css(screen.getByTestId('all'));
+    // A side margin is resolved by the app's direction on a phone but not by a browser's `direction`, which left it beside the title.
+    expect([action.marginLeft, action.marginRight, action.getPropertyValue('margin-inline-start')]).not.toContain('auto');
+    expect(action.flexGrow).toBe('1');
+    expect(action.alignItems).toBe('flex-end');
+    expect(Number(css(screen.getByRole('heading')).flexGrow)).toBeGreaterThanOrEqual(100);
+  });
+
   it('is small and secondary for a group of rows, with no action', () => {
+
     show(<SectionTitle title="Money" small />);
     const heading = css(screen.getByRole('heading', { name: 'Money' }));
     expect([heading.fontSize, heading.fontWeight, heading.color]).toEqual(['14px', '600', rgb(light.color.text.secondary)]);

@@ -168,3 +168,37 @@ describe('a row opens its own purse\'s transaction', () => {
     expect(document.body.textContent).not.toContain('₪');
   });
 });
+
+describe.each(['en', 'he'] as const)('the wallet with nothing to list (%s)', (locale) => {
+  const copy = COPY[locale];
+  const none = () => {
+    for (const id of ['wallet-search', 'wallet-filter-all', 'wallet-purse-ILS', 'wallet-more']) expect(screen.queryByTestId(id), id).toBeNull();
+  };
+
+  it('with the balances unread it says so and tries again', async () => {
+    let down = true;
+    const wallet = { listAccounts: async () => (down ? Promise.reject(Object.assign(new Error('down'), { status: 503 })) : { items: [acc('ils', 'ILS')] }), listTransactions: async () => ({ items: [COFFEE] }) } as unknown as WalletApi;
+    const model = createHomeModel({ wallet, kyc: { status: async () => ({ status: 'none' }) } as unknown as KycApi, cards: { listCards: async () => ({ items: [] }) } as unknown as CardsApi, router: memoryRouter(), now: () => new Date(2026, 10, 10, 15), locale });
+    render(
+      <RouterProvider value={memoryRouter()}>
+        <LocaleProvider value={locale}>
+          <WalletView model={model} accountId={undefined} />
+        </LocaleProvider>
+      </RouterProvider>,
+    );
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    expect(text('screen-wallet-error')).toContain(copy['common.error.unavailable']);
+    none();
+    down = false;
+    await press('wallet-retry');
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    expect(screen.getByTestId('wallet-tx-c')).toBeTruthy();
+  });
+
+  it('with no purse it shows the empty state, and no search or filters', async () => {
+    await mount(locale, { accounts: [], accountId: null });
+    expect(text('screen-wallet')).toContain(copy['wallet.empty.title']);
+    expect(text('screen-wallet')).toContain(copy['wallet.empty.body']);
+    none();
+  });
+});

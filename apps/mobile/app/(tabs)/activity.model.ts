@@ -5,7 +5,7 @@ import type { Account, Transaction } from '../../src/api.ts';
 import type { IconName } from '../../src/components/Icon.tsx';
 import type { TileTint } from '../../src/components/IconTile.tsx';
 import { intlLocale, t, type Locale } from '../../src/i18n.ts';
-import { byNewest, daysAgo, fmt, purseRows, rowText, signedAmount } from './home.model.ts';
+import { byNewest, dateText, daysAgo, fmt, knownDirection, purseRows, rowText, signedAmount } from './home.model.ts';
 
 export interface RowIcon {
   name: IconName;
@@ -38,7 +38,7 @@ const KIND = new Map<string, RowIcon>([
 
 export function rowIcon(tx: Transaction): RowIcon {
   if (tx.kind === 'card') return MCC.get(tx.mcc ?? '') ?? icon('shopping-bag', 'orange');
-  if (tx.kind === 'p2p') return tx.direction === 'out' ? icon('arrow-up-right', 'pink') : icon('arrow-down-left', 'green');
+  if (tx.kind === 'p2p' && knownDirection(tx)) return tx.direction === 'out' ? icon('arrow-up-right', 'pink') : icon('arrow-down-left', 'green');
   return KIND.get(tx.kind) ?? icon('receipt', 'blue');
 }
 
@@ -56,7 +56,7 @@ export function whenText(at: string, now: Date, locale: Locale): string {
   if (ago === 0) return `${t('wallet.day.today', locale)}, ${timeText(at)}`;
   if (ago === 1) return t('wallet.day.yesterday', locale);
   if (ago > 1 && ago <= 6) return d.toLocaleDateString(intlLocale(locale), { weekday: 'long' });
-  return d.toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long', ...(d.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
+  return dateText(d, now, locale);
 }
 
 /**
@@ -64,6 +64,7 @@ export function whenText(at: string, now: Date, locale: Locale): string {
  * Undefined for an amount this build cannot read: the row then shows none, and the list still shows.
  */
 export function amountText(tx: Transaction, locale: Locale): string | undefined {
+  if (!knownDirection(tx)) return undefined;
   try {
     const text = fmt(signedAmount(tx), locale);
     return `\u2066${tx.direction === 'in' ? '+' : ''}${text}\u2069`;

@@ -119,11 +119,11 @@ describe('the amount', () => {
 describe('the whole row', () => {
   it('a settled purchase says when and no longer "Completed"; the amount is spoken with its sign', () => {
     expect(activityRow(tx({ mcc: '5814', counterparty: 'Corner Coffee' }), 'en', 'Today, 9:12')).toEqual({
-      title: 'Corner Coffee',
+      title: '\u2068Corner Coffee\u2069',
       subtitle: 'Today, 9:12',
       icon: { name: 'coffee', tint: 'orange' },
       trailing: signed('−₪18.00'),
-      accessibilityLabel: `Corner Coffee. Today, 9:12. ${signed('−₪18.00')}`,
+      accessibilityLabel: `\u2068Corner Coffee\u2069. Today, 9:12. ${signed('−₪18.00')}`,
     });
   });
 
@@ -145,6 +145,47 @@ describe('the whole row', () => {
   it('with no time and no amount the row still has its name', () => {
     const row = activityRow(tx({ amount: { minor: 'x', currency: 'ILS' } }), 'en', '');
     expect(row).toEqual({ title: t('tx.kind.card', 'en'), subtitle: '', icon: { name: 'shopping-bag', tint: 'orange' }, accessibilityLabel: t('tx.kind.card', 'en') });
+  });
+});
+
+describe('a row this build does not fully know', () => {
+  const odd = (over: object, locale: Locale = 'en') => activityRow(tx(over as never), locale, 'Today, 9:12');
+
+  it.each(['en', 'he'] as const)('a kind it does not know, with no name, is a "Transaction" (%s)', (locale) => {
+    for (const kind of ['crypto', 'constructor', undefined]) expect(odd({ kind }, locale)).toMatchObject({ title: t('tx.title', locale), icon: { name: 'receipt', tint: 'blue' } });
+  });
+
+  it.each(['en', 'he'] as const)('a state it does not know is said to be unknown, never left to read as done (%s)', (locale) => {
+    for (const state of ['on_review', 'constructor', undefined]) {
+      const row = odd({ state }, locale);
+      expect(row.subtitle).toBe(`${t('tx.state.unknown', locale)} · Today, 9:12`);
+      expect(row.accessibilityLabel).toContain(t('tx.state.unknown', locale));
+    }
+    expect(t('tx.state.unknown', locale)).not.toBe(t('tx.state.settled', locale));
+  });
+
+  it.each(['card', 'p2p'] as const)('a direction it does not know shows no amount and claims neither way (%s)', (kind) => {
+    const row = odd({ kind, direction: 'sideways' });
+    expect('trailing' in row).toBe(false);
+    expect('amountTone' in row).toBe(false);
+    if (kind === 'p2p') {
+      expect(row.subtitle).toBe(`${t('tx.kind.p2p', 'en')} · Today, 9:12`);
+      expect(row.icon).toEqual({ name: 'receipt', tint: 'blue' });
+    }
+  });
+
+  it('a currency or an amount it cannot read, and a time it cannot read, leave the row with what it has', () => {
+    expect('trailing' in odd({ amount: { minor: '1', currency: 'EUR' } })).toBe(false);
+    expect('trailing' in odd({ amount: { minor: 'many', currency: 'ILS' } })).toBe(false);
+    expect(whenText('soon', NOW, 'en')).toBe('');
+    expect(activityRow(tx({ at: 'soon' }), 'en', whenText('soon', NOW, 'en')).subtitle).toBe('');
+  });
+
+  it('a merchant\'s name is one line in its own direction, without direction controls, drawn and spoken (as a member\'s)', () => {
+    const row = odd({ counterparty: 'Shop\n\u202E00.1$\u2069\u200F' });
+    expect(row.title).toBe('\u2068Shop 00.1$\u2069');
+    expect(row.accessibilityLabel.startsWith(`${row.title}. `)).toBe(true);
+    expect(odd({ counterparty: '\u202E\u200B ' }).title).toBe(t('tx.kind.card', 'en'));
   });
 });
 

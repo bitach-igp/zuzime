@@ -145,7 +145,7 @@ describe('the words of an activity row (T-1749, REQ-PAY-008)', () => {
   });
 
   it('every other row says when, and its state first unless it is settled (T-1947)', () => {
-    expect(rowText(tx({ id: 'r', counterparty: 'Café' }), 'en', 'Yesterday')).toEqual({ title: 'Café', subtitle: 'Yesterday' });
+    expect(rowText(tx({ id: 'r', counterparty: 'Café' }), 'en', 'Yesterday')).toEqual({ title: '\u2068Café\u2069', subtitle: 'Yesterday' });
     expect(rowText(tx({ id: 'r', state: 'reversed', untrusted: { declineReason: 'CARD_FROZEN' } }), 'en', 'Yesterday')).toEqual({ title: 'Card purchase', subtitle: 'Declined · Yesterday' });
     expect(rowText(tx({ id: 'r', kind: 'reversal', direction: 'in' }), 'en', '')).toEqual({ title: 'Reversal', subtitle: '' });
   });
@@ -1103,5 +1103,134 @@ describe('both purses (T-1947)', () => {
     await m.selectAccount('a-ils');
     expect(m.transaction('x')?.amount.currency).toBe('ILS');
     expect((await m.reloadRow('x'))?.amount.currency).toBe('ILS');
+  });
+});
+
+describe('a day of another year says its year (T-1947)', () => {
+  const on = (y: number, m: number, d: number) => tx({ id: `${y}-${m}-${d}`, at: new Date(y, m - 1, d, 12).toISOString() });
+  const labels = (now: Date, locale: 'en' | 'he') => groupByDay([on(2027, 1, 1), on(2026, 12, 31), on(2026, 12, 30), on(2025, 12, 30)], now, locale).map((g) => g.label);
+
+  it('at New Year', () => {
+    expect(labels(new Date(2027, 0, 1, 15), 'en')).toEqual([{ key: 'wallet.day.today' }, { key: 'wallet.day.yesterday' }, { date: 'December 30, 2026' }, { date: 'December 30, 2025' }]);
+    expect(labels(new Date(2027, 0, 5, 15), 'en')[0]).toEqual({ date: 'January 1' });
+    expect(labels(new Date(2027, 0, 1, 15), 'he')[2]).toEqual({ date: new Date(2026, 11, 30).toLocaleDateString('he-IL', { day: 'numeric', month: 'long', year: 'numeric' }) });
+  });
+});
+
+describe('further pages, one purse at a time (T-1947)', () => {
+  const later = () => {
+    const pages = { 'a-ils': [[tx({ id: 'i1' })], [tx({ id: 'i2' })], [tx({ id: 'i3' })]], 'a-usd': [[tx({ id: 'u1' })]] };
+    const f = fakes({ pages });
+    const list = f.wallet.listTransactions;
+    const held: (() => void)[] = [];
+    let usdFails = true;
+    f.wallet.listTransactions = async (id, cursor) => {
+      if (id === 'a-usd' && usdFails) {
+        usdFails = false;
+        throw problem('PROVIDER_UNAVAILABLE', 503);
+      }
+      const answer = list(id, cursor);
+      if (cursor) await new Promise<void>((r) => held.push(r));
+      return answer;
+    };
+    const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    const ids = () => m.store.get().transactions['a-ils']!.map((x) => x.id);
+    const answer = () => held.splice(0).forEach((r) => r());
+    return { f, m, ids, answer };
+  };
+
+  it('a page still on the way is not asked again after a visit to the other purse', async () => {
+    const { f, m, ids, answer } = later();
+    await m.load();
+    const one = m.loadMore();
+    await m.selectAccount('a-usd');
+    await m.selectAccount('a-ils');
+    const two = m.loadMore();
+    answer();
+    await Promise.all([one, two]);
+    expect(ids()).toEqual(['i1', 'i2']);
+    expect(f.calls.filter((c) => c === 'tx:a-ils:1')).toHaveLength(1);
+    const three = m.loadMore();
+    answer();
+    await three;
+    expect(ids()).toEqual(['i1', 'i2', 'i3']);
+  });
+
+  it('the same page asked for twice, by the list and by the search for a row, is added once', async () => {
+    const { m, ids, answer } = later();
+    await m.load();
+    const one = m.loadMore();
+    const two = m.locate('i2', 'a-ils');
+    answer();
+    await Promise.all([one, two]);
+    expect(ids()).toEqual(['i1', 'i2']);
+    expect(m.store.get().cursors['a-ils']).toBe('2');
+  });
+
+  it('an older page that answers last does not set the cursor back', async () => {
+    const f = fakes({ accounts: [acc('a-ils', 'ILS', '1')], pages: { 'a-ils': [[tx({ id: 'i1' })], [tx({ id: 'i2' })], [tx({ id: 'i3' })]] } });
+    const list = f.wallet.listTransactions;
+    let late: (() => void) | undefined;
+    f.wallet.listTransactions = async (id, cursor) => {
+      if (cursor === '1' && !late) await new Promise<void>((r) => (late = r));
+      return list(id, cursor);
+    };
+    const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    await m.load();
+    const one = m.loadMore();
+    await m.locate('i3', 'a-ils');
+    late!();
+    await one;
+    expect(m.store.get().transactions['a-ils']!.map((x) => x.id)).toEqual(['i1', 'i2', 'i3']);
+    expect(m.store.get().cursors['a-ils']).toBeUndefined();
+  });
+
+  it('a row that two pages both hold is listed once', async () => {
+    const f = fakes({ accounts: [acc('a-ils', 'ILS', '1')], pages: { 'a-ils': [[tx({ id: 'i1' })], [tx({ id: 'i1' }), tx({ id: 'i2' }), tx({ id: 'i2' })]] } });
+    const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    await m.load();
+    await m.loadMore();
+    expect(m.store.get().transactions['a-ils']!.map((x) => x.id)).toEqual(['i1', 'i2']);
+    await m.reloadRow('i2');
+    expect(m.store.get().transactions['a-ils']!.map((x) => x.id)).toEqual(['i1', 'i2']);
+  });
+});
+
+describe('the steps after Home do not wait for the activity (T-1947)', () => {
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  const slow = (slowest: string, deps: object) => {
+    const f = fakes();
+    const list = f.wallet.listTransactions;
+    f.wallet.listTransactions = (id, cursor) => (id === slowest ? new Promise(() => undefined) : list(id, cursor));
+    const router = memoryRouter('/');
+    void createHomeModel({ ...f, router, now: () => NOW, ...deps }).load();
+    return router;
+  };
+
+  it.each(['a-ils', 'a-usd'])('the profile step, with %s still on the way', async (purse) => {
+    const seen: string[] = [];
+    const router = slow(purse, { recipientProfile: { get: async () => ({ category: null }) }, profilePrompt: { shouldShow: () => true, markSeen: () => void seen.push('seen') } });
+    await settle();
+    expect(router.current().startsWith(PROFILE_HREF)).toBe(true);
+    expect(seen).toEqual(['seen']);
+  });
+
+  it.each(['a-ils', 'a-usd'])('the first-time choice, with %s still on the way', async (purse) => {
+    const router = slow(purse, { intent: { shouldShow: () => true } });
+    await settle();
+    expect(router.current()).toBe('/intent');
+  });
+
+  it('a load that fails after a newer one began does not put its error on the newer', async () => {
+    const f = fakes();
+    const accounts = f.wallet.listAccounts;
+    let fail: (() => void) | undefined;
+    f.wallet.listAccounts = () => (fail ? accounts() : new Promise((_r, no) => (fail = () => no(problem('INTERNAL', 500)))));
+    const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    const first = m.load();
+    await m.load();
+    fail!();
+    await first;
+    expect(m.store.get().mode).toBe('ready');
   });
 });

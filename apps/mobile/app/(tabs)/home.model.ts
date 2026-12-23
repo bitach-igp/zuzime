@@ -261,6 +261,9 @@ export function daysAgo(then: Date, now: Date): number {
   return (day(now) - day(then)) / 86_400_000;
 }
 
+/** A day and its month, with the year when it is not this one. */
+export const dateText = (d: Date, now: Date, locale: Locale): string => d.toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long', ...(d.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
+
 /** Newest day first, by the device's calendar; today and yesterday get words, the rest a date. */
 export function groupByDay(items: readonly Transaction[], now: Date, locale: Locale): DayGroup[] {
   const groups = new Map<string, Transaction[]>();
@@ -278,7 +281,7 @@ export function groupByDay(items: readonly Transaction[], now: Date, locale: Loc
     const ago = daysAgo(midnight, now);
     return {
       day,
-      label: ago === 0 ? { key: 'wallet.day.today' as CopyKey } : ago === 1 ? { key: 'wallet.day.yesterday' as CopyKey } : { date: midnight.toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long' }) },
+      label: ago === 0 ? { key: 'wallet.day.today' as CopyKey } : ago === 1 ? { key: 'wallet.day.yesterday' as CopyKey } : { date: dateText(midnight, now, locale) },
       items: list,
     };
   });
@@ -304,7 +307,7 @@ export function signedAmount(tx: Transaction): Money {
 /** T-1749: member text as its own run (U+2068, first strong isolate, to U+2069), a line at a time, so each reads in its own direction. */
 export const isolate = (v: string): string => v.split('\n').map((line) => `\u2068${line}\u2069`).join('\n');
 
-/** The other member's name on a payment between members, as one line without direction controls; undefined when there is none. */
+/** The name on a row, the other member's or a merchant's, as one line without direction controls; undefined when there is none. */
 export function memberName(tx: Transaction): string | undefined {
   const name = (tx.counterparty ?? '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
   return name ? isolate(name) : undefined;
@@ -313,12 +316,23 @@ export function memberName(tx: Transaction): string | undefined {
 /** T-1749: "Payment to a Zuz member": what a row between members is, said wherever it carries the name the other member chose. */
 export const memberLine = (tx: Transaction): CopyKey => (tx.direction === 'out' ? 'tx.member.out' : 'tx.member.in');
 
-/** The two lines of an activity row, on Home and in the wallet: what it is, its state unless it is settled, and `when` (T-1947). */
+// What this build knows. A row can come with something newer, and there is no copy for it: it gets general words.
+const KINDS: ReadonlySet<string> = new Set(['load', 'p2p', 'card', 'fee', 'fx', 'payout', 'addon', 'allowance', 'reversal']);
+const STATES: ReadonlySet<string> = new Set(['pending', 'settled', 'reversed']);
+
+/** False for a direction this build does not know: such a row says neither way, and shows no amount. */
+export const knownDirection = (tx: Transaction): boolean => tx.direction === 'in' || tx.direction === 'out';
+
+/**
+ * The two lines of an activity row, on Home and in the wallet: what it is, its state unless it is settled, and `when` (T-1947).
+ * A merchant's name is drawn as a member's is: its own run, one line, without direction controls.
+ */
 export function rowText(tx: Transaction, locale: Locale, when: string): { title: string; subtitle: string } {
-  const state = declinedCopy(tx) ? t('tx.declined.title', locale) : tx.state === 'settled' ? '' : t(`tx.state.${tx.state}`, locale);
-  const p2p = tx.kind === 'p2p';
-  const title = (p2p ? memberName(tx) : tx.counterparty) ?? t(`tx.kind.${tx.kind}`, locale);
-  return { title, subtitle: [p2p ? t(memberLine(tx), locale) : '', state, when].filter(Boolean).join(' · ') };
+  // A state with no words is said to be unknown: saying nothing would read as done.
+  const state = declinedCopy(tx) ? t('tx.declined.title', locale) : tx.state === 'settled' ? '' : t(STATES.has(tx.state) ? `tx.state.${tx.state}` : 'tx.state.unknown', locale);
+  const title = memberName(tx) ?? t(KINDS.has(tx.kind) ? `tx.kind.${tx.kind}` : 'tx.title', locale);
+  const member = tx.kind === 'p2p' ? t(knownDirection(tx) ? memberLine(tx) : 'tx.kind.p2p', locale) : '';
+  return { title, subtitle: [member, state, when].filter(Boolean).join(' · ') };
 }
 
 export const fmt = (m: Money, locale: Locale): string => format(m, intlLocale(locale));
@@ -363,13 +377,18 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
   // Every load starts the rows afresh. A page asked for before it is dropped when it comes.
   let loads = 0;
   const reading = new Map<string, Promise<void>>();
+  /** The purses whose next page is on the way. */
+  const more = new Set<string>();
+  /** A list never holds one id twice. */
+  const once = (items: readonly Transaction[]): Transaction[] => [...new Map(items.map((x) => [x.id, x])).values()];
   const unavailable = (unread: Record<string, boolean>, accounts: readonly Account[]) => accounts.length > 0 && accounts.every((a) => unread[a.id]);
   const page = async (accountId: string, cursor?: string): Promise<void> => {
     const asked = loads;
     try {
       const p = await deps.wallet.listTransactions(accountId, cursor);
-      if (asked !== loads) return;
-      store.set((s) => ({ ...s, activityUnavailable: false, unread: { ...s.unread, [accountId]: false }, transactions: { ...s.transactions, [accountId]: cursor ? [...(s.transactions[accountId] ?? []), ...p.items] : [...p.items] }, cursors: { ...s.cursors, [accountId]: p.nextCursor } }));
+      // A further page is added only where the list still ends at the cursor it was asked from.
+      if (asked !== loads || (cursor && store.get().cursors[accountId] !== cursor)) return;
+      store.set((s) => ({ ...s, activityUnavailable: false, unread: { ...s.unread, [accountId]: false }, transactions: { ...s.transactions, [accountId]: once(cursor ? [...(s.transactions[accountId] ?? []), ...p.items] : p.items) }, cursors: { ...s.cursors, [accountId]: p.nextCursor } }));
     } catch (e) {
       if (asked !== loads) return;
       // A further page that fails leaves the rows there are.
@@ -402,7 +421,9 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
     now: deps.now,
     async load() {
       loads += 1;
+      const asked = loads;
       reading.clear();
+      more.clear();
       store.patch({ mode: 'loading', error: undefined, transactions: {}, cursors: {}, unread: {}, activityUnavailable: false });
       try {
         let kycOff = false;
@@ -437,11 +458,14 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         const selected = rows.some((r) => r.accountId === chosen) ? chosen : rows[0]?.accountId;
         store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName: name?.displayName, firstName: name?.firstName, profileAvailable, qualificationAvailable, perDiems, fundedPerDiems, funderAvailable });
         // T-1947: every purse's first page. One that fails leaves the others; `unread` says which.
-        // A purse already read since this load began is not asked again.
-        const firsts = await Promise.allSettled(rows.map((r) => (store.get().transactions[r.accountId] ? undefined : firstPage(r.accountId))));
-        // Only when every purse fails some other way than "off" or "down" is it the error screen.
-        const failed = firsts.filter((r) => r.status === 'rejected');
-        if (failed.length && failed.length === firsts.length) throw failed[0]!.reason;
+        // A purse already read since this load began is not asked again. The steps below do not wait for these.
+        const firsts = Promise.allSettled(rows.map((r) => (store.get().transactions[r.accountId] ? undefined : firstPage(r.accountId))));
+        /** Only when every purse fails some other way than "off" or "down" is it the error screen. */
+        const rowsRead = async () => {
+          const all = await firsts;
+          const failed = all.filter((r) => r.status === 'rejected');
+          if (failed.length && failed.length === all.length) throw failed[0]!.reason;
+        };
         // T-1138: the profile step comes before the intent choice (consent, profile, intent, dashboard). Offered once: the flag is set
         // before the replace, and the profile screen sets it too. A store that fails answers no; nothing here ever blocks Home.
         let ask = false;
@@ -453,7 +477,7 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         if (ask) {
           deps.profilePrompt?.markSeen();
           deps.router.replace(href(PROFILE_HREF, { returnTo: safeReturnTo(TABS[0]!.href) }));
-          return;
+          return await rowsRead();
         }
         // After the balances are in (so after consent and the profile step, which come before Home); never on an error. A gate that fails answers no.
         let intro = false;
@@ -466,7 +490,10 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         // seen it and stays on Home; an unknown status keeps the old path, where the choice screen reads the status for itself.
         if (intro && service && !hasIntentChoices(service)) deps.intent?.markSeen?.();
         else if (intro) deps.router.replace(INTENT_HREF);
+        await rowsRead();
       } catch (e) {
+        // A newer load has the screen now.
+        if (asked !== loads) return;
         store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
       }
     },
@@ -488,9 +515,12 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
       const s = store.get();
       const id = s.selectedAccountId;
       const cursor = id ? s.cursors[id] : undefined;
-      if (!id || !cursor || s.busy) return;
+      // One further page a purse at a time: `busy` is shared, and a visit to the other purse clears it.
+      if (!id || !cursor || more.has(id)) return;
+      more.add(id);
       store.patch({ busy: true });
       await page(id, cursor).catch(() => store.patch({ error: 'common.error.generic' }));
+      more.delete(id);
       store.patch({ busy: false });
     },
     groups(accountId) {
@@ -542,7 +572,7 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         const row = found();
         // A load since this began has started the rows afresh: this answer is older than they are.
         if (asked !== loads) return undefined;
-        if (row) store.set((s) => ({ ...s, accounts: [...accounts.items], transactions: { ...s.transactions, [account]: items }, cursors: { ...s.cursors, [account]: cursor } }));
+        if (row) store.set((s) => ({ ...s, accounts: [...accounts.items], transactions: { ...s.transactions, [account]: once(items) }, cursors: { ...s.cursors, [account]: cursor } }));
         return row;
       } catch {
         return undefined;

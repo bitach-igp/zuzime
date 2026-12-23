@@ -776,14 +776,14 @@ describe('TST-WAL-008 recent activity (T-1947)', () => {
   ] as const)('%s: says when, writes the sign in front and speaks the amount', async (locale, when, amount) => {
     await show(locale, { usd: [{ ...row('m', 9, 'USD'), kind: 'load', direction: 'in', amount: { minor: '25000', currency: 'USD' }, counterparty: 'From Mom' }] });
     const line = screen.getByTestId('home-tx-m');
-    expect(line.textContent).toBe(`From Mom${when}${amount}`);
-    expect(line.getAttribute('aria-label')).toBe(`From Mom. ${when}. ${amount}`);
+    expect(line.textContent).toBe(`\u2068From Mom\u2069${when}${amount}`);
+    expect(line.getAttribute('aria-label')).toBe(`\u2068From Mom\u2069. ${when}. ${amount}`);
   });
 
   it('an amount or a time this build cannot read does not blank the list', async () => {
     await show('en', { ils: [{ ...row('bad', 9), amount: { minor: '1', currency: 'EUR' }, at: 'soon' }, row('ok', 9)] });
     expect(shown()).toEqual(['home-tx-ok', 'home-tx-bad']);
-    expect(screen.getByTestId('home-tx-bad').textContent).toBe('Shop');
+    expect(screen.getByTestId('home-tx-bad').textContent).toBe('\u2068Shop\u2069');
   });
 
   it('a new model, as after a change of member or a sign-out, shows no row of the one before while it loads', async () => {
@@ -801,5 +801,11 @@ describe('TST-WAL-008 recent activity (T-1947)', () => {
     expect(shown()).toEqual(['home-tx-mine']);
     await act(async () => rerender(view(make(() => new Promise(() => undefined)))));
     expect(screen.queryAllByTestId(/^home-tx-/)).toEqual([]);
+  });
+
+  it('a row of a kind, state and direction this build does not know leaves Home standing', async () => {
+    await show('en', { ils: [{ ...row('odd', 9), kind: 'crypto', state: 'on_review', direction: 'sideways', counterparty: undefined }, row('ok', 8)] });
+    expect(shown()).toEqual(['home-tx-odd', 'home-tx-ok']);
+    expect(screen.getByTestId('home-tx-odd').textContent).toBe(`${COPY.en['tx.title']}${COPY.en['tx.state.unknown']} · Today, 9:00`);
   });
 });
