@@ -4,7 +4,8 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { APP_LINK_PATHS, LINK_HOST, systemPathFor } from './deep-links.ts';
-import { memoryRouter, visibleTabs } from './navigation.ts';
+import { memoryRouter, TABS, visibleTabs } from './navigation.ts';
+import { ICONS } from './components/icons.generated.ts';
 import type { CapabilityState, ServiceStatus } from './api.ts';
 
 const status = (o: Partial<Record<'card' | 'fx' | 'p2p' | 'payouts' | 'wallet', CapabilityState>> = {}): ServiceStatus => ({ capabilities: { card: 'off', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off', ...o }, features: { 'growth.referral': false } });
@@ -46,6 +47,11 @@ describe('visibleTabs', () => {
       expect(keys({ ...off, features: { [flag]: true } })).toEqual(['home', 'club', 'help']);
     }
     expect(keys({ ...off, features: { 'esim.airalo': false, 'phase1.requestLink': true, 'card.virtual': true } })).toEqual(['home', 'help']);
+  });
+
+  it('each tab has its own icon and the active one of it (T-1939)', () => {
+    expect(TABS.map((t) => t.icon)).toEqual(TABS.map((t) => `tab-${t.key}`));
+    for (const t of TABS) expect([ICONS[t.icon], ICONS[`${t.icon}-active`]].every(Boolean)).toBe(true);
   });
 
   it('keeps TABS order when everything is on', () => {
