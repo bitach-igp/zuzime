@@ -38,6 +38,8 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'recordAdminInstitutionDeposit',
   'assignAdminInstitutionStaff',
   'removeAdminInstitutionStaff',
+  // Ends a staff member's IdP link and sessions (T-1816).
+  'unlinkAdminInstitutionStaffSso',
   'proposeAdminCreditLimit',
   'proposeAdminRiskTier',
   'decideAdminKyb',
