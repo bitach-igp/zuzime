@@ -1355,6 +1355,10 @@ const en = {
   'pay.amount.member': 'Zuz member',
   'pay.amount.change': 'Change',
   'pay.amount.requestInstead': 'Request it instead',
+  'pay.request.currency': 'Currency',
+  'pay.request.sentTo': 'You asked {name} for {amount}. The request is payable for 14 days.',
+  'pay.request.sentAmount': 'Request for {amount} sent. It is payable for 14 days.',
+  'pay.request.recipientGone': 'That member cannot be asked to pay right now.',
 } as const;
 
 export type CopyKey = keyof typeof en;
@@ -2833,6 +2837,14 @@ const he: Record<CopyKey, string> = {
   'pay.amount.member': 'חבר בזוז',
   'pay.amount.change': 'שינוי',
   'pay.amount.requestInstead': 'לבקש במקום זאת',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.currency': 'מטבע',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.sentTo': 'נשלחה אל {name} בקשה על {amount}. אפשר לשלם אותה במשך 14 ימים.',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.sentAmount': 'הבקשה על {amount} נשלחה. אפשר לשלם אותה במשך 14 ימים.',
+  // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
+  'pay.request.recipientGone': 'כרגע אי אפשר לבקש מהחבר הזה לשלם.',
 };
 
 const maps: Record<Locale, Record<CopyKey, string>> = { en, he };

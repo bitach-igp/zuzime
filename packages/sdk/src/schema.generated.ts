@@ -1015,7 +1015,11 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * Ledger corrections, newest first, optionally of one status
+         * @description REQ-LED-001, REQ-ADM-002 (T-1808). Every correction ever proposed, 50 a page; a cursor is good only for the status it was given with. A correction still waiting for approvals is awaiting_second_approval, and expired once its expiresAt has passed. The reason is text a person typed: show it as text. Staff token with the finance role.
+         */
+        readonly get: operations["listAdminLedgerCorrections"];
         readonly put?: never;
         /**
          * Propose reversing one journal; two other finance users must approve it
@@ -1062,6 +1066,46 @@ export interface paths {
          * @description REQ-ADM-002 (T-0685). The proposer may withdraw it. Staff token with the finance role.
          */
         readonly post: operations["rejectAdminLedgerCorrection"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/ledger/journals": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Ledger journals of one transfer, party or account, newest posting first
+         * @description REQ-LED-001, REQ-ADM-002 (T-1808). Give exactly one of transferId, partyId and accountId (none, two or a malformed id is 422). partyId means every ledger account the party owns; a journal on two of them is listed once. Newest posting first, 50 a page; a cursor is good only for the filter it was given with. An id that names nothing lists nothing. Staff token with the finance role.
+         */
+        readonly get: operations["listAdminLedgerJournals"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/ledger/journals/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One ledger journal with its postings
+         * @description REQ-LED-001, REQ-ADM-002 (T-1808). An unknown or malformed id answers 404. Staff token with the finance role.
+         */
+        readonly get: operations["getAdminLedgerJournal"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2849,8 +2893,10 @@ export interface paths {
          * Collect a USD fee batch from US funders on the provider's payment page
          * @description REQ-INS-023 (T-0652). Finance staff and admins of the institution; the US account must be approved and open in KYB. Each listed fee item
          *     of the batch gets a payment page for its funder; the money lands in the institution's own US account and nothing posts to Zuz's ledger.
-         *     Safe to repeat: the provider's keys are the item and the batch. The funder's contact is sent to the provider and not stored. An item is
-         *     marked paid only when the provider says so (never from a webhook body).
+         *     Safe to repeat with the same contacts: the provider's keys are the item and the batch. The funder's contact is sent to the provider and
+         *     not stored. An item is marked paid only when the provider says so (never from a webhook body). A 409 IDEMPOTENCY_CONFLICT about one fee
+         *     names it in `feeItemId`: with `reason: other_contact` a page was already made for it with another contact, without a `reason` it is no
+         *     longer due.
          */
         readonly post: operations["collectFeeBatchInUs"];
         readonly delete?: never;
@@ -3599,7 +3645,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Load a member's purse by card, Apple Pay, Google Pay, ACH or a payment page
-         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending.
+         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createLoad"];
         readonly delete?: never;
@@ -5370,6 +5416,43 @@ export interface components {
             readonly market: "US" | "IL";
             readonly name: string;
         };
+        readonly AdminLedgerJournal: {
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** Format: date-time */
+            readonly effectiveAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            readonly kind: string;
+            /** @description In the order they were written; the amounts sum to zero per currency */
+            readonly postings: readonly {
+                /** Format: uuid */
+                readonly accountId: string;
+                /** @enum {string} */
+                readonly accountType: "wallet" | "pending" | "institution_master" | "partner_settlement" | "fx_position" | "fee_income" | "interchange_income" | "addon_payable" | "suspense" | "payout_reserve";
+                /** @description Signed minor units */
+                readonly amountMinor: string;
+                /** @enum {string} */
+                readonly currency: "USD" | "ILS";
+                /**
+                 * Format: uuid
+                 * @description The party that owns the account; absent for an account of the club
+                 */
+                readonly ownerPartyId?: string;
+            }[];
+            /**
+             * Format: uuid
+             * @description The journal that reverses this one
+             */
+            readonly reversedById?: string;
+            /**
+             * Format: uuid
+             * @description The journal this one reverses
+             */
+            readonly reversesId?: string;
+            /** Format: uuid */
+            readonly transferId?: string;
+        };
         /** @description One pending request, with what the reviewer needs. The text fields are the member's own untrusted plain text. */
         readonly AdminQualification: {
             readonly category: string | null;
@@ -5784,6 +5867,11 @@ export interface components {
             /** @description Fee items still due, whatever month they fall due in, the oldest first (T-0611). No spend detail, consented or not (REQ-INS-005). */
             readonly owed: readonly {
                 readonly amount: components["schemas"]["Money"];
+                /**
+                 * Format: uuid
+                 * @description The batch the fee was billed in; absent on a fee made outside a batch
+                 */
+                readonly batchId?: string;
                 /** @description Staff-entered text */
                 readonly description: string;
                 /** Format: date */
@@ -5792,6 +5880,11 @@ export interface components {
                 readonly feeItemId: string;
                 /** @description Roster name; untrusted display text */
                 readonly memberName: string;
+                /**
+                 * @description Present when a payment page was already made for the fee (collectFeeBatchInUs)
+                 * @enum {boolean}
+                 */
+                readonly usCollection?: true;
             }[];
             readonly owedTotal: readonly components["schemas"]["Money"][];
             readonly total: readonly components["schemas"]["Money"][];
@@ -6667,6 +6760,11 @@ export interface components {
             readonly amount: components["schemas"]["Money"];
             /** @description Required and true when method is hosted: the payer agrees to pay on the payment page. The payer's network address is read from the connection, never from the body. */
             readonly consent?: boolean;
+            /**
+             * Format: uuid
+             * @description Only with method hosted: the caller's own enrolment the load is paid through. Needed when the caller is enrolled at more than one institution.
+             */
+            readonly enrolmentId?: string;
             /** Format: uuid */
             readonly memberPartyId: string;
             /** @enum {string} */
@@ -9759,6 +9857,33 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listAdminLedgerCorrections: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly status?: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of corrections */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["LedgerCorrection"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly proposeAdminLedgerCorrection: {
         readonly parameters: {
             readonly query?: never;
@@ -9851,6 +9976,58 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminLedgerJournals: {
+        readonly parameters: {
+            readonly query?: {
+                readonly accountId?: string;
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly partyId?: string;
+                readonly transferId?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of journals */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["AdminLedgerJournal"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getAdminLedgerJournal: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The journal */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminLedgerJournal"];
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };

@@ -40,6 +40,8 @@ export interface LoadInput {
   hosted?: HostedLoadInput;
   /** The enrolment a hosted load's payer was admitted through (T-1450): an enrolment uuid, not personal data. `begin` pins it to the transfer; `pull` reads the pin. */
   hostedEnrolment?: string;
+  /** The enrolment the payer named in the request (T-1780), in lower case. Never pinned as it came: `admit` judges it first, and `begin` refuses it when the pin is another. */
+  enrolmentId?: string;
 }
 
 /** The OpenAPI `Load`. */
