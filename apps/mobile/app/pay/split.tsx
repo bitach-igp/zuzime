@@ -2,6 +2,7 @@
 // member keeps the remainder.
 import { useState } from 'react';
 import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src/components/index.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { usePayModel } from './index.tsx';
@@ -20,8 +21,10 @@ export function SplitView({ model }: { model: PayModel }) {
   const n = s.split.participants.length;
   // The button is greyed out without a total, so the field says why.
   const totalProblem = s.split.totalText.trim() && 'problem' in parsed ? parsed.problem : undefined;
+  const made = s.split.created !== undefined;
+  const leave = useFlowEnd(made ? { href: FLOW_HOME } : {});
   return (
-    <Screen title={t('pay.split.title', locale)} testID="screen-pay-split" footer={<Button label={t('pay.split.action', locale, { n })} onPress={() => void model.createSplit()} loading={s.busy} disabled={!preview} testID="split-create" />}>
+    <Screen title={t('pay.split.title', locale)} testID="screen-pay-split" footer={made ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.split.action', locale, { n })} onPress={() => void model.createSplit()} loading={s.busy} disabled={!preview} testID="split-create" />}>
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="split-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="split-notice" /> : null}
       <TextField label={t('pay.split.total', locale)} value={s.split.totalText} onChangeText={model.setSplitTotal} keyboardType="decimal-pad" testID="split-total" {...(totalProblem ? { error: t(totalProblem, locale) } : {})} />
