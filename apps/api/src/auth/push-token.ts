@@ -2,8 +2,8 @@
 // recovery notices are sent to. The device is the one the access token names (`did`), never one from the body, and no row is
 // created here (only a passkey ceremony creates a device). The token is sealed at rest by the repository and is never logged
 // or echoed in a problem body. Bearer only (an OTP-session or refresh token has no principal): no step-up, it moves no money.
-// One transaction (T-2009): the account row is shared and the session read under it, then the device rows, so whatever ends the session
-// commits either before, and the request is a 401, or after, and finds the token that was written.
+// One transaction (T-2009): the account row is shared and the session read under it, then the device rows, so a sign-out, a removal,
+// a recovery or a closure commits either before, and the request is a 401, or after, and finds the token that was written.
 import { DomainError } from '@zuz/domain';
 import { noContent, requirePrincipal, route, type Handler, type Principal } from '../http.ts';
 import type { IdentityRepository } from './repository.ts';
