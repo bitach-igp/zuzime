@@ -30,6 +30,7 @@ const payout = { id: '01932e5a-0000-7000-8000-00000000e001', institutionId: YESH
 const proposal = { id: '01932e5a-0000-7000-8000-00000000cc01', kind: 'credit_limit', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'carl', expiresAt: '2099-01-01T00:00:00Z', payload: { limitMinor: '100', currency: 'ILS', reason: 'r' } };
 const riskProposal = { id: '01932e5a-0000-7000-8000-00000000ab01', partyId: MEMBER, from: 'new', to: 'standard', reason: 'r', proposedBy: 'carl', status: 'awaiting_second_approval', expiresAt: '2099-01-01T00:00:00Z' };
 const riskLimit = { ILS: { minor: '1', currency: 'ILS' }, USD: { minor: '1', currency: 'USD' } };
+const correction = { id: '01932e5a-0000-7000-8000-0000000f0001', journalId: '01932e5a-0000-7000-8000-0000000e0001', reason: 'r', status: 'awaiting_second_approval', approvals: 1, required: 2, requestedBy: 'carl', expiresAt: '2099-01-01T00:00:00Z' };
 const fxId = '01932e5a-0000-7000-8000-00000000f501';
 const flag = { key: 'billing.stripe', value: true, default: true, owner: 'E', gates: 'S', money: false, pendingFlip: { id: 'req-1', kind: 'flag_flip', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: 'p', expiresAt: '2026-11-02T09:00:00Z', payload: { to: false } } };
 
@@ -54,6 +55,7 @@ const fakeFetch: typeof fetch = async (input, init) => {
   if (p === `/admin/staff-grants/${proposal.id}/approve`) return Response.json({ grant: { ...proposal, status: 'approved' } });
   if (p === `/admin/customers/${MEMBER}/risk-tier`) return Response.json(riskProposal, { status: 201 });
   if (p.startsWith('/admin/risk-tiers/')) return Response.json({ ...riskProposal, status: p.endsWith('/approve') ? 'approved' : 'rejected' });
+  if (p.startsWith('/admin/ledger-corrections')) return Response.json(p.endsWith('/reject') ? { ...correction, status: 'rejected' } : correction, { status: p === '/admin/ledger-corrections' ? 201 : 200 });
   if (p.startsWith('/admin/fx/rates')) return Response.json({ id: fxId, pair: 'USD/ILS', version: 2, mid: '3.710000', source: 'manual', status: p.endsWith('/approve') ? 'active' : p.endsWith('/reject') ? 'rejected' : 'proposed', proposedBy: 'p', createdAt: '2026-11-10T09:00:00Z' }, { status: p === '/admin/fx/rates' ? 201 : 200 });
   if (p.endsWith('/deposits')) return Response.json(dep, { status: 201 });
   if (p.endsWith('/decisions')) return Response.json({ partyId: 'x', status: 'verified', revision: 2 });
@@ -211,6 +213,22 @@ describe('a route handler that calls a guarded operation', () => {
     }
   });
 
+  it('the ledger corrections route (T-1810) asks for the step-up on all three actions', async () => {
+    const POST = await load('ledger/corrections/actions/route.ts');
+    const back = '/ledger/corrections';
+    for (const [fields, done] of [
+      [{ action: 'propose', journalId: correction.journalId, reason: 'r', key: 'form-key-1' }, 'proposed'],
+      [{ action: 'approve', id: correction.id }, 'approved'],
+      [{ action: 'reject', id: correction.id, reason: 'r' }, 'rejected'],
+    ] as [Record<string, string>, string][]) {
+      cookie = undefined;
+      expect(location(await POST(form(fields), params({})))).toBe(`${back}?error=STEP_UP_REQUIRED`);
+      expect((await POST(form(fields, { [STEP_UP_PROMPT_HEADER]: '1' }), params({}))).status).toBe(401);
+      cookie = FRESH;
+      expect(location(await POST(form(fields), params({})))).toBe(`${back}?done=${done}`);
+    }
+  });
+
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
     const POST = await load('institutions/[id]/deposits/route.ts');
     cookie = FRESH;
@@ -280,14 +298,14 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveFxRate', 'approveKybDecision', 'approveLegalDocument', 'approvePayoutAccount', 'approveRiskTier', 'approveStaffGrant', 'assignInstitutionStaff', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeFxRate', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeRiskTier', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectFxRate', 'rejectRiskTier', 'removeInstitutionStaff', 'suspendStaff']);
+    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveFxRate', 'approveKybDecision', 'approveLedgerCorrection', 'approveLegalDocument', 'approvePayoutAccount', 'approveRiskTier', 'approveStaffGrant', 'assignInstitutionStaff', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeFxRate', 'proposeLedgerCorrection', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeRiskTier', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectFxRate', 'rejectLedgerCorrection', 'rejectRiskTier', 'removeInstitutionStaff', 'suspendStaff']);
   });
 
-  it('no route handler under app/ calls one without the wrapper, and the walk finds the twenty that do', () => {
+  it('no route handler under app/ calls one without the wrapper, and the walk finds the twenty-one that do', () => {
     const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
     expect(problems).toEqual([]);
     const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
-    expect(wrapped.length).toBe(20); // the risk level route (T-1913), the institution staff route (T-1801), the club rates route (T-1804), the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
+    expect(wrapped.length).toBe(21); // the ledger corrections route (T-1810), the risk level route (T-1913), the institution staff route (T-1801), the club rates route (T-1804), the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
   });
 
   it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {
