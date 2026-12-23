@@ -1190,7 +1190,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1806](T-1806.md) | FEAT | Institution console: finance or an admin opens a student's per-diem account from the student page (after T-1290, T-1376; reviewer-money) | REQ-WAL-002, REQ-INS-029 | later · BUILT 2026-12-22 (#1282). |
 | [T-1807](T-1807.md) | FEAT | Institution console: finance or an admin cancels a parent's open sign-up link (after T-1385, T-1376; reviewer) | REQ-INS-030 | later · BUILT 2026-12-22 (#1275). |
 | [T-1808](T-1808.md) | API | Finance reads ledger journals by id, transfer, party or account, and lists the ledger corrections (after T-0685; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1408). |
-| [T-1809](T-1809.md) | FEAT | Admin console: the ledger explorer finds a journal and shows its postings (after T-1808, T-0926; reviewer-money) | REQ-LED-001 | later · READY 2026-12-22 (build-ready). |
+| [T-1809](T-1809.md) | FEAT | Admin console: the ledger explorer finds a journal and shows its postings (after T-1808, T-0926; reviewer-money) | REQ-LED-001 | later · BUILT 2026-12-23 (#1418). |
 | [T-1810](T-1810.md) | FEAT | Admin console: a ledger correction is proposed, approved by two others and followed to its reversal (after T-1809, T-1495; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1811](T-1811.md) | API | Finance stops an allowance schedule (after T-0627; reviewer-money) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
 | [T-1812](T-1812.md) | FEAT | Institution console: finance stops an allowance schedule from its page (after T-1811, T-0610; reviewer) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
