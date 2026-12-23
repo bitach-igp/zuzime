@@ -26,7 +26,7 @@ import { forgetNotificationSaves } from './settings/notifications.model.ts';
 import { CONSENT_HREF, ConsentGateProvider, createConsentGate, legalBuild, type ConsentGate } from '../src/consent.ts';
 import { useStore } from '../src/model.ts';
 import { NO_SUPPORT, SupportProvider, type SupportContacts } from '../src/support.ts';
-import { activeTab, ParamsProvider, RouterProvider, visibleTabs, type Router, type TabDef } from '../src/navigation.ts';
+import { activeTab, finish, ParamsProvider, RouterProvider, visibleTabs, type Router, type TabDef } from '../src/navigation.ts';
 import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type Authenticator, type SeededDevice } from '../src/passkeys.ts';
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
@@ -36,6 +36,7 @@ import { pendingLoad } from '../src/pending-load.ts';
 import { createPerDiemSends, PerDiemSendsProvider, type PerDiemSends, type WebLocks } from '../src/per-diem-send.ts';
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
+import { spentFlows } from '../src/spent-flows.ts';
 import type { IntentSeenStore } from './intent.model.ts';
 import { withPush, type PushRegistrar } from '../src/push.ts';
 import { createSessionRefresher, sdkRefresh } from '../src/session-refresh.ts';
@@ -118,8 +119,8 @@ export function guard(signedIn: boolean, segments: readonly string[], resume?: s
     return `${CONSENT_HREF}?returnTo=${encodeURIComponent(here)}`;
   }
   // An invite link is read signed out and accepted signed in (T-0626), and a funder's invite (T-0309) and a funding link (T-1373) are read and
-  // accepted signed in, and the profile step (T-1102) follows sign-in: the auth screens that keep a member.
-  if (inAuth && (segments[1] === 'invite' || segments[1] === 'join' || segments[1] === 'link' || segments[1] === 'consent' || segments[1] === 'profile')) return undefined;
+  // accepted signed in, the profile step (T-1102) follows sign-in, and the identity check (T-1957) is opened from Home: the auth screens that keep a member.
+  if (inAuth && (segments[1] === 'kyc' || segments[1] === 'invite' || segments[1] === 'join' || segments[1] === 'link' || segments[1] === 'consent' || segments[1] === 'profile')) return undefined;
   const nowhere = segments.length === 0 || segments[0]!.startsWith('+') || segments[0]!.startsWith('[');
   return inAuth || nowhere ? (resume ?? HOME_HREF) : undefined;
 }
@@ -324,7 +325,7 @@ function useLinkEntry(deps: RootDeps, router: Router, account: { current: string
     const base = deps.linkBase;
     let entry: LinkEntry | undefined;
     if (base) {
-      const model = createRequestLinkModel({ links: deps.api.requestLinks, share: () => Promise.resolve(), router: { push: (h) => latest.current.push(h), replace: (h) => latest.current.replace(h), back: () => latest.current.back() }, linkBase: base, locale: deps.locale });
+      const model = createRequestLinkModel({ links: deps.api.requestLinks, share: () => Promise.resolve(), router: { push: (h) => latest.current.push(h), replace: (h) => latest.current.replace(h), back: () => latest.current.back(), finish: (h) => finish(latest.current, h) }, linkBase: base, locale: deps.locale });
       entry = createLinkEntry({ model, kyc: deps.api.kyc, base, scrub: deps.scrubUrl });
     }
     made.current = { deps, entry };
@@ -381,7 +382,7 @@ function Chrome({ signedIn, segments, router, tabs, children }: { signedIn: bool
         items={tabs.map((x) => ({ key: x.key, label: t(x.label, locale), icon: x.icon }))}
         onSelect={(key) => {
           const tab = tabs.find((x) => x.key === key);
-          if (tab) router.replace(tab.href);
+          if (tab) finish(router, tab.href);
         }}
       />
     </View>
@@ -476,6 +477,8 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   const secure = platform.native?.secureStore;
   // A store failure is reported in fixed words that hold nothing of the record.
   pendingLoad.bind(secure, (e) => console.warn(e.message));
+  // The passes through the pay flow that left the phone (T-1957): this device only, kept through sign-out.
+  spentFlows.bind(secure ? secureInstallIdStore(secure) : platform.storage, platform.now);
   const stored = secure ? secureSession(secure, installId(secureInstallIdStore(secure), () => uuidv7())) : memorySession(installId(platform.storage, () => uuidv7()));
   // Not available in this build yet (the eSIM usage has no operation in the contract). Same pattern as `extras` below.
   const unbound = () => Promise.reject(new Error('Not available in this build yet'));
@@ -568,13 +571,26 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
 
 const first = (v: string | string[] | undefined): string | undefined => (Array.isArray(v) ? v[0] : v);
 
+/** The app's `Router` over expo-router's. `dismissAll` is asked for only with something to close: with nothing, no screen handles it. */
+export function bindRouter(expo: ReturnType<typeof useExpoRouter>): Required<Router> {
+  return {
+    push: (h) => expo.push(h as ExpoHref),
+    replace: (h) => expo.replace(h as ExpoHref),
+    back: () => expo.back(),
+    finish: (h) => {
+      if (expo.canDismiss()) expo.dismissAll();
+      expo.replace(h as ExpoHref);
+    },
+  };
+}
+
 export default function RootLayout() {
   const expo = useExpoRouter();
   const segments = useSegments();
   const search = useGlobalSearchParams();
   const ready = useRootNavigationState()?.key !== undefined;
   const params = useMemo(() => Object.fromEntries(Object.entries(search).map(([k, v]) => [k, first(v)])), [search]);
-  const router = useMemo<Router>(() => ({ push: (h) => expo.push(h as ExpoHref), replace: (h) => expo.replace(h as ExpoHref), back: () => expo.back() }), [expo]);
+  const router = useMemo<Router>(() => bindRouter(expo), [expo]);
   const deps = useRef<RootDeps | undefined>(undefined);
   const [, setSessionTick] = useState(0);
   deps.current ??= createRootDeps(parseMobileConfig(buildEnv()), {
