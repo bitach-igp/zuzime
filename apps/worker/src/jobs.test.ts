@@ -792,7 +792,7 @@ describe('notice-release (T-1852)', () => {
   }
   /** Stores a notice as a sender does, at the present time of the test. */
   async function queue(partyId: string, o: Partial<GateNotice> = {}): Promise<void> {
-    const gate = new NoticeGate({ db: ndb, identity, port: portOf('IL'), clock: () => now });
+    const gate = new NoticeGate({ db: ndb, identity, port: portOf('IL'), optOuts: il.services.phoneOptOuts, clock: () => now });
     const n: GateNotice = { channel: 'sms', template: 'money.p2p_received', category: 'money', data: { transferId: uuidv7() }, amount: money(5_000n, 'USD'), ...o };
     expect(await gate.send(partyId, n, `t1852-${uuidv7()}`, now)).toMatchObject({ action: 'queued' });
   }
@@ -869,6 +869,17 @@ describe('notice-release (T-1852)', () => {
     now = MORNING;
     expect(await workers.IL.run()).toEqual({ sent: 1, dropped: 1, moved: 1, failed: 1 });
     expect(sent.map((n) => n.to)).toEqual([good.phone]);
+  });
+
+  it('a request text whose payer joined the opt-out list, and one whose payer closed the account, are both dropped (T-2007)', async () => {
+    const [off, gone] = [await member(), await member()];
+    for (const m of [off, gone]) await queue(m.partyId, { template: 'p2p.request_received', data: { requestId: uuidv7() } });
+    await il.services.phoneOptOuts.record(off.phone, { partyId: uuidv7(), role: 'system' }, now);
+    await identity.setUserStatus(gone.partyId, 'closed');
+    now = MORNING;
+    expect(await workers.IL.run()).toEqual({ ...NONE, dropped: 2 });
+    expect(sent).toEqual([]);
+    expect(lines.map((l) => Object.keys(JSON.parse(l) as object))).toEqual([1, 2].map(() => ['level', 'event', 'noticeId', 'template', 'outcome']));
   });
 
   it('the log names no address and no data', async () => {

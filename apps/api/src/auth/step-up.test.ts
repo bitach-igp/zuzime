@@ -1,6 +1,6 @@
 // TST-AUTH-006: money actions need a step-up (passkey/biometric) younger than 5 minutes. A 6-minute
 // old session confirming a P2P send sees STEP_UP_REQUIRED first.
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { Secret } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { AuthSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock, type PasskeyAuthenticationResponse } from '@zuz/ports';
@@ -291,6 +291,89 @@ describe('StepUpService across two instances (T-0682)', () => {
       await repo.putStepUp({ sessionId: 'grant-s', tokenHash: 'h', expiresAt: now }, now);
       await repo.deleteStepUp('grant-s');
       expect(await repo.findStepUp('grant-s')).toBeUndefined();
+    });
+  });
+});
+
+describe('a step-up is written with the account as it is (T-2009, TST-AUTH-006)', () => {
+  let db: TestDatabase;
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  beforeAll(async () => {
+    db = await createTestDatabase();
+  });
+  afterAll(async () => {
+    await db.close();
+  });
+
+  const kinds: [string, () => InMemoryIdentityRepository | PostgresIdentityRepository][] = [
+    ['in memory', () => new InMemoryIdentityRepository()],
+    ['Postgres (PGlite)', () => new PostgresIdentityRepository(db, pii)],
+  ];
+  let seq = 0;
+
+  describe.each(kinds)('%s', (_name, make) => {
+    async function stack() {
+      const clock = fixedClock() as AdvanceableClock;
+      const repo = make();
+      const port = new AuthSimulator(clock);
+      const otp = new OtpService(port, repo, clock);
+      const tokens = new TokenService(repo, await generateSigningKey(), { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
+      const passkeys = new PasskeyService(port, repo, tokens, clock, otp);
+      const stepUp = new StepUpService(port, repo, clock);
+      const { otpId } = await otp.start({ phone: `+97250${String(3_000_000 + ++seq)}`, locale: 'en' });
+      const input = { otpSessionToken: (await otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'register' })).otpSessionToken!, deviceId: 'iphone-1', deviceName: 'x' };
+      const device = new SimPasskeyDevice();
+      const { tokens: pair } = await passkeys.register({ ...input, response: await device.register((await passkeys.register(input)).options!) });
+      const principal = await tokens.verifyAccess(pair!.accessToken);
+      const at = clock.now().toISOString();
+      /** Completes a step-up; `between` runs when the assertion has been verified and nothing is written yet. */
+      const complete = async (between: () => Promise<unknown>) => {
+        const response = await device.authenticate((await stepUp.start(principal)).options);
+        const verify = port.verifyAuthentication.bind(port);
+        port.verifyAuthentication = async (...args) => {
+          const r = await verify(...args);
+          await between();
+          return r;
+        };
+        return stepUp.complete(principal, response);
+      };
+      return { repo, device, principal, at, complete, stored: (await repo.findPasskey(device.credentialId))! };
+    }
+    const refused = { code: 'UNAUTHENTICATED' };
+
+    it('a session ended, and an account closed, after the assertion was verified: 401, no token, and the counter as before', async () => {
+      for (const change of ['session', 'account'] as const) {
+        const s = await stack();
+        await expect(s.complete(() => (change === 'session' ? s.repo.revokeSession(s.principal.sessionId, 'signed_out', s.at) : s.repo.setUserStatus(s.principal.partyId, 'closed'))), change).rejects.toMatchObject(refused);
+        expect(await s.repo.findStepUp(s.principal.sessionId), change).toBeUndefined();
+        expect(await s.repo.findPasskey(s.device.credentialId), change).toEqual(s.stored);
+      }
+    });
+
+    it('a passkey removed after the assertion was verified: 401 and no token', async () => {
+      const s = await stack();
+      await expect(s.complete(() => s.repo.removePasskeys(s.principal.partyId))).rejects.toMatchObject(refused);
+      expect(await s.repo.findStepUp(s.principal.sessionId)).toBeUndefined();
+    });
+
+    it('a passkey that is stored for another account by then: 401, no token, and its row as it was stored', async () => {
+      const s = await stack();
+      const moved = { ...s.stored, partyId: randomUUID() };
+      await expect(
+        s.complete(async () => {
+          await s.repo.removePasskeys(s.principal.partyId);
+          await s.repo.addPasskey(moved);
+        }),
+      ).rejects.toMatchObject(refused);
+      expect(await s.repo.findStepUp(s.principal.sessionId)).toBeUndefined();
+      expect(await s.repo.findPasskey(s.device.credentialId)).toEqual(moved);
+    });
+
+    it('a token that cannot be stored leaves the counter as before', async () => {
+      const s = await stack();
+      s.repo.putStepUp = async () => Promise.reject(new Error('step-up store down'));
+      await expect(s.complete(async () => undefined)).rejects.toThrow('step-up store down');
+      expect(await s.repo.findPasskey(s.device.credentialId)).toEqual(s.stored);
     });
   });
 });

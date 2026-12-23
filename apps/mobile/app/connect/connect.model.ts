@@ -23,7 +23,8 @@ export const SCOPE_WORDS: Readonly<Record<string, CopyKey>> = {
 };
 
 export interface ConnectState {
-  mode: 'loading' | 'ready' | 'gone' | 'error';
+  /** `unshowable`: the assistant's published details may not be shown, so the request can only be turned down. */
+  mode: 'loading' | 'ready' | 'gone' | 'unshowable' | 'error';
   request?: AgentConsent | undefined;
   /** The scopes the member keeps. */
   kept: string[];
@@ -68,6 +69,7 @@ export function createConnectModel(deps: { agent: AgentApi; id: string; open: (u
         store.patch({ mode: 'ready', request, kept: request.scopes.filter((s) => s.tier !== 'T2').map((s) => s.scope) });
       } catch (e) {
         if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) || errorIs(e, { code: 'NOT_FOUND' })) return store.patch({ mode: 'gone' });
+        if (errorIs(e, { code: 'AGENT_NOT_ALLOWED' })) return store.patch({ mode: 'unshowable' });
         store.patch({ mode: 'error', error: 'common.error.generic' });
       }
     },

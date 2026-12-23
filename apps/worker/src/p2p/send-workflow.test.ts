@@ -62,7 +62,7 @@ beforeAll(async () => {
   notify = new NotifySimulator();
   rates = new RateService(db, new ApprovalService(db), new AuditService(db));
   preferences = new PreferenceService(db);
-  send = new P2pSendService({ db, ledger, accounts, transfers, limits: new P2pLimitService(db, memberships, new EntitlementService(db, plans), plans), holds: new P2pHoldService(db, ledger, accounts, transfers), kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, noticeGate: new NoticeGate({ db, identity, port: notify, clock: () => NOW }), preferences, rates, markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
+  send = new P2pSendService({ db, ledger, accounts, transfers, limits: new P2pLimitService(db, memberships, new EntitlementService(db, plans), plans), holds: new P2pHoldService(db, ledger, accounts, transfers), kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, noticeGate: new NoticeGate({ db, identity, port: notify, optOuts: { isOptedOut: async () => false }, clock: () => NOW }), preferences, rates, markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
 }, 60_000);
 afterAll(async () => db.close());
 

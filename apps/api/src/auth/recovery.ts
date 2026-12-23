@@ -137,7 +137,7 @@ export class RecoveryService {
     const revoker = this.revoker?.();
     if (revoker) await Promise.all([...(appleToken ? [revoker.revokeEnded(partyId, appleToken, now)] : []), ...flowTokens.map((token) => revoker.revokeFlow(token, now))]);
     // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.
-    const tokens = await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId));
+    const tokens = await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId, partyId));
     return { tokens };
   }
 }

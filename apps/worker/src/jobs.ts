@@ -237,7 +237,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // any notice, through its own market's `notify` binding, read when the run starts. A notice that fails stays queued and is counted; a run that cannot read the
   // queue throws. The gate starts no notice after a minute, so with a slow provider a run ends then, after the send it is in.
   const releaseNotices = async () => {
-    const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), clock });
+    const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), optOuts: s.phoneOptOuts, clock });
     const report = { sent: 0, dropped: 0, moved: 0, failed: 0 };
     for (const { id, template, outcome } of await gate.release(clock(), NOTICE_RELEASE_BATCH)) {
       report[outcome] += 1;
