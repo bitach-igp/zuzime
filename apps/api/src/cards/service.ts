@@ -6,7 +6,7 @@
 // A member whose virtual card is closed replaces it (T-1777): one card per closed card, `card-replace:{closedCardId}`, with that
 // card's cardholder, controls and funder locks. The workflow id is the record of what replaced what; card limits count through it (jit.ts).
 import { createHash } from 'node:crypto';
-import { DomainError, fromWire, toWire, uuidv7, type Money } from '@zuz/domain';
+import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
 import { CardIssuingError, type Card, type CardControls, type CardIssuingPort, type CardShipTo, type CardStatus, type CardType } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
@@ -50,6 +50,15 @@ export interface CardView {
   controls: WireControls;
   lockedByFunder: string[];
   tokens: { wallet: 'apple' | 'google'; status: 'active' | 'suspended' | 'deleted'; deviceId: string }[];
+}
+
+/** All a funder reads of a member's card (T-1973): no card type, limits, agent setting, wallet token or shipping. */
+export interface FunderCardView {
+  id: string;
+  status: CardStatus;
+  last4: string;
+  controls: Pick<WireControls, 'online' | 'atm' | 'allowedCountries' | 'blockedMccs'>;
+  lockedByFunder: string[];
 }
 
 /** What the issue workflow carries between its activities and reports back. */
@@ -215,6 +224,24 @@ export class CardService {
   async getCard(partyId: string, cardId: string): Promise<CardView | undefined> {
     const r = await this.db.query<Row>(`select * from cards.card where id = $1 and party_id = $2`, [cardId, partyId]);
     return r.rows[0] ? this.view(r.rows[0]) : undefined;
+  }
+
+  /**
+   * The funder's read of a paid-for member's card (T-1973, REQ-CRD-005): only while the caller funds the owner's membership,
+   * under the statuses that list the card to the funder (household member). Built field by field, so a new card field is never
+   * passed on by itself.
+   */
+  async getFunderCard(funderPartyId: string, cardId: string): Promise<FunderCardView | undefined> {
+    if (!isUuidShape(cardId)) return undefined;
+    const r = await this.db.query<Row>(
+      `select c.* from cards.card c where c.id = $1
+         and exists (select 1 from billing.membership m where m.member_party_id = c.party_id and m.funder_party_id = $2 and m.status in ('active', 'past_due', 'paused'))`,
+      [cardId, funderPartyId],
+    );
+    const c = r.rows[0];
+    if (!c) return undefined;
+    const { online, atm, allowedCountries, blockedMccs } = c.controls;
+    return { id: c.id, status: c.status, last4: c.last4, controls: { online, atm, blockedMccs, ...(allowedCountries ? { allowedCountries } : {}) }, lockedByFunder: c.locked_by_funder };
   }
 
   async forParty(partyId: string): Promise<CardView[]> {

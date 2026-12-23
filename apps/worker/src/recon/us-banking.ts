@@ -3,6 +3,7 @@
 // compared with what Zuz recorded:
 // - a provider payment with no row: if it is one of our payment pages, the row is created through the same insert as T-0652 and a case notes it;
 //   if we made no page for it, a case says so;
+// - a recorded payment of the last 30 days that the provider now lists as declined or refunded, or as paid again after that: T-0652 records it and opens the fee's case (T-2018);
 // - a row with no provider payment (a payment recorded yesterday that the provider does not list);
 // - an amount mismatch between the provider's payment and our row;
 // - an outbound debit that no US funding request accounts for.
@@ -162,6 +163,11 @@ export class UsBankingRecon {
     // Payments: what the provider lists since a month back, so a row recorded yesterday for an older payment is still found.
     const listed = new Map<string, CollectedPayment>();
     for await (const p of port.collectPayments({ entityRef: a.entity_ref, since: new Date(from.getTime() - READ_BACK_MS) })) listed.set(p.paymentRef, p);
+    // Money of a recorded payment that went back, whatever day it was paid, and before the day's payments: after it, the next payment of the fee counts (T-2018).
+    // One recorded as gone and listed as paid again is handed over too, and gets its one case.
+    const recorded = await this.refsWith('payment', [...listed.keys()]);
+    const back = await this.refsWith('refund', [...recorded]);
+    for (const p of listed.values()) if (recorded.has(p.paymentRef) && back.has(p.paymentRef) === (p.status === 'paid')) await this.collections.applyPayment(p, a.provider, now);
     for (const p of listed.values()) {
       if (p.paidAt < from || p.paidAt >= to || p.status === 'declined') continue;
       // A hosted load's payment (`<chapter>:<collection>:<intent>`) is the hosted-load recon's, only while it reads that load (T-1472): else the break stands.
@@ -184,10 +190,13 @@ export class UsBankingRecon {
       `select p.provider_payment_ref, p.amount_minor::text from org.fee_external_payment p join org.fee_item f on f.id = p.fee_item_id where f.institution_id = $1 and p.kind = 'payment' and p.at >= $2 and p.at < $3 order by p.seq`,
       [a.institution_id, from, to],
     );
+    const returned = await this.refsWith('refund', rows.rows.map((r) => r.provider_payment_ref));
     for (const r of rows.rows) {
       const p = listed.get(r.provider_payment_ref);
       if (!p) await open(r.provider_payment_ref, 'row_without_payment');
-      else if (p.status === 'declined') await open(r.provider_payment_ref, 'row_for_declined_payment');
+      else if (p.status === 'declined') {
+        if (!returned.has(r.provider_payment_ref)) await open(r.provider_payment_ref, 'row_for_declined_payment');
+      }
       else if (p.amount.minor !== BigInt(r.amount_minor)) await open(r.provider_payment_ref, 'amount_mismatch', { provider: toWire(p.amount), recorded: { minor: r.amount_minor, currency: 'USD' } });
     }
     // Payments of the day whose row differs in amount are caught above only if the row was recorded today; compare the others too.
@@ -211,6 +220,12 @@ export class UsBankingRecon {
       await open(t.transactionRef, 'outbound_without_request', { amount: toWire(t.amount) });
     }
     return found;
+  }
+
+  /** Which of these provider payment refs have a recorded row of this kind. */
+  private async refsWith(kind: 'payment' | 'refund', refs: string[]): Promise<Set<string>> {
+    const r = await this.db.query<{ ref: string }>('select provider_payment_ref as ref from org.fee_external_payment where kind = $1 and provider_payment_ref = any($2::text[])', [kind, refs]);
+    return new Set(r.rows.map((x) => x.ref));
   }
 
   /** What our funding requests for this institution go out as: the provider's payment refs, and the requests that were sent with their ZUZ- reference and amount. */
