@@ -97,6 +97,11 @@ describe('TST-NOT-001 the words of the SMS and push notices', () => {
     }
   });
 
+  it('a sender that names a value twice fails, as the later one would win', () => {
+    const planted = sendsOf('x.ts', "const more = { channel: 'push' };\nnotify.send({ channel: 'sms', to, template: 'a.b', locale, data: { id }, ...more }, key);");
+    expect(planted.unread).toEqual(['x.ts:2 a message that names its channel twice']);
+  });
+
   it('the file has no template that no sender names', () => {
     const named = new Set(copied(sent).map(at));
     expect(unique(texts.map(at)).filter((k) => !named.has(k))).toEqual([]);

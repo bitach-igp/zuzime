@@ -109,8 +109,8 @@
     },
     "funder.invite": {
       "sms": {
-        "en": "Zuz: you have an offer to pay for your membership. See it and decide: {{inviteUrl}}",
-        "he": "זוז: קיבלתם הצעה לתשלום על החברות שלכם. לצפייה והחלטה: {{inviteUrl}}"
+        "en": "Zuz: someone has offered to pay for your membership. See the offer and decide: {{inviteUrl}}",
+        "he": "זוז: הציעו לשלם עבורכם על החברות. לצפייה והחלטה: {{inviteUrl}}"
       }
     },
     "funder.link_invite": {
@@ -128,7 +128,7 @@
     "institution.invite_reminder": {
       "sms": {
         "en": "Zuz reminder: the invite for the student you support is still open. Please pass on this new link: {{inviteUrl}}",
-        "he": "זוז: תזכורת על ההזמנה למי שאתם תומכים בו. קישור חדש: {{inviteUrl}}"
+        "he": "זוז: תזכורת. העבירו את ההזמנה למי שאתם תומכים בו: {{inviteUrl}}"
       }
     },
     "institution.staff_invite": {
@@ -169,8 +169,8 @@
     },
     "p2p.invite": {
       "sms": {
-        "en": "Someone wants to send you money with Zuz. Nothing has been sent yet. To let them, get the Zuz app, sign up with this number and verify your identity.",
-        "he": "רוצים לשלוח לכם כסף בזוז. עוד לא נשלח דבר. כדי שיוכלו, הורידו את אפליקציית זוז, הירשמו עם המספר הזה ואמתו את זהותכם."
+        "en": "Someone wants to send you money with Zuz. Nothing has been sent yet. Not a member yet? Get the Zuz app, sign up with this number and verify your identity.",
+        "he": "רוצים לשלוח לכם כסף דרך זוז. עוד לא נשלח דבר. עוד לא נרשמתם? הורידו את אפליקציית זוז, הירשמו עם המספר הזה ואמתו את זהותכם."
       }
     },
     "p2p.invite_claimable": {

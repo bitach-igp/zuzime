@@ -297,14 +297,15 @@ export function notices(file: string, source: string, constants: ReadonlyMap<str
   }
   /** What a message sends: once for each call of the function around it, with that call's arguments. */
   const sendsOf = (at: ts.Node, literals: ts.ObjectLiteralExpression[], line: number): Pick<Notice, 'sends' | 'unread'> => {
-    // The first literal that has the key, as written: a spread is after the message's own keys, and no sender names one twice.
+    // The first literal that has the key, as written: a sender that names one twice is refused below, since a later one would win.
     const value = (key: string) => literals.map((l) => valueOf(prop(l, key))).find((x) => x !== undefined);
     const [template, channel, category, data] = ['template', 'channel', 'category', 'data'].map(value);
     let fn: ts.Node | undefined = at;
     while (fn && !isFn(fn)) fn = fn.parent;
     const calls = fn && fn.parameters.length > 0 ? callsOf(fn) : undefined;
     const bounds: Bound[] = calls?.length ? calls.map((c) => new Map(fn!.parameters.map((p, i) => [p, c.arguments[i] ?? p.initializer] as const))) : [UNBOUND];
-    const out: Pick<Notice, 'sends' | 'unread'> = { sends: [], unread: [] };
+    const twice = ['template', 'channel', 'category', 'data'].filter((k) => literals.filter((l) => prop(l, k)).length > 1);
+    const out: Pick<Notice, 'sends' | 'unread'> = { sends: [], unread: twice.map((k) => `a message that names its ${k} twice`) };
     for (const bound of bounds) {
       const templates = template && strings(template, bound);
       const channels = channel && strings(channel, bound);
