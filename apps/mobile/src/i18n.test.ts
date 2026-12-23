@@ -77,3 +77,45 @@ describe('physical card order copy (T-1772, REQ-CRD-011)', () => {
     expect(COPY.he['card.physical.closed']).toMatch(/להזמין/);
   });
 });
+
+describe('TST-UX-001 the copy of the new screens (T-1942)', () => {
+  const NEW: Partial<Record<CopyKey, string>> = {
+    'home.action.add': 'Add',
+    'home.action.send': 'Send',
+    'home.action.requests': 'Request',
+    'home.action.convert': 'Convert',
+    'home.purse.available.ILS': 'Shekels available',
+    'home.purse.available.USD': 'Dollars available',
+    'home.openSettings': 'Settings',
+    'settings.title': 'Settings',
+    'settings.edit': 'Edit',
+    'settings.name.hint': 'The name people see when they pay you',
+    'settings.name.none': 'Add your name',
+    'settings.group.money': 'Money',
+    'settings.group.you': 'About you',
+    'settings.group.app': 'App',
+    'settings.group.more': 'More',
+    'settings.value.ILS': 'Shekels',
+    'settings.value.USD': 'Dollars',
+    'settings.value.as_sent': 'As sent',
+    'settings.qualification.pending': 'In review',
+    'settings.qualification.verified': 'Approved',
+    'settings.qualification.needs_more': 'More needed',
+    'settings.qualification.rejected': 'Not approved',
+    'tx.when.stateAndTime': '{state} · {when}',
+    'pay.amount.dollars': 'Dollars',
+    'pay.amount.shekels': 'Shekels',
+    'pay.amount.member': 'Zuz member',
+    'pay.amount.change': 'Change',
+    'pay.amount.requestInstead': 'Request it instead',
+  };
+
+  it('has each line in English, and in Hebrew letters', () => {
+    for (const [key, text] of Object.entries(NEW) as [CopyKey, string][]) {
+      expect(COPY.en[key], key).toBe(text);
+      // A line that is only placeholders and a mark has no words to translate.
+      if (/[A-Za-z]{3,}/.test(text.replace(/\{\w+\}/g, ''))) expect(COPY.he[key], key).toMatch(/[א-ת]/);
+      else expect(COPY.he[key], key).toBe(text);
+    }
+  });
+});

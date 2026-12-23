@@ -101,11 +101,17 @@ describe('Hebrew', () => {
   it('chevrons and arrows point onward in reading order', () => {
     expect(onward('en')).toEqual({ arrow: '→', chevron: '›' });
     expect(onward('he')).toEqual({ arrow: '←', chevron: '‹' });
+    // The row's chevron is an icon (T-1942): the same file in both languages, mirrored in Hebrew.
+    const chevron = (id: string) => {
+      const file = screen.getByTestId(id).querySelector('img[src$="chevron-right.png"]');
+      expect(file).not.toBeNull();
+      return getComputedStyle(file!.parentElement!).transform;
+    };
     const { unmount } = wrap('he', <ListRow title="הגדרות" onPress={() => undefined} testID="he-row" />);
-    expect(screen.getByTestId('he-row').textContent).toContain('‹');
+    expect(chevron('he-row')).toContain('scaleX(-1)');
     unmount();
     wrap('en', <ListRow title="Settings" onPress={() => undefined} testID="en-row" />);
-    expect(screen.getByTestId('en-row').textContent).toContain('›');
+    expect(chevron('en-row')).not.toContain('scaleX(-1)');
   });
 
   // The banner's bar uses borderStartWidth; react-native-web resolves start to a physical edge in jsdom,

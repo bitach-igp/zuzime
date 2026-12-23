@@ -18,6 +18,7 @@ import { ERASURE_FLAG } from '../identity/erasure.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
+import { PaymentRequestNotices, REQUEST_RECEIVED_TEMPLATE } from './request-notices.ts';
 import { payKey, REQUEST_TTL_MS, splitShares, type PaymentRequestView, type SplitView } from './requests.ts';
 import { runSend, settleKey } from './send.ts';
 
@@ -575,6 +576,65 @@ describe('T-1961 TST-PAY-004 one split per key', () => {
     expect(r.body).not.toHaveProperty('requesterPartyId');
   });
 
+  const told = (m: Member) => notifySim().sent.filter((x) => x.to === m.phone && x.template === REQUEST_RECEIVED_TEMPLATE).length;
+
+  it('a retry after a lost answer tells the open payers who were never told, once, and a payer who has since closed gets no text', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    vi.spyOn(PaymentRequestNotices.prototype, 'received').mockRejectedValueOnce(new Error('stopped'));
+    expect((await post(a, 't1961-lost', [b, c], '9000')).status).toBe(500);
+    expect([told(b), told(c)]).toEqual([0, 0]);
+    await directory.setUserStatus(c.partyId, 'closed');
+    for (let i = 0; i < 2; i += 1) expect((await post(a, 't1961-lost', [b, c], '9000')).status).toBe(201);
+    expect([told(b), told(c)]).toEqual([1, 0]);
+    vi.restoreAllMocks();
+  });
+
+  it('a split and its replay send each text outside any transaction, and no transaction takes both the key lock and the text lock', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    let open = 0;
+    const locks: string[][] = [];
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementation(async (fn) => {
+      const mine: string[] = [];
+      locks.push(mine);
+      open += 1;
+      try {
+        return await transaction((tx) => fn({ query: (sql, params) => (mine.push(...(/hashtextextended\('([a-z-]+):'/.exec(sql)?.slice(1) ?? [])), tx.query(sql, params)) }));
+      } finally {
+        open -= 1;
+      }
+    });
+    const depth: number[] = [];
+    const send = notifySim().send.bind(notifySim());
+    vi.spyOn(notifySim(), 'send').mockImplementation((x, k) => (depth.push(open), send(x, k)));
+    for (let i = 0; i < 2; i += 1) expect((await post(a, 't1961-locks', [b, c], '9000')).status).toBe(201);
+    expect(depth).toEqual([0, 0]);
+    expect(new Set(locks.filter((l) => l.length > 0).map((l) => l.join('>')))).toEqual(new Set(['split-key', 'request-text']));
+    vi.restoreAllMocks();
+  });
+
+  it('of two splits at once under one key, the one that finds the other\'s rows still tells the payers when the first stopped before the texts', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    const received = vi.spyOn(PaymentRequestNotices.prototype, 'received').mockRejectedValueOnce(new Error('stopped'));
+    // Both calls are held at their first member check, so both have looked for a stored split before either writes one.
+    let waiting = 0;
+    let release!: () => void;
+    const bothIn = new Promise<void>((r) => (release = r));
+    const findUser = directory.findUser.bind(directory);
+    vi.spyOn(directory, 'findUser').mockImplementation(async (id) => {
+      if (id === b.partyId) {
+        if ((waiting += 1) === 2) release();
+        await bothIn;
+      }
+      return findUser(id);
+    });
+    const both = await Promise.all([post(a, 't1961-loser', [b, c], '9000'), post(a, 't1961-loser', [b, c], '9000')]);
+    expect(both.map((r) => r.status).sort()).toEqual([201, 500]);
+    expect(received).toHaveBeenCalledTimes(2);
+    expect([told(b), told(c)]).toEqual([1, 1]);
+    vi.restoreAllMocks();
+  });
+
   it('a split under a longer key that starts with this key is not this split', async () => {
     const [a, b, c] = [await person(), await person(), await person()];
     const longer = (await post(a, 't1961-prefix:more', [b], '10000')).body as SplitView;
@@ -582,6 +642,12 @@ describe('T-1961 TST-PAY-004 one split per key', () => {
     expect(shorter.id).not.toBe(longer.id);
     expect(shorter.requests.map((x) => x.payerPartyId)).toEqual([c.partyId]);
     expect((await post(a, 't1961-prefix', [c], '10000')).body).toEqual(shorter);
+    // A numeric ending is the nearest to a split's own row keys (`{key}:{index}`).
+    const numbered = (await post(a, 't1961-digits:1', [b], '10000')).body as SplitView;
+    const plain = (await post(a, 't1961-digits', [c], '10000')).body as SplitView;
+    expect(plain.id).not.toBe(numbered.id);
+    expect(plain.requests.map((x) => x.payerPartyId)).toEqual([c.partyId]);
+    expect((await post(a, 't1961-digits', [c], '10000')).body).toEqual(plain);
   });
 
   it('another member\'s key is IDEMPOTENCY_CONFLICT, whether it names a split or a request under one of its keys, and nothing is written', async () => {
