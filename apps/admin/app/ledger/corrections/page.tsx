@@ -142,6 +142,12 @@ export default async function LedgerCorrectionsPage({ searchParams }: { searchPa
                       ) : (
                         '—'
                       )}
+                      {/* T-1970: a conversion's settlement is reversed and its reserve is still out. */}
+                      {c.reserveToCorrect ? (
+                        <p>
+                          <strong>Correct the reserve next:</strong> <a href={journalHref(c.reserveToCorrect)}>{c.reserveToCorrect}</a>
+                        </p>
+                      ) : null}
                     </td>
                     <td>
                       <Actions c={c} actor={actor} now={now} />

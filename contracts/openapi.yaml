@@ -4744,6 +4744,98 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AdminLedgerJournal" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/fx/conversion-ends:
+    get:
+      operationId: listAdminFxConversionEnds
+      tags: [admin]
+      summary: The requests to end a conversion, newest 50, optionally of one conversion
+      description: "REQ-FX-001, REQ-ADM-002 (T-1970). Staff token with the finance role."
+      security: [{ staff: [] }]
+      parameters:
+        - { name: transferId, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/FxConversionEnd" } }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: proposeAdminFxConversionEnd
+      tags: [admin]
+      summary: Ask to end a conversion whose reserve was returned; two other finance users must approve
+      description: >-
+        REQ-FX-001, REQ-LED-001, REQ-ADM-002 (T-1970). Only for a `submitted` conversion with an `fx_conversion_unclear` case of reason
+        `reserve_returned`, else IDEMPOTENCY_CONFLICT. The second approval ends it as the ledger says (failed, or settled when its
+        settlement journal is posted), resolves the case and posts nothing. A fill that no journal books opens a follow-up case.
+        Staff token with the finance role. Replaying the Idempotency-Key returns the same request.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }, { $ref: "#/components/parameters/StepUp" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transferId, reason, vendorFilled, statementReference]
+              properties:
+                transferId: { type: string, format: uuid }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+                vendorFilled: { type: boolean, description: "Whether the vendor's statement shows a fill" }
+                statementReference: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "201":
+          description: The request, waiting for two approvers
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FxConversionEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/fx/conversion-ends/{id}/approve:
+    post:
+      operationId: approveAdminFxConversionEnd
+      tags: [admin]
+      summary: Approve ending a conversion; the second distinct approval ends it
+      description: "REQ-FX-001, REQ-ADM-002 (T-1970). A finance user other than the proposer, once each. Repeating it on an approved request finishes the end or returns it; a conversion that ended another way answers IDEMPOTENCY_CONFLICT and nothing changes."
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
+      responses:
+        "200":
+          description: The request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FxConversionEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/fx/conversion-ends/{id}/reject:
+    post:
+      operationId: rejectAdminFxConversionEnd
+      tags: [admin]
+      summary: Turn down or withdraw a request to end a conversion
+      description: "REQ-FX-001, REQ-ADM-002 (T-1970). Finance; the proposer may withdraw. Nothing is changed."
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The request, rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FxConversionEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/ledger-corrections:
     get:
       operationId: listAdminLedgerCorrections
@@ -7105,6 +7197,27 @@ components:
               ownerPartyId: { type: string, format: uuid, description: "The party that owns the account; an account of the club has the club's own system party, the same id on each of them" }
               currency: { type: string, enum: [USD, ILS] }
               amountMinor: { type: string, pattern: "^-?\\d+$", description: Signed minor units }
+    FxConversionEnd:
+      type: object
+      required: [id, transferId, reason, vendorFilled, statementReference, status, approvals, required, requestedBy, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        transferId: { type: string, format: uuid }
+        reason: { type: string }
+        vendorFilled: { type: boolean }
+        statementReference: { type: string }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        approvals: { type: integer }
+        required: { type: integer }
+        requestedBy: { type: string }
+        expiresAt: { type: string, format: date-time }
+        ended:
+          type: object
+          description: How the conversion ended, once this request has ended it
+          required: [state, at]
+          properties:
+            state: { type: string, enum: [settled, failed] }
+            at: { type: string, format: date-time }
     LedgerCorrection:
       type: object
       required: [id, journalId, reason, status, approvals, required, requestedBy, expiresAt]
@@ -7117,6 +7230,7 @@ components:
         required: { type: integer, minimum: 1 }
         requestedBy: { type: string }
         expiresAt: { type: string, format: date-time }
+        reserveToCorrect: { type: string, format: uuid, description: "A reversed conversion settlement whose reserve is still out: the reserve journal, to correct next" }
         reversal:
           type: object
           description: The reversing journal, present once the correction has executed

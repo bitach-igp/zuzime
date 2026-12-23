@@ -165,6 +165,8 @@ export interface LedgerCorrection {
   expiresAt: string;
   /** The reversing journal, once the second approval has executed it. */
   reversal?: { journalId: string; effectiveAt: string; totals: { currency: Currency; minor: bigint }[] };
+  /** T-1970: a conversion's settlement was reversed and its reserve is still out: the reserve journal, to correct next. */
+  reserveToCorrect?: string;
 }
 
 const PAGE = 50;
@@ -315,11 +317,20 @@ export class LedgerCorrections {
          from ledger.journal j join ledger.posting p on p.journal_id = j.id where j.idempotency_key = any($1::text[]) group by j.id, p.currency order by p.currency`,
       [requests.map((q) => reverseKey(q.id))],
     );
+    // T-1970: of the corrected journals that are a conversion's settlement, those whose reserve no journal has reversed.
+    const next = await this.db.query<{ settle: string; reserve: string }>(
+      `select s.id as settle, a.id as reserve
+         from ledger.journal s join ops.transfer t on t.id = s.transfer_id and t.kind = 'fx' and s.idempotency_key = t.idempotency_key || ':settle'
+         join ledger.journal a on a.idempotency_key = t.idempotency_key || ':reserve'
+        where s.id = any($1::uuid[]) and not exists (select 1 from ledger.journal x where x.reverses_id = a.id)`,
+      [requests.map((q) => (q.payload as { journalId: string }).journalId).filter(isUuidShape)],
+    );
     return requests.map((q) => {
       const { journalId, reason } = q.payload as { journalId: string; reason: string };
+      const reserve = next.rows.find((x) => x.settle === journalId)?.reserve;
       const legs = r.rows.filter((x) => x.key === reverseKey(q.id));
       const reversal = legs[0] && { journalId: legs[0].id, effectiveAt: iso(legs[0].effective_at), totals: legs.map((x) => ({ currency: x.currency, minor: BigInt(x.minor) })) };
-      return { id: q.id, journalId, reason, status: q.status, approvals: q.approvals, required: q.required, requestedBy: q.requestedBy, expiresAt: q.expiresAt, ...(reversal ? { reversal } : {}) };
+      return { id: q.id, journalId, reason, status: q.status, approvals: q.approvals, required: q.required, requestedBy: q.requestedBy, expiresAt: q.expiresAt, ...(reversal ? { reversal, ...(reserve ? { reserveToCorrect: reserve } : {}) } : {}) };
     });
   }
 }

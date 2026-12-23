@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type FxConversionEndRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -380,10 +380,27 @@ const ledgerRead = async <T>(read: () => Promise<T>): Promise<T> => {
   }
 };
 
+/** A request to end a conversion (T-1970). */
+const fxEnd = (e: Schemas['FxConversionEnd']): FxConversionEndRow => {
+  if (!e?.id || !e.transferId || !e.status) throw new Error('The answer was not a request to end a conversion');
+  return { id: e.id, transferId: e.transferId, reason: e.reason, vendorFilled: e.vendorFilled, statementReference: e.statementReference, status: e.status, approvals: e.approvals, required: e.required, requestedBy: e.requestedBy, expiresAt: e.expiresAt, ...(e.ended ? { ended: { state: e.ended.state, at: e.ended.at } } : {}) };
+};
+/** A write of one. Only the API's own refusal says what happened; anything else may or may not have been recorded. */
+const fxEndWrite = async (write: (signal: AbortSignal) => Promise<Schemas['FxConversionEnd']>): Promise<FxConversionEndRow> => {
+  try {
+    return fxEnd(await write(AbortSignal.timeout(CREATE_TIMEOUT_MS)));
+  } catch (e) {
+    if (e instanceof StepUpRequiredError) throw e;
+    if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new AdminDataError('UNAVAILABLE', e instanceof Error ? e.message : 'No answer');
+    if (e.problem.detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+    return mapError(e);
+  }
+};
+
 /** A ledger correction (T-1810). An answer without its id, journal and state cannot be read. */
 const ledgerCorrection = (c: Schemas['LedgerCorrection']): LedgerCorrectionRow => {
   if (!c?.id || !c.journalId || !c.status) throw new Error('The answer was not a correction');
-  return { id: c.id, journalId: c.journalId, reason: c.reason, status: c.status, approvals: c.approvals, required: c.required, requestedBy: c.requestedBy, expiresAt: c.expiresAt, ...(c.reversal ? { reversal: { journalId: c.reversal.journalId, effectiveAt: c.reversal.effectiveAt } } : {}) };
+  return { id: c.id, journalId: c.journalId, reason: c.reason, status: c.status, approvals: c.approvals, required: c.required, requestedBy: c.requestedBy, expiresAt: c.expiresAt, ...(c.reversal ? { reversal: { journalId: c.reversal.journalId, effectiveAt: c.reversal.effectiveAt } } : {}), ...(c.reserveToCorrect ? { reserveToCorrect: c.reserveToCorrect } : {}) };
 };
 /** The API's texts that are answered in words of their own (`approvals/service.ts`, `approvals/ledger-correction.ts`). */
 const CORRECTION_OWN = ['The proposer cannot approve their own ledger correction', 'Only a finance user other than the proposer can complete this correction'];
@@ -757,6 +774,18 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async rejectLedgerCorrection(id, reason) {
       return correctionWrite((signal) => client.post('/admin/ledger-corrections/{id}/reject', { path: { id }, body: { reason }, signal }));
+    },
+    async listFxConversionEnds(transferId) {
+      return run(async () => (await client.get('/admin/fx/conversion-ends', { query: { transferId } })).items.map(fxEnd));
+    },
+    async proposeFxConversionEnd({ transferId, reason, vendorFilled, statementReference, key }) {
+      return fxEndWrite((signal) => client.post('/admin/fx/conversion-ends', { body: { transferId, reason, vendorFilled, statementReference }, idempotencyKey: key, signal }));
+    },
+    async approveFxConversionEnd(id) {
+      return fxEndWrite((signal) => client.post('/admin/fx/conversion-ends/{id}/approve', { path: { id }, signal }));
+    },
+    async rejectFxConversionEnd(id, reason) {
+      return fxEndWrite((signal) => client.post('/admin/fx/conversion-ends/{id}/reject', { path: { id }, body: { reason }, signal }));
     },
     async listFxRates() {
       // No answer at all is "not available" too, so the page keeps the message about the write before it.

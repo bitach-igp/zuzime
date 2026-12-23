@@ -11,6 +11,7 @@ import { money$ } from '../../../src/institutions/view.ts';
 import { actionsFor, depositPrefill, doneWords, errorWords, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { NOTE_FIELD_ID } from '../../../src/ops/note-field.ts';
+import { ConversionEnd } from './ConversionEnd.tsx';
 import { KeepNote } from './KeepNote.tsx';
 
 /** A payload value as text: strings as they are, anything else as JSON. */
@@ -27,6 +28,10 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
   const can = actionsFor(c, actor);
   const prefill = depositPrefill(c);
   const institutions = can.record ? await data.listInstitutions() : [];
+  // T-1970: the one case from which finance ends a conversion.
+  const returned = c.kind === 'fx_conversion_unclear' && c.payload['reason'] === 'reserve_returned' && actor.roles.includes('finance');
+  const transferId = returned && typeof c.payload['transferId'] === 'string' ? c.payload['transferId'] : undefined;
+  const ends = transferId ? await data.listFxConversionEnds(transferId, actor) : [];
   const action = `/ops/${encodeURIComponent(c.id)}/actions`;
   const error = errorWords(one('error'));
   const done = doneWords(one('done'));
@@ -145,6 +150,8 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
           </p>
         </form>
       ) : null}
+
+      {transferId ? <ConversionEnd action={action} transferId={transferId} open={c.status === 'open' || c.status === 'investigating'} ends={ends} actor={actor} /> : null}
 
       <KeepNote caseId={c.id} subject={actor.subject} />
       {can.resolve || can.dismiss ? (

@@ -868,6 +868,8 @@ export interface LedgerCorrectionRow {
   requestedBy: string;
   expiresAt: string;
   reversal?: { journalId: string; effectiveAt: string } | undefined;
+  /** T-1970: a conversion's settlement was reversed and its reserve is still out: the reserve journal, to correct next. */
+  reserveToCorrect?: string | undefined;
 }
 export interface LedgerCorrectionInput {
   journalId: string;
@@ -897,4 +899,35 @@ export interface AdminData {
   /** The last approval needed also posts. On an approved correction that is not posted it posts, and counts nobody's approval. */
   approveLedgerCorrection(id: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
   rejectLedgerCorrection(id: string, reason: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
+}
+
+// Ending a conversion whose reserve a correction returned (T-1970). One finance person asks, two others approve; the last approval ends it.
+export interface FxConversionEndRow {
+  id: string;
+  transferId: string;
+  /** Staff text, as is the statement reference: shown as text. */
+  reason: string;
+  vendorFilled: boolean;
+  statementReference: string;
+  status: LedgerCorrectionStatus;
+  approvals: number;
+  required: number;
+  requestedBy: string;
+  expiresAt: string;
+  ended?: { state: 'settled' | 'failed'; at: string } | undefined;
+}
+export interface FxConversionEndInput {
+  transferId: string;
+  reason: string;
+  vendorFilled: boolean;
+  statementReference: string;
+  /** The form's attempt key. */
+  key: string;
+}
+/** Zuz finance only. A second decision by one person is SAME_APPROVER; no clear answer to a write is UNAVAILABLE. */
+export interface AdminData {
+  listFxConversionEnds(transferId: string, by: AdminActor): Promise<FxConversionEndRow[]>;
+  proposeFxConversionEnd(input: FxConversionEndInput, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
+  approveFxConversionEnd(id: string, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
+  rejectFxConversionEnd(id: string, reason: string, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
 }
