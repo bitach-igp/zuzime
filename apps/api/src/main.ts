@@ -18,6 +18,7 @@ import { createPiiCipher } from './crypto/pii.ts';
 import { createPgDatabase, servicePoolOptions } from './pg.ts';
 import { assertStaffAuthNotSimulated, createRegistry, crowdedWebhookSecrets, overridesFromConfig } from './registry.ts';
 import { createServer } from './server.ts';
+import { unsetWebOrigins } from './web-links.ts';
 
 /** How long SIGTERM waits for in-flight requests; ECS gives 30 s before SIGKILL, so this leaves room. */
 export const DRAIN_MS = 10_000;
@@ -35,6 +36,11 @@ export const log = createLogger({ service: 'api' });
 export async function main(env: Record<string, string | undefined>): Promise<RunningApi> {
   const config: ApiConfig = loadApiConfig(env); // throws ConfigError, naming every problem, before anything opens
   const logger = createLogger({ service: 'api', market: config.MARKET });
+  // T-1803: in production an invite whose web origin is not usable is refused; the line names the key, never its value.
+  const webOrigins = { memberApp: config.MEMBER_APP_URL, console: config.CONSOLE_WEB_ORIGIN };
+  if (config.APP_ENV === 'prod' && config.SERVICE_ROLE === 'api') {
+    for (const key of unsetWebOrigins(webOrigins)) logger('warning', { message: `${key} is not a bare https origin; the invites that link to it are refused` });
+  }
   const db = createPgDatabase(config.DATABASE_URL, servicePoolOptions(config.DATABASE_POOL_MAX, config.SERVICE_ROLE));
   try {
     const pii = createPiiCipher({ dataKey: config.PII_DATA_KEY, indexKey: config.PII_INDEX_KEY });
@@ -62,6 +68,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
       market: config.MARKET,
       signingKey,
       issuer: config.TOKEN_ISSUER,
+      webOrigins,
       identity: new PostgresIdentityRepository(db, pii),
       pii,
       ...(config.DOCUMENT_KEK ? { documentKek: config.DOCUMENT_KEK } : {}),
