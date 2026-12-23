@@ -72,6 +72,30 @@ describe('browser sign-in binding (T-1919, TST-AUTH-004)', () => {
   });
 });
 
+describe('sign-in methods binding (T-1920, TST-AUTH-013)', () => {
+  it('the four calls use the contract paths, with the step-up token on the start and the removal only', async () => {
+    const seen: { method: string; path: string; body: unknown; headers: Headers }[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ method: init?.method ?? 'GET', path: new URL(url).pathname + new URL(url).search, body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: new Headers(init?.headers) });
+      return init?.method === 'DELETE' ? new Response(null, { status: 204 }) : new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: () => 'access', getStepUpToken: () => 'step-up' });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    await api.signInMethods.list();
+    await api.signInMethods.start({ provider: 'google', challenge: 'C' });
+    await api.signInMethods.complete({ code: 'K', verifier: 'V' });
+    expect(await api.signInMethods.remove('apple')).toBeUndefined();
+    expect(seen.map(({ method, path, body }) => ({ method, path, body }))).toEqual([
+      { method: 'GET', path: '/v1/me/sign-in-methods', body: undefined },
+      { method: 'POST', path: '/v1/me/social-links', body: { provider: 'google', challenge: 'C' } },
+      { method: 'POST', path: '/v1/me/social-links/complete', body: { code: 'K', verifier: 'V' } },
+      { method: 'DELETE', path: '/v1/me/social-links/apple', body: undefined },
+    ]);
+    expect(seen.map(({ headers }) => headers.get('x-step-up'))).toEqual([null, 'step-up', null, 'step-up']);
+    for (const { headers } of seen) expect([headers.get('authorization'), headers.has('idempotency-key')]).toEqual(['Bearer access', false]);
+  });
+});
+
 // T-1136: request links and recipient invites over the SDK. Paths, methods and bodies are exact; the claim token travels in the BODY and
 // never in a URL; FEATURE_OFF and the one dead-link 404 stay two different codes the screens read.
 describe('request links and recipient invites binding (T-1136)', () => {
