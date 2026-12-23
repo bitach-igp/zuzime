@@ -35,7 +35,12 @@ run('T-1851 NoticeGate on real Postgres as club_app', () => {
     findUser: async (partyId: string) => ({ partyId, phone: '+972501234567', status: 'active' as const, roles: [], createdAt: NIGHT.toISOString() }),
     listDevices: async () => [],
   };
-  const gate = (db: Database = app) => new NoticeGate({ db, identity, port, clock: () => new Date(0) });
+  /** The members whose number is on the opt-out list; the number itself is the same for everyone here. */
+  const LISTED = '+972507654321';
+  const optedOut = new Set<string>();
+  const members = { ...identity, findUser: async (partyId: string) => ({ ...(await identity.findUser(partyId)), ...(optedOut.has(partyId) ? { phone: LISTED } : {}) }) };
+  const optOuts = { isOptedOut: async (phone: string) => (await sleep(5), phone === LISTED) };
+  const gate = (db: Database = app) => new NoticeGate({ db, identity: members, port, optOuts, clock: () => new Date(0) });
   const notice: GateNotice = { channel: 'sms', template: 'money.p2p_received', category: 'money', data: { transferId: uuidv7() }, amount: money(500n, 'USD') };
   const queue = async (n: number): Promise<string[]> => {
     const keys = Array.from({ length: n }, () => `pg-${uuidv7()}`);
@@ -69,6 +74,20 @@ run('T-1851 NoticeGate on real Postgres as club_app', () => {
     expect(await gate().release(MORNING, 100)).toEqual([]);
     const left = await admin.query<{ n: number }>(`select count(*)::int as n from notify.queued_notice where state <> 'sent' or data <> '{}' or amount_minor is not null`);
     expect(left.rows[0]!.n).toBe(0);
+  }, TEST_MS);
+
+  it('two releases at once over one opted-out and one open notice give one drop and one send (T-2007)', async () => {
+    const [off, open] = [uuidv7(), uuidv7()];
+    optedOut.add(off);
+    const request: GateNotice = { ...notice, template: 'p2p.request_received', data: { requestId: uuidv7() } };
+    const keys = { [off]: `pg-${uuidv7()}`, [open]: `pg-${uuidv7()}` };
+    for (const p of [off, open]) expect(await gate().send(p, request, keys[p]!, NIGHT)).toMatchObject({ action: 'queued' });
+    const [a, b] = await Promise.all([gate().release(MORNING, 1), gate().release(MORNING, 1)]);
+    expect([a.length, b.length]).toEqual([1, 1]);
+    expect([...a, ...b].map((r) => r.outcome).sort()).toEqual(['dropped', 'sent']);
+    expect(asked).toEqual([keys[open]]);
+    const left = await admin.query<{ state: string; data: unknown; amount_minor: string | null }>('select state, data, amount_minor from notify.queued_notice where party_id = $1', [off]);
+    expect(left.rows).toEqual([{ state: 'dropped', data: {}, amount_minor: null }]);
   }, TEST_MS);
 
   it('a row another worker is claiming is passed over without a wait', async () => {

@@ -59,6 +59,7 @@ const moneyRows = async () => `${await count('select count(*) as n from ledger.j
 
 async function member(m: { id: string; phone: string }, t1 = true) {
   await app.services.identity.createUser({ partyId: m.id, phone: m.phone, status: 'active', roles: ['member'], createdAt: T0.toISOString() });
+  await new PostgresPreferenceStore(db).set(m.id, { timeZone: 'Asia/Jerusalem' }, T0); // a chosen zone, so the hours of this file hold for a +1 number too
   if (t1) await db.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T1', 'US', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${m.id}`, m.id, T0]);
 }
 

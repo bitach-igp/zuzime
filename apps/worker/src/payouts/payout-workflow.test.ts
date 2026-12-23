@@ -16,6 +16,7 @@ import { COOL_OFF_MS, PayoutService, settleKey } from '@zuz/api/payouts/service'
 import { TransferService } from '@zuz/api/transfers/service';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { NoticeGate } from '@zuz/api/notify/gate';
+import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { PayoutWorkflow } from './payout-workflow.ts';
 
 let db: TestDatabase;
@@ -47,7 +48,7 @@ beforeAll(async () => {
   accounts = new AccountService(db, ledger);
   transfers = new TransferService(db);
   approvals = new ApprovalService(db);
-  payouts = new PayoutService({ db, port: new PayoutSimulator(clock), ledger, accounts, transfers, approvals, noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db, approvals, new AuditService(db))), payoutAccounts: new PayoutAccounts(db, new AuditService(db)) });
+  payouts = new PayoutService({ db, port: new PayoutSimulator(clock), ledger, accounts, transfers, approvals, noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), optOuts: { isOptedOut: async () => false }, clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db, approvals, new AuditService(db))), payoutAccounts: new PayoutAccounts(db, new AuditService(db)) });
   wf = new PayoutWorkflow(payouts, () => clock.now());
   // The sweep tests need a member payout that waits for a second approver, which a request no longer lets in (T-0545): they skip that one refusal.
   vi.spyOn(payouts as unknown as { refuseUnapprovable: () => void }, 'refuseUnapprovable').mockImplementation(() => undefined);
@@ -127,6 +128,7 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
   let t2: TransferService;
   let l2: PostgresLedger;
   let a2: AccountService;
+  const pushes = new NotifySimulator();
   const rail = { down: false, calls: 0, acceptThenTimeout: false };
   const T = new Date('2026-11-12T09:00:00Z');
   const c2 = fixedClock(T.toISOString()) as AdvanceableClock;
@@ -166,7 +168,7 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     a2 = new AccountService(db2, l2);
     t2 = new TransferService(db2);
     const ap = new ApprovalService(db2);
-    p2 = new PayoutService({ db: db2, port, ledger: l2, accounts: a2, transfers: t2, approvals: ap, noticeGate: new NoticeGate({ db: db2, identity, port: new NotifySimulator(), clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db2, ap, new AuditService(db2))), payoutAccounts: new PayoutAccounts(db2, new AuditService(db2)) });
+    p2 = new PayoutService({ db: db2, port, ledger: l2, accounts: a2, transfers: t2, approvals: ap, noticeGate: new NoticeGate({ db: db2, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db2, ap, new AuditService(db2))), payoutAccounts: new PayoutAccounts(db2, new AuditService(db2)) });
     wf2 = new PayoutWorkflow(p2, () => c2.now());
   }, 60_000);
   afterAll(async () => db2.close());
@@ -283,5 +285,54 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     expect(await jr(`${key}:unreserve`)).toBe(0);
     rail.down = false;
     expect(await wf2.sweep()).toMatchObject({ attempted: 0 });
+  });
+
+  describe('the sweep finishes a hold that stopped before its payer was told (T-2007)', () => {
+    /** A payout whose run stopped between the marker of its hold and the claim of the notice. */
+    async function untold(): Promise<{ id: string; party: string }> {
+      const party = await funded(100_000n);
+      const key = `po-untold-${party}`;
+      await identity.upsertDevice({ partyId: party, deviceId: 'd1', firstSeenAt: T.toISOString(), lastSeenAt: T.toISOString(), pushToken: `ExponentPushToken[${party}]` });
+      rail.down = true;
+      await expect(ask(party, key, 20_000n)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      c2.advance(35 * 60_000);
+      const stop = vi.spyOn(p2, 'tellHeld').mockRejectedValueOnce(new Error('stopped'));
+      await ask(party, key, 20_000n);
+      stop.mockRestore();
+      const t = (await t2.byKey(key))!;
+      expect(await p2.isHeld(t)).toBe(true);
+      expect(toldTo(party)).toEqual([]);
+      return { id: t.id, party };
+    }
+    const toldTo = (party: string) => pushes.sent.filter((m) => m.to === `ExponentPushToken[${party}]`).map((m) => m.template);
+
+    it('the payer is told by the next sweep and by no later one, and the rail is not asked', async () => {
+      const { party } = await untold();
+      const calls = rail.calls;
+      expect(await wf2.sweep()).toMatchObject({ attempted: 0, notices: 1, errors: [] });
+      expect(toldTo(party)).toEqual(['money.payout_checking']);
+      expect(await wf2.sweep()).toMatchObject({ attempted: 0, notices: 0, errors: [] });
+      expect(toldTo(party)).toHaveLength(1);
+      expect(rail.calls).toBe(calls);
+    });
+
+    it('a payer who turned money messages off gets none and is not looked for again', async () => {
+      const { party } = await untold();
+      await new PostgresPreferenceStore(db2).set(party, { optOut: ['money'] }, c2.now());
+      expect(await wf2.sweep()).toMatchObject({ notices: 1, errors: [] });
+      expect(await wf2.sweep()).toMatchObject({ notices: 0, errors: [] });
+      expect(toldTo(party)).toEqual([]);
+    });
+
+    it('one that cannot be finished is reported, does not stop the others and is taken up by the next sweep', async () => {
+      const [x, y] = [await untold(), await untold()];
+      const tell = p2.tellHeld.bind(p2);
+      const stop = vi.spyOn(p2, 'tellHeld').mockImplementation((t, at) => (t.id === x.id ? Promise.reject(new Error('down')) : tell(t, at)));
+      expect(await wf2.sweep()).toMatchObject({ notices: 1, errors: [{ transferId: x.id, error: 'down' }] });
+      stop.mockRestore();
+      expect([toldTo(x.party), toldTo(y.party)]).toEqual([[], ['money.payout_checking']]);
+      expect(await wf2.sweep()).toMatchObject({ notices: 1, errors: [] });
+      expect(toldTo(x.party)).toEqual(['money.payout_checking']);
+    });
   });
 });

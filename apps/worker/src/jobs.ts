@@ -16,6 +16,7 @@ import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { NoticeGate } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
+import { MemberPreferences } from '@zuz/api/notify/zone';
 import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from '@zuz/api/intents/notices';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
 import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
@@ -194,14 +195,12 @@ const US_FUNDING_SWEEP_CYCLE_MS = 5 * 60_000;
 export function buildJobs({ app, db, registry, market, clock, runs, catalogue, metrics: injected, staffAlertEmail, loadNoticeTime }: JobDeps): Job[] {
   const s = app.services;
   const metrics = guarded(injected ?? stdoutMetrics);
+  // The load and per-diem notices keep the quiet hours of the zone in force for the member (T-2010).
+  const preferences = new MemberPreferences(new PostgresPreferenceStore(db), s.identity);
   const tokenEvents = new TokenEventsJob(s.inbound, cardIssuingProcessor({ provisioning: s.provisioning, settlement: s.settlement }), clock);
   // Billing events (T-0795): stored Stripe deliveries feed DunningService. Idle unless `billing.stripe` is on and billing is bound to a real vendor
-  // (read on every run); the notice goes to the funder's most recently seen device with a push token, and nowhere when there is none.
-  const dunning = new DunningService(db, s.memberships, registry.resolve<BillingPort>('billing', market), registry.resolve<NotifyPort>('notify', market), async (partyId) => {
-    const devices = await s.identity.listDevices(partyId);
-    const to = devices.filter((d) => d.pushToken).sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))[0]?.pushToken;
-    return to ? { channel: 'push', to } : undefined;
-  }, market);
+  // (read on every run); the notice goes to the funder through the gate (T-1854).
+  const dunning = new DunningService(db, s.memberships, registry.resolve<BillingPort>('billing', market), s.noticeGate, market);
   const billingEvents = new BillingEventsJob(s.inbound, dunning, async () => {
     const mode = registry.bindingFor('billing', market)?.mode;
     return mode !== undefined && mode !== 'sim' && (await s.flags.isOn('billing.stripe'));
@@ -215,7 +214,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     flags: s.flags,
     market,
     identity: s.identity,
-    notify: () => (registry.bindingFor('notify', market) ? new NotifyService(registry.resolve<NotifyPort>('notify', market), new PostgresPreferenceStore(db), clock) : undefined),
+    notify: () => (registry.bindingFor('notify', market) ? new NotifyService(registry.resolve<NotifyPort>('notify', market), preferences, clock) : undefined),
     metrics,
     ...(loadNoticeTime ? { time: loadNoticeTime } : {}),
   });
@@ -236,7 +235,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // any notice, through its own market's `notify` binding, read when the run starts. A notice that fails stays queued and is counted; a run that cannot read the
   // queue throws. The gate starts no notice after a minute, so with a slow provider a run ends then, after the send it is in.
   const releaseNotices = async () => {
-    const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), clock });
+    const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), optOuts: s.phoneOptOuts, clock });
     const report = { sent: 0, dropped: 0, moved: 0, failed: 0 };
     for (const { id, template, outcome } of await gate.release(clock(), NOTICE_RELEASE_BATCH)) {
       report[outcome] += 1;
@@ -248,11 +247,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
   const foundingAlert = new FoundingAlertJob({ db, notify: registry.resolve<NotifyPort>('notify', market), alertTo: () => staffAlertEmail?.trim() || undefined, clock });
   const monitoring = new MonitoringJob(db, s.flags, clock);
-  // One eSIM binding per market; the alert goes to the member's most recently seen device with a push token.
-  const esim = new EsimUsagePoller(db, () => registry.resolve<EsimPort>('esim', market), registry.resolve<NotifyPort>('notify', market), async (partyId) => {
-    const devices = await s.identity.listDevices(partyId);
-    return devices.filter((d) => d.pushToken).sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt))[0]?.pushToken;
-  }, market);
+  // One eSIM binding per market; the alert goes to the member through the gate (T-1854).
+  const esim = new EsimUsagePoller(db, () => registry.resolve<EsimPort>('esim', market), s.noticeGate, market);
   // Per-diem notices (T-1224): the `member-account` binding and its provider name are read when the run starts, and only with `wallet.perDiem` on.
   const perDiemNotices = new PerDiemNoticesJob({
     db,
@@ -266,7 +262,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     notify: () => {
       if (!registry.bindingFor('notify', market)) return undefined;
       const port = registry.resolve<NotifyPort>('notify', market);
-      const service = new NotifyService(port, new PostgresPreferenceStore(db), clock);
+      const service = new NotifyService(port, preferences, clock);
       return { send: (partyId, n, key) => service.send(partyId, n, key), getDelivery: (id) => port.getDelivery(id) };
     },
     clock,
