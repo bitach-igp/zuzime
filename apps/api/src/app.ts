@@ -23,7 +23,7 @@ import { RecipientInviteService, recipientInviteHandlers } from './p2p/recipient
 import { PhoneOptOutService, phoneOptOutHandlers } from './p2p/opt-out.ts';
 import { RequestLinkService, requestLinkHandlers } from './p2p/request-link.ts';
 import { RecipientLookup } from './p2p/recipients.ts';
-import { CimdRegistry, cimdFetcher, type Fetcher, type Resolver } from './mcp/cimd.ts';
+import { CimdRegistry, cimdFetcher, clientHost, type Fetcher, type Resolver } from './mcp/cimd.ts';
 import { AuthorizeService, oauthHandlers, type OAuthConfig } from './oauth/authorize.ts';
 import { ConsentService, consentHandlers } from './oauth/consent.ts';
 import { TokenEndpoint, tokenHandler } from './oauth/token.ts';
@@ -522,7 +522,7 @@ function buildServices(o: AppOptions) {
   if (o.registry.bindingFor('bank', o.market)) webhooks.bind(BANK_PROVIDER, { verifier: bankCreditVerifier(o.registry.resolve<BankPort>('bank', o.market)), process: (e) => deposits.applyBankEvent(e, clock.now()).then(() => undefined) });
   const usFunding = new InstitutionUsFunding({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, deposits, usBanking, collectionCounterpartyRef: () => o.usCollectionCounterpartyRef, collectionAccountRef: () => o.usCollectionAccountRef });
   const revoker = new SocialTokenRevoker({ db: o.db, links: socialLinks, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market) });
-  const memberPasskeys = new MemberPasskeys({ identity, audit });
+  const memberPasskeys = new MemberPasskeys({ identity, audit, events: authEvents, notify: notifyPort, db: o.db });
   const memberDevices = new MemberDevices({ identity, tokens, audit });
   const memberSocialLinks = new MemberSocialLinks({ social, links: socialLinks, identity, revoker, events: authEvents });
   const erasure = new ErasureService({ db: o.db, pii, audit });
@@ -686,7 +686,7 @@ export function createApp(o: AppOptions): App {
     ...depositHandlers(s.deposits),
     ...caseHandlers(new OpsCases(o.db, s.audit, o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator')),
     ...preferenceHandlers(s.preferences),
-    ...notificationPreferenceHandlers({ store: new PostgresPreferenceStore(o.db), db: o.db }),
+    ...notificationPreferenceHandlers({ store: new PostgresPreferenceStore(o.db), identity: s.identity, db: o.db }),
     ...helpCaseHandlers({ cases: s.helpCases, flags: s.flags }),
     ...displayNameHandlers(s.displayNames),
     ...pushTokenHandlers(s.identity),
@@ -723,7 +723,7 @@ export function createApp(o: AppOptions): App {
     listAgentGrants: route(async (req) => {
       const p = requirePrincipal(req);
       const r = await o.db.query<{ id: string; client_id: string; name: string; scopes: string[]; created_at: string | Date; last_used_at: string | Date | null }>(`select g.id, g.client_id, c.name, g.scopes, g.created_at, g.last_used_at from agent.grant g join agent.client c on c.client_id = g.client_id where g.party_id = $1 and g.status = 'active' order by g.created_at desc`, [p.partyId]);
-      return ok({ items: r.rows.map((g) => ({ id: g.id, clientName: g.name, clientId: g.client_id, scopes: g.scopes, createdAt: new Date(g.created_at).toISOString(), ...(g.last_used_at ? { lastUsedAt: new Date(g.last_used_at).toISOString() } : {}) })) });
+      return ok({ items: r.rows.map((g) => ({ id: g.id, clientName: g.name, clientId: g.client_id, ...(clientHost(g.client_id) ? { clientHost: clientHost(g.client_id) } : {}), scopes: g.scopes, createdAt: new Date(g.created_at).toISOString(), ...(g.last_used_at ? { lastUsedAt: new Date(g.last_used_at).toISOString() } : {}) })) });
     }),
     revokeAgentGrant: route(async (req) => {
       const p = requirePrincipal(req);

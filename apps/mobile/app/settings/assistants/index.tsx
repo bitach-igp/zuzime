@@ -38,6 +38,11 @@ export function AssistantsView({ model }: { model: GrantsModel }) {
           <Card key={g.id} testID={`grant-${g.id}`}>
             {/* Client name is text supplied by the agent's metadata: rendered as data only. */}
             <Txt variant="headline">{g.clientName}</Txt>
+            {g.clientHost ? (
+              <Txt variant="caption" testID={`grant-${g.id}-host`}>
+                {t('connect.host', locale, { host: `\u2066${g.clientHost}\u2069` })}
+              </Txt>
+            ) : null}
             <Txt variant="caption" tone="secondary">
               {g.lastUsedAt ? t('grants.lastUsed', locale, { when: t(used.key, locale, used.vars) }) : t('grants.neverUsed', locale)} · {t('grants.connected', locale, { when: t(connected.key, locale, connected.vars) })}
             </Txt>

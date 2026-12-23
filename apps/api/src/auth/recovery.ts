@@ -3,6 +3,7 @@
 // no agent grants. THR-01 (SIM swap) is the threat this answers.
 // T-1917 (REQ-AUTH-013): it also ends the Apple and Google links, so the new passkey is the only way in; the hold also stops linking one (T-1918).
 // T-1991 (REQ-AGT-008): it ends the member's assistants too; the member lets each in again after the hold.
+// T-2008: it clears the push token of every device of the account; a device registers its own again after its sign-in.
 import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
@@ -82,7 +83,7 @@ export class RecoveryService {
    * Lock order (closure.ts holds the whole list): the `identity.otp_session` row, the `identity.user_account` row `for update`, then that
    * member's session and passkey rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
    * their `identity.social_flow` rows, the new `ops.case` row of each revoke (a key of its own token only),
-   * the member's `agent.grant` rows (T-1991), and the new passkey and device rows.
+   * the member's `agent.grant` rows (T-1991), the new passkey row, and the member's device rows (T-2008).
    */
   async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
     const now = this.clock.now();
@@ -95,7 +96,7 @@ export class RecoveryService {
     const { cred, partyId } = await this.passkeys.verifyRecovery({ otpSessionToken, deviceId, response });
 
     const at = now.toISOString();
-    const { devices, appleToken, flowTokens } = await this.repo.withTransaction(async (tx, sql) => {
+    const { cleared, appleToken, flowTokens } = await this.repo.withTransaction(async (tx, sql) => {
       // Taking the session first settles concurrent completions: exactly one gets it.
       const { phone } = await this.otp.consumeSession(otpSessionToken, 'recovery', tx);
       const account = await tx.lockUserByPhone(phone);
@@ -121,15 +122,19 @@ export class RecoveryService {
       if (sql) await endGrantsFor(sql, partyId, now);
 
       await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
+      // T-2008: the recovering device's own row too. A token is set only under a share of the account row, so none is written after this read.
+      // One that another member of the same install took over since is theirs: it is not cleared, and gets no notice.
+      const cleared: { deviceId: string; pushToken: string }[] = [];
+      for (const { deviceId: id, pushToken } of devices) if (pushToken && (await tx.clearPushTokenIf(partyId, id, pushToken))) cleared.push({ deviceId: id, pushToken });
       await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
-      return { devices, appleToken, flowTokens };
+      return { cleared, appleToken, flowTokens };
     });
-    const others = devices.filter((d) => d.deviceId !== deviceId && d.pushToken);
+    const others = cleared.filter((d) => d.deviceId !== deviceId);
     // After the commit, so no lock is held, and within a bound, so it never holds up the alert for long.
     const locale = others.length && this.db ? await memberLanguageWithin(this.db, partyId) : 'en';
     for (const d of others) {
       await this.notify.send(
-        { channel: 'push', to: d.pushToken!, template: 'security.account_recovered', locale, data: { device: deviceName }, category: 'security' },
+        { channel: 'push', to: d.pushToken, template: 'security.account_recovered', locale, data: { device: deviceName }, category: 'security' },
         `recovery:${partyId}:${d.deviceId}:${now.getTime()}`,
       ).catch(() => undefined); // best effort: a dead push token never blocks recovery
     }
@@ -137,7 +142,7 @@ export class RecoveryService {
     const revoker = this.revoker?.();
     if (revoker) await Promise.all([...(appleToken ? [revoker.revokeEnded(partyId, appleToken, now)] : []), ...flowTokens.map((token) => revoker.revokeFlow(token, now))]);
     // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.
-    const tokens = await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId));
+    const tokens = await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId, partyId));
     return { tokens };
   }
 }

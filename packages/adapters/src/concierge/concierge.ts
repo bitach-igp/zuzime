@@ -2,6 +2,7 @@
 // bridge that opens cases by email through a NotifyPort. Case text is untrusted data either way.
 import { createHash } from 'node:crypto';
 import { ConciergeError, IdempotencyStore, type CaseKind, type CaseMessage, type ConciergeCase, type ConciergePort, type NotifyPort } from '@zuz/ports';
+import { MONEY_TIMEOUT_MS, withinLimit } from '../time-limit.ts';
 
 const SLA: Record<CaseKind, number> = { emergency: 5, medical: 5, lost_card: 15, travel: 60, help: 60 };
 
@@ -9,17 +10,21 @@ export interface PartnerConciergeOptions {
   baseUrl: string;
   apiKey: string;
   fetch?: typeof fetch;
+  /** How long one request may take, its answer read (T-2027). Default `MONEY_TIMEOUT_MS`. */
+  timeoutMs?: number;
 }
 
 /** Generic partner case API: POST /cases, POST /cases/{id}/messages, GET /cases/{id}. */
 export class PartnerConciergeAdapter implements ConciergePort {
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
   private readonly idem = new IdempotencyStore<unknown>();
 
   private readonly opts: PartnerConciergeOptions;
   constructor(opts: PartnerConciergeOptions) {
     this.opts = opts;
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
+    this.timeoutMs = opts.timeoutMs ?? MONEY_TIMEOUT_MS;
   }
 
   async openCase(input: { kind: CaseKind; memberId: string; summary: string; locale: 'en' | 'he'; phone?: string }, key: string): Promise<ConciergeCase> {
@@ -43,17 +48,23 @@ export class PartnerConciergeAdapter implements ConciergePort {
   }
 
   private async call(method: 'GET' | 'POST', path: string, body?: Record<string, unknown>): Promise<unknown> {
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.opts.baseUrl}${path}`, { method, headers: { authorization: `Bearer ${this.opts.apiKey}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
-    } catch {
-      throw new ConciergeError('PROVIDER_UNAVAILABLE', 'Partner API unreachable');
-    }
-    if (res.status === 404) throw new ConciergeError('UNKNOWN_CASE', 'Case not found');
-    if (res.status === 409) throw new ConciergeError('CASE_CLOSED', 'Case is closed');
-    if (res.status === 429 || res.status >= 500) throw new ConciergeError('PROVIDER_UNAVAILABLE', `Partner API returned ${res.status}`);
-    if (!res.ok) throw new ConciergeError('VALIDATION_FAILED', `Partner API rejected the request (${res.status})`);
-    return res.json();
+    return withinLimit(this.timeoutMs, async (signal): Promise<unknown> => {
+      let res: Response;
+      try {
+        res = await this.fetchImpl(`${this.opts.baseUrl}${path}`, { method, signal, headers: { authorization: `Bearer ${this.opts.apiKey}`, accept: 'application/json', ...(body ? { 'content-type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      } catch {
+        throw new ConciergeError('PROVIDER_UNAVAILABLE', 'Partner API unreachable');
+      }
+      // An error is judged by its status: its body is not read, and the connection is let go.
+      if (!res.ok) void res.body?.cancel().catch(() => undefined);
+      if (res.status === 404) throw new ConciergeError('UNKNOWN_CASE', 'Case not found');
+      if (res.status === 409) throw new ConciergeError('CASE_CLOSED', 'Case is closed');
+      if (res.status === 429 || res.status >= 500) throw new ConciergeError('PROVIDER_UNAVAILABLE', `Partner API returned ${res.status}`);
+      if (!res.ok) throw new ConciergeError('VALIDATION_FAILED', `Partner API rejected the request (${res.status})`);
+      return res.json();
+    }, () => {
+      throw new ConciergeError('PROVIDER_UNAVAILABLE', `Partner API timeout (${method} ${path})`);
+    });
   }
 
   private toCase(r: PartnerCase, memberId: string): ConciergeCase {

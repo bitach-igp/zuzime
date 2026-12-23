@@ -160,6 +160,8 @@ node tools/notify-copy.mjs --list             # template, channel and bytes of e
 - An email's `html` is a fragment: the SES adapter puts it in a document with the language and the direction, and escapes every value for HTML. A value may stand in
   text or be the whole of a quoted `href`, never part of a tag name, a style or a script, and an `href` takes only `inviteUrl`, a link the service builds.
 - In the copy, `<bdi>` holds a name, `<p dir="auto">` the words a member wrote, and `<span dir="ltr">` an id, a code or a phone number, so each reads in its own direction.
+- A release that sends a new push template goes out after its template is in the Expo map of the environment (`security.passkey_removed` with T-2008): make the map with
+  the tool, set `EXPO_TEMPLATES`, then release.
 - Postmark keeps its templates at Postmark, so this file is not its map (`POSTMARK_TEMPLATES` holds aliases). There, write a value as `{{key}}`, which Postmark escapes in
   an HTML body, never as `{{{key}}}`.
 

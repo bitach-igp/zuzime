@@ -6,8 +6,8 @@
 // journal too; a port rate past its 15 minutes refuses the quote with PROVIDER_UNAVAILABLE until the
 // next one is published; a manual rate holds. T-0522: a quote is a row, so one API instance converts
 // what another issued, and a quote is spent once.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { fixedClock, FxError, FxRouter, FxSimulator, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FxPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import type { Database, SqlClient } from '../db.ts';
@@ -2011,6 +2011,170 @@ describe('T-1234: one quote per conversion key', () => {
     expect(await svc.convert(m1, { quoteId: q2.quoteId }, 'k34-lock-b', at(1_000))).toMatchObject({ status: 'settled' });
     g.release();
     expect(await a).toMatchObject({ status: 'settled' });
+  });
+});
+
+describe('a conversion takes only what the purse holds (T-2012)', () => {
+  const t0 = new Date(NOW.getTime() + 20 * 86_400_000);
+  const at = (ms: number) => new Date(t0.getTime() + ms);
+  const usd10 = { from: { minor: '1000', currency: 'USD' }, to: 'ILS' };
+  beforeAll(() => holdManual(t0));
+
+  /** A member holding `minor` cents, a live quote for ten dollars, and the provider's calls counted. */
+  async function round(name: string, minor = 1_000n) {
+    const s = app.services;
+    const sim = host.simulators.fx;
+    const vendor = { quotes: 0, converts: 0, down: false };
+    const port: FxPort = {
+      quote: async (input) => ((vendor.quotes += 1), sim.quote(input)),
+      convert: async (quoteId, k) => {
+        vendor.converts += 1;
+        if (vendor.down) throw new FxError('PROVIDER_UNAVAILABLE', 'scripted outage');
+        return sim.convert(quoteId, k);
+      },
+    };
+    const svc = new FxService({ db, port, rates: s.rates, ledger: s.ledger, accounts: s.accounts, transfers: s.transfers, memberships: s.memberships, plans: s.plans, flags: s.flags });
+    const party = uuidv7(NOW);
+    const key = `fx-t2012-${name}`;
+    await s.accounts.provisionMember(party);
+    const wallet = await s.accounts.memberAccount(party, 'wallet', 'USD');
+    const partner = await s.accounts.systemAccount('partner_settlement', 'USD');
+    let moves = 0;
+    /** Into the wallet, or out of it when negative. */
+    const move = (amount: bigint) => s.ledger.post({ idempotencyKey: `${key}:move-${(moves += 1)}`, kind: 'load', postings: [{ accountId: partner, currency: 'USD', amountMinor: amount }, { accountId: wallet, currency: 'USD', amountMinor: -amount }] });
+    await move(minor);
+    const q = await svc.quote(party, usd10, `${key}-q`, t0);
+    const read = async () => ({
+      state: (await s.transfers.byKey(key))?.state,
+      code: (await s.transfers.byKey(key))?.failureCode,
+      journals: (await db.query<{ k: string }>(`select idempotency_key as k from ledger.journal where idempotency_key in ($1, $2, $3) order by id`, [`${key}:reserve`, `${key}:settle`, `${key}:unreserve`])).rows.map((r) => r.k.slice(key.length + 1)),
+      asked: vendor.quotes + vendor.converts,
+      wallet: -(await s.ledger.balance(wallet, 'USD')),
+    });
+    return { svc, party, key, vendor, move, read, convert: (when = at(1_000)) => svc.convert(party, { quoteId: q.quoteId }, key, when), id: async () => (await s.transfers.byKey(key))!.id };
+  }
+  type Round = Awaited<ReturnType<typeof round>>;
+  /** Runs `then` right after the conversion was submitted: past its check of the purse, before its reserve. */
+  function afterSubmit(then: () => Promise<unknown>) {
+    const { transfers } = app.services;
+    const real = transfers.apply.bind(transfers);
+    vi.spyOn(transfers, 'apply').mockImplementationOnce(async (id, event, when, extra) => {
+      expect(event).toBe('submit');
+      const t = await real(id, event, when, extra);
+      await then();
+      return t;
+    });
+  }
+  afterEach(() => vi.restoreAllMocks());
+  const short = (wallet = 0n) => ({ state: 'failed', code: 'INSUFFICIENT_FUNDS', journals: [], asked: 0, wallet });
+  const converted = { state: 'settled', code: undefined, journals: ['reserve', 'settle'], asked: 2, wallet: 0n };
+  /** A replay of an ended conversion: the code and the conversion's id, and nothing else in the answer. */
+  const replayed = async (r: Round) => {
+    const e = await r.convert().catch((x: unknown) => x);
+    expect(e).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect((e as DomainError).extra).toEqual({ transferId: await r.id() });
+  };
+
+  it('money that leaves between the check and the reserve: 422, failed, nothing posted, nobody asked; a replay says so with an empty purse and with a full one', async () => {
+    const r = await round('leaves');
+    afterSubmit(() => r.move(-400n));
+    const e = await r.convert().catch((x: unknown) => x);
+    expect(e).toMatchObject({ code: 'INSUFFICIENT_FUNDS', message: 'Not enough in the purse to convert' });
+    expect((e as DomainError).extra).toEqual({ available: '600', currency: 'USD' });
+    expect(await r.read()).toEqual(short(600n));
+    const history = async () => (await app.services.transfers.history(await r.id())).map((h) => h.to);
+    expect(await history()).toEqual(['created', 'submitted', 'failed']);
+    await r.move(-600n);
+    await replayed(r);
+    expect(await r.read()).toEqual(short());
+    await r.move(5_000n);
+    await replayed(r);
+    expect(await r.read()).toEqual(short(5_000n));
+    expect(await history()).toEqual(['created', 'submitted', 'failed']);
+    expect((await r.svc.list(r.party)).items).toMatchObject([{ state: 'not_converted', setAside: false }]);
+    expect(await r.svc.closeKey(r.party, r.key, at(2_000))).toEqual({ closed: true });
+    // A new quote and a new key convert.
+    const q = await r.svc.quote(r.party, usd10, `${r.key}-q2`, at(2_000));
+    expect(await r.svc.convert(r.party, { quoteId: q.quoteId }, `${r.key}-2`, at(3_000))).toMatchObject({ status: 'settled' });
+  });
+
+  it('the exact balance converts', async () => {
+    const r = await round('exact');
+    expect(await r.convert()).toMatchObject({ status: 'settled' });
+    expect(await r.read()).toEqual(converted);
+  });
+
+  it('a conversion already reserved goes on with an empty purse and settles once; settled, it answers its first journal', async () => {
+    const r = await round('reserved');
+    r.vendor.down = true;
+    await expect(r.convert()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await r.read()).toMatchObject({ state: 'submitted', journals: ['reserve'], wallet: 0n });
+    r.vendor.down = false;
+    const first = await r.convert(at(2_000));
+    expect(first).toMatchObject({ status: 'settled' });
+    expect(await r.convert(at(3_000))).toEqual(first);
+    expect(await r.read()).toEqual({ ...converted, asked: 3 });
+  });
+
+  it.each(['created', 'submitted'] as const)('a conversion that stopped while it was %s, asked for again with an empty purse, ends the same way', async (stopped) => {
+    const r = await round(`stopped-${stopped}`);
+    const { transfers, ledger } = app.services;
+    if (stopped === 'created') vi.spyOn(transfers, 'apply').mockRejectedValueOnce(new Error('stopped'));
+    else vi.spyOn(ledger, 'postNoOverdraft').mockRejectedValueOnce(new Error('stopped'));
+    await expect(r.convert()).rejects.toThrow('stopped');
+    expect((await r.read()).state).toBe(stopped);
+    await r.move(-1_000n);
+    await expect(r.convert(at(2_000))).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS', extra: { available: '0', currency: 'USD' } });
+    expect(await r.read()).toEqual(short());
+    await replayed(r);
+  });
+
+  it.each(['reserved', 'settled'] as const)('a shortage found after another request with the key %s it fails nothing: it is answered as it stands', async (how) => {
+    const r = await round(`other-${how}`);
+    const { ledger } = app.services;
+    const real = ledger.postNoOverdraft.bind(ledger);
+    let other: unknown;
+    vi.spyOn(ledger, 'postNoOverdraft').mockImplementationOnce(async (input, guard) => {
+      if (how === 'reserved') await real(input, guard);
+      else other = await r.convert();
+      throw new DomainError('INSUFFICIENT_FUNDS', 'short', { available: '0', currency: 'USD' });
+    });
+    const answer = await r.convert();
+    expect(answer).toMatchObject({ status: 'settled' });
+    if (how === 'settled') expect(answer).toEqual(other);
+    expect(await r.read()).toEqual(converted);
+  });
+
+  it('a conversion that another request ended first is answered with that end, not as a shortage', async () => {
+    const r = await round('ended');
+    afterSubmit(async () => {
+      await r.move(-1_000n);
+      await app.services.transfers.apply(await r.id(), 'fail', at(500), { failureCode: 'QUOTE_EXPIRED', reason: 'stale' });
+    });
+    await expect(r.convert()).rejects.toMatchObject({ code: 'QUOTE_EXPIRED' });
+    expect(await r.read()).toEqual({ ...short(), code: 'QUOTE_EXPIRED' });
+  });
+
+  it('a purse emptied by the same key answers that conversion, not a shortage', async () => {
+    const r = await round('twin');
+    const { transfers } = app.services;
+    let first: unknown;
+    // This request looks for the key before the other one has made its conversion, and at the purse after.
+    vi.spyOn(transfers, 'byKey').mockImplementationOnce(async () => {
+      first = await r.convert();
+      return undefined;
+    });
+    expect(await r.convert()).toEqual(first);
+    expect(await r.read()).toEqual(converted);
+  });
+
+  it('the check before a conversion exists leaves no conversion and no spent quote', async () => {
+    const r = await round('before');
+    await r.move(-1n);
+    await expect(r.convert()).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS', extra: { available: '999', currency: 'USD' } });
+    expect(await r.read()).toMatchObject({ state: undefined, journals: [], asked: 0 });
+    await r.move(1n);
+    expect(await r.convert()).toMatchObject({ status: 'settled' });
   });
 });
 

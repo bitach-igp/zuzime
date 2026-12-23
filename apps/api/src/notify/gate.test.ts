@@ -666,3 +666,112 @@ describe('a release asks again (T-2007)', () => {
     for (const p of [gone, off]) expect(await gate.send(p, REQUEST, newKey(), DAY)).toEqual({ action: 'sent' });
   });
 });
+
+describe("the zone in force is the one of the phone's country (T-2010)", () => {
+  const US = () => `+1212555${String(1_000 + ++phones)}`;
+  const memberOf = (code: '+1' | '+972') => member(code === '+1' ? { phone: US() } : {});
+  const at = (iso: string) => new Date(iso);
+  const counted = () => {
+    const reads: string[] = [];
+    gate = newGate({ identity: { listDevices: (id) => identity.listDevices(id), findUser: (id) => (reads.push(id), identity.findUser(id)) } });
+    return reads;
+  };
+
+  it.each([
+    ['+1', '2026-11-03T22:00:00Z', '2026-11-04T04:30:00Z', '2026-11-04T12:00:00Z'],
+    ['+972', '2026-11-03T15:00:00Z', '2026-11-03T21:30:00Z', '2026-11-04T05:00:00Z'],
+  ] as const)('a payment to a %s member at 17:00 there goes at once, and one at 23:30 is stored until 07:00 there', async (code, day, night, morning) => {
+    const p = await memberOf(code);
+    expect(await gate.send(p, text(), newKey(), at(day))).toEqual({ action: 'sent' });
+    expect(await gate.send(p, text(), newKey(), at(night))).toEqual({ action: 'queued', releaseAt: at(morning).toISOString() });
+    expect(await outcomes(later(at(morning), -1))).toEqual([]);
+    expect(await outcomes(at(morning))).toEqual(['sent']);
+    expect(port.sent).toHaveLength(2);
+  });
+
+  it.each([
+    ['+1', '2026-11-01T03:30:00Z', '2026-11-01T12:00:00Z'],
+    ['+1', '2027-03-14T04:30:00Z', '2027-03-14T11:00:00Z'],
+    ['+972', '2026-10-24T20:30:00Z', '2026-10-25T05:00:00Z'],
+    ['+972', '2027-03-25T21:30:00Z', '2027-03-26T04:00:00Z'],
+  ] as const)('the night of a %s member that starts %s and has the clock changed ends at 07:00 there', async (code, night, morning) => {
+    const p = await memberOf(code);
+    expect(await gate.send(p, text(), newKey(), at(night))).toEqual({ action: 'queued', releaseAt: at(morning).toISOString() });
+    expect(await outcomes(at(morning))).toEqual(['sent']);
+  });
+
+  it("a stored text whose release falls in the member's night under the zone in force is moved once, then sent once", async () => {
+    const p = await member();
+    expect(await gate.send(p, text(), 'k-moved', NIGHT)).toEqual({ action: 'queued', releaseAt: MORNING.toISOString() });
+    const phone = US();
+    await setPhone(p, phone);
+    expect(await outcomes(MORNING)).toEqual(['moved']);
+    const until = at('2026-11-02T12:00:00Z');
+    expect(await rows()).toMatchObject([{ state: 'queued', attempts: 0, release_at: until }]);
+    expect(await outcomes(later(until, -1))).toEqual([]);
+    expect(await outcomes(until)).toEqual(['sent']);
+    expect(await outcomes(later(until, 24 * 60 * MIN))).toEqual([]);
+    expect(port.sent.map((n) => [n.key, n.to])).toEqual([['k-moved', phone]]);
+  });
+
+  it('a text whose member picks a zone with its night at every release is moved for 48 hours at most, then dropped unsent', async () => {
+    const p = await member();
+    await gate.send(p, text(), newKey(), NIGHT);
+    const seen: string[] = [];
+    let due = MORNING;
+    while (seen.at(-1) !== 'dropped' && seen.length < 20) {
+      const hour = due.getUTCHours();
+      await prefs.set(p, { timeZone: hour <= 12 ? `Etc/GMT+${hour}` : `Etc/GMT-${24 - hour}` }, due); // midnight there
+      seen.push(...(await outcomes(due)));
+      due = (await rows())[0]!.release_at;
+    }
+    expect(seen).toEqual([...Array.from({ length: 7 }, () => 'moved'), 'dropped']);
+    expect((await rows())[0]!.done_at).toEqual(later(MORNING, 49 * 60 * MIN));
+    expect(port.asked).toEqual([]);
+  });
+
+  it('a push and a security message at 03:00 there go at once, and their zone is not asked for', async () => {
+    const p = await member({ phone: US(), devices: 1 });
+    const reads = counted();
+    const three = at('2026-11-04T08:00:00Z');
+    expect(await gate.send(p, text({ channel: 'push' }), newKey(), three)).toEqual({ action: 'sent' });
+    expect(reads).toEqual([]);
+    expect(await gate.send(p, { channel: 'sms', category: 'security', template: 'a.b', data: {} }, newKey(), three)).toEqual({ action: 'sent' });
+    expect(reads).toEqual([p]); // for the number
+    expect(await rows()).toEqual([]);
+  });
+
+  it('a send, a store and a release each read the account once, for the zone and the number', async () => {
+    const p = await member({ phone: US() });
+    const reads = counted();
+    expect(await gate.send(p, text(), newKey(), at('2026-11-03T22:00:00Z'))).toEqual({ action: 'sent' });
+    expect(reads).toHaveLength(1);
+    expect(await gate.send(p, text(), newKey(), at('2026-11-04T04:30:00Z'))).toMatchObject({ action: 'queued' });
+    expect(reads).toHaveLength(2);
+    expect(await outcomes(at('2026-11-04T12:00:00Z'))).toEqual(['sent']);
+    expect(reads).toHaveLength(3);
+  });
+
+  it('a text whose preferences cannot be read when it is sent is kept unsent, and the release keeps to them', async () => {
+    const p = await member();
+    await prefs.set(p, { optOut: ['money'] }, DAY);
+    const unread = newGate({ db: { transaction: db.transaction, query: (t, v) => (t.includes('from notify.preference') ? Promise.reject(new Error('down')) : db.query(t, v)) } });
+    expect(await unread.send(p, text(), newKey(), DAY)).toEqual({ action: 'queued', releaseAt: later(DAY, 5 * MIN).toISOString() });
+    await expect(unread.send(p, text({ channel: 'push' }), newKey(), DAY)).rejects.toThrow('down');
+    expect(await outcomes(later(DAY, 5 * MIN))).toEqual(['dropped']);
+    expect(port.asked).toEqual([]);
+  });
+
+  it('a text whose account cannot be read when it is sent is kept unsent, and goes by a release at the hour of the member', async () => {
+    const p = await member({ phone: US() });
+    gate = newGate({ identity: { listDevices: (id) => identity.listDevices(id), findUser: () => Promise.reject(new Error('down')) } });
+    const night = at('2026-11-04T04:30:00Z');
+    expect(await gate.send(p, text(), newKey(), night)).toEqual({ action: 'queued', releaseAt: later(night, 5 * MIN).toISOString() });
+    expect(await outcomes(later(night, 5 * MIN))).toEqual(['failed']);
+    expect(port.asked).toEqual([]);
+    gate = newGate();
+    expect(await outcomes(later(night, 15 * MIN))).toEqual(['moved']);
+    expect(port.asked).toEqual([]);
+    expect(await outcomes(at('2026-11-04T12:00:00Z'))).toEqual(['sent']);
+  });
+});

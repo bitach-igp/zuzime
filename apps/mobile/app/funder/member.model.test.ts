@@ -33,7 +33,7 @@ const activity: MemberActivity = {
   cards: [{ id: 'c1', type: 'virtual', status: 'active', last4: '4242', lockedByFunder: ['atm'] }],
 };
 
-function setup(answer: MemberActivity | Error) {
+function setup(answer: MemberActivity | Error, me?: string) {
   const routed: string[] = [];
   const funder: Pick<FunderApi, 'member'> = {
     async member(id) {
@@ -42,7 +42,7 @@ function setup(answer: MemberActivity | Error) {
       return answer;
     },
   };
-  return { model: createMemberModel({ funder, router: { push: (h) => void routed.push(h), replace: () => undefined, back: () => undefined } }, DANA), routed };
+  return { model: createMemberModel({ funder, ...(me ? { me } : {}), router: { push: (h) => void routed.push(h), replace: () => undefined, back: () => undefined } }, DANA), routed };
 }
 
 describe('T-0538 P06 child detail', () => {
@@ -70,6 +70,16 @@ describe('T-0538 P06 child detail', () => {
     expect(model.store.get()).toMatchObject({ mode: 'ready', name: 'Dana E.', cards: [{ id: 'c1', last4: '4242' }] });
     model.openControls('c1');
     expect(routed).toEqual(['/funder/controls?card=c1']);
+  });
+
+  it('a member who funds themselves opens their own card screen, not the funder’s (T-1976)', async () => {
+    const own = setup(activity, DANA);
+    await own.model.load();
+    own.model.openControls('c1');
+    expect(own.routed).toEqual(['/card']);
+    const theirs = setup(activity, 'someone-else');
+    theirs.model.openControls('c1');
+    expect(theirs.routed).toEqual(['/funder/controls?card=c1']);
   });
 
   it('a member no longer funded, or the wallet off, reads as a sentence', async () => {
