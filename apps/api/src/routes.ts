@@ -58,6 +58,8 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/me/social-links', operationId: 'startMySocialLink' },
   { method: 'POST', path: '/me/social-links/complete', operationId: 'completeMySocialLink' },
   { method: 'DELETE', path: '/me/social-links/{provider}', operationId: 'unlinkMySocialLink' },
+  { method: 'GET', path: '/me/passkeys', operationId: 'listMyPasskeys' },
+  { method: 'DELETE', path: '/me/passkeys/{credentialId}', operationId: 'removeMyPasskey' },
   { method: 'POST', path: '/me/push-token', operationId: 'registerPushToken' },
   { method: 'DELETE', path: '/me/push-token', operationId: 'removePushToken' },
   { method: 'GET', path: '/me/display-name', operationId: 'getDisplayName' },
