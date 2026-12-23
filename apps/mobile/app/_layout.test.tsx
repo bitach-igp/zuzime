@@ -1051,11 +1051,11 @@ describe('the tab bar (T-0673)', () => {
     await act(async () => undefined);
     expect(screen.getByTestId('tab-bar')).toBeTruthy();
     expect(screen.getAllByRole('tab').map((e) => [e.textContent, e.getAttribute('aria-selected')])).toEqual([
-      ['⌂Home', 'false'],
-      ['▭Card', 'false'],
-      ['◇Club', 'false'],
-      ['↗Pay', 'true'],
-      ['?Help', 'false'],
+      ['Home', 'false'],
+      ['Card', 'false'],
+      ['Club', 'false'],
+      ['Pay', 'true'],
+      ['Help', 'false'],
     ]);
     rerender(<RootLayoutView deps={deps} router={memoryRouter('/fund/add-money')} segments={['fund', 'add-money']} />);
     expect(screen.queryByTestId('tab-bar')).toBeNull();
@@ -1401,9 +1401,10 @@ describe('the member\'s appearance reaches every screen (T-1021, TST-UX-003)', (
   });
 
   it('no timer is left behind after sign-out or unmount', async () => {
+    // Imported before the clock is faked: an earlier test's request can answer during the import, and its callbacks would be counted here.
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
     vi.useFakeTimers();
     try {
-      const { RootLayoutView, createRootDeps } = await layoutFor('preview');
       systemScheme('light');
       const deps = createRootDeps(config);
       stored(deps, () => new Promise(() => undefined));

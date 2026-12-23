@@ -46,17 +46,20 @@ const toMinutes = (hhmm: string): number => {
   return (h ?? 0) * 60 + (m ?? 0);
 };
 
-/** Whether `at` falls inside quiet hours, and when they end (next release instant). */
+/** Whether `at` falls inside quiet hours, and when they end (next release instant): the end on the member's own clock, also on a night it is changed. */
 export function quietWindow(at: Date, prefs: Preferences): { quiet: boolean; releaseAt?: Date } {
   if (!prefs.quietHours) return { quiet: false };
-  const now = localMinutes(at, prefs.timeZone);
   const start = toMinutes(prefs.quietHours.start);
   const end = toMinutes(prefs.quietHours.end);
-  const wraps = start > end;
-  const quiet = wraps ? now >= start || now < end : now >= start && now < end;
-  if (!quiet) return { quiet: false };
+  const isQuiet = (minutes: number) => (start > end ? minutes >= start || minutes < end : minutes >= start && minutes < end);
+  const now = localMinutes(at, prefs.timeZone);
+  if (!isQuiet(now)) return { quiet: false };
   const minutesUntilEnd = ((end - now) % 1440 + 1440) % 1440;
-  return { quiet: true, releaseAt: new Date(at.getTime() + minutesUntilEnd * 60_000) };
+  const counted = new Date(at.getTime() + minutesUntilEnd * 60_000);
+  // A clock changed on the way leaves the count off by the change. When the clock skips the end itself, the count stands.
+  const off = ((end - localMinutes(counted, prefs.timeZone) + 720 + 1440) % 1440) - 720;
+  const corrected = new Date(counted.getTime() + off * 60_000);
+  return { quiet: true, releaseAt: corrected > at && !isQuiet(localMinutes(corrected, prefs.timeZone)) ? corrected : counted };
 }
 
 /**
@@ -66,6 +69,19 @@ export function quietWindow(at: Date, prefs: Preferences): { quiet: boolean; rel
 export function waitsForQuietHours(channel: Channel, category: Category, at: Date, prefs: Preferences): Date | undefined {
   if (channel === 'push' || BYPASS_QUIET.has(category)) return undefined;
   return quietWindow(at, prefs).releaseAt;
+}
+
+export type NoticeVerdict = { action: 'send' } | { action: 'wait'; releaseAt: Date } | { action: 'suppress'; reason: 'opted_out' | 'channel_not_allowed' };
+
+/** What a member's preferences say of a notice at `at`: the one rule, used by `NotifyService` and by the gate of the stored queue (T-1851). */
+export function judgeNotice(channel: Channel, category: Category, at: Date, prefs: Preferences): NoticeVerdict {
+  if (!BYPASS_QUIET.has(category)) {
+    if ((prefs.optOut as readonly Category[]).includes(category)) return { action: 'suppress', reason: 'opted_out' };
+    const allowed = prefs.channels[category];
+    if (allowed && !allowed.includes(channel)) return { action: 'suppress', reason: 'channel_not_allowed' };
+  }
+  const releaseAt = waitsForQuietHours(channel, category, at, prefs);
+  return releaseAt ? { action: 'wait', releaseAt } : { action: 'send' };
 }
 
 export class NotifyService {
@@ -86,14 +102,11 @@ export class NotifyService {
 
   async send(partyId: string, n: Notification, idempotencyKey: string): Promise<Outcome> {
     const prefs = (await this.prefs.get(partyId)) ?? DEFAULT_PREFERENCES;
-    const bypass = BYPASS_QUIET.has(n.category);
-    if (!bypass && prefs.optOut.includes(n.category as Exclude<Category, 'security' | 'emergency'>)) return { action: 'suppressed', reason: 'opted_out' };
-    const allowed = prefs.channels[n.category];
-    if (!bypass && allowed && !allowed.includes(n.channel)) return { action: 'suppressed', reason: 'channel_not_allowed' };
-    const releaseAt = waitsForQuietHours(n.channel, n.category, this.clock(), prefs);
-    if (releaseAt) {
-      this.deferred.push({ partyId, notification: n, idempotencyKey, releaseAt: releaseAt.getTime() });
-      return { action: 'deferred', releaseAt: releaseAt.toISOString() };
+    const verdict = judgeNotice(n.channel, n.category, this.clock(), prefs);
+    if (verdict.action === 'suppress') return { action: 'suppressed', reason: verdict.reason };
+    if (verdict.action === 'wait') {
+      this.deferred.push({ partyId, notification: n, idempotencyKey, releaseAt: verdict.releaseAt.getTime() });
+      return { action: 'deferred', releaseAt: verdict.releaseAt.toISOString() };
     }
     return { action: 'sent', delivery: await this.port.send(n, idempotencyKey) };
   }

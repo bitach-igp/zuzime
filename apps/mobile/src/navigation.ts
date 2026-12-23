@@ -3,6 +3,7 @@
 // Keeping the seam lets the view models and tests run without the Expo SDK.
 import { createContext, useContext } from 'react';
 import type { ServiceStatus } from './api.ts';
+import type { TabIconName } from './components/Icon.tsx';
 import type { CopyKey } from './i18n.ts';
 
 export type Href = string;
@@ -58,14 +59,14 @@ export interface TabDef {
   root: string;
   href: Href;
   label: CopyKey;
-  glyph: string;
+  icon: TabIconName;
 }
 export const TABS: readonly TabDef[] = [
-  { key: 'home', root: '(tabs)', href: '/(tabs)/home', label: 'tabs.home', glyph: '⌂' },
-  { key: 'card', root: 'card', href: '/card', label: 'tabs.card', glyph: '▭' },
-  { key: 'club', root: 'club', href: '/club', label: 'tabs.club', glyph: '◇' },
-  { key: 'pay', root: 'pay', href: '/pay', label: 'tabs.pay', glyph: '↗' },
-  { key: 'help', root: 'help', href: '/help', label: 'tabs.help', glyph: '?' },
+  { key: 'home', root: '(tabs)', href: '/(tabs)/home', label: 'tabs.home', icon: 'tab-home' },
+  { key: 'card', root: 'card', href: '/card', label: 'tabs.card', icon: 'tab-card' },
+  { key: 'club', root: 'club', href: '/club', label: 'tabs.club', icon: 'tab-club' },
+  { key: 'pay', root: 'pay', href: '/pay', label: 'tabs.pay', icon: 'tab-pay' },
+  { key: 'help', root: 'help', href: '/help', label: 'tabs.help', icon: 'tab-help' },
 ];
 
 /** The tab a route belongs to, or undefined for a screen outside the tabs (sign-in, add money, wallet detail, settings). */
