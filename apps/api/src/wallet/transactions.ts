@@ -12,7 +12,8 @@
 // cancelled, failed or reversed; the journal that gives the money back is a row of its own. Only the member's own page
 // (`memberPage`) also names the other member and carries the note, the transfer and the release time (REQ-PAY-008): the
 // rows a funder (REQ-WAL-009) or an assistant reads are of another type and their query reads none of it. The name and
-// the note are another person's words: untrusted data, answered as stored.
+// the note are another person's words: untrusted data, answered as stored. A card row there also has the word for its
+// merchant category code (T-1773), from the table the funder's spend by category uses.
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -22,6 +23,7 @@ import { ok, requirePrincipal, route, type Handler } from '../http.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
 import { requireWalletOn } from './flag.ts';
+import { categoryOf, type SpendCategory } from './spend-category.ts';
 
 export const PAGE = 50;
 
@@ -77,8 +79,11 @@ interface TransactionRow {
   country?: string;
 }
 
-/** What a P2P row carries on the member's own page, and nowhere else. */
-interface P2pDetails {
+/** What a row carries on the member's own page, and nowhere else. */
+interface MemberDetails {
+  /** On a card spend with a merchant category code: its word. */
+  category?: SpendCategory;
+  // On a P2P row:
   /** The other member's display name, when they set one and their account is open. */
   counterparty?: string;
   /** The sender's note as written. */
@@ -89,9 +94,9 @@ interface P2pDetails {
 }
 
 /** A row as a funder or an assistant reads it: a member's own row is not assignable to it. */
-export type Transaction = TransactionRow & { [K in keyof P2pDetails]?: never };
+export type Transaction = TransactionRow & { [K in keyof MemberDetails]?: never };
 /** A row on the member's own page. */
-export type MemberTransaction = TransactionRow & P2pDetails;
+export type MemberTransaction = TransactionRow & MemberDetails;
 
 const P2P_STATE: Readonly<Record<TransferState, TransactionRow['state']>> = {
   created: 'pending',
@@ -158,8 +163,12 @@ function toTransaction(r: Row): Transaction {
 }
 
 function toMemberTransaction(r: MemberRow, counterparty: string | undefined): MemberTransaction {
+  const row = toTransaction(r);
+  // The code is the merchant side's text: only its own shape is looked up.
+  const category = row.mcc && /^\d{4}$/.test(row.mcc) ? categoryOf(row.mcc) : undefined;
   return {
-    ...toTransaction(r),
+    ...row,
+    ...(category ? { category } : {}),
     ...(counterparty ? { counterparty } : {}),
     ...(r.note ? { untrusted: { note: r.note } } : {}),
     ...(r.transfer_id ? { transferId: r.transfer_id } : {}),

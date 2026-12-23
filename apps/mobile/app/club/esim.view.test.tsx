@@ -3,12 +3,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type * as ReactNative from 'react-native';
-import type { CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
+import { ApiError } from '@zuz/sdk';
+import type { AddonOrder, CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
 import { fakeDevice } from '../../src/device.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
+import { READ_MS, unansweredAsks } from '../../src/unanswered-asks.ts';
 import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { EsimInstallView } from './esim/install.tsx';
 import { createEsimModel, forgetEsimPurchase, heldPurchases } from './esim.model.ts';
@@ -69,7 +71,12 @@ function setup(script: Array<CatalogueItem[] | 'down'>) {
   return { calls: () => calls };
 }
 
-beforeEach(() => forgetEsimPurchase());
+/** What the layout does on a sign-out. */
+const signOut = () => {
+  forgetEsimPurchase();
+  unansweredAsks.clear();
+};
+beforeEach(() => signOut());
 
 describe('eSIM plans retry (T-1274)', () => {
   it('the empty state offers Try again, which asks the catalogue again and shows the plan it answers', async () => {
@@ -226,22 +233,25 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
       expect(it.router.current()).toBe('/club/esim/install');
       expect(it.create().store.get().install?.lpa).toBe('LPA:1$a$b');
       cleanup();
-      forgetEsimPurchase();
+      signOut();
     }
   });
 
-  it.each(['failed', 'lost'] as const)('a late answer that is %s says the purchase is not confirmed', async (state) => {
+  it.each([
+    ['failed', 'esim.failed'],
+    ['lost', 'esim.noAnswer'],
+  ] as const)('a late answer that is %s is said as that, never as bought', async (state, word) => {
     for (const [, first] of orders) {
       const it = await buying();
       it.view.unmount();
       if (first) await it.answer(state);
       await it.open();
       if (!first) await it.answer(state);
-      expect(shown()).toContain(t('esim.late.unconfirmed', 'en'));
+      expect(shown()).toContain(t(word, 'en'));
       expect(shown()).not.toContain(t('esim.late.bought', 'en'));
       expect(it.router.current()).toBe('/club/esim');
       cleanup();
-      forgetEsimPurchase();
+      signOut();
     }
   });
 
@@ -261,7 +271,7 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
       await it.answer('fulfilled');
       const model = it.create();
       if (drop === 'buy') model.shown();
-      if (drop === 'signOut') forgetEsimPurchase();
+      if (drop === 'signOut') signOut();
       if (drop === 'installed') model.installed();
       if (drop === 'buy') {
         await model.loadPlans();
@@ -269,8 +279,8 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
         void model.buy();
         // Asked is not bought: what the member had stays until the new order is there.
         expect(it.create().store.get().order?.id).toBe('o1');
-        await it.answer('fulfilling');
-        expect(heldPurchases.get().orders.map((h) => h.order.state)).toEqual(['fulfilling']);
+        await it.answer('fulfilled');
+        expect(heldPurchases.get().orders.map((h) => h.order.state)).toEqual(['fulfilled']);
         cleanup();
         continue;
       }
@@ -282,7 +292,7 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
   it('an answer after a sign-out is not kept', async () => {
     const it = await buying();
     it.view.unmount();
-    forgetEsimPurchase();
+    signOut();
     await it.answer('fulfilled');
     await it.open();
     expect(shown()).not.toContain(t('esim.late.bought', 'en'));
@@ -297,6 +307,8 @@ describe('the install details, each screen with its own model as in the app (T-1
   /** A club that holds each purchase until the test answers it, by the order it was asked in (1, 2, ...). */
   function app(locale: Locale = 'en') {
     const waiting: ((state: State) => void)[] = [];
+    let clock = 0;
+    let keys = 0;
     const club = {
       listCatalogue: async () => ({ items: [plan, second] }),
       getCapabilities: async () => ({ features: {}, entitlements: {} }),
@@ -309,7 +321,7 @@ describe('the install details, each screen with its own model as in the app (T-1
         }),
     } as unknown as ClubApi;
     const router = memoryRouter('/club');
-    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(0), newKey: () => 'key-1' });
+    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(clock), newKey: () => `key-${++keys}` });
     const mount = async (View: typeof EsimPlansView) => {
       cleanup();
       render(
@@ -330,7 +342,13 @@ describe('the install details, each screen with its own model as in the app (T-1
     const buy = async (sku = plan.sku) => {
       await plans();
       await tap(`plan-${sku}`);
+      const asked = waiting.length;
       await tap('esim-buy');
+      // T-1962: with another plan unanswered the first press only shows that; the next one, once read, buys.
+      if (waiting.length === asked) {
+        clock += READ_MS;
+        await tap('esim-buy');
+      }
     };
     /** Leaves the screen that is showing for the club. */
     const leave = () => {
@@ -499,7 +517,8 @@ describe('the install details, each screen with its own model as in the app (T-1
     await it.answer(2, state);
     await it.plans();
     expect(shown()).toContain(t('esim.late.bought', 'en'));
-    expect(shown().includes(t('esim.late.unconfirmed', 'en'))).toBe(left);
+    expect(shown().includes(t('esim.failed', 'en'))).toBe(left && state === 'failed');
+    expect(shown().includes(t('esim.noAnswer', 'en'))).toBe(state === 'lost');
     await it.tap('esim-held-o1');
     await it.install();
     expect(lpa()).toBe(code(1));
@@ -524,7 +543,9 @@ describe('the install details, each screen with its own model as in the app (T-1
     expect(it.router.current()).toBe(left ? '/club' : '/club/esim');
     await it.plans();
     expect(screen.queryByTestId('esim-late')).toBeNull();
-    expect(shown().includes(t('esim.late.unconfirmed', 'en'))).toBe(left);
+    expect(shown().includes(t('esim.refunded', 'en'))).toBe(left && state === 'refunded');
+    expect(shown().includes(t('esim.failed', 'en'))).toBe(left && state === 'failed');
+    expect(shown().includes(t('esim.noAnswer', 'en'))).toBe(state === 'lost');
     await it.tap('esim-held-o1');
     await it.install();
     expect(lpa()).toBe(code(1));
@@ -610,5 +631,387 @@ describe('the install details, each screen with its own model as in the app (T-1
     await it.answer(1, 'fulfilled');
     await it.install();
     expect(lpa()).toBeUndefined();
+  });
+});
+
+// T-1962: one plan keeps one key until its answer is known, against a club that keeps keys.
+describe('an eSIM purchase with no answer (T-1962)', () => {
+  const second: CatalogueItem = { sku: 'esim-il-20gb-30d', kind: 'esim', title: 'Israel 20 GB / 30 days', price: { minor: '4000', currency: 'USD' } };
+  type How = 'ok' | 'lost' | 'hold' | 'refunded' | 'failed' | { throws: unknown };
+
+  function rig(locale: Locale = 'en') {
+    let at = 0;
+    let keys = 0;
+    let who = 'me';
+    const orders = new Map<string, AddonOrder>();
+    const sent: string[] = [];
+    const script: How[] = [];
+    const held: (() => void)[] = [];
+    const club = {
+      listCatalogue: async () => ({ items: [plan, second] }),
+      getCapabilities: async () => ({ features: {}, entitlements: {} }),
+      createAddonOrder: async ({ sku }: { sku: string }, key: string) => {
+        sent.push(key);
+        const how = script.shift() ?? 'ok';
+        if (typeof how === 'object') throw how.throws instanceof Promise ? await how.throws.catch((e: unknown) => e) : how.throws;
+        const state = how === 'refunded' || how === 'failed' ? how : 'fulfilled';
+        const order = orders.get(key) ?? ({ id: `o${orders.size + 1}`, sku, state, ...(state === 'fulfilled' ? { fulfilment: { iccid: '899', installUrl: 'LPA:1$a$b' } } : {}) } as AddonOrder);
+        orders.set(key, order);
+        if (how === 'lost') throw new TypeError('Network request failed');
+        if (how === 'hold') await new Promise<void>((r) => held.push(r));
+        return order;
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club');
+    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}`, member: () => who });
+    const open = async (sku?: string) => {
+      cleanup();
+      router.replace('/club/esim');
+      const model = create();
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={router}>
+            <EsimPlansView model={model} />
+          </RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      if (sku) await act(async () => void fireEvent.click(screen.getByTestId(`plan-${sku}`)));
+      return model;
+    };
+    const press = () => act(async () => void fireEvent.click(screen.getByTestId('esim-buy')));
+    return { open, press, router, orders, sent, script, held, read: () => void (at += READ_MS), back: () => void (at -= 100_000), as: (m: string) => void (who = m) };
+  }
+  const shown = () => document.body.textContent ?? '';
+  const said = (id: string) => screen.queryByTestId(id)?.textContent;
+  const apiError = (status: number, code: string) => new ApiError(status, { type: 'about:blank', title: code, status, code } as never);
+
+  it('a double tap buys once', async () => {
+    const t_ = rig();
+    const model = await t_.open(plan.sku);
+    await act(async () => void (await Promise.all([model.buy(), model.buy()])));
+    expect([t_.sent.length, t_.orders.size]).toEqual([1, 1]);
+  });
+
+  it.each([
+    ['a lost answer', 'lost' as How],
+    ['a 500', { throws: apiError(500, 'INTERNAL') } as How],
+    ['a timeout', { throws: Object.assign(new Error('timed out'), { name: 'AbortError' }) } as How],
+    ['an answer that cannot be read', { throws: new SyntaxError('Unexpected token <') } as How],
+  ])('%s: buying the plan again, also from a new screen, sends the same key and buys once', async (_n, how) => {
+    const t_ = rig();
+    t_.script.push(how);
+    await t_.open(plan.sku);
+    await t_.press();
+    expect([said('esim-unanswered'), shown().includes(t('common.error.generic', 'en'))]).toEqual([t('esim.noAnswer', 'en'), false]);
+    await t_.open(plan.sku);
+    await t_.press();
+    expect(t_.sent).toEqual(['key-1', 'key-1']);
+    expect([t_.orders.size, t_.router.current(), unansweredAsks.open('me', 'esim')]).toEqual([1, '/club/esim/install', false]);
+    // Back on the same checkout, another press is answered with that order, not a second one.
+    await t_.press();
+    expect([t_.sent[2], t_.orders.size]).toEqual(['key-1', 1]);
+  });
+
+  it.each(['en', 'he'] as const)('another plan is bought only after the line about the first was shown and read (%s)', async (locale) => {
+    const t_ = rig(locale);
+    t_.script.push('lost');
+    await t_.open(plan.sku);
+    await t_.press();
+    await t_.open(second.sku);
+    expect(said('esim-unanswered')).toBe(t('esim.noAnswer.other', locale));
+    await t_.press();
+    await t_.press();
+    expect(t_.sent).toHaveLength(1);
+    t_.read();
+    await t_.press();
+    expect(t_.sent).toHaveLength(2);
+    expect(t_.sent[1]).not.toBe(t_.sent[0]);
+  });
+
+  it('a clock moved back holds no press', async () => {
+    const t_ = rig();
+    t_.script.push('lost');
+    await t_.open(plan.sku);
+    await t_.press();
+    await t_.open(second.sku);
+    await t_.press();
+    t_.back();
+    await t_.press();
+    expect(t_.sent).toHaveLength(2);
+  });
+
+  it.each([
+    ['en', 'refunded'],
+    ['en', 'failed'],
+    ['he', 'refunded'],
+    ['he', 'failed'],
+  ] as const)('%s: a repeat that answers %s is told as that, not as bought; buying anew takes a read and a new key', async (locale, state) => {
+    const t_ = rig(locale);
+    t_.script.push({ throws: new TypeError('x') }, state);
+    await t_.open(plan.sku);
+    await t_.press();
+    await t_.press();
+    expect(t_.sent).toEqual(['key-1', 'key-1']);
+    expect(shown()).toContain(t(`esim.${state}`, locale));
+    expect(shown()).not.toContain(t('esim.late.bought', locale));
+    expect([t_.router.current(), said('esim-unanswered'), heldPurchases.get().orders, unansweredAsks.open('me', 'esim')]).toEqual(['/club/esim', undefined, [], false]);
+    await t_.press();
+    expect(t_.sent).toHaveLength(2);
+    t_.read();
+    await t_.press();
+    expect(t_.sent).toHaveLength(3);
+    expect(t_.sent[2]).not.toBe('key-1');
+  });
+
+  it('a conflict drops the key, sends the member to support, and the next purchase is a new key after a read', async () => {
+    const t_ = rig();
+    t_.script.push('lost', { throws: apiError(409, 'IDEMPOTENCY_CONFLICT') });
+    await t_.open(plan.sku);
+    await t_.press();
+    await t_.press();
+    expect([shown().includes(t('esim.unconfirmed', 'en')), unansweredAsks.open('me', 'esim')]).toEqual([true, false]);
+    await t_.press();
+    expect(t_.sent).toHaveLength(2);
+    t_.read();
+    await t_.press();
+    expect(t_.sent[2]).not.toBe('key-1');
+  });
+
+  it('a refusal ends a lone key and is said as before; after an unknown try the key stays', async () => {
+    const t_ = rig();
+    t_.script.push({ throws: apiError(422, 'INSUFFICIENT_FUNDS') });
+    await t_.open(plan.sku);
+    await t_.press();
+    expect([shown().includes(t('common.error.generic', 'en')), unansweredAsks.open('me', 'esim')]).toEqual([true, false]);
+    t_.script.push('lost', { throws: apiError(422, 'INSUFFICIENT_FUNDS') });
+    await t_.press();
+    await t_.press();
+    expect(unansweredAsks.open('me', 'esim')).toBe(true);
+  });
+
+  it('a lone refusal after the screen was left is said on return', async () => {
+    const t_ = rig();
+    let refuse!: () => void;
+    t_.script.push({ throws: new Promise((_, r) => (refuse = () => r(apiError(422, 'INSUFFICIENT_FUNDS')))) });
+    await t_.open(plan.sku);
+    await t_.press();
+    cleanup();
+    await act(async () => refuse());
+    await t_.open();
+    expect(said('esim-unconfirmed')).toContain(t('esim.failed', 'en'));
+  });
+
+  it('another member never gets the key, and a sign-out empties it', async () => {
+    const t_ = rig();
+    t_.script.push('lost', 'lost');
+    await t_.open(plan.sku);
+    await t_.press();
+    t_.as('them');
+    await t_.open(plan.sku);
+    expect(said('esim-unanswered')).toBeUndefined();
+    await t_.press();
+    expect(t_.sent[1]).not.toBe(t_.sent[0]);
+    signOut();
+    t_.as('me');
+    await t_.open(plan.sku);
+    expect(said('esim-unanswered')).toBeUndefined();
+  });
+
+  it('twenty plans without an answer: a 21st is not sent', async () => {
+    const t_ = rig();
+    for (let i = 1; i <= 20; i += 1) await unansweredAsks.send({ member: 'me', kind: 'esim', intent: [`sku-${i}`] }, () => `old-${i}`, async () => Promise.reject(new TypeError('x')), () => true).catch(() => undefined);
+    await t_.open(plan.sku);
+    await t_.press();
+    t_.read();
+    await t_.press();
+    expect([t_.sent.length, shown().includes(t('esim.full', 'en'))]).toEqual([0, true]);
+  });
+});
+
+// T-1962 review: what the screen promised still holds when the answer lands before the press.
+describe('an eSIM answer that lands between the line and the press (T-1962)', () => {
+  const second: CatalogueItem = { sku: 'esim-il-20gb-30d', kind: 'esim', title: 'Israel 20 GB / 30 days', price: { minor: '4000', currency: 'USD' } };
+  type How = 'ok' | 'lost' | 'hold' | 'hold-refunded' | 'hold-refused' | 'preparing';
+
+  function rig() {
+    let at = 0;
+    let keys = 0;
+    const orders = new Map<string, AddonOrder>();
+    const sent: string[] = [];
+    const script: How[] = [];
+    const held: (() => void)[] = [];
+    const club = {
+      listCatalogue: async () => ({ items: [plan, second] }),
+      getCapabilities: async () => ({ features: {}, entitlements: {} }),
+      createAddonOrder: async ({ sku }: { sku: string }, key: string) => {
+        sent.push(key);
+        const how = script.shift() ?? 'ok';
+        if (how.startsWith('hold')) await new Promise<void>((r) => held.push(r));
+        if (how === 'hold-refused') throw new ApiError(422, { type: 'about:blank', title: 'INSUFFICIENT_FUNDS', status: 422, code: 'INSUFFICIENT_FUNDS' } as never);
+        const state = how === 'hold-refunded' ? 'refunded' : how === 'preparing' ? 'fulfilling' : 'fulfilled';
+        const n = orders.size + 1;
+        const order = orders.get(key) ?? ({ id: `o${n}`, sku, state, ...(state === 'fulfilled' ? { fulfilment: { iccid: `89${n}`, installUrl: `LPA:1$a$${n}` } } : {}) } as AddonOrder);
+        orders.set(key, order);
+        if (how === 'lost') throw new TypeError('Network request failed');
+        return order;
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club');
+    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}` });
+    const open = async (sku?: string) => {
+      cleanup();
+      router.replace('/club/esim');
+      const model = create();
+      render(
+        <RouterProvider value={router}>
+          <EsimPlansView model={model} />
+        </RouterProvider>,
+      );
+      await act(async () => undefined);
+      if (sku) await act(async () => void fireEvent.click(screen.getByTestId(`plan-${sku}`)));
+      return model;
+    };
+    const press = () => act(async () => void fireEvent.click(screen.getByTestId('esim-buy')));
+    return { another: create, router, open, press, orders, sent, script, release: (i = 0) => act(async () => held[i]!()), read: () => void (at += READ_MS) };
+  }
+  const shown = () => document.body.textContent ?? '';
+  const heldIds = () => heldPurchases.get().orders.map((h) => h.order.id).sort();
+
+  it.each([
+    ['hold', 'esim.was.bought'],
+    ['hold-refunded', 'esim.refunded'],
+    ['hold-refused', 'esim.failed'],
+  ] as const)('the first call answers (%s) after the line was shown: that press buys nothing and says what became of it', async (how, word) => {
+    const r = rig();
+    r.script.push(how);
+    await r.open(plan.sku);
+    await r.press();
+    await r.open(plan.sku);
+    expect(screen.getByTestId('esim-unanswered')).toBeTruthy();
+    await r.release();
+    await r.press();
+    await r.press();
+    expect(r.sent).toHaveLength(1);
+    expect(shown()).toContain(t(word, 'en'));
+    r.read();
+    await r.press();
+    expect(r.sent).toHaveLength(2);
+  });
+
+  it('a repeat of one plan drops no other order', async () => {
+    const r = rig();
+    r.script.push('lost');
+    await r.open(plan.sku);
+    await r.press();
+    const b = await r.open(second.sku);
+    await r.press();
+    r.read();
+    await r.press();
+    act(() => b.shown());
+    expect(heldIds()).toEqual(['o2']);
+    await r.open(plan.sku);
+    await r.press();
+    expect(heldIds()).toEqual(['o1', 'o2']);
+  });
+
+  it('an order with no install details yet drops none that has them', async () => {
+    const r = rig();
+    const a = await r.open(plan.sku);
+    await r.press();
+    act(() => a.shown());
+    r.script.push('preparing');
+    await r.open(second.sku);
+    await r.press();
+    expect(heldIds()).toEqual(['o1', 'o2']);
+  });
+
+  it('the order whose steps the member opened is not dropped by the one on its way', async () => {
+    const r = rig();
+    const a = await r.open(plan.sku);
+    await r.press();
+    act(() => a.shown());
+    r.script.push('hold');
+    await r.open(second.sku);
+    await r.press();
+    const back = await r.open();
+    act(() => back.openOrder('o1'));
+    await r.release();
+    expect(heldIds()).toEqual(['o1', 'o2']);
+    expect(heldPurchases.get().open).toBe('o1');
+  });
+
+  it('a try answered in front of the member leaves no word of the one before it', async () => {
+    const r = rig();
+    r.script.push('hold', 'hold');
+    await r.open(plan.sku);
+    await r.press();
+    const b = await r.open(plan.sku);
+    await r.press();
+    await r.release(0);
+    await r.release(1);
+    expect(b.lateWords()).toEqual([]);
+  });
+
+  it('a screen under a newer one is not in front of the member: its answer moves nobody and is told by the newer', async () => {
+    const r = rig();
+    r.script.push('hold');
+    await r.open(plan.sku);
+    await r.press();
+    // A second screen is pushed over the first, which stays mounted.
+    const newer = r.another();
+    const leave = newer.attach();
+    await r.release();
+    expect(r.router.current()).toBe('/club/esim');
+    expect(newer.lateWords()).toMatchObject([{ word: 'esim.was.bought' }]);
+    leave();
+    expect(newer.lateWords()).toEqual([]);
+  });
+
+  it('a repeat that answers in front of the member opens its own order, also when the first call had landed and a newer order is held', async () => {
+    const r = rig();
+    r.script.push('hold', 'ok', 'hold');
+    await r.open(plan.sku);
+    await r.press();
+    await r.open(second.sku);
+    await r.press();
+    r.read();
+    await r.press();
+    await r.open(plan.sku);
+    await r.press();
+    await r.release(0);
+    await r.release(1);
+    expect(r.router.current()).toBe('/club/esim/install');
+    expect(r.sent).toHaveLength(3);
+    const install = r.another();
+    expect(install.store.get().install?.lpa).toBe([...r.orders.values()].find((o) => o.sku === plan.sku)!.fulfilment!.installUrl);
+    // "Installed" is about that order only.
+    install.installed();
+    expect(heldPurchases.get().orders.map((h) => h.sku)).toEqual([second.sku]);
+  });
+
+  it('an order the member has installed does not come back with a second answer', async () => {
+    const r = rig();
+    r.script.push('hold', 'ok');
+    await r.open(plan.sku);
+    await r.press();
+    await r.open(plan.sku);
+    await r.press();
+    r.another().installed();
+    await r.release(0);
+    expect(heldIds()).toEqual([]);
+    forgetEsimPurchase();
+  });
+
+  it('two tries of one key that both answer are one order', async () => {
+    const r = rig();
+    r.script.push('hold', 'hold');
+    await r.open(plan.sku);
+    await r.press();
+    await r.open(plan.sku);
+    await r.press();
+    await r.release(0);
+    await r.release(1);
+    expect(heldIds()).toEqual(['o1']);
   });
 });
