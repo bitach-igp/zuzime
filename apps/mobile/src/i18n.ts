@@ -1097,6 +1097,13 @@ const en = {
   'tx.declined.AGENT_NOT_ALLOWED': 'An assistant tried to pay and is not allowed to.',
   'tx.declined.other': 'The purchase was declined ({code}).',
   'tx.details': 'Details from the merchant',
+  'tx.member.out': 'Payment to a Zuz member',
+  'tx.member.in': 'Payment from a Zuz member',
+  'tx.note': 'Note',
+  'tx.hold.confirm': 'Cancel this payment? The money goes back to your purse.',
+  'tx.hold.gone': 'This payment has already gone through, so it was not cancelled.',
+  'tx.hold.failed': "We couldn't confirm that the payment was cancelled. Try again.",
+  'tx.hold.stale': 'What you see here may be out of date.',
   'tx.help': 'Something wrong? Contact support',
   'intent.title': 'What do you want to do today?',
   'intent.subtitle': 'Choose where to start. You can do any of these later from Home.',
@@ -2522,6 +2529,20 @@ const he: Record<CopyKey, string> = {
   'tx.declined.AGENT_NOT_ALLOWED': 'עוזר ניסה לשלם ואינו מורשה.',
   'tx.declined.other': 'הרכישה נדחתה ({code}).',
   'tx.details': 'פרטים מהעסק',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.member.out': 'תשלום לחבר בזוז',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.member.in': 'תשלום מחבר בזוז',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.note': 'הערה',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.hold.confirm': 'לבטל את התשלום? הכסף יחזור לארנק.',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.hold.gone': 'התשלום כבר עבר, ולכן הוא לא בוטל.',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.hold.failed': 'לא הצלחנו לוודא שהתשלום בוטל. נסו שוב.',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.hold.stale': 'ייתכן שהפרטים כאן אינם מעודכנים.',
   'tx.help': 'משהו לא בסדר? פנו לתמיכה',
   'intent.title': 'מה תרצו לעשות היום?',
   'intent.subtitle': 'בחרו מאיפה להתחיל. את כל אלה אפשר לעשות גם בהמשך, מדף הבית.',
