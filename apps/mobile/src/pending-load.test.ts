@@ -51,12 +51,23 @@ describe('TST-WAL-002 the pending load record (T-1769)', () => {
     ['no key', JSON.stringify({ ...RECORD, key: undefined })],
     ['a numeric amount', JSON.stringify(RECORD).replace('"10000"', '10000')],
     ['an unknown method', JSON.stringify({ ...RECORD, body: { ...RECORD.body, method: 'cash' } })],
+    ['a numeric institution', JSON.stringify({ ...RECORD, body: { ...RECORD.body, enrolmentId: 7 } })],
+    ['an empty institution', JSON.stringify({ ...RECORD, body: { ...RECORD.body, enrolmentId: '' } })],
     ['no body', JSON.stringify({ partyId: 'p1', key: 'key-0001' })],
   ])('%s reads nothing and is deleted', (_name, raw) => {
     const phone = fakeSecure();
     phone.items.set(PENDING_LOAD_KEY, raw);
     expect(launch(phone.store).read('p1')).toBeUndefined();
     expect(phone.items.get(PENDING_LOAD_KEY)).not.toBe(raw);
+  });
+
+  it('keeps the institution a payment goes to across a launch, and no such field for a payment that names none (T-1781)', () => {
+    const phone = fakeSecure();
+    const named: PendingLoad = { ...RECORD, body: { ...RECORD.body, enrolmentId: 'enrolment-1' } };
+    launch(phone.store).write('p1', named);
+    expect(launch(phone.store).read('p1')).toEqual(named);
+    launch(phone.store).write('p1', RECORD);
+    expect('enrolmentId' in launch(phone.store).read('p1')!.body).toBe(false);
   });
 
   it('holds no page address', () => {

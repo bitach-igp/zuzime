@@ -3,7 +3,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
-import type { FundApi, FundMember, FxQuote, Load } from '../../src/api.ts';
+import type { FundApi, FundMember, FxQuote, Load, MyPerDiem } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createPendingLoadStore, type PendingLoad, type PendingLoadStore } from '../../src/pending-load.ts';
@@ -12,6 +12,11 @@ import { createAddMoneyModel, HOSTED_DETAILS, REQUEST_TIMEOUT_MS, RETURN_GAP_MS,
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const SELF = '0190a0a0-0000-7000-8000-000000000001';
+
+const enrolled = (enrolmentId: string, institutionName: string): MyPerDiem => ({ enrolmentId, institutionId: `inst-${enrolmentId}`, institutionName, hasCard: false });
+const A = enrolled('0190a0a0-0000-7000-8000-0000000000a1', 'North Seminary');
+const B = enrolled('0190a0a0-0000-7000-8000-0000000000b1', 'ישיבת הדרום (Beit Shemesh)');
+const TWO = [A, B] as const;
 
 class Problem extends Error {
   readonly code: string;
@@ -25,12 +30,14 @@ class Problem extends Error {
 
 const quoteFor = (fromMinor: string, totalMinor: string, expiresInS = 30): FxQuote => ({ quoteId: 'q1', from: { minor: fromMinor, currency: 'USD' }, total: { minor: totalMinor, currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + expiresInS * 1000).toISOString() });
 
-function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void } = {}) {
+function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void; lists?: (readonly MyPerDiem[] | Error | Promise<unknown>)[] } = {}) {
   const loads: { input: Parameters<FundApi['createLoad']>[0]; key: string }[] = [];
   const quotes: unknown[] = [];
   const sheets: string[] = [];
   const opener = opts.opener ?? recordingOpener();
   const queue = [...(opts.loads ?? [])];
+  const lists = [...(opts.lists ?? [])];
+  const reads = { lists: 0 };
   const quoteQueue = [...(opts.quotes ?? [])];
   let n = 0;
   const fund: FundApi = {
@@ -52,6 +59,14 @@ function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & 
   };
   const model = createAddMoneyModel({
     fund,
+    perDiem: {
+      async list() {
+        reads.lists += 1;
+        const next = await (lists.shift() ?? TWO);
+        if (next instanceof Error) throw next;
+        return { items: next as readonly MyPerDiem[] };
+      },
+    },
     fx: {
       async quote(input) {
         quotes.push(input);
@@ -69,7 +84,7 @@ function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & 
     ...(opts.partyId ? { partyId: opts.partyId } : {}),
     ...(opts.onActive ? { onActive: opts.onActive } : {}),
   });
-  return { model, loads, quotes, sheets, opener };
+  return { model, loads, quotes, sheets, opener, reads };
 }
 
 describe('P07 add money (T-0524)', () => {
@@ -376,9 +391,9 @@ describe('payment page (T-1451)', () => {
     expect(none.model.store.get().error).toEqual({ key: 'common.error.generic' });
   });
 
-  it('A9 the copy says payment page, nineteen keys, no top-up or wallet', () => {
+  it('A9 the copy says payment page, twenty-three keys, no top-up or wallet', () => {
     const keys = Object.keys(COPY.en).filter((k) => k.startsWith('fund.hosted.') || k === 'fund.method.hosted');
-    expect(keys).toHaveLength(19);
+    expect(keys).toHaveLength(23);
     for (const k of keys) {
       expect(COPY.en[k as keyof typeof COPY.en]).not.toMatch(/top[- ]?up|wallet/i);
     }
@@ -399,7 +414,8 @@ describe('payment page (T-1451)', () => {
     const chk = await hosted({ loads: [pageLoad(), refuse(422, 'VALIDATION_FAILED', ENROL, { enrolmentRequired: true })] });
     await chk.model.confirm();
     await chk.model.checkPending();
-    expect(chk.model.store.get()).toMatchObject({ error: { key: 'fund.hosted.enrolment' }, pending: { url: PAGE }, attemptKey: 'key-1' });
+    expect(chk.model.store.get()).toMatchObject({ error: { key: 'fund.hosted.enrolment.support' }, pending: { url: PAGE }, attemptKey: 'key-1' });
+    expect([chk.model.store.get().institutions, chk.reads.lists]).toEqual([undefined, 0]);
 
     const cases: [Error, string][] = [
       [refuse(422, 'VALIDATION_FAILED', undefined, { enrolmentRequired: true }), 'fund.hosted.enrolment'],
@@ -416,6 +432,7 @@ describe('payment page (T-1451)', () => {
       await x.model.confirm();
       expect(x.model.store.get().error).toEqual({ key });
       expect(x.model.store.get().attemptKey).toBe('key-1');
+      expect(x.reads.lists).toBe(key === 'fund.hosted.enrolment' ? 1 : 0);
     }
     const card = setup({ loads: [refuse(422, 'VALIDATION_FAILED', ENROL, { enrolmentRequired: true })] });
     await card.model.load();
@@ -425,14 +442,18 @@ describe('payment page (T-1451)', () => {
   });
 
   it('E2 the enrolment copy, English and Hebrew', () => {
-    expect(COPY.en['fund.hosted.enrolment']).toBe('You are enrolled at more than one institution, so we cannot tell which one this payment is for. Contact support and we will help.');
-    expect(COPY.he['fund.hosted.enrolment']).toBe('אתם רשומים ביותר ממוסד אחד, ולכן אנחנו לא יודעים לאיזה מוסד מיועד התשלום. פנו לתמיכה ונעזור.');
-    expect(COPY.en['fund.hosted.enrolment']).not.toMatch(/top[- ]?up|wallet|soon|choose/i);
+    expect(COPY.en['fund.hosted.enrolment']).toBe('Choose the institution this payment is for.');
+    expect(COPY.he['fund.hosted.enrolment']).toBe('בחרו לאיזה מוסד מיועד התשלום.');
+    expect(COPY.en['fund.hosted.enrolment.support']).toBe('You are enrolled at more than one institution, so we cannot tell which one this payment is for. Contact support and we will help.');
+    expect(COPY.he['fund.hosted.enrolment.support']).toBe('אתם רשומים ביותר ממוסד אחד, ולכן אנחנו לא יודעים לאיזה מוסד מיועד התשלום. פנו לתמיכה ונעזור.');
+    expect(COPY.en['fund.hosted.enrolment.gone']).toBe('You cannot pay into that institution right now. Choose again.');
+    expect(COPY.he['fund.hosted.enrolment.gone']).toBe('לא ניתן כרגע לשלם למוסד שבחרתם. בחרו שוב.');
   });
 
   it('E3 the server still sends the flag on a VALIDATION_FAILED throw', () => {
     const src = readFileSync(new URL('../../../api/src/wallet/load-payer.ts', import.meta.url), 'utf8');
     expect(src).toMatch(/DomainError\('VALIDATION_FAILED',[^)]*\{ enrolmentRequired: true \}\)/);
+    expect(src).toMatch(/DomainError\('VALIDATION_FAILED',[^)]*\{ field: 'enrolmentId' \}\)/);
   });
 
   it('A10 only https is opened', async () => {
@@ -452,8 +473,8 @@ describe('payment page (T-1451)', () => {
   });
 
   it('A11 the matched strings are pinned against the server source', () => {
-    const src = ['loads.ts', 'load-pricing.ts', 'load-accounts.ts'].map((f) => readFileSync(new URL(`../../../api/src/wallet/${f}`, import.meta.url), 'utf8')).join('\n');
-    for (const d of [HOSTED_DETAILS.address, ...HOSTED_DETAILS.off, HOSTED_DETAILS.accountPrefix, HOSTED_DETAILS.pageUnusable]) expect(src).toContain(d);
+    const src = ['loads.ts', 'load-pricing.ts', 'load-accounts.ts', 'load-payer.ts'].map((f) => readFileSync(new URL(`../../../api/src/wallet/${f}`, import.meta.url), 'utf8')).join('\n');
+    for (const d of [HOSTED_DETAILS.address, ...HOSTED_DETAILS.off, HOSTED_DETAILS.accountPrefix, HOSTED_DETAILS.pageUnusable, HOSTED_DETAILS.enrolment, HOSTED_DETAILS.institution]) expect(src).toContain(d);
     expect(src).toContain('detailsRequired: true');
     expect(src).toContain("field: 'consent'");
   });
@@ -1469,5 +1490,279 @@ describe('a load on its way for the first time holds the way back; a read or a c
     t.model.setAmount('100');
     await t.model.confirm();
     expect([t.model.store.get().sending, t.model.store.get().busy]).toEqual([false, false]);
+  });
+});
+
+describe('TST-WAL-002 choose the institution (T-1781)', () => {
+  const which = () => refuse(422, 'VALIDATION_FAILED', 'Choose the institution to pay into', { enrolmentRequired: true });
+  const notUsable = () => refuse(422, 'VALIDATION_FAILED', HOSTED_DETAILS.enrolment, { field: 'enrolmentId' });
+  const lost = () => new TypeError('Failed to fetch');
+  const done: Load = { id: 'l1', amount: AMOUNT, state: 'settled' };
+  const BOTH: FundMember[] = [{ partyId: SELF, self: true }, { partyId: OTHER, self: false }];
+  const flush = async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  };
+  /** A member whose first Confirm has been answered with the question. */
+  async function asked(opts: Parameters<typeof setup>[0] = {}) {
+    const t = await hosted({ ...opts, loads: [which(), ...(opts.loads ?? [])] });
+    await t.model.confirm();
+    await flush();
+    return { ...t, s: () => t.model.store.get() };
+  }
+  const names = (t: { model: AddMoneyModel }) => t.model.store.get().institutions?.items.map((i) => i.name);
+  const posted = (t: Awaited<ReturnType<typeof setup>>) => t.loads.map((l) => [l.key, l.input.enrolmentId]);
+
+  it('the refusal shows both names, chooses neither and keeps the amount and the consent', async () => {
+    const t = await asked();
+    expect(names(t)).toEqual([A.institutionName, B.institutionName]);
+    expect(t.s()).toMatchObject({ enrolmentId: undefined, amountText: '100', consent: true, busy: false, held: undefined, error: { key: 'fund.hosted.enrolment' } });
+  });
+
+  it('Confirm sends nothing until one is picked; the next request has its id and a new key', async () => {
+    const t = await asked({ loads: [pageLoad()] });
+    await t.model.confirm();
+    expect(t.loads).toHaveLength(1);
+    t.model.chooseInstitution(B.enrolmentId);
+    expect(t.s()).toMatchObject({ enrolmentId: B.enrolmentId, consent: true, amountText: '100', error: undefined });
+    await t.model.confirm();
+    expect(t.loads).toEqual([{ input: HOSTED_BODY, key: 'key-1' }, { input: { ...HOSTED_BODY, enrolmentId: B.enrolmentId }, key: 'key-2' }]);
+  });
+
+  it('another pick is another request under another key; the same pick again keeps the key', async () => {
+    const t = await asked({ loads: [refuse(429, 'RATE_LIMITED'), refuse(429, 'RATE_LIMITED'), pageLoad()] });
+    for (const id of [A.enrolmentId, A.enrolmentId, B.enrolmentId]) {
+      t.model.chooseInstitution(id);
+      await t.model.confirm();
+    }
+    expect(posted(t)).toEqual([['key-1', undefined], ['key-2', A.enrolmentId], ['key-2', A.enrolmentId], ['key-3', B.enrolmentId]]);
+  });
+
+  it('only an institution that is shown can be picked', async () => {
+    const t = await asked();
+    t.model.chooseInstitution('0190a0a0-0000-7000-8000-0000000000ff');
+    expect(t.s().enrolmentId).toBeUndefined();
+    const before = await hosted();
+    before.model.chooseInstitution(A.enrolmentId);
+    expect(before.model.store.get().enrolmentId).toBeUndefined();
+  });
+
+  it('a payment that is out or pending keeps its institution: a pick then changes nothing', async () => {
+    let press = (): void => undefined;
+    let posts = 0;
+    const t = await asked({ loads: [pageLoad(), pageLoad()], onPost: () => (++posts === 2 ? press() : undefined) });
+    press = () => t.model.chooseInstitution(B.enrolmentId);
+    t.model.chooseInstitution(A.enrolmentId);
+    await t.model.confirm();
+    press();
+    expect(t.s()).toMatchObject({ enrolmentId: A.enrolmentId, attemptKey: 'key-2', pending: { url: PAGE } });
+    await t.model.checkPending();
+    expect(posted(t)).toEqual([['key-1', undefined], ['key-2', A.enrolmentId], ['key-2', A.enrolmentId]]);
+  });
+
+  it('the choice is kept through a new amount and another method, and goes only with the payment page', async () => {
+    const t = await asked({ loads: [done, pageLoad()] });
+    t.model.chooseInstitution(A.enrolmentId);
+    t.model.setAmount('70');
+    t.model.setMethod('card');
+    await t.model.confirm();
+    expect('enrolmentId' in t.loads[1]!.input).toBe(false);
+    t.model.startOver();
+    t.model.setMethod('hosted');
+    t.model.setAmount('80');
+    t.model.setConsent(true);
+    expect(t.s().enrolmentId).toBe(A.enrolmentId);
+    await t.model.confirm();
+    expect(t.loads[2]!.input).toMatchObject({ method: 'hosted', enrolmentId: A.enrolmentId });
+  });
+
+  it('changing the member drops the choice and an answer of the list that is still out; pressing the same member does not', async () => {
+    const t = await asked({ members: BOTH });
+    t.model.chooseInstitution(A.enrolmentId);
+    t.model.setMember(SELF);
+    expect(t.s().enrolmentId).toBe(A.enrolmentId);
+    t.model.setMember(OTHER);
+    expect([t.s().enrolmentId, t.s().institutions]).toEqual([undefined, undefined]);
+    let answer!: (v: unknown) => void;
+    const slow = await asked({ members: BOTH, lists: [new Promise((r) => (answer = r))] });
+    expect(slow.s().institutions?.status).toBe('loading');
+    slow.model.setMember(OTHER);
+    answer(TWO);
+    await flush();
+    expect(slow.s().institutions).toBeUndefined();
+  });
+
+  it('a member changed while the request was out is asked nothing about the one before', async () => {
+    let press = (): void => undefined;
+    const t = await hosted({ members: BOTH, loads: [which()], onPost: () => press() });
+    press = () => t.model.setMember(OTHER);
+    await t.model.confirm();
+    await flush();
+    expect(t.model.store.get()).toMatchObject({ memberPartyId: OTHER, institutions: undefined, error: undefined, busy: false });
+    expect(t.reads.lists).toBe(0);
+  });
+
+  it.each([['lost', lost()], ['unavailable', refuse(503, 'PROVIDER_UNAVAILABLE')]])('a list that fails (%s) offers Retry, sends nothing meanwhile, and Retry reads it again', async (_name, error) => {
+    const t = await asked({ lists: [error, TWO] });
+    expect(t.s().institutions).toMatchObject({ status: 'failed', items: [] });
+    await t.model.confirm();
+    expect(t.loads).toHaveLength(1);
+    await t.model.retryInstitutions();
+    expect(names(t)).toEqual([A.institutionName, B.institutionName]);
+    await t.model.retryInstitutions();
+    expect(t.reads.lists).toBe(2);
+  });
+
+  it('a list that never answers is a failed one after the bound', async () => {
+    vi.useFakeTimers();
+    try {
+      const t = await asked({ lists: [new Promise(() => undefined)] });
+      expect(t.s()).toMatchObject({ busy: false, institutions: { status: 'loading' } });
+      await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+      expect(t.s().institutions?.status).toBe('failed');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([['one', [A]], ['none', []], ['a list that is off', refuse(404, 'FEATURE_OFF')]] as const)('with %s to choose from it shows the support line and sends nothing', async (_name, list) => {
+    const t = await asked({ lists: [list as readonly MyPerDiem[] | Error] });
+    expect(t.s()).toMatchObject({ institutions: { status: 'support', items: [], line: 'fund.hosted.enrolment.support' }, error: undefined });
+    t.model.setAmount('60');
+    t.model.setConsent(true);
+    await t.model.confirm();
+    expect(t.loads).toHaveLength(1);
+  });
+
+  it.each([
+    ['an enrolment that is no longer usable', notUsable],
+    ['the field alone', () => refuse(422, 'VALIDATION_FAILED', 'Some other text', { field: 'enrolmentId' })],
+    ['an institution that takes no payment', () => refuse(404, 'FEATURE_OFF', HOSTED_DETAILS.institution)],
+  ])('%s clears the choice, reads the list again and asks again', async (_name, refusal) => {
+    const C = enrolled('0190a0a0-0000-7000-8000-0000000000c1', 'West College');
+    const t = await asked({ loads: [refusal(), pageLoad()], lists: [TWO, [B, C]] });
+    t.model.chooseInstitution(A.enrolmentId);
+    await t.model.confirm();
+    await flush();
+    expect(names(t)).toEqual([B.institutionName, 'West College']);
+    expect(t.s()).toMatchObject({ enrolmentId: undefined, held: undefined, amountText: '100', consent: true, error: { key: 'fund.hosted.enrolment.gone' } });
+    await t.model.confirm();
+    expect(t.loads).toHaveLength(2);
+    t.model.chooseInstitution(C.enrolmentId);
+    await t.model.confirm();
+    expect(posted(t)).toEqual([['key-1', undefined], ['key-2', A.enrolmentId], ['key-3', C.enrolmentId]]);
+  });
+
+  it('when one is left after a refusal it is shown and still not chosen for the member', async () => {
+    const t = await asked({ loads: [notUsable(), pageLoad()], lists: [TWO, [B]] });
+    t.model.chooseInstitution(A.enrolmentId);
+    await t.model.confirm();
+    await flush();
+    expect([names(t), t.s().enrolmentId]).toEqual([[B.institutionName], undefined]);
+    await t.model.confirm();
+    expect(t.loads).toHaveLength(2);
+  });
+
+  it('when none is left after a refusal the line sends the member to support', async () => {
+    const t = await asked({ loads: [notUsable()], lists: [TWO, lost(), []] });
+    t.model.chooseInstitution(A.enrolmentId);
+    await t.model.confirm();
+    await flush();
+    expect(t.s()).toMatchObject({ institutions: { status: 'failed' }, enrolmentId: undefined });
+    await t.model.retryInstitutions();
+    expect(t.s()).toMatchObject({ institutions: { status: 'support', line: 'fund.hosted.account' }, error: undefined });
+    await t.model.confirm();
+    expect(t.loads).toHaveLength(2);
+  });
+
+  it('a member with one enrolment sees no choice: nothing is read, no id is sent, and an institution that takes no payment reads as before', async () => {
+    const t = await hosted({ loads: [pageLoad()] });
+    await t.model.confirm();
+    expect([posted(t), t.reads.lists, t.model.store.get().institutions]).toEqual([[['key-1', undefined]], 0, undefined]);
+    const off = await hosted({ loads: [refuse(404, 'FEATURE_OFF', HOSTED_DETAILS.institution)] });
+    await off.model.confirm();
+    expect([off.model.store.get().error, off.reads.lists]).toEqual([{ key: 'fund.off' }, 0]);
+  });
+
+  describe('the kept request', () => {
+    /** A phone's store, kept across launches. */
+    const phone = () => {
+      const items = new Map<string, string>();
+      return { WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v), deleteItemAsync: async (k: string) => void items.delete(k) };
+    };
+    /** A payment into the first institution whose answer was `answer`; then the app after a restart, answered with `next`. */
+    async function restarted(answer: Load | Error, next: (Load | Error)[], opts: Parameters<typeof setup>[0] = {}) {
+      const secure = phone();
+      const launch = () => {
+        const pending = createPendingLoadStore();
+        pending.bind(secure);
+        return pending;
+      };
+      const t = await asked({ pending: launch(), partyId: () => SELF, loads: [answer] });
+      t.model.chooseInstitution(A.enrolmentId);
+      await t.model.confirm();
+      const pending = launch();
+      const again = setup({ ach: true, pending, partyId: () => SELF, loads: next, ...opts });
+      await again.model.load();
+      await flush();
+      return { ...again, pending, first: t.loads.at(-1)! };
+    }
+
+    it.each([['a payment page', pageLoad()], ['a lost answer', lost()]])('after %s a restart posts the same id under the same key', async (_name, answer) => {
+      const t = await restarted(answer, [pageLoad()]);
+      expect(t.first).toEqual({ input: { ...HOSTED_BODY, enrolmentId: A.enrolmentId }, key: 'key-2' });
+      expect(t.loads).toEqual([t.first]);
+      expect(t.model.store.get()).toMatchObject({ pending: { url: PAGE }, attemptKey: 'key-2' });
+    });
+
+    it('a repeat of a request with no answer yet that names an enrolment no longer usable is let go, and the member is asked', async () => {
+      const t = await restarted(lost(), [notUsable(), pageLoad()], { lists: [[B]] });
+      expect(t.pending.read(SELF)).toBeUndefined();
+      expect(t.model.store.get()).toMatchObject({ held: undefined, attemptKey: undefined, enrolmentId: undefined, error: { key: 'fund.hosted.enrolment.gone' } });
+      expect(names(t)).toEqual([B.institutionName]);
+    });
+
+    it('the same field with other words may hide a load that was made, so the request is kept as it is', async () => {
+      const t = await restarted(lost(), [refuse(422, 'VALIDATION_FAILED', 'Some other text', { field: 'enrolmentId' }), pageLoad()]);
+      expect(t.model.store.get()).toMatchObject({ held: { restored: true }, attemptKey: 'key-2', error: { key: 'fund.hosted.account' }, institutions: undefined });
+      await t.model.checkPending();
+      expect(t.loads).toEqual([t.first, t.first]);
+    });
+
+    it.each([['a conflict', refuse(409, 'IDEMPOTENCY_CONFLICT')], ['an unusable enrolment', notUsable()]])('%s on a payment with a page keeps the pending payment, its id and its key', async (_name, refusal) => {
+      const t = await asked({ loads: [pageLoad(), refusal, pageLoad()] });
+      t.model.chooseInstitution(A.enrolmentId);
+      await t.model.confirm();
+      await t.model.checkPending();
+      expect(t.s()).toMatchObject({ pending: { url: PAGE }, held: { restored: false }, attemptKey: 'key-2', enrolmentId: A.enrolmentId });
+      expect(t.reads.lists).toBe(1);
+      await t.model.checkPending();
+      expect(posted(t).slice(1)).toEqual([['key-2', A.enrolmentId], ['key-2', A.enrolmentId], ['key-2', A.enrolmentId]]);
+    });
+
+    it('a question that comes after the bound is asked as well', async () => {
+      vi.useFakeTimers();
+      try {
+        let refuseLate!: (e: Error) => void;
+        const out = new Promise<never>((_ok, no) => (refuseLate = no));
+        const t = await hosted({ onPost: () => out });
+        void t.model.confirm();
+        await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+        refuseLate(which());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(names(t)).toEqual([A.institutionName, B.institutionName]);
+        expect(t.model.store.get()).toMatchObject({ held: undefined, error: { key: 'fund.hosted.enrolment' } });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('another screen\'s payment for another member takes the choice away with the member', async () => {
+      const pending = createPendingLoadStore();
+      const t = await asked({ members: BOTH, pending, partyId: () => SELF, loads: [refuse(422, 'LIMIT_EXCEEDED')] });
+      t.model.chooseInstitution(A.enrolmentId);
+      pending.write(SELF, { partyId: SELF, key: 'key-other', body: { memberPartyId: OTHER, amount: AMOUNT, method: 'card', purseCurrency: 'USD' } });
+      await t.model.confirm();
+      expect(t.s()).toMatchObject({ memberPartyId: OTHER, enrolmentId: undefined, institutions: undefined, attemptKey: 'key-other' });
+    });
   });
 });
