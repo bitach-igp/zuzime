@@ -189,3 +189,29 @@ GET /admin/cases added the new `us_funding_failed` enum value to the `items/item
 GET /admin/cases/{id} added the new `us_funding_failed` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/assign added the new `us_funding_failed` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/decisions added the new `us_funding_failed` enum value to the `kind` response property for the response status `200`
+
+# T-1766 (REQ-ADM-005): the payout, FX rate, platform fee, sub-account quota, membership and Apple sign-in cases join the ops queue, so OpsCaseKind gains `payout_stranded`, `fx_rate_deviation`, `platform_fee_charge_unconfirmed`, `subaccount_quota_full`, `membership_orphan_subscription`, `apple_revoke_failed`. OpsCase is read only by the admin console
+GET /admin/cases added the new `payout_stranded` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `payout_stranded` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `payout_stranded` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `payout_stranded` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `fx_rate_deviation` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `fx_rate_deviation` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `fx_rate_deviation` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `fx_rate_deviation` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `platform_fee_charge_unconfirmed` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `platform_fee_charge_unconfirmed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `platform_fee_charge_unconfirmed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `platform_fee_charge_unconfirmed` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `subaccount_quota_full` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `subaccount_quota_full` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `subaccount_quota_full` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `subaccount_quota_full` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `membership_orphan_subscription` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `membership_orphan_subscription` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `membership_orphan_subscription` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `membership_orphan_subscription` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `apple_revoke_failed` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `apple_revoke_failed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `apple_revoke_failed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `apple_revoke_failed` enum value to the `kind` response property for the response status `200`

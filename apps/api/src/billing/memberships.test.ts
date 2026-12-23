@@ -3,7 +3,7 @@
 // the plan and term are checked before the billing vendor hears of it; and a member's existing membership is not displaced.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { SIM_OTP_CODE, SimPasskeyDevice, type BillingPort } from '@zuz/ports';
+import { BillingError, SIM_OTP_CODE, SimPasskeyDevice, type BillingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -189,6 +189,23 @@ const lostKeys = {
 const endLost = (key: string, memberParty: string) => (app.services.memberships as unknown as { endLostSubscription(k: string, m: string, s: string, n: Date): Promise<void> }).endLostSubscription(key, memberParty, `sub_${uuidv7(NOW)}`, NOW);
 
 describe('the lost-race key (T-0770)', () => {
+  it('T-1766: the orphan case payload holds the error code, else UNKNOWN, and not the message text of the thrown error', async () => {
+    const thrown: Array<[Error, string]> = [
+      [new BillingError('PROVIDER_UNAVAILABLE', 'The card of Noa Example was not reached'), 'PROVIDER_UNAVAILABLE'],
+      [new Error('vendor down'), 'UNKNOWN'],
+      [Object.assign(new Error('refused'), { code: 'The card of Noa Example was refused' }), 'UNKNOWN'],
+    ];
+    for (const [error, reason] of thrown) {
+      const cancel = vi.spyOn(billing, 'cancel').mockRejectedValueOnce(error);
+      const memberPartyId = people['gil']!.partyId;
+      const subscriptionId = `sub_${uuidv7(NOW)}`;
+      await (app.services.memberships as unknown as { endLostSubscription(k: string, m: string, s: string, n: Date): Promise<void> }).endLostSubscription(`lost-code-${uuidv7(NOW)}`, memberPartyId, subscriptionId, NOW);
+      const opened = (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where dedupe_key = $1`, [`membership-orphan:${subscriptionId}`])).rows;
+      expect(opened, reason).toEqual([{ payload: { memberPartyId, subscriptionId, reason } }]);
+      cancel.mockRestore();
+    }
+  });
+
   it('a key is remembered once however many lost races name it: the first writer wins and the second is quiet', async () => {
     const cancel = vi.spyOn(billing, 'cancel').mockResolvedValue(undefined as never);
     const key = `lost-twice-${uuidv7(NOW)}`;
