@@ -9,9 +9,10 @@ import { randomBytes } from 'node:crypto';
 import { sha256Url } from '../crypto/hash.ts';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import type { KycTier, NotifyPort } from '@zuz/ports';
-import { isPgError, PG, type Database } from '../db.ts';
+import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
 import { contactLanguage } from '../notify/language.ts';
+import { enqueue } from '../transfers/outbox.ts';
 import type { WebLinks } from '../web-links.ts';
 
 const INVITE_TTL_MS = 30 * 86_400_000;
@@ -135,16 +136,30 @@ export class InviteService {
   /**
    * A KYC approval landed for the party (the kyc webhook): every roster row they accepted becomes active.
    * Idempotent, so a replayed decision changes nothing. Returns how many rows moved.
+   * The rows are locked in id order, so two decisions for one party at once take them in the same order.
    */
   async onIdentityApproved(partyId: string, now: Date): Promise<number> {
-    const r = await this.db.query(`update org.member set status = 'active', updated_at = $2 where member_party_id = $1 and status = 'verified'`, [partyId, now]);
-    return r.rowCount ?? 0;
+    return this.db.transaction(async (tx) => {
+      const rows = await tx.query<{ id: string }>(`select id from org.member where member_party_id = $1 and status = 'verified' order by id for no key update`, [partyId]);
+      let moved = 0;
+      for (const m of rows.rows) if (await this.activate(tx, m.id, now)) moved += 1;
+      return moved;
+    });
+  }
+
+  /** One roster row verified → active, with its `member.onboarded` (T-1818) in the same transaction. False when the row was not verified: nothing is written. */
+  private async activate(tx: SqlClient, memberId: string, now: Date): Promise<boolean> {
+    const r = await tx.query<{ institution_id: string }>(`update org.member set status = 'active', updated_at = $2 where id = $1 and status = 'verified' returning institution_id`, [memberId, now]);
+    const row = r.rows[0];
+    if (!row) return false;
+    await enqueue(tx, 'member', memberId, 'member.onboarded', { institutionId: row.institution_id, memberId, status: 'active' });
+    return true;
   }
 
   /** Verified → active when the member's identity already passed; otherwise it waits for the approval. */
   private async promote(memberId: string, partyId: string, now: Date): Promise<InviteAcceptance> {
     if (await this.identity.isApproved(partyId, ACTIVE_TIER)) {
-      await this.db.query(`update org.member set status = 'active', updated_at = $2 where id = $1 and status = 'verified'`, [memberId, now]);
+      await this.db.transaction((tx) => this.activate(tx, memberId, now));
     }
     const r = await this.db.query<{ status: 'verified' | 'active' }>('select status from org.member where id = $1', [memberId]);
     return { memberId, status: r.rows[0]!.status };
