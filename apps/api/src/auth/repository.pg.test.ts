@@ -328,6 +328,8 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
       const validator = new McpTokenValidator(app, { key: key.publicKey, issuer }, resource);
       /** Whether a pair still serves: at a call, and at a refresh. */
       const usable = async (t: { access_token: string; refresh_token: string }) => ({ call: (await validator.validate(`Bearer ${t.access_token}`, clock.now())).ok, refresh: await refresh(app, t.refresh_token).then(() => true, () => false) });
+      // It serves before the race, so a refusal afterwards is the recovery's.
+      expect((await validator.validate(`Bearer ${first.access_token}`, clock.now())).ok).toBe(true);
       return { first, usable, refresh: () => refresh(write.db, first.refresh_token), rotate: () => refresh(app, first.refresh_token) };
     };
 
