@@ -4,7 +4,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { ExpoPushNotifyAdapter } from '@zuz/adapters';
-import { money, Secret, uuidv7 } from '@zuz/domain';
+import { format, money, Secret, uuidv7 } from '@zuz/domain';
 import { fixedClock, NotifyError, NotifyService, NotifySimulator, type AdvanceableClock, type Delivery, type Notification } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
@@ -123,7 +123,7 @@ const release = (t: Transfer) => app.services.loads.release(t, now);
 const returned = (t: Transfer, code = 'R01_INSUFFICIENT') => app.services.loads.fail(t, code, now);
 
 const marker = async (t: Transfer) => (await db.query<{ value: string }>(`select value from ops.workflow_marker where kind = 'load_notice' and subject_id = $1`, [t.id])).rows[0]?.value;
-const sms = (who: Person, template: string, t: Transfer, m = t.amount) => ({ channel: 'sms', to: who.phone, template, locale: 'en', category: 'money', data: { amount: m.minor.toString(), currency: m.currency, transferId: t.id } });
+const sms = (who: Person, template: string, t: Transfer, m = t.amount) => ({ channel: 'sms', to: who.phone, template, locale: 'en', category: 'money', data: { amount: format(m), transferId: t.id } });
 const messages = () => port.sent.map(({ messageId: _id, ...m }) => m);
 
 describe('TST-WAL-003 load notices (T-1782)', () => {
@@ -541,5 +541,43 @@ describe('T-1845: a load notice is in the language of the person it goes to (REQ
       expect(r.returned).toEqual([{ to: r.funder.phone, template: 'wallet.load.returned', locale: funderReads }]);
       expect(r.failed).toEqual([{ to: r.funder.phone, template: 'wallet.load.failed', locale: funderReads }]);
     }
+  });
+});
+
+describe('T-1848: a load notice carries the amount as text (REQ-NOT-001)', () => {
+  const texts = {
+    en: { released: '\u20aa4,533.39', returned: '$1,234.50', failed: '$0.07' },
+    he: { released: '\u20674,533.39 \u20aa\u2069', returned: '\u20671,234.50 $\u2069', failed: '\u20670.07 $\u2069' },
+  } as const;
+
+  it.each(['en', 'he'] as const)('the text carries the formatted amount and no minor units; a converted load that is released shows what reached the purse (%s)', async (language) => {
+    const a = await person();
+    await new PostgresPreferenceStore(db).set(a.id, { language }, new Date());
+    await app.services.rates.publishFromPort('USD/ILS', 3_700_000n, now);
+    const converted = await load(a, a, { purse: 'ILS', minor: '123450' });
+    expect(converted.conversion!.received).toEqual(money(453_339n, 'ILS'));
+    await release(converted);
+    const back = await load(a, a, { minor: '123450' });
+    await returned(back);
+    const declined = await load(a, a, { pm: 'pm_declined', minor: '7' });
+    expect(await sweep()).toMatchObject({ sent: 3 });
+    const data = new Map(port.sent.map((n) => [n.template, n.data]));
+    expect(data).toEqual(new Map([
+      ['wallet.load.released', { amount: texts[language].released, transferId: converted.id }],
+      ['wallet.load.returned', { amount: texts[language].returned, transferId: back.id }],
+      ['wallet.load.failed', { amount: texts[language].failed, transferId: declined.id }],
+    ]));
+  });
+
+  it('a push carries the same text as the SMS that follows it', async () => {
+    const a = await person();
+    await identity.upsertDevice({ partyId: a.id, deviceId: 'd1', firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: 'ExponentPushToken[amount]' });
+    const sent: Notification[] = [];
+    const send = port.send.bind(port);
+    port.send = (n, key) => (sent.push(n), send(n, key));
+    port.failPush = true;
+    const t = await load(a, a, { pm: 'pm_declined', minor: '2500' });
+    await sweep();
+    expect(sent.map((n) => [n.channel, n.data])).toEqual([['push', { amount: '$25.00', transferId: t.id }], ['sms', { amount: '$25.00', transferId: t.id }]]);
   });
 });

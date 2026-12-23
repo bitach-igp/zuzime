@@ -85,7 +85,7 @@ const toRate = (r: Row): ClubRate => ({
 });
 
 /**
- * Writers of a pair's active rate take turns on the pair's first row, held to the end of the transaction: each statement after it
+ * Writers of a pair's rates take turns on the pair's first row, held to the end of the transaction: each statement after it
  * reads what the writer before committed.
  */
 const lockPair = (tx: SqlClient, pair: RatePair) => tx.query('select 1 from ops.fx_rate where pair = $1 order by version limit 1 for no key update', [pair]);
@@ -205,7 +205,8 @@ export class RateService {
 
   /**
    * Finance proposes a manual rate. The proposer counts as the first approver; a second, distinct finance
-   * approver activates it (REQ-ADM-003). The row sits at `proposed` until then.
+   * approver activates it (REQ-ADM-003). The row sits at `proposed` until then. The rate, its request and the proposer's approval are
+   * one transaction. Lock order: the pair's first row (so versions are numbered one after the other), then rows this proposal makes.
    */
   async propose(pair: RatePair, midScaled: bigint, by: Approver & { subject: string }, reason: string, now: Date): Promise<{ rate: ClubRate; approval: ApprovalRequest }> {
     if (!PAIRS.includes(pair)) throw new DomainError('VALIDATION_FAILED', `pair must be one of ${PAIRS.join(', ')}`);
@@ -213,11 +214,14 @@ export class RateService {
     if (by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance proposes rates');
     const trimmed = reason.trim();
     if (!trimmed) throw new DomainError('VALIDATION_FAILED', 'A reason is required');
-    const rate = await this.db.transaction((tx) => this.insert(tx, { pair, midScaled, source: 'manual', status: 'proposed', proposedBy: by.subject, reason: trimmed }, now));
-    const req = await this.approvals.request({ kind: 'fx_rate', subject: approvalSubject(rate.id), scope: 'platform', requestedBy: by, payload: { rateId: rate.id, pair, mid: formatRate(midScaled), reason: trimmed } }, now);
-    await this.db.query('update ops.fx_rate set approval_id = $2 where id = $1', [rate.id, req.id]);
-    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'fx_rate', reason: trimmed }) : req;
-    return { rate: { ...rate, approvalId: req.id }, approval };
+    return this.db.transaction(async (tx) => {
+      await lockPair(tx, pair);
+      const rate = await this.insert(tx, { pair, midScaled, source: 'manual', status: 'proposed', proposedBy: by.subject, reason: trimmed }, now);
+      const req = await this.approvals.request({ kind: 'fx_rate', subject: approvalSubject(rate.id), scope: 'platform', requestedBy: by, payload: { rateId: rate.id, pair, mid: formatRate(midScaled), reason: trimmed } }, now, { tx });
+      await tx.query('update ops.fx_rate set approval_id = $2 where id = $1', [rate.id, req.id]);
+      const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'fx_rate', reason: trimmed, tx });
+      return { rate: { ...rate, approvalId: req.id }, approval };
+    });
   }
 
   /**
