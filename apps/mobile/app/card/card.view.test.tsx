@@ -544,17 +544,17 @@ describe('a report and the way back while it is out (T-1958)', () => {
   /** A card service that holds the report until the test answers it, and lists what it then holds. */
   function service(card: Card, others: Card[] = []) {
     let held: Card[] = [{ ...card, status: 'active' }, ...others];
-    let answer!: (ok: boolean) => void;
+    let answer!: (ok: boolean, landed: boolean) => void;
     const listCards: CardsApi['listCards'] = async () => ({ items: held });
     const setStatus: CardsApi['setStatus'] = (id, status) =>
       new Promise((resolve, reject) => {
-        answer = (ok) => {
+        answer = (ok, landed) => {
+          if (landed) held = held.map((c) => (c.id === id ? { ...c, status } : c));
           if (!ok) return reject(Object.assign(new Error('down'), { status: 500 }));
-          held = held.map((c) => (c.id === id ? { ...c, status } : c));
           resolve({ ...card, status });
         };
       });
-    return { listCards, setStatus, answer: (ok: boolean) => act(async () => answer(ok)) };
+    return { listCards, setStatus, answer: (ok: boolean, landed = ok) => act(async () => answer(ok, landed)) };
   }
   async function reported(card: Card, others: Card[] = []) {
     const api = service(card, others);
@@ -643,6 +643,15 @@ describe('a report and the way back while it is out (T-1958)', () => {
       cleanup();
       forgetUnsettledOrder();
     }
+  });
+
+  it('a report whose answer was lost after the card closed is said as closed', async () => {
+    const { api, lost } = await reported(virtual);
+    lost.view.unmount();
+    await api.answer(false, true);
+    await cardScreen(api);
+    expect(said('card.lost.done')).toBe(true);
+    expect(said('card.lost.unconfirmed')).toBe(false);
   });
 
   it('a slower, older read never covers the one made after the answer', async () => {
