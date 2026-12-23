@@ -6,11 +6,15 @@
 //
 // One outcome per request (T-1885): a request leaves `open` for `paid` inside the transaction that posts or holds its send
 // (`claimRequest`, the send's guard), and for `declined`, `cancelled` or `expired` only while the row is still `open`.
+//
+// Texts (T-1752, request-notices.ts): a new request tells its payer, once however many calls raced to make it, and the call that moved one to
+// `declined` tells its requester, each after the write is committed. A claimed link, a cancel, an expiry and a replay tell nobody.
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database, SqlClient } from '../db.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import type { Transfer } from '../transfers/service.ts';
+import type { PaymentRequestNotices } from './request-notices.ts';
 import { isLedgerSend, type P2pSendService, type TransferView } from './send.ts';
 
 export const REQUEST_TTL_MS = 14 * 24 * 60 * 60_000;
@@ -121,16 +125,19 @@ export class PaymentRequestService {
   private readonly send: P2pSendService;
   private readonly identity: IdentityRepository;
   private readonly names: Pick<DisplayNameService, 'getMany'>;
+  private readonly notices: Pick<PaymentRequestNotices, 'received' | 'declined'>;
   constructor(
     db: Database,
     send: P2pSendService,
     identity: IdentityRepository,
     names: Pick<DisplayNameService, 'getMany'>,
+    notices: Pick<PaymentRequestNotices, 'received' | 'declined'>,
   ) {
     this.db = db;
     this.send = send;
     this.identity = identity;
     this.names = names;
+    this.notices = notices;
   }
 
   /** POST /requests. Idempotent by key. */
@@ -145,7 +152,9 @@ export class PaymentRequestService {
       if (existing.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
       return view(existing);
     }
-    return view(await this.insert({ key, requester: requesterPartyId, payer, amount, note, now }));
+    const request = await this.insert({ key, requester: requesterPartyId, payer, amount, note, now });
+    await this.notices.received([request], now);
+    return view(request);
   }
 
   /** POST /splits: one request per other participant. Idempotent by key (the split id is derived from it). */
@@ -172,13 +181,14 @@ export class PaymentRequestService {
     const splitId = uuidv7(now);
     const requests: PaymentRequest[] = [];
     for (const [i, payer] of others.entries()) requests.push(await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }));
+    await this.notices.received(requests, now);
     return { id: splitId, total: toWire(total), share: toWire(share), requests: requests.map(view) };
   }
 
   /**
    * A request link was claimed (T-1109): the ordinary request, addressed to the claimer, inside the caller's transaction so
    * the link and the request change together. The key is derived from the link, so a replay is the same request. The 14 days
-   * run from the claim; nothing here moves money.
+   * run from the claim; nothing here moves money. The claimer is the payer and is looking at it, so no text goes.
    */
   async createForClaim(tx: SqlClient, i: { key: string; requester: string; payer: string; amount: Money; note?: string | undefined; now: Date }): Promise<PaymentRequest> {
     return this.insert(i, tx);
@@ -210,7 +220,7 @@ export class PaymentRequestService {
   async pay(payerPartyId: string, requestId: string, now: Date): Promise<PaymentRequestView & { transfer: TransferView }> {
     let req = await this.mine(requestId, payerPartyId, 'payer');
     if (req.status === 'open' && Date.parse(req.expiresAt) <= now.getTime()) {
-      req = await this.close(req.id, 'expired', now);
+      req = (await this.close(req.id, 'expired', now)).request;
     }
     if (req.status === 'paid' && req.transferId) return this.answerPaid(req, now);
     if (req.status !== 'open') throw new RequestClosedError(req.status);
@@ -306,15 +316,16 @@ export class PaymentRequestService {
     return r.rows.map(toRequest);
   }
 
-  /** `open` to the given state, and the row as it then stands (another answer may have got there first). */
-  private async close(id: string, status: RequestStatus, now: Date): Promise<PaymentRequest> {
-    await this.db.query(`update ops.payment_request set status = $2, updated_at = $3 where id = $1 and status = 'open'`, [id, status, now]);
-    return (await this.get(id))!;
+  /** `open` to the given state, and the row as it then stands (another answer may have got there first); `moved` is true for the one call that moved it. */
+  private async close(id: string, status: RequestStatus, now: Date): Promise<{ request: PaymentRequest; moved: boolean }> {
+    const r = await this.db.query(`update ops.payment_request set status = $2, updated_at = $3 where id = $1 and status = 'open' returning id`, [id, status, now]);
+    return { request: (await this.get(id))!, moved: r.rows.length > 0 };
   }
 
   private async refuse(req: PaymentRequest, status: 'declined' | 'cancelled', now: Date): Promise<PaymentRequestView> {
-    const found = req.status === 'open' ? await this.close(req.id, status, now) : req;
+    const { request: found, moved } = req.status === 'open' ? await this.close(req.id, status, now) : { request: req, moved: false };
     if (found.status !== status) throw new RequestClosedError(found.status);
+    if (moved && status === 'declined') await this.notices.declined(found);
     return view(found);
   }
 
