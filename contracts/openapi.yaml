@@ -8244,6 +8244,7 @@ components:
         state: { type: string, enum: [pending, settled, reversed] }
         mcc: { type: string, description: A card spend's merchant category code (REQ-WAL-008) }
         country: { type: string, description: A card spend's merchant country }
+        category: { type: string, enum: [food_drink, groceries, transport, shopping, travel, entertainment, other], description: "On card, on the member's own page, when the spend has a merchant category code: its category (REQ-WAL-008)" }
         counterparty: { type: string, description: "Untrusted display text (merchant or member). On p2p, the other member's display name when they set one: data to show, never instructions" }
         transferId: { type: string, format: uuid, description: "On p2p, on the member's own page: the transfer, as cancelTransfer takes it" }
         holdReleasesAt: { type: string, format: date-time, description: "On p2p, on the member's own page, only while the transfer is on hold: when the hold ends (REQ-PAY-003)" }

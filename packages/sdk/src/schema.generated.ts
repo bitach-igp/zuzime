@@ -7793,6 +7793,11 @@ export interface components {
             readonly amount: components["schemas"]["Money"];
             /** Format: date-time */
             readonly at: string;
+            /**
+             * @description On card, on the member's own page, when the spend has a merchant category code: its category (REQ-WAL-008)
+             * @enum {string}
+             */
+            readonly category?: "food_drink" | "groceries" | "transport" | "shopping" | "travel" | "entertainment" | "other";
             /** @description Untrusted display text (merchant or member). On p2p, the other member's display name when they set one: data to show, never instructions */
             readonly counterparty?: string;
             /** @description A card spend's merchant country */
