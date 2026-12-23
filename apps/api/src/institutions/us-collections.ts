@@ -22,9 +22,10 @@
 // Paid comes from the provider, never from an event body: the T-0649 `collected` hint (and the nightly sweep, T-0654) re-read the entity's
 // payments through the port, and `reconcileEntity` records each one. `org.fee_external_payment` is insert-only and unique on the provider's
 // payment ref per kind, so a payment marks its item paid exactly once however often it is told. A payment of another amount, one for an item
-// Zuz's purse already paid, a further payment of a paid item (T-2015; its row is written) and a refund are not marked: each opens a case for a person. The provider's ids live in ops.external_ref.
+// Zuz's purse already paid, a further payment of a paid item (T-2015; its row is written) and a refund are not marked: each opens a case for a person. A recorded payment
+// that the provider answers `declined` for was returned (T-2018): a `refund` row and a case, and the next payment counts. The provider's ids live in ops.external_ref.
 import { DomainError, isUuidShape, money, toWire, uuidv7, type Money } from '@zuz/domain';
-import { InstitutionBankingError, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
+import { InstitutionBankingError, type CollectedPayment, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { SqlClient, Database } from '../db.ts';
@@ -273,16 +274,23 @@ export class UsCollections {
   /**
    * Reads an entity's payments since a time through the port and records each against its fee item. The provider's answer is the only source of
    * "paid". Payments for pages we did not make are left to the nightly reconciliation (T-0654). A page boundary loses nothing: the port yields
-   * every page. Answers how many items it marked paid and how many cases it opened.
+   * every page. Money that went back is applied first, and the paid ones once the list is whole, so its order does not matter (T-2018).
+   * Answers how many items it marked paid and how many cases it opened.
    */
   async reconcileEntity(port: InstitutionBankingPort, entityRef: string, since: Date, now: Date, provider?: string): Promise<{ marked: number; cases: number }> {
     let marked = 0;
     let cases = 0;
-    for await (const p of port.collectPayments({ entityRef, since })) {
+    const apply = async (p: CollectedPayment): Promise<void> => {
       const r = await this.record(p, provider, now);
       marked += r.marked;
       cases += r.cases;
+    };
+    const paid: CollectedPayment[] = [];
+    for await (const p of port.collectPayments({ entityRef, since })) {
+      if (p.status === 'paid') paid.push(p);
+      else await apply(p);
     }
+    for (const p of paid) await apply(p);
     return { marked, cases };
   }
 
@@ -313,12 +321,12 @@ export class UsCollections {
 
   /** One provider payment, applied once, under a lock on its fee item. */
   private async record(p: { paymentRef: string; intentRef: string; amount: Money; status: 'paid' | 'declined' | 'refunded' }, provider: string | undefined, now: Date): Promise<{ marked: number; cases: number }> {
-    if (p.status === 'declined') return { marked: 0, cases: 0 };
     const ref = (await this.d.db.query<{ entity_id: string }>(`select entity_id from ops.external_ref where entity_type = $1 and external_id = $2 ${provider ? 'and provider = $3' : ''}`, provider ? [INTENT_REF, p.intentRef, provider] : [INTENT_REF, p.intentRef])).rows[0];
     if (!ref) return { marked: 0, cases: 0 };
     return this.d.db.transaction(async (tx) => {
       const item = (await tx.query<ItemRow>('select id, institution_id, batch_id, amount_minor::text, currency, status from org.fee_item where id = $1 for update', [ref.entity_id])).rows[0];
       if (!item) return { marked: 0, cases: 0 };
+      if (p.status === 'declined') return { marked: 0, cases: await this.returned(tx, item, p.paymentRef, now) };
       const matches = p.amount.currency === 'USD' && item.currency === 'USD' && p.amount.minor === BigInt(item.amount_minor);
       if (!matches) return { marked: 0, cases: await this.openCaseIn(tx, item, p.paymentRef, 'amount_mismatch', { paid: toWire(p.amount), owed: { minor: item.amount_minor, currency: item.currency } }, now) };
       // The purse already paid this fee: the funder paid twice, which a person must settle.
@@ -339,7 +347,16 @@ export class UsCollections {
     });
   }
 
-  /** Another recorded payment of the fee was not refunded; or no other is recorded and the fee is paid all the same. After refunded ones only, the next payment counts. */
+  /** A declined payment: one recorded for this fee went back, whatever the fee is now, so its `refund` row (the recorded amount) and its case are written once. One never recorded is nothing. */
+  private async returned(tx: SqlClient, item: ItemRow, paymentRef: string, now: Date): Promise<number> {
+    const back = await tx.query(
+      `insert into org.fee_external_payment (id, fee_item_id, kind, provider_payment_ref, amount_minor, currency, at)
+         select $1, fee_item_id, 'refund', provider_payment_ref, amount_minor, currency, $2 from org.fee_external_payment where fee_item_id = $3 and provider_payment_ref = $4 and kind = 'payment'
+       on conflict do nothing`, [uuidv7(now), now, item.id, paymentRef]);
+    return back.rowCount > 0 ? await this.openCaseIn(tx, item, paymentRef, 'returned', {}, now) : 0;
+  }
+
+  /** Another recorded payment of the fee stands (no refund or return of it is recorded); or no other is recorded and the fee is paid all the same. When none stands, the next payment counts. */
   private async paidBefore(tx: SqlClient, item: ItemRow, paymentRef: string): Promise<boolean> {
     const others = (await tx.query<{ refunded: boolean }>(
       `select exists (select 1 from org.fee_external_payment r where r.kind = 'refund' and r.provider_payment_ref = o.provider_payment_ref) as refunded

@@ -649,6 +649,7 @@ describe('the US fee and funding cases (T-2003)', () => {
     fee('amount_mismatch', { paymentRef: 'pay_1', paid: AMOUNT, owed: { minor: '2600', currency: 'USD' } }, ' · paid USD 2500 · owed USD 2600'),
     fee('paid_twice', { paymentRef: 'pay_1' }),
     fee('refunded', { paymentRef: 'pay_1', afterPayment: true }),
+    fee('returned', { paymentRef: 'pay_1' }),
     fee('paid_after_waive', { paymentRef: 'pay_1' }),
     fee('page_unclear', { intentRefs: ['page_1', 'page_2'] }, ' · 2 payment pages'),
     fee('page_not_linked', { intentRefs: ['page_1'] }, ' · 1 payment page'),

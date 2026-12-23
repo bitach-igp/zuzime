@@ -225,6 +225,61 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
     }
   });
 
+  describe('a recorded payment that the provider now lists as declined or refunded (T-2018)', () => {
+    /** A paid fee with its page and a payment recorded at `at`; answers that payment as the provider lists it. `linked`: the page is known to be the fee's. */
+    const recorded = async (at: string, status: CollectedPayment['status'], linked = true) => {
+      const fee = uuidv7(RUN);
+      const p = { ...payment(`page_${fee}`), amount: money(25_000n, 'USD'), status, paidAt: new Date(at) };
+      await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, 'Tuition', 25000, 'USD', 'paid', '2026-12-01', $4, $5)`, [fee, INST, uuidv7(RUN), RUN, BATCH]);
+      if (linked) await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('fee_item_us_intent', $1, 'crowded', $2)`, [fee, p.intentRef]);
+      await db.query(`insert into org.fee_external_payment (id, fee_item_id, kind, provider_payment_ref, amount_minor, currency, at) values ($1, $2, 'payment', $3, 25000, 'USD', $4)`, [uuidv7(RUN), fee, p.paymentRef, at]);
+      return p;
+    };
+    const opened = async (ref: string) => (await db.query<{ c: string }>(`select kind || ' ' || (payload->>'reason') as c from ops.case where payload->>'paymentRef' = $1 or payload->>'externalId' = $1 order by 1`, [ref])).rows.map((r) => r.c);
+    const [TEN_DAYS_AGO, THAT_DAY] = ['2026-10-23T09:00:00Z', '2026-11-01T10:00:00Z'];
+
+    it.each([
+      ['declined', 'returned', TEN_DAYS_AGO],
+      ['refunded', 'refunded', TEN_DAYS_AGO],
+      ['declined', 'returned', THAT_DAY],
+      ['refunded', 'refunded', THAT_DAY],
+    ] as const)('%s: one fee case with the reason %s and one refund row for a payment of %s; a rerun opens none', async (status, reason, at) => {
+      const p = await recorded(at, status);
+      const applied = vi.spyOn(app.services.usCollections, 'applyPayment');
+      for (let night = 0; night < 2; night++) {
+        await run([p]);
+        expect(applied).toHaveBeenCalledTimes(1); // not handed over again once its refund row is there
+        expect(await opened(p.paymentRef)).toEqual([`us_fee_collection ${reason}`]);
+        expect((await db.query<{ kind: string }>('select kind from org.fee_external_payment where provider_payment_ref = $1 order by seq', [p.paymentRef])).rows.map((r) => r.kind)).toEqual(['payment', 'refund']);
+      }
+      applied.mockRestore();
+    });
+
+    it.each(['declined', 'refunded'] as const)('a %s payment of an earlier day that was never recorded is left as it is', async (status) => {
+      const p = await recorded(TEN_DAYS_AGO, status);
+      await db.query('delete from org.fee_external_payment where provider_payment_ref = $1', [p.paymentRef]);
+      await run([p]);
+      expect(await opened(p.paymentRef)).toEqual([]);
+      expect((await db.query('select 1 from org.fee_external_payment where provider_payment_ref = $1', [p.paymentRef])).rows).toEqual([]);
+    });
+
+    it('a payment that comes with the return of the earlier one counts, whichever the provider lists first', async () => {
+      for (const flip of [false, true]) {
+        const gone = await recorded(TEN_DAYS_AGO, 'declined');
+        const next = { ...payment(gone.intentRef), amount: gone.amount };
+        await run(flip ? [next, gone] : [gone, next]);
+        expect(await opened(gone.paymentRef)).toEqual(['us_fee_collection returned']);
+        expect(await opened(next.paymentRef)).toEqual(['recon_break payment_row_created']);
+      }
+    });
+
+    it('a row recorded that day whose payment is declined and could not be written as returned keeps its break', async () => {
+      const p = await recorded(THAT_DAY, 'declined', false);
+      await run([p]);
+      expect(await opened(p.paymentRef)).toEqual(['recon_break row_for_declined_payment']);
+    });
+  });
+
   it('a recently capped market loses the cover: the same kind of payment breaks', async () => {
     const before = await load({ state: 'settled', ageDays: 5 });
     await run([before]);
