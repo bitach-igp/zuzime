@@ -25,6 +25,8 @@ import { US_BANKING_FLAG, type InstitutionUsBanking } from './us-banking.ts';
 const COLLECTION_REF = 'fee_batch_us_collection';
 const INTENT_REF = 'fee_item_us_intent';
 const MAX_FUNDERS = 200;
+/** The provider's limit on a collection's title. */
+const TITLE_MAX = 50;
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,255}$/;
 const MOBILE = /^\+?\d{7,15}$/;
 
@@ -86,7 +88,7 @@ export class UsCollections {
     if (!(await this.d.flags.isOn(US_BANKING_FLAG))) throw new DomainError('FEATURE_OFF', 'US banking is not available');
   }
 
-  /** Marks a batch's items for collection in the US and answers each funder's payment page. Safe to repeat: the provider's keys are the item and the batch. */
+  /** Marks a batch's items for collection in the US and answers each funder's payment page. Safe to repeat with the same contacts: the provider's keys are the item and the batch. */
   async collect(institutionId: string, batchId: string, body: unknown, actorId: string, now: Date, check?: (tx: SqlClient) => Promise<void>): Promise<UsCollectionView> {
     await this.requireOn();
     const funders = parseFunders(body);
@@ -117,7 +119,11 @@ export class UsCollections {
     const collectionRef = await this.collectionOf(port, acct.ref, acct.provider ?? 'simulator', batchId, batch.description, amount);
     const out: UsCollectionView['items'] = [];
     for (const f of funders) {
-      const page = await port.createPaymentPage({ collectionRef, funder: { name: f.name, email: f.email, mobile: f.mobile }, idempotencyKey: `us-fee-item:${f.feeItemId}` }).catch(asDomain);
+      const page = await port.createPaymentPage({ collectionRef, funder: { name: f.name, email: f.email, mobile: f.mobile }, idempotencyKey: `us-fee-item:${f.feeItemId}` }).catch((e: unknown) => {
+        // The key is the item, so a reused key with another body is a page already made for another contact: a refusal, and a repeat would not change it.
+        if (e instanceof InstitutionBankingError && e.code === 'IDEMPOTENCY_CONFLICT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'A payment page was already made for this fee with another contact', { feeItemId: f.feeItemId, reason: 'other_contact' });
+        return asDomain(e);
+      });
       await linkRef(this.d.db, { entityType: INTENT_REF, entityId: f.feeItemId, provider: acct.provider ?? 'simulator', externalId: page.intentRef });
       out.push({ feeItemId: f.feeItemId, status: items.find((i) => i.id === f.feeItemId)!.status === 'paid' ? 'paid' : 'collecting', paymentUrl: page.paymentUrl });
     }
@@ -130,7 +136,9 @@ export class UsCollections {
     const known = (await this.d.db.query<{ external_id: string }>('select external_id from ops.external_ref where entity_type = $1 and entity_id = $2', [COLLECTION_REF, batchId])).rows[0];
     if (known) return known.external_id;
     // The title is staff text; the batch id keeps two batches of one description apart at a provider that reuses a collection by name.
-    const title = `${description.slice(0, 80)} (${batchId.slice(-8)})`;
+    // The cut never leaves the first half of a surrogate pair.
+    const tail = ` (${batchId.slice(-8)})`;
+    const title = description.slice(0, TITLE_MAX - tail.length).replace(/[\uD800-\uDBFF]$/, '') + tail;
     const made = await port.createCollection({ entityRef, title, amount, idempotencyKey: `us-fee-batch:${batchId}` }).catch(asDomain);
     await linkRef(this.d.db, { entityType: COLLECTION_REF, entityId: batchId, provider, externalId: made.collectionRef });
     return made.collectionRef;

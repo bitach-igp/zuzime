@@ -3606,8 +3606,10 @@ paths:
       description: |
         REQ-INS-023 (T-0652). Finance staff and admins of the institution; the US account must be approved and open in KYB. Each listed fee item
         of the batch gets a payment page for its funder; the money lands in the institution's own US account and nothing posts to Zuz's ledger.
-        Safe to repeat: the provider's keys are the item and the batch. The funder's contact is sent to the provider and not stored. An item is
-        marked paid only when the provider says so (never from a webhook body).
+        Safe to repeat with the same contacts: the provider's keys are the item and the batch. The funder's contact is sent to the provider and
+        not stored. An item is marked paid only when the provider says so (never from a webhook body). A 409 IDEMPOTENCY_CONFLICT about one fee
+        names it in `feeItemId`: with `reason: other_contact` a page was already made for it with another contact, without a `reason` it is no
+        longer due.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: batchId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -9181,6 +9183,8 @@ components:
               description: { type: string, description: Staff-entered text }
               amount: { $ref: "#/components/schemas/Money" }
               dueAt: { type: string, format: date }
+              batchId: { type: string, format: uuid, description: The batch the fee was billed in; absent on a fee made outside a batch }
+              usCollection: { type: boolean, enum: [true], description: Present when a payment page was already made for the fee (collectFeeBatchInUs) }
         owedTotal: { type: array, items: { $ref: "#/components/schemas/Money" } }
     ExportFile:
       type: object

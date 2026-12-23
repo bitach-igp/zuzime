@@ -72,6 +72,9 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     stepUp: (response?: unknown) => c.post('/auth/step-up', { body: response ? { response: response as Record<string, never> } : {} }),
     collections: (id: string, month: string) => c.get('/institutions/{id}/collections', { path: { id }, query: { month } }),
     billMembers: (id: string, body: Schemas['FeeBillRequest'], idempotencyKey: string) => c.post('/institutions/{id}/fee-items', { path: { id }, body, idempotencyKey }),
+    /** T-1813: the body holds the funders' contacts; they are in nothing else of the call. */
+    collectFeeBatchInUs: (id: string, batchId: string, funders: { feeItemId: string; name: string; email: string; mobile: string }[], idempotencyKey: string, signal: AbortSignal) =>
+      c.post('/institutions/{id}/fee-batches/{batchId}/us-collection', { path: { id, batchId }, body: { funders }, idempotencyKey, signal }),
     exportCollections: (id: string, month: string, format: 'csv' | 'xlsx') => c.get('/institutions/{id}/collections/export', { path: { id }, query: { month, format } }),
     payouts: (id: string, cursor?: string) => c.get('/institutions/{id}/payouts', { path: { id }, query: cursor ? { cursor } : {} }),
     payoutAccount: (id: string) => c.get('/institutions/{id}/payout-account', { path: { id } }),
@@ -89,7 +92,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     importRoster: (id: string, body: Schemas['RosterImportRequest'], idempotencyKey: string) => c.post('/institutions/{id}/rosters', { path: { id }, body, idempotencyKey }),
     createCohort: (id: string, body: { name: string; startsOn: string; endsOn: string }, idempotencyKey: string) => c.post('/institutions/{id}/cohorts', { path: { id }, body, idempotencyKey }),
     createAchPull: (id: string, body: Schemas['InstitutionAchPullRequest'], idempotencyKey: string) => c.post('/institutions/{id}/ach-pulls', { path: { id }, body, idempotencyKey }),
-    usBanking: (id: string) => c.get('/institutions/{id}/us-banking', { path: { id } }),
+    usBanking: (id: string, signal?: AbortSignal) => c.get('/institutions/{id}/us-banking', { path: { id }, ...(signal ? { signal } : {}) }),
     startUsBanking: (id: string, body: { holder: 'platform' | 'institution'; usEntity?: { legalName: string; ein: string } }, idempotencyKey: string) => c.post('/institutions/{id}/us-banking', { path: { id }, body, idempotencyKey }),
     usFunding: (id: string) => c.get('/institutions/{id}/us-funding', { path: { id } }),
     quoteUsFunding: (id: string, amount: Schemas['Money']) => c.post('/institutions/{id}/us-funding/quote', { path: { id }, body: { amount } }),
@@ -130,7 +133,7 @@ export function memberApi(baseUrl: string, accessToken: string, opts: { fetch?: 
     },
   });
   return {
-    capabilities: () => c.get('/me/capabilities'),
+    capabilities: (signal?: AbortSignal) => c.get('/me/capabilities', signal ? { signal } : {}),
     /** The account's appearance and receiving currency (T-1020); the layout reads it on every page, with a signal that ends a slow call (T-1022). */
     preferences: (signal?: AbortSignal) => c.get('/me/preferences', signal ? { signal } : {}),
     setTheme: (theme: Schemas['Preferences']['theme']) => c.patch('/me/preferences', { body: { theme } }),
