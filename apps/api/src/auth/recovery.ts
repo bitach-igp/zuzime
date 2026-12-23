@@ -2,11 +2,13 @@
 // every bound device, notifies them, and holds the account for 24 h: no money out, no new payees,
 // no agent grants. THR-01 (SIM swap) is the threat this answers.
 // T-1917 (REQ-AUTH-013): it also ends the Apple and Google links, so the new passkey is the only way in; the hold also stops linking one (T-1918).
+// T-1991 (REQ-AGT-008): it ends the member's assistants too; the member lets each in again after the hold.
 import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
 import type { Principal } from '../http.ts';
 import { memberLanguageWithin } from '../notify/language.ts';
+import { endGrantsFor } from '../oauth/grants.ts';
 import type { OtpService } from './otp.ts';
 import { requirePasskey, type PasskeyService } from './passkeys.ts';
 import type { IdentityRepository } from './repository.ts';
@@ -79,7 +81,8 @@ export class RecoveryService {
    *
    * Lock order (closure.ts holds the whole list): the `identity.otp_session` row, the `identity.user_account` row `for update`, then that
    * member's session and passkey rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
-   * their `identity.social_flow` rows, the new `ops.case` row of each revoke (a key of its own token only), and the device row.
+   * their `identity.social_flow` rows, the new `ops.case` row of each revoke (a key of its own token only),
+   * the member's `agent.grant` rows (T-1991), and the new passkey and device rows.
    */
   async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
     const now = this.clock.now();
@@ -114,6 +117,8 @@ export class RecoveryService {
       const flowTokens = await tx.dropSocialFlows(partyId);
       // In memory there is no SQL to join: `revokeEnded` and `revokeFlow` open the case after the commit.
       if (sql) for (const token of [...(appleToken ? [appleToken] : []), ...flowTokens.map((f) => f.refreshTokenSealed)]) await this.revoker?.().openEndedCase(sql, partyId, token, now);
+      // T-1991: from the commit on every token and waiting proposal of these grants reads them as revoked. In memory there is no SQL to join and they stay.
+      if (sql) await endGrantsFor(sql, partyId, now);
 
       await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
       await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
