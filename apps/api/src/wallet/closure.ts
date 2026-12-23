@@ -1,8 +1,13 @@
 // Closure (T-0504, REQ-WAL-005): a member closes their account only once every purse is empty. What
 // remains is returned to where it came from: refunds against the member's settled loads, newest first,
-// through FundingPort.refund, each a transfer of kind 'refund' keyed `closure:{partyId}:{loadTransferId}`
-// and journaled wallet → partner_settlement only when the vendor confirms. The account closes the moment
-// the last purse reads zero (REQ-WAL-005): sessions no longer sign in, auto-reload is off, and the audit
+// through FundingPort.refund, each a transfer of kind 'refund' keyed `closure:{partyId}:{loadTransferId}`.
+// The amount is set aside before the vendor is asked (T-2011): wallet → the member's `pending` under `{key}:hold`,
+// posted only while the wallet holds it. The vendor's yes posts pending → partner_settlement under `{key}:settle`; its no
+// returns the amount under `{key}:hold:reversal` and the refund ends `failed`, final for that load. While the answer is not
+// known the refund stays `submitted` with the amount aside, and the next Close takes it up from the step it stopped at. A
+// wallet that is short when the amount is to be set aside ends the refund `cancelled`, never sent; a later Close refunds the
+// load under the key with a number (`:2`, `:3`). A refund submitted before T-2011 has no set-aside and settles from the wallet.
+// The account closes the moment the last purse reads zero (REQ-WAL-005): sessions no longer sign in, auto-reload is off, and the audit
 // chain carries the closure. Money that has no load behind it (received by transfer) cannot be refunded
 // here and waits on a payout (T-0510): the closure reports it as blocked rather than guessing.
 // A load that converted into the other purse (T-0517) refunds to its source in the instrument currency at
@@ -18,15 +23,16 @@ import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { ERASURE_FLAG, type ErasureService } from '../identity/erasure.ts';
-import type { AccountService } from '../ledger/accounts.ts';
+import { CURRENCIES, type AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { PER_DIEM_NOTE, STORED_NOTE } from '../institutions/allowance/activities.ts';
-import { linkRef } from '../ops/external-ref.ts';
+import { linkRef, refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { CLOSED_MARKER, endGrantsOnce, eraseOnce, recordClosedOnce, revokeOnce } from './closure-audit.ts';
 import { endGrantsFor } from '../oauth/grants.ts';
 import type { Transfer, TransferConversion, TransferService } from '../transfers/service.ts';
-import { settleKey } from '../transfers/journal-keys.ts';
+import { holdKey, settleKey } from '../transfers/journal-keys.ts';
+import { TERMINAL_STATES } from '../transfers/state-machine.ts';
 import { reopenableCase } from './load-cases.ts';
 import { openCase } from '../ops/cases.ts';
 import { OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_UNCONFIRMED_CASE, perDiemOpenUnconfirmedKey, unresolvedOpenAttempts } from './member-accounts.ts';
@@ -35,6 +41,8 @@ import { NOTE_PREFIX, legKey, parseMoveNote, STUCK_CASE as MOVE_STUCK_CASE, stuc
 import { RESUME_BLOCKED_CASE, resumeBlockedKey } from './per-diem-move-resume.ts';
 
 export const REFUND_JOURNAL_KIND = 'refund';
+/** The journal that sets a refund's amount aside (T-2011). */
+export const REFUND_HOLD_JOURNAL_KIND = 'refund_hold';
 export type ClosureState = 'open' | 'refunding' | 'blocked' | 'closed';
 export type BlockedReason = 'HOLDS_OUTSTANDING' | 'OVERDRAWN' | 'NO_REFUND_SOURCE' | 'REFUND_FAILED' | 'PER_DIEM_OPEN';
 /** T-1332 (REQ-WAL-010): why a per-diem account stops the closure. */
@@ -183,6 +191,10 @@ const openUnconfirmed = (attempts: OpenAttempt[]): PerDiemBlock => ({ why: 'open
 const refKey = (r: PerDiemRef): string => `${r.enrolmentId}|${r.provider}|${r.externalId}`;
 export const refundKey = (partyId: string, loadTransferId: string): string => `closure:${partyId}:${loadTransferId}`;
 export const refundSettleKey = settleKey;
+/** The load a refund is of: the third part of its key, numbered or not. */
+const loadOf = (t: Transfer): string => t.idempotencyKey.split(':')[2]!;
+const isOpen = (t: Transfer): boolean => !TERMINAL_STATES.has(t.state);
+const unavailable = (): DomainError => new DomainError('PROVIDER_UNAVAILABLE', 'Funding is temporarily unavailable; try again');
 
 export class ClosureService {
   private readonly d: Deps;
@@ -201,20 +213,24 @@ export class ClosureService {
     }
     const gated = await this.perDiemBlocked(partyId, now);
     if (gated) return gated;
-    const purses = await this.d.accounts.purses(partyId);
-    if (purses.some((p) => p.holds.minor !== 0n)) return this.blocked(partyId, 'HOLDS_OUTSTANDING', now);
-    if (purses.some((p) => p.available.minor < 0n)) return this.blocked(partyId, 'OVERDRAWN', now);
+    // Refunds already begun come first, each from the step it stopped at. A load whose refund is cancelled now waits for the next Close.
+    const cancelled = new Set<string>();
+    for (const t of (await this.refundTransfers(partyId)).filter(isOpen)) if ((await this.takeUp(t, now)).state === 'cancelled') cancelled.add(loadOf(t));
+    const found = await this.balances(partyId);
+    const reason = blockedBy(found);
+    if (reason) return this.blocked(partyId, reason, now);
     await this.d.db.query(`update ops.auto_reload set enabled = false, updated_at = $2 where party_id = $1 and enabled`, [partyId, now]);
 
-    for (const purse of purses) {
-      let remaining = purse.available.minor;
-      for (const r of await this.refundTransfers(partyId, purse.currency)) if (r.state === 'submitted') remaining -= r.amount.minor;
-      if (remaining <= 0n) continue;
-      for (const load of await this.refundableLoads(partyId, purse.currency)) {
-        if (remaining <= 0n) break;
-        const amount = money(remaining < load.refundable ? remaining : load.refundable, purse.currency);
-        const r = await this.refundAgainst(partyId, load, amount, now);
-        if (r.state !== 'failed') remaining -= amount.minor;
+    for (const currency of CURRENCIES) {
+      if (leftToRefund(found, currency) <= 0n) continue;
+      for (const load of await this.refundableLoads(partyId, currency)) {
+        if (cancelled.has(load.transferId)) continue;
+        const left = leftToRefund(await this.balances(partyId), currency);
+        if (left <= 0n) break;
+        const amount = money(left < load.refundable ? left : load.refundable, currency);
+        // A key another Close used first answers with its transfer: the amount is that transfer's.
+        const t = await this.d.transfers.create({ idempotencyKey: load.nextKey, kind: 'refund', fromPartyId: partyId, amount, ...(load.converted ? { conversion: backToSource(load, amount) } : {}) }, now);
+        await this.takeUp(t, now);
       }
     }
     return this.settle(partyId, now);
@@ -225,36 +241,83 @@ export class ClosureService {
     const user = await this.d.identity.findUser(partyId);
     if (!user) throw new DomainError('NOT_FOUND', 'Account not found');
     if (user.status === 'closed') return this.view(partyId, 'closed', now);
-    const pending = (await this.refundTransfers(partyId)).filter((t) => t.state === 'submitted');
-    if (pending.length === 0) return this.view(partyId, 'open', now);
+    const open = (await this.refundTransfers(partyId)).filter(isOpen);
+    if (open.length === 0) return this.view(partyId, 'open', now);
+    const pending = open.filter((t) => t.state === 'submitted');
     // One query for every pending refund's vendor id; the vendor reads and applyRefund still run one at a time, in refund order.
     const refundIds = await this.vendorRefundsOf(pending.map((t) => t.id));
-    for (const t of pending) {
+    for (const sent of pending) {
+      const t = await this.recordEnd(sent, now);
       const refundId = refundIds.get(t.id);
-      if (refundId) await this.applyRefund(t, await this.d.port.getRefund(refundId), now);
+      if (refundId && t.state === 'submitted') await this.applyRefund(t, await this.readRefund(refundId), now);
     }
     return this.settle(partyId, now);
   }
 
   // ---- the pieces ----
 
-  private async refundAgainst(partyId: string, load: RefundableLoad, amount: Money, now: Date): Promise<Transfer> {
-    const key = refundKey(partyId, load.transferId);
-    let t = await this.d.transfers.byKey(key);
-    if (t && t.state !== 'created' && t.state !== 'submitted') return t;
-    t ??= await this.d.transfers.create({ idempotencyKey: key, kind: 'refund', fromPartyId: partyId, amount, ...(load.converted ? { conversion: backToSource(load, amount) } : {}) }, now);
-    if (t.state === 'created') t = await this.d.transfers.apply(t.id, 'submit', now, { reason: 'closure refund' });
-    let refund: Refund;
+  /**
+   * One refund, from the step it is at to where the vendor's answer leaves it (T-2011). Each step is keyed, so a run that stopped is finished by
+   * the next, and two runs at once take the same steps. No lock and no transaction is held at a call of the vendor.
+   */
+  private async takeUp(refund: Transfer, now: Date): Promise<Transfer> {
+    const sent = refund.state === 'created' ? await this.setAside(refund, now) : refund;
+    if (sent.state !== 'submitted') return sent;
+    const t = await this.recordEnd(sent, now);
+    if (t.state !== 'submitted') return t;
+    const known = await refOf(this.d.db, 'refund', t.id, this.d.provider);
+    if (known) return this.applyRefund(t, await this.readRefund(known), now);
+    const loadId = await refOf(this.d.db, 'transfer', loadOf(t), this.d.provider);
+    if (!loadId) return t;
+    let answer: Refund;
     try {
       // The vendor refunds in the instrument's currency: for a converted load, that is the conversion's leg.
-      refund = await this.d.port.refund({ loadId: load.vendorLoadId, amount: t.conversion?.received ?? t.amount }, key);
+      answer = await this.d.port.refund({ loadId, amount: t.conversion?.received ?? t.amount }, t.idempotencyKey);
     } catch (e) {
-      if (e instanceof FundingError && e.code === 'PROVIDER_UNAVAILABLE') throw new DomainError('PROVIDER_UNAVAILABLE', 'Funding is temporarily unavailable; try again');
-      if (e instanceof FundingError) return this.d.transfers.apply(t.id, 'fail', now, { failureCode: e.code, reason: e.message.slice(0, 200) });
+      if (e instanceof FundingError && e.code === 'PROVIDER_UNAVAILABLE') throw unavailable();
+      if (e instanceof FundingError) return this.giveBack(t, e.code, e.message.slice(0, 200), now);
       throw e;
     }
-    await linkRef(this.d.db, { entityType: 'refund', entityId: t.id, provider: this.d.provider, externalId: refund.refundId });
-    return this.applyRefund(t, refund, now);
+    await linkRef(this.d.db, { entityType: 'refund', entityId: t.id, provider: this.d.provider, externalId: answer.refundId });
+    return this.applyRefund(t, answer, now);
+  }
+
+  private async readRefund(refundId: string): Promise<Refund> {
+    try {
+      return await this.d.port.getRefund(refundId);
+    } catch (e) {
+      throw e instanceof FundingError && e.code === 'PROVIDER_UNAVAILABLE' ? unavailable() : e;
+    }
+  }
+
+  /** The amount from the wallet to the member's `pending`, then `submitted`. A wallet that is short under its lock ends the refund `cancelled`. */
+  private async setAside(t: Transfer, now: Date): Promise<Transfer> {
+    const { minor, currency } = t.amount;
+    const wallet = await this.d.accounts.memberAccount(t.fromPartyId!, 'wallet', currency);
+    const pending = await this.d.accounts.memberAccount(t.fromPartyId!, 'pending', currency);
+    return this.orAsItStands(t, async () => {
+      try {
+        await this.d.ledger.postNoOverdraft(
+          {
+            idempotencyKey: holdKey(t.idempotencyKey),
+            kind: REFUND_HOLD_JOURNAL_KIND,
+            transferId: t.id,
+            effectiveAt: now,
+            postings: [
+              { accountId: wallet, currency, amountMinor: minor },
+              { accountId: pending, currency, amountMinor: -minor },
+            ],
+            metadata: { closure: true },
+          },
+          this.stillAt(t, 'created'),
+        );
+      } catch (e) {
+        if (!(e instanceof DomainError) || e.code !== 'INSUFFICIENT_FUNDS') throw e;
+        // Another run may have set it aside since: then this refund goes on, and is not cancelled.
+        return this.d.transfers.apply(t.id, 'cancel', now, { reason: 'the wallet does not hold the amount', guard: this.stillAt(t, 'created', (j) => !j.held) });
+      }
+      return this.d.transfers.apply(t.id, 'submit', now, { reason: 'closure refund' });
+    });
   }
 
   private async applyRefund(t: Transfer, refund: Refund, now: Date): Promise<Transfer> {
@@ -263,47 +326,122 @@ export class ClosureService {
       case 'pending':
         return t;
       case 'failed':
-        return this.d.transfers.apply(t.id, 'fail', now, { failureCode: refund.failureCode ?? 'REFUND_FAILED', reason: 'vendor refused the refund' });
+        return this.giveBack(t, refund.failureCode ?? 'REFUND_FAILED', 'vendor refused the refund', now);
       case 'succeeded': {
-        const journal = await this.d.ledger.post({
-          idempotencyKey: refundSettleKey(t.idempotencyKey),
-          kind: REFUND_JOURNAL_KIND,
-          transferId: t.id,
-          effectiveAt: now,
-          postings: await this.refundLegs(t),
-          metadata: {
-            closure: true,
-            provider: this.d.provider,
-            refundId: refund.refundId,
-            loadId: refund.loadId,
-            ...(t.conversion ? { fx_rate_version: t.conversion.rateVersion, fx_rate_id: t.conversion.rateId, fromPurse: toWire(t.amount), toSource: toWire(t.conversion.received) } : {}),
-          },
+        // Submitted: a set-aside it has not got by now it never gets, so which account pays is known before the posting.
+        const { held } = await this.journalsOf(t);
+        return this.orAsItStands(t, async () => {
+          const journal = await this.d.ledger.post(
+            {
+              idempotencyKey: refundSettleKey(t.idempotencyKey),
+              kind: REFUND_JOURNAL_KIND,
+              transferId: t.id,
+              effectiveAt: now,
+              postings: await this.refundLegs(t, held ? 'pending' : 'wallet'),
+              metadata: {
+                closure: true,
+                provider: this.d.provider,
+                refundId: refund.refundId,
+                loadId: refund.loadId,
+                ...(t.conversion ? { fx_rate_version: t.conversion.rateVersion, fx_rate_id: t.conversion.rateId, fromPurse: toWire(t.amount), toSource: toWire(t.conversion.received) } : {}),
+              },
+            },
+            this.stillAt(t, 'submitted', (j) => !j.returned),
+          );
+          return this.d.transfers.apply(t.id, 'settle', now, { journalId: journal.id });
         });
-        return this.d.transfers.apply(t.id, 'settle', now, { journalId: journal.id });
       }
     }
   }
 
+  /** The vendor's no: the set-aside is returned, once, then the refund ends `failed`. The code is kept with the return, for a run that stops between. */
+  private async giveBack(t: Transfer, failureCode: string, reason: string, now: Date): Promise<Transfer> {
+    const { held, returned } = await this.journalsOf(t);
+    return this.orAsItStands(t, async () => {
+      if (held && !returned) {
+        const { minor, currency } = t.amount;
+        const wallet = await this.d.accounts.memberAccount(t.fromPartyId!, 'wallet', currency);
+        const pending = await this.d.accounts.memberAccount(t.fromPartyId!, 'pending', currency);
+        await this.d.ledger.post(
+          {
+            idempotencyKey: `${holdKey(t.idempotencyKey)}:reversal`,
+            kind: 'reversal',
+            reversesId: held,
+            transferId: t.id,
+            effectiveAt: now,
+            postings: [
+              { accountId: pending, currency, amountMinor: minor },
+              { accountId: wallet, currency, amountMinor: -minor },
+            ],
+            metadata: { failureCode },
+          },
+          this.stillAt(t, 'submitted', (j) => !j.settled && !j.returned),
+        );
+      }
+      return this.d.transfers.apply(t.id, 'fail', now, { failureCode, reason, guard: this.stillAt(t, 'submitted', (j) => !j.settled) });
+    });
+  }
+
+  /** A submitted refund whose journal already says how it ended has only that to record: the vendor is not asked again. */
+  private async recordEnd(t: Transfer, now: Date): Promise<Transfer> {
+    const { settled, returned } = await this.journalsOf(t);
+    if (settled) return this.orAsItStands(t, () => this.d.transfers.apply(t.id, 'settle', now, { journalId: settled }));
+    if (returned) return this.giveBack(t, returned.failureCode ?? 'REFUND_FAILED', 'vendor refused the refund', now);
+    return t;
+  }
+
+  /** What the refund's journals say: its set-aside, what returned it (`reverses_id`: under any key, T-1998) and its settle. */
+  private async journalsOf(t: Transfer, db: Pick<SqlClient, 'query'> = this.d.db): Promise<RefundJournals> {
+    const r = await db.query<{ held: string | null; returned: string | null; code: string | null; settled: string | null }>(
+      `select h.id as held, r.id as returned, r.metadata->>'failureCode' as code, s.id as settled
+         from (values (1)) one left join ledger.journal h on h.idempotency_key = $1 left join ledger.journal r on r.reverses_id = h.id left join ledger.journal s on s.idempotency_key = $2`,
+      [holdKey(t.idempotencyKey), settleKey(t.idempotencyKey)],
+    );
+    const { held, returned, code, settled } = r.rows[0]!;
+    return { ...(held ? { held } : {}), ...(returned ? { returned: code ? { failureCode: code } : {} } : {}), ...(settled ? { settled } : {}) };
+  }
+
   /**
-   * The member's purse back to partner_settlement. Same currency: two legs. Converted: fx_position takes
+   * The guard of a refund's journals and ends, in their transaction: under the lock of the refund's row it is at `state`, and its journals pass. Lock
+   * order: the refund's row (after the wallet's advisory lock in the set-aside), then the balance rows.
+   */
+  private stillAt(t: Transfer, state: Transfer['state'], passes: (j: RefundJournals) => boolean = () => true): (tx: SqlClient) => Promise<void> {
+    return async (tx) => {
+      const now = (await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [t.id])).rows[0]?.state;
+      if (now !== state || !passes(await this.journalsOf(t, tx))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The refund has moved on');
+    };
+  }
+
+  /** A step that finds the refund moved on by another run answers with the refund as it stands. */
+  private async orAsItStands(t: Transfer, step: () => Promise<Transfer>): Promise<Transfer> {
+    try {
+      return await step();
+    } catch (e) {
+      if (!(e instanceof DomainError) || e.code !== 'IDEMPOTENCY_CONFLICT') throw e;
+      return (await this.d.transfers.get(t.id))!;
+    }
+  }
+
+  /**
+   * The amount set aside (or, of a refund submitted before T-2011, the wallet) back to partner_settlement. Same currency: two legs. Converted: fx_position takes
    * the purse amount and pays partner_settlement the source amount in the instrument's currency. Fee income
    * keeps the load's markup (ADR-015), so after a whole refund the club's FX position holds exactly the
    * shekels (or dollars) the markup earned.
    */
-  private async refundLegs(t: Transfer): Promise<Posting[]> {
+  private async refundLegs(t: Transfer, paidFrom: 'pending' | 'wallet'): Promise<Posting[]> {
     const { minor, currency } = t.amount;
-    const wallet = await this.d.accounts.memberAccount(t.fromPartyId!, 'wallet', currency);
+    const own = await this.d.accounts.memberAccount(t.fromPartyId!, paidFrom, currency);
     const c = t.conversion;
     if (!c) {
       const partner = await this.d.accounts.systemAccount('partner_settlement', currency);
       return [
-        { accountId: wallet, currency, amountMinor: minor },
+        { accountId: own, currency, amountMinor: minor },
         { accountId: partner, currency, amountMinor: -minor },
       ];
     }
     const to = c.received.currency;
     return [
-      { accountId: wallet, currency, amountMinor: minor },
+      { accountId: own, currency, amountMinor: minor },
       { accountId: await this.d.accounts.systemAccount('fx_position', currency), currency, amountMinor: -minor },
       { accountId: await this.d.accounts.systemAccount('fx_position', to), currency: to, amountMinor: c.received.minor },
       { accountId: await this.d.accounts.systemAccount('partner_settlement', to), currency: to, amountMinor: -c.received.minor },
@@ -353,6 +491,9 @@ export class ClosureService {
    *    guard's row lock if any (an `ops.transfer` row), then the `ops.account_balance` rows in account-id order. The ledger core NEVER takes
    *    `identity.user_account` (a source guard in closure-balance-race.test.ts fails on it). A caller's guard may take it, but only `for share`
    *    and before the balance rows: T-1351 adds exactly that to the load credit journals (`load`, `load_hold`, `load_release`; load-closed.ts).
+   *  - a refund of this closure (T-2011), each step a transaction of its own: its set-aside takes the `wallet:{id}` advisory lock, the refund's
+   *    `ops.transfer` row, then the balance rows; its settle and its return take the refund's row, then the balance rows; its cancel, submit and
+   *    end the refund's row alone. None takes the user row, and none is open while the vendor is asked.
    *  - a ledger correction (`approvals/ledger-correction.ts`, T-1998) is such a posting: the `ops.transfer` row of the transfer its first journal
    *    belongs to, then the `card-hold:` advisory lock when that journal is a card hold's, then the balance rows. It takes no user row, and nothing
    *    that holds a card hold's lock waits for a transfer row.
@@ -372,7 +513,7 @@ export class ClosureService {
    * Postgres refuses a locking clause on the nullable side of an outer join) and read AGAIN, because a posting that had written a row but not
    * committed is waited for by the `for share`, and only a new statement sees what it committed. Any non-zero balance returns from the
    * transaction having written nothing; after the commit the answer is the one a non-empty purse gets outside it (HOLDS_OUTSTANDING, OVERDRAWN,
-   * or the `open` view, whose next Close press refunds it through `close()`). `ledger.account` is never locked (`club_app` has no UPDATE on it).
+   * `refunding` when what stands in `pending` is the set-aside of a refund of this closure, or the `open` view, whose next Close press refunds it through `close()`). `ledger.account` is never locked (`club_app` has no UPDATE on it).
    * What the balance lock does NOT close: a balance row that does not exist yet cannot be locked, so a first posting in flight on it is not waited
    * for; and a load that settles AFTER this commit would credit the closed account. T-1349 refuses a new load, and T-1351's guard closes both
    * for loads: the credit journal takes the user row `for share`, so it either reads `closed` and posts nothing (the load is refused and refunded)
@@ -383,10 +524,10 @@ export class ClosureService {
    * If this commit comes first, the start's `for share` read sees `closed` and refuses before any bank call (T-1336).
    */
   private async settle(partyId: string, now: Date): Promise<ClosureView> {
-    const purses = await this.d.accounts.purses(partyId);
     const refunds = await this.refundTransfers(partyId);
-    if (refunds.some((t) => t.state === 'submitted')) return this.view(partyId, 'refunding', now);
-    if (purses.every((p) => p.available.minor === 0n && p.holds.minor === 0n)) {
+    if (refunds.some(isOpen)) return this.view(partyId, 'refunding', now);
+    const found = await this.balances(partyId);
+    if (found.every((b) => b.balance === 0n)) {
       const read = await this.perDiemRead(partyId);
       if (read.block) return this.perDiemBlockedView(partyId, read.block, read.enrolmentIds, now);
       const known = new Set(read.refs.map(refKey));
@@ -414,10 +555,7 @@ export class ClosureService {
       // ---- after the commit: no lock is held from here ----
       if (typeof outcome === 'object' && 'balances' in outcome) {
         // T-1345: a load settled between the read above and the lock. Nothing was written; the member presses Close again to have it refunded.
-        const holds = outcome.balances.some((b) => b.type === 'pending' && b.balance !== 0n);
-        if (holds) return this.blocked(partyId, 'HOLDS_OUTSTANDING', now);
-        if (outcome.balances.some((b) => b.type === 'wallet' && b.balance > 0n)) return this.blocked(partyId, 'OVERDRAWN', now);
-        return this.view(partyId, 'open', now);
+        return (await this.underWay(partyId, outcome.balances, now)) ?? this.view(partyId, 'open', now);
       }
       if (typeof outcome === 'object') return this.perDiemBlockedView(partyId, outcome.block, outcome.block.enrolmentIds, now);
       // Only now that the account is closed: a refund that failed above never reaches here, so it never revokes Apple access.
@@ -427,7 +565,39 @@ export class ClosureService {
       return this.view(partyId, 'closed', now);
     }
     const lastFailed = refunds.filter((t) => t.state === 'failed').sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))[0];
-    return this.blocked(partyId, lastFailed && Date.parse(lastFailed.updatedAt) >= now.getTime() - 60_000 ? 'REFUND_FAILED' : 'NO_REFUND_SOURCE', now);
+    if (lastFailed && Date.parse(lastFailed.updatedAt) >= now.getTime() - 60_000) return this.blocked(partyId, 'REFUND_FAILED', now);
+    const underWay = await this.underWay(partyId, found, now);
+    if (underWay) return underWay;
+    // A load can still take what is left (its refund was cancelled in this run): the next Close refunds it.
+    for (const currency of CURRENCIES) if (leftToRefund(found, currency) > 0n && (await this.refundableLoads(partyId, currency)).length > 0) return this.view(partyId, 'open', now);
+    return this.blocked(partyId, 'NO_REFUND_SOURCE', now);
+  }
+
+  /** The answer of balances that are not empty: a hold or an overdraft blocks, a refund's set-aside is `refunding`. */
+  private async underWay(partyId: string, balances: readonly PurseBalance[], now: Date): Promise<ClosureView | undefined> {
+    const reason = blockedBy(balances);
+    if (reason) return this.blocked(partyId, reason, now);
+    return balances.some((b) => b.type === 'pending' && b.balance !== 0n) ? this.view(partyId, 'refunding', now) : undefined;
+  }
+
+  /**
+   * The member's wallet and pending balances in one statement, each with the part of it that open closure refunds lay claim to (T-2011): of `pending`
+   * their set-asides in force, of a wallet the amounts of those that have none and are not paid yet.
+   */
+  private async balances(partyId: string, db: Pick<SqlClient, 'query'> = this.d.db): Promise<PurseBalance[]> {
+    const r = await db.query<{ id: string; type: 'wallet' | 'pending'; currency: Currency; balance: string; refunds: string }>(
+      `select a.id, a.type::text as type, a.currency::text as currency, coalesce(b.balance_minor, 0)::text as balance, o.refunds::text as refunds
+         from ledger.account a left join ops.account_balance b on b.account_id = a.id
+         left join lateral (
+           select coalesce(sum(t.amount_minor), 0) as refunds from ops.transfer t
+            where t.from_party_id = $1 and t.kind = 'refund' and t.idempotency_key like $2 and t.state in ('created', 'submitted') and t.currency = a.currency
+              and not exists (select 1 from ledger.journal s where s.idempotency_key = t.idempotency_key || $3)
+              and (a.type = 'pending') = exists (select 1 from ledger.journal h where h.idempotency_key = t.idempotency_key || $4 and not exists (select 1 from ledger.journal r where r.reverses_id = h.id))
+         ) o on true
+        where a.owner_party_id = $1 and a.type in ('wallet', 'pending') order by a.id`,
+      [partyId, `closure:${partyId}:%`, settleKey(''), holdKey('')],
+    );
+    return r.rows.map((x) => ({ id: x.id, type: x.type, currency: x.currency, balance: BigInt(x.balance), refunds: BigInt(x.refunds) }));
   }
 
   /**
@@ -435,17 +605,9 @@ export class ClosureService {
    * are credit-normal: a wallet balance below zero is money the member owns. A purse with no balance row reads zero and has nothing to lock.
    */
   private async lockedBalances(tx: SqlClient, partyId: string): Promise<PurseBalance[]> {
-    const read = async (): Promise<PurseBalance[]> => {
-      const r = await tx.query<{ id: string; type: 'wallet' | 'pending'; currency: string; balance: string }>(
-        `select a.id, a.type::text as type, a.currency::text as currency, coalesce(b.balance_minor, 0)::text as balance from ledger.account a left join ops.account_balance b on b.account_id = a.id where a.owner_party_id = $1 and a.type in ('wallet', 'pending') order by a.id`,
-        [partyId],
-      );
-      return r.rows.map((x) => ({ id: x.id, type: x.type, currency: x.currency, balance: BigInt(x.balance) }));
-    };
-    const first = await read();
-    if (first.length === 0) return first;
+    const first = await this.balances(partyId, tx);
     await tx.query(`select account_id from ops.account_balance where account_id = any($1::uuid[]) order by account_id for share`, [first.map((b) => b.id)]);
-    return read();
+    return this.balances(partyId, tx);
   }
 
   /** T-1332: the gate, then (only when it blocks) the case write and the blocked view. An outage throws PROVIDER_UNAVAILABLE and writes no case. */
@@ -565,30 +727,39 @@ export class ClosureService {
   /**
    * The member's settled loads that credited this purse, newest first, with what each can still give back
    * in the purse's currency. A converted load credited `received_minor` in the purse and took `amount_minor`
-   * from the instrument; its refunds so far are counted on both sides.
+   * from the instrument; its refunds so far, under every key of the load, are counted on both sides. A load is refunded once: only one whose
+   * refunds were all cancelled, never sent, is refunded again, under its key with the next number.
    */
   private async refundableLoads(partyId: string, currency: Currency): Promise<RefundableLoad[]> {
-    const r = await this.d.db.query<{ id: string; amount_minor: string; currency: Currency; received_minor: string | null; fx_rate_id: string | null; fx_rate_version: number | null; fx_rate_scaled: string | null; external_id: string; refunded: string; refunded_source: string }>(
-      `select t.id, t.amount_minor::text, t.currency, t.received_minor::text, t.fx_rate_id, t.fx_rate_version, t.fx_rate_scaled::text, x.external_id,
-              coalesce((select sum(r.amount_minor) from ops.transfer r where r.kind = 'refund' and r.idempotency_key = $3 || t.id and r.state <> 'failed'), 0)::text as refunded,
-              coalesce((select sum(coalesce(r.received_minor, r.amount_minor)) from ops.transfer r where r.kind = 'refund' and r.idempotency_key = $3 || t.id and r.state <> 'failed'), 0)::text as refunded_source
+    const r = await this.d.db.query<{ id: string; amount_minor: string; currency: Currency; received_minor: string | null; fx_rate_id: string | null; fx_rate_version: number | null; fx_rate_scaled: string | null; refunded: string; refunded_source: string; tries: number; final: boolean }>(
+      `select t.id, t.amount_minor::text, t.currency, t.received_minor::text, t.fx_rate_id, t.fx_rate_version, t.fx_rate_scaled::text,
+              r.refunded::text, r.refunded_source::text, r.tries, r.final
          from ops.transfer t join ops.external_ref x on x.entity_type = 'transfer' and x.entity_id = t.id and x.provider = $4
+         cross join lateral (
+           select coalesce(sum(f.amount_minor) filter (where f.state not in ('failed', 'cancelled')), 0) as refunded,
+                  coalesce(sum(coalesce(f.received_minor, f.amount_minor)) filter (where f.state not in ('failed', 'cancelled')), 0) as refunded_source,
+                  count(*)::int as tries, coalesce(bool_or(f.state <> 'cancelled'), false) as final
+             from ops.transfer f where f.from_party_id = $1 and f.kind = 'refund' and (f.idempotency_key = $3 || t.id or f.idempotency_key like $3 || t.id || ':%')
+         ) r
         where t.kind = 'load' and t.to_party_id = $1 and coalesce(t.received_currency, t.currency) = $2 and t.state = 'settled'
         order by (select max(e.id) from ops.transfer_event e where e.transfer_id = t.id) desc`,
       [partyId, currency, `closure:${partyId}:`, this.d.provider],
     );
     return r.rows
+      .filter((x) => !x.final)
       .map((x): RefundableLoad => {
         const credited = BigInt(x.received_minor ?? x.amount_minor);
-        const base = { transferId: x.id, vendorLoadId: x.external_id, refundable: credited - BigInt(x.refunded) };
+        const first = refundKey(partyId, x.id);
+        const base = { transferId: x.id, nextKey: x.tries === 0 ? first : `${first}:${x.tries + 1}`, refundable: credited - BigInt(x.refunded) };
         if (x.received_minor === null || x.fx_rate_id === null || x.fx_rate_version === null || x.fx_rate_scaled === null) return base;
         return { ...base, converted: { credited, paid: money(BigInt(x.amount_minor), x.currency), paidRemaining: BigInt(x.amount_minor) - BigInt(x.refunded_source), rateId: x.fx_rate_id, rateVersion: x.fx_rate_version, rateScaled: BigInt(x.fx_rate_scaled) } };
       })
       .filter((l) => l.refundable > 0n);
   }
 
-  private async refundTransfers(partyId: string, currency?: Currency): Promise<Transfer[]> {
-    const r = await this.d.db.query<{ id: string }>(`select id from ops.transfer where kind = 'refund' and idempotency_key like $1 ${currency ? 'and currency = $2' : ''} order by created_at, id`, currency ? [`closure:${partyId}:%`, currency] : [`closure:${partyId}:%`]);
+  /** The member's closure refunds, without the cancelled ones: those were never sent. */
+  private async refundTransfers(partyId: string): Promise<Transfer[]> {
+    const r = await this.d.db.query<{ id: string }>(`select id from ops.transfer where kind = 'refund' and idempotency_key like $1 and state <> 'cancelled' order by created_at, id`, [`closure:${partyId}:%`]);
     return this.d.transfers.getMany(r.rows.map((row) => row.id));
   }
 
@@ -603,13 +774,29 @@ export class ClosureService {
 interface PurseBalance {
   id: string;
   type: 'wallet' | 'pending';
-  currency: string;
+  currency: Currency;
   balance: bigint;
+  /** The part of it that open refunds of the closure lay claim to, positive. */
+  refunds: bigint;
+}
+
+/** What the wallet can still give to new refunds. */
+const leftToRefund = (balances: readonly PurseBalance[], currency: Currency): bigint => balances.filter((b) => b.type === 'wallet' && b.currency === currency).reduce((n, b) => n - b.balance - b.refunds, 0n);
+/** Money in `pending` that is not the set-aside of an open refund blocks the closure, and so does an overdrawn wallet. */
+const blockedBy = (balances: readonly PurseBalance[]): BlockedReason | undefined =>
+  balances.some((b) => b.type === 'pending' && -b.balance !== b.refunds) ? 'HOLDS_OUTSTANDING' : balances.some((b) => b.type === 'wallet' && b.balance > 0n) ? 'OVERDRAWN' : undefined;
+
+/** What the journals of a refund say (T-2011): the ids of its set-aside and its settle, and the return of the set-aside with the vendor's code. */
+interface RefundJournals {
+  held?: string;
+  returned?: { failureCode?: string };
+  settled?: string;
 }
 
 interface RefundableLoad {
   transferId: string;
-  vendorLoadId: string;
+  /** The key of the load's next refund. */
+  nextKey: string;
   /** What the load can still give back, in the purse's currency. */
   refundable: bigint;
   /** Set when the load converted into this purse: what it paid at the source, what of that is left, and the
