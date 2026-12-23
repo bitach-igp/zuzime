@@ -187,7 +187,7 @@ export function TransactionView({ model, hold, id, accountId }: { model: HomeMod
           </Txt>
           {Object.entries(details).map(([k, v]) => (
             <Txt key={k} tone="secondary">
-              {k}: {isolate(oneLine(v))}
+              {`\u2066${k}: ${isolate(oneLine(v))}\u2069`}
             </Txt>
           ))}
         </Card>

@@ -161,7 +161,8 @@ describe.each(['en', 'he'] as const)('TransactionView held payment (T-1749) (%s)
     await mount(locale, [CARD]);
     expect(screen.getByRole('heading').textContent).toBe(copy['tx.kind.card']);
     expect(screen.getByTestId('tx-counterparty').textContent).toBe('\u2068Café Nimrod\u2069');
-    expect(screen.getByTestId('tx-untrusted').textContent).toBe(`${copy['tx.details']}merchant: \u2068Nimrod\u2069note: \u2068table 4\u2069`);
+    expect(screen.getByTestId('tx-untrusted').textContent).toBe(`${copy['tx.details']}\u2066merchant: \u2068Nimrod\u2069\u2069\u2066note: \u2068table 4\u2069\u2069`);
+    // The merchant's field names are technical English: each line reads left to right in either language.
     for (const id of ['tx-hold', 'tx-cancel', 'tx-note', 'tx-word', 'tx-stale']) expect(screen.queryByTestId(id), id).toBeNull();
   });
 });
@@ -260,6 +261,6 @@ describe.each(['en', 'he'] as const)('TransactionView in the app\'s look (T-1951
     await mount(locale, [{ ...CARD, state: 'reversed', counterparty: 'Shop\u202E\n1', untrusted: { declineReason: 'X_\u202E9' } }]);
     expect(screen.getByTestId('tx-counterparty').textContent).toBe('\u2068Shop 1\u2069');
     expect(screen.getByTestId('tx-declined').textContent).toContain(copy['tx.declined.other'].replace('{code}', '\u2066X_9\u2069'));
-    expect(screen.getByTestId('tx-untrusted').textContent).toContain('declineReason: \u2068X_9\u2069');
+    expect(screen.getByTestId('tx-untrusted').textContent).toContain('\u2066declineReason: \u2068X_9\u2069\u2069');
   });
 });
