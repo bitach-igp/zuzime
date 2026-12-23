@@ -1,0 +1,102 @@
+// @vitest-environment jsdom
+// TST-WAL-008 the wallet's screens in English and Hebrew. T-1773: a card purchase shows its category in the app's words and its
+// country by name; a value that is not a known category or a country code is not shown, and merchant text is drawn as text.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, render, screen } from '@testing-library/react';
+import { ApiProvider, type Account, type Api, type Transaction } from '../../src/api.ts';
+import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
+import { memoryRouter, ParamsProvider, RouterProvider } from '../../src/navigation.ts';
+import { memorySession, SessionProvider } from '../../src/session.ts';
+import TransactionScreen from './transaction.tsx';
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const ils = (minor: string) => ({ minor, currency: 'ILS' as const });
+const PURSE: Account = { id: 'a1', currency: 'ILS', settled: ils('60000'), holds: ils('0'), available: ils('60000') };
+const CARD: Transaction = { id: 'row', kind: 'card', direction: 'out', amount: ils('1200'), at: '2026-11-10T08:00:00Z', state: 'settled', mcc: '5812', country: 'IL', category: 'food_drink' };
+const { mcc: _mcc, country: _country, category: _category, ...BARE } = CARD;
+
+/** The transaction screen on a purse that holds this one row. */
+async function open(locale: Locale, row: Transaction) {
+  const offAll = new Proxy({}, { get: () => () => Promise.reject(Object.assign(new Error('FEATURE_OFF'), { code: 'FEATURE_OFF', status: 404 })) });
+  const wallet = { listAccounts: async () => ({ items: [PURSE] }), listTransactions: async () => ({ items: [row] }) };
+  const api = new Proxy({ wallet, kyc: { status: async () => ({ status: 'approved', approvedTier: 'T2' }) }, cards: { listCards: async () => ({ items: [] }) } } as Record<string, unknown>, {
+    get: (target, name) => target[name as string] ?? offAll,
+  }) as unknown as Api;
+  render(
+    <ApiProvider value={api}>
+      <SessionProvider value={memorySession('d')}>
+        <RouterProvider value={memoryRouter()}>
+          <LocaleProvider value={locale}>
+            <ParamsProvider value={{ id: 'row', account: 'a1' }}>
+              <TransactionScreen />
+            </ParamsProvider>
+          </LocaleProvider>
+        </RouterProvider>
+      </SessionProvider>
+    </ApiProvider>,
+  );
+  await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+  return screen.getByTestId('screen-tx');
+}
+const shown = (id: string) => screen.queryByTestId(id)?.textContent;
+
+describe.each([
+  ['en', 'Food and drink', 'Israel'],
+  ['he', 'אוכל ושתייה', 'ישראל'],
+] as const)('TransactionView card purchase (T-1773) (%s)', (locale, category, country) => {
+  const labels = [COPY[locale]['tx.category'], COPY[locale]['tx.country']] as const;
+
+  it('shows the category and the country in the words of the language, each under its label', async () => {
+    const all = await open(locale, CARD);
+    expect([shown('tx-category'), shown('tx-country')]).toEqual([category, country]);
+    expect(all.textContent).toContain(`${labels[0]}${category}${labels[1]}${country}`);
+  });
+
+  it.each(['QQ', 'ZZ'])('a country code without a name (%s) is shown as the code', async (code) => {
+    await open(locale, { ...CARD, country: code });
+    expect(shown('tx-country')).toBe(code);
+  });
+
+  it('where the platform has no country names, the app names Israel and the United States itself and shows another by its code', async () => {
+    vi.stubGlobal('Intl', Object.create(Intl, { DisplayNames: { value: undefined } }));
+    for (const [code, name] of [['IL', country], ['US', COPY[locale]['tx.country.US']], ['FR', 'FR']]) {
+      await open(locale, { ...CARD, country: code! });
+      expect([shown('tx-category'), shown('tx-country')]).toEqual([category, name]);
+      cleanup();
+    }
+  });
+
+  it('one without the other shows only its own label', async () => {
+    const all = await open(locale, { ...BARE, category: 'other' });
+    expect(shown('tx-category')).toBe(COPY[locale]['member.category.other']);
+    expect(all.textContent).not.toContain(labels[1]);
+  });
+
+  it('a value that is not a known category or a country code is not shown, nor its label', async () => {
+    for (const [word, code] of [['<b>gifts</b>', '<i>Israel</i>'], ['toString', 'Il'], ['', ''], ['gifts', 'ISR']]) {
+      const all = await open(locale, { ...CARD, category: word as NonNullable<Transaction['category']>, country: code! });
+      expect([shown('tx-category'), shown('tx-country')], `${word} ${code}`).toEqual([undefined, undefined]);
+      for (const text of [...labels, 'member.category', 'gifts', 'ISR']) expect(all.textContent).not.toContain(text);
+      cleanup();
+    }
+  });
+
+  it('a row with neither, and a load whatever it carries, show neither label', async () => {
+    for (const row of [BARE, { ...CARD, kind: 'load', direction: 'in' }] as Transaction[]) {
+      const all = await open(locale, row);
+      for (const label of labels) expect(all.textContent, row.kind).not.toContain(label);
+      cleanup();
+    }
+  });
+
+  it('what the merchant sent is still drawn as plain text', async () => {
+    const all = await open(locale, { ...CARD, counterparty: '<b>Café</b> {code}', untrusted: { merchant: '<i>Nimrod</i>' } });
+    expect(shown('tx-counterparty')).toBe('<b>Café</b> {code}');
+    expect(shown('tx-untrusted')).toBe(`${COPY[locale]['tx.details']}merchant: <i>Nimrod</i>`);
+    expect(all.querySelector('b, i')).toBeNull();
+  });
+});
