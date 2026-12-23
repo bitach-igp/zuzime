@@ -8,11 +8,13 @@
 // and never renders a uuid; a recipient who cannot receive, or is gone, says so on the sheet.
 import fs from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { money } from '@zuz/domain';
+import { isUuidShape, money, uuidv7 } from '@zuz/domain';
 import { ApiError, createClient, type ApiProblem } from '@zuz/sdk';
 import type { Account, LastRecipientAnswer, MoneyWire, PaidPaymentRequest, PayApi, PaymentRequest, Split, Transfer, TransferPreview } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
+import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
+import { createSpentFlows, type SpentFlows } from '../../src/spent-flows.ts';
 import { askedByLine, askLine, available, buildQr, convertedTo, createPayModel, CONTEXT_CATEGORIES, createWhoHandoff, defaultPurse, formatMoney, inboxView, parseAmount, parseQr, partyIdOf, problemFor, purseOptions, recipientLabel, splitPreview, whoStepsOf, QUALIFICATION_BASES, WHO_NAME_MAX, WHO_STEPS, type PayDeps } from './pay.model.ts';
 
 const ME = '11111111-1111-7111-8111-111111111111';
@@ -929,6 +931,14 @@ describe('requests, splits and the inbox (M16–M18)', () => {
     const s = m.store.get();
     expect(s.split.created?.requests.map((r) => r.amount.minor)).toEqual(['5000', '5000', '5000']);
     expect(s.notice).toEqual({ key: 'pay.split.created', vars: { n: 3 } });
+    // T-1957: a made split empties the total and the people, so a second press makes nothing.
+    expect([s.split.totalText, s.split.participants]).toEqual(['', []]);
+    await m.createSplit();
+    expect(created).toEqual(['key-1']);
+    m.addParticipant(BOB);
+    m.addParticipant(CAL);
+    m.addParticipant('44444444-4444-7444-8444-444444444444');
+    expect(m.store.get().split.created).toBeUndefined();
     m.removeParticipant(CAL);
     expect(m.store.get().split.participants).toEqual([BOB, '44444444-4444-7444-8444-444444444444']);
     m.setSplitTotal('0.02');
@@ -2186,5 +2196,213 @@ describe('TST-PAY-001 the typed amount (T-1892)', () => {
     const { m } = model(api, { camera: { scanOnce: async () => ({ status: 'granted', payload: buildQr(BOB, amount) }) } });
     await m.scan();
     expect(parseAmount(m.store.get().amountText, 'ILS')).toEqual({ amount });
+  });
+});
+
+// T-1957 (REQ-PAY-005): each pass through the pay flow has an id, spent just before the send or the request leaves.
+describe('the spent pass (T-1957)', () => {
+  const HOUR = 3_600_000;
+  function memoryStorage() {
+    const items = new Map<string, string>();
+    return { items, getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v) };
+  }
+  const now = () => new Date();
+  function setup(opts: Parameters<typeof fakePay>[0] = {}, initial: Parameters<typeof createPayModel>[1] = {}, spent = createSpentFlows(memoryStorage(), now), extra: Partial<PayDeps> = {}) {
+    const fake = fakePay({ accounts: [purse('ILS', '100000')], ...opts });
+    const router = memoryRouter('/pay');
+    let n = 0;
+    const model = createPayModel({ pay: fake.api, router, newKey: () => `key-${++n}`, now, me: ME, spent, ...extra }, initial);
+    return { ...fake, router, model, spent };
+  }
+  const flowOf = (address: string) => new URLSearchParams(address.split('?')[1]).get('flow')!;
+  const filled = { recipient: BOB, amountText: '50', currency: 'ILS' as const, note: 'rent' };
+  /** An address of this run: its pass was issued to the member. */
+  const pass = (spent: SpentFlows, me = ME) => {
+    const flow = uuidv7();
+    spent.issue(me, flow);
+    return flow;
+  };
+
+  it('the address carries the id, and the id is spent when the send leaves', async () => {
+    const seen: string[] = [];
+    const t = setup({}, { recipient: BOB });
+    t.model.setAmount('50');
+    t.model.goConfirm();
+    const flow = flowOf(t.router.current());
+    expect(isUuidShape(flow)).toBe(true);
+    const send = t.api.send.bind(t.api);
+    const sheet = setup({}, { ...filled, flow }, t.spent);
+    sheet.api.send = async (i, k) => (seen.push(t.spent.check(ME, flow)), send(i, k));
+    expect(sheet.model.store.get().amountText).toBe('50');
+    await sheet.model.send();
+    expect(seen).toEqual(['unanswered']);
+    expect(t.spent.check(ME, flow)).toBe('answered');
+  });
+
+  it('an address whose pass is spent, old, missing or malformed starts without its amount and note', () => {
+    const spent = createSpentFlows(memoryStorage(), now);
+    const used = pass(spent);
+    spent.mark(ME, used);
+    spent.answered(ME, used);
+    for (const flow of [used, uuidv7(new Date(Date.now() - 25 * HOUR)), undefined, 'nonsense']) {
+      const s = setup({}, { ...filled, ...(flow ? { flow } : {}) }, spent).model.store.get();
+      expect([s.amountText, s.note, s.unanswered], String(flow)).toEqual(['', '', false]);
+    }
+    const s = setup({}, { ...filled, flow: pass(spent) }, spent).model.store.get();
+    expect([s.amountText, s.note]).toEqual(['50', 'rent']);
+  });
+
+  it('a record that cannot be read gives an empty amount; one that cannot be written still sends once', async () => {
+    const unread = createSpentFlows({ getItem: () => { throw new Error('locked'); }, setItem: () => undefined }, now);
+    const s = setup({}, { ...filled, flow: uuidv7() }, unread).model.store.get();
+    expect([s.amountText, s.unchecked]).toEqual(['', true]);
+    // Issued in this run and not sent: the store that throws does not block it.
+    const issued = setup({}, { ...filled, flow: pass(unread) }, unread);
+    expect([issued.model.store.get().amountText, issued.model.store.get().unchecked]).toEqual(['50', false]);
+    await issued.model.send();
+    expect(issued.sends).toHaveLength(1);
+    const unwritten = createSpentFlows({ getItem: () => null, setItem: () => { throw new Error('full'); } }, now);
+    const flow = pass(unwritten);
+    const t = setup({}, { ...filled, flow }, unwritten);
+    await t.model.send();
+    await t.model.send();
+    expect(t.sends).toHaveLength(1);
+    expect(setup({}, { ...filled, flow }, unwritten).model.store.get().amountText).toBe('');
+  });
+
+  it('only the answer api.ts calls a refusal takes the id off, or the conflict marked start_new_send', async () => {
+    const html = (status: number) => new ApiError(status, { type: 'about:blank', title: 'Unexpected response', status, code: 'VALIDATION_FAILED' });
+    const cases: [string, unknown, 'free' | 'unanswered'][] = [
+      ['limit', refusal('LIMIT_EXCEEDED', 422), 'free'],
+      ['funds', refusal('INSUFFICIENT_FUNDS', 422), 'free'],
+      ['step-up', refusal('STEP_UP_REQUIRED', 401), 'free'],
+      ['rate', refusal('RATE_LIMITED', 429), 'free'],
+      ['restart', refusal('IDEMPOTENCY_CONFLICT', 409, { reason: 'start_new_send' }), 'free'],
+      ['network', new Error('network'), 'unanswered'],
+      ['408', refusal('VALIDATION_FAILED', 408), 'unanswered'],
+      ['499', refusal('VALIDATION_FAILED', 499), 'unanswered'],
+      ['a proxy page', html(403), 'unanswered'],
+      ['not from the API', problem('LIMIT_EXCEEDED', 422), 'unanswered'],
+      ['503', refusal('PROVIDER_UNAVAILABLE', 503), 'unanswered'],
+      ['still running', refusal('IDEMPOTENCY_CONFLICT', 409), 'unanswered'],
+    ];
+    for (const [name, error, want] of cases) {
+      const spent = createSpentFlows(memoryStorage(), now);
+      const flow = pass(spent);
+      const t = setup({ fail: () => error }, { ...filled, flow }, spent);
+      await t.model.send();
+      expect(spent.check(ME, flow), name).toBe(want);
+    }
+    const spent = createSpentFlows(memoryStorage(), now);
+    const flow = pass(spent);
+    const failed = setup({ failed: {} }, { ...filled, flow }, spent);
+    await failed.model.send();
+    expect(spent.check(ME, flow)).toBe('free');
+  });
+
+  it('a refusal of a retry says nothing about the first try: the id stays', async () => {
+    for (const second of [refusal('RATE_LIMITED', 429), new PasskeyCancelled(), new NoPasskey()]) {
+      let n = 0;
+      const spent = createSpentFlows(memoryStorage(), now);
+      const flow = pass(spent);
+      const t = setup({ fail: () => (++n === 1 ? new Error('network') : second) }, { ...filled, flow }, spent);
+      await t.model.send();
+      await t.model.send();
+      expect(spent.check(ME, flow)).toBe('unanswered');
+      expect(t.model.store.get().error?.key).not.toBe('pay.send.notSent');
+    }
+  });
+
+  it('a passkey cancelled or missing at the step-up: nothing left, the id comes off and the sheet stays filled', async () => {
+    for (const e of [new PasskeyCancelled(), new NoPasskey()]) {
+      const spent = createSpentFlows(memoryStorage(), now);
+      const flow = pass(spent);
+      const t = setup({ fail: () => e }, { ...filled, flow }, spent);
+      await t.model.send();
+      const s = t.model.store.get();
+      expect([spent.check(ME, flow), s.amountText, s.note, s.busy, s.error?.key]).toEqual(['free', '50', 'rent', false, 'pay.send.notSent']);
+    }
+  });
+
+  it('two sheets on one address: after the first is told "failed" and the second sends, the first sends nothing', async () => {
+    for (const first of ['failed', 'refused', 'passkey'] as const) {
+      const spent = createSpentFlows(memoryStorage(), now);
+      const flow = pass(spent);
+      let n = 0;
+      const a = setup(first === 'failed' ? { failed: {} } : { fail: () => (++n === 1 ? (first === 'refused' ? refusal('LIMIT_EXCEEDED', 422) : new PasskeyCancelled()) : undefined) }, { ...filled, flow }, spent);
+      const b = setup({}, { ...filled, flow }, spent);
+      await a.model.send();
+      await b.model.send();
+      expect(b.sends).toHaveLength(1);
+      const tried = a.sends.length;
+      await a.model.send();
+      expect([a.sends.length, a.model.store.get().amountText], first).toEqual([tried, '']);
+    }
+  });
+
+  it('an address of another member of this browser starts empty, before and after a reload', () => {
+    const storage = memoryStorage();
+    const spent = createSpentFlows(storage, now);
+    const flow = pass(spent, BOB);
+    for (const of of [spent, createSpentFlows(storage, now)]) {
+      const s = setup({}, { ...filled, recipient: CAL, flow }, of).model.store.get();
+      expect([s.amountText, s.note]).toEqual(['', '']);
+    }
+  });
+
+  it('typing after a spent pass starts a new id; the note of an unanswered one is said', async () => {
+    const spent = createSpentFlows(memoryStorage(), now);
+    const flow = uuidv7();
+    spent.mark(ME, flow);
+    const t = setup({}, { recipient: BOB, currency: 'ILS', flow }, spent);
+    expect(t.model.store.get().unanswered).toBe(true);
+    t.model.setAmount('50');
+    expect(t.model.store.get().unanswered).toBe(false);
+    t.model.goConfirm();
+    expect(flowOf(t.router.current())).not.toBe(flow);
+    expect(spent.check(ME, flowOf(t.router.current()))).toBe('free');
+  });
+
+  it('retyping before anything left keeps the pass, so an earlier address of it is spent with it', () => {
+    const spent = createSpentFlows(memoryStorage(), now);
+    const t = setup({}, { ...filled, flow: pass(spent) }, spent);
+    const before = t.model.store.get().flow;
+    t.model.setAmount('70');
+    expect(t.model.store.get().flow).toBe(before);
+  });
+
+  it('a sheet built before the pass was spent elsewhere sends nothing', async () => {
+    const spent = createSpentFlows(memoryStorage(), now);
+    const flow = pass(spent);
+    const t = setup({}, { ...filled, flow }, spent);
+    t.spent.mark(ME, flow);
+    await t.model.send();
+    expect([t.sends.length, t.model.store.get().amountText]).toEqual([0, '']);
+  });
+
+  it('a scanned code is a new pass, carried in the address with its amount', async () => {
+    const spent = createSpentFlows(memoryStorage(), now);
+    const flow = uuidv7();
+    spent.mark(ME, flow);
+    const t = setup({}, { flow }, spent, { camera: { scanOnce: async () => ({ status: 'granted', payload: `zuz://pay?to=${BOB}&amount=5000&currency=ILS` }) } });
+    await t.model.scan();
+    expect(t.router.current()).toContain('amount=50');
+    expect(spent.check(ME, flowOf(t.router.current()))).toBe('free');
+  });
+
+  it('a request spends its pass, takes it off on a refusal, and is not made twice', async () => {
+    const t = setup({}, { recipient: BOB });
+    t.model.setAmount('20');
+    const flow = t.model.store.get().flow;
+    const a = t.model.request();
+    const b = t.model.request();
+    await Promise.all([a, b]);
+    await t.model.request();
+    expect(t.created).toHaveLength(1);
+    expect(t.spent.check(ME, flow)).toBe('answered');
+    expect(t.model.store.get().sent).toBe(true);
+    t.model.setRecipient(BOB);
+    expect(t.model.store.get().sent).toBe(false);
+    expect(t.model.store.get().flow).not.toBe(flow);
   });
 });

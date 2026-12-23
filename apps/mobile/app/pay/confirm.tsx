@@ -6,6 +6,7 @@
 // T-1186: with the wizard on the old context card never shows (the `who` screen asks all five), the sheet gives a one-line summary of the steps, and a conflict on the key shows a calm notice.
 import { useEffect } from 'react';
 import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src/components/index.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { usePayModel } from './index.tsx';
@@ -34,15 +35,32 @@ export function ConfirmView({ model }: { model: PayModel }) {
   const summary = s.who.enabled && s.who.collected && s.context.category !== undefined && s.who.basis !== undefined ? [s.who.name.trim(), t(`profile.category.${s.context.category}`, locale), t(`pay.basis.${s.who.basis}`, locale), orgName, amount].filter((x): x is string => !!x).join(' · ') : undefined;
   const orgs = s.who.organizations;
   const orgBlocked = s.who.enabled && s.who.collected && !done && !held && (orgs.status === 'failed' || (orgs.status === 'ready' && orgs.items.length === 0));
+  // T-1957: an address that was spent, or has no amount, offers no send.
+  const nothing = s.result === undefined && !('amount' in parsed);
+  // A send on its way holds back; an answered or an empty sheet leaves for Home; after a refusal back is the step before.
+  const leave = useFlowEnd(s.busy ? { href: FLOW_HOME, blocked: true } : s.result !== undefined || nothing ? { href: FLOW_HOME } : {});
+  const doneButton = <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />;
   const willReceive = done ? undefined : convertedTo(s.preview);
   const received = done ? convertedTo(s.result) : undefined;
   return (
     <Screen
       title={t('pay.confirm.title', locale)}
-      subtitle={t('pay.confirm.body', locale, { amount, to: recipientLabel(s, locale) })}
+      {...(nothing ? {} : { subtitle: t('pay.confirm.body', locale, { amount, to: recipientLabel(s, locale) }) })}
       testID="screen-pay-confirm"
-      footer={held ? <Button label={t('pay.hold.cancel', locale)} variant="destructive" onPress={() => void model.cancelHold()} loading={s.busy} testID="confirm-cancel-hold" /> : done ? undefined : <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void model.send()} loading={s.busy} testID="confirm-send" />}
+      footer={
+        held ? (
+          <>
+            {doneButton}
+            <Button label={t('pay.hold.cancel', locale)} variant="destructive" onPress={() => void model.cancelHold()} loading={s.busy} testID="confirm-cancel-hold" />
+          </>
+        ) : done || nothing ? (
+          doneButton
+        ) : (
+          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void model.send()} loading={s.busy} testID="confirm-send" />
+        )
+      }
     >
+      {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : s.unchecked ? 'pay.unchecked' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="confirm-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="confirm-error" /> : null}
       {s.error?.key === 'pay.who.refused' ? <Button label={t('pay.who.back', locale)} variant="secondary" onPress={model.backToWho} testID="confirm-back-to-who" /> : null}

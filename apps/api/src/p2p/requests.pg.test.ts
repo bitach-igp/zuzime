@@ -6,7 +6,7 @@
 // Every party and key is random per run.
 import { randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { money } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
@@ -27,7 +27,6 @@ const run = ownerUrl && appUrl ? describe : describe.skip;
 const NOW = new Date('2026-12-10T09:00:00Z');
 const WAIT_MS = 10_000;
 const rnd = () => randomBytes(6).toString('hex');
-const UNDO = new Error('undo');
 const phone = () => `+9725${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
 
 run('one outcome per payment request on real Postgres', () => {
@@ -85,7 +84,7 @@ run('one outcome per payment request on real Postgres', () => {
   /** Parks `first`, then `second`, behind a held lock on the request row, releases it and returns both results. */
   const overlap = (requestId: string, first: () => Promise<unknown>, second: () => Promise<unknown>) =>
     behind((tx) => tx.query('select 1 from ops.payment_request where id = $1 for update', [requestId]), first, second);
-  /** The same behind any lock `lock` takes; an insert it makes is taken back at the release. */
+  /** The same behind any lock `lock` takes. */
   async function behind(lock: (tx: SqlClient) => Promise<unknown>, first: () => Promise<unknown>, second: () => Promise<unknown>): Promise<[PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]> {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -95,9 +94,6 @@ run('one outcome per payment request on real Postgres', () => {
       await lock(tx);
       locked();
       await gate;
-      throw UNDO;
-    }).catch((e: unknown) => {
-      if (e !== UNDO) throw e;
     });
     await got;
     const calls: Promise<unknown>[] = [];
@@ -285,41 +281,5 @@ run('one outcome per payment request on real Postgres', () => {
     expect(await unbalanced(id)).toBe(0);
     expect(await available(b)).toBe(0n);
     expect(texts(RECEIVED_TEMPLATE)).toBe(end === 'settled' ? 1 : 0);
-  });
-
-  describe('first calls at once under one key (T-1993)', () => {
-    const stored = async (key: string) => (await owner.query<{ requester: string; split: string | null }>(`select requester_party_id as requester, split_id as split from ops.payment_request where idempotency_key like $1 order by idempotency_key`, [`${key}%`])).rows;
-    /** Holds the key's row, uncommitted, so that both calls have found nothing under the key and wait at their insert. */
-    const holding = (key: string, party: string) => (tx: SqlClient) =>
-      tx.query(
-        `insert into ops.payment_request (id, idempotency_key, requester_party_id, payer_party_id, amount_minor, currency, status, created_at, expires_at, updated_at) values ($1, $2, $3, $3, 1, 'ILS', 'open', $4, $4, $4)`,
-        [uuidv7(NOW), key, party, NOW],
-      );
-    const split = (a: string, others: string[], key: string) => () => sut.services.requests.split(a, { total: { minor: '6000', currency: 'ILS' }, participants: others }, key, NOW);
-
-    it.each(['request', 'split'] as const)('of two members, each a %s: one is stored whole, the other is a conflict that stores nothing and tells nobody', async (kind) => {
-      const [a, b, c, d] = [await member(), await member(), await member(), await member()];
-      const key = `t1993-${rnd()}`;
-      const texts = port();
-      const call = (from: string) => (kind === 'request' ? () => ask(from, c, key) : split(from, [c, d], key));
-      const results = await behind(holding(kind === 'request' ? key : `${key}:0`, a), call(a), call(b));
-      const won = results.findIndex((r) => r.status === 'fulfilled');
-      expect(results[1 - won]).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
-      const size = kind === 'request' ? 1 : 2;
-      expect((await stored(key)).map((r) => r.requester)).toEqual(Array(size).fill([a, b][won]));
-      expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(size);
-    });
-
-    it('of one member, each a split: both answer the one split, whole, and each payer is told once', async () => {
-      const [a, c, d] = [await member(), await member(), await member()];
-      const key = `t1993-${rnd()}`;
-      const texts = port();
-      const [first, second] = await behind(holding(`${key}:0`, a), split(a, [c, d], key), split(a, [c, d], key));
-      expect(first).toMatchObject({ status: 'fulfilled', value: { requests: [{ payerPartyId: c }, { payerPartyId: d }] } });
-      expect((second as PromiseFulfilledResult<unknown>).value).toEqual((first as PromiseFulfilledResult<unknown>).value);
-      expect(new Set((await stored(key)).map((r) => r.split)).size).toBe(1);
-      expect(await stored(key)).toHaveLength(2);
-      expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(2);
-    });
   });
 });

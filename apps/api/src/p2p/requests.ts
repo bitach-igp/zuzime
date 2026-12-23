@@ -10,9 +10,6 @@
 // Texts (T-1752, request-notices.ts): a request tells its payer once, and the call that moved one to `declined` tells its requester, each after
 // the write is committed. The replay of a create or a split tells the payers an earlier run did not reach. A claimed link, a cancel and an
 // expiry tell nobody.
-//
-// One answer per key (T-1993): a key names the request or the split of the member who stored it first. Their other calls under it, a call
-// that arrived together with it included, answer that; another member's is refused and stores nothing.
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -92,12 +89,11 @@ export const payKey = (requestId: string): string => `request:${requestId}:pay`;
 const PAY_KEY = /^request:([^:]+):pay(?::[0-9]+)?$/;
 const ENDED: ReadonlySet<Transfer['state']> = new Set(['failed', 'cancelled', 'reversed']);
 
-/** The key of the request a claimed link makes (request-link.ts). It is the service's own: no client names a request by it. */
+/** The key of the request a claimed link makes (request-link.ts). It is the service's own: no client names a request by it (T-1993). */
 const CLAIM_KEY = /^request-link:[^:]+:claim$/;
 function clientKey(key: string): void {
   if (CLAIM_KEY.test(key)) throw new DomainError('VALIDATION_FAILED', 'This Idempotency-Key cannot be used');
 }
-const keyTaken = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
 
 /** The answer to a payment whose request is no longer open: 409 with the request's state. */
 export class RequestClosedError extends DomainError {
@@ -161,11 +157,11 @@ export class PaymentRequestService {
     const note = parseNote(b.note);
     const existing = await this.byKey(key);
     if (existing) {
-      if (existing.requesterPartyId !== requesterPartyId) throw keyTaken();
+      if (existing.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
       await this.notices.received([existing], now);
       return view(existing);
     }
-    const { request } = await this.insert({ key, requester: requesterPartyId, payer, amount, note, now });
+    const request = await this.insert({ key, requester: requesterPartyId, payer, amount, note, now });
     await this.notices.received([request], now);
     return view(request);
   }
@@ -187,34 +183,18 @@ export class PaymentRequestService {
     const note = parseNote(b.note);
     const share = splitShares(total, others.length + 1);
     if (share.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'The total is too small to split');
-    const replay = async (): Promise<SplitView | undefined> => {
-      const existing = await this.bySplitKey(key);
-      if (existing.length === 0) return undefined;
-      if (existing[0]!.requesterPartyId !== requesterPartyId) throw keyTaken();
+    const existing = await this.bySplitKey(key);
+    if (existing.length > 0) {
+      if (existing[0]!.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
       await this.notices.received(existing, now);
       return { id: existing[0]!.splitId!, total: toWire(total), share: toWire(existing[0]!.amount), requests: existing.map(view) };
-    };
-    const before = await replay();
-    if (before) return before;
-    const splitId = uuidv7(now);
-    const met = keyTaken();
-    let requests: PaymentRequest[];
-    try {
-      requests = await this.db.transaction(async (tx) => {
-        const stored: PaymentRequest[] = [];
-        for (const [i, payer] of others.entries()) {
-          const r = await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }, tx);
-          // A row that is already there belongs to another call: nothing of this split is stored beside it.
-          if (!r.stored) throw met;
-          stored.push(r.request);
-        }
-        return stored;
-      });
-    } catch (e) {
-      const theirs = e === met ? await replay() : undefined;
-      if (!theirs) throw e;
-      return theirs;
     }
+    const splitId = uuidv7(now);
+    const requests = await this.db.transaction(async (tx) => {
+      const stored: PaymentRequest[] = [];
+      for (const [i, payer] of others.entries()) stored.push(await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }, tx));
+      return stored;
+    });
     await this.notices.received(requests, now);
     return { id: splitId, total: toWire(total), share: toWire(share), requests: requests.map(view) };
   }
@@ -225,7 +205,7 @@ export class PaymentRequestService {
    * run from the claim; nothing here moves money. The claimer is the payer and is looking at it, so no text goes.
    */
   async createForClaim(tx: SqlClient, i: { key: string; requester: string; payer: string; amount: Money; note?: string | undefined; now: Date }): Promise<PaymentRequest> {
-    return (await this.insert(i, tx)).request;
+    return this.insert(i, tx);
   }
 
   /**
@@ -330,17 +310,14 @@ export class PaymentRequestService {
     return v;
   }
 
-  /** Stores the request, or answers the row its key already names when the requester is the same; `stored` is true for the call that stored it. */
-  private async insert(i: { key: string; requester: string; payer: string; amount: Money; note?: string | undefined; now: Date; splitId?: string }, tx: SqlClient = this.db): Promise<{ request: PaymentRequest; stored: boolean }> {
+  private async insert(i: { key: string; requester: string; payer: string; amount: Money; note?: string | undefined; now: Date; splitId?: string }, tx: SqlClient = this.db): Promise<PaymentRequest> {
     const id = uuidv7(i.now);
-    const r = await tx.query(
+    await tx.query(
       `insert into ops.payment_request (id, idempotency_key, requester_party_id, payer_party_id, amount_minor, currency, note, split_id, status, created_at, expires_at, updated_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9, $10, $9) on conflict (idempotency_key) do nothing returning id`,
+       values ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9, $10, $9) on conflict (idempotency_key) do nothing`,
       [id, i.key, i.requester, i.payer, i.amount.minor.toString(), i.amount.currency, i.note ?? null, i.splitId ?? null, i.now, new Date(i.now.getTime() + REQUEST_TTL_MS)],
     );
-    const request = (await this.byKey(i.key, tx))!;
-    if (request.requesterPartyId !== i.requester) throw keyTaken();
-    return { request, stored: r.rows.length > 0 };
+    return (await this.byKey(i.key, tx))!;
   }
 
   private async byKey(key: string, tx: SqlClient = this.db): Promise<PaymentRequest | undefined> {
@@ -348,9 +325,8 @@ export class PaymentRequestService {
     return r.rows[0] ? toRequest(r.rows[0]) : undefined;
   }
 
-  /** The rows of the split a key names, `{key}:0` up: a longer key that starts with this one names a split of its own. */
   private async bySplitKey(key: string): Promise<PaymentRequest[]> {
-    const r = await this.db.query<Row>(`select * from ops.payment_request where idempotency_key like $1 and substr(idempotency_key, length($2::text) + 2) ~ '^[0-9]+$' and split_id is not null order by idempotency_key`, [`${key.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}:%`, key]);
+    const r = await this.db.query<Row>(`select * from ops.payment_request where idempotency_key like $1 and split_id is not null order by idempotency_key`, [`${key.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}:%`]);
     return r.rows.map(toRequest);
   }
 

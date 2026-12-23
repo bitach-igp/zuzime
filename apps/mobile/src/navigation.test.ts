@@ -4,12 +4,25 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { APP_LINK_PATHS, LINK_HOST, systemPathFor } from './deep-links.ts';
-import { visibleTabs } from './navigation.ts';
+import { memoryRouter, TABS, visibleTabs } from './navigation.ts';
+import { ICONS } from './components/icons.generated.ts';
 import type { CapabilityState, ServiceStatus } from './api.ts';
 
 const status = (o: Partial<Record<'card' | 'fx' | 'p2p' | 'payouts' | 'wallet', CapabilityState>> = {}): ServiceStatus => ({ capabilities: { card: 'off', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off', ...o }, features: { 'growth.referral': false } });
 const keys = (i: Parameters<typeof visibleTabs>[0]) => visibleTabs(i).map((t) => t.key);
 const off = { status: status(), features: {}, requestLinkOn: false, inviteOn: false };
+
+describe('finish (T-1957)', () => {
+  it('goes to the screen and leaves nothing behind it', () => {
+    const r = memoryRouter('/pay');
+    r.push('/pay/amount');
+    r.push('/pay/confirm');
+    r.finish('/(tabs)/home');
+    expect(r.history).toEqual(['/(tabs)/home']);
+    r.back();
+    expect(r.current()).toBe('/(tabs)/home');
+  });
+});
 
 describe('visibleTabs', () => {
   it('with everything off, only Home and Help', () => {
@@ -34,6 +47,11 @@ describe('visibleTabs', () => {
       expect(keys({ ...off, features: { [flag]: true } })).toEqual(['home', 'club', 'help']);
     }
     expect(keys({ ...off, features: { 'esim.airalo': false, 'phase1.requestLink': true, 'card.virtual': true } })).toEqual(['home', 'help']);
+  });
+
+  it('each tab has its own icon and the active one of it (T-1939)', () => {
+    expect(TABS.map((t) => t.icon)).toEqual(TABS.map((t) => `tab-${t.key}`));
+    for (const t of TABS) expect([ICONS[t.icon], ICONS[`${t.icon}-active`]].every(Boolean)).toBe(true);
   });
 
   it('keeps TABS order when everything is on', () => {

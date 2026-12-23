@@ -1,5 +1,6 @@
 // M16 request: ask a member for a sum, payable for 14 days.
 import { Banner, Button, Screen, TextField } from '../../src/components/index.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
@@ -17,8 +18,9 @@ export function RequestView({ model }: { model: PayModel }) {
   const router = useRouter();
   // Shown only once the API answers for request links (T-1136): FEATURE_OFF, an error or no answer yet leave it hidden.
   const linksOn = useRequestLinksOn();
+  const leave = useFlowEnd(s.sent ? { href: FLOW_HOME } : {});
   return (
-    <Screen title={t('pay.request.title', locale)} testID="screen-pay-request" footer={<Button label={t('pay.request.action', locale)} onPress={() => void model.request()} loading={s.busy} disabled={!s.recipient.trim() || !s.amountText.trim()} testID="request-send" />}>
+    <Screen title={t('pay.request.title', locale)} testID="screen-pay-request" footer={s.sent ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.request.action', locale)} onPress={() => void model.request()} loading={s.busy} disabled={!s.recipient.trim() || !s.amountText.trim()} testID="request-send" />}>
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="request-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="request-notice" /> : null}
       <TextField label={t('pay.recipient.label', locale)} value={s.recipient} onChangeText={model.setRecipient} autoCapitalize="none" autoCorrect={false} testID="request-recipient" />
