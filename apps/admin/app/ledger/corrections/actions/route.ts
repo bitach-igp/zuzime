@@ -6,7 +6,7 @@
 import { isUuidShape } from '@zuz/domain';
 import { getAdminData } from '../../../../src/data/index.ts';
 import { AdminDataError } from '../../../../src/data/types.ts';
-import { correctionErrorWords, correctionRefusal, correctionRetryPage, CORRECTIONS_HREF, isOpen, parseProposal, parseReason, problemWords, type CorrectionProblem, type CorrectionTyped } from '../../../../src/ledger/corrections.ts';
+import { correctionRefusal, correctionRetryPage, CORRECTIONS_HREF, isOpen, parseProposal, parseReason, problemWords, type CorrectionProblem, type CorrectionTyped } from '../../../../src/ledger/corrections.ts';
 import { currentActor, problem } from '../../../../src/ui/actor.ts';
 import { STEP_UP_PROMPT_HEADER } from '../../../../src/ui/step-up-copy.ts';
 import { withStepUpRoute } from '../../../../src/ui/step-up-route.ts';
@@ -38,7 +38,7 @@ async function post(request: Request): Promise<Response> {
     try {
       // The same form sent again answers its first proposal, whatever has become of it and with the reason it had then.
       const answered = await data.proposeLedgerCorrection(parsed.input, by, now);
-      if (!isOpen(answered, now)) return stay(typed, { status: 409, code: 'PROPOSE_SETTLED', words: correctionErrorWords('PROPOSE_SETTLED')! });
+      if (!isOpen(answered, now)) return to(`error=PROPOSE_SETTLED&journal=${encodeURIComponent(parsed.input.journalId)}`);
       return to(answered.reason === parsed.input.reason ? 'done=proposed' : 'done=proposed_before');
     } catch (e) {
       if (e instanceof AdminDataError) return stay(typed, correctionRefusal('propose', e));

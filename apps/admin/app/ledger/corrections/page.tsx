@@ -1,6 +1,7 @@
 // Ledger corrections (T-1810, REQ-LED-001, REQ-ADM-002): every correction, newest first, with its journal, its approvals and the reversing
 // journal once that is posted. Another finance person approves, the proposer may withdraw, and one that is approved and not posted is
 // marked so, with a button that sends the approval again. Zuz finance only. Reasons are staff text, shown as text.
+import { isUuidShape } from '@zuz/domain';
 import { getAdminData } from '../../../src/data/index.ts';
 import { AdminDataError, type AdminActor, type LedgerCorrectionPage, type LedgerCorrectionRow } from '../../../src/data/types.ts';
 import { approvalsWords, canApprove, canPost, canReject, correctionDoneWords, correctionErrorWords, CORRECTIONS_ACTION, correctionsHref, FILTERS, isOpen, isProposer, isUnposted, listErrorWords, neededWords, REASON_MAX, stateWords, statusFrom } from '../../../src/ledger/corrections.ts';
@@ -54,6 +55,9 @@ export default async function LedgerCorrectionsPage({ searchParams }: { searchPa
   const actor = await currentActor();
   const now = new Date();
   const error = correctionErrorWords(one('error'));
+  // The journal whose form had already proposed: its page has a new form.
+  const journal = one('journal');
+  const settled = one('error') === 'PROPOSE_SETTLED' && journal !== undefined && isUuidShape(journal) ? journal : undefined;
   const done = correctionDoneWords(one('done'));
   let page: LedgerCorrectionPage | undefined;
   let unread: string | undefined;
@@ -72,6 +76,12 @@ export default async function LedgerCorrectionsPage({ searchParams }: { searchPa
       {error ? (
         <p className="tag red" role="alert">
           {error}
+          {settled ? (
+            <>
+              {' '}
+              <a href={journalHref(settled)}>Open the journal</a>
+            </>
+          ) : null}
         </p>
       ) : null}
       {done ? (

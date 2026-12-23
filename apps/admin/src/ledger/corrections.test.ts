@@ -220,8 +220,19 @@ describe('the corrections page, the journal page and their actions (T-1810)', ()
     expect(to(await send(propose))).toBe(`${back}?done=proposed_before`);
     for (const answered of [{ ...open, status: 'expired' }, posted, { ...open, expiresAt: NOW.toISOString() }]) {
       data.proposeLedgerCorrection!.mockResolvedValueOnce(answered);
-      expect(await words(await send(propose, true))).toBe(correctionErrorWords('PROPOSE_SETTLED'));
+      expect(to(await send(propose))).toBe(`${back}?error=PROPOSE_SETTLED&journal=${JOURNAL}`);
     }
+  });
+
+  it('links the journal’s page, where a new form is, when what a form proposed is already settled; only a whole id is linked', async () => {
+    items = [];
+    const link = `<a href="/ledger/${JOURNAL}">Open the journal</a>`;
+    const html = await page({ error: 'PROPOSE_SETTLED', journal: JOURNAL });
+    expect(html).toContain(correctionErrorWords('PROPOSE_SETTLED'));
+    expect(html).toContain(link);
+    expect(correctionErrorWords('PROPOSE_SETTLED')).not.toMatch(/reload/i);
+    expect(await page({ error: 'PROPOSE_SETTLED', journal: '../customers' })).not.toContain('Open the journal');
+    expect(await page({ error: 'DECIDED', journal: JOURNAL })).not.toContain(link);
   });
 
   it('keeps what was typed and the attempt key when a proposal does not go through, never in an address', async () => {
@@ -261,14 +272,21 @@ describe('the corrections page, the journal page and their actions (T-1810)', ()
     expect(to(await send(approve))).toBe(`${back}?error=APPROVE_UNCLEAR`);
   });
 
-  it('shows the API’s own line when the last approval posts nothing, and says that the correction is approved', async () => {
+  it('shows the API’s own line when an approval posts nothing, and leaves to the list whether the correction is approved', async () => {
+    for (const text of ['The transfer of this journal is processing and has not ended: wait for its end, then correct the journal', 'A text this console does not know']) {
+      data.approveLedgerCorrection!.mockRejectedValueOnce(conflict(text));
+      const answer = await words(await send(approve, true));
+      expect(answer).toContain(text);
+      expect(answer).toContain('No reversing journal was posted by this answer');
+      expect(answer).toContain('Look at the list of corrections');
+      expect(answer).not.toMatch(/the correction is approved|approval (is|was) counted/i);
+    }
     const line = 'The settle of this transfer is in force: correct that journal first, then the <hold>';
     data.approveLedgerCorrection!.mockRejectedValue(conflict(line));
     const prompted = await send(approve, true);
     expect(prompted.status).toBe(409);
     const said = await words(prompted);
     expect(said).toContain(line);
-    expect(said).toContain('is approved, but no reversing journal was posted');
     expect(said).toContain('try again');
     const plain = await send(approve);
     expect([plain.status, to(plain)]).toEqual([409, null]);

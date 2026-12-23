@@ -1547,6 +1547,8 @@ describe('the ledger corrections (T-1810)', () => {
     const made = await mem.proposeLedgerCorrection({ journalId: target.id, reason: 'Loaded twice', key: 'form-key-1' }, ann!, NOW);
     expect(made).toMatchObject({ status: 'awaiting_second_approval', approvals: 0, required: 2, requestedBy: 'fin-a' });
     expect(await mem.proposeLedgerCorrection({ journalId: target.id, reason: 'Again', key: 'form-key-1' }, ann!, NOW)).toEqual(made);
+    const elsewhere = (await mem.listLedgerJournals({ by: 'partyId', id: NOA }, undefined, WHO)).items.find((j) => !j.reversedById && j.id !== target.id)!;
+    await expect(mem.proposeLedgerCorrection({ journalId: elsewhere.id, reason: 'Loaded twice', key: 'form-key-1' }, ann!, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: undefined, message: 'This Idempotency-Key was used for another correction' });
     const other = await mem.proposeLedgerCorrection({ journalId: target.id, reason: 'Same one', key: 'form-key-2' }, ann!, NOW);
     await expect(mem.approveLedgerCorrection(made.id, ann!, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN', field: 'own' });
     const first = await mem.approveLedgerCorrection(made.id, ben!, NOW);

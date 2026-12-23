@@ -85,7 +85,7 @@ const ERROR_WORDS: Record<string, string> = {
   DECIDED: 'Nothing changed: this correction was already decided or its time is over. The list shows how it ended.',
   PROPOSE_NOT_FOUND: 'That journal was not found, so nothing was proposed.',
   PROPOSE_REVERSED: 'This journal is already reversed, so nothing was proposed. Reload the page to see the journal that reversed it.',
-  PROPOSE_SETTLED: 'What this form proposed is already decided or its time is over, so nothing new is waiting. Look at the list of corrections, and reload this page to propose again.',
+  PROPOSE_SETTLED: 'What this form proposed is already decided or its time is over, so nothing new is waiting. The list shows how it ended. A new proposal is made on the journal’s page.',
   PROPOSE_UNKNOWN: 'No answer came back, so we do not know whether the correction was proposed. Look at the list of corrections. Sending this same form again does not make a second proposal.',
   APPROVE_REVERSED: 'This journal is already reversed, so nothing was posted now. If the correction shows no reversing journal of its own, another one reversed the journal and this one will not post.',
   APPROVE_UNKNOWN: 'No answer came back, so we do not know whether the approval was counted or the reversing journal was posted. Look at the list before doing anything else.',
@@ -111,7 +111,7 @@ export function correctionRefusal(action: CorrectionAction, e: AdminDataError): 
     if (e.field === 'reversed') return is(409, `${verb}_REVERSED`);
     const words =
       action === 'approve'
-        ? `The correction is approved, but no reversing journal was posted. The ledger’s answer: “${e.message}”. It stays in the list of corrections as approved, not posted: when the ledger allows it, any finance person other than its proposer can try again there.`
+        ? `No reversing journal was posted by this answer. The ledger’s answer: “${e.message}”. Look at the list of corrections: if it shows this one as approved, not posted, any finance person other than its proposer can try again there when the ledger allows it.`
         : `Nothing was done. The ledger’s answer: “${e.message}”.`;
     return { status: 409, code: 'LEDGER', words };
   }

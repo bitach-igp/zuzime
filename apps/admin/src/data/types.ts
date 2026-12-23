@@ -888,8 +888,8 @@ export class LedgerCorrectionOutcomeUnknownError extends AdminDataError {
 }
 /**
  * Zuz finance only. A refused write is told apart by `field`: FORBIDDEN `own` (the proposer) or `session`; CONFLICT `decided`, `reversed` or
- * `rate`. A CONFLICT with no field is the ledger refusing to reverse this journal now, its message the API's own line: at an approval, the
- * correction is approved by then and not posted.
+ * `rate`. A CONFLICT with no field is any other refusal, its message the API's own line: nothing was posted by it, and at an approval only the
+ * list says whether the correction is approved.
  */
 export interface AdminData {
   listLedgerCorrections(filter: { status?: LedgerCorrectionStatus | undefined; cursor?: string | undefined }, by: AdminActor): Promise<LedgerCorrectionPage>;

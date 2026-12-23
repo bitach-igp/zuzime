@@ -1076,7 +1076,10 @@ function memoryLedger(
     async proposeLedgerCorrection({ journalId, reason, key }, by, now) {
       requireFinance(by);
       const again = corrections.find((c) => c.key === key);
-      if (again) return shown(again, now);
+      if (again) {
+        if (again.row.journalId !== journalId.toLowerCase()) throw new AdminDataError('CONFLICT', 'This Idempotency-Key was used for another correction');
+        return shown(again, now);
+      }
       const target = journals.find((j) => j.id === journalId.toLowerCase());
       if (!target) throw new AdminDataError('NOT_FOUND', 'Journal not found');
       if (target.reversedById) throw new AdminDataError('CONFLICT', 'Journal already reversed', 'reversed');
