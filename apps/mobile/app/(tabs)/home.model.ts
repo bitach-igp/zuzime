@@ -7,12 +7,16 @@
 // text, never a link) and its quick action is hidden, as are actions for anything not ok. T-0529: Home reaches
 // M12 (requests and splits) and M33 (the receiving currency), and the identity card says only what the
 // member's tier still lacks: a T1 member is told about the card, never that payments are locked. T-0532: a
-// "Your name" row reads the name others see, or "Not set", and opens the screen that sets it.
+// "Your name" row reads the name others see, or "Not set", and opens the screen that sets it. T-1946: the settings rows are on
+// /settings (T-1945); the name is now the title's greeting, and Home keeps only the profile and qualification rows, for the state
+// with nothing else to show.
 import { format, fromWire, money, type Currency, type Money } from '@zuz/domain';
-import { errorIs, surfaceOn, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type ServiceStatus, type SignInMethodsApi, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
+import { errorIs, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ServiceStatus, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
 import { PROFILE_HREF, PROFILE_SETTINGS_HREF } from '../(auth)/profile.model.ts';
 import { safeReturnTo } from '../../src/consent.ts';
 
+/** The Settings page (T-1945), opened by the avatar in Home's header. */
+export const SETTINGS_HREF = '/settings';
 /** Where 'My referral code' lives (T-1137). */
 export const REFERRAL_SETTINGS_HREF = '/settings/referral';
 /** Where 'Your qualification' lives (T-1756). */
@@ -22,7 +26,6 @@ export const NOTIFICATIONS_SETTINGS_HREF = '/settings/notifications';
 /** Where 'Sign-in methods' lives (T-1920). */
 export const SIGN_IN_METHODS_SETTINGS_HREF = '/settings/sign-in-methods';
 import type { IntentGate } from '../intent.model.ts';
-import { FUNDER_LINK_FLAG, FUNDING_LINKS_HREF } from '../settings/funding-links.model.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, INTENT_HREF, TABS, type Router } from '../../src/navigation.ts';
@@ -72,22 +75,18 @@ export interface HomeState {
   proposalsWaiting: number;
   /** The name others see when they pay the member (T-0532): "Avi E.", or undefined while none is set or unknown. */
   displayName?: string | undefined;
+  /** The member's first name, for the greeting (T-1946); undefined while none is set or unknown. */
+  firstName?: string | undefined;
   /** The Israel profile row (T-1102) shows only while the profile surface answers (`phase1.recipientProfile` on); FEATURE_OFF or any failure hides it. */
   profileAvailable: boolean;
   /** The 'Your qualification' row (T-1756) shows only while its read answers (`phase1.qualification` on); FEATURE_OFF or any failure hides it. */
   qualificationAvailable: boolean;
-  /** The 'My referral code' row (T-1137) shows only while the referral read answers (`growth.referral` on); FEATURE_OFF or any failure hides it. */
-  referralAvailable: boolean;
   /** T-1358: one Home row per per-diem account, in the API's order; empty while `wallet.perDiem` is off, none exist or the read fails. */
   perDiems: { enrolmentId: string; institutionName: string }[];
   /** T-1361: one Home row per per-diem the member funds, from the first page of the funded listing (at most 50); empty while off, none or the read fails. */
   fundedPerDiems: { enrolmentId: string; institutionName: string; memberName?: string | undefined }[];
   /** The family and funder rows (T-1173) show only while `billing.stripe` is on in the member's capabilities, the flag the funder writes answer FEATURE_OFF on; off, unknown or any failure hides them. */
   funderAvailable: boolean;
-  /** T-1758: the 'Funding links' row shows only while `wallet.funderLink` reads on, with or without the Israel profile; off, unknown or any failure hides it. */
-  fundingLinksAvailable: boolean;
-  /** The 'Sign-in methods' row (T-1920) shows only while its read answers: while the feature is on, or for a member who still has a link. */
-  signInMethodsAvailable: boolean;
 }
 
 export interface HomeDeps {
@@ -100,13 +99,9 @@ export interface HomeDeps {
   recipientProfile?: Pick<RecipientProfileApi, 'get'>;
   /** The probe for the qualification row (T-1756): a read only. */
   qualification?: Pick<QualificationApi, 'mine'>;
-  /** The probe for the sign-in methods row (T-1920): a read only. */
-  signInMethods?: Pick<SignInMethodsApi, 'list'>;
-  /** The probe for the referral row: `mine` makes nothing. */
-  referral?: Pick<ReferralApi, 'mine'>;
   /** T-1358: the per-diem rows; `list` is the only read (no report or card on Home). */
   perDiem?: Pick<PerDiemApi, 'list' | 'funded'>;
-  /** The probe for the family, funder and funding-links rows: the capabilities read the app already makes (flags the client may see). */
+  /** The probe for the family and funder rows: the capabilities read the app already makes (flags the client may see). */
   capabilities?: () => Promise<Pick<Capabilities, 'features'>>;
   router: Router;
   now: () => Date;
@@ -115,14 +110,8 @@ export interface HomeDeps {
   cardHref?: string;
   walletHref?: string;
   proposalsHref?: string;
-  receiveInHref?: string;
-  appearanceHref?: string;
-  nameHref?: string;
-  /** T-1260: where Close account goes; the close screen by default. */
-  closeHref?: string;
   profileHref?: string;
   qualificationHref?: string;
-  referralHref?: string;
   /** T-1358: the per-diem screen; `/per-diem` by default. */
   perDiemHref?: string;
   /** T-1113: a first-time member goes to the 'What do you want to do today?' choice once, after Home has loaded. Absent: never. T-1696: with nothing to choose (status read, no choice offered) the member is marked seen (`markSeen`, when given) and stays on Home. */
@@ -156,9 +145,10 @@ export function heroOf(accounts: readonly Account[]): Hero {
   return { ils: ils?.available ?? money(0n, 'ILS'), ...(usd ? { usd: usd.available } : {}), empty: rows.every((r) => r.available.minor === 0n && r.holds.minor === 0n) };
 }
 
-/** The four actions in the hero's row, in order; the rest stay in the quick-actions list. */
-export const HERO_ACTIONS: readonly QuickAction[] = ['add', 'send', 'convert', 'card'];
+/** The four actions under the balance card, in order (T-1946). The card has its tab; the rest stay in the quick-actions list. */
+export const HERO_ACTIONS: readonly QuickAction[] = ['add', 'send', 'requests', 'convert'];
 export const heroActions = (status: ServiceStatus | undefined): typeof QUICK_ACTIONS => quickActions(status).filter((q) => HERO_ACTIONS.includes(q.action));
+export const listActions = (status: ServiceStatus | undefined): typeof QUICK_ACTIONS => quickActions(status).filter((q) => q.action !== 'card' && !HERO_ACTIONS.includes(q.action));
 
 /** The greeting copy: by the name others see (member text, shown as written), or a plain hello. */
 export const greeting = (displayName: string | undefined): { key: CopyKey; vars: Record<string, string> } => (displayName ? { key: 'home.greeting', vars: { name: displayName } } : { key: 'home.greeting.anon', vars: {} });
@@ -211,8 +201,8 @@ export type QuickAction = 'add' | 'send' | 'requests' | 'convert' | 'card' | 'pa
 export const QUICK_ACTIONS: readonly { action: QuickAction; capability: keyof ServiceStatus['capabilities']; label: CopyKey; href: string }[] = [
   { action: 'add', capability: 'wallet', label: 'home.quick.add', href: '/fund/add-money' },
   { action: 'send', capability: 'p2p', label: 'home.quick.send', href: '/pay/recipient' },
-  // M12 pay home: requests, splits and the inbox.
-  { action: 'requests', capability: 'p2p', label: 'home.quick.requests', href: '/pay' },
+  // The request screen; the inbox, splits and codes are on the Pay tab (T-1946).
+  { action: 'requests', capability: 'p2p', label: 'home.quick.requests', href: '/pay/request' },
   { action: 'convert', capability: 'fx', label: 'home.quick.convert', href: '/convert' },
   { action: 'card', capability: 'card', label: 'home.quick.card', href: '/card' },
   { action: 'payout', capability: 'payouts', label: 'home.quick.payout', href: '/payout/new' },
@@ -296,8 +286,8 @@ export interface HomeModel {
   load(): Promise<void>;
   goProfile(): void;
   goQualification(): void;
-  goReferral(): void;
-  goFundingLinks(): void;
+  /** T-1946: the Settings page, never gated. */
+  goSettings(): void;
   goPerDiem(enrolmentId: string): void;
   goFundedPerDiem(enrolmentId: string): void;
   selectAccount(id: string): Promise<void>;
@@ -311,17 +301,6 @@ export interface HomeModel {
   /** Finds a transaction, paging further into the purse's activity (up to LOCATE_PAGES pages) when it is not loaded yet. */
   locate(id: string, accountId?: string): Promise<Transaction | undefined>;
   goVerify(): void;
-  /** M33: which currency money sent to the member lands in. A preference, so it shows whatever the service status. */
-  goReceiveIn(): void;
-  /** REQ-UX-003: System, Light or Dark. */
-  goAppearance(): void;
-  /** T-1844: language of messages, quiet hours and what to receive; never gated. */
-  goNotifications(): void;
-  goSignInMethods(): void;
-  /** "Your name": the name others see when they pay the member. */
-  goName(): void;
-  /** T-1260: Close account, the last row of the settings card; never gated. */
-  goClose(): void;
   goCard(): void;
   goWallet(accountId: string): void;
   goProposals(): void;
@@ -329,8 +308,7 @@ export interface HomeModel {
 
 export function createHomeModel(deps: HomeDeps): HomeModel {
   const locale = deps.locale ?? 'en';
-  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false, fundingLinksAvailable: false, signInMethodsAvailable: false });
-  let loads = 0;
+  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false });
   const page = async (accountId: string, cursor?: string): Promise<void> => {
     try {
       const p = await deps.wallet.listTransactions(accountId, cursor);
@@ -343,11 +321,7 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
   return {
     store,
     async load() {
-      store.patch({ mode: 'loading', error: undefined, signInMethodsAvailable: false });
-      // T-1920: beside the other reads, so Home never waits for this row; an answer for an earlier load is dropped.
-      const load = (loads += 1);
-      const methods = deps.signInMethods;
-      if (methods) void surfaceOn(() => methods.list()).then((on) => (load === loads ? store.patch({ signInMethodsAvailable: on }) : undefined));
+      store.patch({ mode: 'loading', error: undefined });
       try {
         let kycOff = false;
         const [accounts, kyc, cards] = await Promise.all([
@@ -363,25 +337,22 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         // An outage of the proposals endpoint must not cost the member their balances: none waiting, as far as home knows.
         const waiting = deps.proposals ? await deps.proposals.list('pending').then((r) => r.items.length).catch(() => 0) : 0;
         // Likewise the name: unknown reads as not set, and the balances still show.
-        const displayName = deps.displayName ? await deps.displayName.get().then((d) => d.displayName).catch(() => undefined) : undefined;
-        // Likewise the Israel profile: only a successful read (flag on) shows its Settings row.
+        const name = deps.displayName ? await deps.displayName.get().catch(() => undefined) : undefined;
+        // Likewise the Israel profile: only a successful read (flag on) shows its row.
         const profileRead = deps.recipientProfile ? await deps.recipientProfile.get().then((p) => ({ available: true, unset: p.category === null }), () => ({ available: false, unset: false })) : { available: false, unset: false };
         const profileAvailable = profileRead.available;
-        // And the referral code: its Settings row shows only while the read answers (flag on).
-        const referralAvailable = deps.referral ? await deps.referral.mine().then(() => true, () => false) : false;
-        // And the qualification standing (T-1756): its Settings row shows only while the read answers.
+        // And the qualification standing (T-1756): its row shows only while the read answers.
         const qualificationAvailable = deps.qualification ? await deps.qualification.mine().then(() => true, () => false) : false;
         // And the per-diem accounts: FEATURE_OFF, any other problem or a network failure leave no rows, never an error.
         const perDiems = deps.perDiem ? await deps.perDiem.list().then((r) => r.items.map((i) => ({ enrolmentId: i.enrolmentId, institutionName: i.institutionName }))).catch(() => []) : [];
         // And the per-diems the member funds: first page only; off, any problem or a network failure leave no rows.
         const fundedPerDiems = deps.perDiem ? await deps.perDiem.funded().then((r) => r.items.slice(0, 50).map((i) => ({ enrolmentId: i.enrolmentId, institutionName: i.institutionName, ...(i.memberName !== undefined ? { memberName: i.memberName } : {}) }))).catch(() => []) : [];
-        // And the funder surface and the funding links: each row shows only while its flag reads on; an unknown or failed read hides them.
+        // And the funder surface: its rows show only while the flag reads on; an unknown or failed read hides them.
         const features = deps.capabilities ? await deps.capabilities().then((c) => c.features, () => undefined) : undefined;
         const funderAvailable = features?.['billing.stripe'] === true;
-        const fundingLinksAvailable = features?.[FUNDER_LINK_FLAG] === true;
         const rows = purseRows(accounts.items);
         const selected = store.get().selectedAccountId ?? rows[0]?.accountId;
-        store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName, profileAvailable, qualificationAvailable, referralAvailable, perDiems, fundedPerDiems, funderAvailable, fundingLinksAvailable });
+        store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName: name?.displayName, firstName: name?.firstName, profileAvailable, qualificationAvailable, perDiems, fundedPerDiems, funderAvailable });
         if (selected) await page(selected);
         // T-1138: the profile step comes before the intent choice (consent, profile, intent, dashboard). Offered once: the flag is set
         // before the replace, and the profile screen sets it too. A store that fails answers no; nothing here ever blocks Home.
@@ -472,35 +443,14 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
     goVerify() {
       deps.router.push(deps.kycHref ?? '/kyc');
     },
-    goReceiveIn() {
-      deps.router.push(deps.receiveInHref ?? '/settings/currency');
-    },
-    goAppearance() {
-      deps.router.push(deps.appearanceHref ?? '/settings/appearance');
-    },
-    goNotifications() {
-      deps.router.push(NOTIFICATIONS_SETTINGS_HREF);
-    },
-    goSignInMethods() {
-      deps.router.push(SIGN_IN_METHODS_SETTINGS_HREF);
-    },
-    goName() {
-      deps.router.push(deps.nameHref ?? '/settings/name');
-    },
-    goClose() {
-      deps.router.push(deps.closeHref ?? '/settings/close');
+    goSettings() {
+      deps.router.push(SETTINGS_HREF);
     },
     goProfile() {
       deps.router.push(deps.profileHref ?? PROFILE_SETTINGS_HREF);
     },
     goQualification() {
       deps.router.push(deps.qualificationHref ?? QUALIFICATION_SETTINGS_HREF);
-    },
-    goReferral() {
-      deps.router.push(deps.referralHref ?? REFERRAL_SETTINGS_HREF);
-    },
-    goFundingLinks() {
-      deps.router.push(FUNDING_LINKS_HREF);
     },
     goPerDiem(enrolmentId) {
       deps.router.push(`${deps.perDiemHref ?? '/per-diem'}?enrolment=${encodeURIComponent(enrolmentId)}`);

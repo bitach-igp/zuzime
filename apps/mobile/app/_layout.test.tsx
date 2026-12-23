@@ -1634,29 +1634,18 @@ describe('the member\'s appearance reaches every screen (T-1021, TST-UX-003)', (
     expect(getComputedStyle(screen.getByTestId('tab-bar')).backgroundColor.replace(/\s/g, '')).toBe(hex(theme.light.color.bg.surface));
   });
 
-  it('Home has an Appearance row beside the receiving-currency one, and it opens /settings/appearance', async () => {
-    const { HomeView } = await import('./(tabs)/home.tsx');
-    const { createHomeModel } = await import('./(tabs)/home.model.ts');
+  it('Settings has an Appearance row, and it opens /settings/appearance', async () => {
+    const { SettingsView } = await import('./settings/index.tsx');
+    const { createSettingsModel } = await import('./settings/settings.model.ts');
     const { RouterProvider } = await import('../src/navigation.ts');
     const { LocaleProvider } = await import('../src/i18n.ts');
-    const router = memoryRouter('/(tabs)/home');
-    const none = async () => ({ items: [] });
-    const model = createHomeModel({
-      wallet: { listAccounts: none, listTransactions: none } as never,
-      kyc: { status: async () => ({ status: 'approved', approvedTier: 'T2' }) } as never,
-      cards: { listCards: none } as never,
-      status: { get: async () => ({ capabilities: [] }) } as never,
-      proposals: { list: none } as never,
-      displayName: { get: async () => undefined } as never,
-      router,
-      now: () => new Date('2026-11-23T09:00:00Z'),
-      locale: 'en',
-    });
-    render(<LocaleProvider value="en"><RouterProvider value={router}><HomeView model={model} /></RouterProvider></LocaleProvider>);
+    const router = memoryRouter('/settings');
+    const none = async () => Promise.reject(new Error('not read'));
+    const model = createSettingsModel({ preferences: { get: none }, displayName: { get: none }, recipientProfile: { get: none }, qualification: { mine: none }, referral: { mine: none }, signInMethods: { list: none }, capabilities: none });
+    const { createSharedAppearance, SharedAppearanceProvider } = await import('./settings/appearance.model.ts');
+    render(<SharedAppearanceProvider value={createSharedAppearance()}><LocaleProvider value="en"><RouterProvider value={router}><SettingsView model={model} /></RouterProvider></LocaleProvider></SharedAppearanceProvider>);
     await act(async () => undefined);
     expect(screen.getByTestId('home-appearance').textContent).toMatch(/^Appearance/);
-    const rows = Array.from(screen.getByTestId('home-settings').querySelectorAll('[data-testid]')).map((e) => e.getAttribute('data-testid'));
-    expect(rows.indexOf('home-appearance')).toBe(rows.indexOf('home-receive-in') + 1);
     fireEvent.click(screen.getByTestId('home-appearance'));
     expect(router.current()).toBe('/settings/appearance');
   });

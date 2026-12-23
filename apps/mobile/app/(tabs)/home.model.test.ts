@@ -13,7 +13,7 @@ import { createIntentGate, createIntentModel, createProfileGate, intentChoices, 
 import { createProfileModel, PROFILE_HREF } from '../(auth)/profile.model.ts';
 import { createSeenStore } from '../../src/seen-store.ts';
 import type { SecureKeyStore } from '../../src/secure-session.ts';
-import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, hasIntentChoices, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn } from './home.model.ts';
+import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, hasIntentChoices, incidentBanner, kycCard, listActions, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn } from './home.model.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const acc = (id: string, currency: 'ILS' | 'USD', available: string, holds = '0'): Account => ({ id, currency, settled: { minor: (BigInt(available) + BigInt(holds)).toString(), currency }, holds: { minor: holds, currency }, available: { minor: available, currency } });
@@ -154,14 +154,8 @@ describe('the model', () => {
     expect(router.current()).toBe('/kyc');
     m.goCard();
     expect(router.current()).toBe('/card');
-    m.goReceiveIn();
-    expect(router.current()).toBe('/settings/currency');
-    m.goAppearance();
-    expect(router.current()).toBe('/settings/appearance');
-    m.goName();
-    expect(router.current()).toBe('/settings/name');
-    m.goClose();
-    expect(router.current()).toBe('/settings/close');
+    m.goSettings();
+    expect(router.current()).toBe('/settings');
     m.goWallet('a-ils');
     expect(router.current()).toBe('/wallet?account=a-ils');
   });
@@ -242,8 +236,8 @@ describe('service status (T-0911)', () => {
 
   it('all ok shows every quick action and no banner; off hides the action without a banner; unknown shows none', () => {
     expect(incidentBanner({ capabilities: all('ok'), features: { 'growth.referral': false } })).toBeUndefined();
-    // "Requests and splits" opens M12, the pay home, and goes with p2p like Send.
-    expect(quickActions({ capabilities: all('ok'), features: { 'growth.referral': false } }).map((q) => q.href)).toEqual(['/fund/add-money', '/pay/recipient', '/pay', '/convert', '/card', '/payout/new']);
+    // "Request" opens the request screen (T-1946), and goes with p2p like Send.
+    expect(quickActions({ capabilities: all('ok'), features: { 'growth.referral': false } }).map((q) => q.href)).toEqual(['/fund/add-money', '/pay/recipient', '/pay/request', '/convert', '/card', '/payout/new']);
     expect(quickActions({ capabilities: { ...all('ok'), fx: 'off', card: 'off' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['add', 'send', 'requests', 'payout']);
     expect(quickActions({ capabilities: { ...all('ok'), wallet: 'degraded' }, features: { 'growth.referral': false } }).map((q) => q.action)).toEqual(['send', 'requests', 'convert', 'card', 'payout']);
     expect(incidentBanner({ capabilities: { ...all('ok'), fx: 'off' }, features: { 'growth.referral': false }, incident: outage.incident! })).toBeUndefined();
@@ -292,7 +286,7 @@ describe('Your name on Home (T-0532)', () => {
   it('reads the name others see; unset or unreachable reads as not set, and the balances still load', async () => {
     const named = createHomeModel({ ...fakes(), displayName: { get: async () => ({ displayName: 'Avi E.', firstName: 'Avi', lastInitial: 'E' }) }, router: memoryRouter(), now: () => NOW });
     await named.load();
-    expect(named.store.get()).toMatchObject({ mode: 'ready', displayName: 'Avi E.' });
+    expect(named.store.get()).toMatchObject({ mode: 'ready', displayName: 'Avi E.', firstName: 'Avi' });
     const unset = createHomeModel({ ...fakes(), displayName: { get: async () => ({}) }, router: memoryRouter(), now: () => NOW });
     await unset.load();
     expect(unset.store.get().displayName).toBeUndefined();
@@ -302,7 +296,7 @@ describe('Your name on Home (T-0532)', () => {
   });
 });
 
-describe('the redesigned home: hero, four quick actions, greeting (T-0672)', () => {
+describe('the redesigned home: hero, four quick actions, greeting (T-0672, T-1946)', () => {
   const ok: ServiceStatus = { capabilities: { wallet: 'ok', p2p: 'ok', fx: 'ok', card: 'ok' }, incident: null } as unknown as ServiceStatus;
 
   it('the hero carries the shekel and dollar balances for a funded member, exact past 2^53', () => {
@@ -325,11 +319,14 @@ describe('the redesigned home: hero, four quick actions, greeting (T-0672)', () 
     expect(heroOf([acc('a-ils', 'ILS', '100')]).usd).toBeUndefined();
   });
 
-  it('four quick actions in order (add, send, convert, card), each only while its capability is ok', () => {
-    expect(heroActions(ok).map((q) => q.action)).toEqual(['add', 'send', 'convert', 'card']);
-    expect(heroActions({ ...ok, capabilities: { ...ok.capabilities, fx: 'degraded', card: 'off' } } as ServiceStatus).map((q) => q.action)).toEqual(['add', 'send']);
+  it('T-1946: four actions in order (add, send, request, convert), each only while its capability is ok; pay out alone is left for the list', () => {
+    expect(heroActions(ok).map((q) => q.action)).toEqual(['add', 'send', 'requests', 'convert']);
+    expect(heroActions({ ...ok, capabilities: { ...ok.capabilities, fx: 'degraded', p2p: 'off' } } as ServiceStatus).map((q) => q.action)).toEqual(['add']);
     expect(heroActions(undefined)).toEqual([]);
-    expect(quickActions(ok).map((q) => q.action)).toContain('requests');
+    const all = { ...ok, capabilities: { ...ok.capabilities, payouts: 'ok' } } as ServiceStatus;
+    expect(listActions(all).map((q) => q.action)).toEqual(['payout']);
+    expect(listActions(ok)).toEqual([]);
+    expect(listActions(undefined)).toEqual([]);
   });
 
   it('the greeting uses the name others see, or a plain hello when none is set; en and he both exist', () => {
@@ -368,29 +365,14 @@ describe('The Israel profile row on Home (T-1102)', () => {
   });
 });
 
-describe('The My referral code row on Home (T-1137)', () => {
-  const mine = { code: 'KM7Q2XDA', signUps: 0, verified: 0, firstTransfer: 0 };
-  it('shows only while the referral read answers; FEATURE_OFF or any failure hides it, and the probe makes nothing', async () => {
+describe('T-1946: Home makes no read for the rows that moved to Settings', () => {
+  it('reads no referral and no sign-in methods, and keeps no flag for funding links', async () => {
     const calls: string[] = [];
-    const on = createHomeModel({ ...fakes(), referral: { mine: async () => (calls.push('mine'), mine) }, router: memoryRouter(), now: () => NOW });
-    await on.load();
-    expect(on.store.get().referralAvailable).toBe(true);
-    expect(calls).toEqual(['mine']);
-    const off = createHomeModel({ ...fakes(), referral: { mine: () => Promise.reject(Object.assign(new Error('off'), { status: 404, code: 'FEATURE_OFF' })) }, router: memoryRouter(), now: () => NOW });
-    await off.load();
-    expect(off.store.get()).toMatchObject({ mode: 'ready', referralAvailable: false });
-    const down = createHomeModel({ ...fakes(), referral: { mine: () => Promise.reject(new TypeError('offline')) }, router: memoryRouter(), now: () => NOW });
-    await down.load();
-    expect(down.store.get()).toMatchObject({ mode: 'ready', referralAvailable: false });
-    const none = createHomeModel({ ...fakes(), router: memoryRouter(), now: () => NOW });
-    await none.load();
-    expect(none.store.get().referralAvailable).toBe(false);
-  });
-
-  it('opens /settings/referral', () => {
-    const router = memoryRouter('/(tabs)/home');
-    createHomeModel({ ...fakes(), router, now: () => NOW }).goReferral();
-    expect(router.current()).toBe('/settings/referral');
+    const extra = { referral: { mine: async () => void calls.push('referral') }, signInMethods: { list: async () => void calls.push('methods') } };
+    const m = createHomeModel({ ...fakes(), ...extra, capabilities: async () => ({ features: { 'wallet.funderLink': true } }), router: memoryRouter(), now: () => NOW } as never);
+    await m.load();
+    expect(calls).toEqual([]);
+    for (const gone of ['referralAvailable', 'signInMethodsAvailable', 'fundingLinksAvailable']) expect(m.store.get()).not.toHaveProperty(gone);
   });
 });
 
@@ -802,18 +784,6 @@ describe('a member with a restored session and no profile is asked once (T-1138)
   });
 });
 
-describe('close account link (T-1260, TST-WAL-005)', () => {
-  it('goClose pushes /settings/close, or the href a dep overrides it with', () => {
-    const f = fakes();
-    const router = memoryRouter();
-    createHomeModel({ ...f, router, now: () => NOW }).goClose();
-    expect(router.current()).toBe('/settings/close');
-    const other = memoryRouter();
-    createHomeModel({ ...f, router: other, now: () => NOW, closeHref: '/elsewhere' }).goClose();
-    expect(other.current()).toBe('/elsewhere');
-  });
-});
-
 describe('The funded per-diem rows on Home (T-1361, TST-WAL-014)', () => {
   const mine = async () => ({ items: [] });
   const f = (enrolmentId: string, institutionName: string, memberName?: string) => ({ enrolmentId, institutionName, ...(memberName ? { memberName } : {}) });
@@ -861,28 +831,6 @@ describe('one-time prompts are remembered on a phone (T-1758)', () => {
   });
 });
 
-describe('the funding-links row on Home (T-1758, REQ-WAL-015)', () => {
-  const load = async (capabilities?: () => Promise<{ features: Record<string, boolean> }>) => {
-    const router = memoryRouter();
-    const m = createHomeModel({ ...fakes(), ...(capabilities ? { capabilities } : {}), router, now: () => NOW });
-    await m.load();
-    return { m, router };
-  };
-
-  it('is available with only wallet.funderLink on, with no Israel profile surface, and opens the screen', async () => {
-    const { m, router } = await load(async () => ({ features: { 'wallet.funderLink': true } }));
-    expect(m.store.get()).toMatchObject({ mode: 'ready', fundingLinksAvailable: true, funderAvailable: false, profileAvailable: false });
-    m.goFundingLinks();
-    expect(router.current()).toBe('/settings/funding-links');
-  });
-
-  it('is absent with the flag off, on a failed read, or with no probe, and Home still loads', async () => {
-    for (const probe of [async () => ({ features: { 'wallet.funderLink': false, 'billing.stripe': true } }), () => Promise.reject(new Error('offline')), undefined]) {
-      expect((await load(probe)).m.store.get()).toMatchObject({ mode: 'ready', fundingLinksAvailable: false });
-    }
-  });
-});
-
 describe('The qualification row on Home (T-1756)', () => {
   const standing = { status: null, reasonCategory: null, updatedAt: null } as const;
   it('shows only while the read answers; FEATURE_OFF, an error or no network hides it and Home still loads', async () => {
@@ -904,64 +852,5 @@ describe('The qualification row on Home (T-1756)', () => {
     const router = memoryRouter('/(tabs)/home');
     createHomeModel({ ...fakes(), router, now: () => NOW }).goQualification();
     expect(router.current()).toBe('/settings/qualification');
-  });
-});
-
-describe('the Sign-in methods row on Home (T-1920, TST-AUTH-013)', () => {
-  const answer = (canLink: boolean, linked: boolean) => async () => ({ canLink, methods: [{ provider: 'apple' as const, linked }, { provider: 'google' as const, linked: false }] });
-  const home = (list: () => Promise<Awaited<ReturnType<ReturnType<typeof answer>>>>) => createHomeModel({ ...fakes(), signInMethods: { list }, router: memoryRouter(), now: () => NOW });
-
-  it('shows while the read answers: with canLink true, and with canLink false for a member who has a link', async () => {
-    for (const list of [answer(true, false), answer(false, true)]) {
-      const m = home(list);
-      await m.load();
-      await new Promise((r) => setTimeout(r, 0));
-      expect(m.store.get()).toMatchObject({ mode: 'ready', signInMethodsAvailable: true });
-    }
-  });
-
-  it('is absent for FEATURE_OFF, a failed read or no read, and Home still loads', async () => {
-    for (const failure of [problem('FEATURE_OFF', 404), problem('INTERNAL', 500), new TypeError('offline')]) {
-      const m = home(() => Promise.reject(failure));
-      await m.load();
-      await new Promise((r) => setTimeout(r, 0));
-      expect(m.store.get()).toMatchObject({ mode: 'ready', signInMethodsAvailable: false });
-    }
-    const none = createHomeModel({ ...fakes(), router: memoryRouter(), now: () => NOW });
-    await none.load();
-    expect(none.store.get().signInMethodsAvailable).toBe(false);
-  });
-
-  it('a read still running holds Home up for nothing and shows no row; a later load drops its late answer', async () => {
-    const waiting: ((ok: boolean) => void)[] = [];
-    const m = home(() => new Promise((resolve, reject) => void waiting.push((ok) => (ok ? void answer(true, false)().then(resolve) : reject(problem('FEATURE_OFF', 404))))));
-    await m.load();
-    expect(m.store.get()).toMatchObject({ mode: 'ready', signInMethodsAvailable: false });
-    await m.load();
-    waiting[1]!(false);
-    waiting[0]!(true);
-    await new Promise((r) => setTimeout(r, 0));
-    expect(m.store.get().signInMethodsAvailable).toBe(false);
-    await m.load();
-    waiting[2]!(true);
-    await new Promise((r) => setTimeout(r, 0));
-    expect(m.store.get().signInMethodsAvailable).toBe(true);
-    const again = m.load();
-    expect(m.store.get().signInMethodsAvailable).toBe(false);
-    await again;
-  });
-
-  it('opens /settings/sign-in-methods', () => {
-    const router = memoryRouter('/(tabs)/home');
-    createHomeModel({ ...fakes(), router, now: () => NOW }).goSignInMethods();
-    expect(router.current()).toBe('/settings/sign-in-methods');
-  });
-});
-
-describe('the Notifications row (T-1844)', () => {
-  it('the row opens the route', () => {
-    const router = memoryRouter('/(tabs)/home');
-    createHomeModel({ wallet: {} as never, kyc: {} as never, cards: {} as never, router, now: () => new Date('2026-11-10T09:00:00Z') }).goNotifications();
-    expect(router.current()).toBe('/settings/notifications');
   });
 });

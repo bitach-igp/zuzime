@@ -182,7 +182,7 @@ describe('TST-UX-001 no amount is cut or shortened', () => {
     for (const amount of [longest, money(longest.minor, 'USD')]) {
       const el = shown(amount, locale);
       expect(css(el).textOverflow).not.toBe('ellipsis');
-      expect(css(el).whiteSpace).not.toBe('nowrap');
+      expect([css(el).overflow, css(el).overflowX]).not.toContain('hidden');
       expect(spoken(el.closest('[role="button"]')!)).toContain(format(amount, intlLocale(locale)));
     }
   });
@@ -193,11 +193,11 @@ describe('TST-UX-001 no amount is cut or shortened', () => {
     [320, 2, ils, 20],
     [320, 1, long, 25],
     [320, 2, long, 12],
-    // Never under 24 points on the screen: past that it wraps.
-    [320, 1, longest, 24],
-    [320, 2, longest, 12],
-    [320, 3, longest, 12],
-    [320, 0.85, longest, 24],
+    // T-1946: as small as the line needs, so a number is never broken.
+    [320, 1, longest, 11],
+    [320, 2, longest, 5],
+    [320, 3, longest, 5],
+    [320, 0.85, longest, 13],
   ])('at %i wide and text %f, the first amount is sized %o to fit one line', (width, fontScale, amount, size) => {
     phone.width = width;
     phone.fontScale = fontScale;
@@ -207,14 +207,14 @@ describe('TST-UX-001 no amount is cut or shortened', () => {
     expect(css(el).lineHeight).toBe(`${Math.ceil(Math.ceil((size * 52) / 44) * Math.min(Math.max(fontScale, 1), 2))}px`);
   });
 
-  it('shrinks the panel amount to stay on one line, down to 14 points on the screen', () => {
+  it('shrinks the panel amount as far as it takes to stay on one line', () => {
     phone.width = 320;
     const { unmount } = show(card([purse('ILS', ils), purse('USD', long)]));
     expect(css(shown(long)).fontSize).toBe('18px');
     unmount();
     phone.fontScale = 2;
     show(card([purse('ILS', ils), purse('USD', longest)]));
-    expect(css(shown(longest)).fontSize).toBe('7px');
+    expect(css(shown(longest)).fontSize).toBe('4px');
   });
 
   it.each([320, 390, 430])('keeps the labels and the first held line in the first part of the card at %i wide; the amounts run on', (width) => {
@@ -318,5 +318,57 @@ describe('TST-UX-001 the facets files', () => {
     expect(at(340, 150)).toEqual([4, 247, 232, Math.round(0.16 * 255)]);
     expect(at(275, 30)).toEqual([255, 255, 255, Math.round(0.07 * 255)]);
     expect(at(237, 42)[3]).toBeGreaterThan(0.45 * 255 - 2);
+  });
+});
+
+/** A browser's size observer, run by hand: react-native-web reports no text size, so the line is measured there. */
+function observed() {
+  const checks: (() => void)[] = [];
+  vi.stubGlobal('ResizeObserver', class {
+    check: (entries: []) => void;
+    constructor(check: (entries: []) => void) {
+      this.check = check;
+    }
+    observe() {
+      checks.push(() => this.check([]));
+    }
+    unobserve() {}
+    disconnect() {}
+  });
+  return () => checks.forEach((check) => check());
+}
+/** Lays the element out as a line of `line` points whose words take `words` at its present size. */
+const laidOut = (el: HTMLElement, line: number, words: number) => {
+  const start = parseFloat(el.style.fontSize || css(el).fontSize);
+  Object.defineProperties(el, { clientWidth: { configurable: true, get: () => line }, scrollWidth: { configurable: true, get: () => Math.max(line, (words * parseFloat(el.style.fontSize || css(el).fontSize)) / start) } });
+};
+
+describe('TST-UX-001 an amount never wraps inside a number (T-1946)', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('a browser may not break inside an amount, on the card or in the panel', () => {
+    show(card());
+    for (const amount of [ils, usd]) expect((shown(amount) as HTMLElement).style.overflowWrap || (shown(amount) as HTMLElement).style.wordWrap).toBe('normal');
+  });
+
+  it.each(['en', 'he'] as const)('an amount and its currency sign stay on one line in a browser (%s)', (locale) => {
+    show(card(), 'light', locale);
+    // The Hebrew amount has a place to break before the sign.
+    for (const amount of [ils, usd]) expect(css(shown(amount, locale)).whiteSpace).toBe('nowrap');
+  });
+
+  it.each(['purses', 'one line'] as const)('an amount the browser drew wider than its line takes a size that fits (%s)', (kind) => {
+    const run = observed();
+    show(kind === 'purses' ? card() : <BalanceHero label="Balance" ils={ils} usd={usd} testID="hero" />);
+    const main = shown(ils) as HTMLElement;
+    const other = shown(usd) as HTMLElement;
+    laidOut(main, 236, 291);
+    laidOut(other, 180, 150);
+    run();
+    expect(main.style.fontSize).toBe('35px');
+    expect(other.style.fontSize).toBe('22px');
+    laidOut(other, 100, 150);
+    run();
+    expect(other.style.fontSize).toBe('14px');
   });
 });
