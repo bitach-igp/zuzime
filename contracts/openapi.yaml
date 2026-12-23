@@ -5833,6 +5833,42 @@ paths:
               schema: { $ref: "#/components/schemas/InstitutionStaffMember" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/institutions/{id}/staff/{partyId}/sso-unlink:
+    post:
+      operationId: unlinkAdminInstitutionStaffSso
+      tags: [admin]
+      summary: End a staff member's single sign-on link and all their sessions
+      description: >-
+        REQ-AUTH-008, REQ-ADM-004 (T-1816). Admin staff only; audited. Ends the member's live link to the institution's
+        identity provider, then every session they have, on every device. Their staff role is unchanged and they can still
+        sign in with their passkey; removing them is removeAdminInstitutionStaff. Safe to repeat: when the link was ended
+        before, the sessions are ended again and `unlinked` is false, and a repeat that ends sessions is audited too, with
+        its own reason. A member who never had a link at this institution answers 404. It works whether `auth.orgSso` is on or off.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/Id" }
+        - name: partyId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The link is ended, now or before, and the sessions with it
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffSsoUnlinked" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/staff-grants/{id}/approve:
     post:
       operationId: approveAdminStaffGrant
@@ -7271,6 +7307,13 @@ components:
         active: { type: boolean }
         createdAt: { type: string, format: date-time }
         phoneMasked: { type: string, description: The last four digits of their phone }
+        ssoLinked: { type: boolean, description: Whether they have a live single sign-on link at this institution. In the staff list only }
+    StaffSsoUnlinked:
+      type: object
+      required: [unlinked, sessionsRevoked]
+      properties:
+        unlinked: { type: boolean, description: "true: this call ended the link; false: it was ended before" }
+        sessionsRevoked: { type: integer, minimum: 0, description: The sessions this call ended }
     StaffAssignment:
       type: object
       properties:
