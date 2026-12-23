@@ -21,7 +21,7 @@ type Secrets = ReturnType<EventsOverride['secrets']>;
 
 const [ORG, ORG_GONE, ORG_MANY] = [1, 2, 3].map((n) => `00000000-0000-4000-8000-00000000000${n}`) as [string, string, string];
 const LEASE_MS = 60_000;
-const NOTHING = { published: 0, failed: 0, delivered: 0, retried: 0, exhausted: 0, unrecorded: 0 };
+const NOTHING = { published: 0, failed: 0, delivered: 0, retried: 0, exhausted: 0, unrecorded: 0, deferred: 0 };
 const TABLES = ['endpoint', 'message', 'delivery', 'attempt'].map((t) => `notify.webhook_${t}`);
 
 let db: TestDatabase;
@@ -61,8 +61,8 @@ interface Received {
 function harness() {
   const clock = fixedClock('2026-11-01T10:00:00Z') as AdvanceableClock;
   const requests: Received[] = [];
-  /** `answer` overrides the receiver, which answers 500 under `/fail` and 200 elsewhere. */
-  const control: { on: boolean; answer?: (r: Received) => Promise<number> | number } = { on: true };
+  /** `answer` overrides the receiver, which answers 500 under `/fail` and 200 elsewhere; `unreadable` makes every read of a secret fail. */
+  const control: { on: boolean; answer?: (r: Received) => Promise<number> | number; unreadable?: boolean } = { on: true };
   const transport: Transport = async (url, init) => {
     const r = { url, headers: init.headers!, body: String(init.body), deadlineMs: init.deadlineMs, at: clock.now().getTime() };
     requests.push(r);
@@ -77,7 +77,10 @@ function harness() {
   const events: EventsOverride = {
     provider: 'in-house',
     store: (onClaimFailed) => (store.current = new PostgresWebhookStore(db, { onClaimFailed })),
-    secrets: memorySecrets,
+    secrets: () => {
+      const kept = memorySecrets();
+      return { ...kept, get: async (id) => (control.unreadable ? Promise.reject(new Error('no answer')) : kept.get(id)) };
+    },
     transport,
     warn: (message) => warnings.push(message),
   };
@@ -287,7 +290,25 @@ describe('outbox-publish delivers due webhooks (T-1826)', () => {
       throw new Error('no answer from the database');
     };
     expect(await h.job.run()).toEqual({ ...NOTHING, delivered: 1, retried: 2, unrecorded: 1 });
-    expect(lines()).toMatchObject([{ 'webhook.delivery_succeeded': 1, 'webhook.delivery_failed': 2, 'webhook.delivery_exhausted': 0, 'webhook.delivery_unrecorded': 1 }]);
+    expect(lines()).toMatchObject([{ 'webhook.delivery_succeeded': 1, 'webhook.delivery_failed': 2, 'webhook.delivery_exhausted': 0, 'webhook.delivery_unrecorded': 1, 'webhook.delivery_deferred': 0 }]);
+  });
+
+  it('deliveries handed back while the secret store does not answer are counted, and go out when it does (T-1992)', async () => {
+    const h = harness();
+    await h.endpoint('ok');
+    const lines = () => h.metricLines.filter((l) => 'webhook.delivery_deferred' in l);
+    const [id] = await h.due(2);
+    h.control.unreadable = true;
+    expect(await h.job.run()).toEqual({ ...NOTHING, deferred: 2 });
+    expect(lines()).toMatchObject([{ 'webhook.delivery_succeeded': 0, 'webhook.delivery_failed': 0, 'webhook.delivery_exhausted': 0, 'webhook.delivery_unrecorded': 0, 'webhook.delivery_deferred': 2 }]);
+    // Nothing is due until the lease has passed: the run counts nothing and writes no metric.
+    h.clock.advance(OUTBOX_PUBLISH_CYCLE_MS);
+    expect(await h.job.run()).toEqual(NOTHING);
+    expect(lines()).toHaveLength(1);
+    h.control.unreadable = false;
+    h.clock.advance(LEASE_MS);
+    expect(await h.job.run()).toEqual({ ...NOTHING, delivered: 2 });
+    expect(await h.statuses(id!)).toEqual(['succeeded']);
   });
 
   it('the job line carries the counts, and no line names an address, an institution or an endpoint', async () => {
@@ -300,13 +321,13 @@ describe('outbox-publish delivers due webhooks (T-1826)', () => {
     scheduler.start();
     await vi.waitFor(() => expect(lines).toHaveLength(1), 10_000);
     await scheduler.stop();
-    expect(JSON.parse(lines[0]!)).toMatchObject({ event: 'job_ran', level: 'info', job: 'outbox-publish', published: 1, failed: 0, delivered: 1, retried: 0, exhausted: 0, unrecorded: 0 });
+    expect(JSON.parse(lines[0]!)).toMatchObject({ event: 'job_ran', level: 'info', job: 'outbox-publish', published: 1, failed: 0, delivered: 1, retried: 0, exhausted: 0, unrecorded: 0, deferred: 0 });
     for (const text of ['hooks.example', ORG, ep.endpointId, 'ci_1', h.requests[0]!.headers['webhook-id']!]) expect([...lines, ...h.metricLines.map((l) => JSON.stringify(l))].join()).not.toContain(text);
   });
 });
 
 describe('WebhookDelivery', () => {
-  const counts = { succeeded: 1, failed: 2, exhausted: 3, unrecorded: 4 };
+  const counts = { succeeded: 1, failed: 2, exhausted: 3, unrecorded: 4, deferred: 5 };
   const flagsOn = () => ({ isOn: vi.fn(() => true), keys: () => [] });
   const put = vi.fn();
   afterEach(() => put.mockReset());
@@ -315,13 +336,13 @@ describe('WebhookDelivery', () => {
 
   it('asks the port for twenty at the run\'s time and answers its counts', async () => {
     const deliverDue = vi.fn(async () => counts);
-    expect(await delivery({ deliverDue }).run()).toEqual({ delivered: 1, retried: 2, exhausted: 3, unrecorded: 4 });
+    expect(await delivery({ deliverDue }).run()).toEqual({ delivered: 1, retried: 2, exhausted: 3, unrecorded: 4, deferred: 5 });
     expect(deliverDue.mock.calls).toEqual([[20, NOW]]);
   });
 
   it('with a port that has no deliverDue it reads nothing, not even the flag', async () => {
     const flags = flagsOn();
-    expect(await delivery({}, flags).run()).toEqual({ delivered: 0, retried: 0, exhausted: 0, unrecorded: 0 });
+    expect(await delivery({}, flags).run()).toEqual({ delivered: 0, retried: 0, exhausted: 0, unrecorded: 0, deferred: 0 });
     expect(flags.isOn).not.toHaveBeenCalled();
     expect(put).not.toHaveBeenCalled();
   });
@@ -329,7 +350,7 @@ describe('WebhookDelivery', () => {
   it('a claim or a flag read that throws answers zeros with the error class, and is counted', async () => {
     const lost = Object.assign(new Error('relation notify.webhook_delivery, row msg_1'), { code: '23514' });
     const deliverDue = vi.fn(async () => Promise.reject(lost));
-    const failed = { delivered: 0, retried: 0, exhausted: 0, unrecorded: 0 };
+    const failed = { delivered: 0, retried: 0, exhausted: 0, unrecorded: 0, deferred: 0 };
     expect(await delivery({ deliverDue }).run()).toEqual({ ...failed, deliveryError: '23-514' });
     expect(await delivery({ deliverDue: vi.fn(async () => counts) }, { isOn: () => Promise.reject(new TypeError('x')), keys: () => [] }).run()).toEqual({ ...failed, deliveryError: 'TypeError' });
     expect(put.mock.calls).toEqual([[{ 'webhook.claim_failed': 1 }], [{ 'webhook.claim_failed': 1 }]]);

@@ -87,7 +87,7 @@ export function HomeView({ model }: { model: HomeModel }) {
                   currency: p.currency,
                   available: p.available,
                   ...(p.hasHolds ? { holds: p.holds, holdsText: t('home.purse.holds', locale, { amount: fmt(p.holds, locale) }) } : {}),
-                  availableLabel: `${t('home.purse.available', locale)} · ${p.currency}`,
+                  availableLabel: t(`home.purse.available.${p.currency}`, locale),
                   seeAllLabel: t('home.seeAll', locale),
                   onOpen: () => model.goWallet(p.accountId),
                 })),
