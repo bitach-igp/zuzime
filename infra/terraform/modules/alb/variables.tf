@@ -45,7 +45,6 @@ variable "webhook_listener" {
   type = object({
     port          = optional(number, 8443)
     allowed_cidrs = list(string)
-    path_prefix   = optional(string, "/webhooks/")
   })
   default = null
 }

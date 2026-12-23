@@ -41,6 +41,9 @@ export async function dispatch(app: App, input: { method: string; url: string; h
     const out = await app.mcp.handle({ method: input.method, pathname, headers, rawBody: input.rawBody, now });
     return { ...out, headers: { 'content-type': 'application/json', ...out.headers } };
   }
+  // T-1934: the load balancer's provider allow-list matches the path as sent, so a webhook is served only under a path the URL parser leaves as sent:
+  // what the rule matches and what is served agree.
+  if (pathname.startsWith('/webhooks/') && input.url.split('?')[0] !== u.pathname) return toProblem(new DomainError('NOT_FOUND', 'No such route'), traceId);
   const found = match(input.method, pathname);
   if (!found) return toProblem(new DomainError('NOT_FOUND', 'No such route'), traceId);
   let body: unknown = undefined;

@@ -10,10 +10,12 @@ interface Delivery {
   /** Absent once the delivery has ended. */
   dueAt?: number;
   position: number;
-  /** The latest claim's entry in the list. */
+  /** The latest claim's entry in the list, until its outcome is written. */
   listed?: DeliveryAttempt;
   giveUpAt?: string;
 }
+
+const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 export class MemoryWebhookStore implements WebhookStore {
   private readonly endpoints = new Map<string, StoredEndpoint>();
@@ -56,7 +58,7 @@ export class MemoryWebhookStore implements WebhookStore {
     const at = now.getTime();
     const due = this.deliveries.filter((d) => d.dueAt !== undefined && d.dueAt <= at && this.endpoints.get(d.endpointId)?.active);
     return due
-      .sort((a, b) => a.dueAt! - b.dueAt!)
+      .sort((a, b) => a.dueAt! - b.dueAt! || byText(a.messageId, b.messageId) || byText(a.endpointId, b.endpointId))
       .slice(0, limit)
       .map((d) => {
         d.position += 1;
@@ -76,7 +78,7 @@ export class MemoryWebhookStore implements WebhookStore {
     else delete d.dueAt;
     const stored = { ...attempt, attemptId: d.listed.attemptId, attemptNumber: d.listed.attemptNumber };
     this.log[this.log.indexOf(d.listed)] = stored;
-    d.listed = stored;
+    delete d.listed;
     return { ...stored };
   }
 

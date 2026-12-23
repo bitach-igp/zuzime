@@ -11,8 +11,8 @@ import { StaticFlags, type FeatureFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database } from '../db.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
-import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { socialBrowser, SOCIAL_TEST } from '../test-social.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { InMemoryIdentityRepository } from './repository.ts';
 import { OtpService } from './otp.ts';
@@ -362,7 +362,7 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
   beforeAll(async () => {
     db = await createTestDatabase();
     host = new SimulatorHost();
-    app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags, pii, identity: new PostgresIdentityRepository(db, pii) });
+    app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags, pii, identity: new PostgresIdentityRepository(db, pii), social: SOCIAL_TEST });
   }, 60_000);
   afterAll(async () => db.close());
 
@@ -393,8 +393,7 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
       return () => service.recover({ ...input, response });
     };
     const recover = async () => (await prepare())();
-    const signIn = async (provider: 'apple' | 'google') =>
-      (await dispatch(app, { method: 'POST', url: '/v1/auth/social/sign-in', headers: {}, rawBody: JSON.stringify({ provider, idToken: `ok:${name}:nonce=n1`, nonce: 'n1', deviceId: `social-${n}` }), now: NOW })).status;
+    const signIn = async (provider: 'apple' | 'google') => (await socialBrowser(app).signIn(provider, name, `social-${n}`)).status;
     const links = () => app.services.identity.listSocialLinks(partyId);
     return { n, partyId, link, prepare, recover, signIn, links };
   }

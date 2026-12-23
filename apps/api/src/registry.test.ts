@@ -1946,11 +1946,32 @@ describe('the events port (T-1825, REQ-NOT-002)', () => {
 
   it('its records are in Postgres, its secrets in Secrets Manager, and its requests go to public addresses only', async () => {
     const events = overridesFromConfig(inHouse, database).events!;
-    expect(events.store).toBeInstanceOf(PostgresWebhookStore);
+    expect(events.store(() => undefined)).toBeInstanceOf(PostgresWebhookStore);
     expect(events.secrets(systemClock())).toBeInstanceOf(SecretsManagerWebhookSecrets);
     const refused = await events.transport('https://localhost/hook', { method: 'POST', deadlineMs: 2_000, maxBytes: 1 }).then(() => undefined, (e: unknown) => e);
     expect(refused).toBeInstanceOf(PinnedHttpsError);
     expect(refused).toMatchObject({ reason: 'address' });
+  });
+
+  it('a delivery that cannot be claimed is counted and named by its error class, whatever the metrics sink does (T-1826)', async () => {
+    const due = { message_id: 'msg_a', endpoint_id: 'whe_a', position: 0, give_up_at: null, body: '{}' };
+    const tx: SqlClient = {
+      query: async <R>(text: string) => {
+        if (/^\s*insert/.test(text)) throw Object.assign(new Error('refused msg_a'), { code: '23514' });
+        return { rows: (/^select d\./.test(text) ? [due] : []) as R[], rowCount: 0 };
+      },
+    };
+    const refusing = { ...tx, transaction: <T>(fn: (t: SqlClient) => Promise<T>) => fn(tx) };
+    const warnings: string[] = [];
+    const events = overridesFromConfig(inHouse, refusing, (message) => warnings.push(message)).events!;
+    const put = vi.fn(() => {
+      throw new Error('sink');
+    });
+    let store: ReturnType<typeof events.store> | undefined;
+    createRegistry('sandbox', systemClock(), { events: { ...events, store: (onClaimFailed) => (store = events.store(onClaimFailed)) } }, { ...createMetrics(), put });
+    expect(await store!.claimDue(1, new Date(), { leaseMs: 1, retryAfterMs: [1], giveUpAfterMs: 1 })).toEqual([]);
+    expect(put.mock.calls).toEqual([[{ 'webhook.claim_failed': 1 }]]);
+    expect(warnings).toEqual(['A webhook delivery could not be claimed (23-514)']);
   });
 
   it('fails closed on a missing key or a client that is not a Database, naming them and never a value', () => {
