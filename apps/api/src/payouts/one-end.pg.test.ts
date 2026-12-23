@@ -22,6 +22,7 @@ import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { TransferService } from '../transfers/service.ts';
+import { NoticeGate } from '../notify/gate.ts';
 import { COOL_OFF_MS, PayoutService, runPayout, type PayoutInput } from './service.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
@@ -127,7 +128,7 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
     const service = (db: Database) => {
       const ledger = new PostgresLedger(db);
       const approvals = new ApprovalService(db);
-      return { approvals, payouts: new PayoutService({ db, port, ledger, accounts: new AccountService(db, ledger), transfers: new TransferService(db, 'IL'), approvals, identity: base.identity, notify: host.simulators.notify, flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts }) };
+      return { approvals, payouts: new PayoutService({ db, port, ledger, accounts: new AccountService(db, ledger), transfers: new TransferService(db, 'IL'), approvals, noticeGate: new NoticeGate({ db, identity: base.identity, port: host.simulators.notify, clock: () => T0 }), flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts }) };
     };
     const row = async () => (await new TransferService(owner, 'IL').byKey(key))!;
     const drive = (db: Database, at: Date) => runPayout(service(db).payouts, input, key, at);

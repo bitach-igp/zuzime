@@ -22,6 +22,16 @@ export interface Funder {
   mobile: string;
 }
 
+/** What a provider holds for one funder of a collection (`findPaymentPage`). */
+export interface FoundPaymentPage {
+  /** This funder's page. */
+  page?: { intentRef: string; paymentUrl: string };
+  /** Without a page: the collection's pages that are neither `taken` nor this funder's. */
+  strays: string[];
+  /** The provider's list could not be read as a whole: what is not in `strays` may still exist. Without it and without strays, the provider holds none. */
+  incomplete?: true;
+}
+
 export interface CollectedPayment {
   paymentRef: string;
   intentRef: string;
@@ -74,6 +84,12 @@ export interface InstitutionBankingPort {
   createCollection(input: { entityRef: string; title: string; amount: Money; idempotencyKey: string }): Promise<{ collectionRef: string }>;
   /** A payment page for one funder of a collection, once per key. */
   createPaymentPage(input: { collectionRef: string; funder: Funder; idempotencyKey: string }): Promise<{ intentRef: string; paymentUrl: string }>;
+  /**
+   * Reads, never makes and never binds (T-2002): the page a `createPaymentPage` with this key made, also when its answer was lost. A remembered key answers
+   * its page (another body is IDEMPOTENCY_CONFLICT); else the collection's pages are listed, and one outside `taken` with this funder's name and email is
+   * the answer. With `own`, the page already linked to what the key stands for, only that page is. A malformed or short list is `incomplete`.
+   */
+  findPaymentPage(input: { collectionRef: string; funder: Funder; idempotencyKey: string; taken: readonly string[]; own?: string }): Promise<FoundPaymentPage>;
   /** Payments collected since a time, across pages, each exactly once. */
   collectPayments(input: { entityRef: string; since: Date }): AsyncIterable<CollectedPayment>;
   /** What an ACH credit of this amount would cost and, where the provider says, when it would arrive (YYYY-MM-DD). */

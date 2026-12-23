@@ -2,7 +2,7 @@
 // book transfer. The transfer's key is the member's Idempotency-Key and the SendWorkflow's id, so two
 // POSTs with one key are one transfer (REQ-PAY-005). The workflow posts one balanced journal, the
 // sender's wallet to the recipient's wallet, keyed `{key}:settle`, settles the transfer and tells the
-// recipient within seconds. The plan's usage is consumed with the journal that moves (or reserves) the money
+// recipient within seconds, or by a text after their quiet hours (T-1853). The plan's usage is consumed with the journal that moves (or reserves) the money
 // (T-1431): an over-plan send fails before anything moves, and a settled send is never answered with an error. A first send over ₪500 to a new counterparty
 // (REQ-PAY-003, T-0506) instead reserves the money and waits two hours in pending_hold, cancellable; the
 // worker resumes the same run when the time passes. Requests or splits (REQ-PAY-004) are a later card.
@@ -19,7 +19,7 @@
 // `P2pSendService` is both the activities and the HTTP-facing entry. The note is member text: stored,
 // rendered, never interpreted.
 import { applyBps, DomainError, type Currency, fromWire, isUuidShape, money, sub, toWire, type Money, type Posting } from '@zuz/domain';
-import { applyRate, type NotifyPort } from '@zuz/ports';
+import { applyRate } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
@@ -39,8 +39,8 @@ import { claimSendKey } from '../wallet/per-diem-send-store.ts';
 import { RELEASE_JOURNAL_KIND, releaseKey, type P2pHoldService } from './holds.ts';
 import type { P2pLimitService } from './limits.ts';
 import { claimRequest, RequestClosedError } from './requests.ts';
-import { noticeAmount } from '../notify/amount.ts';
-import { memberLanguage } from '../notify/language.ts';
+import type { NoticeGate } from '../notify/gate.ts';
+import { noticeKey, noticeNotSent } from '../notify/tell.ts';
 
 export const P2P_JOURNAL_KIND = 'p2p';
 export const RECEIVED_TEMPLATE = 'money.p2p_received';
@@ -123,8 +123,8 @@ export interface SendActivities {
   /** The book transfer: one journal, wallet → wallet (through fx_position when converting), keyed by the workflow id. */
   post(transfer: Transfer, workflowId: string, now: Date): Promise<{ journalId: string }>;
   settle(transfer: Transfer, journalId: string, now: Date): Promise<Transfer>;
-  /** The recipient's notification, idempotent by the workflow id. */
-  notify(transfer: Transfer, workflowId: string, now: Date): Promise<void>;
+  /** The recipient's notice, idempotent by the workflow id. True when the gate took it, sent or queued for the end of quiet hours. */
+  notify(transfer: Transfer, workflowId: string, now: Date): Promise<boolean>;
   /** REQ-PAY-003: a first send over the threshold to a new counterparty waits. */
   shouldHold(transfer: Transfer): Promise<boolean>;
   /** Reserves the money (wallet → pending) and parks the transfer for two hours. */
@@ -137,7 +137,7 @@ export interface SendRun {
   workflowId: string;
   transfer: Transfer;
   replayed: boolean;
-  /** True when this run told the recipient (a replay does not). */
+  /** True when this run told the recipient, by a text sent or queued (a replay does not). */
   notified: boolean;
   /** True when this run parked the send in a new-pair hold. */
   held: boolean;
@@ -173,9 +173,9 @@ export async function runSend(a: SendActivities, input: SendInput, workflowId: s
     }
     // Held, or a hold whose return to the sender was recorded: the recipient has nothing to be told.
     if (done.transfer.state !== 'settled') return { workflowId, transfer: done.transfer, replayed, notified: false, held: done.held };
-    // The money has moved: nothing from here on may turn the answer into an error. A failed notification is not re-driven (T-1431, O2).
-    // Only the run that settled the transfer gets here, so the recipient is told at most once.
-    const notified = await a.notify(done.transfer, workflowId, now).then(() => true, () => false);
+    // The money has moved: nothing from here on may turn the answer into an error. This body does not ask again for a notice that failed (T-1431, O2).
+    // Only the run that settled the transfer gets here, so the gate is asked once; it retries a text it queued under the same key.
+    const notified = await a.notify(done.transfer, workflowId, now).catch(() => noticeNotSent(RECEIVED_TEMPLATE));
     return { workflowId, transfer: done.transfer, replayed, notified, held: false };
   }
 }
@@ -218,7 +218,7 @@ interface Deps {
   holds: P2pHoldService;
   kyc: KycService;
   identity: IdentityRepository;
-  notify: NotifyPort;
+  noticeGate: Pick<NoticeGate, 'send'>;
   preferences: Pick<PreferenceService, 'receiveCurrencyOf'>;
   rates: Pick<RateService, 'rateFor'>;
   /** The recipient's plan markup in basis points (FxService.markupFor). */
@@ -620,16 +620,18 @@ export class P2pSendService implements SendActivities {
     return out;
   }
 
-  async notify(transfer: Transfer, workflowId: string, _now: Date): Promise<void> {
+  async notify(transfer: Transfer, workflowId: string, now: Date): Promise<boolean> {
     const recipient = await this.d.identity.findUser(transfer.toPartyId!);
-    if (!recipient || recipient.status === 'closed') return;
+    if (!recipient || recipient.status === 'closed') return false;
     // The amount received and the transfer id only: the sender's name and the note are not for an SMS.
     const received = transfer.conversion?.received ?? transfer.amount;
-    const locale = await memberLanguage(this.d.db, transfer.toPartyId!);
-    await this.d.notify.send(
-      { channel: 'sms', to: recipient.phone, template: RECEIVED_TEMPLATE, locale, data: { amount: noticeAmount(received, locale), transferId: transfer.id }, category: 'money' },
-      `${workflowId}:notify`,
+    const told = await this.d.noticeGate.send(
+      recipient.partyId,
+      { channel: 'sms', template: RECEIVED_TEMPLATE, data: { transferId: transfer.id }, amount: received, category: 'money' },
+      noticeKey(transfer, workflowId, 'notify'),
+      now,
     );
+    return told.action === 'sent' || told.action === 'queued';
   }
 }
 

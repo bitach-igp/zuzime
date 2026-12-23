@@ -3,7 +3,7 @@
 // is scheduled +24 h in cooling_off with nothing moved; amounts over the two-person threshold wait in
 // awaiting_second_approval; a settled webhook settles once; a failed webhook reverses the journal once
 // and queues a push to the payer.
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money, toWire, uuidv7 } from '@zuz/domain';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { fixedClock, PayoutError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type NotifySimulator, type PayoutPort, type PayoutSimulator } from '@zuz/ports';
@@ -980,6 +980,88 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
     expect((await app.services.accounts.purses(partyId)).find((p) => p.currency === 'ILS')!.available.minor).toBe(200_000n);
     expect(told('money.payout_failed')).toEqual([]);
   });
+
+  describe('through the notice gate (T-1853, TST-NOT-001)', () => {
+    const purseOf = async (partyId: string) => (await app.services.accounts.purses(partyId)).find((p) => p.currency === 'ILS')!.available.minor;
+    /** The next 02:00 in Israel. */
+    const atNight = () => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1));
+    let day: Date;
+    beforeEach(() => {
+      day = now;
+    });
+    afterEach(() => {
+      now = day;
+    });
+
+    it('a failed payout is told to each device, once, also on a repeated webhook, and at once at 02:00', async () => {
+      const { partyId, t } = await atRail('en');
+      await app.services.identity.upsertDevice({ partyId, deviceId: 'second', firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: 'ExponentPushToken[second]' });
+      await app.services.identity.upsertDevice({ partyId, deviceId: 'no-push', firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString() });
+      const devices = (await app.services.identity.listDevices(partyId)).filter((d) => d.pushToken);
+      const calls = vi.spyOn(notifySim(), 'send');
+      now = atNight();
+      const vendorId = (await vendorPayoutOf(t.id))!;
+      for (let i = 0; i < 2; i += 1) expect((await hook(sim().nextWebhook(vendorId))).status).toBe(200);
+      expect(devices).toHaveLength(2);
+      expect(calls.mock.calls).toEqual(devices.map((d) => [
+        { channel: 'push', to: d.pushToken, template: 'money.payout_failed', locale: 'en', data: { reason: 'ACCOUNT_CLOSED', transferId: t.id, amount: text.en }, category: 'money' },
+        `${t.idempotencyKey}:failed:${d.deviceId}`,
+      ]));
+      expect((await db.query('select 1 from notify.queued_notice where party_id = $1', [partyId])).rows).toEqual([]);
+    });
+
+    it('a payer who turned money messages off is not told, and the payout ends as it would', async () => {
+      const { partyId, t } = await atRail('en');
+      await new PostgresPreferenceStore(db).set(partyId, { optOut: ['money'] }, now);
+      const calls = vi.spyOn(notifySim(), 'send');
+      await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+      expect(await app.services.payouts.fail(t, 'ACCOUNT_CLOSED', now)).toMatchObject({ state: 'failed' });
+      expect(await purseOf(partyId)).toBe(200_000n);
+      expect(calls).not.toHaveBeenCalled();
+    });
+
+    it('a gate that fails is one line with the template and nothing else, and the payout ends once', async () => {
+      const { partyId, t } = await atRail('en');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const gate = vi.spyOn(app.services.noticeGate, 'send').mockRejectedValue(new Error(`no route for ${partyId}`));
+      await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+      expect(await app.services.payouts.isHeld(t)).toBe(true);
+      for (let i = 0; i < 2; i += 1) expect(await app.services.payouts.fail(t, 'ACCOUNT_CLOSED', now)).toMatchObject({ state: 'failed' });
+      expect(await purseOf(partyId)).toBe(200_000n);
+      expect(gate).toHaveBeenCalledTimes(2);
+      expect(warn.mock.calls).toEqual(['money.payout_checking', 'money.payout_failed'].map((template) => [JSON.stringify({ level: 'warn', event: 'notice_not_sent', template })]));
+    });
+
+    it("the provider's own words for a reason are not passed on: the payer is told with a code", async () => {
+      const { t, told } = await atRail('en');
+      const words = 'Refused: see https://bank.example/r?account=IL070108000000012345678 (fee USD 5)';
+      expect(await app.services.payouts.fail(t, words, now)).toMatchObject({ state: 'failed', failureCode: words });
+      expect(told('money.payout_failed')).toEqual([{ amount: text.en, reason: 'PAYOUT_FAILED', transferId: t.id }]);
+    });
+
+    it('an Idempotency-Key of any characters still tells the payer', async () => {
+      const { partyId } = await atRail('en');
+      const key = `noa@example.com/${partyId}`;
+      await app.services.payouts.request(partyId, { payee: { iban: IL2, name: 'FAIL' }, amount: { minor: '5000', currency: 'ILS' }, reference: 'tuition' }, key, now);
+      const calls = vi.spyOn(notifySim(), 'send');
+      const own = (await app.services.transfers.byKey(key))!;
+      await app.services.payouts.fail(own, 'ACCOUNT_CLOSED', now);
+      expect(calls.mock.calls.map(([, k]) => k)).toEqual([expect.stringContaining(`transfer.${own.id}:failed:`)]);
+    });
+
+    it('an institution as payer gets no notice', async () => {
+      const [inst, requester] = [uuidv7(now), uuidv7(now)];
+      const payer = { id: uuidv7(now), kind: 'payout', fromPartyId: inst, idempotencyKey: `inst-notice-${inst}`, amount: money(5_000n, 'ILS') };
+      await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [inst]);
+      await app.services.identity.upsertDevice({ partyId: inst, deviceId: 'd', firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: 'ExponentPushToken[inst]' });
+      const gate = vi.spyOn(app.services.noticeGate, 'send');
+      const tell = (t: unknown) => (app.services.payouts as unknown as { tellPayer(t: unknown, template: string, step: string, now: Date): Promise<unknown> }).tellPayer(t, 'money.payout_failed', 'failed', now);
+      await tell(payer);
+      expect(gate).not.toHaveBeenCalled();
+      await tell({ ...payer, fromPartyId: requester });
+      expect(gate).toHaveBeenCalledTimes(1);
+    });
+  });
 });
 
 // T-1997 (REQ-PO-001, REQ-PO-002, REQ-LED-001): two messages for one payout meet in every order one connection can show. The first is stopped after
@@ -1063,7 +1145,7 @@ describe.each(['member', 'institution'] as const)('a %s payout ends once, and it
     const service = (base: Database = db): { payouts: PayoutService; approvals: ApprovalService } => {
       const ledger = new PostgresLedger(base);
       const approvals = new ApprovalService(base);
-      return { approvals, payouts: new PayoutService({ db: base, port, ledger, accounts: new AccountService(base, ledger), transfers: new TransferService(base, 'IL'), approvals, identity: app.services.identity, notify: host.simulators.notify, flags: app.services.flags, provider: 'simulator', kyb: app.services.kybGate, payoutAccounts: app.services.payoutAccounts }) };
+      return { approvals, payouts: new PayoutService({ db: base, port, ledger, accounts: new AccountService(base, ledger), transfers: new TransferService(base, 'IL'), approvals, noticeGate: app.services.noticeGate, flags: app.services.flags, provider: 'simulator', kyb: app.services.kybGate, payoutAccounts: app.services.payoutAccounts }) };
     };
     const row = async () => (await app.services.transfers.byKey(key))!;
     const drive = (s: PayoutService, at: Date) => runPayout(s, input, key, at);

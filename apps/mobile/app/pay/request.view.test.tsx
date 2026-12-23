@@ -136,7 +136,7 @@ describe('TST-PAY-004 a request with no answer (T-1959)', () => {
     cleanup();
     await act(async () => finish({ id: 'r-1', status: 'open' } as never));
     mount(locale, asks, lost);
-    expect(screen.getByTestId('request-landed').textContent).toContain(COPY[locale]['pay.ask.landed.request']);
+    expect(screen.getByTestId('request-landed').textContent).toContain(COPY[locale]['pay.ask.landed.request'].split('{amount}')[1]);
     cleanup();
     mount(locale, asks, lost);
     expect(screen.queryByTestId('request-landed')).toBeNull();

@@ -151,7 +151,7 @@ describe('fees to US funders (TST-INS-023, T-0652)', () => {
     await db.query(`update org.fee_item set status = 'due' where id = $1`, [items[5]]);
     expect(r.body).toMatchObject({ status: 409, feeItemId: items[5] });
     expect(r.body).not.toHaveProperty('reason');
-    const page = vi.spyOn(sim(), 'createPaymentPage').mockRejectedValueOnce(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down'));
+    const page = vi.spyOn(sim(), 'findPaymentPage').mockRejectedValueOnce(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down'));
     expect((await collect('fin', BATCH, [funder(0)], 'collect-key-0015')).status).toBe(503);
     page.mockRestore();
     const made = vi.spyOn(sim(), 'createCollection').mockRejectedValueOnce(new InstitutionBankingError('IDEMPOTENCY_CONFLICT', 'key reused'));

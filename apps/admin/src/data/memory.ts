@@ -1,4 +1,5 @@
 // Seeded in-memory AdminData for local, preview and tests. Names and numbers are invented.
+import { createHash } from 'node:crypto';
 import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
@@ -145,11 +146,14 @@ export function memoryAdminData(): AdminData {
   const openGrants = (institutionId: string) => grants.filter((g) => g.institutionId === institutionId && g.row.status === 'awaiting_second_approval' && g.row.expiresAt > new Date().toISOString()).map((g) => ({ ...g.row }));
   // The ops queue (T-0931): a shekel credit the bank feed could not place, and a balance break. A suspense case
   // recorded as a deposit notes it and resolves when the deposit posts, as the API does (T-0631).
-  const opsCases: OpsCase[] = [
+  type StoredCase = Omit<OpsCase, 'version'>;
+  const opsCases: StoredCase[] = [
     { id: '01932e5a-0000-7000-8000-0000000c5001', kind: 'suspense', severity: 'high', status: 'open', summary: 'ILS 5,000.00 by masav, no payment reference', payload: { reason: 'no_reference', provider: 'bank', creditId: 'sim-credit-1', rail: 'masav', amount: { minor: '500000', currency: 'ILS' }, bankReference: 'MSV-26110', valueDate: '2026-10-29', remitterReference: 'Tuition, see email' }, openedAt: '2026-10-30T06:00:00Z' },
     { id: '01932e5a-0000-7000-8000-0000000c5002', kind: 'balance_break', severity: 'high', status: 'open', summary: 'Balance differs from postings by ILS 0.01', payload: { accountId: 'acc-ils', difference: { minor: '1', currency: 'ILS' } }, openedAt: '2026-10-30T02:00:00Z' },
   ];
-  const opsCase = (id: string): OpsCase => {
+  /** A copy with the version of its facts, which changes with the payload and the opening time as the API's does (T-2001). */
+  const caseView = (c: StoredCase): OpsCase => ({ ...structuredClone(c), version: createHash('sha256').update(JSON.stringify([c.payload, c.openedAt])).digest('hex').slice(0, 32) });
+  const opsCase = (id: string): StoredCase => {
     const c = opsCases.find((x) => x.id === id);
     if (!c) throw new AdminDataError('NOT_FOUND', 'Case not found');
     return c;
@@ -157,7 +161,7 @@ export function memoryAdminData(): AdminData {
   const requireCaseWorker = (by: AdminActor) => {
     if (!by.roles.includes('ops') && !by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz ops or finance work cases');
   };
-  const caseOpen = (c: OpsCase) => {
+  const caseOpen = (c: StoredCase) => {
     if (c.status === 'resolved' || c.status === 'dismissed') throw new AdminDataError('CONFLICT', `This case is already ${c.status}`);
   };
   const depositView = (d: Deposit, by: AdminActor): Deposit => ({ ...d, recordedByMe: recorders.get(d.id) === by.subject });
@@ -505,11 +509,11 @@ export function memoryAdminData(): AdminData {
     },
 
     async listOpsCases(filter, by) {
-      return structuredClone(opsCases.filter((c) => (!filter.kind || c.kind === filter.kind) && (!filter.status || c.status === filter.status) && (!filter.mine || c.assignedTo === by.subject)));
+      return opsCases.filter((c) => (!filter.kind || c.kind === filter.kind) && (!filter.status || c.status === filter.status) && (!filter.mine || c.assignedTo === by.subject)).map(caseView);
     },
     async getOpsCase(id) {
       const c = opsCases.find((x) => x.id === id);
-      return c ? structuredClone(c) : undefined;
+      return c ? caseView(c) : undefined;
     },
     async assignOpsCase(id, by, now) {
       requireCaseWorker(by);
@@ -517,17 +521,18 @@ export function memoryAdminData(): AdminData {
       caseOpen(c);
       Object.assign(c, { status: 'investigating', assignedTo: by.subject, assignedAt: now.toISOString() });
       log(by, 'case.assign', id, now, by.subject);
-      return structuredClone(c);
+      return caseView(c);
     },
-    async decideOpsCase(id, decision, note, by, now) {
+    async decideOpsCase(id, decision, note, version, by, now) {
       requireCaseWorker(by);
       const c = opsCase(id);
       caseOpen(c);
       if (decision === 'resolved' && c.kind === 'suspense') throw new AdminDataError('INVALID', 'A suspense credit is resolved by recording it against an institution');
       if (!note.trim() || note.trim().length > 500) throw new AdminDataError('INVALID', 'A note of 1 to 500 characters is required');
+      if (caseView(c).version !== version) throw new AdminDataError('CONFLICT', 'This case changed after you read it', 'case_changed');
       Object.assign(c, { status: decision, decidedBy: by.subject, decidedAt: now.toISOString(), note: note.trim() });
       log(by, `case.${decision}`, id, now, note.trim());
-      return structuredClone(c);
+      return caseView(c);
     },
 
     async getKyb(id, by) {
