@@ -436,7 +436,8 @@ describe('a correction and its transfer take turns (T-1998)', () => {
     const before = await balances();
     const f = await built(kind, first, later);
     const early = await asked(f.journalId);
-    const words = `The ${later} of this transfer is in force: correct that journal first, then the ${first}`;
+    // A conversion has its own words (T-1968).
+    const words = kind === 'fx' ? 'paid out of its reserve: correct its settlement first, then the reserve' : `The ${later} of this transfer is in force: correct that journal first, then the ${first}`;
     expectRefused(await proposeAny(f.journalId), words);
     expectRefused(await approveTwice(early), words);
     expect(await reversalsOf(f.journalId)).toBe(0);
@@ -446,7 +447,8 @@ describe('a correction and its transfer take turns (T-1998)', () => {
     expect(await balances()).toEqual(before);
   });
 
-  it.each(PAIRS)('%s: the later journal is put back in force only over the first one', async (_name, kind, first, later) => {
+  // A conversion's reserve is not put back in force at all: fx/corrected-reserve.test.ts (T-1968).
+  it.each(PAIRS.filter(([, kind]) => kind !== 'fx'))('%s: the later journal is put back in force only over the first one', async (_name, kind, first, later) => {
     const f = await built(kind, first, later);
     const out = await correctIt(f.laterId);
     // Back in force and out again: the line may be of any length.

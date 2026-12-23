@@ -6,8 +6,10 @@
 // A journal of a transfer (T-1998) is corrected only once that transfer has ended: while it is open its own steps settle, return or
 // release the money. The state is read at the proposal and again under the lock of the transfer's row, in the posting transaction, and a
 // refused approval can be repeated after the end. Of an ended transfer the settle or release is corrected before the hold or reserve it pays
-// from, and put back in force after it. Lock order: the transfer's row, then the hold's lock when the journal is also a card
-// hold's (the card steps post no transfer id today; both rules apply to one that has both), then the balance rows.
+// from, and put back in force after it. A conversion's reserve is stricter (T-1968): once any journal has reversed it, it stays returned, so
+// a correction of that reversal is refused, and so is one that would put the settlement back in force. Lock order: the transfer's row, then
+// the hold's lock when the journal is also a card hold's (the card steps post no transfer id today; both rules apply to one that has both),
+// then the balance rows.
 // Finance lists every correction with its state (T-1808).
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
@@ -15,9 +17,10 @@ import type { AuditService } from '../audit/service.ts';
 import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
-import { reserveKey } from '../fx/service.ts';
+import { reserveKey, reserveOf } from '../fx/service.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
+import type { TransferKind } from '../transfers/service.ts';
 import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
 import { iso } from '../dates.ts';
 import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from './service.ts';
@@ -91,25 +94,34 @@ async function postedStep(db: SqlClient, steps: Steps, workflowId: string, stand
 
 /**
  * The transfer the first journal belongs to has ended, and a settle or a release is never in force while the hold or the reserve it pays from
- * is not (T-1998): the later journal is corrected first and put back in force last. A transfer id that names no row refuses nothing: every step
- * that posts for a transfer reads its row first, so there is none to take turns with.
+ * is not (T-1998): the later journal is corrected first and put back in force last. For a conversion (T-1968) a reserve that any journal has
+ * reversed is returned for good: neither it nor its settlement is put back in force. A transfer id that names no row refuses nothing: every
+ * step that posts for a transfer reads its row first, so there is none to take turns with.
  */
 const transferRule = (root: FirstJournal, transferId: string): Rule => ({
   lock: async (tx) => {
     await tx.query('select 1 from ops.transfer where id = $1 for update', [transferId]);
   },
   require: async (at) => {
-    const t = (await at.query<{ state: TransferState; key: string }>('select state, idempotency_key as key from ops.transfer where id = $1', [transferId])).rows[0];
+    const t = (await at.query<{ state: TransferState; key: string; kind: TransferKind }>('select state, idempotency_key as key, kind from ops.transfer where id = $1', [transferId])).rows[0];
     if (!t) return;
-    if (!TERMINAL_STATES.has(t.state)) refuse(`The transfer of this journal is ${t.state} and has not ended: wait for its end, then correct the journal`);
+    const conversion = t.kind === 'fx';
     // A correction at an even depth takes the first journal out of force, one at an odd depth puts it back.
     const putsBack = root.depth % 2 === 1;
-    const step = stepOf(putsBack ? OVER : ASIDE, t.key, root.key);
-    if (!step) return;
-    const other = await postedStep(at, putsBack ? ASIDE : OVER, t.key, !putsBack);
-    if (!other) return;
-    if (putsBack) refuse(`The ${other} of this transfer has been corrected: put it back in force first, then the ${step}`);
-    refuse(`The ${other} of this transfer is in force: correct that journal first, then the ${step}`);
+    const aside = stepOf(ASIDE, t.key, root.key);
+    const over = stepOf(OVER, t.key, root.key);
+    if (conversion && aside && root.depth > 0) refuse('The correction of a conversion reserve is final');
+    if (!TERMINAL_STATES.has(t.state)) refuse(`The transfer of this journal is ${t.state} and has not ended: wait for its end, then correct the journal`);
+    if (aside && !putsBack) {
+      const paid = await postedStep(at, OVER, t.key, true);
+      if (paid && conversion) refuse('This conversion was paid out of its reserve: correct its settlement first, then the reserve');
+      if (paid) refuse(`The ${paid} of this transfer is in force: correct that journal first, then the ${aside}`);
+    }
+    if (over && putsBack) {
+      if (conversion && (await reserveOf(at, t.key))?.returned) refuse('The amount set aside for this conversion was returned, so its settlement stays corrected');
+      const out = conversion ? undefined : await postedStep(at, ASIDE, t.key, false);
+      if (out) refuse(`The ${out} of this transfer has been corrected: put it back in force first, then the ${over}`);
+    }
   },
 });
 
