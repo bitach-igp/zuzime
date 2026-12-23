@@ -2,11 +2,16 @@
 // address, the language and the amount's text are found when it is sent. On PGlite with the real migrations. `Recorder` keeps no keys, so a second
 // send of one notice always shows here, whatever an adapter would remember.
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money, Secret, uuidv7 } from '@zuz/domain';
 import { NotifyError, type Channel, type Delivery, type Notification, type NotifyPort } from '@zuz/ports';
+import { AuditService } from '../audit/service.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
+import { PhoneOptOutService, SYSTEM_ACTOR } from '../p2p/opt-out.ts';
+import { REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE } from '../p2p/request-notices.ts';
+import { CLAIMABLE_TEMPLATE } from '../p2p/recipient-invite.ts';
+import { RECEIVED_TEMPLATE } from '../p2p/send.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { noticeAmount } from './amount.ts';
 import { MAX_TRIES, NoticeGate, type GateDeps, type GateNotice } from './gate.ts';
@@ -40,15 +45,17 @@ class Recorder implements NotifyPort {
 let db: TestDatabase;
 let identity: PostgresIdentityRepository;
 let prefs: PostgresPreferenceStore;
+let optOuts: PhoneOptOutService;
 let port: Recorder;
 let gate: NoticeGate;
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
-const newGate = (extra: Partial<GateDeps> = {}) => new NoticeGate({ db, identity, port, clock: LONG_AGO, ...extra });
+const newGate = (extra: Partial<GateDeps> = {}) => new NoticeGate({ db, identity, port, optOuts, clock: LONG_AGO, ...extra });
 
 beforeAll(async () => {
   db = await createTestDatabase();
   identity = new PostgresIdentityRepository(db, pii);
   prefs = new PostgresPreferenceStore(db);
+  optOuts = new PhoneOptOutService({ db, pii, audit: new AuditService(db) });
 }, 60_000);
 afterAll(() => db.close());
 beforeEach(async () => {
@@ -202,6 +209,18 @@ describe('NoticeGate.send (REQ-NOT-001)', () => {
     await expect(gate.send(p, text({ channel: 'push' }), 'k-none', DAY)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     port.answer = () => ({ status: 'failed', failureCode: 'INVALID_RECIPIENT' });
     expect(await gate.send(p, text({ channel: 'push' }), 'k-final', DAY)).toEqual({ action: 'dropped' });
+  });
+
+  it('two devices are asked for before either has answered, each under its own key, and one that fails leaves the other its push (T-2007)', async () => {
+    const answers: ((d: Partial<Delivery> | Error) => void)[] = [];
+    port.answer = () => new Promise((resolve) => answers.push(resolve as (d: Partial<Delivery> | Error) => void));
+    const told = gate.send(await member({ devices: 2 }), text({ channel: 'push' }), 'both', DAY);
+    await vi.waitFor(() => expect(answers).toHaveLength(2));
+    expect([...port.asked].sort()).toEqual(['both:d1', 'both:d2']);
+    answers[0]!(new NotifyError('PROVIDER_UNAVAILABLE', 'down'));
+    answers[1]!({ status: 'sent' });
+    expect(await told).toEqual({ action: 'sent' });
+    expect(port.sent.map((n) => n.key)).toEqual([port.asked[1]]);
   });
 
   it('a member with no address is dropped, not retried', async () => {
@@ -536,5 +555,114 @@ describe('NoticeGate.release (REQ-NOT-001)', () => {
       expect(await outcomes(MORNING)).toEqual(['sent']);
       await expect(db.query('delete from notify.queued_notice')).rejects.toMatchObject({ code: '42501' });
     });
+  });
+});
+
+describe('a release asks again (T-2007)', () => {
+  const STORED = [
+    text({ template: RECEIVED_TEMPLATE }),
+    text({ template: REQUEST_RECEIVED_TEMPLATE, data: { requestId: uuidv7() } }),
+    text({ template: REQUEST_DECLINED_TEMPLATE, data: { requestId: uuidv7() } }),
+    { channel: 'sms', template: CLAIMABLE_TEMPLATE, category: 'service', data: { inviteId: uuidv7() } } satisfies GateNotice,
+  ];
+  const REQUEST = STORED[1]!;
+  const queue = async (partyId: string, n: GateNotice = REQUEST) => expect(await gate.send(partyId, n, newKey(), NIGHT)).toMatchObject({ action: 'queued' });
+  const listed = async (partyId: string) => optOuts.record(await phoneOf(partyId), SYSTEM_ACTOR, THREE);
+  const DROPPED = { state: 'dropped', data: {}, amount_minor: null, currency: null, done_at: expect.any(Date) as Date };
+
+  it('a request text of 23:30 is dropped at 07:00 when the number joined the opt-out list at 03:00, and holds nothing after', async () => {
+    const [off, other] = [await member(), await member()];
+    await queue(off);
+    await listed(off);
+    expect(await outcomes(MORNING)).toEqual(['dropped']);
+    expect(port.asked).toEqual([]);
+    expect(await rows()).toMatchObject([DROPPED]);
+    // Another member's goes.
+    await queue(other);
+    expect(await outcomes(MORNING)).toEqual(['sent']);
+  });
+
+  it.each(STORED.map((n) => [n.template, n] as const))('a %s text is dropped when the account closed at 03:00', async (_template, n) => {
+    const p = await member();
+    await queue(p, n);
+    await identity.setUserStatus(p, 'closed');
+    expect(await outcomes(MORNING)).toEqual(['dropped']);
+    expect(port.asked).toEqual([]);
+    expect(await rows()).toMatchObject([DROPPED]);
+  });
+
+  it('the texts whose sender does not ask the list go to a number on it: a received payment, a declined request, a claimable invite', async () => {
+    const asked = vi.spyOn(optOuts, 'isOptedOut');
+    const p = await member();
+    await listed(p);
+    const others = STORED.filter((n) => n !== REQUEST);
+    for (const n of others) await queue(p, n);
+    expect(await outcomes(MORNING)).toEqual(['sent', 'sent', 'sent']);
+    expect(port.sent.map((n) => n.template).sort()).toEqual(others.map((n) => n.template).sort());
+    expect(asked).not.toHaveBeenCalled();
+    asked.mockRestore();
+  });
+
+  it('a phone changed overnight is the one asked about and used, read once', async () => {
+    const [oldListed, newListed] = [await member(), await member()];
+    await queue(oldListed);
+    await queue(newListed);
+    await listed(oldListed);
+    await setPhone(oldListed, '+972527777771');
+    await setPhone(newListed, '+972527777772');
+    await listed(newListed);
+    const reads: string[] = [];
+    gate = newGate({ identity: { listDevices: (id) => identity.listDevices(id), findUser: (id) => (reads.push(id), identity.findUser(id)) } });
+    expect((await outcomes(MORNING)).sort()).toEqual(['dropped', 'sent']);
+    expect(port.sent.map((n) => n.to)).toEqual(['+972527777771']);
+    expect(reads.sort()).toEqual([oldListed, newListed].sort());
+  });
+
+  it('a listed number and a closed account are dropped before a move to new quiet hours', async () => {
+    const [off, gone] = [await member(), await member()];
+    for (const p of [off, gone]) {
+      await queue(p);
+      await prefs.set(p, { quietHours: { start: '22:00', end: '09:30' } }, THREE);
+    }
+    await listed(off);
+    await identity.setUserStatus(gone, 'closed');
+    expect(await outcomes(MORNING)).toEqual(['dropped', 'dropped']);
+  });
+
+  it('a notice the provider did not take is asked about again at its second try, one first tried by day too', async () => {
+    const [night, day, closed] = [await member(), await member(), await member()];
+    await queue(night);
+    port.answer = () => new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+    expect(await outcomes(MORNING)).toEqual(['failed']);
+    for (const p of [day, closed]) expect(await gate.send(p, REQUEST, newKey(), MORNING)).toMatchObject({ action: 'queued' });
+    port.answer = () => ({ status: 'sent' });
+    await listed(night);
+    await listed(day);
+    await identity.setUserStatus(closed, 'closed');
+    port.asked.length = 0;
+    expect(await outcomes(later(MORNING, 5 * MIN))).toEqual(['dropped', 'dropped', 'dropped']);
+    expect(port.asked).toEqual([]);
+  });
+
+  it.each(['the list', 'the account'])('%s that cannot be read leaves the notice queued with its data, and the next run sends it once', async (what) => {
+    const p = await member();
+    await queue(p);
+    const down = () => Promise.reject(new Error('down'));
+    const part = newGate(what === 'the list' ? { optOuts: { isOptedOut: down } } : { identity: { listDevices: (id) => identity.listDevices(id), findUser: down } });
+    expect((await part.release(MORNING, 10)).map((r) => r.outcome)).toEqual(['failed']);
+    expect(port.asked).toEqual([]);
+    const [kept] = await rows();
+    expect(kept).toMatchObject({ state: 'queued', attempts: 1, data: REQUEST.data, currency: 'USD', release_at: later(MORNING, 5 * MIN) });
+    expect(BigInt(kept!.amount_minor!)).toBe(123_450n);
+    expect(await outcomes(later(MORNING, 5 * MIN))).toEqual(['sent']);
+    expect(await outcomes(later(MORNING, 60 * MIN))).toEqual([]);
+    expect(port.sent).toHaveLength(1);
+  });
+
+  it('`send` by day asks neither: its sender has', async () => {
+    const [gone, off] = [await member(), await member()];
+    await identity.setUserStatus(gone, 'closed');
+    await listed(off);
+    for (const p of [gone, off]) expect(await gate.send(p, REQUEST, newKey(), DAY)).toEqual({ action: 'sent' });
   });
 });

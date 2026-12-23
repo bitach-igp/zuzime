@@ -8,6 +8,9 @@ import type { Database } from '../db.ts';
 export const CIMD_MAX_BYTES = 5 * 1024;
 export const CIMD_TIMEOUT_MS = 1000;
 export const CIMD_CACHE_MS = 24 * 3_600_000;
+export const CLIENT_NAME_MAX = 80;
+export const CLIENT_URI_MAX = 200;
+const CLIENT_HOST_MAX = 100;
 
 export interface ClientMetadata {
   client_id: string;
@@ -51,7 +54,8 @@ export class CimdRegistry {
     const cached = await this.db.query<{ metadata: ClientMetadata; fetched_at: string | Date; status: string }>('select metadata, fetched_at, status from agent.client where client_id = $1', [clientId]);
     const c = cached.rows[0];
     if (c?.status === 'blocked') throw new DomainError('AGENT_NOT_ALLOWED', 'Client is blocked');
-    if (c && this.clock().getTime() - new Date(c.fetched_at).getTime() < CIMD_CACHE_MS) return c.metadata;
+    // A cached document outside the bounds of what may be shown is read again (T-1971).
+    if (c && this.clock().getTime() - new Date(c.fetched_at).getTime() < CIMD_CACHE_MS && showable(c.metadata)) return c.metadata;
 
     const url = this.guardUrl(clientId);
     const addresses = await this.resolve(url.hostname).catch(() => []);
@@ -101,6 +105,8 @@ export class CimdRegistry {
     if (url.username || url.password) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id must not carry credentials');
     if (url.port && url.port !== '443') throw new DomainError('AGENT_NOT_ALLOWED', 'client_id must use port 443');
     if (url.hash) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id must not have a fragment');
+    // T-1971: the member reads the whole host before connecting.
+    if (url.hostname.length > CLIENT_HOST_MAX) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id host is too long');
     if (/^(\d+\.){3}\d+$/.test(url.hostname) || url.hostname.startsWith('[')) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id must be a hostname, not an IP');
     if (url.hostname === 'localhost' || url.hostname.endsWith('.local') || url.hostname.endsWith('.internal')) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id host not allowed');
     return url;
@@ -123,6 +129,30 @@ export function allowedRedirectUri(v: unknown): boolean {
   return u.protocol === 'https:' || (u.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname));
 }
 
+/** The host of a client id, where its metadata was read (T-1971); none for an id that is not a URL. */
+export const clientHost = (clientId: string): string | undefined => (URL.canParse(clientId) ? new URL(clientId).host : undefined);
+
+/** T-1971: an assistant's name is its own words on the consent screen: one bounded line of visible text. */
+function allowedClientName(v: unknown): v is string {
+  if (typeof v !== 'string' || v.length > CLIENT_NAME_MAX) return false;
+  // U+2800 and U+FFF9 to U+FFFB look blank without being spaces.
+  if (/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Bidi_Control}\u2800\uFFF9-\uFFFB]/u.test(v)) return false;
+  // Judged without the characters that are never drawn: something to read, and no pile of marks on one character.
+  const seen = v.replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu, '');
+  return /[\p{L}\p{N}]/u.test(seen) && !/\p{M}{3}/u.test(seen);
+}
+
+/** T-1971: its home page is shown as written: a bounded https address in printable ASCII, with a host and no credentials. */
+function allowedClientUri(v: unknown): v is string {
+  if (typeof v !== 'string' || v.length > CLIENT_URI_MAX) return false;
+  // As written, not as a URL parser would repair it: it drops spaces and line breaks and reads a backslash as a slash.
+  if (!/^https:\/\/(?!\/)[\x21-\x7e]+$/i.test(v) || v.includes('\\') || /^https:\/\/[^/?#]*@/i.test(v)) return false;
+  return URL.canParse(v);
+}
+
+/** Whether what a metadata document says of itself may be shown to a member (T-1971). */
+export const showable = (m: Partial<ClientMetadata>): boolean => allowedClientName(m.client_name) && (m.client_uri === undefined || allowedClientUri(m.client_uri));
+
 function parseMetadata(text: string, clientId: string): ClientMetadata {
   let doc: Partial<ClientMetadata>;
   try {
@@ -131,7 +161,8 @@ function parseMetadata(text: string, clientId: string): ClientMetadata {
     throw new DomainError('AGENT_NOT_ALLOWED', 'Client metadata is not JSON');
   }
   if (doc.client_id !== clientId) throw new DomainError('AGENT_NOT_ALLOWED', 'client_id in the document must equal its URL');
-  if (!doc.client_name || typeof doc.client_name !== 'string' || doc.client_name.length > 80) throw new DomainError('AGENT_NOT_ALLOWED', 'client_name required (≤ 80 chars)');
+  if (!allowedClientName(doc.client_name)) throw new DomainError('AGENT_NOT_ALLOWED', `client_name required: one line of visible text, ≤ ${CLIENT_NAME_MAX} chars`);
+  if (doc.client_uri !== undefined && !allowedClientUri(doc.client_uri)) throw new DomainError('AGENT_NOT_ALLOWED', `client_uri must be an https URL, ≤ ${CLIENT_URI_MAX} chars, without credentials`);
   if (!Array.isArray(doc.redirect_uris) || doc.redirect_uris.length === 0 || !doc.redirect_uris.every(allowedRedirectUri)) throw new DomainError('AGENT_NOT_ALLOWED', 'redirect_uris must be https, or http on a loopback host');
   return { client_id: clientId, client_name: doc.client_name, redirect_uris: doc.redirect_uris, ...(doc.client_uri ? { client_uri: doc.client_uri } : {}), ...(doc.logo_uri ? { logo_uri: doc.logo_uri } : {}), ...(doc.scope ? { scope: doc.scope } : {}), ...(doc.token_endpoint_auth_method ? { token_endpoint_auth_method: doc.token_endpoint_auth_method } : {}) };
 }

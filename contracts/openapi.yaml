@@ -884,7 +884,7 @@ paths:
       description: >-
         REQ-AGT-010 (T-1015, ADR-009). The member's bearer, behind `mcp.enabled`. The first member to open a pending request
         claims it; anyone else gets NOT_FOUND. A decided or expired request answers IDEMPOTENCY_CONFLICT. The client's name
-        and home page come from its own metadata document: shown as text.
+        and home page come from its own metadata document: shown as text. `client.host` is where that document was read.
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":
@@ -4088,6 +4088,28 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AllowanceSchedule" }
         default: { $ref: "#/components/responses/Problem" }
+  /institutions/{id}/allowance-schedules/{scheduleId}/stop:
+    post:
+      operationId: stopAllowanceSchedule
+      summary: Stop an allowance schedule; it starts no run again
+      description: >-
+        REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a
+        schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments,
+        and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs;
+        its runs and payments stay in the history, and a run that waits for its second approver is refused from then on.
+        While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`.
+        Behind `institutions.money`.
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: scheduleId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Stopped, now or before
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AllowanceScheduleStopped" }
+        "409": { $ref: "#/components/responses/AllowanceStopRefused" }
+        default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/allowance-runs:
     get:
       operationId: listAllowanceRuns
@@ -5811,6 +5833,42 @@ paths:
               schema: { $ref: "#/components/schemas/InstitutionStaffMember" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/institutions/{id}/staff/{partyId}/sso-unlink:
+    post:
+      operationId: unlinkAdminInstitutionStaffSso
+      tags: [admin]
+      summary: End a staff member's single sign-on link and all their sessions
+      description: >-
+        REQ-AUTH-008, REQ-ADM-004 (T-1816). Admin staff only; audited. Ends the member's live link to the institution's
+        identity provider, then every session they have, on every device. Their staff role is unchanged and they can still
+        sign in with their passkey; removing them is removeAdminInstitutionStaff. Safe to repeat: when the link was ended
+        before, the sessions are ended again and `unlinked` is false, and a repeat that ends sessions is audited too, with
+        its own reason. A member who never had a link at this institution answers 404. It works whether `auth.orgSso` is on or off.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/Id" }
+        - name: partyId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The link is ended, now or before, and the sessions with it
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffSsoUnlinked" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/staff-grants/{id}/approve:
     post:
       operationId: approveAdminStaffGrant
@@ -6826,6 +6884,16 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    AllowanceStopRefused:
+      description: IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Problem"
+              - type: object
+                properties:
+                  reason: { type: string, enum: [run_in_progress] }
     StaffInviteRefused:
       description: >-
         IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by
@@ -7239,6 +7307,13 @@ components:
         active: { type: boolean }
         createdAt: { type: string, format: date-time }
         phoneMasked: { type: string, description: The last four digits of their phone }
+        ssoLinked: { type: boolean, description: Whether they have a live single sign-on link at this institution. In the staff list only }
+    StaffSsoUnlinked:
+      type: object
+      required: [unlinked, sessionsRevoked]
+      properties:
+        unlinked: { type: boolean, description: "true: this call ended the link; false: it was ended before" }
+        sessionsRevoked: { type: integer, minimum: 0, description: The sessions this call ended }
     StaffAssignment:
       type: object
       properties:
@@ -8776,11 +8851,12 @@ components:
         client:
           type: object
           description: From the client's own metadata document; shown as text, never followed without the member's tap.
-          required: [id, name]
+          required: [id, name, host]
           properties:
             id: { type: string, format: uri }
             name: { type: string }
             uri: { type: string, format: uri }
+            host: { type: string, description: "The host of the client id, where the metadata document was read" }
         scopes:
           type: array
           items:
@@ -9319,6 +9395,12 @@ components:
             kind: { type: string, enum: [all, listed], description: "all: every active member of the institution; listed: the members the schedule names" }
             memberCount: { type: integer, minimum: 0, description: Active members a run would pay today }
         nextDate: { type: string, format: date }
+    AllowanceScheduleStopped:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [stopped] }
     AllowanceScheduleRequest:
       type: object
       required: [name, amount, cadence, cohort]
@@ -9570,6 +9652,7 @@ components:
         id: { type: string, format: uuid }
         clientName: { type: string }
         clientId: { type: string, format: uri }
+        clientHost: { type: string, description: "The host of the client id, where the assistant's metadata document was read" }
         scopes: { type: array, items: { type: string } }
         createdAt: { type: string, format: date-time }
         lastUsedAt: { type: string, format: date-time }
@@ -9613,6 +9696,7 @@ components:
           properties:
             grantId: { type: string, format: uuid }
             clientId: { type: string, description: The assistant client's registered id }
+            host: { type: string, description: "The host of the client id, where the assistant's metadata document was read" }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }

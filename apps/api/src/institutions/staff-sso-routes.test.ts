@@ -166,8 +166,8 @@ describe('staff SSO contract (T-1120)', () => {
     expect(op.text.replace(/\s+/g, ' ')).toContain('cap of 5 attempts per code');
   });
 
-  it('the route table has exactly these four, with the right methods and public flags', () => {
-    const rows = ROUTES.filter((r) => /sso/.test(r.path)).map((r) => `${r.method} ${r.path} ${r.operationId} ${r.public ? 'public' : 'bearer'}`);
+  it('the route table has exactly these four outside /admin/, with the right methods and public flags', () => {
+    const rows = ROUTES.filter((r) => /sso/.test(r.path) && !r.path.startsWith('/admin/')).map((r) => `${r.method} ${r.path} ${r.operationId} ${r.public ? 'public' : 'bearer'}`);
     expect(rows).toEqual([
       'POST /institutions/{id}/sso/start startStaffSso public',
       'POST /institutions/{id}/sso/link/start startStaffSsoLink bearer',
