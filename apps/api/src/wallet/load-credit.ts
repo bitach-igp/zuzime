@@ -21,6 +21,15 @@ export type CreditOutcome = 'credited' | 'pending' | 'refused';
 const CREDIT_BEGAN = 'credit_began';
 /** The outcome of attempt `seq` (value `credited|pending|refused`), written once after the vendor answered; absent after a crash in between. */
 const CREDIT_OUTCOME = 'credit_outcome';
+/**
+ * The vendor's last word on attempt `seq` when it moved nothing (T-1999), written once with the case it opens: after it the attempt's key is never
+ * sent again. `refused` is the vendor's final refusal of the key (the port's contract, whatever the reason), also after a `pending` answer, which
+ * `credit_outcome` keeps. `rejected` is a request the vendor turned down (`VALIDATION_FAILED`, `UNKNOWN_LOAD`): a key answers its first final answer
+ * again, so nothing was credited under it before; the vendor does not keep the rejection itself, so a `credited` or `pending` on record beside it
+ * still counts. Our own account checks ask the vendor nothing and write none.
+ */
+const CREDIT_FINAL = 'credit_final';
+export type CreditFinal = 'refused' | 'rejected';
 /** How many consecutive case-less `NOT_SUCCEEDED` answers for one key open the `load_credit_refused` case (T-0786, owner decision, option 2). */
 export const CASE_AFTER_NOT_SUCCEEDED = 3;
 const FLAP_SEQS: readonly number[] = Array.from({ length: CASE_AFTER_NOT_SUCCEEDED }, (_, i) => i + 1);
@@ -41,6 +50,11 @@ export async function recordCreditBegan(db: SqlClient, a: CreditAttempt & { work
 /** Writes the outcome of a credit attempt. The FIRST outcome wins (write-once on (kind, transfer, attempt)): a `pending` that later turns credited or refused stays `pending` (conservative: it can only open a case, never hide one). */
 export async function recordCreditOutcome(db: Database, a: CreditAttempt & { workflowId: string; outcome: CreditOutcome }): Promise<void> {
   await putMarker(db, { kind: CREDIT_OUTCOME, subjectId: a.transferId, seq: a.attempt, value: a.outcome });
+}
+
+/** Writes the vendor's last word on an attempt that moved nothing (`CREDIT_FINAL`). Write-once: the first stays. */
+export async function recordCreditFinal(db: SqlClient, a: CreditAttempt & { workflowId: string; final: CreditFinal }): Promise<void> {
+  await putMarker(db, { kind: CREDIT_FINAL, subjectId: a.transferId, seq: a.attempt, value: a.final });
 }
 
 /** What our own records say of a credit attempt: whether it began, and its outcome when one was written. A stored value that is none of the three reads as `pending` (the conservative answer: money may have moved). */
@@ -89,6 +103,8 @@ export interface CreditStepResult {
  * vendor still holds, or an answer not final yet) is retried by the next sweep with the SAME key, a refusal opens one `load_credit_refused`
  * case and stops until people resolve it, and the retry after that takes the next key `{wf}:credit:{n}`, `n` read from the case. A `NOT_SUCCEEDED`
  * refusal opens no case at first (retried with the same key) but does after the third in a row for that key (T-0786).
+ * A refusal or a turned down request that opens the case writes the attempt's `credit_final` marker first, in the case's transaction (T-1999): a run
+ * that stops before it leaves neither, and the next cycle sends the same key and is answered again.
  * A thrown outage leaves everything as it was. The credit is per load at the vendor, so a crash after it and before the journal
  * calls it again, is answered `credited`, and the one journal follows.
  * `turn` (T-1996) locks the load's row and refuses, by a throw, a load whose state or journals refuse the journal. It commits with the `began` marker, before the
@@ -97,8 +113,13 @@ export interface CreditStepResult {
 export async function creditStep(d: CreditDeps, transfer: Transfer, vendor: VendorLoad | undefined, now: Date, turn: (tx: SqlClient) => Promise<void>): Promise<CreditStepResult> {
   const port = d.credit;
   let refused = false;
-  const refuse = async (loadId: string, reasonCode: string, attempt: number): Promise<CreditStepResult> => {
-    if (await openCreditCase(d.db, transfer, loadId, reasonCode, attempt, now)) refused = true;
+  const refuse = async (loadId: string, reasonCode: string, attempt: number, final?: CreditFinal): Promise<CreditStepResult> => {
+    const open = (db: SqlClient) => openCreditCase(db, transfer, loadId, reasonCode, attempt, now);
+    const opened = final === undefined ? await open(d.db) : await d.db.transaction(async (tx) => {
+      await recordCreditFinal(tx, { transferId: transfer.id, workflowId: transfer.idempotencyKey, provider: d.provider, attempt, final });
+      return open(tx);
+    });
+    if (opened) refused = true;
     return { proceed: false, credited: false, refused };
   };
   if (transfer.kind !== 'load' || !vendor) return { proceed: true, credited: false, refused: false };
@@ -129,18 +150,18 @@ export async function creditStep(d: CreditDeps, transfer: Transfer, vendor: Vend
   } catch (e) {
     // An outage moved nothing: the same key is sent again next cycle. A request the vendor will never accept (a USD-only credit asked for an
     // ILS load, a load it does not know) is a case for people, once, not an error every cycle.
-    if (e instanceof FundingError && (e.code === 'VALIDATION_FAILED' || e.code === 'UNKNOWN_LOAD')) return refuse(vendor.loadId, e.code, attempt);
+    if (e instanceof FundingError && (e.code === 'VALIDATION_FAILED' || e.code === 'UNKNOWN_LOAD')) return refuse(vendor.loadId, e.code, attempt, 'rejected');
     throw mapFundingError(e);
   }
   // The FIRST outcome of an attempt wins: a second one hits the primary key (kind, subject, seq) and is dropped by `on conflict do nothing`.
   // A `pending` that later turns credited or refused stays `pending`, which is conservative: it can only open a case, never hide one.
   await recordCreditOutcome(d.db, { transferId: transfer.id, workflowId: transfer.idempotencyKey, provider: d.provider, attempt, outcome: result.status });
   if (result.status === 'credited') return { proceed: true, credited: true, refused: false };
-  if (result.status === 'refused' && result.reasonCode !== 'NOT_SUCCEEDED') return refuse(vendor.loadId, result.reasonCode ?? 'REFUSED', attempt);
+  if (result.status === 'refused' && result.reasonCode !== 'NOT_SUCCEEDED') return refuse(vendor.loadId, result.reasonCode ?? 'REFUSED', attempt, 'refused');
   // `NOT_SUCCEEDED` after a `succeeded` read is retried with the same key and no case, so a one-off flap costs nothing; but a refusal is final for
   // its key at the vendor, so a key that keeps answering it never recovers. After N such answers in a row (T-0786) ONE `load_credit_refused` case
   // opens (reasonCode `NOT_SUCCEEDED`, this attempt), the key stays the same, and staff resolving it takes the next key like any refusal.
-  if (result.status === 'refused' && (await recordCreditFlap(d.db, { transferId: transfer.id, workflowId: transfer.idempotencyKey, provider: d.provider, attempt })) >= CASE_AFTER_NOT_SUCCEEDED) return refuse(vendor.loadId, result.reasonCode ?? 'NOT_SUCCEEDED', attempt);
+  if (result.status === 'refused' && (await recordCreditFlap(d.db, { transferId: transfer.id, workflowId: transfer.idempotencyKey, provider: d.provider, attempt })) >= CASE_AFTER_NOT_SUCCEEDED) return refuse(vendor.loadId, result.reasonCode ?? 'NOT_SUCCEEDED', attempt, 'refused');
   return { proceed: false, credited: false, refused: false };
 }
 
@@ -173,17 +194,22 @@ async function accountBlock(d: CreditDeps, accountRef: string): Promise<string |
 }
 
 /**
- * The vendor load id when the vendor may already hold this load's money in the member's wallet without our journal, else undefined. Reads
- * only our own records and calls no vendor: attempt `n` (the next after the credit case's) has a `began` marker, written before the call,
- * and its outcome row is `credited` or `pending`, or missing (a crash between the call and the outcome: the vendor may have credited).
- * A `refused` outcome, no marker, or an open credit case (the last attempt was refused, no later key sent) means no money moved: a refusal is
- * final for its key at the vendor, so a `refused` outcome means no money moved under that key.
+ * The vendor load id when the vendor may already hold this load's money in the member's wallet without our journal, else undefined. Reads only our own
+ * records and calls no vendor: EVERY attempt that began (its marker is written before the call), whatever became of the credit case since (T-1999). A
+ * case says that a credit stopped, not what an attempt did: our own account checks open one too, and a decided one moves on to the next attempt.
+ * An attempt moved nothing only when the vendor said so: its outcome is `refused`; or its last word is `refused` (`CREDIT_FINAL`) and no `credited` is
+ * on record; or the vendor turned the request down (`rejected`) and no other answer to the key is on record. Any other may have moved money: `credited`,
+ * `pending`, or no answer (a crash or an outage between the call and its record).
  * `vendorId` is the vendor's load id for the transfer, read by the caller (`LoadService.vendorLoadOf`) after its `kind === 'load'` check.
  */
 export async function creditMayHaveMoved(d: { db: SqlClient; provider: string }, transfer: Transfer, vendorId: string): Promise<string | undefined> {
-  const found = await creditCase(d.db, transfer.id);
-  if (found.open) return undefined;
-  const attempt = found.attempt + 1;
-  const state = await creditAttemptState(d.db, { transferId: transfer.id, provider: d.provider, attempt });
-  return state.began && state.outcome !== 'refused' ? vendorId : undefined;
+  // One statement, so the attempts and their answers are read as of one moment.
+  const rows = (await d.db.query<{ outcome: string | null; final: string | null }>(
+    `select o.value as outcome, f.value as final from ops.workflow_marker b
+       left join ops.workflow_marker o on o.kind = $2 and o.subject_id = b.subject_id and o.seq = b.seq
+       left join ops.workflow_marker f on f.kind = $3 and f.subject_id = b.subject_id and f.seq = b.seq
+      where b.kind = $1 and b.subject_id = $4`, [CREDIT_BEGAN, CREDIT_OUTCOME, CREDIT_FINAL, transfer.id])).rows;
+  const movedNothing = (r: { outcome: string | null; final: string | null }): boolean =>
+    r.outcome === 'refused' || (r.final === 'refused' && r.outcome !== 'credited') || (r.final === 'rejected' && r.outcome === null);
+  return rows.every(movedNothing) ? undefined : vendorId;
 }

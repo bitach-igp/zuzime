@@ -25,7 +25,7 @@
 // refund still `created` cancels it under the same lock (`cancelUnsent`), so a payer is not refunded after the vendor reported the money returned.
 //
 // The refund and a vendor credit exclude each other (T-1999): the attempt of a credit is recorded under the load row's lock and only while no `:closed`
-// journal exists (T-1996), and that journal is posted under the same lock. The refusal therefore reads the attempts after its booking, when no new one
+// journal exists (T-1996), and that journal is posted under the same lock. The refusal therefore reads every attempt after its booking, when no new one
 // can begin. `after_credit` is decided under that lock too, by its case, and a refund is created and sent only while no such case exists.
 //
 // The ledger shows the partner holding the payer's money from the moment the vendor takes it: a refused load is booked `partner_settlement` to the
@@ -41,8 +41,7 @@ import { openCase } from '../ops/cases.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
-import { creditCaseKey, openPaidAfterExpiryCase, PAGE_EXPIRED, reopenableCase } from './load-cases.ts';
-import { creditAttemptState } from './load-credit.ts';
+import { openPaidAfterExpiryCase, PAGE_EXPIRED, reopenableCase } from './load-cases.ts';
 import { anyClosed, MEMBER_CLOSED, noneClosed } from './member-closed.ts';
 
 /** The suspense journal of a refused load, on the load transfer. Not `settleKey`: a replay of `settle` must never find it and settle the load. */
@@ -289,7 +288,7 @@ async function refuse(d: ClosedDeps, steps: ClosedSteps, transfer: Transfer, ven
  */
 async function endsWithCredit(d: ClosedDeps, steps: ClosedSteps, load: Transfer, partyId: string, now: Date): Promise<boolean> {
   const known = await d.transfers.byKey(closedRefundKey(load.id));
-  const moved = (await steps.creditMayHaveMoved(load)) !== undefined || (await attemptBehindCase(d, load));
+  const moved = await steps.creditMayHaveMoved(load);
   if (await leftWithCredit(d.db, load)) return true;
   // No lock is needed for a no: no attempt can begin any more, and the refund's guards look for the case again under the lock.
   if (!moved) return false;
@@ -297,25 +296,10 @@ async function endsWithCredit(d: ClosedDeps, steps: ClosedSteps, load: Transfer,
     await lockLoad(tx, load.id);
     if (!known && (await tx.query('select 1 from ops.transfer where idempotency_key = $1', [closedRefundKey(load.id)])).rows[0]) throw new ClosedRaceLost('stale');
     await openClosedCase({ db: tx }, load, partyId, 'after_credit', undefined, now);
+    // A case already there for another stage (`awaiting_vendor`) becomes the record: only its stage changes, never its status or its assignee.
+    await tx.query(`update ops.case set payload = payload || '{"stage":"after_credit"}'::jsonb where dedupe_key = $1 and payload->>'stage' is distinct from 'after_credit'`, [closedCaseKey(load.id)]);
     return true;
   });
-}
-
-/** The reasons of a `load_credit_refused` case that `creditStep` opens from its own account check, without asking the vendor about the attempt. */
-const OWN_CHECK = /^(NO_ACCOUNT|UNKNOWN_ACCOUNT|ACCOUNT_.+)$/;
-/**
- * `creditMayHaveMoved` reads a credit case as the vendor's final answer to its attempt. A case our own account check opened is no answer: an attempt
- * recorded under its number, by a run before or beside it, may still have moved money. So may the attempt after the case's, while the case is open.
- */
-async function attemptBehindCase(d: Pick<ClosedDeps, 'db' | 'provider'>, load: Transfer): Promise<boolean> {
-  const c = (await d.db.query<{ payload: { attempt?: number; reasonCode?: string } }>('select payload from ops.case where dedupe_key = $1', [creditCaseKey(load.id)])).rows[0]?.payload;
-  if (!c) return false;
-  const attempt = c.attempt ?? 1;
-  for (const n of OWN_CHECK.test(c.reasonCode ?? '') ? [attempt, attempt + 1] : [attempt + 1]) {
-    const state = await creditAttemptState(d.db, { transferId: load.id, provider: d.provider, attempt: n });
-    if (state.began && state.outcome !== 'refused') return true;
-  }
-  return false;
 }
 
 /**

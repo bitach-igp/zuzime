@@ -21,7 +21,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService, type Transfer } from '../transfers/service.ts';
 import { applyVendorState, creditAttemptState, creditKey, HELD_RECHECK_MS, holdKey, loadState, LoadService, recordCreditBegan, recordCreditOutcome, releaseKey, runLoad, settleKey, type CreditOutcome, type LoadInput, type LoadView } from './loads.ts';
 import { seedTransfer } from '../test-seed.ts';
-import { CASE_AFTER_NOT_SUCCEEDED, creditMayHaveMoved, recordCreditFlap } from './load-credit.ts';
+import { CASE_AFTER_NOT_SUCCEEDED, creditMayHaveMoved, recordCreditFinal, recordCreditFlap, type CreditFinal } from './load-credit.ts';
 import { honestCreditVendor } from './honest-credit-vendor.ts';
 import { openCase } from '../ops/cases.ts';
 import { OpsCases } from '../admin/cases.ts';
@@ -1365,7 +1365,7 @@ describe('a card load credits the vendor wallet before its journal (T-0705, TST-
 
     describe('fail() reads only our own credit records and never calls the vendor credit', () => {
       /** A returned ACH read over a transfer whose credit records we script: `markers` are the rows the credit step leaves. */
-      const returnedWith = async (tag: string, markers: { began?: boolean; outcome?: 'credited' | 'pending' | 'refused'; openCase?: boolean }) => {
+      const returnedWith = async (tag: string, markers: { began?: boolean; outcome?: 'credited' | 'pending' | 'refused'; final?: CreditFinal; openCase?: boolean }) => {
         const t = await setup();
         const s = app.services;
         const provider = (await db.query<{ p: string }>(`select provider as p from ops.external_ref where entity_id = $1 and entity_type = 'funding_account'`, [t.party])).rows[0]!.p;
@@ -1378,6 +1378,7 @@ describe('a card load credits the vendor wallet before its journal (T-0705, TST-
         const attempt = { transferId: tr.id, workflowId: key, provider, attempt: 1 };
         if (markers.began) await recordCreditBegan(db, attempt);
         if (markers.outcome) await recordCreditOutcome(db, { ...attempt, outcome: markers.outcome });
+        if (markers.final) await recordCreditFinal(db, { ...attempt, final: markers.final });
         if (markers.openCase) await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'load_credit_refused', $2, 'high', 'open', '{"attempt":1}', $3)`, [uuidv7(NOW), `load-credit:${tr.id}`, NOW]);
         t.spy.mockClear();
         const moved = await svc.applyVendorLoad(ach.loadId, LATER);
@@ -1387,12 +1388,16 @@ describe('a card load credits the vendor wallet before its journal (T-0705, TST-
       it.each([
         ['no marker', {}, 0],
         ['a refused outcome', { began: true, outcome: 'refused' }, 0],
-        ['an open credit case', { began: true, outcome: 'credited', openCase: true }, 0],
+        ['a refused outcome behind an open credit case', { began: true, outcome: 'refused', openCase: true }, 0],
+        ['pending, then a final refusal behind an open credit case', { began: true, outcome: 'pending', final: 'refused', openCase: true }, 0],
+        ['a request turned down, behind an open credit case', { began: true, final: 'rejected', openCase: true }, 0],
+        ['a credited outcome behind an open credit case', { began: true, outcome: 'credited', openCase: true }, 1],
+        ['no answer behind an open credit case', { began: true, openCase: true }, 1],
         ['a credited outcome', { began: true, outcome: 'credited' }, 1],
         ['a pending outcome', { began: true, outcome: 'pending' }, 1],
         ['a crash between the call and its outcome (marker, no outcome)', { began: true }, 1],
       ] as const)('%s: the load fails, the vendor credit is never called, %i case(s)', async (name, markers, cases) => {
-        const r = await returnedWith(name.replace(/\W+/g, '').slice(0, 12), markers as never);
+        const r = await returnedWith(`${name.replace(/\W+/g, '').slice(0, 12)}${Object.values(markers).join('')}`, markers as never);
         expect(r.state).toBe('failed');
         expect(r.calls).toBe(0);
         expect(r.cases).toBe(cases);
@@ -2044,7 +2049,7 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
         } else if (text.startsWith('insert into ops.workflow_marker') && String(params[0]).startsWith('credit_flap')) {
           trace.push(`flap-write:${String(params[0])}:${String(params[2])}=${String(params[3])}`);
         } else if (text.startsWith('insert into ops.workflow_marker')) {
-          trace.push(params[0] === 'credit_outcome' ? `outcome:${String(params[0])}:${String(params[2])}=${String(params[3])}` : `began:${String(params[0])}:${String(params[2])}=${String(params[3])}`);
+          trace.push(params[0] === 'credit_final' ? `final:${String(params[2])}=${String(params[3])}` : params[0] === 'credit_outcome' ? `outcome:${String(params[0])}:${String(params[2])}=${String(params[3])}` : `began:${String(params[0])}:${String(params[2])}=${String(params[3])}`);
         } else {
           trace.push(`unexpected: ${text}`);
         }
@@ -2139,12 +2144,12 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
     expect(r.svc.creditedCount).toBe(0);
   });
 
-  it('a refusal writes its outcome before it opens the credit case, and counts once (a mutant that opens the case first, or writes no outcome, fails)', async () => {
+  it('a refusal writes its outcome, then its final marker and the credit case in one transaction, and counts once (a mutant that opens the case first, or writes no outcome, fails)', async () => {
     const r = await run({}, { result: { status: 'refused', reasonCode: 'INSUFFICIENT_LIMIT' } });
     expect(r).toMatchObject({ proceed: false });
     expect(r.trace).toEqual([
       'owner-markers', 'credit-case', 'account-ref', 'account-gate', 'begin', 'turn', 'began:credit_began:1=order-key-0001:credit:1', 'commit', 'vendor-call:order-key-0001:credit:1',
-      'outcome:credit_outcome:1=refused', 'credit-case-open:load_credit_refused:load-credit:tr_1:INSUFFICIENT_LIMIT:1',
+      'outcome:credit_outcome:1=refused', 'begin', 'final:1=refused', 'credit-case-open:load_credit_refused:load-credit:tr_1:INSUFFICIENT_LIMIT:1', 'commit',
     ]);
     expect(r.svc.refusedCount).toBe(1);
     expect(r.svc.creditedCount).toBe(0);
@@ -2152,7 +2157,14 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
 
   it('a refusal that carries no reason code is stored with the default REFUSED', async () => {
     const r = await run({}, { result: { status: 'refused' } });
-    expect(r.trace.at(-1)).toBe('credit-case-open:load_credit_refused:load-credit:tr_1:REFUSED:1');
+    expect(r.trace.at(-2)).toBe('credit-case-open:load_credit_refused:load-credit:tr_1:REFUSED:1');
+    expect(r.svc.refusedCount).toBe(1);
+  });
+
+  it.each(['VALIDATION_FAILED', 'UNKNOWN_LOAD'] as const)('a request turned down with %s writes no outcome, then its final marker and the case in one transaction', async (code) => {
+    const r = await run({}, { error: new FundingError(code, 'no') });
+    expect(r.proceed).toBe(false);
+    expect(r.trace.slice(-5)).toEqual(['vendor-call:order-key-0001:credit:1', 'begin', 'final:1=rejected', `credit-case-open:load_credit_refused:load-credit:tr_1:${code}:1`, 'commit']);
     expect(r.svc.refusedCount).toBe(1);
   });
 
@@ -2180,8 +2192,7 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
     expect(second.trace.at(-1)).toBe('flap-write:credit_flap:1:2=order-key-0001:credit:1');
     const third = await run({ flaps: 2 }, { result: { status: 'refused', reasonCode: 'NOT_SUCCEEDED' } });
     expect(third.proceed).toBe(false);
-    expect(third.trace.at(-1)).toMatch(/^credit-case-open:load_credit_refused:load-credit:.*:NOT_SUCCEEDED:1$/);
-    expect(third.trace.at(-2)).toBe('flap-write:credit_flap:1:3=order-key-0001:credit:1');
+    expect(third.trace.slice(-5)).toEqual(['flap-write:credit_flap:1:3=order-key-0001:credit:1', 'begin', 'final:1=refused', 'credit-case-open:load_credit_refused:load-credit:tr_1:NOT_SUCCEEDED:1', 'commit']);
     expect(third.svc.refusedCount).toBe(1);
     const next = await run({ flaps: 0, credit: { status: 'resolved', attempt: 1 } }, { result: { status: 'refused', reasonCode: 'NOT_SUCCEEDED' } });
     expect(next.trace.some((t) => t.startsWith('credit-case-open'))).toBe(false);
@@ -2199,24 +2210,40 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
   });
 });
 
-describe('creditMayHaveMoved reads the credit case before the attempt records (T-0766)', () => {
-  const transfer = { id: 'tr_1', idempotencyKey: 'order-key-0001' } as unknown as Transfer;
-  const dbWith = (caseStatus: string | undefined): Database => ({
-    async query(text: string, params: readonly unknown[] = []) {
-      const rows: unknown[] = text.startsWith('select status, payload from ops.case')
-        ? caseStatus === undefined ? [] : [{ status: caseStatus, payload: { attempt: 0 } }]
-        : [{ value: params[0] === 'credit_outcome' ? 'credited' : 'order-key-0001:credit:1' }];
-      return { rows, rowCount: rows.length };
-    },
-  }) as unknown as Database;
+describe('creditMayHaveMoved reads every attempt on record, and no case (T-1999)', () => {
+  const ANSWERS = { nothing: {}, credited: { outcome: 'credited' }, pending: { outcome: 'pending' }, refused: { outcome: 'refused' }, 'pending, then refused': { outcome: 'pending', final: 'refused' }, 'turned down': { final: 'rejected' }, 'pending, then turned down': { outcome: 'pending', final: 'rejected' }, 'credited beside a refusal': { outcome: 'credited', final: 'refused' }, 'credited beside a turned down request': { outcome: 'credited', final: 'rejected' } } as const;
+  const MOVED = new Set<string>(['nothing', 'credited', 'pending', 'pending, then turned down', 'credited beside a refusal', 'credited beside a turned down request']);
+  type Answer = keyof typeof ANSWERS;
+  const read = async (attempts: readonly Answer[], caseOf?: { status: string; attempt: number }) => {
+    const id = uuidv7();
+    const a = { transferId: id, workflowId: `moved-${id}`, provider: 'p' };
+    for (const [i, name] of attempts.entries()) {
+      const how: { outcome?: CreditOutcome; final?: CreditFinal } = ANSWERS[name];
+      await recordCreditBegan(db, { ...a, attempt: i + 1 });
+      if (how.outcome) await recordCreditOutcome(db, { ...a, attempt: i + 1, outcome: how.outcome });
+      if (how.final) await recordCreditFinal(db, { ...a, attempt: i + 1, final: how.final });
+    }
+    if (caseOf) await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'load_credit_refused', $2, 'high', $3, $4, $5)`, [uuidv7(NOW), `load-credit:${id}`, caseOf.status, { attempt: caseOf.attempt }, NOW]);
+    return creditMayHaveMoved({ db, provider: 'p' }, { id, idempotencyKey: a.workflowId } as unknown as Transfer, 'ld_1');
+  };
 
-  it('returns the vendor load id when no case is open and the attempt began and was credited', async () => {
-    expect(await creditMayHaveMoved({ db: dbWith(undefined), provider: 'p' }, transfer, 'ld_1')).toBe('ld_1');
+  it('no attempt: undefined', async () => {
+    expect(await read([])).toBeUndefined();
   });
 
-  it('returns undefined while a credit case is open or investigating, whatever the attempt records say', async () => {
-    expect(await creditMayHaveMoved({ db: dbWith('open'), provider: 'p' }, transfer, 'ld_1')).toBeUndefined();
-    expect(await creditMayHaveMoved({ db: dbWith('investigating'), provider: 'p' }, transfer, 'ld_1')).toBeUndefined();
+  it.each(Object.keys(ANSWERS) as Answer[])('an attempt answered "%s", first, between or last among refused ones, whatever the case', async (name) => {
+    const expected = MOVED.has(name) ? 'ld_1' : undefined;
+    for (const attempts of [[name], [name, 'refused', 'refused'], ['refused', name, 'refused'], ['refused', 'turned down', name]] as Answer[][]) {
+      for (const c of [undefined, { status: 'open', attempt: 1 }, { status: 'investigating', attempt: 3 }, { status: 'resolved', attempt: 2 }]) expect(await read(attempts, c), `${attempts.join(' | ')} ${JSON.stringify(c)}`).toBe(expected);
+    }
+  });
+
+  it('the final record of an attempt is written once', async () => {
+    const id = uuidv7();
+    const a = { transferId: id, workflowId: `final-${id}`, provider: 'p', attempt: 1 };
+    await recordCreditFinal(db, { ...a, final: 'refused' });
+    await recordCreditFinal(db, { ...a, final: 'rejected' });
+    expect((await db.query(`select kind, seq, value from ops.workflow_marker where subject_id = $1`, [id])).rows).toEqual([{ kind: 'credit_final', seq: 1, value: 'refused' }]);
   });
 });
 
