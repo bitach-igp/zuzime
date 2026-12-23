@@ -9,6 +9,7 @@ import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { dispatch } from '../server.ts';
+import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { InviteService } from './invites.ts';
 import { RosterService } from './roster.ts';
@@ -87,6 +88,87 @@ describe('InviteService (REQ-INS-002)', () => {
     expect(r.sent).toBe(119);
     expect(notify.sent.length - before).toBe(119);
     expect(notify.sent.slice(before).every((n) => n.template === 'institution.invite_reminder')).toBe(true);
+  });
+});
+
+describe('REQ-NOT-002: member.onboarded is written with the roster row that becomes active (T-1818)', () => {
+  let links = 0;
+  /** A school with one invited member: its id, the roster row and the link's token. */
+  async function invited() {
+    const school = uuidv7();
+    const to = `t1818-${(links += 1)}@example.test`;
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Events', 'IL')`, [school]);
+    const { importId } = await roster.import({ idempotencyKey: `t1818-roster-${links}`, institutionId: school, csv: `Student,Parent email\nNoa Example,${to}`, mapping: { memberName: 'Student', funderEmail: 'Parent email' }, commit: true, createdBy: uuidv7() }, now);
+    await invites.fanOut(importId, now);
+    const memberId = (await db.query<{ id: string }>('select id from org.member where import_id = $1', [importId])).rows[0]!.id;
+    return { school, memberId, token: tokenOf(notify.sent.find((n) => n.to === to)!.data['inviteUrl']) };
+  }
+  const events = async (memberId: string) => (await db.query(`select aggregate_id, payload from ops.outbox where type = 'member.onboarded' and (aggregate_id = $1 or payload->>'memberId' = $1::text)`, [memberId])).rows;
+  const event = (m: { school: string; memberId: string }) => ({ aggregate_id: m.memberId, payload: { institutionId: m.school, memberId: m.memberId, status: 'active' } });
+  const statusOf = async (memberId: string) => (await db.query<{ status: string }>('select status from org.member where id = $1', [memberId])).rows[0]!.status;
+  /** The same database, failing just after the event is written. */
+  const failing: Database = {
+    query: (sql, args) => db.query(sql, args),
+    transaction: (fn) =>
+      db.transaction((tx) =>
+        fn({
+          query: async (sql, args) => {
+            const r = await tx.query(sql, args);
+            if (sql.includes('ops.outbox')) throw new Error('connection lost');
+            return r as never;
+          },
+        }),
+      ),
+  };
+  const failingInvites = () => new InviteService(failing, notify, { isApproved: async (partyId) => approved.has(partyId) }, webLinks({ production: false }));
+
+  it('a member whose identity already passed: one event at the accept, none when they accept again', async () => {
+    const m = await invited();
+    const party = uuidv7();
+    approved.add(party);
+    expect(await invites.accept(m.token, { memberPartyId: party }, now)).toEqual({ memberId: m.memberId, status: 'active' });
+    expect(await events(m.memberId)).toEqual([event(m)]);
+    await invites.accept(m.token, { memberPartyId: party }, now);
+    await invites.onIdentityApproved(party, now);
+    expect(await events(m.memberId)).toEqual([event(m)]);
+  });
+
+  it('a member who waits for the approval: none while verified, one when it lands, none when it is told again', async () => {
+    const m = await invited();
+    const party = uuidv7();
+    await invites.accept(m.token, { memberPartyId: party }, now);
+    expect(await events(m.memberId)).toEqual([]);
+    expect(await invites.onIdentityApproved(party, now)).toBe(1);
+    expect(await events(m.memberId)).toEqual([event(m)]);
+    expect(await invites.onIdentityApproved(party, now)).toBe(0);
+    approved.add(party);
+    await invites.accept(m.token, { memberPartyId: party }, now);
+    expect(await events(m.memberId)).toEqual([event(m)]);
+  });
+
+  it('two roster rows of one member at two institutions give two events, each with its own institution', async () => {
+    const [a, b] = [await invited(), await invited()];
+    const party = uuidv7();
+    for (const m of [a, b]) await invites.accept(m.token, { memberPartyId: party }, now);
+    expect(await invites.onIdentityApproved(party, now)).toBe(2);
+    expect(await events(a.memberId)).toEqual([event(a)]);
+    expect(await events(b.memberId)).toEqual([event(b)]);
+  });
+
+  it('a transaction that fails after the event leaves the row verified and no event, on both paths; the next try writes both', async () => {
+    const [atAccept, atApproval] = [await invited(), await invited()];
+    const [one, two] = [uuidv7(), uuidv7()];
+    approved.add(one);
+    await expect(failingInvites().accept(atAccept.token, { memberPartyId: one }, now)).rejects.toThrow('connection lost');
+    await invites.accept(atApproval.token, { memberPartyId: two }, now);
+    await expect(failingInvites().onIdentityApproved(two, now)).rejects.toThrow('connection lost');
+    for (const m of [atAccept, atApproval]) {
+      expect(await statusOf(m.memberId)).toBe('verified');
+      expect(await events(m.memberId)).toEqual([]);
+    }
+    await invites.accept(atAccept.token, { memberPartyId: one }, now);
+    await invites.onIdentityApproved(two, now);
+    for (const m of [atAccept, atApproval]) expect(await events(m.memberId)).toEqual([event(m)]);
   });
 });
 

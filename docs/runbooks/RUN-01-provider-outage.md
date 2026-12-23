@@ -17,14 +17,33 @@ Related: REQ-LED-003, REQ-WAL-002, REQ-PO-002; flags `wallet.enabled`, `card.vir
 - Post-incident note within 2 business days.
 
 ## Held payouts
-A `payout_outcome_unknown` case is a payout that may be at the bank: the member's money MUST stay reserved until the bank's answer is recorded (T-1907).
+The payout sweep runs every minute and finishes what stopped (T-2005). By itself it:
+- goes on with a payout whose request or run stopped, once it has not changed for 5 minutes. A payout with no money set aside (a member's, or an institution's whose requester's approval was not recorded) goes on for 24 hours, then fails and the member is told;
+- asks the bank again under the same key while there is no answer, for 30 minutes, and never more than 12 hours after the first call;
+- finishes an ending that began, and tells the payer of a failure once;
+- asks the bank for nothing more in that minute after three outages in a row; endings, reserves and notices that are due still go.
+
+With `payouts.nium` off, the sweep sends no payout that was not sent before: it waits, one past its cooling-off with its money set aside, and the member can still cancel that one. It goes when the flag is on again. The flag does not hold back a payout that was sent (it is asked for again, recorded or held), a reserve that is due, an ending that began, an approval that ran out, or a notice.
+
+A `payout_outcome_unknown` case names its reason:
+
+| Reason | What it means | Who acts |
+|---|---|---|
+| `no_answer` | the bank gave no answer for 30 minutes after the first call | ops asks the bank, as below |
+| `refused_later` | the bank refused the payee on a later call; an earlier one may have been taken | ops asks the bank, as below |
+| `other_provider` | the payout was asked of a provider that is no longer the bound one | ops asks the provider the case names, as below |
+| `too_old_to_ask` | the first call is more than 12 hours old with no answer recorded, so it is not repeated | ops asks the bank, as below |
+| `stopped` | the payout still fails with an error 24 hours after its last step, or after its cooling-off or approval; it has its own case, next to one for another reason | the engineer, with the transfer's id and the error code in the case |
+
+For `stopped`, the sweep keeps trying and the payout goes on by itself once the error is gone. Steps 4, 5 and 7 apply to it as well.
+Whatever the reason, the payout may be at the bank: the member's money MUST stay reserved until the bank's answer is recorded (T-1907).
 1. Open the case and note the transfer id, amount, provider and the payout's key (the transfer's Idempotency-Key). Set the case to being worked.
 2. Ask the bank named by the case whether it has a payout under that key, and its status. Keep the answer with the case.
 3. If the bank has it, ask it to send the status message again. A final status is applied to the payout, or opens a `payout_webhook_unmatched` case to compare with the bank.
 4. Never send the payout again by hand or under a new key, never post a journal for it, and never edit `ops.*` or `ledger.*` rows.
 5. Tell a member who asks that the payout is being checked and the money is set aside. Do not promise a refund or a date.
 6. If the payout does not read settled or failed within 2 business days, or the bank says it has no such payout, escalate to finance and the engineering lead with the bank's answer. Keep the case open.
-7. Resolve the case only once the payout reads settled or failed. Resolving moves no money.
+7. Resolve the case only once the payout reads settled, failed or cancelled. Resolving moves no money, and a resolved case is not opened again for the same payout.
 
 ## Member message
 "Card top-ups are delayed. Your money is safe." · Channel: banner (and push to members with a transfer in flight)
