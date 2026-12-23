@@ -15,7 +15,7 @@ import { ApiProvider, SEND_CALL_TIMEOUT_MS, sdkApi, subjectOf, surfaceOn, type A
 import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
 import { BottomTakenContext, AboveContext, TopTakenContext } from '../src/components/Screen.tsx';
 import { FlowEndContext } from '../src/flow-end.ts';
-import { DeclineLinkContext } from '../src/held-link.ts';
+import { declineLink, DeclineLinkContext, FinishingSignInContext, isTokenLink, NO_LINK, seeLink, type HeldLink } from '../src/held-link.ts';
 import { BrowserSignInProvider, type BrowserSignIn } from '../src/browser-sign-in.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
@@ -103,6 +103,8 @@ export interface RootDeps {
   scrubUrl?: (() => void) | undefined;
   /** The launch's restore of the stored session (T-1251): settles once the member is signed in or known to be signed out. Absent on web: nothing to restore. */
   restore?: Promise<void> | undefined;
+  /** True while the session stands ended by a refused refresh, and not by the member (T-1975). Absent: nothing expires. */
+  sessionExpired?: (() => boolean) | undefined;
   /** Calls the listener when a refused refresh (T-1251) or the member (T-1743) signs out, so the layout re-reads the session. Returns its remover. */
   watchSignOut?: ((listener: () => void) => () => void) | undefined;
 }
@@ -124,7 +126,8 @@ export function guard(signedIn: boolean, segments: readonly string[], resume?: s
   // (a deep link, the URL bar, a push); they come back to where they were headed once they have accepted.
   if (consentPending) {
     if (inAuth && segments[1] === 'consent') return undefined;
-    const here = segments.length === 0 || inAuth || segments.some((x) => x.startsWith('+') || x.startsWith('[')) ? (resume ?? '/') : `/${segments.join('/')}`;
+    // A held token link is not put in an address: it is held, and "/" leads to it (T-1975).
+    const here = segments.length === 0 || inAuth || segments.some((x) => x.startsWith('+') || x.startsWith('[')) ? (resume !== undefined && !isTokenLink(resume) ? resume : '/') : `/${segments.join('/')}`;
     return `${CONSENT_HREF}?returnTo=${encodeURIComponent(here)}`;
   }
   // An invite link is read signed out and accepted signed in (T-0626), and a funder's invite (T-0309) and a funding link (T-1373) are read and
@@ -149,26 +152,24 @@ export function resumable(segments: readonly string[], params: Readonly<Record<s
 
 export function RootLayoutView({ deps, router, segments, params = {}, ready = true, restoring = false, children }: { deps: RootDeps; router: Router; segments: readonly string[]; params?: Readonly<Record<string, string | undefined>>; ready?: boolean; /** True while the launch restores the stored session (T-1251): the screen stays mounted but covered, and no redirect is made. */ restoring?: boolean; children?: ReactNode }) {
   const signedIn = deps.session.accessToken() !== undefined;
-  // Remembered while signed out, used once after sign-in.
-  const resume = useRef<string | undefined>(undefined);
-  // A link that was declined, or whose session ended on it (T-1949): not taken up again for as long as its screen is still there.
-  const offered = resumable(segments, params);
-  const declined = useRef<string | undefined>(undefined);
-  if (offered !== declined.current) declined.current = undefined;
-  const wasSignedIn = useRef(signedIn);
-  if (wasSignedIn.current && !signedIn) {
-    // Whatever ended the session, what was held for it goes with it. Only the token links are kept from being held anew.
-    resume.current = undefined;
-    declined.current = offered?.startsWith('/(auth)/') ? offered : undefined;
-  }
-  if (!signedIn && declined.current === undefined) resume.current = offered ?? resume.current;
-  const decline = useCallback(() => {
-    declined.current = offeredNow.current;
-    resume.current = undefined;
+  const pendingConsent = useStore(deps.consent).pending;
+  // The sign-in screen is finishing a sign-in (T-1975): it walks the steps owed itself, and nothing moves it meanwhile. It is
+  // over once the screen has sent the member on and they are seen off the sign-in screen, wherever they went from it before.
+  const finishing = useRef<'walking' | 'sent' | undefined>(undefined);
+  const onSignIn = segments[0] === '(auth)' && segments[1] === 'sign-in';
+  if (!signedIn || (finishing.current === 'sent' && !onSignIn)) finishing.current = undefined;
+  const finishingSignIn = useCallback(() => {
+    finishing.current = 'walking';
+    return () => void (finishing.current = 'sent');
   }, []);
+  // The link held for after sign-in (T-1949, T-1975): every change to it is in `src/held-link.ts`.
+  const offered = resumable(segments, params);
+  const link = useRef<HeldLink>(NO_LINK);
+  link.current = seeLink(link.current, { screen: offered, signedIn, member: subjectOf(deps.session.accessToken()), expired: deps.sessionExpired?.() ?? false, waiting: pendingConsent || finishing.current !== undefined });
   const offeredNow = useRef(offered);
   offeredNow.current = offered;
-  const pendingConsent = useStore(deps.consent).pending;
+  const decline = useCallback(() => void (link.current = declineLink(link.current, offeredNow.current)), []);
+  const wasSignedIn = useRef(signedIn);
   const [received, setReceived] = useState(0);
   // Who is signed in, for the request-link entry: a link never passes from one account to another (see `createLinkEntry`).
   const account = signedIn ? (subjectOf(deps.session.accessToken()) ?? 'signed-in') : undefined;
@@ -196,7 +197,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   useEffect(() => {
     if (entry && settled && account) void entry.settle(account);
   }, [entry, settled, account, received, segments.join('/')]);
-  const target = guard(signedIn, segments, resume.current, pendingConsent);
+  const target = signedIn && finishing.current ? undefined : guard(signedIn, segments, link.current.held, pendingConsent);
   // The stored appearance (T-1021): read once per sign-in, held back for at most APPEARANCE_HOLD_MS behind a neutral
   // system-themed frame, and written to the shared store even when it arrives later (the mode then switches once).
   // Signed out there is no account, so the system decides and the store goes back to `system`.
@@ -252,7 +253,6 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   // expo-router refuses to navigate before its root navigator has mounted.
   useEffect(() => {
     if (!ready || restoring || !target) return;
-    if (target === resume.current) resume.current = undefined;
     router.replace(target);
   }, [ready, restoring, target, router]);
   return (
@@ -273,6 +273,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                      <SupportProvider value={deps.support ?? NO_SUPPORT}>
                       <RouterProvider value={router}>
                        <DeclineLinkContext.Provider value={decline}>
+                       <FinishingSignInContext.Provider value={finishingSignIn}>
                         <ParamsProvider value={params}>
                           <View style={{ flex: 1 }}>
                           {/* While held the screen stays mounted (the router's Slot keeps its place and the sign-in redirect lands), but covered, inert and hidden from screen readers. */}
@@ -294,6 +295,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                           {signedIn && ScanSheet ? <ScanSheet /> : null}
                           </View>
                         </ParamsProvider>
+                       </FinishingSignInContext.Provider>
                        </DeclineLinkContext.Provider>
                       </RouterProvider>
                      </SupportProvider>
@@ -562,8 +564,8 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   // The passes through the pay flow that left the phone (T-1957): this device only, kept through sign-out.
   spentFlows.bind(secure ? secureInstallIdStore(secure) : platform.storage, platform.now);
   const stored = secure ? secureSession(secure, installId(secureInstallIdStore(secure), () => uuidv7())) : memorySession(installId(platform.storage, () => uuidv7()));
-  // Not available in this build yet (the eSIM usage has no operation in the contract). Same pattern as `extras` below.
-  const unbound = () => Promise.reject(new Error('Not available in this build yet'));
+  // The contract has no eSIM usage read yet: the usage screen is told it is unavailable (T-1972).
+  const unbound = () => Promise.reject(Object.assign(new Error('Not available in this build yet'), { code: 'PROVIDER_UNAVAILABLE', status: 503 }));
   // On a phone the push token follows the session (T-1255): registered after sign-in and a restored session, removed on sign-out. Never on web.
   // The wrapper is the session everything else sees (the refresh, the client, the screens), so no sign-in or sign-out goes around it.
   // The registrar is the API's (T-1258), read through `api` once it exists: the client below reads the session, and the session wraps the registrar.
@@ -571,12 +573,17 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   // On a phone the stored session is restored at launch and refreshed before it expires (T-1251); on web nothing is restored (refresh on web is out of scope).
   const signOutListeners = new Set<() => void>();
   const signedOut = () => signOutListeners.forEach((l) => l());
+  // Which count of the session a refused refresh ended: any sign-in or sign-out after it moves the count on.
+  let expiredAt: number | undefined;
   const refresher = secure
     ? createSessionRefresher({
         session,
         now: platform.now ?? (() => new Date()),
         refresh: sdkRefresh({ baseUrl: config.apiUrl, fetch: platform.fetch }),
-        onSignedOut: signedOut,
+        onSignedOut: () => {
+          expiredAt = session.generation();
+          signedOut();
+        },
       })
     : undefined;
   const restore = refresher?.restore();
@@ -611,7 +618,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   const clientFor = (accessToken: string, stepUpToken?: string) =>
     createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}), ...(platform.fetch ? { fetch: platform.fetch } : {}) });
   // A per-diem send takes its step-up before it pins the token (T-1738), and a step-up that never answers must not hold the send for ever.
-  const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
+  const api = sdkApi(client, session, { esim: { getUsage: unbound }, clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) });
   const consent = createConsentGate();
   // The listeners re-render the layout, which drops what the session held and sends the member to sign-in, as when a refresh is refused.
   const signOut = createSignOut({
@@ -644,6 +651,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     consent,
     appearance: createSharedAppearance(),
     ...(restore ? { restore } : {}),
+    sessionExpired: () => expiredAt === session.generation(),
     watchSignOut: (listener) => {
       signOutListeners.add(listener);
       return () => void signOutListeners.delete(listener);

@@ -1,10 +1,34 @@
+// @vitest-environment jsdom
 // T-0610 I07 Allowances (screen rows of TST-INS-003 and TST-INS-004): the preview total equals the sum of
 // its rows (bigint); the requester sees no Approve on their own run; a run takes one step-up and keeps its
 // key; a rerun shows the earlier result and pays nobody twice; FEATURE_OFF is the off state. T-0627: a new
-// schedule's amount is checked before the call, and the form shows the dates it would run.
-import { describe, expect, it } from 'vitest';
-import { canApprove, checkSchedule, needsSecondApprover, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
-import { COPY, localeFrom, t } from './i18n.ts';
+// schedule's amount is checked before the call, and the form shows the dates it would run. T-1812: finance stops a schedule
+// from its page; the button is driven with the real server action over a stubbed `fetch`, the page rendered as the server does.
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({ landing: '', access: 'access-tok' as string | null, push: vi.fn(), refresh: vi.fn() }));
+vi.mock('next/headers', () => ({
+  headers: async () => ({ get: (n: string) => (n === 'x-zuz-console-landing' ? state.landing : n === 'x-zuz-console-access' ? state.access : null) }),
+  cookies: async () => ({ get: () => undefined }),
+}));
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: state.push, refresh: state.refresh }),
+  redirect: (to: string) => {
+    throw new Error(`redirect ${to}`);
+  },
+  notFound: () => {
+    throw new Error('not found');
+  },
+}));
+
+import SchedulePage from '../app/allowances/[scheduleId]/page.tsx';
+import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
+import { canApprove, checkSchedule, needsSecondApprover, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
+import { COPY, localeFrom, t, type CopyKey, type Locale } from './i18n.ts';
+import { encodeLanding } from './session.ts';
 
 const SCHEDULE = '0190a0a0-0000-7000-8000-0000000000c1';
 const ils = (minor: string) => ({ minor, currency: 'ILS' as const });
@@ -170,3 +194,154 @@ describe('the second-approver note before a run (T-0676, REQ-INS-004)', () => {
   });
 });
 
+describe('stop (T-1812, REQ-INS-003)', () => {
+  type Reply = { status: number; body: unknown } | 'down';
+  const API = 'http://api.example/v1/institutions/i1';
+  const STOP = `${API}/allowance-schedules/${SCHEDULE}/stop`;
+  const stopped: Reply = { status: 200, body: { id: SCHEDULE, status: 'stopped' } };
+  const failed = (status: number, code: string, extra: Record<string, unknown> = {}): Reply => ({ status, body: { type: 't', title: 't', status, code, detail: 'words of the API', ...extra } });
+  const paying = failed(409, 'IDEMPOTENCY_CONFLICT', { reason: 'run_in_progress' });
+  let replies: Reply[] = [];
+  let seen: { url: string; method: string; headers: Record<string, string>; body: unknown }[] = [];
+  const signIn = (role: 'admin' | 'finance' | 'staff') => {
+    state.landing = encodeLanding({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role, paymentReference: 'ZUZ-7M4QX2HD' });
+  };
+  const show = (locale: Locale = 'en') => render(createElement(StopSchedule, { scheduleId: SCHEDULE, locale }));
+  const click = (id: string) =>
+    act(async () => {
+      fireEvent.click(screen.getByTestId(id));
+    });
+  const stop = async () => {
+    await click('schedule-stop');
+    await click('schedule-stop-yes');
+  };
+  const said = () => screen.getByTestId('schedule-stop-problem').textContent;
+
+  beforeEach(() => {
+    replies = [];
+    seen = [];
+    state.access = 'access-tok';
+    state.push.mockReset();
+    state.refresh.mockReset();
+    signIn('finance');
+    vi.stubEnv('CONSOLE_ENVIRONMENT', 'local');
+    vi.stubEnv('CONSOLE_API_URL', 'http://api.example/v1');
+    vi.stubGlobal('fetch', async (url: unknown, init?: RequestInit) => {
+      seen.push({ url: String(url), method: String(init?.method), headers: Object.fromEntries(new Headers(init?.headers).entries()), body: init?.body });
+      const r = String(url) === STOP ? replies.shift() : { status: 200, body: { items: String(url).endsWith('/allowance-schedules') ? [{ id: SCHEDULE, name: 'Weekly', amount: ils('15000'), cadence: 'weekly', cohort: { kind: 'all', memberCount: 2 } }] : [] } };
+      if (!r || r === 'down') throw new TypeError('fetch failed');
+      return new Response(JSON.stringify(r.body), { status: r.status, headers: { 'content-type': 'application/json' } });
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it.each([['finance', true], ['admin', false], ['staff', false]] as const)('the schedule page for %s: offered is %s', async (role, offered) => {
+    signIn(role);
+    const html = renderToStaticMarkup(await SchedulePage({ params: Promise.resolve({ scheduleId: SCHEDULE }) }));
+    expect(html).toContain('Weekly');
+    expect(html.includes('data-testid="schedule-stop"')).toBe(offered);
+  });
+
+  it('asks once and says what will happen; nothing is called before the confirmation, and keeping the schedule calls nothing', async () => {
+    show();
+    await click('schedule-stop');
+    const ask = screen.getByTestId('schedule-stop-ask');
+    expect(ask.textContent).toBe(COPY.en['allowances.stop.confirm']);
+    expect(ask.getAttribute('role')).toBe('status');
+    expect(screen.queryByTestId('schedule-stop')).toBeNull();
+    await click('schedule-stop-no');
+    expect(screen.queryByTestId('schedule-stop-ask')).toBeNull();
+    expect(screen.getByTestId('schedule-stop')).toBeTruthy();
+    expect(seen).toEqual([]);
+  });
+
+  it('the question says it will not run again, past payments stay, a waiting run will not pay, no undo here, and a new schedule can be made', () => {
+    for (const part of [/not run again/, /Payments already made stay/, /waiting for approval will not pay/, /cannot undo this in the console/, /create a new schedule/]) expect(COPY.en['allowances.stop.confirm']).toMatch(part);
+    for (const part of [/לא תרוץ שוב/, /תשלומים שכבר בוצעו נשארים/, /שממתינה לאישור לא תשלם/, /אי אפשר לבטל את העצירה מהקונסולה/, /ליצור תוכנית חדשה/]) expect(COPY.he['allowances.stop.confirm']).toMatch(part);
+  });
+
+  it('stopped: one POST as the signed-in person, with no body, key or step-up; then the list', async () => {
+    replies = [stopped];
+    show();
+    await stop();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ url: STOP, method: 'POST', headers: { authorization: 'Bearer access-tok' } });
+    expect(seen[0]!.body).toBeUndefined();
+    expect(Object.keys(seen[0]!.headers)).not.toEqual(expect.arrayContaining(['idempotency-key']));
+    expect(Object.keys(seen[0]!.headers)).not.toEqual(expect.arrayContaining(['x-step-up']));
+    expect(state.push.mock.calls).toEqual([['/allowances']]);
+    expect(screen.queryByTestId('schedule-stop-problem')).toBeNull();
+  });
+
+  it('a double press sends one request, and none more while the list opens', async () => {
+    replies = [stopped, stopped, stopped];
+    show();
+    await click('schedule-stop');
+    const yes = screen.getByTestId('schedule-stop-yes') as HTMLButtonElement;
+    await act(async () => {
+      fireEvent.click(yes);
+      fireEvent.click(yes);
+    });
+    expect(yes.disabled).toBe(true);
+    await act(async () => {
+      fireEvent.click(yes);
+    });
+    expect(seen).toHaveLength(1);
+    expect(state.push).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, Reply, CopyKey]>([
+    ['a run in progress', paying, 'allowances.stop.running'],
+    ['a 409 without a reason', failed(409, 'IDEMPOTENCY_CONFLICT'), 'allowances.stop.refused'],
+    ['a 409 with another reason', failed(409, 'IDEMPOTENCY_CONFLICT', { reason: 'other' }), 'allowances.stop.refused'],
+    ['the reason on another status', failed(422, 'VALIDATION_FAILED', { reason: 'run_in_progress' }), 'allowances.stop.refused'],
+    ['too many requests', failed(429, 'RATE_LIMITED'), 'allowances.stop.refused'],
+    ['another role', failed(403, 'FORBIDDEN'), 'error.forbidden'],
+    ['no such schedule for this person', failed(404, 'NOT_FOUND'), 'error.forbidden'],
+    ['the flag off', failed(404, 'FEATURE_OFF'), 'allowances.off'],
+    ['an outage', failed(503, 'PROVIDER_UNAVAILABLE'), 'allowances.stop.unknown'],
+    ['a request time-out', failed(408, 'VALIDATION_FAILED'), 'allowances.stop.unknown'],
+    ['no answer', 'down', 'allowances.stop.unknown'],
+  ])('%s is said on the page, in both languages, and the person stays there', async (_name, reply, key) => {
+    for (const locale of ['en', 'he'] as const) {
+      replies = [reply];
+      show(locale);
+      await stop();
+      expect(said()).toBe(COPY[locale][key]);
+      expect(screen.getByTestId('schedule-stop-problem').getAttribute('role')).toBe('alert');
+      cleanup();
+    }
+    expect([state.push.mock.calls, state.refresh.mock.calls]).toEqual([[], []]);
+  });
+
+  it('an ended session sends nothing and is a refusal', async () => {
+    state.access = null;
+    show();
+    await stop();
+    expect(said()).toBe(COPY.en['allowances.stop.refused']);
+    expect(seen).toEqual([]);
+  });
+
+  it('after a lost answer the person is sent to the list, and the next press asks again and gets the same answer', async () => {
+    replies = ['down', stopped];
+    show();
+    await stop();
+    expect(said()).toMatch(/Open Allowances and see whether it is still in the list/);
+    await click('schedule-stop');
+    await click('schedule-stop-no');
+    expect(said()).toBe(COPY.en['allowances.stop.unknown']);
+    expect(seen).toHaveLength(1);
+    await stop();
+    expect(screen.queryByTestId('schedule-stop-problem')).toBeNull();
+    expect(seen.map((s) => s.url)).toEqual([STOP, STOP]);
+    expect(state.push.mock.calls).toEqual([['/allowances']]);
+  });
+
+  it('a call that never reaches the console server is an unknown outcome', async () => {
+    expect(await stopSchedule({ stop: () => Promise.reject(new Error('network')) }, SCHEDULE)).toEqual({ kind: 'unknown' });
+  });
+});

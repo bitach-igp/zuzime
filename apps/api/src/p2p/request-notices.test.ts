@@ -3,6 +3,7 @@
 // requests send at most REQUEST_TEXTS_PER_DAY arrival texts in any 24 hours. The answer of a call never depends on a text.
 // Creates at once on several connections are in requests.pg.test.ts: PGlite is one connection.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { exportJWK, generateKeyPair } from 'jose';
 import { EumSmsNotifyAdapter } from '@zuz/adapters';
 import { money, uuidv7 } from '@zuz/domain';
 import { NotifyError, type NotifySimulator } from '@zuz/ports';
@@ -13,6 +14,7 @@ import { createApp, type App } from '../app.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { staffFor } from '../test-staff.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { HOLD_MS } from './holds.ts';
 import { SYSTEM_ACTOR } from './opt-out.ts';
@@ -23,6 +25,7 @@ import { RECEIVED_TEMPLATE, runSend } from './send.ts';
 let db: TestDatabase;
 let app: App;
 let host: SimulatorHost;
+let staffKeys: Awaited<ReturnType<typeof generateKeyPair>>;
 const T0 = new Date('2026-11-10T09:00:00Z');
 const DAY = 86_400_000;
 let now = T0;
@@ -64,7 +67,9 @@ const count = async (from: Member) => Number((await db.query<{ n: string }>('sel
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost();
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true, 'phase1.requestLink': true }) });
+  staffKeys = await generateKeyPair('ES256');
+  const staffJwks = [{ ...(await exportJWK(staffKeys.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' }];
+  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, staffJwks, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true, 'phase1.requestLink': true, 'phase1.phoneOptOut': true }) });
 }, 60_000);
 afterAll(async () => db.close());
 afterEach(() => {
@@ -290,6 +295,24 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       expect(texts(b)).toHaveLength(REQUEST_TEXTS_PER_DAY - 3);
     });
 
+    it('a payer who opted out through staff, or closed their account, after a request of the night and before its text went (T-2007)', async () => {
+      const NIGHT = new Date('2026-11-09T23:00:00Z'); // 01:00 in Israel
+      const MORNING = new Date('2026-11-10T05:00:00Z'); // 07:00
+      now = NIGHT;
+      const [a, off, gone, told] = [await member(), await member(), await member(), await member()];
+      const [r, s] = [await ask(a, off), await ask(a, gone)];
+      await ask(a, told);
+      const staff = await (await staffFor(db, 'carol', ['compliance'], { key: staffKeys.privateKey, now })).token(now);
+      expect((await dispatch(app, { method: 'POST', url: '/v1/admin/phone-opt-outs', headers: { authorization: `Bearer ${staff}` }, rawBody: JSON.stringify({ phone: off.phone }), now })).status).toBe(201);
+      await app.services.identity.setUserStatus(gone.id, 'closed');
+      now = MORNING;
+      expect((await app.services.noticeGate.release(now, 50)).map((x) => x.outcome).sort()).toEqual(['dropped', 'dropped', 'sent']);
+      expect([texts(off), texts(gone)]).toEqual([[], []]);
+      expect(texts(told)).toHaveLength(1);
+      expect(((await call(off, 'GET', '/v1/requests')).body as { items: PaymentRequestView[] }).items.map((x) => [x.id, x.status])).toEqual([[r.id, 'open']]);
+      expect(await statusOf(s.id)).toBe('open');
+    });
+
     it('a payer whose account closed while the request was being made; it counts as any other', async () => {
       const [a, b] = await pair();
       const query = db.query.bind(db);
@@ -496,6 +519,7 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
 
     it('one payer of a split that cannot be reached leaves the others told', async () => {
       const [a, down, b] = [await member(), await member('+15550000001'), await member()]; // the simulator's outage number
+      await new PostgresPreferenceStore(db).set(down.id, { timeZone: 'Asia/Jerusalem' }, T0); // day for a +1 number too
       const logged = lines();
       expect((await call(a, 'POST', '/v1/splits', { total: ils('9000'), participants: [down.id, b.id] })).status).toBe(201);
       expect(texts(b)).toHaveLength(1);

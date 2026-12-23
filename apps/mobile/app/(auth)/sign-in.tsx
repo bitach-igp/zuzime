@@ -7,6 +7,7 @@ import { useDevice } from '../../src/device.ts';
 import { Banner, Button, OtpInput, ProviderButton, Screen, TextField, Txt } from '../../src/components/index.ts';
 import { useNow } from '../../src/clock.ts';
 import { useConsentGate } from '../../src/consent.ts';
+import { useFinishingSignIn } from '../../src/held-link.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
@@ -28,9 +29,10 @@ export function useSignInModel(): SignInModel {
   const browser = useBrowserSignIn();
   // The public flag answer for the sign-up referral field (T-1716): GET /status needs no bearer; the model reads it once.
   const referralFlag = useCallback(async () => (await api.status.get()).features['growth.referral'] === true, [api]);
+  const finishing = useFinishingSignIn();
   return useMemo(
-    () => createSignInModel({ api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, referralFlag, social: api.social, ...(browser ? { browser } : {}), ...(deviceName ? { deviceName } : {}) }),
-    [api, gate, authenticator, session, router, now, locale, referralCode, referralFlag, browser, deviceName],
+    () => createSignInModel({ finishing, api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, referralFlag, social: api.social, ...(browser ? { browser } : {}), ...(deviceName ? { deviceName } : {}) }),
+    [finishing, api, gate, authenticator, session, router, now, locale, referralCode, referralFlag, browser, deviceName],
   );
 }
 

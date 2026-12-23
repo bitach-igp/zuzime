@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto';
 import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
 import type { Database } from '../db.ts';
+import { clientHost } from '../mcp/cimd.ts';
 import type { HttpRequest, Principal } from '../http.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import type { StepUpService } from '../auth/step-up.ts';
@@ -102,7 +103,7 @@ export interface MemberIntentView {
   status: IntentStatus;
   amount?: { minor: string; currency: string };
   recipient?: { partyId: string; phoneMasked?: string };
-  assistant: { grantId: string; clientId?: string };
+  assistant: { grantId: string; clientId?: string; host?: string };
   createdAt: string;
   expiresAt: string;
   decidedAt?: string;
@@ -398,7 +399,7 @@ export class IntentService {
       ...(recipient ? { recipient } : {}),
       ...(change ? { change } : {}),
       ...(kind === 'card_purchase' ? { approvalValidMinutes: AGENT_PURCHASE_APPROVAL_TTL_MS / 60_000 } : {}),
-      assistant: { grantId: r.grant_id, ...(r.client_id ? { clientId: r.client_id } : {}) },
+      assistant: { grantId: r.grant_id, ...(r.client_id ? { clientId: r.client_id, ...(clientHost(r.client_id) ? { host: clientHost(r.client_id)! } : {}) } : {}) },
       createdAt: new Date(expiresAt.getTime() - INTENT_TTL_MS).toISOString(),
       expiresAt: expiresAt.toISOString(),
       ...(r.decided_at ? { decidedAt: new Date(r.decided_at).toISOString() } : {}),

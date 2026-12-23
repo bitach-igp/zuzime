@@ -86,6 +86,8 @@ export function createLinkModel(deps: LinkDeps): LinkModel {
         if (!left) deps.router.replace('/settings/funding-links');
       } catch (e) {
         store.patch({ busy: false });
+        // The session ended under the request (T-1975): offer sign-in here, so the same member can come back to this link.
+        if (!deps.signedIn()) return store.patch({ mode: 'signin' });
         if (errorIs(e, { code: 'FEATURE_OFF' })) return store.patch({ mode: 'off' });
         // Any other 404: the link no longer exists for this person; a retry would only repeat it.
         if (errorIs(e, { status: 404 })) return store.patch({ mode: 'error', error: 'link.error' });

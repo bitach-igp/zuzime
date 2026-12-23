@@ -442,11 +442,15 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
     expect([await reversals(reserve), await reversals(back)]).toEqual(firstIs === 'reserve' ? [1, 0] : [0, 1]);
   }, 20_000);
 
-  it('money conserved over the rounds: no conversion has both a settle and a returned reserve', async () => {
+  it('money conserved over the rounds: no conversion has a settlement in force over a returned reserve', async () => {
+    // A settlement is in force while the line of corrections on it is of even length; a reserve is returned by a journal under any key.
     const both = await admin.query<{ n: number }>(
-      `select count(*)::int as n from ops.transfer t where t.idempotency_key like $1
-          and exists (select 1 from ledger.journal j where j.idempotency_key = t.idempotency_key || ':settle')
-          and exists (select 1 from ledger.journal j where j.idempotency_key = t.idempotency_key || ':unreserve')`,
+      `with recursive line(transfer, id, n) as (
+         select t.id, j.id, 0 from ops.transfer t join ledger.journal j on j.idempotency_key = t.idempotency_key || ':settle' where t.idempotency_key like $1
+         union all select l.transfer, j.id, l.n + 1 from line l join ledger.journal j on j.reverses_id = l.id)
+       select count(*)::int as n from ops.transfer t
+        where t.id in (select transfer from line group by transfer having max(n) % 2 = 0)
+          and exists (select 1 from ledger.journal a join ledger.journal r on r.reverses_id = a.id where a.idempotency_key = t.idempotency_key || ':reserve')`,
       [`${RUN}-%`],
     );
     expect(both.rows[0]!.n).toBe(0);

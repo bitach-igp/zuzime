@@ -1,0 +1,33 @@
+// The refunds of a load (T-2013, REQ-LED-001, REQ-WAL-005): their keys, and which refund of a load stands. A load is refunded by the closure of its
+// member's account (closure.ts) or, when it came after the account closed, by its refusal (load-closed.ts). While such a refund is under way, and once it
+// was made, no journal of the load is corrected (approvals/ledger-correction.ts).
+import type { SqlClient } from '../db.ts';
+import type { TransferState } from '../transfers/state-machine.ts';
+
+/** What every refund key of a member's closure begins with. */
+export const closureRefundPrefix = (partyId: string): string => `closure:${partyId}:`;
+/** The key of a closure's refund of a load. A later refund of the same load adds a number: `:2`, `:3`. */
+export const refundKey = (partyId: string, loadTransferId: string): string => `${closureRefundPrefix(partyId)}${loadTransferId}`;
+/** The load a closure's refund is of: the third part of its key, numbered or not. */
+export const loadOfRefund = (key: string): string => key.split(':')[2]!;
+
+export const CLOSED_REFUND_PREFIX = 'closed-load:';
+/** The key of the refund of a closed member's load; its prefix never matches the closure's. */
+export const closedRefundKey = (loadTransferId: string): string => `${CLOSED_REFUND_PREFIX}${loadTransferId}`;
+
+export interface LoadRefund {
+  id: string;
+  state: TransferState;
+}
+
+/** The refund of this load that is under way or was made: any but a `failed` or a `cancelled` one, under any key. It is read, never locked. */
+export async function refundOfLoad(db: SqlClient, load: { id: string; partyId: string | null }): Promise<LoadRefund | undefined> {
+  if (load.partyId === null) return undefined;
+  const key = refundKey(load.partyId, load.id);
+  const r = await db.query<LoadRefund>(
+    `select id, state from ops.transfer where from_party_id = $1 and kind = 'refund' and state not in ('failed', 'cancelled')
+        and (idempotency_key = any($2::text[]) or idempotency_key like $3)`,
+    [load.partyId, [key, closedRefundKey(load.id)], `${key}:%`],
+  );
+  return r.rows[0];
+}

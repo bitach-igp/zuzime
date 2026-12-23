@@ -113,6 +113,15 @@ interface Row {
 }
 
 
+/** The membership states under which a funder reads and changes a member's card. */
+const FUNDING = `('active', 'past_due', 'paused')`;
+
+/** What a funder is told of a card (T-1973, T-1976). Built field by field, so a new card field is never passed on by itself. */
+export function funderCardView(c: Pick<CardView, 'id' | 'status' | 'last4' | 'controls' | 'lockedByFunder'>): FunderCardView {
+  const { online, atm, allowedCountries, blockedMccs } = c.controls;
+  return { id: c.id, status: c.status, last4: c.last4, controls: { online, atm, blockedMccs, ...(allowedCountries ? { allowedCountries } : {}) }, lockedByFunder: c.lockedByFunder };
+}
+
 export class CardService {
   private readonly db: Database;
   private readonly port: CardIssuingPort;
@@ -161,14 +170,17 @@ export class CardService {
   private async record(partyId: string, card: Card, workflowId: string, now: Date, set: Pick<Row, 'controls' | 'locked_by_funder'>): Promise<Row> {
     // The authorisation path only reads accounts (T-0413): the member's holds accounts exist before the card does.
     await provisionPendingAccounts(this.db, partyId);
-    const r = await this.db.query<Row>(
+    // No constraint is named: of two runs at once, one can meet the other's row on the issuer's card id before it does on the workflow (T-2021).
+    await this.db.query(
       `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, locked_by_funder, workflow_id, issued_at, updated_at)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13, $11, $12, $12)
-       on conflict (workflow_id) do update set updated_at = cards.card.updated_at
-       returning *`,
+       on conflict do nothing`,
       [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.type, card.status, card.last4, card.currency, JSON.stringify(set.controls), workflowId, now, set.locked_by_funder],
     );
-    return r.rows[0]!;
+    // The row of this workflow: ours, or the one the other run wrote.
+    const r = await this.db.query<Row>(`select * from cards.card where workflow_id = $1`, [workflowId]);
+    if (!r.rows[0]) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The card could not be recorded; check your cards');
+    return r.rows[0];
   }
 
   // ---- the workflow body, for the API-side trigger (the worker runs the same steps) -----------------
@@ -225,20 +237,18 @@ export class CardService {
 
   /**
    * The funder's read of a paid-for member's card (T-1973, REQ-CRD-005): only while the caller funds the owner's membership,
-   * under the statuses that list the card to the funder (household member). Built field by field, so a new card field is never
-   * passed on by itself.
+   * under the statuses that list the card to the funder (household member).
    */
   async getFunderCard(funderPartyId: string, cardId: string): Promise<FunderCardView | undefined> {
     if (!isUuidShape(cardId)) return undefined;
     const r = await this.db.query<Row>(
-      `select c.* from cards.card c where c.id = $1
-         and exists (select 1 from billing.membership m where m.member_party_id = c.party_id and m.funder_party_id = $2 and m.status in ('active', 'past_due', 'paused'))`,
+      // A member who funds themselves is the owner, not their own funder.
+      `select c.* from cards.card c where c.id = $1 and c.party_id <> $2
+         and exists (select 1 from billing.membership m where m.member_party_id = c.party_id and m.funder_party_id = $2 and m.status in ${FUNDING})`,
       [cardId, funderPartyId],
     );
     const c = r.rows[0];
-    if (!c) return undefined;
-    const { online, atm, allowedCountries, blockedMccs } = c.controls;
-    return { id: c.id, status: c.status, last4: c.last4, controls: { online, atm, blockedMccs, ...(allowedCountries ? { allowedCountries } : {}) }, lockedByFunder: c.locked_by_funder };
+    return c ? funderCardView({ ...c, lockedByFunder: c.locked_by_funder }) : undefined;
   }
 
   async forParty(partyId: string): Promise<CardView[]> {
@@ -256,13 +266,13 @@ export class CardService {
 
   // ---- controls and status (T-0404) ----------------------------------------------------------
 
-  /** The member who owns the card, or the funder of that member's membership (REQ-CRD-005). */
+  /** The member who owns the card, or the funder of that member's membership, under the statuses the funder read admits (REQ-CRD-005). */
   async actorFor(partyId: string, cardId: string): Promise<{ card: Row; by: Actor } | undefined> {
     const r = await this.db.query<Row>(`select * from cards.card where id = $1`, [cardId]);
     const card = r.rows[0];
     if (!card) return undefined;
     if (card.party_id === partyId) return { card, by: 'member' };
-    const funder = await this.db.query(`select 1 from billing.membership where member_party_id = $1 and funder_party_id = $2 and status <> 'cancelled' limit 1`, [card.party_id, partyId]);
+    const funder = await this.db.query(`select 1 from billing.membership where member_party_id = $1 and funder_party_id = $2 and status in ${FUNDING} limit 1`, [card.party_id, partyId]);
     return funder.rows.length ? { card, by: 'funder' } : undefined;
   }
 

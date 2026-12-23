@@ -12,6 +12,14 @@
 // `release`: one statement claims one due notice (`for update skip locked`), counts the try and moves `release_at` forward by the wait before the next; no
 // transaction is open while the provider is asked. The outcome is written after. So one worker holds a notice while that wait runs.
 //
+// A released text is asked about again on every try (T-2007), just before the provider is: the member's preferences, the state of the account and, for a
+// template in `ASKS_OPT_OUT`, the opt-out list. One read of the account gives its state and the number, so the number asked about is the one the text goes to.
+// A closed account or a number on that list drops it, before any move to new quiet hours. When one of these cannot be read nothing is sent and nothing is
+// dropped: the notice waits for its next try.
+//
+// Quiet hours are those of the zone in force (T-2010, zone.ts): a member who chose none has the one of their phone's country, found in that same one read of
+// the account. A zone that changes can move a text again at its release, and `give_up_at` never moves, so the moves end there.
+//
 // A stored text can go twice in these cases:
 //  - the provider accepted it and its answer was lost: an adapter forgets the key on any error, so the next try sends again, in the same process too;
 //  - the process stopped after the send, or could not write the outcome: the row is due again after its wait, and an adapter remembers keys only for as long
@@ -21,12 +29,14 @@
 // The scan of `amount-scan.test.ts` judges the notices of the gate's callers. What the gate is given it checks here, when it runs: no address, no token and
 // no money in `data`, and `amount` becomes text by `noticeAmount` only.
 import { DomainError, isNegative, money, uuidv7, type Currency, type Money } from '@zuz/domain';
-import { BYPASS_QUIET, DEFAULT_PREFERENCES, judgeNotice, NotifyError, type Category, type Channel, type Notification, type NotifyPort } from '@zuz/ports';
+import { BYPASS_QUIET, judgeNotice, NotifyError, type Category, type Channel, type Notification, type NotifyPort } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database } from '../db.ts';
+import type { PhoneOptOutService } from '../p2p/opt-out.ts';
 import { noticeAmount } from './amount.ts';
 import { memberLanguage } from './language.ts';
 import { PostgresPreferenceStore } from './preferences.ts';
+import { MemberPreferences, type AccountRead } from './zone.ts';
 
 /** A provider is asked at most this often for one notice. */
 export const MAX_TRIES = 8;
@@ -37,6 +47,8 @@ const GIVE_UP_MS = 48 * 3_600_000;
 const RUN_MS = 60_000;
 const MAX_DATA_BYTES = 2_048;
 const MAX_KEY = 300;
+/** The templates whose sender asks the opt-out list (`PaymentRequestNotices.received`). A text about the member's own money is not one. */
+const ASKS_OPT_OUT: ReadonlySet<string> = new Set(['p2p.request_received']);
 
 /** A notice names no address and no language. `data` holds no money: that is `amount`. */
 export interface GateNotice {
@@ -61,10 +73,18 @@ export interface GateDeps {
   db: Database;
   identity: Pick<IdentityRepository, 'findUser' | 'listDevices'>;
   port: NotifyPort;
+  /** Asked whatever `phase1.phoneOptOut` says: that flag governs the staff route. */
+  optOuts: Pick<PhoneOptOutService, 'isOptedOut'>;
   /** The present time. A `now` behind it is not used, see `present`. */
   clock: () => Date;
   /** A clock that only runs forward, for the length of a run. */
   elapsedMs?: () => number;
+}
+
+interface Address {
+  to: string;
+  /** What the key gets for it. */
+  suffix: string;
 }
 
 interface Row {
@@ -114,11 +134,11 @@ const TRANSIENT: readonly (string | undefined)[] = ['RATE_LIMITED', 'PROVIDER_UN
 
 export class NoticeGate {
   private readonly d: GateDeps;
-  private readonly preferences: PostgresPreferenceStore;
+  private readonly preferences: MemberPreferences;
   private readonly elapsedMs: () => number;
   constructor(deps: GateDeps) {
     this.d = deps;
-    this.preferences = new PostgresPreferenceStore(deps.db);
+    this.preferences = new MemberPreferences(new PostgresPreferenceStore(deps.db), deps.identity);
     this.elapsedMs = deps.elapsedMs ?? (() => performance.now());
   }
 
@@ -135,14 +155,19 @@ export class NoticeGate {
     const stored = n.channel !== 'push' && !BYPASS_QUIET.has(n.category);
     const first = stored ? await this.answered(key) : undefined;
     if (first) return first;
-    const verdict = await this.judge(partyId, n, now);
-    if (verdict.action === 'suppress') return { action: 'suppressed', reason: verdict.reason };
+    const account = this.account(partyId);
+    // What never waits needs no zone, so no account is read for one. A text that cannot be judged now is kept unsent, and `release` asks again.
+    const verdict = await this.judge(partyId, n, now, stored ? account : async () => undefined).catch((e: unknown) => {
+      if (!stored) throw e;
+      return undefined;
+    });
+    if (verdict?.action === 'suppress') return { action: 'suppressed', reason: verdict.reason };
     if (!stored) {
-      const result = await this.deliver(partyId, n, key, 1);
+      const result = await this.deliver(partyId, n, key, 1, account);
       if (result === 'transient') throw new NotifyError('PROVIDER_UNAVAILABLE', 'The provider did not take the notice');
       return { action: result };
     }
-    const waits = verdict.action === 'wait';
+    const waits = verdict?.action === 'wait';
     // A text for now is written as claimed by this call, its first try.
     const releaseAt = waits ? verdict.releaseAt : new Date(now.getTime() + FIRST_WAIT_MS);
     const giveUpAt = new Date((waits ? releaseAt : now).getTime() + GIVE_UP_MS);
@@ -152,7 +177,7 @@ export class NoticeGate {
       [uuidv7(now), partyId, n.channel, n.template, n.category, JSON.stringify(n.data), n.amount?.minor.toString() ?? null, n.amount?.currency ?? null, key, releaseAt, giveUpAt, waits ? 0 : 1, now],
     );
     const row = made.rows[0];
-    if (row && !waits) await this.attempt(row, now);
+    if (row && verdict?.action === 'send') await this.attempt(row, now, account);
     return (await this.answered(key))!;
   }
 
@@ -164,7 +189,7 @@ export class NoticeGate {
       const now = this.present(asOf);
       const row = await this.claim(now);
       if (!row) break;
-      out.push({ id: row.id, template: row.template, outcome: await this.attempt(row, now, true) });
+      out.push({ id: row.id, template: row.template, outcome: await this.attempt(row, now) });
     }
     return out;
   }
@@ -179,21 +204,28 @@ export class NoticeGate {
     return r.rows[0];
   }
 
-  /** One claimed notice. Whatever throws leaves it queued, due after the wait its claim wrote; the error is not kept, since it can carry an address. */
-  private async attempt(row: Row, now: Date, again = false): Promise<Released['outcome']> {
+  /**
+   * One claimed notice: `sending` is the account as `send` reads it, and without it this is a release, which asks again. Whatever throws leaves it queued, due
+   * after the wait its claim wrote; the error is not kept, since it can carry an address.
+   */
+  private async attempt(row: Row, now: Date, sending?: AccountRead): Promise<Released['outcome']> {
     try {
       if (row.attempts > MAX_TRIES || now.getTime() >= new Date(row.give_up_at).getTime()) return await this.settle(row, 'dropped', now);
-      if (again) {
-        const verdict = await this.judge(row.party_id, row, now);
+      const account = sending ?? this.account(row.party_id);
+      let to: Address[] | undefined;
+      if (!sending) {
+        const verdict = await this.judge(row.party_id, row, now, account);
         if (verdict.action === 'suppress') return await this.settle(row, 'dropped', now);
-        // A member with no address is dropped before any move, so an erased member's notice ends at its first release.
-        if (verdict.action === 'wait' && (await this.addresses(row.party_id, row.channel)).length > 0) {
+        // Before any move, so a notice for a closed or erased member, or for a number on the list, ends at its first release.
+        to = await this.addresses(row.party_id, row.channel, account, row.template);
+        if (to.length === 0) return await this.settle(row, 'dropped', now);
+        if (verdict.action === 'wait') {
           const moved = await this.d.db.query(`update notify.queued_notice set release_at = $3, attempts = attempts - 1 where id = $1 and state = 'queued' and attempts = $2`, [row.id, row.attempts, verdict.releaseAt]);
           return moved.rowCount > 0 ? 'moved' : await this.stands(row);
         }
       }
       const notice = { ...row, ...(row.amount_minor !== null && row.currency !== null ? { amount: money(BigInt(row.amount_minor), row.currency) } : {}) };
-      const result = await this.deliver(row.party_id, notice, row.idempotency_key, row.attempts);
+      const result = await this.deliver(row.party_id, notice, row.idempotency_key, row.attempts, account, to);
       if (result !== 'transient') return await this.settle(row, result, now);
       return row.attempts >= MAX_TRIES ? await this.settle(row, 'dropped', now) : 'failed';
     } catch {
@@ -226,29 +258,40 @@ export class NoticeGate {
     return row.state === 'queued' ? { action: 'queued', releaseAt: new Date(row.release_at).toISOString() } : { action: row.state };
   }
 
-  private async judge(partyId: string, n: Pick<GateNotice, 'channel' | 'category'>, now: Date) {
-    return judgeNotice(n.channel, n.category, now, (await this.preferences.get(partyId)) ?? DEFAULT_PREFERENCES);
+  /** The member's account, read at most once: when it is first asked for. */
+  private account(partyId: string): AccountRead {
+    let read: ReturnType<AccountRead> | undefined;
+    return () => (read ??= this.d.identity.findUser(partyId));
+  }
+
+  private async judge(partyId: string, n: Pick<GateNotice, 'channel' | 'category'>, now: Date, account: AccountRead) {
+    return judgeNotice(n.channel, n.category, now, await this.preferences.get(partyId, account));
   }
 
   /**
    * Where a member is reached now: every device with a token, each with its id for the key, or the phone. No e-mail address is kept for a member.
-   * A closed member who is not erased still gets a text: a refund after the closure is such a case.
+   * `send` asks no more than that: a closed member who is not erased still gets a text by day, and a refund after the closure is such a case. A stored text
+   * that is released (`released`, its template) goes nowhere when the account is closed or the number is on the list its sender asks.
    */
-  private async addresses(partyId: string, channel: Channel): Promise<{ to: string; suffix: string }[]> {
+  private async addresses(partyId: string, channel: Channel, account: AccountRead, released?: string): Promise<Address[]> {
     if (channel === 'push') return (await this.d.identity.listDevices(partyId)).flatMap((d) => (d.pushToken ? [{ to: d.pushToken, suffix: `:${d.deviceId}` }] : []));
-    const phone = channel === 'email' ? undefined : (await this.d.identity.findUser(partyId))?.phone;
-    return phone ? [{ to: phone, suffix: '' }] : [];
+    const user = channel === 'email' ? undefined : await account();
+    if (!user?.phone) return [];
+    if (released !== undefined && (user.status === 'closed' || (ASKS_OPT_OUT.has(released) && (await this.d.optOuts.isOptedOut(user.phone))))) return [];
+    return [{ to: user.phone, suffix: '' }];
   }
 
-  /** Asks the provider for each address: `sent` when one took it, `dropped` when there is none or each refused for good. */
-  private async deliver(partyId: string, n: GateNotice, key: string, tries: number): Promise<'sent' | 'dropped' | 'transient'> {
-    const addresses = await this.addresses(partyId, n.channel);
+  /**
+   * Asks the provider for every address at the same time, so several devices take one time limit of the provider: `sent` when one took it, `dropped` when
+   * there is none or each refused for good.
+   */
+  private async deliver(partyId: string, n: GateNotice, key: string, tries: number, account: AccountRead, to?: Address[]): Promise<'sent' | 'dropped' | 'transient'> {
+    const addresses = to ?? (await this.addresses(partyId, n.channel, account));
     if (addresses.length === 0) return 'dropped';
     const locale = await memberLanguage(this.d.db, partyId);
     const message = { channel: n.channel, template: n.template, locale, category: n.category };
     const data = { ...n.data, ...(n.amount ? { amount: noticeAmount(n.amount, locale) } : {}) };
-    const results: ('sent' | 'dropped' | 'transient')[] = [];
-    for (const a of addresses) results.push(await this.ask({ ...message, to: a.to, data }, `${key}${a.suffix}`, tries));
+    const results = await Promise.all(addresses.map((a) => this.ask({ ...message, to: a.to, data }, `${key}${a.suffix}`, tries)));
     return results.includes('sent') ? 'sent' : results.includes('transient') ? 'transient' : 'dropped';
   }
 

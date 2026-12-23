@@ -623,12 +623,15 @@ paths:
       summary: The member's notification preferences
       description: >-
         REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency
-        message and a sign-in code are sent whatever is chosen here. `quietHours` is the member's local time in
-        `timeZone`: quiet hours hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at
-        any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of
-        their latest agreement, else `en`. Today only the per diem notices and the notices of money added to the wallet
-        read `optOut`, `timeZone` and `quietHours`; other messages are sent without reading them. A notice
-        that follows the member's language is sent in `effectiveLanguage`, and any other notice in English; a help case is
+        message and a sign-in code are sent whatever is chosen here. `timeZone` is the zone in force: a member who chose none
+        has the zone of their phone's country. `quietHours` is the member's local time in `timeZone`: quiet hours hold back
+        text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of
+        their latest agreement, else `en`. Apart from security alerts, emergency messages and sign-in codes, every notice to
+        the member reads `optOut`, `timeZone` and `quietHours`: payments and payment requests between members, an invited
+        person who joined, payouts, money added to the wallet, per diem, an assistant's proposals, eSIM plans, and the
+        membership payments of the person who makes them. An invitation goes to the contact it names and reads none of these
+        choices. A notice to the member is sent in `effectiveLanguage`, or in English when that cannot be read; a sign-in
+        code is sent in the language its request names, and an invitation in one chosen from the contact. A help case is
         opened in `effectiveLanguage`.
       security: [{ bearer: [] }]
       responses:
@@ -644,7 +647,8 @@ paths:
       description: >-
         REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice.
         `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency
-        messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset.
+        messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset;
+        a member who chose none has the zone of their phone's country, and the answer names it.
         `quietHours` hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour.
         Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An
         empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
@@ -884,7 +888,7 @@ paths:
       description: >-
         REQ-AGT-010 (T-1015, ADR-009). The member's bearer, behind `mcp.enabled`. The first member to open a pending request
         claims it; anyone else gets NOT_FOUND. A decided or expired request answers IDEMPOTENCY_CONFLICT. The client's name
-        and home page come from its own metadata document: shown as text.
+        and home page come from its own metadata document: shown as text. `client.host` is where that document was read.
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "200":
@@ -2566,7 +2570,7 @@ paths:
     post:
       operationId: setCardStatus
       summary: Freeze, unfreeze or close (lost or stolen) a card
-      description: REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder may freeze and unfreeze the member's card; the answer to the funder carries an empty `tokens` and no `shipping`. Idempotent.
+      description: REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -2583,10 +2587,13 @@ paths:
                 reason: { type: string, enum: [lost, stolen, damaged, other], description: For closed }
       responses:
         "200":
-          description: The card after the change
+          description: The card after the change; Card for the owner, FunderCard for the funder
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Card" }
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Card"
+                  - $ref: "#/components/schemas/FunderCard"
         default: { $ref: "#/components/responses/Problem" }
   /cards/{id}/details-token:
     post:
@@ -2627,7 +2634,7 @@ paths:
       summary: The funder's read of a paid-for member's card, for the controls screen
       description: >-
         REQ-CRD-005 (T-1973). The funder of the owner's membership only, while it is active, past_due or paused. Anyone else,
-        the owner (who reads getCard) and a former funder included, answers 404 NOT_FOUND alike. No card type, limits, agent
+        the owner (who reads getCard, a member who funds themselves included) and a former funder included, answers 404 NOT_FOUND alike. No card type, limits, agent
         setting, wallet token, shipping, spend or balance.
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
@@ -2640,7 +2647,11 @@ paths:
     patch:
       operationId: updateCardControls
       summary: Change card controls; funder-set controls are locked for members
-      description: REQ-CRD-004/005. Idempotent. The answer to the funder carries an empty `tokens`.
+      description: >-
+        REQ-CRD-004/005. Idempotent. The owner of the card, or the funder of the owner's membership while it is active,
+        past_due or paused (404 otherwise); a member who funds themselves is the owner. The owner is answered Card, the funder
+        FunderCard. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and
+        then carries no `shipping`.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -2651,10 +2662,13 @@ paths:
             schema: { $ref: "#/components/schemas/CardControlsPatch" }
       responses:
         "200":
-          description: Card
+          description: The card after the change; Card for the owner, FunderCard for the funder
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Card" }
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/Card"
+                  - $ref: "#/components/schemas/FunderCard"
         default: { $ref: "#/components/responses/Problem" }
   /per-diem:
     get:
@@ -4088,6 +4102,28 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AllowanceSchedule" }
+        default: { $ref: "#/components/responses/Problem" }
+  /institutions/{id}/allowance-schedules/{scheduleId}/stop:
+    post:
+      operationId: stopAllowanceSchedule
+      summary: Stop an allowance schedule; it starts no run again
+      description: >-
+        REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a
+        schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments,
+        and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs;
+        its runs and payments stay in the history, and a run that waits for its second approver is refused from then on.
+        While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`.
+        Behind `institutions.money`.
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: scheduleId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Stopped, now or before
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AllowanceScheduleStopped" }
+        "409": { $ref: "#/components/responses/AllowanceStopRefused" }
         default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/allowance-runs:
     get:
@@ -5839,6 +5875,42 @@ paths:
               schema: { $ref: "#/components/schemas/InstitutionStaffMember" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/institutions/{id}/staff/{partyId}/sso-unlink:
+    post:
+      operationId: unlinkAdminInstitutionStaffSso
+      tags: [admin]
+      summary: End a staff member's single sign-on link and all their sessions
+      description: >-
+        REQ-AUTH-008, REQ-ADM-004 (T-1816). Admin staff only; audited. Ends the member's live link to the institution's
+        identity provider, then every session they have, on every device. Their staff role is unchanged and they can still
+        sign in with their passkey; removing them is removeAdminInstitutionStaff. Safe to repeat: when the link was ended
+        before, the sessions are ended again and `unlinked` is false, and a repeat that ends sessions is audited too, with
+        its own reason. A member who never had a link at this institution answers 404. It works whether `auth.orgSso` is on or off.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/Id" }
+        - name: partyId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The link is ended, now or before, and the sessions with it
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffSsoUnlinked" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/staff-grants/{id}/approve:
     post:
       operationId: approveAdminStaffGrant
@@ -6854,6 +6926,16 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    AllowanceStopRefused:
+      description: IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Problem"
+              - type: object
+                properties:
+                  reason: { type: string, enum: [run_in_progress] }
     StaffInviteRefused:
       description: >-
         IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by
@@ -7267,6 +7349,13 @@ components:
         active: { type: boolean }
         createdAt: { type: string, format: date-time }
         phoneMasked: { type: string, description: The last four digits of their phone }
+        ssoLinked: { type: boolean, description: Whether they have a live single sign-on link at this institution. In the staff list only }
+    StaffSsoUnlinked:
+      type: object
+      required: [unlinked, sessionsRevoked]
+      properties:
+        unlinked: { type: boolean, description: "true: this call ended the link; false: it was ended before" }
+        sessionsRevoked: { type: integer, minimum: 0, description: The sessions this call ended }
     StaffAssignment:
       type: object
       properties:
@@ -8845,11 +8934,12 @@ components:
         client:
           type: object
           description: From the client's own metadata document; shown as text, never followed without the member's tap.
-          required: [id, name]
+          required: [id, name, host]
           properties:
             id: { type: string, format: uri }
             name: { type: string }
             uri: { type: string, format: uri }
+            host: { type: string, description: "The host of the client id, where the metadata document was read" }
         scopes:
           type: array
           items:
@@ -9244,7 +9334,7 @@ components:
               deviceId: { type: string }
         shipping:
           type: object
-          description: Physical cards only; read from the processor, never stored here
+          description: Physical cards only; read from the processor, never stored here. Absent from a change's answer when the processor could not be read after the change.
           required: [pinSet]
           properties:
             trackingUrl: { type: string, format: uri }
@@ -9388,6 +9478,12 @@ components:
             kind: { type: string, enum: [all, listed], description: "all: every active member of the institution; listed: the members the schedule names" }
             memberCount: { type: integer, minimum: 0, description: Active members a run would pay today }
         nextDate: { type: string, format: date }
+    AllowanceScheduleStopped:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [stopped] }
     AllowanceScheduleRequest:
       type: object
       required: [name, amount, cadence, cohort]
@@ -9639,6 +9735,7 @@ components:
         id: { type: string, format: uuid }
         clientName: { type: string }
         clientId: { type: string, format: uri }
+        clientHost: { type: string, description: "The host of the client id, where the assistant's metadata document was read" }
         scopes: { type: array, items: { type: string } }
         createdAt: { type: string, format: date-time }
         lastUsedAt: { type: string, format: date-time }
@@ -9682,6 +9779,7 @@ components:
           properties:
             grantId: { type: string, format: uuid }
             clientId: { type: string, description: The assistant client's registered id }
+            host: { type: string, description: "The host of the client id, where the assistant's metadata document was read" }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         decidedAt: { type: string, format: date-time }

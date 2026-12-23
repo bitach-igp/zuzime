@@ -6,7 +6,7 @@ import { Banner, Button, Screen, Skeleton, TextField, Toggle } from '../../src/c
 import { t, useLocale } from '../../src/i18n.ts';
 import { CONSENT_HREF } from '../../src/consent.ts';
 import { useStore } from '../../src/model.ts';
-import { href, useRouter } from '../../src/navigation.ts';
+import { finish, href, useRouter } from '../../src/navigation.ts';
 import { useFlowEnd } from '../../src/flow-end.ts';
 import { holdsPhysical, type AddressForm, type CardModel } from './card.model.ts';
 import { useCardModel } from './index.tsx';
@@ -38,7 +38,7 @@ export function PhysicalCardView({ model }: { model: CardModel }) {
   const earlier = s.earlier ? <Banner tone="info" body={t('card.physical.earlier', locale)} testID="physical-earlier" /> : null;
   if (s.mode === 'loading' || s.mode === 'error' || done || !s.physicalOn || held) {
     return (
-      <Screen writing={s.busy && s.orderKey !== undefined} title={t('card.physical.title', locale)} testID="screen-card-physical" footer={<Button label={t('common.back', locale)} variant="secondary" onPress={done ? leave : () => router.replace('/card')} testID="physical-back" />}>
+      <Screen writing={s.busy && s.orderKey !== undefined} title={t('card.physical.title', locale)} testID="screen-card-physical" footer={<Button label={t('common.back', locale)} variant="secondary" onPress={done ? leave : () => finish(router, '/card')} testID="physical-back" />}>
         {s.mode === 'loading' ? null : earlier}
         {s.mode === 'loading' ? (
           <Skeleton />
