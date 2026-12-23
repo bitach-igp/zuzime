@@ -1,0 +1,56 @@
+// @vitest-environment jsdom
+// T-1951 (TST-UX-001, REQ-AGT-010): the consent screen in the app's look. A kept scope is spoken as selected, every scope is written
+// in full, and the assistant's own words are its own run of text without direction controls.
+import { afterEach, describe, expect, it } from 'vitest';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import type { AgentApi } from '../../src/api.ts';
+import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
+import { ConnectView } from './[id].tsx';
+import { createConnectModel } from './connect.model.ts';
+
+afterEach(cleanup);
+
+async function mount(locale: Locale, client = { name: 'Helper', uri: 'https://helper.test/a' }) {
+  const calls: unknown[] = [];
+  const agent = {
+    consent: async () => ({ client, scopes: [{ scope: 'balances:read', tier: 'T0' }, { scope: 'card:freeze', tier: 'T1' }, { scope: 'p2p:propose', tier: 'T2' }] }),
+    approveConsent: async (_id: string, kept: string[]) => (calls.push(kept), { redirect: 'x' }),
+    denyConsent: async () => (calls.push('no'), { redirect: 'x' }),
+  } as unknown as AgentApi;
+  render(
+    <LocaleProvider value={locale}>
+      <ConnectView model={createConnectModel({ agent, id: 'r', open: () => undefined })} />
+    </LocaleProvider>,
+  );
+  await act(async () => undefined);
+  return calls;
+}
+const pressed = () => ['balances:read', 'card:freeze', 'p2p:propose'].map((s) => screen.getByTestId(`connect-scope-${s}`).getAttribute('aria-pressed'));
+
+describe.each(['en', 'he'] as const)('the consent screen (T-1951) (%s)', (locale) => {
+  const copy = COPY[locale];
+
+  it('speaks a kept scope as selected, with no written mark, and sends what is kept', async () => {
+    const calls = await mount(locale);
+    expect(pressed()).toEqual(['true', 'true', 'false']);
+    fireEvent.click(screen.getByTestId('connect-scope-card:freeze'));
+    expect(pressed()).toEqual(['true', 'false', 'false']);
+    expect(document.body.textContent).not.toContain('✓');
+    expect(screen.getByTestId('connect-scope-card:freeze').getAttribute('aria-label')).toBe(copy['connect.scope.cardFreeze']);
+    await act(async () => void fireEvent.click(screen.getByTestId('connect-approve')));
+    expect(calls).toEqual([['balances:read']]);
+  });
+
+  it('writes each tier\'s title over its rows, and every scope in full', async () => {
+    await mount(locale);
+    expect(screen.getAllByRole('heading').map((h) => h.textContent)).toEqual([copy['connect.title'], copy['connect.tier.read'], copy['connect.tier.act'], copy['connect.tier.propose']]);
+    expect(screen.getByTestId('connect-tier-T2').textContent).toContain(copy['connect.proposeHelper']);
+    for (const s of ['balancesRead', 'cardFreeze', 'p2pPropose'] as const) expect(document.body.textContent).toContain(copy[`connect.scope.${s}`]);
+  });
+
+  it('writes the assistant\'s name and address as their own runs, without direction controls; the address left to right', async () => {
+    await mount(locale, { name: 'Bank\n\u202Elmth.\u2069', uri: 'https://x.test/\u202Egnp' });
+    expect(screen.getByTestId('connect-who').textContent).toContain(copy['connect.asks'].replace('{name}', '\u2068Bank lmth.\u2069'));
+    expect(screen.getByTestId('connect-uri').textContent).toBe('\u2066https://x.test/gnp\u2069');
+  });
+});

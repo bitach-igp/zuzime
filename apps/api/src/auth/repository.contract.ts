@@ -207,6 +207,86 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect(await repo.findPasskey(key(2).credentialId)).toBeUndefined();
     });
 
+    describe('removePasskey (T-1744, TST-AUTH-006)', () => {
+      /** Passkeys of one member, each named by its last 6 characters. */
+      const seedKeys = async (repo: IdentityRepository, ...ends: string[]) => {
+        const partyId = randomUUID();
+        const keys = ends.map((end, i) => ({ credentialId: `${randomUUID()}-${end}`, partyId, publicKey: `pk-${i}`, counter: 0, deviceId: `dev-${i}`, deviceName: `Phone ${i}`, createdAt: at(i) }));
+        for (const k of keys) await repo.addPasskey(k);
+        return { partyId, keys };
+      };
+
+      it('removes the one named, answers it, and leaves the rest and every other member as they were', async () => {
+        const repo = await make();
+        const mine = await seedKeys(repo, 'aaaaa1', 'aaaaa2', 'aaaaa3');
+        const other = await seedKeys(repo, 'aaaaa2', 'bbbbb2');
+        expect(await repo.removePasskey(mine.partyId, 'aaaaa2')).toEqual({ outcome: 'removed', passkey: mine.keys[1] });
+        expect(await repo.listPasskeys(mine.partyId)).toEqual([mine.keys[0], mine.keys[2]]);
+        expect(await repo.findPasskey(mine.keys[1]!.credentialId)).toBeUndefined();
+        expect(await repo.updatePasskeyCounter(mine.keys[1]!.credentialId, 1, at(9))).toBe(false);
+        expect(await repo.listPasskeys(other.partyId)).toEqual(other.keys);
+      });
+
+      it("finds nothing for an unknown, a removed or another member's hint, a full id or part of a hint, and removes nothing", async () => {
+        const repo = await make();
+        const mine = await seedKeys(repo, 'ccccc1', 'ccccc2', 'ccccc3');
+        await seedKeys(repo, 'ddddd1', 'ddddd2');
+        await repo.removePasskey(mine.partyId, 'ccccc3');
+        for (const hint of ['zzzzzz', 'ccccc3', 'ddddd1', mine.keys[0]!.credentialId, 'cccc1', '']) expect(await repo.removePasskey(mine.partyId, hint), hint).toEqual({ outcome: 'not_found' });
+        expect(await repo.removePasskey(randomUUID(), 'ccccc1')).toEqual({ outcome: 'not_found' });
+        expect(await repo.listPasskeys(mine.partyId)).toEqual([mine.keys[0], mine.keys[1]]);
+      });
+
+      it('refuses the last one, and a hint that two share', async () => {
+        const repo = await make();
+        const one = await seedKeys(repo, 'eeeee1');
+        expect(await repo.removePasskey(one.partyId, 'eeeee1')).toEqual({ outcome: 'last' });
+        const twins = await seedKeys(repo, 'fffff1', 'fffff1', 'fffff2');
+        expect(await repo.removePasskey(twins.partyId, 'fffff1')).toEqual({ outcome: 'ambiguous' });
+        expect(await repo.listPasskeys(one.partyId)).toEqual(one.keys);
+        expect(await repo.listPasskeys(twins.partyId)).toEqual(twins.keys);
+      });
+
+      it('two concurrent removals of two passkeys leave one', async () => {
+        const repo = await make();
+        const m = await seedKeys(repo, 'ggggg1', 'ggggg2');
+        const outs = await Promise.all([repo.removePasskey(m.partyId, 'ggggg1'), repo.removePasskey(m.partyId, 'ggggg2')]);
+        expect(outs.map((o) => o.outcome).sort()).toEqual(['last', 'removed']);
+        expect(await repo.listPasskeys(m.partyId)).toHaveLength(1);
+      });
+
+      it('is undone with the transaction it ran in', async () => {
+        const repo = await make();
+        const m = await seedKeys(repo, 'hhhhh1', 'hhhhh2');
+        const failure = new Error('later in the transaction');
+        await expect(
+          repo.withTransaction(async (tx) => {
+            expect((await tx.removePasskey(m.partyId, 'hhhhh1')).outcome).toBe('removed');
+            throw failure;
+          }),
+        ).rejects.toBe(failure);
+        expect((await repo.listPasskeys(m.partyId)).map((p) => p.credentialId).sort()).toEqual(m.keys.map((k) => k.credentialId).sort());
+      });
+    });
+
+    it("deleteOtherStepUps ends the member's step-ups but one session's, and nobody else's (T-1744, TST-AUTH-006)", async () => {
+      const repo = await make();
+      const [partyId, stranger] = [randomUUID(), randomUUID()];
+      const stepUpOf = async (owner: string, revoked = false) => {
+        const sessionId = randomUUID();
+        await repo.createSession({ sessionId, partyId: owner, deviceId: 'dev', roles: ['member'], currentRefreshHash: randomUUID(), rotatedHashes: [], createdAt: T0, refreshExpiresAt: at(60), ...(revoked ? { revokedAt: at(1), revokedReason: 'signed_out' } : {}) });
+        const r = { sessionId, tokenHash: `hash-${sessionId}`, expiresAt: at(5) };
+        await repo.putStepUp(r, T0);
+        return r;
+      };
+      const [mine, other, ended, theirs] = [await stepUpOf(partyId), await stepUpOf(partyId), await stepUpOf(partyId, true), await stepUpOf(stranger)];
+      const found = async () => Promise.all([mine, other, ended, theirs].map((r) => repo.findStepUp(r.sessionId)));
+      await expect(repo.withTransaction(async (tx) => (await tx.deleteOtherStepUps(partyId, mine.sessionId, at(5)), Promise.reject(new Error('undone'))))).rejects.toThrow('undone');
+      expect(await found()).toEqual([mine, other, ended, theirs]);
+      await repo.deleteOtherStepUps(partyId, mine.sessionId, at(5));
+      expect(await found()).toEqual([mine, undefined, undefined, theirs]);
+    });
+
     // T-1230: the counter write is a compare-and-set, so a cloned authenticator's second assertion loses.
     describe('updatePasskeyCounter compare-and-set (T-1230)', () => {
       const seedKey = async (repo: IdentityRepository, counter: number) => {
