@@ -26,13 +26,13 @@ const ORDINARY_BACK = [
   // Switches, buttons in place and lists.
   'card/index', 'card/controls', 'funder/controls', 'funder/billing', 'funder/family', 'per-diem/index', 'settings/assistants/index',
   'settings/funding-links', 'settings/sign-in-methods', 'settings/qualification', 'settings/referral', 'settings/profile', 'help/cases', 'funder/plans',
-  // Signing in and what is owed before the app: the guard moves the member on.
-  '(auth)/sign-in', '(auth)/consent', '(auth)/profile',
+  // Signing in, what is owed before the app and signing out (T-1743): the guard moves the member on.
+  '(auth)/sign-in', '(auth)/consent', '(auth)/profile', '(tabs)/home',
 ];
 
 /** No writing button of its own: it reaches a write only through a module it shares with a screen above. */
 const SHARED_MODULE_ONLY = [
-  '(tabs)/home', 'club/esim/usage', 'funder/member', 'help/index', 'intent', 'pay/qr', 'pay/who', 'payout/index', 'settings/legal',
+  'club/esim/usage', 'funder/member', 'help/index', 'intent', 'pay/qr', 'pay/who', 'payout/index', 'settings/legal',
   'wallet/index', 'wallet/transaction',
 ];
 

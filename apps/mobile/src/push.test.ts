@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withPush, type PushRegistrar, type PushSource } from './push.ts';
+import { createSessionRefresher } from './session-refresh.ts';
 import { memorySession, type TokenPair } from './session.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -208,6 +209,64 @@ describe('removed on sign-out (T-1255 b)', () => {
     finish();
     await flush();
     expect(order).toEqual(['registered', 'removed']);
+  });
+});
+
+describe("the member's own sign-out (T-1743, REQ-AUTH-007)", () => {
+  it('clears at once and answers when the registration in flight has settled', async () => {
+    let finish!: () => void;
+    const { registrar } = fakeRegistrar({ register: () => new Promise<void>((resolve) => void (finish = resolve)) });
+    const session = withPush(memorySession('install-1'), registrar, fakePush().push);
+    session.signIn(tokens(1));
+    await flush();
+    const settled = vi.fn();
+    void session.leave().then(settled);
+    expect(session.accessToken()).toBeUndefined();
+    await flush();
+    expect(settled).not.toHaveBeenCalled();
+    finish();
+    await flush();
+    expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers with nothing in flight, and after a registration that failed', async () => {
+    const quiet = withPush(memorySession('install-1'), fakeRegistrar().registrar, fakePush(async () => undefined).push);
+    quiet.signIn(tokens(1));
+    await expect(quiet.leave()).resolves.toBeUndefined();
+    const failed = withPush(memorySession('install-1'), fakeRegistrar({ register: () => Promise.reject(new Error('offline')) }).registrar, fakePush().push);
+    failed.signIn(tokens(1));
+    await flush();
+    await expect(failed.leave()).resolves.toBeUndefined();
+  });
+
+  it('sends no separate removal; a session that ends another way (a refused refresh) still does', async () => {
+    const { registrar, calls } = fakeRegistrar();
+    const session = withPush(memorySession('install-1'), registrar, fakePush().push);
+    session.signIn(tokens(1));
+    await flush();
+    await session.leave();
+    await flush();
+    expect(calls.map((c) => c.method)).toEqual(['register']);
+    session.signIn(tokens(2));
+    await flush();
+    const refresher = createSessionRefresher({ session, now: () => new Date('2026-12-08T10:00:00.000Z'), refresh: () => Promise.reject(Object.assign(new Error('refused'), { status: 401 })) });
+    await refresher.accessToken();
+    await flush();
+    expect(session.current()).toBeUndefined();
+    expect(calls.map((c) => c.method)).toEqual(['register', 'register', 'remove']);
+    expect(calls.at(-1)!.arg).toBe('ACCESS-SECRET-2');
+  });
+
+  it('a push token that arrives after it is not registered', async () => {
+    const { registrar, calls } = fakeRegistrar();
+    let arrive!: (t: string) => void;
+    const session = withPush(memorySession('install-1'), registrar, fakePush(() => new Promise<string>((resolve) => void (arrive = resolve))).push);
+    session.signIn(tokens(1));
+    await flush();
+    await session.leave();
+    arrive(PUSH_TOKEN);
+    await flush();
+    expect(calls).toEqual([]);
   });
 });
 

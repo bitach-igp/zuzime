@@ -6,6 +6,7 @@
 // - Only a sign-in from signed out registers. A sign-in while signed in is the refresh rotating the pair (T-1251): nothing new.
 // - `signOut` clears the session first, so the member is signed out even offline, then asks the registrar to remove the token with the
 //   access token captured before the clear (the client has none after it). Nothing is removed when nothing was registered.
+// - `leave` is the member's own sign-out (T-1743): it clears the same way and sends no removal, because the server's sign-out clears the token.
 // - A change of the device's push token (`PushSource.onTokenChange`) re-registers while signed in and is ignored otherwise.
 //
 // No push token is passed to `console`, an error message or a route: every failure is swallowed into "no push", never rethrown.
@@ -27,6 +28,12 @@ export interface PushSource {
   onTokenChange(listener: () => void): () => void;
 }
 
+/** The session of a phone, whose push token follows it. */
+export interface PushSession extends Session {
+  /** Clears the session at once, as `signOut` does, and sends no removal. Resolves when the registration in flight, if any, has settled; never rejects. */
+  leave(): Promise<void>;
+}
+
 /** Runs `work`, whatever it does: a rejection or a throw is no result. */
 async function attempt<T>(work: () => Promise<T> | T): Promise<T | undefined> {
   try {
@@ -36,7 +43,7 @@ async function attempt<T>(work: () => Promise<T> | T): Promise<T | undefined> {
   }
 }
 
-export function withPush(session: Session, registrar: PushRegistrar, push: PushSource): Session {
+export function withPush(session: Session, registrar: PushRegistrar, push: PushSource): PushSession {
   /** The registration in flight or done for the current sign-in; absent until the registrar has been called. */
   let registration: Promise<unknown> | undefined;
   /** Changes on a sign-out and on a sign-in from signed out, never on a refresh rotating the pair (which bumps `session.generation()`). */
@@ -56,6 +63,15 @@ export function withPush(session: Session, registrar: PushRegistrar, push: PushS
     if (session.current() !== undefined) void start();
   });
 
+  /** Signs out first and synchronously; answers the registration that was in flight or done. */
+  const clear = (): Promise<unknown> | undefined => {
+    const pending = registration;
+    registration = undefined;
+    epoch += 1;
+    session.signOut();
+    return pending;
+  };
+
   return {
     ...session,
     signIn(tokens: TokenPair) {
@@ -68,13 +84,11 @@ export function withPush(session: Session, registrar: PushRegistrar, push: PushS
     },
     signOut() {
       const access = session.accessToken();
-      const pending = registration;
-      registration = undefined;
-      epoch += 1;
-      session.signOut();
+      const pending = clear();
       if (access === undefined || pending === undefined) return;
       // After the registration has settled, so a removal never overtakes the registration it undoes.
       void pending.then(() => attempt(() => registrar.remove(access)));
     },
+    leave: () => Promise.resolve(clear()).then(() => undefined),
   };
 }

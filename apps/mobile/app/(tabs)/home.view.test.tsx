@@ -9,6 +9,7 @@ import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { ApiProvider, type Api } from '../../src/api.ts';
 import { SeenStoreProvider } from '../../src/seen-store.ts';
 import { memorySession, SessionProvider } from '../../src/session.ts';
+import { SignOutProvider } from '../../src/sign-out.ts';
 import { createHomeModel } from './home.model.ts';
 import HomeScreen, { HomeView } from './home.tsx';
 
@@ -343,4 +344,57 @@ describe('Home qualification row (T-1756)', () => {
     await act(async () => undefined);
     expect(screen.getByTestId('home-qualification')).toBeTruthy();
   });
+});
+
+describe('Home sign-out row (T-1743, REQ-AUTH-007)', () => {
+  async function home(locale: Locale) {
+    const router = memoryRouter('/(tabs)/home');
+    const session = memorySession('install-1');
+    session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: 'party-1' }))}.s`, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
+    const api = { wallet, kyc, cards, club: { getCapabilities: off } } as unknown as Api;
+    render(
+      <RouterProvider value={router}>
+        <LocaleProvider value={locale}>
+          <ApiProvider value={api}>
+            <SessionProvider value={session}>
+              <SignOutProvider value={() => session.signOut()}>
+                <SeenStoreProvider value={{ getItem: () => '1', setItem: () => undefined }}>
+                  <HomeScreen />
+                </SeenStoreProvider>
+              </SignOutProvider>
+            </SessionProvider>
+          </ApiProvider>
+        </LocaleProvider>
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    return { router, session };
+  }
+  const press = (id: string) => fireEvent.click(screen.getByTestId(id));
+
+  for (const locale of ['en', 'he'] as const) {
+    it(`${locale}: directly above Close account, which stays last; the first tap asks in place and cancel keeps the session`, async () => {
+      const { router, session } = await home(locale);
+      expect(rows().slice(-2)).toEqual(['home-sign-out', 'home-close']);
+      expect(screen.getByTestId('home-sign-out').textContent).toContain(COPY[locale]['signOut.entry']);
+      press('home-sign-out');
+      expect(screen.getByTestId('home-sign-out-ask').textContent).toContain(COPY[locale]['signOut.ask']);
+      expect(rows().at(-1)).toBe('home-close');
+      expect(session.current()).toBeDefined();
+      press('home-sign-out-cancel');
+      expect(screen.queryByTestId('home-sign-out-ask')).toBeNull();
+      expect(rows().slice(-2)).toEqual(['home-sign-out', 'home-close']);
+      expect(session.current()).toBeDefined();
+      expect(router.history).toEqual(['/(tabs)/home']);
+    });
+
+    it(`${locale}: confirm signs out and lands on sign-in`, async () => {
+      const { router, session } = await home(locale);
+      press('home-sign-out');
+      expect(screen.getByTestId('home-sign-out-confirm').textContent).toContain(COPY[locale]['signOut.entry']);
+      press('home-sign-out-confirm');
+      expect(session.current()).toBeUndefined();
+      expect(router.current()).toBe('/(auth)/sign-in');
+    });
+  }
 });

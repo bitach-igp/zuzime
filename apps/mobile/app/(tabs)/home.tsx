@@ -13,6 +13,7 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useSeenStore } from '../../src/seen-store.ts';
 import { useSession } from '../../src/session.ts';
+import { useSignOut } from '../../src/sign-out.ts';
 import { createIntentGate, createProfileGate } from '../intent.model.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { useRouter } from '../../src/navigation.ts';
@@ -29,7 +30,8 @@ export function useHomeModel(): HomeModel {
   const session = useSession();
   const account = partyIdOf(session.accessToken());
   const seen = useSeenStore();
-  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, qualification: api.qualification, signInMethods: api.signInMethods, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
+  const signOut = useSignOut();
+  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, qualification: api.qualification, signInMethods: api.signInMethods, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale, signOut }), [api, router, now, locale, account, seen, signOut]);
 }
 
 export default function HomeScreen() {
@@ -136,6 +138,15 @@ export function HomeView({ model }: { model: HomeModel }) {
         {s.fundingLinksAvailable ? <ListRow title={t('fundingLinks.title', locale)} onPress={model.goFundingLinks} testID="home-funding-links" /> : null}
         {s.referralAvailable ? <ListRow title={t('referral.entry', locale)} subtitle={t('referral.entry.hint', locale)} onPress={model.goReferral} testID="home-referral" /> : null}
         <ListRow title={t('legal.entry', locale)} subtitle={t('legal.entry.hint', locale)} onPress={() => router.push(LEGAL_SETTINGS_HREF)} testID="home-legal" />
+        {s.askingSignOut ? (
+          <Card testID="home-sign-out-ask">
+            <Txt>{t('signOut.ask', locale)}</Txt>
+            <Button label={t('signOut.entry', locale)} onPress={model.confirmSignOut} testID="home-sign-out-confirm" />
+            <Button label={t('common.cancel', locale)} variant="secondary" onPress={model.cancelSignOut} testID="home-sign-out-cancel" />
+          </Card>
+        ) : (
+          <ListRow title={t('signOut.entry', locale)} onPress={model.askSignOut} testID="home-sign-out" />
+        )}
         <ListRow title={t('close.entry', locale)} subtitle={t('close.entry.hint', locale)} onPress={model.goClose} last testID="home-close" />
       </Card>
       {/* Funder mode (decision 1): any signed-in adult may pay for someone's membership (T-0308). */}
