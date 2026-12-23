@@ -173,8 +173,8 @@ export async function runSend(a: SendActivities, input: SendInput, workflowId: s
     }
     // Held, or a hold whose return to the sender was recorded: the recipient has nothing to be told.
     if (done.transfer.state !== 'settled') return { workflowId, transfer: done.transfer, replayed, notified: false, held: done.held };
-    // The money has moved: nothing from here on may turn the answer into an error. A failed notification is not re-driven (T-1431, O2).
-    // Only the run that settled the transfer gets here, so the recipient is told at most once.
+    // The money has moved: nothing from here on may turn the answer into an error. This body does not ask again for a notice that failed (T-1431, O2).
+    // Only the run that settled the transfer gets here, so the gate is asked once; it retries a text it queued under the same key.
     const notified = await a.notify(done.transfer, workflowId, now).catch(() => noticeNotSent(RECEIVED_TEMPLATE));
     return { workflowId, transfer: done.transfer, replayed, notified, held: false };
   }

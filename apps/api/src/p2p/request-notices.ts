@@ -4,10 +4,10 @@
 // Each goes out after the change it tells of is committed and outside any transaction, and nothing here throws: a text that fails is one
 // line with the event and the request id, and is not asked for again once its marker is taken. As with `money.p2p_received` it goes through `NoticeGate` (T-1853):
 // a member who turned money messages off gets none, and in quiet hours it waits for their end, then goes whatever became of the request meanwhile. So does a
-// text the provider did not take at first. A closed account gets none.
+// text the provider did not take at first. An account that is closed when the request is made or declined gets none.
 //
-// The payer is a person another member chose, so the arrival text has two more rules. A number on the opt-out list (opt-out.ts) gets
-// none. A requester's requests send at most REQUEST_TEXTS_PER_DAY in any 24 hours: every request takes a marker, whoever is asked,
+// The payer is a person another member chose, so the arrival text has two more rules. A number on the opt-out list (opt-out.ts) when the
+// request is made gets none. A requester's requests send at most REQUEST_TEXTS_PER_DAY in any 24 hours: every request takes a marker, whoever is asked,
 // counted under the requester's lock before anything else is read. A marker is kept whatever becomes of the text or the request, so a
 // decline, a cancel or a failure gives none back, and one request never takes two.
 //

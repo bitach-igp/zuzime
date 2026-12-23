@@ -5,7 +5,7 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { DomainError, money, Secret } from '@zuz/domain';
+import { DomainError, money, Secret, uuidv7 } from '@zuz/domain';
 import { FundingError, FundingSimulator, fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createPiiCipher } from '../crypto/pii.ts';
@@ -13,10 +13,17 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
+import type { Database } from '../db.ts';
+import { AccountService } from '../ledger/accounts.ts';
+import { PostgresLedger } from '../ledger/post.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { TransferService } from '../transfers/service.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { HELD_RECHECK_MS, LoadService, applyVendorState, holdKey, settleKey, type LoadInput } from './loads.ts';
-import { closedKey, closedRefundKey, MemberClosedError } from './load-closed.ts';
+import { honestCreditVendor } from './honest-credit-vendor.ts';
+import { openCreditCase } from './load-cases.ts';
+import { closedKey, closedRefundKey, MemberClosedError, refuseClosed, type ClosedDeps, type ClosedSteps } from './load-closed.ts';
+import { creditMayHaveMoved, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
 import { MEMBER_CLOSED, noneClosed } from './member-closed.ts';
 
 let db: TestDatabase;
@@ -610,6 +617,487 @@ describe('E6: a closed member\'s page paid after expiry (T-1460)', () => {
     await app.services.loads.hold(p.transfer, '2026-12-20T00:00:00.000Z', later);
     expect((await cases('load_paid_after_expiry')).filter((c) => c.dedupe_key === `load-paid-after-expiry:${p.transfer.id}`)).toHaveLength(1);
     expect(await journals(closedKey(p.key))).toBe(0);
+  });
+});
+
+describe('TST-WAL-002, TST-WAL-003: a closed member\'s load is refunded or left with the credit, never both (T-1999)', () => {
+  const STOP = 'process stopped';
+  /** The database as one process sees it: the process is over just before its `n`-th write (a transaction, or a statement that writes on its own). */
+  const stopsBefore = (n: number): Database & { writes: () => number } => {
+    let writes = 0;
+    const write = () => {
+      writes += 1;
+      if (writes >= n) throw new Error(STOP);
+    };
+    return {
+      writes: () => writes,
+      query: async (t, p) => {
+        if (writes >= n) throw new Error(STOP);
+        if (/^\s*(insert|update)\b/.test(t)) write();
+        return db.query(t, p);
+      },
+      transaction: async (fn) => {
+        write();
+        return db.transaction(fn);
+      },
+    };
+  };
+
+  /** A member with a wallet account at a vendor that credits, a load pulled for them and not applied yet, and the member closed (unless `open`: `close()` does it later). */
+  async function world(o: { open?: boolean } = {}) {
+    const partyId = uuidv7();
+    await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $2, 'active', $3)`, [partyId, randomBytes(16), NOW]);
+    const provider = `sim-t1999-${randomBytes(4).toString('hex')}`;
+    const sim = new FundingSimulator(fixedClock(NOW.toISOString()), { credit: true });
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('funding_account', $1, $2, $3)`, [partyId, provider, `a:${partyId}`]);
+    const deps = (on: Database = db): ClosedDeps => {
+      const ledger = new PostgresLedger(on);
+      return { db: on, port: sim, ledger, accounts: new AccountService(on, ledger), transfers: new TransferService(on, 'US'), provider };
+    };
+    const svc = (on: Database = db, d = deps(on)) => new LoadService({ ...d, credit: sim as Required<FundingSimulator>, memberships: app.services.memberships, flags: app.services.flags });
+    const p = await pulled(svc(), partyId);
+    const refund = vi.spyOn(sim, 'refund');
+    const credit = vi.spyOn(sim, 'creditWallet');
+    let creditsAtClosure = 0;
+    const close = async () => {
+      await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [partyId]);
+      creditsAtClosure = credit.mock.calls.length;
+    };
+    if (!o.open) await close();
+    const a = { transferId: p.transfer.id, workflowId: p.key, provider, attempt: 1 };
+    const began = async (attempt = 1) => { await recordCreditBegan(db, { ...a, attempt }); };
+    const answered = (outcome: CreditOutcome, attempt = 1) => recordCreditOutcome(db, { ...a, attempt, outcome });
+    const apply = (s = svc()) => s.applyVendorLoad(p.vendorLoadId, NOW);
+    const closedCases = async () => (await cases('load_member_closed')).filter((c) => c.dedupe_key === `load-member-closed:${p.transfer.id}`);
+    const expectEnd = async (end: 'after_credit' | 'refund') => {
+      expect((await app.services.transfers.get(p.transfer.id))!).toMatchObject({ state: 'failed', failureCode: MEMBER_CLOSED });
+      expect(await journals(closedKey(p.key))).toBe(1);
+      expect(await journals(settleKey(p.key))).toBe(0);
+      const cs = await closedCases();
+      expect(cs.map((c) => c.payload['stage'])).toEqual([end]);
+      const rt = await app.services.transfers.byKey(closedRefundKey(p.transfer.id));
+      if (end === 'after_credit') {
+        expect(rt).toBeUndefined();
+        expect(refund).not.toHaveBeenCalled();
+        expect(await suspenseNet(p.transfer.id)).toBe(-5_000n);
+      } else {
+        expect(rt).toMatchObject({ state: 'settled' });
+        expect(new Set(refund.mock.calls.map((c) => c[1]))).toEqual(new Set([closedRefundKey(p.transfer.id)]));
+        expect(await count(`select count(*)::int as n from ops.external_ref where entity_type = 'refund' and entity_id = $1`, [rt!.id])).toBe(1);
+        expect(await suspenseNet(p.transfer.id, rt!.id)).toBe(0n);
+      }
+      // Nothing was credited for the closed member, and the journals of the load and its refund balance.
+      expect(credit).toHaveBeenCalledTimes(creditsAtClosure);
+      expect((await db.query<{ s: string }>(`select coalesce(sum(p.amount_minor), 0)::text as s from ledger.posting p join ledger.journal j on j.id = p.journal_id where j.transfer_id = any($1::uuid[])`, [[p.transfer.id, ...(rt ? [rt.id] : [])]])).rows[0]!.s).toBe('0');
+    };
+    return { partyId, provider, sim, deps, svc, ...p, refund, began, answered, apply, close, closedCases, expectEnd };
+  }
+  /** Runs `then` once, just before the suspense booking is asked for. */
+  const beforeBooking = (d: ClosedDeps, key: string, then: () => Promise<void>): ClosedDeps => {
+    const post = d.ledger.post.bind(d.ledger);
+    let ran = false;
+    vi.spyOn(d.ledger, 'post').mockImplementation(async (...a: Parameters<typeof post>) => {
+      if (!ran && a[0].idempotencyKey === closedKey(key)) {
+        ran = true;
+        await then();
+      }
+      return post(...a);
+    });
+    return d;
+  };
+
+  it.each(['credited', 'pending', 'refused', undefined] as const)('an attempt recorded just before the suspense booking and answered %s after the decision: after_credit, no refund, and a rerun ends there too', async (outcome) => {
+    const w = await world();
+    const d = beforeBooking(w.deps(), w.key, () => w.began());
+    // This run stops at the closing failure; the vendor's answer is recorded before the next one.
+    const stopped = vi.spyOn(LoadService.prototype, 'fail').mockRejectedValueOnce(new Error(STOP));
+    await expect(w.apply(w.svc(db, d))).rejects.toThrow(STOP);
+    stopped.mockRestore();
+    expect((await w.closedCases()).map((c) => c.payload['stage'])).toEqual(['after_credit']);
+    if (outcome) await w.answered(outcome);
+    await w.apply();
+    await w.expectEnd('after_credit');
+    await w.apply();
+    await w.expectEnd('after_credit');
+  });
+
+  it('no attempt: the refund', async () => {
+    const w = await world();
+    await w.apply();
+    await w.expectEnd('refund');
+    expect(w.refund).toHaveBeenCalledTimes(1);
+  });
+
+  it('an attempt the vendor refused before the decision moved nothing: the refund', async () => {
+    const w = await world();
+    await w.apply(w.svc(db, beforeBooking(w.deps(), w.key, async () => { await w.began(); await w.answered('refused'); })));
+    await w.expectEnd('refund');
+  });
+
+  it('an attempt recorded just before the booking of a load the vendor reads on_hold: after_credit, not awaiting_vendor', async () => {
+    const w = await world();
+    await w.svc(db, beforeBooking(w.deps(), w.key, () => w.began())).hold(w.transfer, '2026-11-20T00:00:00.000Z', NOW);
+    await w.expectEnd('after_credit');
+  });
+
+  it('a credit case our own account check opened with no attempt recorded: the refund', async () => {
+    const w = await world();
+    await openCreditCase(db, w.transfer, w.vendorLoadId, 'ACCOUNT_FROZEN', 1, NOW);
+    await w.apply();
+    await w.expectEnd('refund');
+  });
+
+  /** An open member's load at a vendor that answers by script and keeps its final answers per key (the port's contract), and an account whose status can change. */
+  const live = async () => {
+    const w = await world({ open: true });
+    const vendor = honestCreditVendor(w.sim);
+    const account = { status: 'open' };
+    /** One cycle of the sweep; `on` is the database it runs on. */
+    const sweep = (on: Database = db) =>
+      new LoadService({ ...w.deps(on), credit: vendor, fundingAccounts: { account: async () => ({ status: account.status }) } as never, memberships: app.services.memberships, flags: app.services.flags }).applyVendorLoad(w.vendorLoadId, NOW);
+    const creditCase = async () => (await db.query<{ status: string; payload: { attempt: number; reasonCode: string } }>('select status, payload from ops.case where dedupe_key = $1', [`load-credit:${w.transfer.id}`])).rows.map((r) => ({ status: r.status, attempt: r.payload.attempt, reasonCode: r.payload.reasonCode }));
+    const resolve = () => db.query(`update ops.case set status = 'resolved' where dedupe_key = $1`, [`load-credit:${w.transfer.id}`]);
+    const finals = async () => (await db.query<{ seq: number; value: string }>(`select seq, value from ops.workflow_marker where kind = 'credit_final' and subject_id = $1 order by seq`, [w.transfer.id])).rows;
+    return { ...w, vendor, account, sweep, creditCase, resolve, finals, k: (n: number) => `${w.key}:credit:${n}` };
+  };
+
+  it('an attempt credited at the vendor and never heard of, then a frozen account whose case is resolved and opened again for the next attempt: after_credit, no refund', async () => {
+    const w = await live();
+    w.vendor.loseNextAnswer = true;
+    await expect(w.sweep()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(w.sim.creditCount(w.vendorLoadId)).toBe(1);
+    w.account.status = 'frozen';
+    await w.sweep();
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: 'ACCOUNT_FROZEN' }]);
+    await w.resolve();
+    await w.sweep();
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 2, reasonCode: 'ACCOUNT_FROZEN' }]);
+    expect(await w.finals()).toEqual([]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('after_credit');
+    expect(w.vendor.calls).toEqual([w.k(1)]);
+  });
+
+  it('an attempt answered pending and then refused ACCOUNT_UNAVAILABLE by the vendor: refunded once', async () => {
+    const w = await live();
+    w.vendor.script.push('pending', 'ACCOUNT_UNAVAILABLE');
+    await w.sweep();
+    await w.sweep();
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: 'ACCOUNT_UNAVAILABLE' }]);
+    expect(await w.finals()).toEqual([{ seq: 1, value: 'refused' }]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('refund');
+    expect(w.refund).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['open', false], ['resolved', true]] as const)('an attempt answered pending and then refused, its case %s and reopened for a frozen account or not: refunded once', async (_name, again) => {
+    const w = await live();
+    w.vendor.script.push('pending', 'PAYMENT_FAILED');
+    await w.sweep();
+    await w.sweep();
+    if (again) {
+      await w.resolve();
+      w.account.status = 'frozen';
+      await w.sweep();
+      expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 2, reasonCode: 'ACCOUNT_FROZEN' }]);
+    }
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('refund');
+  });
+
+  it.each(['VALIDATION_FAILED', 'UNKNOWN_LOAD'] as const)('an attempt the vendor turned down with %s: refunded once', async (code) => {
+    const w = await live();
+    vi.spyOn(w.vendor, 'creditWallet').mockRejectedValueOnce(new FundingError(code, 'no'));
+    await w.sweep();
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: code }]);
+    expect(await w.finals()).toEqual([{ seq: 1, value: 'rejected' }]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('refund');
+    expect(w.refund).toHaveBeenCalledTimes(1);
+  });
+
+  it('a request turned down after a pending answer to the same key says nothing of the first: after_credit', async () => {
+    const w = await live();
+    w.vendor.script.push('pending');
+    await w.sweep();
+    vi.spyOn(w.vendor, 'creditWallet').mockRejectedValueOnce(new FundingError('UNKNOWN_LOAD', 'no'));
+    await w.sweep();
+    expect(await w.finals()).toEqual([]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('after_credit');
+  });
+
+  /** The process is over just before it records what the vendor answered. */
+  const losesAnswer: Database = {
+    query: async (t, p) => {
+      if (p?.[0] === 'credit_outcome') throw new Error(STOP);
+      return db.query(t, p);
+    },
+    transaction: (fn) => db.transaction(fn),
+  };
+
+  it.each([
+    ['answered pending, which was never recorded', 'pending', losesAnswer, { message: STOP }], ['lost in an outage', 'outage', undefined, { code: 'PROVIDER_UNAVAILABLE' }],
+  ] as const)('a first call %s, then the same key turned down: the case opens, the attempt stays unanswered, after_credit', async (_name, first, on, error) => {
+    const w = await live();
+    w.vendor.script.push(first);
+    await expect(w.sweep(on)).rejects.toMatchObject(error);
+    vi.spyOn(w.vendor, 'creditWallet').mockRejectedValueOnce(new FundingError('UNKNOWN_LOAD', 'no'));
+    await w.sweep();
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: 'UNKNOWN_LOAD' }]);
+    expect(await w.finals()).toEqual([]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('after_credit');
+  });
+
+  it('a first call turned down while a second one under the same key is answered pending, which was never recorded: after_credit', async () => {
+    const w = await live();
+    const ask = w.vendor.creditWallet.bind(w.vendor);
+    w.vendor.script.push('pending');
+    vi.spyOn(w.vendor, 'creditWallet').mockImplementationOnce(async () => {
+      vi.mocked(w.vendor.creditWallet).mockImplementation(ask);
+      await expect(w.sweep(losesAnswer)).rejects.toThrow(STOP);
+      throw new FundingError('UNKNOWN_LOAD', 'no');
+    });
+    await w.sweep();
+    expect(w.vendor.answers).toEqual([`${w.k(1)}:pending`]);
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: 'UNKNOWN_LOAD' }]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('after_credit');
+  });
+
+  it.each(['refused', 'pending'] as const)('credited after a recorded %s of the same key, the member closing before the journal: after_credit', async (first) => {
+    const w = await live();
+    const ask = w.vendor.creditWallet.bind(w.vendor);
+    vi.spyOn(w.vendor, 'creditWallet')
+      .mockResolvedValueOnce(first === 'refused' ? { status: 'refused', reasonCode: 'NOT_SUCCEEDED' } : { status: 'pending' })
+      .mockImplementationOnce(async (i, k) => {
+        const r = await ask(i, k);
+        await w.close();
+        return r;
+      });
+    await w.sweep();
+    expect(await w.creditCase()).toEqual([]);
+    await w.sweep();
+    expect(w.sim.creditCount(w.vendorLoadId)).toBe(1);
+    await w.expectEnd('after_credit');
+  });
+
+  it('an attempt recorded credited stays so, whatever refusal is recorded beside it: after_credit', async () => {
+    const w = await live();
+    await w.began();
+    await w.answered('credited');
+    w.vendor.script.push('PAYMENT_FAILED');
+    await w.sweep();
+    expect(await w.finals()).toEqual([{ seq: 1, value: 'refused' }]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('after_credit');
+  });
+
+  it.each([[[] as string[]], [['pending']]])('three NOT_SUCCEEDED answers (after %j) and their case: refunded once', async (first) => {
+    const w = await live();
+    w.vendor.script.push(...first, 'NOT_SUCCEEDED');
+    for (let i = 0; i < first.length + 3; i += 1) await w.sweep();
+    expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: 'NOT_SUCCEEDED' }]);
+    expect(await w.finals()).toEqual([{ seq: 1, value: 'refused' }]);
+    await w.close();
+    await w.sweep();
+    await w.expectEnd('refund');
+    expect(w.refund).toHaveBeenCalledTimes(1);
+  });
+
+  describe.each([['the final refusal', `insert into ops.workflow_marker`, 'credit_final'], ['its case', 'insert into ops.case', undefined]] as const)('a run stopped between the vendor\'s refusal and the record of %s', (_name, statement, kind) => {
+    const stopsAt: Database = {
+      query: (t, p) => db.query(t, p),
+      transaction: (fn) => db.transaction((tx) => fn({
+        query: async (t, p) => {
+          if (t.trimStart().startsWith(statement) && (kind === undefined || p?.[0] === kind)) throw new Error(STOP);
+          return tx.query(t, p);
+        },
+      })),
+    };
+    const stopped = async () => {
+      const w = await live();
+      w.vendor.script.push('pending', 'ACCOUNT_UNAVAILABLE');
+      await w.sweep();
+      await expect(w.sweep(stopsAt)).rejects.toThrow(STOP);
+      expect(await w.finals()).toEqual([]);
+      expect(await w.creditCase()).toEqual([]);
+      return w;
+    };
+
+    it('the next cycle sends the same key, is answered the same, and records both: refunded once', async () => {
+      const w = await stopped();
+      await w.sweep();
+      expect(w.vendor.calls).toEqual([w.k(1), w.k(1), w.k(1)]);
+      expect(await w.finals()).toEqual([{ seq: 1, value: 'refused' }]);
+      expect(await w.creditCase()).toEqual([{ status: 'open', attempt: 1, reasonCode: 'ACCOUNT_UNAVAILABLE' }]);
+      await w.close();
+      await w.sweep();
+      await w.expectEnd('refund');
+    });
+
+    it('the member closes before the next cycle: the refusal is not on record, so after_credit', async () => {
+      const w = await stopped();
+      await w.close();
+      await w.sweep();
+      await w.expectEnd('after_credit');
+    });
+  });
+
+  it('a case already there for another stage becomes the record of after_credit, and keeps its status, its assignee and the rest', async () => {
+    const w = await world();
+    await w.began();
+    const staff = uuidv7();
+    const payload = { transferId: w.transfer.id, partyId: w.partyId, stage: 'awaiting_vendor', note: 'kept' };
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at, assigned_to, assigned_at) values ($1, 'load_member_closed', $2, 'high', 'investigating', $3, $4, $5, $4)`, [uuidv7(NOW), `load-member-closed:${w.transfer.id}`, payload, NOW, staff]);
+    const row = async () => (await db.query<{ status: string; assigned_to: string; payload: unknown }>('select status, assigned_to, payload from ops.case where dedupe_key = $1', [`load-member-closed:${w.transfer.id}`])).rows;
+    const stop = vi.spyOn(LoadService.prototype, 'fail').mockRejectedValueOnce(new Error(STOP));
+    await expect(w.apply()).rejects.toThrow(STOP);
+    stop.mockRestore();
+    expect(await row()).toEqual([{ status: 'investigating', assigned_to: staff, payload: { ...payload, stage: 'after_credit' } }]);
+    // It is the record: an answer that comes later changes nothing.
+    await w.answered('refused');
+    await w.apply();
+    await w.expectEnd('after_credit');
+    expect(await row()).toEqual([{ status: 'investigating', assigned_to: staff, payload: { ...payload, stage: 'after_credit' } }]);
+  });
+
+  it('an open credit case of an earlier attempt does not hide a later one', async () => {
+    const w = await world();
+    await w.began();
+    await w.answered('refused');
+    await w.began(2);
+    await openCreditCase(db, w.transfer, w.vendorLoadId, 'REFUSED', 1, NOW);
+    await w.apply();
+    await w.expectEnd('after_credit');
+  });
+
+  it.each([
+    ['no attempt', undefined, undefined], ['an attempt never answered', 'began', undefined], ['an attempt answered credited after the stop', 'began', 'credited'], ['an attempt answered refused after the stop', 'began', 'refused'],
+  ] as const)('%s: a run stopped before any of its writes is finished by a rerun with one booking, one end and one case', async (_name, attempt, outcome) => {
+    let stops = 0;
+    for (let n = 1; ; n += 1) {
+      const w = await world();
+      if (attempt) await w.began();
+      const on = stopsBefore(n);
+      const [first] = await Promise.allSettled([w.apply(w.svc(on))]);
+      if (first!.status === 'fulfilled') {
+        expect(on.writes()).toBe(n - 1);
+        await w.expectEnd(attempt ? 'after_credit' : 'refund');
+        break;
+      }
+      expect(first).toMatchObject({ reason: { message: STOP } });
+      stops += 1;
+      const decided = (await w.closedCases()).length === 1;
+      if (outcome) await w.answered(outcome);
+      await w.apply();
+      // An answer `refused` before anything was decided leaves nothing at the vendor's wallet; one after it changes nothing.
+      await w.expectEnd(!attempt || (outcome === 'refused' && !decided) ? 'refund' : 'after_credit');
+      await w.apply();
+      expect(await w.closedCases()).toHaveLength(1);
+    }
+    expect(stops).toBeGreaterThanOrEqual(attempt ? 3 : 6);
+  }, 120_000);
+
+  const stepsOf = (w: Awaited<ReturnType<typeof world>>, read?: () => Promise<void>): ClosedSteps => ({
+    creditMayHaveMoved: async (t) => {
+      const moved = await creditMayHaveMoved({ db, provider: w.provider }, t, w.vendorLoadId);
+      await read?.();
+      return moved;
+    },
+    fail: (t, code, at) => w.svc().fail(t, code, at),
+    recordAsked: async () => undefined,
+    vendorLoadOf: async () => w.vendorLoadId,
+  });
+
+  it('two refusals: one that read the attempt before its refused answer steps back for the refund the other started', async () => {
+    const w = await world();
+    await w.began();
+    let ran = false;
+    const out = await refuseClosed(w.deps(), stepsOf(w, async () => {
+      if (ran) return;
+      ran = true;
+      await w.answered('refused');
+      await w.apply();
+    }), w.transfer, { loadId: w.vendorLoadId, status: 'succeeded' }, NOW);
+    expect(ran).toBe(true);
+    expect(out).toMatchObject({ state: 'failed', failureCode: MEMBER_CLOSED });
+    await w.expectEnd('refund');
+    expect(w.refund).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['create', 'submit'] as const)('two refusals: a refund is not started once the other left the load with the credit (seen at its %s)', async (at) => {
+    const w = await world();
+    const d = w.deps();
+    let ran = false;
+    const other = async (): Promise<void> => {
+      if (ran) return;
+      ran = true;
+      await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'load_member_closed', $2, 'high', 'open', $3, $4)`, [uuidv7(NOW), `load-member-closed:${w.transfer.id}`, { transferId: w.transfer.id, partyId: w.partyId, stage: 'after_credit' }, NOW]);
+    };
+    const create = d.transfers.create.bind(d.transfers);
+    const apply = d.transfers.apply.bind(d.transfers);
+    if (at === 'create') vi.spyOn(d.transfers, 'create').mockImplementation(async (...a: Parameters<typeof create>) => { await other(); return create(...a); });
+    else vi.spyOn(d.transfers, 'apply').mockImplementation(async (...a: Parameters<typeof apply>) => { if (a[1] === 'submit') await other(); return apply(...a); });
+    expect(await w.apply(w.svc(db, d))).toMatchObject({ state: 'submitted' });
+    expect(ran).toBe(true);
+    await w.apply();
+    expect((await app.services.transfers.get(w.transfer.id))!).toMatchObject({ state: 'failed', failureCode: MEMBER_CLOSED });
+    expect(w.refund).not.toHaveBeenCalled();
+    expect((await app.services.transfers.byKey(closedRefundKey(w.transfer.id)))?.state).toBe(at === 'create' ? undefined : 'created');
+    expect(await w.closedCases()).toHaveLength(1);
+  });
+});
+
+describe('TST-LED-001, TST-WAL-003: a :closed booking reversed under another key counts as reversed (T-1999)', () => {
+  const reversals = (key: string) => count(`select count(*)::int as n from ledger.journal r join ledger.journal j on j.id = r.reverses_id where j.idempotency_key = $1`, [key]);
+  /** What a staff correction posts: the reversal of the booking under a key of its own. */
+  const correct = async (key: string) => {
+    const j = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [closedKey(key)])).rows[0]!;
+    await app.services.ledger.reverse(j.id, `ledger-correction-${key}`);
+  };
+
+  it('a vendor return then ends the load, and the booking has the one reversal', async () => {
+    const partyId = await register('+12125550761');
+    const p = await pulled(app.services.loads, partyId, { method: 'ach', pm: 'pm_bank' });
+    await app.services.closure.close(partyId, NOW);
+    expect((await app.services.loads.applyVendorLoad(p.vendorLoadId, NOW))!.state).toBe('submitted');
+    await correct(p.key);
+    expect((await hook(host.simulators.funding.webhookFor(p.vendorLoadId, 'failed'))).status).toBe(200);
+    const t = (await app.services.transfers.get(p.transfer.id))!;
+    expect(t.state).toBe('failed');
+    expect(t.failureCode).not.toBe(MEMBER_CLOSED);
+    expect(await reversals(closedKey(p.key))).toBe(1);
+    expect(await journals(`${closedKey(p.key)}:reversal`)).toBe(0);
+    expect(await suspenseNet(p.transfer.id)).toBe(0n);
+    expect(await partnerNet(p.transfer.id)).toBe(0n);
+  });
+
+  it.each([['still live', undefined, 'submitted'], ['failed by a vendor return', 'RETURNED', 'failed']] as const)('a refusal that finds it reversed, the load %s: no refund, and the one reversal', async (_name, code, state) => {
+    const m = await closedWithPulled(code ? '+12125550762' : '+12125550763');
+    const refund = vi.spyOn(host.simulators.funding, 'refund');
+    const realCreate = app.services.transfers.create.bind(app.services.transfers);
+    vi.spyOn(app.services.transfers, 'create').mockImplementation(async (...a: Parameters<typeof realCreate>) => {
+      if (a[0].idempotencyKey === closedRefundKey(m.transfer.id)) {
+        await correct(m.key);
+        if (code) await app.services.loads.fail(m.transfer, code, NOW);
+      }
+      return realCreate(...a);
+    });
+    expect(await app.services.loads.applyVendorLoad(m.vendorLoadId, NOW)).toMatchObject({ state });
+    expect(refund).not.toHaveBeenCalled();
+    expect(await app.services.transfers.byKey(closedRefundKey(m.transfer.id))).toBeUndefined();
+    expect(await reversals(closedKey(m.key))).toBe(1);
+    expect(await suspenseNet(m.transfer.id)).toBe(0n);
   });
 });
 
