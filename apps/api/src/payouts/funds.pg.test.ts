@@ -2,12 +2,13 @@
 // other is told there is not enough, and the balance is never below zero at any posting. PGlite is one connection and cannot overlap them. The first
 // is parked right after the account's `wallet:{id}` lock was granted until the second is seen waiting for that lock (bounded, never slept for); then
 // both run on. The takers: another payout, one that waits (its reserve), a member-to-member transfer, a card authorisation, an allowance payment.
-// The same with none parked, and beside what takes other locks: a cancel, an account closure, the start of an allowance run (its credit check).
+// The same with none parked, and beside what takes other locks: a cancel, the start of an allowance run (its credit check), and the closure of the
+// member's account inside its own transaction (the user row, then the balance rows `for share`), where each side is seen waiting for the other.
 // Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and TEST_PG_URL_APP (`club_app`: the services under test) both name a
 // migrated Postgres 16. Every party and key is random per run.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { Secret, uuidv7 } from '@zuz/domain';
+import { money, Secret, uuidv7 } from '@zuz/domain';
 import type { CardIssuingPort, CardIssuingSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
@@ -22,6 +23,7 @@ import { dispatch } from '../server.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
+import { runLoad } from '../wallet/loads.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
@@ -32,31 +34,39 @@ const IBAN = 'IL620108000000099999999';
 const TEST_MS = 60_000;
 const rnd = () => randomBytes(6).toString('hex');
 
-/** Parks right after the first `wallet:{id}` lock was granted, until `release`. */
-function park() {
+type Match = (sql: string, params?: readonly unknown[]) => boolean;
+/** Parks right before the first statement that matches is sent, or right after it was answered, until `release`. */
+function park(when: 'before' | 'after', match: Match) {
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   let enter!: () => void;
   const entered = new Promise<void>((r) => (enter = r));
   let held = false;
-  const after = async (params?: readonly unknown[]): Promise<void> => {
-    if (held || !String(params?.[0]).startsWith('wallet:')) return;
+  const at = async (point: 'before' | 'after', sql: string, params?: readonly unknown[]): Promise<void> => {
+    if (held || point !== when || !match(sql, params)) return;
     held = true;
     enter();
     await gate;
   };
-  return { entered, release, after };
+  return { entered, release, at };
 }
+type Park = ReturnType<typeof park>;
+/** The advisory lock of the account a journal debits. */
+const ACCOUNT_LOCK: Match = (_sql, params) => String(params?.[0]).startsWith('wallet:');
+/** The closure's transaction: its first lock, and its lock of the balance rows. */
+const CLOSURE_USER: Match = (sql) => /from identity\.user_account where party_id = \$1 for update/.test(sql);
+const CLOSURE_BALANCES: Match = (sql) => /from ops\.account_balance .* for share/.test(sql);
 /** The pool as one process sees it: every statement and transaction carries its name, and a lock that is not granted in time is an error. */
-const side = (base: Database, name: string, after: (params?: readonly unknown[]) => Promise<void> = async () => undefined): Database => {
+const side = (base: Database, name: string, ...parks: readonly Park[]): Database => {
   const transaction = <T,>(fn: (tx: SqlClient) => Promise<T>): Promise<T> =>
     base.transaction(async (raw) => {
       await raw.query(`set local lock_timeout = '15s'`);
       await tagTransaction(raw, name);
       return fn({
         query: async <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => {
+          for (const x of parks) await x.at('before', t, p);
           const r = await raw.query<R>(t, p);
-          await after(p);
+          for (const x of parks) await x.at('after', t, p);
           return r;
         },
       });
@@ -102,9 +112,9 @@ run('a payout takes only money that is there, on real Postgres', { timeout: TEST
     return party;
   }
 
-  /** A payer holding exactly `minor`, and what each taker needs. */
+  /** A payer holding exactly `minor` (nothing: it is funded later), and what each taker needs. */
   async function payer(who: Who, minor: bigint) {
-    const { accounts, ledger } = seed.services;
+    const { accounts, ledger, loads } = seed.services;
     const other = await member();
     const party = who === 'member' ? await member() : uuidv7();
     if (who === 'institution') {
@@ -114,7 +124,10 @@ run('a payout takes only money that is there, on real Postgres', { timeout: TEST
     }
     const own = who === 'institution' ? await accounts.institutionAccount(party, 'ILS') : await accounts.memberAccount(party, 'wallet', 'ILS');
     const partner = await accounts.systemAccount('partner_settlement', 'ILS');
-    await ledger.post({ idempotencyKey: `t2000-fund-${party}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: minor }, { accountId: own, currency: 'ILS', amountMinor: -minor }] });
+    const fund = (amount: bigint) => ledger.post({ idempotencyKey: `t2000-fund-${party}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: amount }, { accountId: own, currency: 'ILS', amountMinor: -amount }] });
+    if (minor > 0n) await fund(minor);
+    /** A card load, which a closure can refund. */
+    const load = (amount: bigint) => runLoad(loads, { payerPartyId: party, memberPartyId: party, method: 'card', amount: money(amount, 'ILS'), paymentMethodId: 'pm_ok' }, `t2000-load-${party}`, NOW);
     const cardId = who === 'member' ? (await owner.query<{ id: string }>('select processor_card_id as id from cards.card where party_id = $1', [party])).rows[0]!.id : '';
 
     const ask = (app: App, amount: bigint, key: string) =>
@@ -171,7 +184,7 @@ run('a payout takes only money that is there, on real Postgres', { timeout: TEST
     const balance = async () => -(await ledger.balance(own, 'ILS'));
     /** The least the payer's account held after any posting: the account's lock makes the order of its postings the order of its balances. */
     const least = async () => -BigInt((await owner.query<{ m: string }>('select max(s)::text as m from (select sum(amount_minor) over (order by id) as s from ledger.posting where account_id = $1) x', [own])).rows[0]!.m);
-    return { party, ask, ready, allowance, balance, least };
+    return { party, own, fund, load, ask, ready, allowance, balance, least };
   }
 
   const RACES: readonly [Who, Taker, Taker][] = [
@@ -186,8 +199,8 @@ run('a payout takes only money that is there, on real Postgres', { timeout: TEST
     const l = await payer(who, funds);
     const [one, two] = [await l.ready(first), await l.ready(second)];
     const names = roundNames('t2000', 'first', 'second');
-    const p = park();
-    const a = one(side(appDb, names.first, p.after));
+    const p = park('after', ACCOUNT_LOCK);
+    const a = one(side(appDb, names.first, p));
     a.catch(() => undefined);
     let b: Promise<boolean> | undefined;
     try {
@@ -218,23 +231,93 @@ run('a payout takes only money that is there, on real Postgres', { timeout: TEST
     }
   });
 
-  it('a payout, the cancel of another payout of the same purse and the closure of the account, at once, all answer', async () => {
+  it('two payouts and the cancel of another payout of the same purse, at once, all answer', async () => {
     for (let i = 0; i < 6; i += 1) {
       const l = await payer('member', 380_000n);
       const waiting = await l.ask(seed, 300_000n, `t2000-${rnd()}`);
       expect(waiting.state).toBe('cooling_off');
       const [one, two] = [await l.ready('payout'), await l.ready('payout')];
-      const all = await Promise.allSettled([
-        one(side(appDb, 't2000-one')),
-        appOn(side(appDb, 't2000-cancel')).services.payouts.cancel(waiting.id, l.party, NOW),
-        appOn(side(appDb, 't2000-closure')).services.closure.close(l.party, NOW),
-        two(side(appDb, 't2000-two')),
-      ]);
-      for (const r of all) expect(r).toMatchObject({ status: 'fulfilled' });
-      expect([all[0], all[1], all[3]]).toMatchObject([{ value: true }, { value: { state: 'cancelled' } }, { value: true }]);
+      const all = await Promise.allSettled([one(side(appDb, 't2000-one')), appOn(side(appDb, 't2000-cancel')).services.payouts.cancel(waiting.id, l.party, NOW), two(side(appDb, 't2000-two'))]);
+      expect(all).toMatchObject([{ value: true }, { value: { state: 'cancelled' } }, { value: true }]);
       expect(await l.balance()).toBe(300_000n);
       expect(await l.least()).toBeGreaterThanOrEqual(0n);
     }
+  });
+
+  describe('beside the closure of the account, inside the closure\'s own locks', () => {
+    const close = (party: string, name: string, ...parks: readonly Park[]) => {
+      const c = appOn(side(appDb, name, ...parks)).services.closure.close(party, NOW);
+      c.catch(() => undefined);
+      return c;
+    };
+    const reached = (p: Park, call: Promise<unknown>, what: string) => Promise.race([p.entered, call.then(() => { throw new Error(`answered before ${what}`); })]);
+    const status = async (party: string) => (await owner.query<{ s: string }>('select status::text as s from identity.user_account where party_id = $1', [party])).rows[0]!.s;
+
+    // The closure read an empty purse and stands before its transaction when 80,000 comes in; a payout takes 40,000 of it.
+    it.each(['payout', 'closure'] as const)('the %s has the balance row and the other waits for it: the payout is sent, the closure sees what is left and does not close', async (first) => {
+      const l = await payer('member', 0n);
+      const names = roundNames('t2000', 'payout', 'closure');
+      const begun = park('before', CLOSURE_USER);
+      const locked = park('after', CLOSURE_BALANCES);
+      const written = park('after', (sql, params) => /insert into ops\.account_balance/.test(sql) && params?.[0] === l.own);
+      const c = close(l.party, names.closure, begun, ...(first === 'closure' ? [locked] : []));
+      let p: Promise<boolean> | undefined;
+      try {
+        await reached(begun, c, 'the closure\'s transaction');
+        await l.fund(80_000n);
+        const send = await l.ready('payout');
+        const start = () => {
+          p = send(side(appDb, names.payout, ...(first === 'payout' ? [written] : [])));
+          p.catch(() => undefined);
+          return p;
+        };
+        if (first === 'payout') {
+          await reached(written, start(), 'the payout wrote the balance');
+          begun.release();
+          await waitForLockWait(owner, { like: '%ops.account_balance%for share%', waiter: names.closure, holder: names.payout });
+        } else {
+          begun.release();
+          await reached(locked, c, 'the closure had the balance rows');
+          start();
+          await waitForLockWait(owner, { like: '%insert into ops.account_balance%', waiter: names.payout, holder: names.closure });
+        }
+      } finally {
+        for (const x of [begun, locked, written]) x.release();
+        await Promise.allSettled([c, p]);
+      }
+      expect(await p).toBe(true);
+      expect(await c).toMatchObject({ state: 'open', refunds: [] });
+      expect(await status(l.party)).toBe('active');
+      expect(await l.balance()).toBe(40_000n);
+      expect(await l.least()).toBe(40_000n);
+    });
+
+    it('a payout that comes to the purse after the closure refunded its load finds nothing, fails while the closure holds its locks, and the account closes', async () => {
+      const l = await payer('member', 0n);
+      await l.load(80_000n);
+      const names = roundNames('t2000', 'payout', 'closure');
+      const [asked, locked] = [park('before', ACCOUNT_LOCK), park('after', CLOSURE_BALANCES)];
+      const p = (await l.ready('payout'))(side(appDb, names.payout, asked));
+      p.catch(() => undefined);
+      let c: ReturnType<typeof close> | undefined;
+      try {
+        await reached(asked, p, 'the payout asked for the lock of the account');
+        c = close(l.party, names.closure, locked);
+        await reached(locked, c, 'the closure had the balance rows');
+        asked.release();
+        // The closure is still parked: the payout needs none of its locks to fail.
+        expect(await p).toBe(false);
+        expect(await status(l.party)).toBe('active');
+      } finally {
+        asked.release();
+        locked.release();
+        await Promise.allSettled([p, c]);
+      }
+      expect(await c).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '80000' }, state: 'settled' }] });
+      expect(await status(l.party)).toBe('closed');
+      expect(await l.balance()).toBe(0n);
+      expect(await l.least()).toBe(0n);
+    });
   });
 
   it('payouts, the start of an allowance run and an allowance payment of one institution, at once, all answer', async () => {
