@@ -151,6 +151,10 @@ describe('buildJobs (T-0022)', () => {
     expect(jobs.filter((j) => j.name.includes('notice')).map((j) => j.name)).toEqual(['per-diem-notices']);
   });
 
+  it('the outbox drain answers its own counts beside the webhook deliveries, none of them on the simulator (T-1826)', () => {
+    expect(results.get('outbox-publish')).toEqual({ published: 0, failed: 0, delivered: 0, retried: 0, exhausted: 0, unrecorded: 0 });
+  });
+
   it('asks the market\'s vendors for what config/catalogue.json lists', () => {
     // A fresh schema has no price rules, so the sync sees every package and prices none (REQ-MKT-002).
     expect(results.get('catalogue-sync')).toMatchObject({

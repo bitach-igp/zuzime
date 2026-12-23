@@ -521,6 +521,99 @@ describe('the layout provides the seen store (T-1758)', () => {
   });
 });
 
+describe('the record of an unanswered per-diem send outlives the session (T-1900, TST-PAY-005)', () => {
+  const MEMBER = '01890000-0000-7000-8000-00000000000a';
+  const OTHER = '01890000-0000-7000-8000-00000000000b';
+  const KEY = '01890000-0000-7000-8000-0000000000k1';
+  const tokens = { accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2099-01-01T00:00:00Z' };
+
+  async function mount(platform: Parameters<Awaited<ReturnType<typeof layoutFor>>['createRootDeps']>[1], signedIn = true) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { useOpenSends } = await import('../src/open-send.ts');
+    const deps = withStoredAppearance(createRootDeps(config, platform));
+    let sends!: ReturnType<typeof useOpenSends>;
+    function Probe() {
+      sends = useOpenSends();
+      return null;
+    }
+    if (signedIn) deps.session.signIn(tokens);
+    const view = () => (
+      <RootLayoutView deps={deps} router={memoryRouter('/')} segments={['pay']}>
+        <Probe />
+      </RootLayoutView>
+    );
+    const { rerender, unmount } = render(view());
+    await act(async () => {});
+    return { deps, sends: () => sends, rerender: () => rerender(view()), unmount };
+  }
+
+  const phone = () => {
+    const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
+    return { platform: { native }, items: (k: string) => native.secureStore.getItem(k) };
+  };
+  const web = () => {
+    const storage = new MemoryStorage();
+    return { platform: { storage: storage as unknown as Storage }, items: (k: string) => storage.getItem(k) };
+  };
+
+  it.each([
+    ['a phone', phone],
+    ['the web', web],
+  ])('on %s it survives a restart, a sign-out and the same member signing in again; another member is not held', async (_name, make) => {
+    const d = make();
+    const first = await mount(d.platform);
+    expect(first.sends().remember(MEMBER, KEY)).toBe(true);
+    expect(d.items(`zuz.openSend.${MEMBER}`)).toBe(KEY);
+    first.unmount();
+
+    const next = await mount(d.platform);
+    expect(next.sends().open(MEMBER)).toEqual({ state: 'open', key: KEY });
+    await act(async () => void next.deps.session.signOut());
+    next.rerender();
+    await act(async () => {});
+    expect(d.items(`zuz.openSend.${MEMBER}`)).toBe(KEY);
+    await act(async () => void next.deps.session.signIn(tokens));
+    next.rerender();
+    expect(next.sends().open(MEMBER)).toEqual({ state: 'open', key: KEY });
+    expect(next.sends().open(OTHER)).toEqual({ state: 'absent' });
+  });
+
+  it('the built app renews an expiring token before it closes a key, and sends the renewed one', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const jwt = (n: number) => `h.${btoa(JSON.stringify({ sub: MEMBER, n }))}.s`;
+    const sent: [string, string | null][] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      sent.push([path, new Headers(init?.headers).get('authorization')]);
+      const body = path.endsWith('/refresh') ? { accessToken: jwt(2), refreshToken: 'rt2', accessExpiresAt: '2099-01-01T00:00:00Z' } : { closed: true };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const deps = createRootDeps(config, { native: { ...fakeNativeStore(), passkey: fakePasskey().passkey }, fetch });
+    deps.session.signIn({ ...tokens, accessToken: jwt(1), accessExpiresAt: '2020-01-01T00:00:00Z' });
+    expect(await deps.api.perDiem.closeSendKey(KEY, MEMBER)).toEqual({ closed: true });
+    expect(sent).toEqual([
+      ['/auth/token/refresh', 'Bearer rt'],
+      ['/per-diem-sends/close', `Bearer ${jwt(2)}`],
+    ]);
+  });
+
+  it('it survives a session that ended by itself', async () => {
+    const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
+    native.secureStore.setItem('zuz.session', JSON.stringify({ ...tokens, accessExpiresAt: '2020-01-01T00:00:00Z' }));
+    native.secureStore.setItem(`zuz.openSend.${MEMBER}`, KEY);
+    const refused = (async () => new Response(JSON.stringify({ type: 'about:blank', title: 'UNAUTHENTICATED', status: 401, code: 'UNAUTHENTICATED' }), { status: 401 })) as typeof globalThis.fetch;
+    const m = await mount({ native, fetch: refused }, false);
+    await act(async () => void (await m.deps.restore));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    m.rerender();
+    expect(native.secureStore.getItem('zuz.session')).toBeNull();
+    expect(native.secureStore.getItem(`zuz.openSend.${MEMBER}`)).toBe(KEY);
+    await act(async () => void m.deps.session.signIn(tokens));
+    m.rerender();
+    expect(m.sends().open(MEMBER)).toEqual({ state: 'open', key: KEY });
+  });
+});
+
 describe('launch restores the stored session (T-1251, TST-AUTH-007)', () => {
   const START = Date.parse('2026-12-08T09:00:00.000Z');
   const now = () => new Date(START);

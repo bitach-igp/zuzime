@@ -16,6 +16,7 @@ import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
 import { DeviceProvider, type Device } from '../src/device.ts';
+import { appLocale } from '../src/device-language.ts';
 import { LocaleProvider, t, useLocale, type Locale } from '../src/i18n.ts';
 import { OpenerProvider, type Opener } from '../src/linking.ts';
 import { forgetUnsettledOrder } from './card/card.model.ts';
@@ -29,6 +30,7 @@ import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
 import { expectedRpId, nativeAuthenticator } from '../src/native-passkeys.ts';
+import { createOpenSends, OpenSendsProvider, type OpenSends } from '../src/open-send.ts';
 import { pendingLoad } from '../src/pending-load.ts';
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
@@ -60,6 +62,8 @@ export interface PersonaPicker {
 export interface RootDeps {
   api: Api;
   session: Session;
+  /** The key of a per-diem send that got no answer, for each member (T-1900). Kept through sign-out. */
+  openSends: OpenSends;
   authenticator: Authenticator;
   opener: Opener;
   locale: Locale;
@@ -220,6 +224,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
           <SharedAppearanceProvider value={shared}>
             <ConsentGateProvider value={deps.consent}>
               <SessionProvider value={deps.session}>
+               <OpenSendsProvider value={deps.openSends}>
                <SeenStoreProvider value={deps.seenStore}>
                 <AuthenticatorProvider value={deps.authenticator}>
                   <OpenerProvider value={deps.opener}>
@@ -251,6 +256,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                   </OpenerProvider>
                 </AuthenticatorProvider>
                </SeenStoreProvider>
+               </OpenSendsProvider>
               </SessionProvider>
             </ConsentGateProvider>
           </SharedAppearanceProvider>
@@ -438,6 +444,7 @@ export interface Platform {
   storage?: Storage | undefined;
   /** `?persona=` on web: a recording opens the app already signed-in-ready as someone. */
   persona?: string | undefined;
+  /** The browser's language. A phone's comes with its native bindings (T-1931). */
   language?: string | undefined;
   /** The browser's navigator, for the device binding (T-0528). */
   navigator?: BrowserNavigator | undefined;
@@ -489,14 +496,17 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     ...(platform.fetch ? { fetch: platform.fetch } : {}),
   });
   const clientFor = (accessToken: string) => createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(platform.fetch ? { fetch: platform.fetch } : {}) });
-  const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
+  const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
   const opener: Opener = { openURL: (url) => Linking.openURL(url).then(() => undefined), openSettings: () => Linking.openSettings() };
   return {
     api,
     session,
+    // This device only, as the install id; the browser's storage on web (T-1900).
+    openSends: createOpenSends(secure ? secureInstallIdStore(secure) : platform.storage),
     authenticator,
     opener,
-    locale: platform.language?.startsWith('he') ? 'he' : 'en',
+    // A phone's own language (T-1931), which holds a choice made for this app in the phone's settings; a browser's on web.
+    locale: appLocale(platform.native ? platform.native.language : platform.language),
     // A phone answers from its own modules (T-1254); web and tests keep the browser's.
     device: platform.native?.device ?? webDevice(platform.navigator),
     ...(platform.native?.scanSheet ? { scanSheet: platform.native.scanSheet } : {}),

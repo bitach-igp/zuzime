@@ -20,7 +20,7 @@ import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
 import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
 import { RefundRecon } from '@zuz/api/wallet/refund-recon';
 import { CROWDED_PROVIDER } from '@zuz/api/webhooks/crowded';
-import { FundingError, type BankPort, type BillingPort, type EsimPort, type FundingPort, type FundingStatementPort, type FederatedIdPPort, type FxPort, type InstitutionBankingPort, type InsurancePort, type KybPort, type Market, type MemberAccountPort, type NotifyPort, NotifyService, type OrgIdPPort, type ProviderRegistry } from '@zuz/ports';
+import { FundingError, type BankPort, type BillingPort, type EsimPort, type EventsPort, type FundingPort, type FundingStatementPort, type FederatedIdPPort, type FxPort, type InstitutionBankingPort, type InsurancePort, type KybPort, type Market, type MemberAccountPort, type NotifyPort, NotifyService, type OrgIdPPort, type ProviderRegistry } from '@zuz/ports';
 import { guarded, minorToNumber, stdoutMetrics, type Metrics } from '@zuz/domain';
 import { z } from 'zod';
 import { EXPIRE_INTENTS_CYCLE_MS, ExpireIntentsJob } from './agent/expire-intents.ts';
@@ -42,6 +42,7 @@ import { BalanceProof } from './ledger/balance-proof.ts';
 import { PROJECTION_BACKFILL_CYCLE_MS, ProjectionBackfillJob } from './ledger/projection-backfill.ts';
 import { PROJECTION_CARD_SWEEP_CYCLE_MS, ProjectionCardSweepJob, type ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { MonitoringJob } from './monitoring/job.ts';
+import { WebhookDelivery } from './notify/webhook-delivery.ts';
 import { ProjectionRecon } from './recon/projection-recon.ts';
 import { ReconJob } from './recon/recon.ts';
 import { FundingStatementSource } from './recon/statement-source.ts';
@@ -314,6 +315,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // The only sink today is the outbound-events service (T-0803); it ignores messages that are not institution events and
   // sends the rest through the events port (the simulator in tests), so the drain is harmless where no endpoint exists.
   const outbox = new OutboxPublisher(db, s.outbound);
+  const webhookDelivery = new WebhookDelivery({ port: registry.resolve<EventsPort>('events', market), flags: s.flags, metrics, clock });
   const proof = new BalanceProof(db);
   const sync = new CatalogueSync(db, clock);
   // Directory drift (T-0791): resolved when it runs; a market with no `org-idp` binding, or `auth.orgSso` off, does nothing.
@@ -364,7 +366,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'metrics-recon', scope: 'club', everyMs: METRICS_SWEEP_CYCLE_MS, run: () => reportReconBreaks(db, metrics, clock()) },
     { name: 'card-token-events', scope: 'market', everyMs: TOKEN_EVENTS_CYCLE_MS, run: () => tokenEvents.run() },
     { name: 'billing-events', scope: 'market', everyMs: BILLING_EVENTS_CYCLE_MS, run: () => billingEvents.run() },
-    { name: 'outbox-publish', scope: 'club', everyMs: OUTBOX_PUBLISH_CYCLE_MS, run: () => outbox.publishBatch() },
+    // The publish first: the delivery step starts only after it answered and never throws (T-1826).
+    { name: 'outbox-publish', scope: 'club', everyMs: OUTBOX_PUBLISH_CYCLE_MS, run: async () => ({ ...(await outbox.publishBatch()), ...(await webhookDelivery.run()) }) },
     // New-device and passkey-added alerts from the durable auth-event outbox (T-1127); counts and error classes only.
     { name: 'auth-event-deliver', scope: 'club', everyMs: AUTH_EVENT_CYCLE_MS, run: () => s.authEventDelivery.run() },
     // The money sweep first: the notice step starts only after it answered, never throws and answers within its own limit (T-1783).

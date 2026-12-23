@@ -9,6 +9,8 @@ import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { StaticFlags, type FeatureFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
+import type { Database } from '../db.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { socialBrowser, SOCIAL_TEST } from '../test-social.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
@@ -400,6 +402,38 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
     (await db.query<{ dedupe_key: string; status: string; payload: { provider: string } }>(`select dedupe_key, status, payload from ops.case where kind = 'apple_revoke_failed' and payload->>'partyId' = $1 order by opened_at, id`, [partyId])).rows;
   const sealed = async (partyId: string) => (await app.services.identity.findFederatedToken(partyId, 'apple'))!;
   const hashOf = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+
+  /** A member whose old device takes pushes and who chose Hebrew. */
+  async function hebrewMember() {
+    const m = await member();
+    const token = `ExponentPushToken[lang-${m.n}]`;
+    await app.services.identity.upsertDevice({ partyId: m.partyId, deviceId: `old-${m.n}`, firstSeenAt: NOW.toISOString(), lastSeenAt: NOW.toISOString(), pushToken: token });
+    await new PostgresPreferenceStore(db).set(m.partyId, { language: 'he' }, NOW);
+    const alerts = (notify: NotifySimulator) => notify.sent.filter((s) => s.to === token).map((s) => [s.template, s.category, s.locale]);
+    return { ...m, alerts };
+  }
+
+  it('Hebrew for a member who chose it', async () => {
+    const m = await hebrewMember();
+    await m.recover();
+    expect(m.alerts(host.simulators.notify)).toEqual([['security.account_recovered', 'security', 'he']]);
+  });
+
+  it.each([
+    ['fails', () => Promise.reject(new Error('connection lost'))],
+    ['does not answer', () => new Promise<never>(() => undefined)],
+  ] as const)('English when the read fails, and the alert still goes out in the same run (the read %s)', async (_name, answer) => {
+    const m = await hebrewMember();
+    const broken: Database = {
+      transaction: (fn) => db.transaction(fn),
+      query: <R>(text: string, params?: readonly unknown[]) => (text.includes('legal.consent') ? answer() : db.query<R>(text, params)),
+    };
+    const notify = new NotifySimulator();
+    const service = new RecoveryService(app.services.identity, app.services.otp, app.services.passkeys, app.services.tokens, notify, { now: () => NOW }, () => revoker(), broken);
+    const complete = await m.prepare(service);
+    expect((await complete()).tokens).toBeDefined();
+    expect(m.alerts(notify)).toEqual([['security.account_recovered', 'security', 'en']]);
+  });
 
   it('after a recovery neither provider signs the person in, and the unfinished link flow is gone', async () => {
     const m = await member();

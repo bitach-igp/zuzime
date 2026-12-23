@@ -612,7 +612,7 @@ describe('publish while webhooks.outbound is off (T-1825, REQ-NOT-002)', () => {
   beforeAll(async () => {
     fdb = await createTestDatabase();
     const { registry } = createRegistry('sandbox', systemClock(), {
-      events: { provider: 'in-house', store: new PostgresWebhookStore(fdb), secrets: () => new MemoryWebhookSecrets(), transport: async () => { posted += 1; throw new Error('no request is made here'); } },
+      events: { provider: 'in-house', store: () => new PostgresWebhookStore(fdb), secrets: () => new MemoryWebhookSecrets(), transport: async () => { posted += 1; throw new Error('no request is made here'); } },
     });
     const base = { db: fdb, registry, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW };
     app = createApp({ ...base, signingKey: await generateSigningKey(), flags });

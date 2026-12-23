@@ -1,6 +1,6 @@
 // T-0524 P07 add money (screen rows of TST-WAL-002 card and wallet loads, TST-WAL-003 ACH hold,
 // TST-WAL-006 the other purse at the club rate). Money is compared as bigint.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { FundApi, FundMember, FxQuote, Load } from '../../src/api.ts';
@@ -8,7 +8,7 @@ import { COPY } from '../../src/i18n.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createPendingLoadStore, type PendingLoad, type PendingLoadStore } from '../../src/pending-load.ts';
 import { recordingOpener, type Opener } from '../../src/linking.ts';
-import { createAddMoneyModel, HOSTED_DETAILS, METHODS, methodsFor, type PaymentSheet, parseAmount } from './add-money.model.ts';
+import { createAddMoneyModel, HOSTED_DETAILS, REQUEST_TIMEOUT_MS, RETURN_GAP_MS, METHODS, methodsFor, type PaymentSheet, parseAmount } from './add-money.model.ts';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const SELF = '0190a0a0-0000-7000-8000-000000000001';
@@ -25,7 +25,7 @@ class Problem extends Error {
 
 const quoteFor = (fromMinor: string, totalMinor: string, expiresInS = 30): FxQuote => ({ quoteId: 'q1', from: { minor: fromMinor, currency: 'USD' }, total: { minor: totalMinor, currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + expiresInS * 1000).toISOString() });
 
-function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown } = {}) {
+function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void } = {}) {
   const loads: { input: Parameters<FundApi['createLoad']>[0]; key: string }[] = [];
   const quotes: unknown[] = [];
   const sheets: string[] = [];
@@ -67,6 +67,7 @@ function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & 
     now: opts.now ?? (() => NOW),
     ...(opts.pending ? { pending: opts.pending } : {}),
     ...(opts.partyId ? { partyId: opts.partyId } : {}),
+    ...(opts.onActive ? { onActive: opts.onActive } : {}),
   });
   return { model, loads, quotes, sheets, opener };
 }
@@ -252,7 +253,7 @@ describe('payment page (T-1451)', () => {
     await model.confirm();
     expect(opener.opened).toEqual([PAGE]);
     expect(sheets).toEqual([]);
-    expect(model.store.get().pending).toEqual({ url: PAGE });
+    expect(model.store.get().pending).toEqual({ url: PAGE, expiresAt: '2026-11-01T10:00:00Z' });
     expect(model.store.get()).toMatchObject({ attemptKey: 'key-1', receipt: undefined, error: undefined });
   });
 
@@ -375,9 +376,9 @@ describe('payment page (T-1451)', () => {
     expect(none.model.store.get().error).toEqual({ key: 'common.error.generic' });
   });
 
-  it('A9 the copy says payment page, seventeen keys, no top-up or wallet', () => {
+  it('A9 the copy says payment page, nineteen keys, no top-up or wallet', () => {
     const keys = Object.keys(COPY.en).filter((k) => k.startsWith('fund.hosted.') || k === 'fund.method.hosted');
-    expect(keys).toHaveLength(17);
+    expect(keys).toHaveLength(19);
     for (const k of keys) {
       expect(COPY.en[k as keyof typeof COPY.en]).not.toMatch(/top[- ]?up|wallet/i);
     }
@@ -445,7 +446,7 @@ describe('payment page (T-1451)', () => {
     const t = await hosted({ loads: [pageLoad(), pageLoad('http://pay.example/x')] });
     await t.model.confirm();
     await t.model.checkPending();
-    expect(t.model.store.get().pending).toEqual({ url: PAGE });
+    expect(t.model.store.get().pending).toEqual({ url: PAGE, expiresAt: '2026-11-01T10:00:00Z' });
     expect(t.model.store.get()).toMatchObject({ error: { key: 'fund.hosted.pageUnavailable' }, attemptKey: 'key-1' });
     expect(t.opener.opened).toEqual([PAGE]);
   });
@@ -862,5 +863,579 @@ describe('TST-WAL-002 the pending payment survives (T-1769)', () => {
     pending.bind({ WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: () => null, setItem: () => { throw new Error('full'); }, deleteItemAsync: async () => undefined });
     const t = await pay(pending, { loads: [done] });
     expect(t.model.store.get().receipt).toMatchObject({ state: 'settled' });
+  });
+});
+
+describe('TST-WAL-002 return and expiry (T-1770)', () => {
+  const lost = () => new TypeError('Failed to fetch');
+  const done: Load = { id: 'l1', amount: AMOUNT, state: 'settled' };
+  const failed: Load = { id: 'l1', amount: AMOUNT, state: 'failed' };
+  const held: Load = { id: 'l1', amount: AMOUNT, state: 'on_hold', holdUntil: '2026-11-04' };
+  /** After the expiry of `pageLoad()`. */
+  const LATER = new Date('2026-11-01T10:00:01Z').getTime();
+  const me = { id: SELF as string | undefined };
+  const clock = { ms: NOW.getTime() };
+  afterEach(() => vi.useRealTimers());
+
+  /** The app's front: `back()` is the member returning to it. */
+  function front() {
+    const listeners = new Set<() => void>();
+    return { listeners, onActive: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)), back: () => listeners.forEach((l) => l()) };
+  }
+  const flush = async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  };
+  const fresh = () => {
+    me.id = SELF;
+    clock.ms = NOW.getTime();
+    return createPendingLoadStore();
+  };
+  async function screenOver(pending: PendingLoadStore, opts: Parameters<typeof setup>[0] = {}) {
+    const app = front();
+    const t = setup({ ach: true, pending, partyId: () => me.id, now: () => new Date(clock.ms), onActive: app.onActive, ...opts });
+    const close = t.model.watch();
+    await t.model.load();
+    return { ...t, app, close };
+  }
+  /** A screen that has just opened the payment page. */
+  async function pay(pending: PendingLoadStore, loads: (Load | Error)[], opts: Parameters<typeof setup>[0] = {}) {
+    const t = await screenOver(pending, { loads, ...opts });
+    t.model.setMethod('hosted');
+    t.model.setAmount('100');
+    t.model.setConsent(true);
+    await t.model.confirm();
+    return t;
+  }
+  const back = async (t: { app: ReturnType<typeof front> }) => {
+    t.app.back();
+    await flush();
+  };
+  /** A request held open until the test answers it. */
+  function gate() {
+    let open!: () => void;
+    const shut = new Promise<void>((r) => (open = r));
+    return { shut, open };
+  }
+  /** A phone's store, kept across launches; `full` makes its next writes fail. */
+  function phone() {
+    const items = new Map<string, string>();
+    const state = { full: false };
+    return { state, items, WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { if (state.full) throw new Error('full'); items.set(k, v); }, deleteItemAsync: async (k: string) => void items.delete(k) };
+  }
+
+  it('a return with a payment pending posts once with the same key and body and opens no page', async () => {
+    const t = await pay(fresh(), [pageLoad(), pageLoad()]);
+    await back(t);
+    expect(t.loads).toEqual([{ input: HOSTED_BODY, key: 'key-1' }, { input: HOSTED_BODY, key: 'key-1' }]);
+    expect(t.opener.opened).toEqual([PAGE]);
+    expect(t.model.store.get().notice).toEqual({ key: 'fund.hosted.stillPending' });
+  });
+
+  it('a return opens no payment sheet', async () => {
+    const sheet: Load = { id: 'l1', amount: AMOUNT, state: 'requires_action', clientSecret: 's1' };
+    const pending = fresh();
+    await pay(pending, [lost()]);
+    const next = await screenOver(pending, { loads: [lost(), sheet] });
+    await back(next);
+    clock.ms += RETURN_GAP_MS;
+    await back(next);
+    expect(next.sheets).toEqual([]);
+  });
+
+  it('two returns within 5 seconds make one check, and a later one checks again', async () => {
+    const t = await pay(fresh(), [pageLoad(), pageLoad(), pageLoad()]);
+    await back(t);
+    clock.ms += RETURN_GAP_MS - 1;
+    await back(t);
+    expect(t.loads).toHaveLength(2);
+    clock.ms += 1;
+    await back(t);
+    expect(t.loads).toHaveLength(3);
+  });
+
+  it('a return within 5 seconds of a check by button sends nothing', async () => {
+    const t = await pay(fresh(), [pageLoad(), pageLoad()]);
+    await t.model.checkPending();
+    await back(t);
+    expect(t.loads).toHaveLength(2);
+  });
+
+  it('a phone clock set back does not stop the next return from checking', async () => {
+    const t = await pay(fresh(), [pageLoad(), pageLoad(), pageLoad()]);
+    await back(t);
+    clock.ms -= 3_600_000;
+    await back(t);
+    expect(t.loads).toHaveLength(3);
+  });
+
+  it('a return during a check posts nothing more', async () => {
+    const g = gate();
+    let posts = 0;
+    const t = await pay(fresh(), [pageLoad(), pageLoad()], { onPost: () => (++posts > 1 ? g.shut : undefined) });
+    await back(t);
+    clock.ms += RETURN_GAP_MS;
+    await back(t);
+    expect(t.loads).toHaveLength(2);
+    g.open();
+    await flush();
+  });
+
+  it('a check refused for an expired quote asks for no new quote and makes no new key', async () => {
+    const t = await screenOver(fresh(), { loads: [lost(), refuse(409, 'QUOTE_EXPIRED')] });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    await t.model.confirm();
+    await back(t);
+    expect([t.loads.map((l) => l.key), t.quotes.length]).toEqual([['key-2', 'key-2'], 1]);
+    expect(t.model.store.get().notice).toBeUndefined();
+  });
+
+  it('with nothing pending a return sends nothing', async () => {
+    const t = await screenOver(fresh());
+    await back(t);
+    expect(t.loads).toEqual([]);
+    const after = await pay(fresh(), [done]);
+    clock.ms += RETURN_GAP_MS;
+    await back(after);
+    expect(after.loads).toHaveLength(1);
+  });
+
+  it('after the screen closed the listener is removed and nothing is sent', async () => {
+    const t = await pay(fresh(), [pageLoad()]);
+    const [kept] = t.app.listeners;
+    t.close();
+    expect(t.app.listeners.size).toBe(0);
+    kept!();
+    await t.model.checkPending();
+    expect(t.loads).toHaveLength(1);
+  });
+
+  it('a screen closed before its account is read sends nothing', async () => {
+    const pending = fresh();
+    await pay(pending, [lost()]);
+    const t = setup({ ach: true, pending, partyId: () => me.id });
+    const close = t.model.watch();
+    const loading = t.model.load();
+    close();
+    await loading;
+    expect(t.loads).toEqual([]);
+  });
+
+  it.each([
+    ['signed out', (_p: PendingLoadStore) => void (me.id = undefined)],
+    ['signed out and in again', (p: PendingLoadStore) => p.clear()],
+    ['another member', (_p: PendingLoadStore) => void (me.id = OTHER)],
+  ])('after the member %s a return sends nothing', async (_name, leave) => {
+    const pending = fresh();
+    const t = await pay(pending, [pageLoad()]);
+    leave(pending);
+    await back(t);
+    expect(t.loads).toHaveLength(1);
+  });
+
+  it('a page past its expiry and still waiting is said to be expired, is not opened again and keeps the key', async () => {
+    const t = await pay(fresh(), [pageLoad(), pageLoad()]);
+    expect(t.model.store.get().pending).toEqual({ url: PAGE, expiresAt: '2026-11-01T10:00:00Z' });
+    clock.ms = LATER;
+    await back(t);
+    expect(t.model.store.get()).toMatchObject({ pending: { expired: true }, attemptKey: 'key-1', held: { restored: false } });
+    await t.model.reopen();
+    expect(t.opener.opened).toEqual([PAGE]);
+    await t.model.confirm();
+    expect(t.loads.map((l) => l.key)).toEqual(['key-1', 'key-1', 'key-1']);
+  });
+
+  it('an open screen turns expired on the clock alone, sends nothing and frees nothing', async () => {
+    const pending = fresh();
+    const t = await pay(pending, [pageLoad()]);
+    clock.ms = LATER - 2000;
+    t.model.tick();
+    expect(t.model.store.get().pending?.expired).toBeUndefined();
+    clock.ms = LATER;
+    t.model.tick();
+    expect(t.model.store.get()).toMatchObject({ pending: { expired: true }, attemptKey: 'key-1' });
+    expect(t.loads).toHaveLength(1);
+    expect(pending.read(SELF)?.key).toBe('key-1');
+  });
+
+  it('reopen judges the expiry when pressed', async () => {
+    const t = await pay(fresh(), [pageLoad()]);
+    clock.ms = LATER;
+    await t.model.reopen();
+    expect(t.opener.opened).toEqual([PAGE]);
+    expect(t.model.store.get().pending?.expired).toBe(true);
+  });
+
+  it('a phone clock that is ahead shows the words early and still opens the first page', async () => {
+    const pending = fresh();
+    clock.ms = LATER;
+    const t = await pay(pending, [pageLoad()]);
+    expect(t.opener.opened).toEqual([PAGE]);
+    expect(t.model.store.get()).toMatchObject({ pending: { expired: true }, attemptKey: 'key-1' });
+    expect(pending.read(SELF)?.key).toBe('key-1');
+  });
+
+  it.each([
+    ['still waiting', pageLoad()],
+    ['no answer', lost()],
+    ['a server error', refuse(500, 'INTERNAL')],
+    ['a refusal', refuse(403, 'FORBIDDEN')],
+  ])('after the expiry, %s keeps the record and the key', async (_name, answer) => {
+    const pending = fresh();
+    const t = await pay(pending, [pageLoad(), answer as Load | Error]);
+    clock.ms = LATER;
+    await back(t);
+    expect(pending.read(SELF)?.key).toBe('key-1');
+    expect(t.model.store.get()).toMatchObject({ pending: { url: PAGE }, attemptKey: 'key-1', held: { restored: false } });
+  });
+
+  it('a check after the expiry that answers failed frees the member, and the next payment has a new key', async () => {
+    const pending = fresh();
+    const t = await pay(pending, [pageLoad(), failed, pageLoad()]);
+    clock.ms = LATER;
+    await back(t);
+    expect([pending.read(SELF), t.model.store.get().held, t.model.store.get().pending]).toEqual([undefined, undefined, undefined]);
+    t.model.setConsent(true);
+    await t.model.confirm();
+    expect(t.loads.map((l) => l.key)).toEqual(['key-1', 'key-1', 'key-2']);
+  });
+
+  it('a check after the expiry that answers settled shows the receipt', async () => {
+    const t = await pay(fresh(), [pageLoad(), done]);
+    clock.ms = LATER;
+    await back(t);
+    expect(t.model.store.get()).toMatchObject({ receipt: { state: 'settled' }, pending: undefined });
+  });
+
+  it('a request that never answers ends as unknown after the bound, and the next check is sent', async () => {
+    vi.useFakeTimers();
+    const pending = fresh();
+    let posts = 0;
+    const t = await screenOver(pending, { onPost: () => (++posts === 1 ? new Promise(() => undefined) : undefined), loads: [done] });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    void t.model.confirm();
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS - 1);
+    expect(t.model.store.get().busy).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.model.store.get()).toMatchObject({ busy: false, attemptKey: 'key-1', held: { restored: false }, error: { key: 'common.error.generic' } });
+    expect(pending.read(SELF)?.key).toBe('key-1');
+    await back(t);
+    expect(t.loads.map((l) => l.key)).toEqual(['key-1', 'key-1']);
+    expect(t.model.store.get().receipt).toMatchObject({ state: 'settled' });
+  });
+
+  /** A first post past its bound, then repeated and refused on the same screen, so the record is let go; `answer()` then lets the first one answer. */
+  async function lateAfterRefusal(late: Load, pending: PendingLoadStore) {
+    vi.useFakeTimers();
+    const g = gate();
+    let posts = 0;
+    const t = await screenOver(pending, { onPost: () => (++posts === 1 ? g.shut : undefined), loads: [refuse(403, 'FORBIDDEN'), late] });
+    t.model.setMethod('hosted');
+    t.model.setAmount('100');
+    t.model.setConsent(true);
+    void t.model.confirm();
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    await t.model.checkPending();
+    expect(pending.read(SELF)).toBeUndefined();
+    const answer = async () => {
+      g.open();
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { ...t, answer };
+  }
+
+  it('a load that answers past the bound is recorded and not shown or opened', async () => {
+    const pending = fresh();
+    const t = await lateAfterRefusal(pageLoad(), pending);
+    const before = t.model.store.get();
+    await t.answer();
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+    expect(t.model.store.get()).toBe(before);
+    expect(t.opener.opened).toEqual([]);
+  });
+
+  it('an answer past the bound leaves a newer attempt and a signed-out phone alone', async () => {
+    const newer: PendingLoad = { partyId: SELF, key: 'key-newer', body: { memberPartyId: SELF, amount: AMOUNT, method: 'card', purseCurrency: 'USD' } };
+    const pending = fresh();
+    const t = await lateAfterRefusal(pageLoad(), pending);
+    pending.write(SELF, newer);
+    await t.answer();
+    expect(pending.read(SELF)).toEqual(newer);
+    const out = fresh();
+    const u = await lateAfterRefusal(pageLoad(), out);
+    out.clear();
+    await u.answer();
+    expect(out.read(SELF)).toBeUndefined();
+  });
+
+  it.each([
+    ['settled', done, { receipt: { state: 'settled' } }],
+    ['on hold', held, { receipt: { state: 'on_hold' } }],
+    ['failed', failed, { error: { key: 'fund.hosted.failed' } }],
+  ])('a final answer (%s) that arrives after the close shows at the next visit, once', async (_name, answer, shows) => {
+    const pending = fresh();
+    const g = gate();
+    let posts = 0;
+    const t = await screenOver(pending, { loads: [answer], onPost: () => (++posts === 1 ? g.shut : undefined) });
+    t.model.setMethod('hosted');
+    t.model.setAmount('100');
+    t.model.setConsent(true);
+    const paying = t.model.confirm();
+    t.close();
+    g.open();
+    await paying;
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+    const next = await screenOver(pending, { loads: [answer] });
+    expect(next.loads).toEqual([{ input: HOSTED_BODY, key: 'key-1' }]);
+    expect(next.model.store.get()).toMatchObject(shows);
+    expect(pending.read(SELF)).toBeUndefined();
+    const third = await screenOver(pending);
+    expect([third.loads, third.model.store.get().receipt, third.model.store.get().error]).toEqual([[], undefined, undefined]);
+  });
+
+  it('a final answer another screen has already shown is not kept by a closed one', async () => {
+    const pending = fresh();
+    const g = gate();
+    let posts = 0;
+    const t = await screenOver(pending, { loads: [done], onPost: () => (++posts === 1 ? g.shut : undefined) });
+    t.model.setAmount('100');
+    t.model.setMethod('card');
+    const paying = t.model.confirm();
+    t.close();
+    await screenOver(pending, { loads: [done] });
+    g.open();
+    await paying;
+    expect(pending.read(SELF)).toBeUndefined();
+  });
+
+  it.each([
+    ['a flag that is off', refuse(404, 'FEATURE_OFF')],
+    ['a closed account', refuse(403, 'FORBIDDEN')],
+    ['an unreadable address', refuse(422, 'VALIDATION_FAILED', HOSTED_DETAILS.address)],
+  ])('an answer whose save failed, then a restart and %s, keeps the record', async (_name, refusal) => {
+    const secure = phone();
+    const first = fresh();
+    first.bind(secure);
+    // The record is saved before the request; the save of what the answer said fails.
+    await pay(first, [pageLoad()], { onPost: () => void (secure.state.full = true) });
+    secure.state.full = false;
+    const restarted = createPendingLoadStore();
+    restarted.bind(secure);
+    const next = await screenOver(restarted, { loads: [refusal, refusal] });
+    expect(restarted.read(SELF)?.key).toBe('key-1');
+    expect(next.model.store.get()).toMatchObject({ attemptKey: 'key-1', held: { restored: true } });
+    clock.ms += RETURN_GAP_MS;
+    await back(next);
+    expect(restarted.read(SELF)?.key).toBe('key-1');
+  });
+
+  it('a failed answer takes away the receipt an earlier check showed', async () => {
+    const processing: Load = { id: 'l1', amount: AMOUNT, state: 'processing' };
+    const t = await pay(fresh(), [pageLoad(), processing, failed]);
+    await t.model.checkPending();
+    expect(t.model.store.get().receipt).toMatchObject({ state: 'processing' });
+    clock.ms += RETURN_GAP_MS;
+    await back(t);
+    expect(t.model.store.get()).toMatchObject({ receipt: undefined, error: { key: 'fund.hosted.failed' } });
+  });
+
+  it('a payment is marked as of unknown outcome after a check with no answer, until the next answer', async () => {
+    const t = await pay(fresh(), [pageLoad(), lost(), pageLoad()]);
+    expect(t.model.store.get().held).toEqual({ amount: { minor: 10000n, currency: 'USD' }, restored: false });
+    await t.model.checkPending();
+    expect(t.model.store.get().held).toMatchObject({ unknown: true });
+    await t.model.checkPending();
+    expect(t.model.store.get().held).toEqual({ amount: { minor: 10000n, currency: 'USD' }, restored: false });
+  });
+
+  it('a screen closed when its quote is refused as expired says nothing of a fresh one', async () => {
+    const g = gate();
+    const t = await screenOver(fresh(), { loads: [refuse(409, 'QUOTE_EXPIRED')], onPost: () => g.shut });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    const paying = t.model.confirm();
+    t.close();
+    g.open();
+    await paying;
+    expect([t.model.store.get().notice, t.quotes.length]).toEqual([undefined, 1]);
+  });
+
+  /** A first post past its bound; `refuseLate(error)` then lets it end in that refusal. */
+  async function pastBound(pending: PendingLoadStore, opts: Parameters<typeof setup>[0] = {}) {
+    vi.useFakeTimers();
+    let refuseLate!: (e: Error) => Promise<unknown>;
+    const out = new Promise<never>((_ok, no) => (refuseLate = (e) => (no(e), vi.advanceTimersByTimeAsync(0))));
+    let posts = 0;
+    const t = await screenOver(pending, { onPost: () => (++posts === 1 ? out : undefined), ...opts });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    void t.model.confirm();
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    return { ...t, refuseLate };
+  }
+
+  it.each([
+    ['a cancelled passkey', new PasskeyCancelled()],
+    ['no passkey on the device', new NoPasskey()],
+    ['a refusal', refuse(422, 'LIMIT_EXCEEDED')],
+  ])('%s that ends a first post past its bound lets the record go as in time', async (_name, error) => {
+    const pending = fresh();
+    const t = await pastBound(pending);
+    await t.refuseLate(error);
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+  });
+
+  it.each([
+    ['a lost answer', lost()],
+    ['a server error', refuse(500, 'INTERNAL')],
+    ['a conflict', refuse(409, 'IDEMPOTENCY_CONFLICT')],
+  ])('%s past the bound keeps the record', async (_name, error) => {
+    const pending = fresh();
+    const t = await pastBound(pending);
+    await t.refuseLate(error);
+    expect(pending.read(SELF)?.key).toBe('key-1');
+    expect(t.model.store.get().held).toBeDefined();
+  });
+
+  it('a late refusal keeps the record once the same key has been posted again', async () => {
+    const pending = fresh();
+    const t = await pastBound(pending, { loads: [lost()] });
+    await t.model.checkPending();
+    await t.refuseLate(new PasskeyCancelled());
+    expect(pending.read(SELF)?.key).toBe('key-1');
+    expect(t.model.store.get().held).toBeDefined();
+  });
+
+  it('a late refusal keeps the record after the member changed', async () => {
+    const pending = fresh();
+    const t = await pastBound(pending);
+    me.id = OTHER;
+    await t.refuseLate(new PasskeyCancelled());
+    expect(pending.peek()?.key).toBe('key-1');
+  });
+
+  it('a late refusal of a repeat after a restart keeps the record', async () => {
+    const secure = phone();
+    const first = fresh();
+    first.bind(secure);
+    await pay(first, [lost()]);
+    const restarted = createPendingLoadStore();
+    restarted.bind(secure);
+    vi.useFakeTimers();
+    let refuseLate!: (e: Error) => void;
+    const out = new Promise<never>((_ok, no) => (refuseLate = no));
+    void screenOver(restarted, { onPost: () => out });
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    refuseLate(new PasskeyCancelled());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(restarted.read(SELF)?.key).toBe('key-1');
+  });
+
+  /** A request held open until the test releases it, to its screen's next answer, or refuses it. */
+  function openRequest() {
+    let release!: () => void;
+    let refusal!: (e: Error) => void;
+    const request = new Promise<void>((ok, no) => {
+      release = ok;
+      refusal = no;
+    });
+    return { request, release, refusal };
+  }
+  /** A screen whose nth load request is the held one, whatever the others answer. */
+  async function screenHolding(pending: PendingLoadStore, nth: number, out: Promise<unknown>, loads: (Load | Error)[] = []) {
+    let posts = 0;
+    return screenOver(pending, { loads, onPost: () => (++posts === nth ? out : undefined) });
+  }
+  async function confirmHosted(t: Awaited<ReturnType<typeof screenOver>>) {
+    t.model.setMethod('hosted');
+    t.model.setAmount('100');
+    t.model.setConsent(true);
+    void t.model.confirm();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  const forbidden = () => refuse(403, 'FORBIDDEN');
+
+  it('a late refusal of the first post keeps a page another screen has been answered with since the record was let go', async () => {
+    vi.useFakeTimers();
+    const pending = fresh();
+    const first = openRequest();
+    const a = await screenHolding(pending, 1, first.request, [forbidden()]);
+    await confirmHosted(a);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    const b = await screenOver(pending, { loads: [lost(), pageLoad()] });
+    await a.model.checkPending();
+    expect(pending.read(SELF)).toBeUndefined();
+    await b.model.checkPending();
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+    first.refusal(new PasskeyCancelled());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+  });
+
+  it.each([
+    ['past the bound', REQUEST_TIMEOUT_MS],
+    ['within the bound', 0],
+  ])('a refusal of the first post %s lets nothing go while another screen is still sending the key', async (_name, wait) => {
+    vi.useFakeTimers();
+    const pending = fresh();
+    const first = openRequest();
+    const repeat = openRequest();
+    const a = await screenHolding(pending, 1, first.request);
+    await confirmHosted(a);
+    const c = await screenHolding(pending, 2, repeat.request, [lost(), pageLoad()]);
+    await screenOver(pending, { loads: [forbidden()] });
+    expect(pending.read(SELF)).toBeUndefined();
+    void c.model.checkPending();
+    await vi.advanceTimersByTimeAsync(wait);
+    first.refusal(new PasskeyCancelled());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(a.model.store.get().held).toBeDefined();
+    // The held request now ends, with the next of its screen's answers.
+    repeat.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+  });
+
+  it('a late refusal keeps a record that says the server has answered', async () => {
+    const pending = fresh();
+    const t = await pastBound(pending);
+    const record = pending.read(SELF)!;
+    pending.write(SELF, { ...record, answered: true });
+    await t.refuseLate(new PasskeyCancelled());
+    expect(pending.read(SELF)).toMatchObject({ key: 'key-1', answered: true });
+    expect(t.model.store.get().held).toBeDefined();
+  });
+
+  it('a passkey cancelled past the bound on the only post brings the form back with its words, and the member can go on', async () => {
+    const pending = fresh();
+    const t = await pastBound(pending, { loads: [new PasskeyCancelled(), done] });
+    await t.refuseLate(new PasskeyCancelled());
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+    expect(t.model.store.get()).toMatchObject({ needsStepUp: true, error: undefined, busy: false });
+    // Cancelled again, on the same key: still nothing was sent, so still nothing is held.
+    await t.model.confirm();
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+    await t.model.confirm();
+    expect(t.model.store.get()).toMatchObject({ needsStepUp: false, receipt: { state: 'settled' } });
+  });
+
+  it('a passkey cancelled twice in time on one key leaves nothing held either time', async () => {
+    const pending = fresh();
+    const t = await screenOver(pending, { loads: [new PasskeyCancelled(), new PasskeyCancelled()] });
+    t.model.setMethod('card');
+    t.model.setAmount('100');
+    await t.model.confirm();
+    await t.model.confirm();
+    expect(t.loads.map((l) => l.key)).toEqual(['key-1', 'key-1']);
+    expect([pending.read(SELF), t.model.store.get().held]).toEqual([undefined, undefined]);
+  });
+
+  it('a refusal past the bound shows its own words', async () => {
+    const t = await pastBound(fresh());
+    await t.refuseLate(refuse(422, 'LIMIT_EXCEEDED'));
+    expect(t.model.store.get().error).toEqual({ key: 'fund.limit' });
   });
 });
