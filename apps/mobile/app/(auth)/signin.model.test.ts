@@ -2,7 +2,9 @@
 // TST-AUTH-002 (REQ-AUTH-002): passkey is the default sign-in; OTP appears only behind "Can't use passkey?".
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type ApiProblem as SdkProblem } from '@zuz/sdk';
-import type { AuthApi, MyConsents, OtpPurpose } from '../../src/api.ts';
+import type { AuthApi, MyConsents, OtpPurpose, SocialApi } from '../../src/api.ts';
+import type { BrowserAnswer, BrowserSignIn } from '../../src/browser-sign-in.ts';
+import { COPY } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { fakeAuthenticator } from '../../src/passkeys.ts';
 import { memorySession } from '../../src/session.ts';
@@ -585,5 +587,227 @@ describe('M03 sign-up: the referral field also follows the public growth.referra
     await typed.model.submitCode();
     await typed.model.createPasskey();
     expect(typed.registered.at(-1)).toEqual({ purpose: 'register', response: true, referralCode: 'WXYZ2345' });
+  });
+});
+
+describe('continue with Apple or Google (T-1919, TST-AUTH-004)', () => {
+  const PAIR = { accessToken: 'at-social', refreshToken: 'rt-social', accessExpiresAt: '2026-11-01T09:10:00Z' };
+  const code = { status: 'code', code: 'CODE', verifier: 'VERIFIER' } as const;
+  const problem = (error: string, status: number) => () => Promise.reject(new ApiProblem(error, status));
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  /** The browser runs `begin` and then answers what the test says, or waits for `answer`. */
+  function socialSetup(o: { list?: () => Promise<unknown>; back?: BrowserAnswer | 'waits'; start?: () => Promise<never>; exchange?: () => Promise<{ tokens: typeof PAIR & { restrictedUntil?: string } }>; noBrowser?: boolean; deps?: Partial<Parameters<typeof createSignInModel>[0]> } = {}) {
+    const calls: unknown[] = [];
+    const waiting: ((a: BrowserAnswer) => void)[] = [];
+    const social = {
+      providers: async () => (calls.push('providers'), (o.list ?? (async () => ({ providers: ['apple', 'google'] })))()),
+      start: async (i: unknown) => (calls.push(['start', i]), o.start ? o.start() : { url: 'https://provider.example/a', expiresAt: '2026-11-01T09:10:00Z' }),
+      exchange: async (i: unknown) => (calls.push(['exchange', i]), o.exchange ? o.exchange() : { tokens: PAIR }),
+    } as unknown as SocialApi;
+    const ended = vi.fn();
+    const browser: BrowserSignIn = {
+      async run(begin) {
+        calls.push(['open', await begin('CHALLENGE')]);
+        return o.back === 'waits' ? new Promise((r) => void waiting.push(r)) : (o.back ?? code);
+      },
+      end: ended,
+    };
+    const auth = fakeAuthApi();
+    const session = memorySession('test-install');
+    const router = memoryRouter('/sign-in');
+    const model = createSignInModel({ api: auth.api, authenticator: fakeAuthenticator(), session, router, now, locale: 'en', social, ...(o.noBrowser ? {} : { browser }), ...o.deps });
+    return { model, calls, waiting, ended, session, router, state: () => model.store.get() };
+  }
+  const ready = async (o?: Parameters<typeof socialSetup>[0]) => {
+    const s = socialSetup(o);
+    await flush();
+    return s;
+  };
+
+  it('offers both when the API lists both, in whatever order', async () => {
+    const s = socialSetup();
+    expect(s.state().socialOffered).toBe(false);
+    await flush();
+    expect(s.state().socialOffered).toBe(true);
+    expect((await ready({ list: async () => ({ providers: ['google', 'apple'] }) })).state().socialOffered).toBe(true);
+  });
+
+  it('offers neither for an empty list, one provider, a failed or malformed list', async () => {
+    const lists = [async () => ({ providers: [] }), async () => ({ providers: ['apple'] }), async () => ({ providers: ['google'] }), async () => ({}), problem('FEATURE_OFF', 404), () => { throw new Error('offline'); }];
+    for (const list of lists) {
+      const s = await ready({ list });
+      expect(s.state()).toMatchObject({ socialOffered: false, mode: 'passkey' });
+      expect(s.state().error).toBeUndefined();
+      await s.model.continueWith('apple');
+      expect(s.calls).toEqual(['providers']);
+    }
+  });
+
+  it('a build with no browser offers neither and does not ask', async () => {
+    const s = await ready({ noBrowser: true });
+    expect(s.state().socialOffered).toBe(false);
+    await s.model.continueWith('google');
+    expect(s.calls).toEqual([]);
+  });
+
+  it.each(['apple', 'google'] as const)('signs in with %s: start, browser, exchange, each once, and the pair is stored', async (provider) => {
+    const s = await ready();
+    await s.model.continueWith(provider);
+    expect(s.calls).toEqual(['providers', ['start', { provider, challenge: 'CHALLENGE' }], ['open', 'https://provider.example/a'], ['exchange', { code: 'CODE', verifier: 'VERIFIER' }]]);
+    expect(s.session.current()).toEqual(PAIR);
+    expect(s.router.current()).toBe('/');
+    expect(s.state()).toMatchObject({ mode: 'done', error: undefined, socialRunning: undefined, recoveryHold: false });
+    expect(JSON.stringify(s.state())).not.toMatch(/CODE|VERIFIER|CHALLENGE/);
+  });
+
+  it('goes on as after a passkey: an owed consent, then the profile step', async () => {
+    const owed = [{ docKey: 'terms', version: 1, title: { en: 't', he: 't' }, body: { en: 'b', he: 'b' }, hash: 'h', material: true, effectiveAt: '2026-11-01T00:00:00Z', reason: 'first' }] as MyConsents['pending'];
+    const profile = { get: async () => ({ category: null, program: null, israelConnection: null, updatedAt: null }) };
+    for (const [pending, path] of [[owed, '/(auth)/consent?returnTo=%2F(auth)%2Fprofile%3FreturnTo%3D%252F'], [[], '/(auth)/profile?returnTo=%2F']] as const) {
+      const at: string[] = [];
+      for (const way of ['passkey', 'social'] as const) {
+        const s = await ready({ deps: { legal: { mine: async () => ({ accepted: [], pending: [...pending] }) }, gate: createConsentGate(), profile } });
+        await (way === 'passkey' ? s.model.signInWithPasskey() : s.model.continueWith('google'));
+        await flush();
+        at.push(s.router.current());
+      }
+      expect(at).toEqual([path, path]);
+    }
+  });
+
+  it('a held account keeps its hold', async () => {
+    const until = '2026-11-02T09:00:00Z';
+    const s = await ready({ exchange: async () => ({ tokens: { ...PAIR, restrictedUntil: until } }) });
+    await s.model.continueWith('apple');
+    expect(s.state()).toMatchObject({ mode: 'done', recoveryHold: true });
+    expect(s.session.restrictedUntil()).toBe(until);
+  });
+
+  it('cancelled shows nothing; refused and unavailable each have their words; the passkey stays ready', async () => {
+    for (const [status, error] of [['cancelled', undefined], ['refused', 'signin.social.refused'], ['unavailable', 'signin.social.unavailable']] as const) {
+      const s = await ready({ back: { status } });
+      await s.model.continueWith('apple');
+      expect(s.state(), status).toMatchObject({ mode: 'passkey', busy: false, socialRunning: undefined, error, socialOffered: true });
+      expect(s.calls.some((c) => Array.isArray(c) && c[0] === 'exchange'), status).toBe(false);
+      await s.model.signInWithPasskey();
+      expect(s.session.accessToken(), status).toBe('at-passkey');
+    }
+  });
+
+  it('each answer of the API has its words, and nobody is signed in', async () => {
+    const rows = [
+      ['exchange', 'NOT_FOUND', 404, 'signin.social.notLinked'],
+      ['exchange', 'UNAUTHENTICATED', 401, 'signin.social.refused'],
+      ['exchange', 'VALIDATION_FAILED', 422, 'signin.social.refused'],
+      ['exchange', 'FEATURE_OFF', 404, 'signin.social.unavailable'],
+      ['start', 'FEATURE_OFF', 404, 'signin.social.unavailable'],
+      ['start', 'PROVIDER_UNAVAILABLE', 503, 'signin.social.unavailable'],
+      ['start', 'RATE_LIMITED', 429, 'signin.error.rateLimited'],
+      ['exchange', 'RATE_LIMITED', 429, 'signin.error.rateLimited'],
+      ['start', 'OTHER', 500, 'common.error.generic'],
+    ] as const;
+    for (const [at, name, status, error] of rows) {
+      const s = await ready({ [at]: problem(name, status) });
+      await s.model.continueWith('google');
+      expect(s.state(), `${at} ${name}`).toMatchObject({ mode: 'passkey', busy: false, socialRunning: undefined, error });
+      expect(s.session.accessToken(), `${at} ${name}`).toBeUndefined();
+    }
+  });
+
+  it('two quick presses of one button start one flow', async () => {
+    const s = await ready({ back: 'waits' });
+    void s.model.continueWith('apple');
+    void s.model.continueWith('apple');
+    await flush();
+    expect(s.state()).toMatchObject({ socialRunning: 'apple', busy: false });
+    expect(s.waiting).toHaveLength(1);
+  });
+
+  it('the other button takes over, and what the first one brings is dropped', async () => {
+    const s = await ready({ back: 'waits' });
+    void s.model.continueWith('apple');
+    await flush();
+    const second = s.model.continueWith('google');
+    await flush();
+    s.waiting[0]!(code);
+    await flush();
+    expect(s.state().socialRunning).toBe('google');
+    expect(s.session.accessToken()).toBeUndefined();
+    s.waiting[1]!({ status: 'cancelled' });
+    await second;
+    expect(s.state()).toMatchObject({ socialRunning: undefined, error: undefined, mode: 'passkey' });
+  });
+
+  it('the passkey, a code or a new account ends an open flow, and its late answer signs nobody in', async () => {
+    for (const leave of ['cantUsePasskey', 'startSignUp'] as const) {
+      const s = await ready({ back: 'waits' });
+      const flow = s.model.continueWith('apple');
+      await flush();
+      s.model[leave]();
+      expect(s.ended, leave).toHaveBeenCalledTimes(1);
+      s.waiting[0]!(code);
+      await flow;
+      expect(s.calls.some((c) => Array.isArray(c) && c[0] === 'exchange'), leave).toBe(false);
+      expect(s.session.accessToken(), leave).toBeUndefined();
+      expect(s.state(), leave).toMatchObject({ socialRunning: undefined, error: undefined });
+      s.model.backToPasskey();
+      expect(s.state(), leave).toMatchObject({ mode: 'passkey', socialOffered: true });
+    }
+    // The exchange is already out when the passkey is pressed: its pair does not replace the passkey's.
+    let pair!: (v: { tokens: typeof PAIR }) => void;
+    const s = await ready({ exchange: () => new Promise((r) => (pair = r)) });
+    const flow = s.model.continueWith('google');
+    await flush();
+    await s.model.signInWithPasskey();
+    pair({ tokens: PAIR });
+    await flow;
+    expect(s.session.accessToken()).toBe('at-passkey');
+  });
+
+  it('a flow that was ended shows no line, whether it is refused or fails later', async () => {
+    const refused = await ready({ back: 'waits' });
+    const first = refused.model.continueWith('apple');
+    await flush();
+    refused.model.startSignUp();
+    refused.waiting[0]!({ status: 'refused' });
+    await first;
+    let fail!: (e: Error) => void;
+    const failed = await ready({ start: () => new Promise((_, r) => (fail = r)) });
+    const second = failed.model.continueWith('apple');
+    await flush();
+    failed.model.startSignUp();
+    fail(new ApiProblem('PROVIDER_UNAVAILABLE', 503));
+    await second;
+    for (const s of [refused, failed]) {
+      expect(s.state().mode).toBe('signup');
+      expect(s.state().error).toBeUndefined();
+    }
+  });
+
+  it('nothing starts while a passkey sign-in runs or away from the first step', async () => {
+    const s = await ready();
+    const passkey = s.model.signInWithPasskey();
+    await s.model.continueWith('apple');
+    await passkey;
+    await s.model.continueWith('apple');
+    const other = await ready();
+    other.model.startSignUp();
+    await other.model.continueWith('google');
+    expect([s.calls, other.calls]).toEqual([['providers'], ['providers']]);
+  });
+
+  it('a new start of the app has no half state', async () => {
+    const before = await ready({ back: 'waits' });
+    void before.model.continueWith('apple');
+    await flush();
+    const next = (await ready()).state();
+    expect(next).toMatchObject({ mode: 'passkey', busy: false, socialOffered: true });
+    expect([next.socialRunning, next.error]).toEqual([undefined, undefined]);
+  });
+
+  it('the not-linked line says passkey first and Settings after, in both languages', () => {
+    expect(COPY.en['signin.social.notLinked']).toMatch(/passkey.*Settings/);
+    expect(COPY.he['signin.social.notLinked']).toMatch(/מפתח.*הגדרות/);
   });
 });

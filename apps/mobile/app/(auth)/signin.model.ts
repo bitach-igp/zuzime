@@ -1,6 +1,7 @@
 // M03 sign in / sign up view model (T-0113). Passkey is the default credential (REQ-AUTH-002); the
 // OTP path exists for sign-up and recovery only (REQ-AUTH-001, REQ-AUTH-003). Pure over injected deps.
-import { errorIs, problemOf, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi } from '../../src/api.ts';
+import { errorIs, problemOf, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi, type SocialApi, type SocialProvider } from '../../src/api.ts';
+import type { BrowserSignIn } from '../../src/browser-sign-in.ts';
 import { routeIfPending, type ConsentGate } from '../../src/consent.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -27,6 +28,10 @@ export interface SignInState {
   referralCode: string;
   /** Whether the sign-up form shows the referral field (T-1712, T-1716): when the link that opened the app carried a non-blank code, or the public `growth.referral` answer is on. It never clears `referralCode`. */
   referralFieldShown: boolean;
+  /** Whether the Apple and Google buttons show (T-1919): both, once the API has listed both, and only in a build with the browser. */
+  socialOffered: boolean;
+  /** The provider whose flow is open. Not `busy`: the passkey stays ready, and pressing it ends the flow. */
+  socialRunning?: SocialProvider | undefined;
 }
 
 export interface SignInDeps {
@@ -52,6 +57,9 @@ export interface SignInDeps {
    * `REFERRAL_FLAG_WAIT_MS` leaves the field to the link code alone (fail closed).
    */
   referralFlag?: (() => Promise<boolean>) | undefined;
+  /** Apple and Google (T-1919). Without both of these no button shows and nothing is asked. */
+  social?: SocialApi | undefined;
+  browser?: BrowserSignIn | undefined;
 }
 
 /** How long the model waits for the flag answer before it is ignored. */
@@ -66,7 +74,10 @@ export const normalisePhone = (raw: string): string => {
   return digits.startsWith('+') ? `+${digits.slice(1).replace(/\+/g, '')}` : digits.replace(/\+/g, '');
 };
 
-const initial: SignInState = { mode: 'passkey', purpose: 'register', phone: '', code: '', attemptsLeft: 0, busy: false, recoveryHold: false, referralCode: '', referralFieldShown: false };
+const initial: SignInState = { mode: 'passkey', purpose: 'register', phone: '', code: '', attemptsLeft: 0, busy: false, recoveryHold: false, referralCode: '', referralFieldShown: false, socialOffered: false };
+
+/** Offered together or not at all (REQ-AUTH-004), in this order. */
+export const SOCIAL_BUTTONS = ['apple', 'google'] as const satisfies readonly SocialProvider[];
 
 /** What is kept of a typed or linked code: no spaces, upper case, at most 12 characters (8 plus room for a hyphen). The server decides whether it is a code. */
 export const cleanReferralCode = (raw: string | undefined): string => (raw ?? '').replace(/\s/g, '').toUpperCase().slice(0, 12);
@@ -74,6 +85,8 @@ export const cleanReferralCode = (raw: string | undefined): string => (raw ?? ''
 export interface SignInModel {
   store: Store<SignInState>;
   signInWithPasskey(): Promise<void>;
+  /** Signs in through the browser with a provider this member has linked. */
+  continueWith(provider: SocialProvider): Promise<void>;
   cantUsePasskey(): void;
   startSignUp(): void;
   backToPasskey(): void;
@@ -110,6 +123,22 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
   }
   const home = deps.homeHref ?? '/';
 
+  const { social, browser } = deps;
+  if (social && browser) {
+    // One read, not awaited. A list that fails or lacks one of the two offers neither.
+    void (async () => (await social.providers()).providers)()
+      .then((listed) => store.patch({ socialOffered: SOCIAL_BUTTONS.every((p) => listed.includes(p)) }))
+      .catch(() => undefined);
+  }
+  // Each flow has a number: what an earlier one brings is dropped, a token pair included.
+  let socialFlow = 0;
+  const endSocial = () => {
+    if (store.get().socialRunning === undefined) return;
+    socialFlow += 1;
+    browser?.end();
+    store.patch({ socialRunning: undefined });
+  };
+
   const fail = (error: CopyKey, extra: Partial<SignInState> = {}) => store.patch({ busy: false, error, ...extra });
 
   const apiFailure = (e: unknown): CopyKey => {
@@ -121,9 +150,16 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
     return 'common.error.generic';
   };
 
+  const socialFailure = (e: unknown): CopyKey => {
+    if (errorIs(e, { code: 'NOT_FOUND' })) return 'signin.social.notLinked';
+    if (errorIs(e, { code: 'UNAUTHENTICATED' }) || errorIs(e, { code: 'VALIDATION_FAILED' })) return 'signin.social.refused';
+    if (errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { code: 'FEATURE_OFF' })) return 'signin.social.unavailable';
+    return apiFailure(e);
+  };
+
   const finish = (tokens: { accessToken: string; refreshToken: string; accessExpiresAt: string; restrictedUntil?: string }) => {
     deps.session.signIn(tokens);
-    store.patch({ mode: 'done', busy: false, error: undefined, recoveryHold: tokens.restrictedUntil !== undefined, code: '' });
+    store.patch({ mode: 'done', busy: false, socialRunning: undefined, error: undefined, recoveryHold: tokens.restrictedUntil !== undefined, code: '' });
     // Signed in either way (a restricted recovery included). The order is consent (if owed), then the profile (if unset and
     // the flag is on), then home, and so KYC and money. A pending consent returns to the profile screen, which skips itself
     // when there is nothing to ask; no step sends the member back to an earlier one.
@@ -137,6 +173,7 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
     store,
 
     async signInWithPasskey() {
+      endSocial();
       store.patch({ busy: true, error: undefined });
       try {
         const start = await deps.api.authenticatePasskey({});
@@ -152,16 +189,40 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
       }
     },
 
+    async continueWith(provider) {
+      const s = store.get();
+      if (!social || !browser || !s.socialOffered || s.mode !== 'passkey' || s.busy || s.socialRunning === provider) return;
+      const flow = ++socialFlow;
+      store.patch({ socialRunning: provider, error: undefined });
+      let error: CopyKey | undefined;
+      try {
+        const back = await browser.run(async (challenge) => (await social.start({ provider, challenge })).url);
+        if (flow !== socialFlow) return;
+        if (back.status === 'code') {
+          const { tokens } = await social.exchange({ code: back.code, verifier: back.verifier });
+          if (flow !== socialFlow) return;
+          return finish(tokens);
+        }
+        if (back.status !== 'cancelled') error = `signin.social.${back.status}`;
+      } catch (e) {
+        if (flow !== socialFlow) return;
+        error = socialFailure(e);
+      }
+      store.patch({ socialRunning: undefined, error });
+    },
+
     cantUsePasskey() {
+      endSocial();
       store.patch({ mode: 'recovery', purpose: 'recovery', error: undefined, code: '' });
     },
 
     startSignUp() {
+      endSocial();
       store.patch({ mode: 'signup', purpose: 'register', error: undefined, code: '' });
     },
 
     backToPasskey() {
-      store.set({ ...start, referralFieldShown: fieldShown() });
+      store.set({ ...start, referralFieldShown: fieldShown(), socialOffered: store.get().socialOffered });
     },
 
     setPhone(phone) {

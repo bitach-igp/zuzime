@@ -286,7 +286,7 @@ and Google treat that as collection by us, not as sharing (**verify** the curren
 | E-mail address | Account, receipts, notices | `NSPrivacyCollectedDataTypeEmailAddress` | Contact Info, Email Address | Personal info, Email address | Yes | Not collected in phase 1: the app has no field for the member's own address; a funder's invitation by e-mail reads the invitee's address only while `billing.stripe` or `wallet.funderLink` is on | `apps/mobile/app/funder/invite.tsx`, `apps/mobile/app/funder/link-invite.tsx` |
 | Phone number | Sign-in code, recipient lookup, notices | `NSPrivacyCollectedDataTypePhoneNumber` | Contact Info, Phone Number | Personal info, Phone number | Yes | Sign-up; a recipient's number is typed, or picked while `p2p.contactPick` is on, only in the send and invite screens, which need `p2p.enabled` or `phase1.recipientInvite`, and a funder's invitation screens also take a number, while `billing.stripe` or `wallet.funderLink` is on | `apps/mobile/app/(auth)/signin.model.ts`, `apps/mobile/app/funder/invite.tsx`, `apps/mobile/app/funder/link-invite.tsx` |
 | User ID and passkey (the account's party id, session tokens, the passkey's credential id and public key) | Account, sign-in, session | `NSPrivacyCollectedDataTypeUserID` | Identifiers, User ID | Personal info, User IDs | Yes | Sign-up and every sign-in | `apps/mobile/src/session.ts`, `apps/mobile/src/secure-session.ts`, `apps/mobile/src/native-passkeys.ts` |
-| Device and install id, device model, language, push token | Passkey and session binding, fraud limits, a label for the passkey in the device list, the language of the sign-in code, push delivery | `NSPrivacyCollectedDataTypeDeviceID` | Identifiers, Device ID | Device or other IDs | Yes | After sign-in: the install id rides with every passkey step; the device model (the hardware name, never the owner's name for the phone) is sent with the passkey registration and shown in the device list; the language (`en` or `he`) goes with the sign-in code request and the consent; the push token is registered after sign-in and removed on sign-out through `POST` and `DELETE /me/push-token` (T-1255 and T-1258; the APNs key and FCM credentials are a person's, in Expo, H) | `apps/mobile/src/session.ts`, `apps/mobile/src/device.ts`, `apps/mobile/src/native-device.ts`, `apps/mobile/app/(auth)/sign-in.tsx`, `apps/mobile/src/api.ts`, `apps/mobile/src/native-push.ts` |
+| Device and install id, device model, language, push token | Passkey and session binding, fraud limits, a label for the passkey in the device list, the language of the sign-in code, push delivery | `NSPrivacyCollectedDataTypeDeviceID` | Identifiers, Device ID | Device or other IDs | Yes | After sign-in: the install id rides with every passkey step, and with the start and the exchange of a sign-in with Apple or Google while `auth.social.enabled` is on; the device model (the hardware name, never the owner's name for the phone) is sent with the passkey registration and shown in the device list; the language (`en` or `he`) goes with the sign-in code request and the consent; the push token is registered after sign-in and removed on sign-out through `POST` and `DELETE /me/push-token` (T-1255 and T-1258; the APNs key and FCM credentials are a person's, in Expo, H) | `apps/mobile/src/session.ts`, `apps/mobile/src/device.ts`, `apps/mobile/src/native-device.ts`, `apps/mobile/app/(auth)/sign-in.tsx`, `apps/mobile/src/api.ts`, `apps/mobile/src/native-push.ts` |
 | Referral code | Link a new account to the member whose code it carries | `NSPrivacyCollectedDataTypeOtherUserContent` | User Content, Other User Content (**verify**) | App activity, Other user-generated content (**verify**) | Yes | Sign-up, when the member types a code or opens a link that carries one; the API records the attribution only while `growth.referral` is on | `apps/mobile/app/(auth)/signin.model.ts`, `apps/api/src/referral/referral.ts` |
 | Consent record (the document versions accepted, the device id and the locale, en or he) | Evidence that the member accepted the legal text in force | `NSPrivacyCollectedDataTypeDeviceID` (the device id, as in the row above) | Identifiers, Device ID (as above) | Device or other IDs (as above) | Yes | At sign-up and when a new version of a document is in force; the record holds no IP address | `apps/mobile/src/consent.ts`, `apps/api/src/legal/routes.ts`, `apps/api/src/legal/service.ts` |
 | OS version and platform (sent as the wallet provisioning device label) | Add a card to the phone's wallet | `NSPrivacyCollectedDataTypeDeviceID` | Identifiers, Device ID (as above) | Device or other IDs (as above) | Yes | When `card.pushProvisioning` is on: when the member adds a card to the phone's wallet | `apps/mobile/app/card/index.tsx`, `apps/mobile/app/card/card.model.ts` |
@@ -340,6 +340,37 @@ that build is in the stores.
 
 A permission string and the privacy manifest are part of the native build: a change to either reaches members with a new native build and
 its store submission, not with an over-the-air update.
+
+### The sign-in browser (T-1919)
+
+"Continue with Apple" and "Continue with Google" open the phone's own sign-in browser. Two native modules serve it, both pinned exactly
+and loaded only by `apps/mobile/src/native-bindings.native.ts`:
+
+- `expo-web-browser` 58.0.8 opens `ASWebAuthenticationSession` on iOS and a custom tab on Android, and answers the address it ends on.
+- `expo-crypto` 58.0.9 gives the 32 random bytes of the verifier and its SHA-256.
+
+Neither has a permission, a permission string or a privacy manifest of its own, and neither needs an entry under `plugins` in `app.json`.
+The required-reason check above applies to both: confirm it against the build's own generated report. A development client made before
+these modules were added does not hold them: make a new one before running this code on a phone.
+
+The return address is `zuz://auth/social`, the fixed address the API sends the browser to (`SOCIAL_APP_ADDRESS` in
+`apps/api/src/auth/social-flow.ts`). It uses the `zuz` scheme already in `app.json`. It is not a page: as a link it moves nothing in an
+open app, and an app launched by it starts at home. What is registered at Apple and Google is the API's own callback, never this address.
+
+The buttons show only while the API lists both providers (`auth.social.enabled`) and never on the web build.
+
+**Phone checks (H)**, done before the flag goes on for members: on one iPhone and one Android phone with a build that holds the modules, in
+a test environment where the flag is on and the test member has linked both accounts:
+
+1. Each provider signs the linked member in, and the app goes on as after a passkey.
+2. Cancel on the provider's page, and closing the browser, each return to the sign-in screen with no message and the passkey button ready.
+3. The browser closes by itself after the sign-in; on Android also look at the list of recent apps.
+4. An Apple or Google account linked to nobody gets the line that says to sign in with the passkey first.
+5. Stop the app while the browser is open, then finish on the provider's page: the app starts on the sign-in screen, signed out, with the
+   passkey button ready.
+6. On Android, leave the provider's page for another app (a code from an authenticator) and come back to the page through the recent apps.
+7. The two buttons in light and dark, in English and Hebrew, and at the largest text size. A designer compares both marks, the outlines
+   and the text size with Apple's and Google's current button rules and kits.
 
 ## 8. How an Apple or Google reviewer sees the app (decision D4, taken 2026-12-03)
 
