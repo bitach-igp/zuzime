@@ -120,6 +120,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/requests/{id}/cancel', operationId: 'cancelPaymentRequest' },
   { method: 'POST', path: '/fx/quotes', operationId: 'createFxQuote' },
   { method: 'POST', path: '/fx/conversions', operationId: 'convert' },
+  { method: 'POST', path: '/fx/conversions/close', operationId: 'closeFxConversionKey' },
   { method: 'GET', path: '/cards', operationId: 'listCards' },
   { method: 'POST', path: '/cards/physical', operationId: 'orderPhysicalCard' },
   { method: 'POST', path: '/cards/virtual', operationId: 'replaceVirtualCard' },

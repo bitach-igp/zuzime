@@ -2383,9 +2383,29 @@ export interface paths {
         readonly put?: never;
         /**
          * Convert at a locked quote
-         * @description REQ-FX-001. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). QUOTE_EXPIRED after 30 s.
+         * @description REQ-FX-001. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). QUOTE_EXPIRED after 30 s. A key its owner closed (closeFxConversionKey) answers 409 IDEMPOTENCY_CONFLICT with `reason: start_new_conversion`.
          */
         readonly post: operations["convert"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/fx/conversions/close": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Settle a conversion whose answer was lost
+         * @description REQ-FX-001 (T-1965). The Idempotency-Key header IS the key to settle; there is no body. `closed: true`: nothing was converted under this key and nothing ever will be. `closed: false` with `conversion`: it was converted. `closed: false` alone: a conversion under the key is still being worked on and is not changed. Needs only the bearer: no step-up, recovery hold, flag or legal acceptance, because nothing moves. Closing a new key is limited to 10 a minute per member (RATE_LIMITED, nothing written); a found conversion or an already closed key never counts. The key never expires (the 24 hours in the Idempotency-Key text do not apply).
+         */
+        readonly post: operations["closeFxConversionKey"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -11769,6 +11789,46 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["FxConversion"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly closeFxConversionKey: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description What the key means now */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly closed: boolean;
+                        /** @description Only when closed is false and the conversion was made */
+                        readonly conversion?: components["schemas"]["FxConversion"];
+                    };
+                };
+            };
+            /** @description IDEMPOTENCY_CONFLICT with `reason: other_operation`: another kind of operation of the caller holds this key; nothing is written. */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @enum {string} */
+                        readonly reason?: "other_operation";
+                    };
                 };
             };
             readonly default: components["responses"]["Problem"];

@@ -585,7 +585,7 @@ export function createApp(o: AppOptions): App {
     ...recipientInviteHandlers(s.recipientInvites, s.flags),
     ...phoneOptOutHandlers(s.phoneOptOuts, s.flags),
     ...requestLinkHandlers(s.requestLinks, s.flags, o.requestLinkWebOrigin),
-    ...fxHandlers(s.fx, s.stepUp),
+    ...fxHandlers(s.fx, s.stepUp, s.ceremonyRate),
     ...payoutHandlers(s.payouts, s.stepUp, {
       db: o.db,
       identity: s.identity,
