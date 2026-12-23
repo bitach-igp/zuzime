@@ -22,7 +22,7 @@
 // Paid comes from the provider, never from an event body: the T-0649 `collected` hint (and the nightly sweep, T-0654) re-read the entity's
 // payments through the port, and `reconcileEntity` records each one. `org.fee_external_payment` is insert-only and unique on the provider's
 // payment ref per kind, so a payment marks its item paid exactly once however often it is told. A payment of another amount, one for an item
-// Zuz's purse already paid, and a refund are not marked: each opens a case for a person. The provider's ids live in ops.external_ref.
+// Zuz's purse already paid, a further payment of a paid item (T-2015; its row is written) and a refund are not marked: each opens a case for a person. The provider's ids live in ops.external_ref.
 import { DomainError, isUuidShape, money, toWire, uuidv7, type Money } from '@zuz/domain';
 import { InstitutionBankingError, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
@@ -53,6 +53,9 @@ const MADE_NOTHING: readonly string[] = ['VALIDATION_FAILED', 'NOT_APPROVED', 'N
 const madeNothing = (e: unknown): boolean => e instanceof InstitutionBankingError && MADE_NOTHING.includes(e.code);
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,255}$/;
 const MOBILE = /^\+?\d{7,15}$/;
+
+/** The `ops.case` kind for a payment or a payment page that does not match its US fee. */
+export const US_FEE_CASE = 'us_fee_collection';
 
 export interface UsCollectionsDeps {
   db: Database;
@@ -245,7 +248,7 @@ export class UsCollections {
 
   /** One case per fee and reason, however often the request is repeated. Ids only: the funder's contact is not in it. */
   private async pageCase(item: ItemRow, reason: 'page_unclear' | 'page_not_linked', intentRefs: string[], now: Date): Promise<void> {
-    await openCase(this.d.db, { kind: 'us_fee_collection', dedupeKey: `us-fee-case:page:${item.id}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, reason, intentRefs }, now });
+    await openCase(this.d.db, { kind: US_FEE_CASE, dedupeKey: `us-fee-case:page:${item.id}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, reason, intentRefs }, now });
   }
 
   /** The batch's provider collection: created once (the key is the batch, one request at a time), remembered in ops.external_ref. */
@@ -329,9 +332,19 @@ export class UsCollections {
       }
       const paid = await row('payment');
       if (item.status === 'waived') return { marked: 0, cases: paid.rowCount > 0 ? await this.openCaseIn(tx, item, p.paymentRef, 'paid_after_waive', {}, now) : 0 };
+      // One payment of a fee counts: a further one is recorded, not marked, and a person settles it. The fee's lock makes this read see every earlier payment.
+      if (paid.rowCount > 0 && (await this.paidBefore(tx, item, p.paymentRef))) return { marked: 0, cases: await this.openCaseIn(tx, item, p.paymentRef, 'paid_twice', {}, now) };
       await tx.query(`update org.fee_item set status = 'paid' where id = $1 and status = 'due'`, [item.id]);
       return { marked: paid.rowCount, cases: 0 };
     });
+  }
+
+  /** Another recorded payment of the fee was not refunded; or no other is recorded and the fee is paid all the same. After refunded ones only, the next payment counts. */
+  private async paidBefore(tx: SqlClient, item: ItemRow, paymentRef: string): Promise<boolean> {
+    const others = (await tx.query<{ refunded: boolean }>(
+      `select exists (select 1 from org.fee_external_payment r where r.kind = 'refund' and r.provider_payment_ref = o.provider_payment_ref) as refunded
+         from org.fee_external_payment o where o.fee_item_id = $1 and o.kind = 'payment' and o.provider_payment_ref <> $2`, [item.id, paymentRef])).rows;
+    return others.length > 0 ? others.some((o) => !o.refunded) : item.status === 'paid';
   }
 
   private async openCase(item: ItemRow, paymentRef: string, reason: string, extra: Record<string, unknown>, now: Date): Promise<number> {
@@ -339,7 +352,7 @@ export class UsCollections {
   }
 
   private async openCaseIn(db: Pick<Database, 'query'>, item: ItemRow, paymentRef: string, reason: string, extra: Record<string, unknown>, now: Date): Promise<number> {
-    const inserted = await openCase(db, { kind: 'us_fee_collection', dedupeKey: `us-fee-case:${paymentRef}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, paymentRef, reason, ...extra }, now });
+    const inserted = await openCase(db, { kind: US_FEE_CASE, dedupeKey: `us-fee-case:${paymentRef}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, paymentRef, reason, ...extra }, now });
     return inserted ? 1 : 0;
   }
 }

@@ -311,7 +311,7 @@ export const isolate = (v: string): string => v.split('\n').map((line) => `\u206
 export const oneLine = (v: string): string => v.replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
 
 /** The name on a row, the other member's or a merchant's, in its own run; undefined when there is none. */
-export function memberName(tx: Transaction): string | undefined {
+export function memberName(tx: Pick<Transaction, 'counterparty'>): string | undefined {
   const name = oneLine(tx.counterparty ?? '');
   return name ? isolate(name) : undefined;
 }
