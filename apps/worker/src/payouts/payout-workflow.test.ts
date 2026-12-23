@@ -48,7 +48,7 @@ beforeAll(async () => {
   accounts = new AccountService(db, ledger);
   transfers = new TransferService(db);
   approvals = new ApprovalService(db);
-  payouts = new PayoutService({ db, port: new PayoutSimulator(clock), ledger, accounts, transfers, approvals, noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), optOuts: { isOptedOut: async () => false }, clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db, approvals, new AuditService(db))), payoutAccounts: new PayoutAccounts(db, new AuditService(db)) });
+  payouts = new PayoutService({ db, port: new PayoutSimulator(clock), ledger, accounts, transfers, approvals, noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), optOuts: { isOptedOut: async () => false }, clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db, approvals, new AuditService(db))), payoutAccounts: new PayoutAccounts(db, new AuditService(db)), identity, staffOf: async () => undefined });
   wf = new PayoutWorkflow(payouts, () => clock.now());
   // The sweep tests need a member payout that waits for a second approver, which a request no longer lets in (T-0545): they skip that one refusal.
   vi.spyOn(payouts as unknown as { refuseUnapprovable: () => void }, 'refuseUnapprovable').mockImplementation(() => undefined);
@@ -92,6 +92,19 @@ describe('the sweep', () => {
     for (let i = 0; i < 3; i += 1) expect(await wf.sweep()).toMatchObject({ attempted: 0 });
     expect(await wf.run(await payouts.inputFor((await transfers.get(big.id))!), `po-big-${a}`)).toMatchObject({ replayed: true, transfer: { state: 'pending' } });
     expect(await journals(settleKey(`po-big-${a}`))).toBe(1);
+  });
+
+  it('a payout whose member is under a recovery hold when its cool-off ends waits, and goes once when the hold is over (T-2026)', async () => {
+    const a = await member('+972508000004', 1_000_000n);
+    const p = await payouts.request(a, { payee: { iban: IL, name: 'Yeshivat Example' }, amount: { minor: '300000', currency: 'ILS' }, reference: 'held' }, `po-held-${a}`, clock.now());
+    await identity.setRestriction(a, new Date(clock.now().getTime() + COOL_OFF_MS + 60 * 60_000).toISOString(), 'otp_recovery');
+    clock.advance(COOL_OFF_MS);
+    expect(await wf.sweep()).toMatchObject({ attempted: 1, submitted: 0, stillWaiting: 1, errors: [] });
+    expect([(await transfers.get(p.id))!.state, await journals(settleKey(`po-held-${a}`))]).toEqual(['pending_hold', 0]);
+    clock.advance(60 * 60_000);
+    expect(await wf.sweep()).toMatchObject({ attempted: 1, submitted: 1, stillWaiting: 0, errors: [] });
+    expect(await journals(settleKey(`po-held-${a}`))).toBe(1);
+    expect(await wf.sweep()).toMatchObject({ attempted: 0 });
   });
 
   it('a failing resume is reported and does not stop the others', async () => {
@@ -168,7 +181,7 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
     a2 = new AccountService(db2, l2);
     t2 = new TransferService(db2);
     const ap = new ApprovalService(db2);
-    p2 = new PayoutService({ db: db2, port, ledger: l2, accounts: a2, transfers: t2, approvals: ap, noticeGate: new NoticeGate({ db: db2, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db2, ap, new AuditService(db2))), payoutAccounts: new PayoutAccounts(db2, new AuditService(db2)) });
+    p2 = new PayoutService({ db: db2, port, ledger: l2, accounts: a2, transfers: t2, approvals: ap, noticeGate: new NoticeGate({ db: db2, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => clock.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db2, ap, new AuditService(db2))), payoutAccounts: new PayoutAccounts(db2, new AuditService(db2)), identity, staffOf: async () => undefined });
     wf2 = new PayoutWorkflow(p2, () => c2.now());
   }, 60_000);
   afterAll(async () => db2.close());
@@ -396,7 +409,7 @@ describe('T-2005: the order of a sweep, and what stops it (TST-PO-002)', () => {
     a3 = new AccountService(db3, l3);
     t3 = new TransferService(db3);
     const ap = new ApprovalService(db3);
-    const deps = { db: db3, port, ledger: l3, accounts: a3, transfers: t3, approvals: ap, noticeGate: new NoticeGate({ db: db3, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => c3.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db3, ap, new AuditService(db3))), payoutAccounts: new PayoutAccounts(db3, new AuditService(db3)) };
+    const deps = { db: db3, port, ledger: l3, accounts: a3, transfers: t3, approvals: ap, noticeGate: new NoticeGate({ db: db3, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => c3.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db3, ap, new AuditService(db3))), payoutAccounts: new PayoutAccounts(db3, new AuditService(db3)), identity, staffOf: async () => undefined };
     p3 = new PayoutService(deps);
     wf3 = new PayoutWorkflow(p3, () => c3.now());
     elsewhere = new PayoutWorkflow(new PayoutService({ ...deps, transfers: new TransferService(db3, 'US') }), () => c3.now());
@@ -613,7 +626,7 @@ describe('T-2020: the sweep reads the payouts the bank has (TST-PO-002)', () => 
     a4 = new AccountService(db4, l4);
     t4 = new TransferService(db4);
     const ap = new ApprovalService(db4);
-    p4 = new PayoutService({ db: db4, port, ledger: l4, accounts: a4, transfers: t4, approvals: ap, noticeGate: new NoticeGate({ db: db4, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => c4.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db4, ap, new AuditService(db4))), payoutAccounts: new PayoutAccounts(db4, new AuditService(db4)) });
+    p4 = new PayoutService({ db: db4, port, ledger: l4, accounts: a4, transfers: t4, approvals: ap, noticeGate: new NoticeGate({ db: db4, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => c4.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db4, ap, new AuditService(db4))), payoutAccounts: new PayoutAccounts(db4, new AuditService(db4)), identity, staffOf: async () => undefined });
     wf4 = new PayoutWorkflow(p4, () => c4.now());
   }, 60_000);
   afterEach(() => vi.restoreAllMocks());
