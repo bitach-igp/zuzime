@@ -23,7 +23,7 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
 import { DEFAULT_FX_MARKUP_BPS, type PlanService } from '../billing/plans.ts';
 import type { Database, SqlClient } from '../db.ts';
-import { openCase } from '../ops/cases.ts';
+import { openCase, type NewCase } from '../ops/cases.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
@@ -633,7 +633,8 @@ export class FxService {
 
   /**
    * T-1206: a hedged conversion the sweep could not bring to an end, whose vendor was first asked FX_UNCLEAR_CASE_AFTER_MS ago, opens ONE
-   * `fx_conversion_unclear` case (deduped by transfer, so every later lap is a no-op). Moves no money: no fail, unreserve or settle. Never
+   * `fx_conversion_unclear` case (deduped by transfer, so every later lap is a no-op). A returned reserve decides the reason and has a case
+   * of its own, which dismisses an earlier one still open (T-1968). Moves no money: no fail, unreserve or settle. Never
    * throws, so a case failure cannot stop the sweep; the next lap tries again.
    */
   private async flagUnclear(transferId: string, reason: UnclearReason, now: Date): Promise<void> {
@@ -649,13 +650,16 @@ export class FxService {
       const first = rows.rows[0];
       const last = rows.rows.at(-1);
       if (!first || !last) return;
+      // Whatever stopped the caller, a returned reserve is what finance has to know.
+      if ((await reserveOf(this.d.db, t.idempotencyKey))?.returned) reason = 'reserve_returned';
       // A returned reserve cannot mend itself, so its case does not wait.
       if (reason !== 'reserve_returned' && now.getTime() - new Date(first.created_at).getTime() < FX_UNCLEAR_CASE_AFTER_MS) return;
       const spent = t.fromPartyId ? await this.spentQuoteId(t.fromPartyId, t.idempotencyKey) : undefined;
       const held = spent ? await this.quoteById(spent) : undefined;
-      await openCase(this.d.db, {
+      const earlier = `fx_conversion_unclear:${transferId}`;
+      const opened: NewCase = {
         kind: 'fx_conversion_unclear',
-        dedupeKey: `fx_conversion_unclear:${transferId}`,
+        dedupeKey: reason === 'reserve_returned' ? `${earlier}:reserve_returned` : earlier,
         severity: 'high',
         now,
         payload: {
@@ -670,6 +674,19 @@ export class FxService {
           hedgeAttemptId: last.id,
           summary: SUMMARY[reason](transferId, last.provider),
         },
+      };
+      if (reason !== 'reserve_returned') {
+        await openCase(this.d.db, opened);
+        return;
+      }
+      // The earlier case says something else about the same money: it is dismissed with the opening of this one, so one is left to work.
+      await this.d.db.transaction(async (tx) => {
+        await openCase(tx, opened);
+        await tx.query(
+          `update ops.case set status = 'dismissed', decided_by = 'system', decided_at = $2, decision_note = $3, resolved_at = $2, resolution = $3
+            where dedupe_key = $1 and status in ('open', 'investigating')`,
+          [earlier, now, 'Superseded by the reserve_returned case of this conversion'],
+        );
       });
     } catch {
       // The case is retried on the next lap.

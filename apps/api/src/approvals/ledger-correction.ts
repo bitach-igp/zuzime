@@ -4,7 +4,7 @@
 // On a card hold (T-1899) a correction never leaves the pending account below what is held: the hold is corrected while its clearing
 // or release is out of force, that correction is final, and a clearing or release stays out of force once its hold is corrected.
 // On a conversion's reserve (T-1968) a correction is refused while the conversion is open and while its settlement is in force, and that
-// correction is final.
+// correction is final; a corrected settlement is not put back in force once the reserve is corrected.
 // Finance lists every correction with its state (T-1808).
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
@@ -56,10 +56,13 @@ interface CorrectionRule {
   require: (db: SqlClient) => Promise<void>;
 }
 
-/** The rule of a conversion's reserve, and of every correction on it (T-1968); undefined for any other journal. */
+/** The rule of a conversion's reserve and of its settlement, and of every correction on them (T-1968); undefined for any other journal. */
 async function conversionRule(db: SqlClient, root: { kind: string; key: string; depth: number }): Promise<CorrectionRule | undefined> {
-  const suffix = reserveKey('');
-  if (!root.key.endsWith(suffix)) return undefined;
+  const suffix = [reserveKey(''), settleKey('')].find((s) => root.key.endsWith(s));
+  if (!suffix) return undefined;
+  const settlement = suffix === settleKey('');
+  // Only a correction at an odd depth puts the settlement back in force; any other takes it out, which is always taken.
+  if (settlement && root.depth % 2 === 0) return undefined;
   const key = root.key.slice(0, -suffix.length);
   const id = (await db.query<{ id: string }>(`select id from ops.transfer where idempotency_key = $1 and kind = 'fx'`, [key])).rows[0]?.id;
   if (!id) return undefined;
@@ -68,6 +71,11 @@ async function conversionRule(db: SqlClient, root: { kind: string; key: string; 
   return {
     lock,
     require: async (at) => {
+      if (settlement) {
+        const returned = await at.query('select 1 from ledger.journal h join ledger.journal r on r.reverses_id = h.id where h.idempotency_key = $1', [reserveKey(key)]);
+        if (returned.rows.length > 0) refuse('The amount set aside for this conversion was returned, so its settlement stays corrected');
+        return;
+      }
       if (root.depth > 0) refuse('The correction of a conversion reserve is final');
       const state = (await at.query<{ state: string }>('select state from ops.transfer where id = $1', [id])).rows[0]!.state;
       if (state === 'created' || state === 'submitted') refuse('This conversion has not ended: its reserve is not corrected while it is open');

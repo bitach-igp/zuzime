@@ -10,7 +10,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
-import { FxService, reserveKey, settleKey, STALE_CONVERSION_MS, unreserveKey, type FxQuoteView } from './service.ts';
+import { FX_UNCLEAR_CASE_AFTER_MS, FxService, reserveKey, settleKey, STALE_CONVERSION_MS, unreserveKey, type FxQuoteView } from './service.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -83,32 +83,10 @@ const run = (quoteId: string, key: string) => svc.convert(member, { quoteId }, k
 const quiet = (p: Promise<unknown>) => p.then((v) => v, (e: unknown) => e);
 const sweep = () => svc.voidStale(new Date(now.getTime() + STALE_CONVERSION_MS + 1));
 
-/** Runs `p` with the next transfer event of that kind replaced by `first` (which gets the real `apply`). */
-async function at<T>(event: string, first: (apply: App['services']['transfers']['apply'], args: Parameters<App['services']['transfers']['apply']>) => Promise<unknown>, p: () => Promise<T>): Promise<T> {
-  const { transfers } = app.services;
-  const apply = transfers.apply.bind(transfers);
-  let done = false;
-  transfers.apply = (async (...args: Parameters<typeof apply>) => {
-    if (done || args[1] !== event) return apply(...args);
-    done = true;
-    return (await first(apply, args)) ?? apply(...args);
-  }) as typeof transfers.apply;
-  try {
-    return await p();
-  } finally {
-    transfers.apply = apply;
-  }
-}
 const stop = async (): Promise<never> => {
   throw new Error('the process stopped');
 };
 
-/** A conversion whose first request stopped before its submit. */
-async function created(key: string): Promise<void> {
-  const q = await quoteFor(key);
-  await quiet(at('submit', stop, () => run(q.quoteId, key)));
-  expect(await stateOf(key)).toBe('created');
-}
 /** Submitted, reserved, and the vendor did not answer. */
 async function reserved(key: string): Promise<void> {
   const q = await quoteFor(key);
@@ -243,6 +221,35 @@ describe('nothing is asked or settled without a reserve in force (T-1968)', () =
     expect(await svc.closeKey(member, key, now)).toEqual({ closed: false });
   });
 
+  it.each(['open', 'investigating', 'dismissed', 'resolved'] as const)('an earlier %s case of another reason does not swallow it, and no two cases are left open', async (status) => {
+    const key = `ns-earlier-${status}`;
+    await hedgedAt(key);
+    tick(FX_UNCLEAR_CASE_AFTER_MS);
+    vendor.mode = 'outage';
+    await sweep();
+    vendor.mode = 'ok';
+    const id = (await app.services.transfers.byKey(key))!.id;
+    const all = async () => (await db.query<{ reason: string; status: string; note: string | null }>(`select payload->>'reason' as reason, status, decision_note as note from ops.case where kind = 'fx_conversion_unclear' and payload->>'transferId' = $1 order by payload->>'reason' desc`, [id])).rows;
+    expect(await all()).toEqual([{ reason: 'vendor_unanswered', status: 'open', note: null }]);
+    if (status !== 'open') await db.query(`update ops.case set status = $2, decision_note = $3 where payload->>'transferId' = $1`, [id, status, status === 'investigating' ? null : 'looked at']);
+    await correct(key);
+    await sweep();
+    await sweep();
+    const earlier = status === 'open' || status === 'investigating' ? { status: 'dismissed', note: expect.stringContaining('Superseded') } : { status, note: 'looked at' };
+    expect(await all()).toEqual([{ reason: 'vendor_unanswered', ...earlier }, { reason: 'reserve_returned', status: 'open', note: null }]);
+  });
+
+  it('a replay that only fails on a returned reserve is not filed as a failed replay', async () => {
+    const key = 'ns-replay-failed';
+    await hedgedAt(key);
+    tick(FX_UNCLEAR_CASE_AFTER_MS);
+    await correct(key);
+    const spy = vi.spyOn(svc as unknown as { resolve: () => Promise<never> }, 'resolve').mockImplementation(stop);
+    await sweep();
+    spy.mockRestore();
+    expect(await cases(key)).toEqual(['reserve_returned']);
+  });
+
   it.each(['the request', 'the hedged replay'] as const)('returned while the vendor fills in %s: nothing is settled, and it is a case for finance', async (where) => {
     const key = `ns-filled-${where.length}`;
     const q = where === 'the request' ? await quoteFor(key) : await hedgedAt(key);
@@ -289,6 +296,44 @@ describe('a correction of a conversion reserve (T-1968)', () => {
     await approveTwice((await propose(await journalId(settleKey('cr-paid')))).id);
     await approveTwice((await propose(id)).id);
     expect(await reversals(id)).toBe(1);
+  });
+
+  const stays = { code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining('stays corrected') };
+  /** A settled conversion whose settlement is corrected. */
+  const unsettled = async (key: string) => {
+    const q = await quoteFor(key);
+    await run(q.quoteId, key);
+    const settle = await journalId(settleKey(key));
+    const back = (await approveTwice((await propose(settle)).id)).reversal!.journalId;
+    return { reserve: await journalId(reserveKey(key)), back };
+  };
+
+  it('a corrected settlement is not put back in force once the reserve is corrected, when asked and when approved', async () => {
+    const c = await unsettled('cr-again');
+    const early = await unchecked(c.back);
+    await approveTwice((await propose(c.reserve)).id);
+    const before = await usd();
+    expect(await quiet(propose(c.back))).toMatchObject(stays);
+    expect(await quiet(approveTwice(early))).toMatchObject(stays);
+    expect([await reversals(c.back), await usd()]).toEqual([0, before]);
+  });
+
+  it('a corrected settlement is put back while the reserve is in force, which then refuses the reserve; taken out again, the reserve is taken', async () => {
+    const c = await unsettled('cr-put-back');
+    const again = (await approveTwice((await propose(c.back)).id)).reversal!.journalId;
+    expect(await quiet(propose(c.reserve))).toMatchObject(paid);
+    const out = (await approveTwice((await propose(again)).id)).reversal!.journalId;
+    await approveTwice((await propose(c.reserve)).id);
+    expect(await quiet(propose(out))).toMatchObject(stays);
+    expect([await reversals(c.reserve), await reversals(out)]).toEqual([1, 0]);
+  });
+
+  it('a settlement left in force over a returned reserve can still be taken out', async () => {
+    const q = await quoteFor('cr-legacy');
+    await run(q.quoteId, 'cr-legacy');
+    await correct('cr-legacy');
+    const done = await approveTwice((await propose(await journalId(settleKey('cr-legacy')))).id);
+    expect(done.reversal).toBeDefined();
   });
 
   it('is taken after a failure while the reserve is in force, and is then final', async () => {
