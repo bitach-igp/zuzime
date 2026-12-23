@@ -5,7 +5,7 @@
 // the `credits` and `refusals` counters the sweep report reads and adds what the step says happened.
 import { DomainError } from '@zuz/domain';
 import { FundingAccountError, FundingError, type CreditResult, type FundingAccountPort, type FundingCreditPort, type Load as VendorLoad } from '@zuz/ports';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { getMarker, getMarkers, putMarker } from '../ops/workflow-marker.ts';
 import type { Transfer } from '../transfers/service.ts';
 import { creditCase, openCreditCase, reopenableCase } from './load-cases.ts';
@@ -34,7 +34,7 @@ interface CreditAttempt {
 }
 
 /** Writes the `began` marker of a credit attempt, before the vendor is called, so a crash between the vendor's answer and our journal leaves a trace (T-0742). Idempotent. */
-export async function recordCreditBegan(db: Database, a: CreditAttempt & { workflowId: string }): Promise<void> {
+export async function recordCreditBegan(db: SqlClient, a: CreditAttempt & { workflowId: string }): Promise<void> {
   await putMarker(db, { kind: CREDIT_BEGAN, subjectId: a.transferId, seq: a.attempt, value: creditKey(a.workflowId, a.attempt) });
 }
 
@@ -44,7 +44,7 @@ export async function recordCreditOutcome(db: Database, a: CreditAttempt & { wor
 }
 
 /** What our own records say of a credit attempt: whether it began, and its outcome when one was written. A stored value that is none of the three reads as `pending` (the conservative answer: money may have moved). */
-export async function creditAttemptState(db: Database, a: CreditAttempt): Promise<{ began: boolean; outcome?: CreditOutcome }> {
+export async function creditAttemptState(db: SqlClient, a: CreditAttempt): Promise<{ began: boolean; outcome?: CreditOutcome }> {
   if ((await getMarker(db, CREDIT_BEGAN, a.transferId, a.attempt)) === undefined) return { began: false };
   const done = await getMarker(db, CREDIT_OUTCOME, a.transferId, a.attempt);
   if (done === undefined) return { began: true };
@@ -91,8 +91,10 @@ export interface CreditStepResult {
  * refusal opens no case at first (retried with the same key) but does after the third in a row for that key (T-0786).
  * A thrown outage leaves everything as it was. The credit is per load at the vendor, so a crash after it and before the journal
  * calls it again, is answered `credited`, and the one journal follows.
+ * `turn` (T-1996) locks the load's row and refuses, by a throw, a load the journal would be refused for. It commits with the `began` marker, before the
+ * vendor is asked: a failure recorded first stops the credit, and one recorded after it finds the marker and opens its case.
  */
-export async function creditStep(d: CreditDeps, transfer: Transfer, vendor: VendorLoad | undefined, now: Date): Promise<CreditStepResult> {
+export async function creditStep(d: CreditDeps, transfer: Transfer, vendor: VendorLoad | undefined, now: Date, turn: (tx: SqlClient) => Promise<void>): Promise<CreditStepResult> {
   const port = d.credit;
   let refused = false;
   const refuse = async (loadId: string, reasonCode: string, attempt: number): Promise<CreditStepResult> => {
@@ -117,7 +119,10 @@ export async function creditStep(d: CreditDeps, transfer: Transfer, vendor: Vend
   const blocked = await accountBlock(d, accountRef);
   if (blocked) return refuse(vendor.loadId, blocked, attempt);
   // Written before the call, so a crash between the vendor's `credited` and our journal leaves a trace a later return can find (T-0742).
-  await recordCreditBegan(d.db, { transferId: transfer.id, workflowId: transfer.idempotencyKey, provider: d.provider, attempt });
+  await d.db.transaction(async (tx) => {
+    await turn(tx);
+    await recordCreditBegan(tx, { transferId: transfer.id, workflowId: transfer.idempotencyKey, provider: d.provider, attempt });
+  });
   let result: CreditResult;
   try {
     result = await port.creditWallet({ loadId: vendor.loadId, accountRef, amount: transfer.amount }, creditKey(transfer.idempotencyKey, attempt));
@@ -175,7 +180,7 @@ async function accountBlock(d: CreditDeps, accountRef: string): Promise<string |
  * final for its key at the vendor, so a `refused` outcome means no money moved under that key.
  * `vendorId` is the vendor's load id for the transfer, read by the caller (`LoadService.vendorLoadOf`) after its `kind === 'load'` check.
  */
-export async function creditMayHaveMoved(d: Pick<CreditDeps, 'db' | 'provider'>, transfer: Transfer, vendorId: string): Promise<string | undefined> {
+export async function creditMayHaveMoved(d: { db: SqlClient; provider: string }, transfer: Transfer, vendorId: string): Promise<string | undefined> {
   const found = await creditCase(d.db, transfer.id);
   if (found.open) return undefined;
   const attempt = found.attempt + 1;

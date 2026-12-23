@@ -115,20 +115,30 @@ const lockedLoad = async (tx: SqlClient, load: Transfer): Promise<{ state: strin
 
 /**
  * The guard of the `load` and `load_hold` journals on the load's own row (T-1460), taken after the member's user row (`closedGuard`). The row must be
- * `submitted` and the other of the two journals not posted, reversed or not (T-1996). Its own key is not looked at: a posted one answers by its key,
- * before this guard or at the insert, and `unreversedGuard` then refuses the state if it was reversed.
+ * `submitted`, nothing of it reversed and the other of the two journals not posted (T-1996). Its own journal standing is no refusal: that one answers
+ * by its key, before this guard or at the insert.
  */
 const submittedGuard = (load: Transfer, step: 'settle' | 'hold') => async (tx: SqlClient): Promise<void> => {
   const row = await lockedLoad(tx, load);
   if (row?.state === 'failed' && row.failure_code === PAGE_EXPIRED) throw new LoadExpired();
   if (row?.state !== 'submitted') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot ${step} a load that is ${row?.state ?? 'missing'}`);
-  if ((await loadJournals(tx, load))[step === 'settle' ? 'hold' : 'settle']) throw new OtherJournalPosted();
+  const posted = await loadJournals(tx, load);
+  refuseReversed(posted);
+  if (posted[step === 'settle' ? 'hold' : 'settle']) throw new OtherJournalPosted();
 };
 /** The guard of the `load_release` journal (T-1996), after `closedGuard` like the other two: the load is still held and its hold is not reversed. */
 const heldGuard = (load: Transfer) => async (tx: SqlClient): Promise<void> => {
   const state = (await lockedLoad(tx, load))?.state;
   if (state !== 'pending_hold' && state !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot release a load that is ${state ?? 'missing'}`);
   refuseReversed(await loadJournals(tx, load));
+};
+/**
+ * The turn of a vendor credit (T-1996): the guard of the journal it is for, so nothing is credited that the journal would be refused for, and no credit
+ * for a load a closed member's refusal already booked to suspense (that refusal may refund it).
+ */
+const creditTurn = (load: Transfer, journalGuard: (tx: SqlClient) => Promise<void>) => async (tx: SqlClient): Promise<void> => {
+  await journalGuard(tx);
+  if ((await tx.query('select 1 from ledger.journal where idempotency_key = $1', [closedKey(load.idempotencyKey)])).rows[0]) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The load was refused for a closed member');
 };
 /** The guard of the reversals a failure posts (T-1996): only a load that has not ended is failed, so a settled one keeps its journals. */
 const liveLoadGuard = (load: Transfer) => async (tx: SqlClient): Promise<void> => {
@@ -350,10 +360,11 @@ export class LoadService implements LoadActivities {
     const done = await this.finishPosted(transfer, now, closed);
     if (done) return done;
     if (closed) return this.refuseClosed(transfer, load, now);
-    // The vendor moves the money into the member's wallet account first; the journal follows only once it says `credited` (T-0705).
-    if (!(await this.creditStep(transfer, load, now))) return transfer;
+    const guard = submittedGuard(transfer, 'settle');
     let journal: PostedJournal;
     try {
+      // The vendor moves the money into the member's wallet account first; the journal follows only once it says `credited` (T-0705).
+      if (!(await this.creditStep(transfer, load, now, creditTurn(transfer, guard)))) return transfer;
       journal = await this.d.ledger.post({
         idempotencyKey: settleKey(workflowId),
         kind: journalKind(transfer, LOAD_JOURNAL_KIND),
@@ -361,7 +372,7 @@ export class LoadService implements LoadActivities {
         effectiveAt: now,
         postings: await this.legs(transfer, 'wallet'),
         metadata: { workflowId, method: load.method, provider: this.d.provider, loadId: load.loadId, ...conversionMetadata(transfer), ...institutionMetadata(transfer) },
-      }, both(closedGuard(transfer), submittedGuard(transfer, 'settle')));
+      }, both(closedGuard(transfer), guard));
     } catch (e) {
       if (e instanceof MemberClosedError) return (await this.finishPosted(transfer, now, true)) ?? this.refuseClosed(transfer, load, now);
       if (e instanceof OtherJournalPosted) return (await this.finishPosted(transfer, now, false)) ?? transfer;
@@ -445,7 +456,8 @@ export class LoadService implements LoadActivities {
     // not have a release posted behind it. The journal's guard and the states below look again under the row's lock (T-1996).
     const fresh = await this.d.transfers.get(transfer.id);
     if (fresh?.state !== 'pending_hold' && fresh?.state !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', 'The load is no longer held');
-    // The closure is read before the journals, as in `settle`: a release posted before it is finished, not refused.
+    // The closure is read before the journals, as in `settle`: a release posted before it is finished, not refused. A reversed hold refuses the release
+    // of a closed member's load too, as it did under T-1351: that failure ends the load, and nothing is booked to suspense or refunded.
     const closed = fresh.state === 'pending_hold' && (await this.closedMember(transfer));
     const posted = await loadJournals(this.d.db, transfer);
     refuseReversed(posted);
@@ -455,7 +467,7 @@ export class LoadService implements LoadActivities {
     // A closed member is refused before the vendor credits anything (T-1351).
     const closedVendor: ClosedVendor = { ...(loadId ? { loadId } : {}), status: vendor?.status ?? 'succeeded' };
     if (closed) return this.refuseClosed(transfer, closedVendor, now);
-    if (fresh.state === 'pending_hold' && !(await this.creditStep(transfer, vendor, now))) return transfer;
+    if (fresh.state === 'pending_hold' && !(await this.creditStep(transfer, vendor, now, creditTurn(transfer, heldGuard(transfer))))) return transfer;
     const { minor, currency } = credited(transfer);
     const pending = await this.destination(transfer, 'pending', currency);
     const wallet = await this.destination(transfer, 'wallet', currency);
@@ -497,10 +509,6 @@ export class LoadService implements LoadActivities {
     const workflowId = transfer.idempotencyKey;
     const current = (await this.d.transfers.get(transfer.id)) ?? transfer;
     const held = current.state === 'pending_hold' || current.state === 'pending';
-    // A return after the vendor may have credited the wallet and before our journal posted leaves the money at the vendor (T-0742): decided
-    // from our own records only, never by asking the vendor (a credit call here could move money on a stale read). The case is opened after the
-    // hold is reversed below, so no database trouble with it delays the reversal.
-    const mayHaveMoved = (held || current.state === 'submitted') && this.d.credit ? await this.creditMayHaveMoved(current) : undefined;
     // A load still `submitted` may have a settle or hold journal posted a moment before its row moved (T-0547): the journal decides, not the state.
     const live = held || current.state === 'submitted';
     // A vendor return reverses the suspense journal of a load refused while the vendor held it; the refusal's own failure (MEMBER_CLOSED) never does:
@@ -533,15 +541,25 @@ export class LoadService implements LoadActivities {
     };
     let ended = false;
     let sawRefund = live ? await decide() : false;
-    // A failure of this insert leaves the transfer unfailed: the next sweep retries the whole step, idempotently (reversals are keyed `{key}:reversal`).
-    // It is visible only as sweep lag or errors.
-    if (mayHaveMoved) await this.openReturnedCase(current, mayHaveMoved, code, 'before_journal', now);
-    // The reads above ran without the load lock: under it, `failGuard` checks they still hold (no refund missed, no `:closed` skipped) and
-    // `nothingStandsGuard` that no settle, hold or release is left standing (T-1996), else decide again.
+    // A return after the vendor may have credited the wallet and before our journal posted leaves the money at the vendor (T-0742): decided
+    // from our own records only, never by asking the vendor (a credit call here could move money on a stale read). The case is opened after the
+    // hold is reversed above, so no database trouble with it delays the reversal. A failure of its insert leaves the transfer unfailed: the next
+    // sweep retries the whole step, idempotently (reversals are keyed `{key}:reversal`). It is visible only as sweep lag or errors.
+    let told = !live || !this.d.credit;
+    const tellMoved = async (): Promise<void> => {
+      const moved = told ? undefined : await this.creditMayHaveMoved(current);
+      if (!moved) return;
+      await this.openReturnedCase(current, moved, code, 'before_journal', now);
+      told = true;
+    };
+    await tellMoved();
+    // The reads above ran without the load lock: under it, `failGuard` checks they still hold (no refund missed, no `:closed` skipped),
+    // `nothingStandsGuard` that no settle, hold or release is left standing, and the last line that no credit began untold (T-1996), else decide again.
     const guard = async (tx: SqlClient, row: Transfer): Promise<void> => {
       if (ended) return;
       if (live && code !== MEMBER_CLOSED) await failGuard(current, sawRefund)(tx);
       await nothingStandsGuard(tx, row);
+      if (!told && LIVE.has(row.state) && (await this.creditMayHaveMoved(current, tx))) throw new ClosedRaceLost('stale');
     };
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -549,6 +567,7 @@ export class LoadService implements LoadActivities {
       } catch (e) {
         if (e instanceof ClosedRaceLost && attempt < 3) {
           sawRefund = await decide();
+          await tellMoved();
           continue;
         }
         throw e;
@@ -716,8 +735,8 @@ export class LoadService implements LoadActivities {
    * The vendor credit before the journal (T-0705): the step itself is `creditStep` in load-credit.ts (T-0766); this adds what it says
    * happened to the `credits` and `refusals` counters the sweep report reads. True when the journal may post.
    */
-  private async creditStep(transfer: Transfer, vendor: VendorLoad | undefined, now: Date): Promise<boolean> {
-    const r = await creditStep(this.d, transfer, vendor, now);
+  private async creditStep(transfer: Transfer, vendor: VendorLoad | undefined, now: Date, turn: (tx: SqlClient) => Promise<void>): Promise<boolean> {
+    const r = await creditStep(this.d, transfer, vendor, now, turn);
     if (r.credited) this.credits += 1;
     if (r.refused) this.refusals += 1;
     return r.proceed;
@@ -746,11 +765,11 @@ export class LoadService implements LoadActivities {
    * A `refused` outcome, no marker, or an open credit case (the last attempt was refused, no later key sent) means no money moved: a refusal is
    * final for its key at the vendor, so a `refused` outcome means no money moved under that key.
    */
-  private async creditMayHaveMoved(transfer: Transfer): Promise<string | undefined> {
+  private async creditMayHaveMoved(transfer: Transfer, db: SqlClient = this.d.db): Promise<string | undefined> {
     if (transfer.kind !== 'load') return undefined;
-    const vendorId = await this.vendorLoadOf(transfer.id);
+    const vendorId = await refOf(db, 'transfer', transfer.id, this.d.provider);
     if (!vendorId) return undefined;
-    return creditMayHaveMoved(this.d, transfer, vendorId);
+    return creditMayHaveMoved({ db, provider: this.d.provider }, transfer, vendorId);
   }
 
   private async openReturnedCase(transfer: Transfer, loadId: string, failureCode: string, stage: 'after_release' | 'before_journal', now: Date): Promise<void> {

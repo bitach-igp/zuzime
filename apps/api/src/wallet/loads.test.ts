@@ -2021,7 +2021,7 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
     /** How many `credit_flap:1` rows (seqs 1..n) are already on record (T-0786). */
     flaps?: number;
   }
-  const run = async (w: World, o: { port?: boolean; kind?: string; vendor?: Partial<VendorLoad> | null; result?: { status: string; reasonCode?: string }; error?: unknown } = {}) => {
+  const run = async (w: World, o: { port?: boolean; kind?: string; vendor?: Partial<VendorLoad> | null; result?: { status: string; reasonCode?: string }; error?: unknown; turn?: Error } = {}) => {
     const trace: string[] = [];
     const fake = {
       async query(text: string, params: readonly unknown[] = []) {
@@ -2050,7 +2050,13 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
         }
         return { rows, rowCount: rows.length };
       },
-      transaction: () => Promise.reject(new Error('no transaction expected')),
+      // The one transaction: the turn under the load's row lock and the began marker (T-1996); the vendor is asked after it.
+      async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+        trace.push('begin');
+        const r = await fn(fake);
+        trace.push('commit');
+        return r;
+      },
     };
     const port = {
       async creditWallet(_i: unknown, key: string) {
@@ -2071,7 +2077,7 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
     let proceed: boolean | undefined;
     let error: unknown;
     try {
-      proceed = await (svc as unknown as { creditStep(t: unknown, v: unknown, n: Date): Promise<boolean> }).creditStep(transfer, vendor, NOW);
+      proceed = await (svc as unknown as { creditStep(t: unknown, v: unknown, n: Date, turn: () => Promise<void>): Promise<boolean> }).creditStep(transfer, vendor, NOW, async () => { trace.push('turn'); if (o.turn) throw o.turn; });
     } catch (e) {
       error = e;
     }
@@ -2115,9 +2121,16 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
   it('began marker seventh, then the vendor call under the attempt key, then the outcome', async () => {
     const r = await run({});
     expect(r).toMatchObject({ proceed: true });
-    expect(r.trace).toEqual(['owner-markers', 'credit-case', 'account-ref', 'account-gate', 'began:credit_began:1=order-key-0001:credit:1', 'vendor-call:order-key-0001:credit:1', 'outcome:credit_outcome:1=credited']);
+    expect(r.trace).toEqual(['owner-markers', 'credit-case', 'account-ref', 'account-gate', 'begin', 'turn', 'began:credit_began:1=order-key-0001:credit:1', 'commit', 'vendor-call:order-key-0001:credit:1', 'outcome:credit_outcome:1=credited']);
     expect(r.svc.creditedCount).toBe(1);
     expect(r.svc.refusedCount).toBe(0);
+  });
+
+  it('a load that lost its turn (T-1996) writes no began marker and asks the vendor nothing', async () => {
+    const lost = new DomainError('IDEMPOTENCY_CONFLICT', 'ended');
+    const r = await run({}, { turn: lost });
+    expect(r.error).toBe(lost);
+    expect(r.trace).toEqual(['owner-markers', 'credit-case', 'account-ref', 'account-gate', 'begin', 'turn']);
   });
 
   it('counts a new refusal once on the service: NO_ACCOUNT bumps refusedCount, not creditedCount', async () => {
@@ -2130,7 +2143,7 @@ describe('the order of the early returns in the credit step (T-0766)', () => {
     const r = await run({}, { result: { status: 'refused', reasonCode: 'INSUFFICIENT_LIMIT' } });
     expect(r).toMatchObject({ proceed: false });
     expect(r.trace).toEqual([
-      'owner-markers', 'credit-case', 'account-ref', 'account-gate', 'began:credit_began:1=order-key-0001:credit:1', 'vendor-call:order-key-0001:credit:1',
+      'owner-markers', 'credit-case', 'account-ref', 'account-gate', 'begin', 'turn', 'began:credit_began:1=order-key-0001:credit:1', 'commit', 'vendor-call:order-key-0001:credit:1',
       'outcome:credit_outcome:1=refused', 'credit-case-open:load_credit_refused:load-credit:tr_1:INSUFFICIENT_LIMIT:1',
     ]);
     expect(r.svc.refusedCount).toBe(1);
@@ -2266,8 +2279,8 @@ describe.each([
     };
     const sim = host.simulators.funding;
     const port: FundingPort = { createLoad: async (i, k) => answer(await sim.createLoad(i, k)), getLoad: async (id) => answer(await sim.getLoad(id)), refund: (i, k) => sim.refund(i, k), getRefund: (id) => sim.getRefund(id), parseWebhook: (h, b) => sim.parseWebhook(h, b) };
-    const service = (stop?: Stop, credit?: FundingCreditPort): LoadService => {
-      const at = upTo(key, stop);
+    const service = (stop?: Stop, credit?: FundingCreditPort, through: (d: Database) => Database = (d) => d): LoadService => {
+      const at = through(upTo(key, stop));
       const ledger = new PostgresLedger(at);
       return new LoadService({ db: at, port, ledger, accounts: new AccountService(at, ledger), transfers: new TransferService(at, 'US'), memberships: app.services.memberships, flags: app.services.flags, provider: 'simulator', rates: app.services.rates, markups: app.services.fx, ...(credit ? { credit } : {}) });
     };
@@ -2541,6 +2554,188 @@ describe.each([
       await expect(point.method === 'card' ? l.hook(svc, 'succeeded') : l.release(svc)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
       expect(credit).not.toHaveBeenCalled();
     }
+  });
+
+  /** A load up to its credit: the settle of a submitted card load, or the release of a held one, with a vendor that credits and counts. */
+  const crediting = async (what: 'settle' | 'release') => {
+    const l = start(what === 'settle' ? 'card' : 'ach');
+    if (what === 'settle') await unposted(l, 'settle');
+    else await l.run(l.service());
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('funding_account', $1, 'simulator', $2)`, [l.party, `a:${l.party}`]);
+    l.vendor.status = 'succeeded';
+    const id = (await l.row()).id;
+    const asked: string[] = [];
+    const vendor: FundingCreditPort = {
+      creditWallet: async () => {
+        asked.push((await app.services.transfers.get(id))!.state);
+        return { status: 'credited' };
+      },
+    };
+    const go = async (through?: (d: Database) => Database, port = vendor) => {
+      const svc = l.service(undefined, port, through);
+      const t = await l.row();
+      return what === 'settle' ? svc.settle(t, { loadId: (await l.service().vendorLoadOf(id))!, method: 'card', amount: money(5_000n, 'USD'), status: 'succeeded' }, l.key, DUE) : svc.release(t, DUE);
+    };
+    const fail = async (through?: (d: Database) => Database) => l.service(undefined, vendor, through).fail(await l.row(), 'RETURNED', DUE);
+    const returned = async () => (await db.query<{ payload: { stage: string } }>('select payload from ops.case where dedupe_key = $1', [`load-returned:${id}`])).rows.map((r) => r.payload.stage);
+    const began = async () => (await db.query(`select 1 from ops.workflow_marker where kind = 'credit_began' and subject_id = $1`, [id])).rows.length;
+    return { l, asked, vendor, go, fail, returned, began };
+  };
+  /** One load is made and ended per statement of a run, tens of them in one test. */
+  const EACH_STATEMENT_MS = 60_000;
+  /** Calls `at` before each statement the process sends, inside a transaction or not. */
+  const eachStatement = (at: () => void) => (d: Database): Database => ({
+    query: async (t, p) => { at(); return d.query(t, p); },
+    transaction: (fn) => d.transaction((tx) => fn({ query: async (t, p) => { at(); return tx.query(t, p); } })),
+  });
+  /** Calls `at` before each statement or transaction the process sends on its own, where another process may run to its end. */
+  const eachTurn = (at: () => Promise<void>) => (d: Database): Database => ({
+    query: async (t, p) => { await at(); return d.query(t, p); },
+    transaction: async (fn) => { await at(); return d.transaction(fn); },
+  });
+  const nth = (n: number, then: () => Promise<void>) => {
+    let i = 0;
+    return { at: async () => { i += 1; if (i === n) await then(); }, reached: () => i >= n };
+  };
+
+  describe.each(['settle', 'release'] as const)('the vendor credit of a %s and a failure take turns', { timeout: EACH_STATEMENT_MS }, (what) => {
+    it('stopped before any statement, the next failure leaves one case for a credit that began and none for one that did not', async () => {
+      let credited = 0;
+      for (let n = 1; ; n += 1) {
+        const c = await crediting(what);
+        let i = 0;
+        let over = false;
+        const die = () => {
+          i += 1;
+          if (i === n) over = true;
+          if (over) throw new Error('process stopped');
+        };
+        const [ran] = await Promise.allSettled([c.go(eachStatement(die))]);
+        if (!over) {
+          expect(ran!.status).toBe('fulfilled');
+          break;
+        }
+        if (c.asked.length > 0) credited += 1;
+        const began = await c.began();
+        expect(began, `statement ${n}`).toBeGreaterThanOrEqual(c.asked.length);
+        const [failed] = await Promise.allSettled([c.fail()]);
+        // A run that had settled the load by then keeps it.
+        const end = (await c.l.row()).state;
+        expect(end, `statement ${n}`).toBe(failed!.status === 'fulfilled' ? 'failed' : 'settled');
+        if (end === 'settled') continue;
+        await c.l.expectEnd('failed', `statement ${n}`);
+        expect(await c.returned(), `statement ${n}`).toEqual(began ? ['before_journal'] : []);
+      }
+      expect(credited).toBeGreaterThan(0);
+    });
+
+    it('a failure that runs to its end before any of its statements: the vendor is not asked afterwards, and a credit it made leaves one case', async () => {
+      let refused = 0;
+      let credited = 0;
+      for (let n = 1; ; n += 1) {
+        const c = await crediting(what);
+        const turn = nth(n, async () => { await c.fail().catch(() => undefined); });
+        const [ran] = await Promise.allSettled([c.go(eachTurn(turn.at))]);
+        if (!turn.reached()) {
+          expect(ran!.status).toBe('fulfilled');
+          break;
+        }
+        expect(c.asked, `turn ${n}`).not.toContain('failed');
+        const end = (await c.l.row()).state;
+        await c.l.expectEnd(end as 'settled' | 'failed', `turn ${n}`);
+        if (end === 'settled') continue;
+        expect(await c.returned(), `turn ${n}`).toEqual(c.asked.length > 0 ? ['before_journal'] : []);
+        if (c.asked.length > 0) credited += 1;
+        else refused += 1;
+      }
+      expect(refused).toBeGreaterThan(0);
+      expect(credited).toBeGreaterThan(0);
+    });
+
+    it('a failure that runs while the vendor answers leaves one case, and the journal is refused', async () => {
+      const c = await crediting(what);
+      const slow: FundingCreditPort = { creditWallet: async (i, k) => { const r = await c.vendor.creditWallet(i, k); await c.fail(); return r; } };
+      await expect(c.go(undefined, slow)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      await c.l.expectEnd('failed', 'the failure');
+      expect(await c.returned()).toEqual(['before_journal']);
+      await expect(c.fail()).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await c.returned()).toEqual(['before_journal']);
+    });
+
+    it('a credit that begins, and stops once the vendor credited, before any statement of a failure is in its one case', async () => {
+      let credited = 0;
+      for (let n = 1; ; n += 1) {
+        const c = await crediting(what);
+        const lost: FundingCreditPort = { creditWallet: async (i, k) => { await c.vendor.creditWallet(i, k); throw new Error('process stopped'); } };
+        const turn = nth(n, async () => { await c.go(undefined, lost).catch(() => undefined); });
+        await c.fail(eachTurn(turn.at));
+        if (!turn.reached()) break;
+        await c.l.expectEnd('failed', `turn ${n}`);
+        expect(c.asked, `turn ${n}`).not.toContain('failed');
+        expect(await c.returned(), `turn ${n}`).toEqual(c.asked.length > 0 ? ['before_journal'] : []);
+        if (c.asked.length > 0) credited += 1;
+      }
+      expect(credited).toBeGreaterThan(1);
+    });
+  });
+
+  it('a settle whose journal another run posted and a failure reversed, both stopping there, asks the vendor for no credit after that', { timeout: EACH_STATEMENT_MS }, async () => {
+    let refused = 0;
+    for (let n = 1; ; n += 1) {
+      const c = await crediting('settle');
+      let asked = 0;
+      const turn = nth(n, async () => {
+        if ((await c.l.posted()).length > 0) return;
+        asked = c.asked.length;
+        await ends(c.l.run(c.l.service({ after: settleKey }), DUE));
+        await ends(c.l.hook(c.l.service({ after: reversal(settleKey) }), 'failed'));
+        c.l.vendor.status = 'succeeded';
+        if (asked === 0) refused += 1;
+      });
+      const [ran] = await Promise.allSettled([c.go(eachTurn(turn.at))]);
+      if (!turn.reached()) break;
+      const row = await c.l.row();
+      if (row.state === 'settled') continue;
+      expect(ran, `turn ${n}`).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect(c.asked.length, `turn ${n}`).toBe(asked);
+      await c.fail();
+      await c.l.expectEnd('failed', `turn ${n}`);
+    }
+    expect(refused).toBeGreaterThan(1);
+  });
+
+  it('a load refused for a closed member is not credited by a run that read the member open', async () => {
+    const c = await crediting('settle');
+    await enrol(c.l);
+    // The refusal books the money to suspense between that run's look and its credit.
+    let once = true;
+    const svc = c.l.service(undefined, c.vendor, (d) => ({
+      query: async (t, p) => {
+        const r = await d.query<never>(t, p);
+        if (once && t.includes("entity_type = 'funding_account'")) {
+          once = false;
+          await close(c.l);
+          await c.l.service(undefined, c.vendor).hold(await c.l.row(), HOLD_UNTIL, DUE);
+        }
+        return r;
+      },
+      transaction: (fn) => d.transaction(fn),
+    }));
+    await expect(svc.settle(await c.l.row(), { loadId: (await svc.vendorLoadOf((await c.l.row()).id))!, method: 'card', amount: money(5_000n, 'USD'), status: 'succeeded' }, c.l.key, DUE)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await c.l.posted()).toEqual(['closed']);
+    expect(c.asked).toEqual([]);
+    expect(await c.began()).toBe(0);
+  });
+
+  it('a release of a load whose hold is reversed is refused for a closed member as for an open one: nothing is booked to suspense and nothing is refunded', async () => {
+    const l = await at(FAILING.find((f) => f.name === 'after the reversal of the hold, the row pending_hold')!);
+    await enrol(l);
+    await close(l);
+    l.vendor.status = 'succeeded';
+    await expect(l.release(l.service())).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'The hold was already reversed' });
+    expect(await l.posted()).toEqual(['hold', 'hold:reversal']);
+    await l.hook(l.service(), 'failed');
+    await l.expectEnd('failed', 'the next failure');
   });
 
   it('a failure and a settled load: the settled one stands, with nothing reversed', async () => {
