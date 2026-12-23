@@ -537,6 +537,10 @@ export class ClosureService {
    *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
    *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
    *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.
+   *  - a step-up (`auth/step-up.ts`, T-2009): `identity.user_account` `for share`, the one passkey row, the session's own step-up row, and last the
+   *    expired step-up rows of any session (`skip locked`, so it waits for none).
+   *  - a push token set or cleared by its device (`auth/push-token.ts`, T-2009): `identity.user_account` `for share`, the member's device row, then
+   *    the rows other members have for the same device id.
    *  - `decide` (ops queue): the `ops.case` row, then `org.member` `for update`.
    *  - a risk tier change (`p2p/risk-tier-change.ts`): `identity.user_account` `for update`, then the proposal's `ops.approval_request` row, then,
    *    for an approval, the `member-send-limit:` advisory lock of both send rails, and the audit chain last. It takes no balance row, and nothing
