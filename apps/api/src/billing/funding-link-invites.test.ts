@@ -1,7 +1,7 @@
 // TST-WAL-015 the funder's free invite (T-1368, REQ-WAL-015): a T1-verified funder with no plan, no payment method and with
 // `billing.stripe` OFF invites a member by phone or email. Keys are scoped to the sender; a per-minute send cap and rolling 24-hour
 // caps (20 per sender, 3 per sender and contact, every status counted) bound the sends; the flag gates every operation.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey, type SigningKey } from '../auth/tokens.ts';
@@ -221,5 +221,50 @@ describe('the funder free invite (TST-WAL-015, T-1368)', () => {
     const get = await callOn(off, 'ben', 'GET', '/funding-link-invites');
     expect([post.status, code(post), get.status, code(get)]).toEqual([404, 'FEATURE_OFF', 404, 'FEATURE_OFF']);
     expect(sim.simulators.notify.sent.length).toBe(before);
+  });
+});
+
+describe('REQ-NOT-001: the language of a funding-link invite follows the address it goes to (T-1847)', () => {
+  const MEMBER_PHONE = '+15555550188';
+  const hebrewMember = uuidv7(NOW);
+  const send = (contact: { phone: string } | { email: string; phone: undefined }, key: string) => invite('lang', contact, key, NOW, wide);
+  const localesTo = (to: string) => sms(to).map((n) => n.locale);
+
+  // A sender of its own, so no cap reached above bites here.
+  beforeAll(async () => {
+    const partyId = uuidv7(NOW);
+    people['lang'] = { partyId };
+    tokens.set(wide, { ...tokens.get(wide), lang: (await wide.services.tokens.issue({ partyId: await signedUp(wide.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken });
+    await verify(partyId);
+  });
+
+  it('a +972 phone gets Hebrew', async () => {
+    // Stored and sent to as +972..., however it was typed.
+    expect((await send({ phone: '+972 (50) 111-0005' }, 'lang-link-il')).status).toBe(201);
+    expect(localesTo('+972501110005')).toEqual(['he']);
+  });
+
+  it('a +1 phone and an email get English', async () => {
+    await send({ phone: '+15555550177' }, 'lang-link-us');
+    await send({ email: 'lang@example.com', phone: undefined }, 'lang-link-mail');
+    expect([localesTo('+15555550177'), localesTo('lang@example.com')]).toEqual([['en'], ['en']]);
+  });
+
+  it('the send makes no lookup of an account by contact', async () => {
+    await wide.services.identity.createUser({ partyId: hebrewMember, phone: MEMBER_PHONE, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+    await db.query(`insert into notify.preference (party_id, language) values ($1, 'he')`, [hebrewMember]);
+    const byPhone = vi.spyOn(wide.services.identity, 'findUserByPhone');
+    const queries = vi.spyOn(db, 'query');
+    const logs = (['log', 'info', 'warn', 'error'] as const).map((m) => vi.spyOn(console, m));
+    const r = await send({ phone: MEMBER_PHONE }, 'lang-link-member');
+    expect(r.status).toBe(201);
+    expect(localesTo(MEMBER_PHONE)).toEqual(['en']);
+
+    expect(byPhone).not.toHaveBeenCalled();
+    expect(queries.mock.calls.map(([sql]) => sql).filter((sql) => /identity\.user_account|notify\.preference|legal\.consent/.test(sql))).toEqual([]);
+    // Nothing in the answer, a log or the audit names the language.
+    const audit = (await db.query('select * from audit.entry')).rows;
+    expect(JSON.stringify([r.body, audit, logs.flatMap((l) => l.mock.calls)])).not.toMatch(/locale|language|"he"|"en"|hebrew|english/i);
+    vi.restoreAllMocks();
   });
 });
