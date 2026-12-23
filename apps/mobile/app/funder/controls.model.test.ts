@@ -3,7 +3,7 @@
 // "Hand back" releases a key; a retry of the same change keeps its key and a new change takes a new one; freezing
 // needs no passkey and unfreezing does; refusals read as sentences.
 import { describe, expect, it } from 'vitest';
-import type { Card, CardControlsPatch, CardsApi } from '../../src/api.ts';
+import type { Card, CardControlsPatch, CardsApi, FunderCardsApi } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { BLOCKABLE, createControlsModel, isBlocked, refusal, withCategory, withCountry } from './controls.model.ts';
@@ -36,8 +36,8 @@ function setup(script: { fail?: Error[]; status?: Card['status'] } = {}) {
   const calls: Call[] = [];
   const fail = [...(script.fail ?? [])];
   let n = 0;
-  const cards: Pick<CardsApi, 'getCard' | 'updateControls' | 'setStatus'> = {
-    async getCard(id) {
+  const cards: Pick<CardsApi, 'updateControls' | 'setStatus'> & FunderCardsApi = {
+    async funderControls(id) {
       expect(id).toBe('c1');
       return card;
     },
@@ -63,6 +63,16 @@ function setup(script: { fail?: Error[]; status?: Card['status'] } = {}) {
 }
 
 describe('T-0412 P09 funder card controls', () => {
+  it('T-1973 reads the card with the funder’s read, never the owner’s', async () => {
+    const asked: string[] = [];
+    const never = () => Promise.reject(new Error('not called'));
+    const cards = { funderControls: async (id: string) => (asked.push(id), CARD), getCard: () => Promise.reject(new Problem('NOT_FOUND', 404)), updateControls: never, setStatus: never };
+    const model = createControlsModel({ cards, newKey: () => 'k-00000000' }, 'c1');
+    await model.load();
+    expect(asked).toEqual(['c1']);
+    expect(model.store.get()).toMatchObject({ mode: 'ready', card: { last4: '4242' } });
+  });
+
   it('a funder patch names only the keys it sets, and the API locks those for the member', async () => {
     const { model, calls } = setup();
     await model.load();
@@ -146,7 +156,7 @@ describe('T-0412 P09 funder card controls', () => {
     expect(refusal(new Error('boom'))).toBe('common.error.generic');
     for (const k of ['controls.error.notFound', 'controls.error.forbidden', 'controls.error.closed', 'controls.countries.empty'] as const) for (const locale of ['en', 'he'] as const) expect(COPY[locale][k]).toMatch(/\.$/);
     const never = () => Promise.reject(new Error('not called'));
-    const gone = createControlsModel({ cards: { getCard: () => Promise.reject(new Problem('NOT_FOUND', 404)), updateControls: never, setStatus: never }, newKey: () => 'k-00000000' }, 'c1');
+    const gone = createControlsModel({ cards: { funderControls: () => Promise.reject(new Problem('NOT_FOUND', 404)), updateControls: never, setStatus: never }, newKey: () => 'k-00000000' }, 'c1');
     await gone.load();
     expect(gone.store.get()).toMatchObject({ mode: 'error', error: 'controls.error.notFound' });
   });
