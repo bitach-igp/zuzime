@@ -23,6 +23,7 @@
 //     another card, and refusing a genuine retry would leave the transfer submitted for good. The booked amount is compared.
 //   - A list by customer, not /v1/payment_intents/search: search is eventually consistent with a lower rate limit; a list is strongly
 //     consistent. The cost is one more read per load, plus one page per 100 earlier PaymentIntents of that customer.
+// `findLoad` (T-2024) is that same lookup on its own, with no POST after it: undefined only when every page was read and none carries the key.
 import { money, type Currency, type Money } from '@zuz/domain';
 import { addBusinessDays, type Clock, FundingError, type FundingMethod, type FundingPort, type FundingStatementPort, IdempotencyStore, type Load, type LoadStatus, type Refund, type RefundStatus, type SettledEntry, type SettledPage } from '@zuz/ports';
 import { isRecord, str } from '../json.ts';
@@ -107,12 +108,33 @@ export class StripeFundingAdapter implements FundingPort, FundingStatementPort {
     });
   }
 
-  /** The first PaymentIntent (lowest `created`, then id) of the customer whose metadata.loadKey is `key`, over every page; refused when it is another load. */
+  /** The load already made under the key, for `createLoad`; refused when it is another load. */
   private async loadMadeUnder(input: { customerId: string; method: FundingMethod; amount: Money }, key: string): Promise<Load | undefined> {
+    const pi = await this.intentMadeUnder(input.customerId, key);
+    if (!pi) return undefined;
+    const metadata = isRecord(pi['metadata']) ? pi['metadata'] : {};
+    const holdUntil = str(metadata['holdUntil']);
+    const load = mapPaymentIntent(pi, { method: input.method, ...(holdUntil ? { holdUntil } : {}) });
+    if (str(pi['customer']) !== input.customerId || load.amount.minor !== input.amount.minor || load.amount.currency !== input.amount.currency || str(metadata['method']) !== input.method) {
+      throw new FundingError('VALIDATION_FAILED', 'The key was used for another load');
+    }
+    this.known.set(load.loadId, { amount: load.amount, method: load.method, ...(holdUntil ? { holdUntil } : {}) });
+    return load;
+  }
+
+  async findLoad(customerId: string, idempotencyKey: string): Promise<Load | undefined> {
+    const pi = await this.intentMadeUnder(customerId, idempotencyKey);
+    if (!pi) return undefined;
+    if (str(pi['customer']) !== customerId) throw unexpected('a listed payment intent of another customer');
+    return mapPaymentIntent(pi);
+  }
+
+  /** The first PaymentIntent (lowest `created`, then id) of the customer whose metadata.loadKey is `key`, over every page of the listing. */
+  private async intentMadeUnder(customerId: string, key: string): Promise<Record<string, unknown> | undefined> {
     const found: Record<string, unknown>[] = [];
     let after: string | undefined;
     for (;;) {
-      const page = await this.call(() => this.client.get('/v1/payment_intents', { customer: input.customerId, limit: 100n, ...(after ? { starting_after: after } : {}) }));
+      const page = await this.call(() => this.client.get('/v1/payment_intents', { customer: customerId, limit: 100n, ...(after ? { starting_after: after } : {}) }));
       if (!Array.isArray(page['data']) || typeof page['has_more'] !== 'boolean') throw unexpected('payment intent list shape');
       let last: string | undefined;
       for (const row of page['data'] as unknown[]) {
@@ -126,16 +148,7 @@ export class StripeFundingAdapter implements FundingPort, FundingStatementPort {
     }
     const created = (r: Record<string, unknown>): bigint => int(r['created']) ?? 0n;
     found.sort((a, b) => (created(a) < created(b) ? -1 : created(a) > created(b) ? 1 : (str(a['id']) ?? '') < (str(b['id']) ?? '') ? -1 : 1));
-    const pi = found[0];
-    if (!pi) return undefined;
-    const metadata = isRecord(pi['metadata']) ? pi['metadata'] : {};
-    const holdUntil = str(metadata['holdUntil']);
-    const load = mapPaymentIntent(pi, { method: input.method, ...(holdUntil ? { holdUntil } : {}) });
-    if (str(pi['customer']) !== input.customerId || load.amount.minor !== input.amount.minor || load.amount.currency !== input.amount.currency || str(metadata['method']) !== input.method) {
-      throw new FundingError('VALIDATION_FAILED', 'The key was used for another load');
-    }
-    this.known.set(load.loadId, { amount: load.amount, method: load.method, ...(holdUntil ? { holdUntil } : {}) });
-    return load;
+    return found[0];
   }
 
   getLoad(loadId: string): Promise<Load> {

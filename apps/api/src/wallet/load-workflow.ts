@@ -63,7 +63,7 @@ export interface LoadActivities {
   /** The transfer for this workflow id, created on the first run and found on every later one. */
   begin(input: LoadInput, workflowId: string, now: Date): Promise<Transfer>;
   submit(transfer: Transfer, now: Date): Promise<Transfer>;
-  /** The vendor pull, keyed by the workflow id: safe to repeat. */
+  /** The vendor pull, keyed by the workflow id: safe to repeat. Throws `LoadMoved`, with nothing asked, for a transfer that is no longer `submitted`. */
   pull(input: LoadInput, workflowId: string): Promise<VendorLoad>;
   /** The vendor load this transfer is already linked to, if a run linked one. */
   linkedLoad(transfer: Transfer): Promise<string | undefined>;
@@ -93,6 +93,15 @@ export interface LoadRun {
   replayed: boolean;
 }
 
+/** Thrown by `pull` instead of asking the vendor for a load whose transfer is no longer `submitted` (T-2024): the run ends with the transfer as it is. */
+export class LoadMoved extends Error {
+  readonly transfer: Transfer;
+  constructor(transfer: Transfer) {
+    super(`The load is already ${transfer.state}`);
+    this.transfer = transfer;
+  }
+}
+
 /**
  * The workflow body. created → submitted → (vendor) → settled | failed | pending_hold, or left
  * submitted while the vendor is still working; a rerun resumes from wherever the record stands. A rerun of a load already linked to a
@@ -111,6 +120,7 @@ export async function runLoad(a: LoadActivities, input: LoadInput, workflowId: s
     try {
       load = await a.pull(input, workflowId);
     } catch (e) {
+      if (e instanceof LoadMoved) return { workflowId, transfer: e.transfer, replayed: true };
       if (e instanceof FundingError && e.code === 'DECLINED') return { workflowId, transfer: await a.fail(t, e.code, now), replayed };
       // Anything else (outage, bad input) leaves the transfer submitted: the same key reruns the pull.
       throw e;
