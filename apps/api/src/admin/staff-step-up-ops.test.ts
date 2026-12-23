@@ -82,6 +82,11 @@ describe('(a) the list covers every admin approve and reject and every team writ
     expect(must.filter((r) => !STAFF_STEP_UP_OPS.includes(r.operationId)).map((r) => `${r.method} ${r.path}`)).toEqual([]);
   });
 
+  it('ending a staff member\'s IdP link is on the list (T-1816)', () => {
+    expect(route('unlinkAdminInstitutionStaffSso')).toEqual({ method: 'POST', path: '/admin/institutions/{id}/staff/{partyId}/sso-unlink', operationId: 'unlinkAdminInstitutionStaffSso' });
+    expect(STAFF_STEP_UP_OPS).toContain('unlinkAdminInstitutionStaffSso');
+  });
+
   it('member and institution approve routes are not on the list: it is staff-only', () => {
     const memberApproves = ROUTES.filter((r) => !r.path.startsWith('/admin/') && /\/(approve|reject)$/.test(r.path));
     expect(memberApproves.map((r) => r.path)).toEqual(expect.arrayContaining(['/payouts/{id}/approve', '/institutions/{id}/staff-grants/{grantId}/approve', '/intents/{id}/approve']));
