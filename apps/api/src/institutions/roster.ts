@@ -37,7 +37,7 @@ export class RosterService {
     this.db = db;
   }
 
-  async import(input: { idempotencyKey: string; institutionId: string; csv: string; mapping: Mapping; commit: boolean; createdBy: string }, now: Date): Promise<ImportResult> {
+  async import(input: { idempotencyKey: string; institutionId: string; csv: string; mapping: Mapping; commit: boolean; createdBy: string; beforeCommit?: (() => void) | undefined }, now: Date): Promise<ImportResult> {
     const existing = await this.byKey(input.idempotencyKey);
     if (existing) return existing;
     if (Buffer.byteLength(input.csv, 'utf8') > MAX_BYTES) throw new DomainError('VALIDATION_FAILED', 'CSV larger than 2 MB');
@@ -46,6 +46,7 @@ export class RosterService {
     const col = resolveMapping(header, input.mapping);
     const { parsed, errors } = validateRows(rows, col, input.mapping);
     const status: ImportResult['status'] = errors.length > 0 ? 'rejected' : input.commit ? 'committed' : 'validated';
+    if (status === 'committed') input.beforeCommit?.();
     const importId = uuidv7(now);
     try {
       await this.db.transaction(async (tx) => {
@@ -167,15 +168,16 @@ function validateRows(rows: string[][], col: Record<keyof Mapping, number | unde
 }
 
 /** POST /institutions/{id}/rosters */
+/** `beforeCommit` runs before the first row of an import that will commit, and may refuse it (T-1803); a check, a rejected file and a replay never reach it. */
 /** `onCommitted` runs after a committed import, and again on its replay; the invite fan-out it drives is idempotent (T-0626). */
-export function importRosterHandler(deps: { roster: RosterService; staffOf: StaffOf; onCommitted?: (importId: string, now: Date) => Promise<unknown> }): Handler {
+export function importRosterHandler(deps: { roster: RosterService; staffOf: StaffOf; beforeCommit?: () => void; onCommitted?: (importId: string, now: Date) => Promise<unknown> }): Handler {
   return route(async (req) => {
     const { principal, staff } = await institutionStaff(req, deps.staffOf);
     const institutionId = req.params['id'] ?? '';
     if (staff?.institutionId !== institutionId) throw new DomainError('FORBIDDEN', 'Not staff of this institution');
     const key = requireIdempotencyKey(req);
     const body = req.body as { csv: string; mapping: Mapping; commit: boolean };
-    const result = await deps.roster.import({ idempotencyKey: key, institutionId, csv: body.csv, mapping: body.mapping, commit: Boolean(body.commit), createdBy: principal.partyId }, req.now);
+    const result = await deps.roster.import({ idempotencyKey: key, institutionId, csv: body.csv, mapping: body.mapping, commit: Boolean(body.commit), createdBy: principal.partyId, beforeCommit: deps.beforeCommit }, req.now);
     if (result.status === 'committed') await deps.onCommitted?.(result.importId, req.now);
     return ok(result);
   });

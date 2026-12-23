@@ -22,10 +22,9 @@ import type { DisplayNameService } from '../me/display-name.ts';
 import type { FeatureFlags } from './capabilities.ts';
 import { FUNDER_LINK_FLAG, type FundingLinks } from './funding-links.ts';
 import { contactLanguage } from '../notify/language.ts';
+import type { WebLinks } from '../web-links.ts';
 
 export const LINK_INVITE_TTL_MS = 7 * 86_400_000;
-/** Beside `JOIN_BASE_URL`: the member app reads the token from the query. */
-export const LINK_BASE_URL = 'https://app.zuz.example/link?token=';
 export const INVITES_PER_SENDER_PER_DAY = 20;
 export const INVITES_PER_CONTACT_PER_DAY = 3;
 const DAY_MS = 86_400_000;
@@ -86,6 +85,7 @@ export interface FundingLinkInviteDeps {
   kyc: Pick<KycService, 'isApproved'>;
   rate: Pick<CeremonyRateLimiter, 'checkKey'>;
   audit: Pick<AuditService, 'record'>;
+  webLinks: Pick<WebLinks, 'requireMemberApp' | 'funderLink'>;
 }
 
 const TOKEN = /^[\w-]{16,64}$/;
@@ -119,6 +119,7 @@ export class FundingLinkInvites {
     const replay = await this.byKey(this.d.db, senderPartyId, key);
     if (replay) return this.replayed(replay, senderPartyId, input, now);
     if (!(await this.d.kyc.isApproved(senderPartyId, 'T1'))) throw new DomainError('FORBIDDEN', 'Sending a funding invite needs your identity verified first (T1)');
+    this.d.webLinks.requireMemberApp();
     const token = randomBytes(24).toString('base64url');
     let outcome: { row: Row; fresh: boolean };
     try {
@@ -292,7 +293,7 @@ export class FundingLinkInvites {
   private async send(row: Row, sender: string, token: string): Promise<void> {
     const funder = await this.d.displayNames.get(sender);
     await this.d.notify.send(
-      { channel: row.contact_kind === 'phone' ? 'sms' : 'email', to: row.contact, template: 'funder.link_invite', locale: contactLanguage(row.contact), data: { funderName: funder.displayName ?? 'Someone', inviteUrl: `${LINK_BASE_URL}${token}` }, category: 'service' },
+      { channel: row.contact_kind === 'phone' ? 'sms' : 'email', to: row.contact, template: 'funder.link_invite', locale: contactLanguage(row.contact), data: { funderName: funder.displayName ?? 'Someone', inviteUrl: this.d.webLinks.funderLink(token) }, category: 'service' },
       `funding-link-invite:${row.id}:1`,
     );
   }
