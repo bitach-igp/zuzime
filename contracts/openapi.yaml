@@ -1020,6 +1020,84 @@ paths:
       responses:
         "204": { description: Not linked any more }
         default: { $ref: "#/components/responses/Problem" }
+  /me/passkeys:
+    get:
+      operationId: listMyPasskeys
+      summary: My passkeys
+      description: >-
+        REQ-AUTH-006 (T-1744). Access token only, no step-up. The caller's own passkeys, newest first: the last 6 characters of the
+        credential id (`credentialIdHint`), the name typed for the device, when it was added and last used, and whether it was
+        registered on the device that asks. Never the full id, the public key or the counter.
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The caller's passkeys
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberPasskeyList" }
+        default: { $ref: "#/components/responses/Problem" }
+  /me/passkeys/{credentialId}:
+    delete:
+      operationId: removeMyPasskey
+      summary: Remove one of my passkeys, never the last
+      description: >-
+        REQ-AUTH-006, REQ-AUTH-002 (T-1744). Access token and a step-up of this session younger than 5 minutes. The path names the
+        passkey by the `credentialIdHint` of the list. It no longer signs in and no longer completes a step-up; every session of the
+        device it was registered on ends, except the caller's own, and that device's push token is cleared unless it is the caller's
+        device. The member's other remaining sessions stay signed in and must confirm again before a protected step.
+        No Idempotency-Key: a repeat finds nothing and is 404. Errors: 401 STEP_UP_REQUIRED; 404 NOT_FOUND, one answer for
+        another member's, an unknown and a removed passkey; 409 IDEMPOTENCY_CONFLICT for the last one, which stays also when Apple or
+        Google is linked, and, with `reason` `ambiguous_hint`, when two of the caller's own share the hint.
+      security: [{ bearer: [] }]
+      parameters:
+        - name: credentialId
+          in: path
+          required: true
+          description: The `credentialIdHint` of one of the caller's own passkeys (6 characters)
+          schema: { type: string, minLength: 1, maxLength: 64 }
+        - { $ref: "#/components/parameters/StepUp" }
+      responses:
+        "204": { description: Removed }
+        default: { $ref: "#/components/responses/Problem" }
+  /me/devices:
+    get:
+      operationId: listMyDevices
+      summary: My signed-in devices
+      description: >-
+        REQ-AUTH-007 (T-1745). Access token only, no step-up. The caller's devices with a live session, the last seen first: the id
+        that `removeMyDevice` takes, the name typed with the newest passkey registered on the device (none when it has no passkey), when
+        it was first and last seen, and whether it is the device that asks. Never the push token. An assistant the member
+        connected is not a device and is not listed.
+      security: [{ bearer: [] }]
+      responses:
+        "200":
+          description: The caller's signed-in devices
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MemberDeviceList" }
+        default: { $ref: "#/components/responses/Problem" }
+  /me/devices/{deviceId}:
+    delete:
+      operationId: removeMyDevice
+      summary: Sign one of my other devices out
+      description: >-
+        REQ-AUTH-007, REQ-AUTH-002 (T-1745). Access token and a step-up of this session younger than 5 minutes. Every session of the
+        caller on that device ends, with its access tokens, refresh tokens and step-ups, and the device's push token is cleared; another
+        member signed in on the same device is not touched. The passkeys registered on the device are not touched either and sign in
+        again: `removeMyPasskey` removes one. No Idempotency-Key: a repeat finds nothing and is 404. Errors: 401 STEP_UP_REQUIRED;
+        409 IDEMPOTENCY_CONFLICT for the device that asks, which uses `signOut`; 404 NOT_FOUND, one answer for a device of another
+        member, an unknown one and one with no live session.
+      security: [{ bearer: [] }]
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          description: The `deviceId` of the list, percent-encoded as one path segment
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - { $ref: "#/components/parameters/StepUp" }
+      responses:
+        "204": { description: Signed out }
+        default: { $ref: "#/components/responses/Problem" }
   /me/push-token:
     post:
       operationId: registerPushToken
@@ -7756,6 +7834,34 @@ components:
             properties:
               provider: { $ref: "#/components/schemas/SocialProvider" }
               linked: { type: boolean }
+    MemberPasskeyList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, description: Newest first, items: { $ref: "#/components/schemas/MemberPasskey" } }
+    MemberPasskey:
+      type: object
+      required: [credentialIdHint, createdAt, currentDevice]
+      properties:
+        credentialIdHint: { type: string, description: "The last 6 characters of the credential id; never the full id" }
+        deviceName: { type: string, description: "Typed by the member; untrusted text, shown as text" }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: string, format: date-time }
+        currentDevice: { type: boolean, description: Whether it was registered on the device that asks }
+    MemberDeviceList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, description: Last seen first, items: { $ref: "#/components/schemas/MemberDevice" } }
+    MemberDevice:
+      type: object
+      required: [deviceId, firstSeenAt, lastSeenAt, current]
+      properties:
+        deviceId: { type: string, description: "Chosen by the device: untrusted text, sent back to `removeMyDevice` as it is given here. The ids `.` and `..`, which a URL path drops, are given as `%2E` and `%2E%2E`" }
+        name: { type: string, description: "Typed by the member; untrusted text, shown as text" }
+        firstSeenAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time, description: The last sign-in on the device or the last passkey registered there; a refresh does not change it }
+        current: { type: boolean, description: Whether it is the device that asks }
     SocialLinkStartRequest:
       type: object
       required: [provider, challenge]
