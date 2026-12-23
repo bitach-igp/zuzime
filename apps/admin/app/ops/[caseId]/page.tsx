@@ -10,7 +10,8 @@ import { getAdminData } from '../../../src/data/index.ts';
 import { money$ } from '../../../src/institutions/view.ts';
 import { actionsFor, depositPrefill, doneWords, errorWords, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
-import { KeepNote, NOTE_FIELD_ID } from './KeepNote.tsx';
+import { NOTE_FIELD_ID } from '../../../src/ops/note-field.ts';
+import { KeepNote } from './KeepNote.tsx';
 
 /** A payload value as text: strings as they are, anything else as JSON. */
 const asText = (v: unknown): string => (typeof v === 'string' ? v : JSON.stringify(v));

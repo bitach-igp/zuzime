@@ -4,7 +4,8 @@
 import { cleanup, fireEvent, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { StepUpPrompt } from '../../app/StepUpPrompt.tsx';
-import { KeepNote, KEPT_NOTE_COPY, NOTE_FIELD_ID, noteKey } from '../../app/ops/[caseId]/KeepNote.tsx';
+import { KeepNote, KEPT_NOTE_COPY, noteKey } from '../../app/ops/[caseId]/KeepNote.tsx';
+import { NOTE_FIELD_ID } from './note-field.ts';
 
 const at = (search: string) => window.history.replaceState({}, '', `/ops/case-1${search}`);
 const Page = ({ caseId = 'case-1', subject = 'ops-1', decidable = true, typed }: { caseId?: string; subject?: string; decidable?: boolean; typed?: string }) => (

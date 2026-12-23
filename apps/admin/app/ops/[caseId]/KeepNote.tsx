@@ -5,8 +5,8 @@
 // takes no decision, when the person empties the field, and on sign-out. It never travels in a URL. Storage can be blocked: every access is guarded
 // and the form works without it.
 import { useEffect, useState } from 'react';
+import { NOTE_FIELD_ID } from '../../../src/ops/note-field.ts';
 
-export const NOTE_FIELD_ID = 'decision-note';
 export const KEPT_NOTE_COPY = 'Your note was kept in this tab.';
 const KEY_PREFIX = 'zuz_admin.case_note:';
 export const noteKey = (subject: string, caseId: string): string => `${KEY_PREFIX}${subject}:${caseId}`;
