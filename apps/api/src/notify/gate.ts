@@ -12,6 +12,11 @@
 // `release`: one statement claims one due notice (`for update skip locked`), counts the try and moves `release_at` forward by the wait before the next; no
 // transaction is open while the provider is asked. The outcome is written after. So one worker holds a notice while that wait runs.
 //
+// A released text is asked about again on every try (T-2007), just before the provider is: the member's preferences, the state of the account and, for a
+// template in `ASKS_OPT_OUT`, the opt-out list. One read of the account gives its state and the number, so the number asked about is the one the text goes to.
+// A closed account or a number on that list drops it, before any move to new quiet hours. When one of these cannot be read nothing is sent and nothing is
+// dropped: the notice waits for its next try.
+//
 // A stored text can go twice in these cases:
 //  - the provider accepted it and its answer was lost: an adapter forgets the key on any error, so the next try sends again, in the same process too;
 //  - the process stopped after the send, or could not write the outcome: the row is due again after its wait, and an adapter remembers keys only for as long
@@ -24,6 +29,7 @@ import { DomainError, isNegative, money, uuidv7, type Currency, type Money } fro
 import { BYPASS_QUIET, DEFAULT_PREFERENCES, judgeNotice, NotifyError, type Category, type Channel, type Notification, type NotifyPort } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database } from '../db.ts';
+import type { PhoneOptOutService } from '../p2p/opt-out.ts';
 import { noticeAmount } from './amount.ts';
 import { memberLanguage } from './language.ts';
 import { PostgresPreferenceStore } from './preferences.ts';
@@ -37,6 +43,8 @@ const GIVE_UP_MS = 48 * 3_600_000;
 const RUN_MS = 60_000;
 const MAX_DATA_BYTES = 2_048;
 const MAX_KEY = 300;
+/** The templates whose sender asks the opt-out list (`PaymentRequestNotices.received`). A text about the member's own money is not one. */
+const ASKS_OPT_OUT: ReadonlySet<string> = new Set(['p2p.request_received']);
 
 /** A notice names no address and no language. `data` holds no money: that is `amount`. */
 export interface GateNotice {
@@ -61,10 +69,18 @@ export interface GateDeps {
   db: Database;
   identity: Pick<IdentityRepository, 'findUser' | 'listDevices'>;
   port: NotifyPort;
+  /** Asked whatever `phase1.phoneOptOut` says: that flag governs the staff route. */
+  optOuts: Pick<PhoneOptOutService, 'isOptedOut'>;
   /** The present time. A `now` behind it is not used, see `present`. */
   clock: () => Date;
   /** A clock that only runs forward, for the length of a run. */
   elapsedMs?: () => number;
+}
+
+interface Address {
+  to: string;
+  /** What the key gets for it. */
+  suffix: string;
 }
 
 interface Row {
@@ -183,17 +199,20 @@ export class NoticeGate {
   private async attempt(row: Row, now: Date, again = false): Promise<Released['outcome']> {
     try {
       if (row.attempts > MAX_TRIES || now.getTime() >= new Date(row.give_up_at).getTime()) return await this.settle(row, 'dropped', now);
+      let to: Address[] | undefined;
       if (again) {
         const verdict = await this.judge(row.party_id, row, now);
         if (verdict.action === 'suppress') return await this.settle(row, 'dropped', now);
-        // A member with no address is dropped before any move, so an erased member's notice ends at its first release.
-        if (verdict.action === 'wait' && (await this.addresses(row.party_id, row.channel)).length > 0) {
+        // Before any move, so a notice for a closed or erased member, or for a number on the list, ends at its first release.
+        to = await this.addresses(row.party_id, row.channel, row.template);
+        if (to.length === 0) return await this.settle(row, 'dropped', now);
+        if (verdict.action === 'wait') {
           const moved = await this.d.db.query(`update notify.queued_notice set release_at = $3, attempts = attempts - 1 where id = $1 and state = 'queued' and attempts = $2`, [row.id, row.attempts, verdict.releaseAt]);
           return moved.rowCount > 0 ? 'moved' : await this.stands(row);
         }
       }
       const notice = { ...row, ...(row.amount_minor !== null && row.currency !== null ? { amount: money(BigInt(row.amount_minor), row.currency) } : {}) };
-      const result = await this.deliver(row.party_id, notice, row.idempotency_key, row.attempts);
+      const result = await this.deliver(row.party_id, notice, row.idempotency_key, row.attempts, to);
       if (result !== 'transient') return await this.settle(row, result, now);
       return row.attempts >= MAX_TRIES ? await this.settle(row, 'dropped', now) : 'failed';
     } catch {
@@ -232,23 +251,28 @@ export class NoticeGate {
 
   /**
    * Where a member is reached now: every device with a token, each with its id for the key, or the phone. No e-mail address is kept for a member.
-   * A closed member who is not erased still gets a text: a refund after the closure is such a case.
+   * `send` asks no more than that: a closed member who is not erased still gets a text by day, and a refund after the closure is such a case. A stored text
+   * that is released (`released`, its template) goes nowhere when the account is closed or the number is on the list its sender asks.
    */
-  private async addresses(partyId: string, channel: Channel): Promise<{ to: string; suffix: string }[]> {
+  private async addresses(partyId: string, channel: Channel, released?: string): Promise<Address[]> {
     if (channel === 'push') return (await this.d.identity.listDevices(partyId)).flatMap((d) => (d.pushToken ? [{ to: d.pushToken, suffix: `:${d.deviceId}` }] : []));
-    const phone = channel === 'email' ? undefined : (await this.d.identity.findUser(partyId))?.phone;
-    return phone ? [{ to: phone, suffix: '' }] : [];
+    const user = channel === 'email' ? undefined : await this.d.identity.findUser(partyId);
+    if (!user?.phone) return [];
+    if (released !== undefined && (user.status === 'closed' || (ASKS_OPT_OUT.has(released) && (await this.d.optOuts.isOptedOut(user.phone))))) return [];
+    return [{ to: user.phone, suffix: '' }];
   }
 
-  /** Asks the provider for each address: `sent` when one took it, `dropped` when there is none or each refused for good. */
-  private async deliver(partyId: string, n: GateNotice, key: string, tries: number): Promise<'sent' | 'dropped' | 'transient'> {
-    const addresses = await this.addresses(partyId, n.channel);
+  /**
+   * Asks the provider for every address at the same time, so several devices take one time limit of the provider: `sent` when one took it, `dropped` when
+   * there is none or each refused for good.
+   */
+  private async deliver(partyId: string, n: GateNotice, key: string, tries: number, to?: Address[]): Promise<'sent' | 'dropped' | 'transient'> {
+    const addresses = to ?? (await this.addresses(partyId, n.channel));
     if (addresses.length === 0) return 'dropped';
     const locale = await memberLanguage(this.d.db, partyId);
     const message = { channel: n.channel, template: n.template, locale, category: n.category };
     const data = { ...n.data, ...(n.amount ? { amount: noticeAmount(n.amount, locale) } : {}) };
-    const results: ('sent' | 'dropped' | 'transient')[] = [];
-    for (const a of addresses) results.push(await this.ask({ ...message, to: a.to, data }, `${key}${a.suffix}`, tries));
+    const results = await Promise.all(addresses.map((a) => this.ask({ ...message, to: a.to, data }, `${key}${a.suffix}`, tries)));
     return results.includes('sent') ? 'sent' : results.includes('transient') ? 'transient' : 'dropped';
   }
 
