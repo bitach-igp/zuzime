@@ -246,6 +246,7 @@ const tree = (dir: string): string[] =>
 
 /** Each file with an amount in a notice, and the templates it sends one in. */
 const SENDERS: Record<string, readonly string[]> = {
+  'apps/api/src/p2p/request-notices.ts': ['p2p.request_received', 'p2p.request_declined'],
   'apps/api/src/p2p/send.ts': ['money.p2p_received'],
   'apps/api/src/payouts/service.ts': ['money.payout_checking', 'money.payout_failed'],
   'apps/api/src/wallet/load-notices.ts': ['wallet.load.failed', 'wallet.load.released', 'wallet.load.returned'],

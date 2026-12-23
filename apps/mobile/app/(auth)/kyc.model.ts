@@ -4,7 +4,7 @@
 import { errorIs, type KycApi, type KycStatus } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
-import type { Router } from '../../src/navigation.ts';
+import { finish, type Router } from '../../src/navigation.ts';
 
 export type KycMode = 'loading' | 'none' | 'pending' | 'review' | 'approved' | 'rejected' | 'error';
 
@@ -43,14 +43,17 @@ export interface KycModel {
   retry(): Promise<void>;
   refresh(): Promise<void>;
   continueToCard(): void;
+  /** T-1957: the screen is gone: an answer that arrives now moves the member nowhere. */
+  leave(): void;
 }
 
 export function createKycModel(deps: KycDeps): KycModel {
   const store = createStore<KycState>({ mode: 'loading', reasons: [], busy: false });
+  let gone = false;
   const apply = (status: KycStatus) => {
     const mode = kycMode(status);
     store.patch({ mode, reasons: (status.current?.reasons ?? []).map(reasonCopy), sessionId: status.current?.sessionId, error: undefined });
-    if (mode === 'approved') deps.router.replace(deps.cardHref ?? '/card');
+    if (mode === 'approved' && !gone) finish(deps.router, deps.cardHref ?? '/card');
   };
   const start = async () => {
     store.patch({ busy: true, error: undefined });
@@ -64,6 +67,7 @@ export function createKycModel(deps: KycDeps): KycModel {
   return {
     store,
     async load() {
+      gone = false;
       store.patch({ mode: 'loading', error: undefined });
       try {
         apply(await deps.kyc.status());
@@ -81,7 +85,10 @@ export function createKycModel(deps: KycDeps): KycModel {
       }
     },
     continueToCard() {
-      deps.router.replace(deps.cardHref ?? '/card');
+      finish(deps.router, deps.cardHref ?? '/card');
+    },
+    leave() {
+      gone = true;
     },
   };
 }

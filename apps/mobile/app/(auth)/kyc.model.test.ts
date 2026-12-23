@@ -79,3 +79,21 @@ describe('KYC view model (M06)', () => {
     expect(router.current()).toBe('/card');
   });
 });
+
+describe('leaving the identity check (T-1957)', () => {
+  it('going on to the card leaves nothing behind, and a model that was left goes nowhere', async () => {
+    const approved: KycStatus = { status: 'approved', approvedTier: 'T2', current: session('approved') };
+    const router = memoryRouter('/(tabs)/home');
+    router.push('/kyc');
+    const m = createKycModel({ kyc: fakeKyc([approved]).api, router, newKey: () => 'k' });
+    await m.load();
+    expect(router.history).toEqual(['/card']);
+
+    const left = memoryRouter('/kyc');
+    const l = createKycModel({ kyc: fakeKyc([approved]).api, router: left, newKey: () => 'k' });
+    const loading = l.load();
+    l.leave();
+    await loading;
+    expect(left.current()).toBe('/kyc');
+  });
+});
