@@ -1,6 +1,7 @@
 // Work an ops case (T-0931): take it, decide it with a note, or record its suspense credit as a deposit against
 // the institution finance chose. The deposit's fields come from the case, never the form, so nothing is retyped;
 // the form's key makes a double submit record once. Refusals come back on the redirect, and the page words them.
+// A decision sends the version of the case the person had on the screen (T-2001).
 import { getAdminData } from '../../../../src/data/index.ts';
 import { AdminDataError } from '../../../../src/data/types.ts';
 import { depositPrefill, parseNote } from '../../../../src/ops/view.ts';
@@ -26,7 +27,9 @@ async function post(request: Request, ctx: { params: Promise<{ caseId: string }>
         if (decision !== 'resolved' && decision !== 'dismissed') return to('error=INVALID');
         const note = parseNote(field(form, 'note'));
         if (!note.ok) return to(`error=${note.problem}`);
-        await data.decideOpsCase(caseId, decision, note.note, by, now);
+        const version = field(form, 'version');
+        if (!version) return to('error=version_missing');
+        await data.decideOpsCase(caseId, decision, note.note, version, by, now);
         return to(`done=${decision}`);
       }
       case 'record': {
@@ -45,7 +48,7 @@ async function post(request: Request, ctx: { params: Promise<{ caseId: string }>
         return to('error=INVALID');
     }
   } catch (e) {
-    if (e instanceof AdminDataError) return to(`error=${e.code}`);
+    if (e instanceof AdminDataError) return to(`error=${e.field === 'case_changed' ? e.field : e.code}`);
     throw e;
   }
 }

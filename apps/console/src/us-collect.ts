@@ -92,7 +92,9 @@ export interface Page {
 }
 export type Why = 'not_approved' | 'kyb' | 'not_due' | 'other_contact' | 'contact' | 'invalid' | 'off' | 'forbidden' | 'signed_out' | 'try_again';
 export type Refused = { kind: 'refused'; why: Why; feeItemId?: string };
-export type Answer = { kind: 'done'; pages: Page[] } | Refused | { kind: 'unknown' };
+/** The outcome is open. `waiting`: the API named a fee that has no page yet, and says whether the others in the request have theirs. */
+export type Unknown = { kind: 'unknown'; waiting?: { feeItemId: string; others: boolean } };
+export type Answer = { kind: 'done'; pages: Page[] } | Refused | Unknown;
 
 /** The pages answered, and only their own fields; an answer that lacks one of the fees sent is not known. */
 export function answerOfPages(body: unknown, sent: readonly Row[]): Answer {
@@ -106,9 +108,11 @@ export function answerOfPages(body: unknown, sent: readonly Row[]): Answer {
  * A 4xx is the API's refusal, read by its status and code; the problem's text is not passed on. No answer, a timeout and a 5xx leave the
  * outcome open, and so does a conflict that names no fee: it says the bank's answer could not be read.
  */
-export function answerOfError(e: unknown): Refused | { kind: 'unknown' } {
-  if (!(e instanceof ApiError) || e.status >= 500 || e.status === 408) return { kind: 'unknown' };
+export function answerOfError(e: unknown): Refused | Unknown {
+  if (!(e instanceof ApiError)) return { kind: 'unknown' };
   const fee = e.problem['feeItemId'];
+  if (e.status === 503 && typeof fee === 'string') return { kind: 'unknown', waiting: { feeItemId: fee, others: Number(e.problem['linked']) > 0 } };
+  if (e.status >= 500 || e.status === 408) return { kind: 'unknown' };
   const named = typeof fee === 'string' ? { feeItemId: fee } : undefined;
   switch (`${e.status} ${codeOf(e)}`) {
     case '409 IDEMPOTENCY_CONFLICT':
@@ -145,9 +149,12 @@ export async function submitCollect(d: CollectDeps, batchId: string, rows: reado
   return a;
 }
 
-/** The sentence for an answer without pages. A refused fee is named as the page lists it. */
-export function noteOf(a: Refused | { kind: 'unknown' }, rows: readonly OwedFee[]): { key: CopyKey; vars: Record<string, string> } {
-  if (a.kind === 'unknown') return { key: 'usCollect.unknown', vars: {} };
+/** The sentence for an answer without pages. A refused fee, and one still without a page, is named as the page lists it. */
+export function noteOf(a: Refused | Unknown, rows: readonly OwedFee[]): { key: CopyKey; vars: Record<string, string> } {
+  if (a.kind === 'unknown') {
+    const fee = a.waiting && rows.find((r) => r.feeItemId === a.waiting!.feeItemId);
+    return fee ? { key: a.waiting!.others ? 'usCollect.waiting.others' : 'usCollect.waiting', vars: { member: fee.memberName, description: fee.description } } : { key: 'usCollect.unknown', vars: {} };
+  }
   if (a.why !== 'not_due' && a.why !== 'other_contact' && a.why !== 'contact') return { key: `usCollect.refused.${a.why}`, vars: {} };
   const row = rows.find((r) => r.feeItemId === a.feeItemId);
   return row ? { key: `usCollect.refused.${a.why}`, vars: { member: row.memberName, description: row.description } } : { key: 'usCollect.refused.invalid', vars: {} };

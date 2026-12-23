@@ -1,4 +1,5 @@
-// T-1965: the races between closing a conversion key and the conversion itself, on two connections (PGlite has one).
+// T-1965: the races between closing a conversion key and the conversion itself, on two connections (PGlite has one);
+// T-1966: and between a close and the sweep's reserve repair.
 // Runs only when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres 16 (CI's `postgres` job).
 // Each round forces the order: the holder stops inside its transaction, the other side is seen waiting on its lock.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -253,6 +254,55 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
     await sweep;
     expect(await first).toMatchObject(failed);
     expect([await states(r.key), await journals(reserveKey(r.key)), await journals(unreserveKey(r.key)), await journals(settleKey(r.key)), await r.usd()]).toEqual([['failed'], 1, 1, 0, 5_000n]);
+  }, 20_000);
+
+  // T-1966: a failed conversion whose reserve nobody returned (a stop between the two) is returned by whoever gets the row first:
+  // the sweep's repair step or the close of its key.
+  const stranded = async () => {
+    const r = await round();
+    const s = r.converter.app.services;
+    const fx = s.fx as unknown as { hedge: () => Promise<never> };
+    fx.hedge = async () => {
+      throw new Error('the process stopped');
+    };
+    await r.convert();
+    const t = (await s.transfers.byKey(r.key))!;
+    await s.transfers.apply(t.id, 'fail', NOW, { failureCode: 'QUOTE_EXPIRED' });
+    expect([await journals(reserveKey(r.key)), await journals(unreserveKey(r.key)), await r.usd()]).toEqual([1, 0, 4_000n]);
+    return { ...r, repair: () => quiet(s.fx.voidStale(NOW)) };
+  };
+  const returnGuard = 'select state from ops.transfer where id';
+
+  it('the repair holds the row first: the close waits for it, and the amount comes back once', async () => {
+    const r = await stranded();
+    const returning = holdAfter(r.converter, returnGuard);
+    const sweep = r.repair();
+    await returning.entered;
+    const closing = r.close();
+    try {
+      await waits(r.closer, r.converter, 'for update');
+    } finally {
+      returning.release();
+    }
+    expect(await closing).toEqual({ closed: true });
+    expect(await sweep).toEqual([]);
+    expect([await journals(unreserveKey(r.key)), await r.usd()]).toEqual([1, 5_000n]);
+  }, 20_000);
+
+  it('the close holds the row first: the repair waits for it, and the amount comes back once', async () => {
+    const r = await stranded();
+    const returning = holdAfter(r.closer, returnGuard);
+    const closing = r.close();
+    await returning.entered;
+    const sweep = r.repair();
+    try {
+      await waits(r.converter, r.closer, 'for update');
+    } finally {
+      returning.release();
+    }
+    expect(await closing).toEqual({ closed: true });
+    expect(await sweep).toEqual([]);
+    expect([await journals(unreserveKey(r.key)), await r.usd()]).toEqual([1, 5_000n]);
   }, 20_000);
 
   it('money conserved over the rounds: no conversion has both a settle and a returned reserve', async () => {

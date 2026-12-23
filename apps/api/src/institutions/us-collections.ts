@@ -5,6 +5,20 @@
 // The money lands in the institution's own US account, outside Zuz's ledger: nothing here posts to `ledger.*`. The funder's name, email and
 // mobile are personal data the institution entered: they are sent to the provider and not stored here or logged.
 //
+// ONE PAGE PER FEE (T-2002). The provider's creates take no key, so the claim is ours: before a fee's page or a batch's collection is asked for, a numbered
+// claim marker (ops.workflow_marker; subject the fee or the batch, ids only) is written and committed. The first writer of a number wins it; nobody else asks
+// while it is open, and they are told 503. No transaction or row lock is held across a provider call. What ends a claim:
+//   - the link in ops.external_ref: the fee has its page, and every later request answers that one;
+//   - an end marker, written when it is certain that this claim made nothing (a refusal, or a read);
+//   - age: after CLAIM_MS its own provider calls have long timed out, so the next request takes the next number. That is safe because it does not create
+//     blindly: it first reads what the provider holds (`findPaymentPage`; a collection is looked up by its title, which carries the batch id, inside the
+//     adapter's create). A page found is linked, none found lets one be made; a page that cannot be told to be this fee's, a list that is not whole and a
+//     linked page that is no longer listed open one case and make none.
+// While another fee of the batch is out at the provider nothing is resolved, since a page not linked yet may be that fee's; this is looked at before the
+// provider's list is read and again after it.
+// A request that comes back after its claim aged out finds the fee linked by a later one: the first link stands, and its own page is not answered. A payment
+// on a page that is not linked marks nothing; the nightly reconciliation opens `payment_without_page` for it (T-0654).
+//
 // Paid comes from the provider, never from an event body: the T-0649 `collected` hint (and the nightly sweep, T-0654) re-read the entity's
 // payments through the port, and `reconcileEntity` records each one. `org.fee_external_payment` is insert-only and unique on the provider's
 // payment ref per kind, so a payment marks its item paid exactly once however often it is told. A payment of another amount, one for an item
@@ -17,7 +31,8 @@ import type { SqlClient, Database } from '../db.ts';
 import { created, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
 import { openCase } from '../ops/cases.ts';
-import { linkRef } from '../ops/external-ref.ts';
+import { linkRef, refOf } from '../ops/external-ref.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
 import type { KybGate } from './kyb-gate.ts';
 import { asDomain } from './us-funding.ts';
 import { US_BANKING_FLAG, type InstitutionUsBanking } from './us-banking.ts';
@@ -27,6 +42,15 @@ const INTENT_REF = 'fee_item_us_intent';
 const MAX_FUNDERS = 200;
 /** The provider's limit on a collection's title. */
 const TITLE_MAX = 50;
+/** `ops.workflow_marker` kinds: a claim, numbered by `seq`, and the end of one that made nothing. */
+const PAGE = { claim: 'us_fee_page_claim', end: 'us_fee_page_claim_end' } as const;
+const COLLECTION = { claim: 'us_fee_collection_claim', end: 'us_fee_collection_claim_end' } as const;
+type ClaimKind = typeof PAGE | typeof COLLECTION;
+/** Many times what one claim's provider calls can take (a few requests of 15 s each), judged by the database's clock alone. */
+const CLAIM_MS = 300_000;
+/** Answers that say nothing was made. Any other failure leaves it open whether the provider holds something. */
+const MADE_NOTHING: readonly string[] = ['VALIDATION_FAILED', 'NOT_APPROVED', 'NOT_FOUND', 'IDEMPOTENCY_CONFLICT'];
+const madeNothing = (e: unknown): boolean => e instanceof InstitutionBankingError && MADE_NOTHING.includes(e.code);
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,255}$/;
 const MOBILE = /^\+?\d{7,15}$/;
 
@@ -116,32 +140,131 @@ export class UsCollections {
     });
     const port = this.d.registry.resolve<InstitutionBankingPort>('institution-banking', acct.market);
     const amount = money(BigInt(batch.amount_minor), 'USD');
-    const collectionRef = await this.collectionOf(port, acct.ref, acct.provider ?? 'simulator', batchId, batch.description, amount);
+    const provider = acct.provider ?? 'simulator';
+    const collectionRef = await this.collectionOf(port, acct.ref, provider, batchId, batch.description, amount);
     const out: UsCollectionView['items'] = [];
-    for (const f of funders) {
-      const page = await port.createPaymentPage({ collectionRef, funder: { name: f.name, email: f.email, mobile: f.mobile }, idempotencyKey: `us-fee-item:${f.feeItemId}` }).catch((e: unknown) => {
-        // The key is the item, so a reused key with another body is a page already made for another contact: a refusal, and a repeat would not change it.
-        if (e instanceof InstitutionBankingError && e.code === 'IDEMPOTENCY_CONFLICT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'A payment page was already made for this fee with another contact', { feeItemId: f.feeItemId, reason: 'other_contact' });
-        return asDomain(e);
-      });
-      await linkRef(this.d.db, { entityType: INTENT_REF, entityId: f.feeItemId, provider: acct.provider ?? 'simulator', externalId: page.intentRef });
-      out.push({ feeItemId: f.feeItemId, status: items.find((i) => i.id === f.feeItemId)!.status === 'paid' ? 'paid' : 'collecting', paymentUrl: page.paymentUrl });
+    let waiting: string | undefined;
+    const audit = (reason: string, payload: Record<string, unknown>) => this.d.audit.record({ actorId, actorRole: 'org_finance', action: 'institution.us_fee_collection.create', subject: institutionId, reason, payload: { batchId, items: funders.length, ...payload } }, now);
+    try {
+      for (const f of funders) {
+        const item = items.find((i) => i.id === f.feeItemId)!;
+        const paymentUrl = await this.pageOf(port, provider, collectionRef, batchId, item, f, now);
+        if (paymentUrl === undefined) waiting ??= f.feeItemId;
+        else out.push({ feeItemId: f.feeItemId, status: item.status === 'paid' ? 'paid' : 'collecting', paymentUrl });
+      }
+      // The other fees have their pages, linked: a repeat answers them and asks only for what is missing.
+      if (waiting !== undefined) throw new DomainError('PROVIDER_UNAVAILABLE', 'A payment page is not ready yet: try again shortly', { feeItemId: waiting, linked: out.length });
+    } catch (e) {
+      // The answer carries no pages, and the pages are there: `linked` counts the fees of this request that have one.
+      if (out.length > 0) await audit('Fee batch partly collected in the US', { linked: out.length });
+      throw e;
     }
-    await this.d.audit.record({ actorId, actorRole: 'org_finance', action: 'institution.us_fee_collection.create', subject: institutionId, reason: 'Fee batch collected in the US', payload: { batchId, items: funders.length } }, now);
+    await audit('Fee batch collected in the US', {});
     return { batchId, items: out };
   }
 
-  /** The batch's provider collection: created once (the key is the batch), remembered in ops.external_ref. */
+  /** One fee's page, linked to it, or nothing when it has none that may be shown now (claimed by another request, or waiting for a person). */
+  private async pageOf(port: InstitutionBankingPort, provider: string, collectionRef: string, batchId: string, item: ItemRow, f: Funder, now: Date): Promise<string | undefined> {
+    const input = { collectionRef, funder: { name: f.name, email: f.email, mobile: f.mobile }, idempotencyKey: `us-fee-item:${item.id}` };
+    // A page already made for another contact: a refusal, and a repeat would not change it.
+    const otherContact = () => new DomainError('IDEMPOTENCY_CONFLICT', 'A payment page was already made for this fee with another contact', { feeItemId: item.id, reason: 'other_contact' });
+    const refused = (e: unknown): never => {
+      // The key is the item, so a reused key with another body is that page.
+      if (e instanceof InstitutionBankingError && e.code === 'IDEMPOTENCY_CONFLICT') throw otherContact();
+      return asDomain(e);
+    };
+    // A fee with a linked page only ever reads it: it needs no claim and makes nothing.
+    const linked = await refOf(this.d.db, INTENT_REF, item.id, provider);
+    const claim = linked === undefined ? await this.claim(PAGE, item.id) : undefined;
+    if (linked === undefined && !claim) return undefined;
+    const end = async () => void (claim && (await this.endClaim(PAGE, item.id, claim.seq)));
+    let page: { intentRef: string; paymentUrl: string } | undefined;
+    if (!claim || claim.unsettled) {
+      if (claim && (await this.othersOut(batchId, item.id, provider))) return void (await end());
+      const found = await port.findPaymentPage({ ...input, taken: await this.pagesOfOthers(batchId, item.id, provider), ...(linked === undefined ? {} : { own: linked }) }).catch(async (e: unknown) => {
+        await end(); // a read makes nothing; the claim it was to settle stays unsettled
+        return refused(e);
+      });
+      page = found.page;
+      if (!page && linked !== undefined && found.strays.includes(linked)) throw otherContact();
+      if (linked === undefined || !page) {
+        // Another fee may have been claimed since its page was looked for in `taken`, and the list may show that page. So both are read again, the claims
+        // first: a fee that is linked in between is no longer out, and its page is then in the second answer.
+        if (await this.othersOut(batchId, item.id, provider)) return void (await end());
+        const theirs = await this.pagesOfOthers(batchId, item.id, provider);
+        if (page && theirs.includes(page.intentRef)) return void (await end());
+        const strays = found.strays.filter((s) => !theirs.includes(s));
+        // Not known to be none: a page here could be a second one. A linked page the provider does not list is the same question for a person.
+        if (!page && (linked !== undefined || found.incomplete || strays.length > 0)) {
+          await this.pageCase(item, 'page_unclear', linked === undefined ? strays : [linked], now);
+          return void (await end());
+        }
+      }
+    }
+    page ??= await port.createPaymentPage(input).catch(async (e: unknown) => {
+      if (madeNothing(e)) await end();
+      return refused(e);
+    });
+    await linkRef(this.d.db, { entityType: INTENT_REF, entityId: item.id, provider, externalId: page.intentRef });
+    if ((await refOf(this.d.db, INTENT_REF, item.id, provider)) === page.intentRef) return page.paymentUrl;
+    // The page is another fee's, or this fee has another one: a payment on it would not be recorded here, so its address is not shown.
+    await this.pageCase(item, 'page_not_linked', [page.intentRef], now);
+    return undefined;
+  }
+
+  /** The next claim on this subject, or nothing while another one is open. `unsettled`: an earlier claim aged out, so the provider may hold what it asked for. */
+  private async claim(kind: ClaimKind, subjectId: string): Promise<{ seq: number; unsettled: boolean } | undefined> {
+    const rows = (await this.d.db.query<{ seq: number; fresh: boolean; ended: boolean }>(
+      `select c.seq, c.created_at > now() - make_interval(secs => $3) as fresh, exists (select 1 from ops.workflow_marker e where e.kind = $4 and e.subject_id = c.subject_id and e.seq = c.seq) as ended
+         from ops.workflow_marker c where c.kind = $1 and c.subject_id = $2 order by c.seq`, [kind.claim, subjectId, CLAIM_MS / 1000, kind.end])).rows;
+    const open = rows.filter((r) => !r.ended);
+    if (open.some((r) => r.fresh)) return undefined;
+    const seq = (rows.at(-1)?.seq ?? 0) + 1;
+    return (await putMarker(this.d.db, { kind: kind.claim, subjectId, seq, value: 'asked' })) ? { seq, unsettled: open.length > 0 } : undefined;
+  }
+
+  private async endClaim(kind: ClaimKind, subjectId: string, seq: number): Promise<void> {
+    await putMarker(this.d.db, { kind: kind.end, subjectId, seq, value: 'nothing_made' });
+  }
+
+  /** Another fee of the batch is out at the provider: claimed a moment ago, not ended and not linked. */
+  private async othersOut(batchId: string, feeItemId: string, provider: string): Promise<boolean> {
+    const r = await this.d.db.query(
+      `select 1 from ops.workflow_marker c join org.fee_item f on f.id = c.subject_id
+        where c.kind = $1 and f.batch_id = $2 and f.id <> $3 and c.created_at > now() - make_interval(secs => $4)
+          and not exists (select 1 from ops.workflow_marker e where e.kind = $5 and e.subject_id = c.subject_id and e.seq = c.seq)
+          and not exists (select 1 from ops.external_ref x where x.entity_type = $6 and x.entity_id = f.id and x.provider = $7) limit 1`,
+      [PAGE.claim, batchId, feeItemId, CLAIM_MS / 1000, PAGE.end, INTENT_REF, provider]);
+    return r.rows.length > 0;
+  }
+
+  private async pagesOfOthers(batchId: string, feeItemId: string, provider: string): Promise<string[]> {
+    const r = await this.d.db.query<{ external_id: string }>('select x.external_id from ops.external_ref x join org.fee_item f on f.id = x.entity_id where x.entity_type = $1 and x.provider = $2 and f.batch_id = $3 and f.id <> $4', [INTENT_REF, provider, batchId, feeItemId]);
+    return r.rows.map((x) => x.external_id);
+  }
+
+  /** One case per fee and reason, however often the request is repeated. Ids only: the funder's contact is not in it. */
+  private async pageCase(item: ItemRow, reason: 'page_unclear' | 'page_not_linked', intentRefs: string[], now: Date): Promise<void> {
+    await openCase(this.d.db, { kind: 'us_fee_collection', dedupeKey: `us-fee-case:page:${item.id}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, reason, intentRefs }, now });
+  }
+
+  /** The batch's provider collection: created once (the key is the batch, one request at a time), remembered in ops.external_ref. */
   private async collectionOf(port: InstitutionBankingPort, entityRef: string, provider: string, batchId: string, description: string, amount: Money): Promise<string> {
     const known = (await this.d.db.query<{ external_id: string }>('select external_id from ops.external_ref where entity_type = $1 and entity_id = $2', [COLLECTION_REF, batchId])).rows[0];
     if (known) return known.external_id;
+    const claim = await this.claim(COLLECTION, batchId);
+    if (!claim) throw new DomainError('PROVIDER_UNAVAILABLE', 'This batch is being set up at the provider: try again shortly');
     // The title is staff text; the batch id keeps two batches of one description apart at a provider that reuses a collection by name.
     // The cut never leaves the first half of a surrogate pair.
     const tail = ` (${batchId.slice(-8)})`;
     const title = description.slice(0, TITLE_MAX - tail.length).replace(/[\uD800-\uDBFF]$/, '') + tail;
-    const made = await port.createCollection({ entityRef, title, amount, idempotencyKey: `us-fee-batch:${batchId}` }).catch(asDomain);
+    const made = await port.createCollection({ entityRef, title, amount, idempotencyKey: `us-fee-batch:${batchId}` }).catch(async (e: unknown) => {
+      if (madeNothing(e)) await this.endClaim(COLLECTION, batchId, claim.seq);
+      return asDomain(e);
+    });
     await linkRef(this.d.db, { entityType: COLLECTION_REF, entityId: batchId, provider, externalId: made.collectionRef });
-    return made.collectionRef;
+    // Of two requests that both got this far, the first link counts for both.
+    return (await refOf(this.d.db, COLLECTION_REF, batchId, provider)) ?? made.collectionRef;
   }
 
   /**

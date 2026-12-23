@@ -4,7 +4,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { money, format } from '@zuz/domain';
 import { ApiError, createClient } from '@zuz/sdk';
-import type { Account, ClosedFxKey, FxApi, FxCloseApi, FxConversion, FxQuote } from '../../src/api.ts';
+import type { Account, ClosedFxKey, FxApi, FxCloseApi, FxConversion, FxListApi, FxListItem, FxQuote } from '../../src/api.ts';
 import { intlLocale } from '../../src/i18n.ts';
 import { createUnansweredAsks, READ_MS, unansweredAsks } from '../../src/unanswered-asks.ts';
 import { createFxModel, markupPercent, other, parseAmount, problemFor } from './fx.model.ts';
@@ -31,8 +31,9 @@ function fakeFx(opts: { expiredOnce?: boolean; stepUpOnce?: boolean; serverAhead
   let n = 0;
   let now = T0;
   const server = () => now.getTime() + (opts.serverAheadMs ?? 0);
-  const api: FxApi & FxCloseApi = {
+  const api: FxApi & FxCloseApi & FxListApi = {
     closeKey: async () => ({ closed: true }),
+    conversions: async () => [],
     async quote(input, key) {
       if (opts.failQuote) throw opts.failQuote;
       quotes.push({ key, from: input.from.minor, to: input.to });
@@ -235,7 +236,7 @@ function server() {
     return c;
   };
   let holdQuote = false;
-  const api: FxApi & FxCloseApi = {
+  const api: FxApi & FxCloseApi & FxListApi = {
     async quote(input) {
       const quoteId = `fxq_${++n}`;
       if (holdQuote) {
@@ -264,6 +265,7 @@ function server() {
       if (how === 'lost-after') throw new TypeError('Network request failed');
       return c;
     },
+    conversions: async () => [],
     async closeKey(key, member) {
       closes.push({ key, member });
       if (closeFails) throw closeFails;
@@ -660,7 +662,7 @@ describe('T-1962 any order of presses, answers, edits and leavings', () => {
             calls.push({ ...(key ? { key } : {}), from: id, answer: (how) => { try { resolve(answer(how)); } catch (e) { reject(e); } } });
           });
         const lost = () => new TypeError('Network request failed');
-        const fx: FxApi & FxCloseApi = {
+        const fx: FxApi & FxCloseApi & FxListApi = {
           quote: (input) =>
             held(undefined, (how) => {
               if (how === 'lost' && random() < 0.3) throw lost();
@@ -680,6 +682,7 @@ describe('T-1962 any order of presses, answers, edits and leavings', () => {
               return c;
             });
           },
+          conversions: async () => [],
           closeKey: (key) =>
             held(key, (how): ClosedFxKey => {
               if (how !== 'ok') throw lost();
@@ -772,4 +775,83 @@ describe('T-1962 any order of presses, answers, edits and leavings', () => {
     expect(Math.min(counts.made, counts.words)).toBeGreaterThan(40);
     expect(counts.closes).toBeGreaterThan(5);
   }, 20_000);
+});
+
+// T-1966: the conversions the server lists, read when the screen opens and after each answer.
+describe('T-1966 the list of conversions', () => {
+  const row = (over: Partial<FxListItem> = {}): FxListItem => ({ id: 't-1', createdAt: '2026-11-10T09:00:00Z', from: { minor: '10000', currency: 'USD' }, state: 'processing', setAside: true, ...over });
+  /** A model over a club whose list answers from `next`, counting the reads. */
+  const listing = () => {
+    const s = server();
+    const list = { reads: 0, next: (async () => [row()]) as () => Promise<FxListItem[]> };
+    s.api.conversions = async () => ((list.reads += 1), list.next());
+    return { ...rig(s), s, list };
+  };
+
+  it('is read when the screen opens, with the accounts', async () => {
+    const t = listing();
+    const m = await t.open();
+    expect([t.list.reads, m.store.get().conversions, m.store.get().listFailed]).toEqual([1, [row()], false]);
+  });
+
+  it('a read that fails says so and drops what was shown, never an empty list; the next read brings it back', async () => {
+    const t = listing();
+    const m = await t.open();
+    t.list.next = async () => Promise.reject(new TypeError('Network request failed'));
+    await m.loadConversions();
+    expect([m.store.get().conversions, m.store.get().listFailed, m.store.get().mode]).toEqual([undefined, true, 'ready']);
+    t.list.next = async () => [];
+    await m.loadConversions();
+    expect([m.store.get().conversions, m.store.get().listFailed]).toEqual([[], false]);
+  });
+
+  it('a list that does not answer does not hold the screen', async () => {
+    const t = listing();
+    t.list.next = () => new Promise(() => undefined);
+    const m = createFxModel({ fx: t.s.api, accounts: async () => ({ items: [] }), newKey: () => 'k', now: t.s.now });
+    void m.load();
+    await settled();
+    expect(m.store.get().mode).toBe('ready');
+  });
+
+  it('an older read that answers last is dropped', async () => {
+    const t = listing();
+    const m = await t.open();
+    let release!: () => void;
+    t.list.next = () => new Promise((resolve) => (release = () => resolve([row({ id: 'old' })])));
+    const older = m.loadConversions();
+    t.list.next = async () => [row({ id: 'new' })];
+    await m.loadConversions();
+    release();
+    await older;
+    expect(m.store.get().conversions!.map((x) => x.id)).toEqual(['new']);
+  });
+
+  it.each(['ok', 'lost-before', 'lost-after'] as const)('is read again after a conversion is answered (%s)', async (how) => {
+    const t = listing();
+    const m = await t.open();
+    if (how !== 'ok') t.s.api.convert = async () => Promise.reject(new TypeError('Network request failed'));
+    await m.getQuote();
+    const before = t.list.reads;
+    await m.confirm();
+    await settled();
+    expect(t.list.reads).toBeGreaterThan(before);
+  });
+
+  it.each([
+    ['nothing', async () => ({ closed: true as const })],
+    ['processing', async () => ({ closed: false as const })],
+    ['no answer', async (): Promise<ClosedFxKey> => Promise.reject(new TypeError('x'))],
+  ])('is read again after the key is closed (%s)', async (_n, answer) => {
+    const t = listing();
+    t.s.api.convert = async () => Promise.reject(new TypeError('Network request failed'));
+    await t.convert();
+    const back = await t.open();
+    t.s.api.closeKey = answer;
+    const before = t.list.reads;
+    t.s.pass(READ_MS);
+    await back.getQuote();
+    await settled();
+    expect(t.list.reads).toBeGreaterThan(before);
+  });
 });

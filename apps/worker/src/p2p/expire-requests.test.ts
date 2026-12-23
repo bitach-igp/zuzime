@@ -21,6 +21,7 @@ import { PaymentRequestService, REQUEST_TTL_MS } from '@zuz/api/p2p/requests';
 import { P2pSendService } from '@zuz/api/p2p/send';
 import { TransferService } from '@zuz/api/transfers/service';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
+import { NoticeGate } from '@zuz/api/notify/gate';
 import { ExpireRequestsJob } from './expire-requests.ts';
 
 let db: TestDatabase;
@@ -41,7 +42,7 @@ beforeAll(async () => {
   const accounts = new AccountService(db, ledger);
   const transfers = new TransferService(db);
   const plans = new PlanService(db);
-  const send = new P2pSendService({ db, ledger, accounts, transfers, limits: new P2pLimitService(db, new MembershipService(db, plans, new BillingSimulator()), new EntitlementService(db, plans), plans), holds: new P2pHoldService(db, ledger, accounts, transfers), kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, notify: new NotifySimulator(), preferences: new PreferenceService(db), rates: new RateService(db, new ApprovalService(db), new AuditService(db)), markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
+  const send = new P2pSendService({ db, ledger, accounts, transfers, limits: new P2pLimitService(db, new MembershipService(db, plans, new BillingSimulator()), new EntitlementService(db, plans), plans), holds: new P2pHoldService(db, ledger, accounts, transfers), kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), clock: () => NOW }), preferences: new PreferenceService(db), rates: new RateService(db, new ApprovalService(db), new AuditService(db)), markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
   requests = new PaymentRequestService(db, send, identity, { getMany: async () => new Map() }, { received: async () => undefined, declined: async () => undefined });
 }, 60_000);
 afterAll(async () => db.close());
