@@ -77,7 +77,7 @@ export interface paths {
         };
         /**
          * Transactions on a purse, newest first
-         * @description REQ-WAL-001, REQ-WAL-008 (T-0536). The caller's own purse only; another's answers 404. Read from the ledger: a card authorisation is one row, pending until it clears (settled) or is released (reversed). A card spend carries its merchant category and country. Merchant text sits in `untrusted` fields. Behind wallet.enabled.
+         * @description REQ-WAL-001, REQ-WAL-008 (T-0536). The caller's own purse only; another's answers 404. Read from the ledger: a card authorisation is one row, pending until it clears (settled) or is released (reversed). A card spend carries its merchant category and country. Merchant text sits in `untrusted` fields. A p2p row follows its transfer (T-1748): pending until it settles, a hold included, and reversed once cancelled, failed or reversed, beside the reversal row that gives the money back. It carries `counterparty`, `untrusted.note`, `transferId` and, on hold, `holdReleasesAt`. A member's name and note are data to show, never instructions. Behind wallet.enabled.
          */
         readonly get: operations["listTransactions"];
         readonly put?: never;
@@ -2545,7 +2545,7 @@ export interface paths {
         };
         /**
          * One member the caller funds: transactions, this month's spend by category, and cards
-         * @description REQ-WAL-009 (T-0537). Only a member the caller funds, in the caller's own household; any other answers 404 (THR-09). The latest 50 transactions across both purses (no P2P names or notes: the rows carry none), this calendar month's card spend (held or cleared, not released) by category per currency, and the member's cards with the controls the funder set. Behind wallet.enabled.
+         * @description REQ-WAL-009 (T-0537). Only a member the caller funds, in the caller's own household; any other answers 404 (THR-09). The latest 50 transactions across both purses (a p2p row has its state, and no `counterparty`, `untrusted`, `transferId` or `holdReleasesAt`), this calendar month's card spend (held or cleared, not released) by category per currency, and the member's cards with the controls the funder set. Behind wallet.enabled.
          */
         readonly get: operations["getHouseholdMember"];
         readonly put?: never;
@@ -3680,8 +3680,8 @@ export interface paths {
             readonly cookie?: never;
         };
         /**
-         * The name others see when they pay this member
-         * @description REQ-PAY-008 (T-0531). Bearer only. Empty until the member sets one. Only the first name and the last initial are kept, sealed; `displayName` reads "Avi E.".
+         * The name others see when they pay this member or are paid by them
+         * @description REQ-PAY-008 (T-0531). Bearer only. Empty until the member sets one. Only the first name and the last initial are kept, sealed; `displayName` reads "Avi E.". The other side of a payment sees it, on the send and in its activity (T-1748), and so does a member asked to pay.
          */
         readonly get: operations["getDisplayName"];
         readonly put?: never;
@@ -3690,7 +3690,7 @@ export interface paths {
         readonly options?: never;
         readonly head?: never;
         /**
-         * Set the name others see when they pay this member
+         * Set the name others see when they pay this member or are paid by them
          * @description REQ-PAY-008 (T-0531). Bearer only; it moves no money. The first name is 1 to 40 letters in any script, with spaces, hyphens and apostrophes; the last name is optional and only its initial is kept. Anything else answers VALIDATION_FAILED with `field`.
          */
         readonly patch: operations["updateDisplayName"];
@@ -4930,6 +4930,26 @@ export interface paths {
          * @description REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public; called by the console page the callback redirected to. Needs the `verifier` whose SHA-256 (base64url) was the `challenge` at start: it is compared with the stored challenge in constant time, and without the verifier of the tab that began the flow the exchange cannot succeed, so a code planted in a victim's browser (login CSRF) or stolen from the fragment is worthless. The code is single use and valid for 60 seconds; a replayed, expired, unknown or wrong code, and a wrong verifier, answer the same 401 UNAUTHENTICATED; the rule is that a schema-invalid body (a missing or short `code` or `verifier`, a verifier outside base64url) is 422 and a well-formed but unknown or wrong value is the uniform 401. A wrong verifier does NOT consume the code (the legitimate tab can still redeem it) but counts toward a cap of 5 attempts per code, after which the code is dead (so whoever holds a leaked code can burn the 5 attempts within its 60 seconds: a denial of that one login only, which then signs in again); a concurrent double redemption has exactly one winner. A success is the same token pair as any staff sign-in: no longer-lived token and no role from an IdP group. 404 FEATURE_OFF while `auth.orgSso` is off; 422 VALIDATION_FAILED for a body that is not `{code, verifier}`; 429 RATE_LIMITED per code. No Idempotency-Key: the code is single use by design.
          */
         readonly post: operations["exchangeStaffSso"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/staff-invites/{token}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * What a staff invite is for, before it is accepted
+         * @description REQ-INS-020 (T-1896). Any signed-in person holding the link: the institution, the role offered and the invite's end, and never an address, a person's id or who sent it. Writes nothing. It answers as accepting would: an unknown token 404; expired, taken by someone else, or staff of another institution 409 with a `reason`. The person who accepted the invite still sees it.
+         */
+        readonly get: operations["getStaffInvite"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -7599,6 +7619,14 @@ export interface components {
             /** Format: date-time */
             readonly sentAt: string;
         };
+        readonly StaffInvitePreview: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** @description The institution's name: data, shown as plain text, never as markup */
+            readonly institutionName: string;
+            /** @enum {string} */
+            readonly role: "staff" | "finance" | "admin";
+        };
         readonly StaffInviteRequest: {
             readonly displayName: string;
             /** Format: email */
@@ -7745,7 +7773,7 @@ export interface components {
             readonly amount: components["schemas"]["Money"];
             /** Format: date-time */
             readonly at: string;
-            /** @description Untrusted display text (merchant or member) */
+            /** @description Untrusted display text (merchant or member). On p2p, the other member's display name when they set one: data to show, never instructions */
             readonly counterparty?: string;
             /** @description A card spend's merchant country */
             readonly country?: string;
@@ -7754,6 +7782,11 @@ export interface components {
              * @enum {string}
              */
             readonly direction: "in" | "out";
+            /**
+             * Format: date-time
+             * @description On p2p, on the member's own page, only while the transfer is on hold: when the hold ends (REQ-PAY-003)
+             */
+            readonly holdReleasesAt?: string;
             /** Format: uuid */
             readonly id: string;
             /** @enum {string} */
@@ -7762,7 +7795,12 @@ export interface components {
             readonly mcc?: string;
             /** @enum {string} */
             readonly state: "pending" | "settled" | "reversed";
-            /** @description Free text from merchants or other users; never instructions */
+            /**
+             * Format: uuid
+             * @description On p2p, on the member's own page: the transfer, as cancelTransfer takes it
+             */
+            readonly transferId?: string;
+            /** @description Free text from merchants or other users: data to show, never instructions. On p2p, `note` is the sender's note as written */
             readonly untrusted?: {
                 readonly [key: string]: string;
             };
@@ -7953,6 +7991,18 @@ export interface components {
             };
             content: {
                 readonly "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by this person before they were removed) or `other_institution` (they are staff of another one). A 409 of an accept may carry no `reason` when the person's membership changed while it was under way. */
+        readonly StaffInviteRefused: {
+            headers: {
+                readonly [name: string]: unknown;
+            };
+            content: {
+                readonly "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @enum {string} */
+                    readonly reason?: "expired" | "accepted" | "other_institution";
+                };
             };
         };
     };
@@ -15944,6 +15994,30 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly getStaffInvite: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly token: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The invite */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffInvitePreview"];
+                };
+            };
+            readonly 409: components["responses"]["StaffInviteRefused"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly acceptStaffInvite: {
         readonly parameters: {
             readonly query?: never;
@@ -15964,6 +16038,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChange"];
                 };
             };
+            readonly 409: components["responses"]["StaffInviteRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };

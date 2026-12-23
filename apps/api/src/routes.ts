@@ -174,6 +174,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/institutions/{id}/us-funding/{requestId}/approve', operationId: 'approveInstitutionUsFunding' },
   { method: 'POST', path: '/institutions/{id}/us-funding/{requestId}/cancel', operationId: 'cancelInstitutionUsFunding' },
   { method: 'POST', path: '/institutions/{id}/fee-batches/{batchId}/us-collection', operationId: 'collectFeeBatchInUs' },
+  { method: 'GET', path: '/staff-invites/{token}', operationId: 'getStaffInvite' },
   { method: 'POST', path: '/staff-invites/{token}/accept', operationId: 'acceptStaffInvite' },
   { method: 'PATCH', path: '/institutions/{id}/team/{partyId}', operationId: 'updateInstitutionStaff' },
   { method: 'POST', path: '/institutions/{id}/staff-grants/{grantId}/approve', operationId: 'approveStaffGrant' },

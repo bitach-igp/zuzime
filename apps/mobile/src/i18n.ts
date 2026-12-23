@@ -369,6 +369,12 @@ const en = {
   'card.lost.done': 'The card is closed and removed from your wallets.',
   'card.lost.unconfirmed': 'We could not confirm your report. If your card still shows as open, report it again or freeze it.',
   'card.lost.replace': 'Order a replacement',
+  'card.new.action': 'Get a new card',
+  'card.new.title': 'You have no open card',
+  'card.new.body': 'You can get a new virtual card now. It keeps the limits and controls of the one that was closed.',
+  'card.new.done': 'Your new virtual card is ready.',
+  'card.new.exists': 'You already have a virtual card.',
+  'card.new.unconfirmed': 'We could not confirm your new card yet. Press Get a new card to try again. You will get one card, not two.',
   'pay.title': 'Pay',
   'pay.home.balance': 'Available',
   'pay.home.send': 'Send',
@@ -923,13 +929,13 @@ const en = {
   'connect.gone': 'This request has expired or was already answered. Go back to the assistant and start again.',
   'connect.revokeLater': 'You can disconnect it any time in Settings, Assistants.',
   'name.title': 'Your name',
-  'name.subtitle': 'People who pay you, or whom you ask to pay, see your first name and the first letter of your last name.',
+  'name.subtitle': 'People you pay, people who pay you and people you ask to pay see your first name and the first letter of your last name.',
   'name.first': 'First name',
   'name.last': 'Last name',
   'name.lastHelper': 'Only its first letter is kept. Clear it to show your first name alone.',
-  'name.preview': 'People paying you will see: {name}',
+  'name.preview': 'Others will see: {name}',
   'name.current': 'People see you as: {name}',
-  'name.notSet': 'People paying you see no name yet.',
+  'name.notSet': 'Others see no name yet.',
   'name.save': 'Save',
   'name.saved': 'Saved.',
   'name.saveFailed': 'We could not save your name. Try again.',
@@ -1093,6 +1099,13 @@ const en = {
   'tx.declined.AGENT_NOT_ALLOWED': 'An assistant tried to pay and is not allowed to.',
   'tx.declined.other': 'The purchase was declined ({code}).',
   'tx.details': 'Details from the merchant',
+  'tx.member.out': 'Payment to a Zuz member',
+  'tx.member.in': 'Payment from a Zuz member',
+  'tx.note': 'Note',
+  'tx.hold.confirm': 'Cancel this payment? The money goes back to your purse.',
+  'tx.hold.gone': 'This payment has already gone through, so it was not cancelled.',
+  'tx.hold.failed': "We couldn't confirm that the payment was cancelled. Try again.",
+  'tx.hold.stale': 'What you see here may be out of date.',
   'tx.help': 'Something wrong? Contact support',
   'intent.title': 'What do you want to do today?',
   'intent.subtitle': 'Choose where to start. You can do any of these later from Home.',
@@ -1292,7 +1305,7 @@ const en = {
   'home.openSettings': 'Settings',
   'settings.title': 'Settings',
   'settings.edit': 'Edit',
-  'settings.name.hint': 'The name people see when they pay you',
+  'settings.name.hint': 'The name people see when you pay or get paid',
   'settings.name.none': 'Add your name',
   'settings.group.money': 'Money',
   'settings.group.you': 'About you',
@@ -1722,6 +1735,18 @@ const he: Record<CopyKey, string> = {
   'card.lost.done': 'הכרטיס נסגר והוסר מהארנקים.',
   'card.lost.unconfirmed': 'לא הצלחנו לאשר את הדיווח. אם הכרטיס עדיין מוצג כפתוח, דווחו שוב או הקפיאו אותו.',
   'card.lost.replace': 'הזמנת כרטיס חלופי',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.action': 'קבלת כרטיס חדש',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.title': 'אין לכם כרטיס פתוח',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.body': 'אפשר לקבל עכשיו כרטיס וירטואלי חדש. המגבלות וההגדרות של הכרטיס שנסגר נשמרות בו.',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.done': 'הכרטיס הווירטואלי החדש שלכם מוכן.',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.exists': 'כבר יש לכם כרטיס וירטואלי.',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.unconfirmed': 'עדיין לא קיבלנו תשובה על הכרטיס החדש. לחצו על ״קבלת כרטיס חדש״ כדי לנסות שוב. תקבלו כרטיס אחד, לא שניים.',
   'pay.title': 'תשלום',
   'pay.home.balance': 'זמין',
   'pay.home.send': 'שליחה',
@@ -2337,14 +2362,16 @@ const he: Record<CopyKey, string> = {
   'connect.gone': 'הבקשה פגה או שכבר נענתה. חזרו לעוזר והתחילו מחדש.',
   'connect.revokeLater': 'אפשר לנתק בכל עת בהגדרות, עוזרים.',
   'name.title': 'השם שלכם',
-  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
-  'name.subtitle': 'מי שמשלם לכם, או שביקשתם ממנו לשלם, רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
+  // DRAFT, unreviewed (T-1748): joins the open Hebrew copy review.
+  'name.subtitle': 'מי שאתם משלמים לו, מי שמשלם לכם ומי שביקשתם ממנו לשלם רואים את השם הפרטי ואת האות הראשונה של שם המשפחה.',
   'name.first': 'שם פרטי',
   'name.last': 'שם משפחה',
   'name.lastHelper': 'נשמרת רק האות הראשונה. מחיקה תשאיר את השם הפרטי בלבד.',
-  'name.preview': 'מי שמשלם לכם יראה: {name}',
+  // DRAFT, unreviewed (T-1748): joins the open Hebrew copy review.
+  'name.preview': 'אחרים יראו: {name}',
   'name.current': 'רואים אתכם בשם: {name}',
-  'name.notSet': 'עדיין לא מוצג שם למי שמשלם לכם.',
+  // DRAFT, unreviewed (T-1748): joins the open Hebrew copy review.
+  'name.notSet': 'עדיין לא מוצג שם לאחרים.',
   'name.save': 'שמירה',
   'name.saved': 'נשמר.',
   'name.saveFailed': 'לא הצלחנו לשמור את השם. נסו שוב.',
@@ -2508,6 +2535,20 @@ const he: Record<CopyKey, string> = {
   'tx.declined.AGENT_NOT_ALLOWED': 'עוזר ניסה לשלם ואינו מורשה.',
   'tx.declined.other': 'הרכישה נדחתה ({code}).',
   'tx.details': 'פרטים מהעסק',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.member.out': 'תשלום לחבר בזוז',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.member.in': 'תשלום מחבר בזוז',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.note': 'הערה',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.hold.confirm': 'לבטל את התשלום? הכסף יחזור לארנק.',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.hold.gone': 'התשלום כבר עבר, ולכן הוא לא בוטל.',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.hold.failed': 'לא הצלחנו לוודא שהתשלום בוטל. נסו שוב.',
+  // DRAFT, unreviewed (T-1749): joins the open Hebrew copy review.
+  'tx.hold.stale': 'ייתכן שהפרטים כאן אינם מעודכנים.',
   'tx.help': 'משהו לא בסדר? פנו לתמיכה',
   'intent.title': 'מה תרצו לעשות היום?',
   'intent.subtitle': 'בחרו מאיפה להתחיל. את כל אלה אפשר לעשות גם בהמשך, מדף הבית.',
@@ -2707,7 +2748,8 @@ const he: Record<CopyKey, string> = {
   'home.openSettings': 'הגדרות',
   'settings.title': 'הגדרות',
   'settings.edit': 'עריכה',
-  'settings.name.hint': 'השם שאנשים רואים כשהם משלמים לכם',
+  // DRAFT, unreviewed (T-1748): joins the open Hebrew copy review.
+  'settings.name.hint': 'השם שאנשים רואים כשאתם משלמים או מקבלים תשלום',
   'settings.name.none': 'הוסיפו את השם שלכם',
   'settings.group.money': 'כסף',
   'settings.group.you': 'עליכם',

@@ -7,7 +7,8 @@
 // text, never a link) and its quick action is hidden, as are actions for anything not ok. T-0529: Home reaches
 // M12 (requests and splits) and M33 (the receiving currency), and the identity card says only what the
 // member's tier still lacks: a T1 member is told about the card, never that payments are locked. T-0532: a
-// "Your name" row reads the name others see, or "Not set", and opens the screen that sets it.
+// "Your name" row reads the name others see, or "Not set", and opens the screen that sets it. T-1749: a payment between members says so
+// beside the other member's name, which that member chose; one purse loads again when a payment in it has changed.
 import { format, fromWire, money, type Currency, type Money } from '@zuz/domain';
 import { errorIs, surfaceOn, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type ServiceStatus, type SignInMethodsApi, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
 import { PROFILE_HREF, PROFILE_SETTINGS_HREF } from '../(auth)/profile.model.ts';
@@ -23,7 +24,7 @@ export const NOTIFICATIONS_SETTINGS_HREF = '/settings/notifications';
 export const SIGN_IN_METHODS_SETTINGS_HREF = '/settings/sign-in-methods';
 import type { IntentGate } from '../intent.model.ts';
 import { FUNDER_LINK_FLAG, FUNDING_LINKS_HREF } from '../settings/funding-links.model.ts';
-import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
+import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, INTENT_HREF, TABS, type Router } from '../../src/navigation.ts';
 
@@ -291,6 +292,26 @@ export function signedAmount(tx: Transaction): Money {
   return money(tx.direction === 'out' ? -abs : abs, m.currency);
 }
 
+/** T-1749: member text as its own run (U+2068, first strong isolate, to U+2069), a line at a time, so each reads in its own direction. */
+export const isolate = (v: string): string => v.split('\n').map((line) => `\u2068${line}\u2069`).join('\n');
+
+/** The other member's name on a payment between members, as one line without direction controls; undefined when there is none. */
+export function memberName(tx: Transaction): string | undefined {
+  const name = (tx.counterparty ?? '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+  return name ? isolate(name) : undefined;
+}
+
+/** T-1749: "Payment to a Zuz member": what a row between members is, said wherever it carries the name the other member chose. */
+export const memberLine = (tx: Transaction): CopyKey => (tx.direction === 'out' ? 'tx.member.out' : 'tx.member.in');
+
+/** The two lines of an activity row, on Home and in the wallet. */
+export function rowText(tx: Transaction, locale: Locale): { title: string; subtitle: string } {
+  const state = t(declinedCopy(tx) ? 'tx.declined.title' : `tx.state.${tx.state}`, locale);
+  const kind = t(`tx.kind.${tx.kind}`, locale);
+  if (tx.kind === 'p2p') return { title: memberName(tx) ?? kind, subtitle: `${t(memberLine(tx), locale)} · ${state}` };
+  return { title: tx.counterparty ?? kind, subtitle: state };
+}
+
 export const fmt = (m: Money, locale: Locale): string => format(m, intlLocale(locale));
 
 // ---- the model --------------------------------------------------------------------------------
@@ -314,6 +335,11 @@ export interface HomeModel {
   transaction(id: string): Transaction | undefined;
   /** Finds a transaction, paging further into the purse's activity (up to LOCATE_PAGES pages) when it is not loaded yet. */
   locate(id: string, accountId?: string): Promise<Transaction | undefined>;
+  /**
+   * T-1749: loads the purse this row is in again, from its first page as far as the row, and the balances. All of it is replaced in one
+   * step and the row as it now is comes back; undefined, with everything as it was, when it could not be loaded.
+   */
+  reloadRow(id: string): Promise<Transaction | undefined>;
   goVerify(): void;
   /** M33: which currency money sent to the member lands in. A preference, so it shows whatever the service status. */
   goReceiveIn(): void;
@@ -472,6 +498,30 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         return store.get().transactions[account]?.find((x) => x.id === id);
       } catch {
         store.patch({ error: 'common.error.generic' });
+        return undefined;
+      } finally {
+        store.patch({ busy: false });
+      }
+    },
+    async reloadRow(id) {
+      const loaded = store.get().transactions;
+      const account = Object.keys(loaded).find((a) => loaded[a]!.some((x) => x.id === id));
+      if (!account) return undefined;
+      store.patch({ busy: true });
+      try {
+        const [accounts, first] = await Promise.all([deps.wallet.listAccounts(), deps.wallet.listTransactions(account)]);
+        const items = [...first.items];
+        let cursor = first.nextCursor;
+        const found = () => items.find((x) => x.id === id);
+        for (let n = 1; n < LOCATE_PAGES && !found() && cursor; n += 1) {
+          const next = await deps.wallet.listTransactions(account, cursor);
+          items.push(...next.items);
+          cursor = next.nextCursor;
+        }
+        const row = found();
+        if (row) store.set((s) => ({ ...s, accounts: [...accounts.items], transactions: { ...s.transactions, [account]: items }, cursors: { ...s.cursors, [account]: cursor } }));
+        return row;
+      } catch {
         return undefined;
       } finally {
         store.patch({ busy: false });

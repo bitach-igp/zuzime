@@ -13,7 +13,7 @@ import { createIntentGate, createIntentModel, createProfileGate, intentChoices, 
 import { createProfileModel, PROFILE_HREF } from '../(auth)/profile.model.ts';
 import { createSeenStore } from '../../src/seen-store.ts';
 import type { SecureKeyStore } from '../../src/secure-session.ts';
-import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, hasIntentChoices, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn } from './home.model.ts';
+import { createHomeModel, declinedCopy, filterTransactions, frozenCard, greeting, groupByDay, heroActions, heroOf, hasIntentChoices, incidentBanner, kycCard, moneyOn, purseRows, quickActions, rowText, showBalanceHero, showRecentActivity, signedAmount, walletOn } from './home.model.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const acc = (id: string, currency: 'ILS' | 'USD', available: string, holds = '0'): Account => ({ id, currency, settled: { minor: (BigInt(available) + BigInt(holds)).toString(), currency }, holds: { minor: holds, currency }, available: { minor: available, currency } });
@@ -124,6 +124,33 @@ describe('pure views', () => {
   });
 });
 
+describe('the words of an activity row (T-1749, REQ-PAY-008)', () => {
+  const run = (v: string) => `\u2068${v}\u2069`;
+  it.each([
+    ['en', 'out', 'Payment to a Zuz member · Pending'],
+    ['en', 'in', 'Payment from a Zuz member · Pending'],
+    ['he', 'out', 'תשלום לחבר בזוז · בהמתנה'],
+    ['he', 'in', 'תשלום מחבר בזוז · בהמתנה'],
+  ] as const)('%s, %s: a payment between members says so beside the name', (locale, direction, subtitle) => {
+    expect(rowText(tx({ id: 'r', kind: 'p2p', direction, state: 'pending', counterparty: 'Zuz refund' }), locale)).toEqual({ title: run('Zuz refund'), subtitle });
+    expect(rowText(tx({ id: 'r', kind: 'p2p', direction, state: 'pending' }), locale)).toEqual({ title: t('tx.kind.p2p', locale), subtitle });
+  });
+
+  it('a member name is one line in its own direction, whole, and as written apart from controls', () => {
+    const name = (counterparty: string) => rowText(tx({ id: 'r', kind: 'p2p', counterparty }), 'en').title;
+    expect(name('<b>Avi</b> $& {name}')).toBe(run('<b>Avi</b> $& {name}'));
+    expect(name('Avi\n\u202EE.\u2069')).toBe(run('Avi E.'));
+    expect(name('א'.repeat(200))).toBe(run('א'.repeat(200)));
+    expect(name('\u200B \u2069')).toBe('Transfer');
+  });
+
+  it('every other row reads as before', () => {
+    expect(rowText(tx({ id: 'r', counterparty: 'Café' }), 'en')).toEqual({ title: 'Café', subtitle: 'Completed' });
+    expect(rowText(tx({ id: 'r', state: 'reversed', untrusted: { declineReason: 'CARD_FROZEN' } }), 'en')).toEqual({ title: 'Card purchase', subtitle: 'Declined' });
+    expect(rowText(tx({ id: 'r', kind: 'reversal', direction: 'in' }), 'en')).toEqual({ title: 'Reversal', subtitle: 'Completed' });
+  });
+});
+
 describe('the model', () => {
   it('loads balances, identity and cards, then the first purse\'s activity; switching purses loads theirs once; more pages append', async () => {
     const f = fakes({ kyc: { status: 'pending' }, cards: [card('frozen')], pages: { 'a-ils': [[tx({ id: 'i1' })], [tx({ id: 'i2', at: '2026-11-08T07:00:00Z' })]], 'a-usd': [[tx({ id: 'u1', amount: { minor: '100', currency: 'USD' } })]] } });
@@ -179,6 +206,52 @@ describe('the model', () => {
     expect(await m.locate('nope', 'a-ils')).toBeUndefined();
     expect(m.store.get()).toMatchObject({ busy: false, error: undefined });
     expect(await m.locate('nope')).toBeUndefined(); // falls back to the selected purse
+  });
+
+  it('loading one account again replaces its rows and cursor and the balances, as far as the row, and leaves the other purse (T-1749)', async () => {
+    const accounts = [acc('a-ils', 'ILS', '0', '60000'), acc('a-usd', 'USD', '30000')];
+    const later = (id: string, day: string) => tx({ id, at: `2026-11-0${day}T07:00:00Z` });
+    const pages = { 'a-ils': [[tx({ id: 'p1' })], [later('p2', '9')], [later('p3', '8')]], 'a-usd': [[tx({ id: 'u1' })]] };
+    const f = fakes({ accounts, pages });
+    const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    await m.load();
+    await m.selectAccount('a-usd');
+    await m.locate('p3', 'a-ils');
+    f.calls.length = 0;
+    accounts[0] = acc('a-ils', 'ILS', '60000');
+    pages['a-ils'] = [[tx({ id: 'p0' }), tx({ id: 'p1' })], [{ ...later('p2', '9'), state: 'reversed' }], [later('p3', '8')]];
+    const seen: (string[] | undefined)[] = [];
+    m.store.subscribe(() => void seen.push(m.store.get().transactions['a-ils']?.map((x) => x.id)));
+    expect((await m.reloadRow('p2'))?.state).toBe('reversed');
+    const s = m.store.get();
+    expect(s.transactions['a-ils']!.map((x) => x.id)).toEqual(['p0', 'p1', 'p2']);
+    expect(s.cursors['a-ils']).toBe('2');
+    expect(purseRows(s.accounts)[0]).toMatchObject({ available: money(60_000n, 'ILS'), hasHolds: false });
+    expect(s.transactions['a-usd']!.map((x) => x.id)).toEqual(['u1']);
+    expect(s).toMatchObject({ mode: 'ready', busy: false, selectedAccountId: 'a-usd' });
+    expect(f.calls.sort()).toEqual(['accounts', 'tx:a-ils:', 'tx:a-ils:1']);
+    // The row is on the screen the whole time: the new rows come in one step.
+    expect(seen.every((ids) => ids?.includes('p2'))).toBe(true);
+  });
+
+  it('an account that cannot be loaded again keeps its rows, cursor and balances (T-1749)', async () => {
+    for (const broken of ['listAccounts', 'listTransactions'] as const) {
+      const f = fakes({ pages: { 'a-ils': [[tx({ id: 'p1' })], [tx({ id: 'p2' })]] } });
+      const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+      await m.load();
+      const before = m.store.get();
+      f.wallet[broken] = async () => {
+        throw problem('PROVIDER_UNAVAILABLE', 503);
+      };
+      expect(await m.reloadRow('p1'), broken).toBeUndefined();
+      expect(m.store.get(), broken).toEqual(before);
+    }
+    const f = fakes();
+    const m = createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+    await m.load();
+    f.calls.length = 0;
+    expect(await m.reloadRow('unknown')).toBeUndefined();
+    expect(f.calls).toEqual([]);
   });
 
   it('K1 (T-1695) a status read that answers FEATURE_OFF hides the identity banner; an outage does not, and the next load follows the read', async () => {

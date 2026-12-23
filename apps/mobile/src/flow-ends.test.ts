@@ -26,6 +26,8 @@ const ORDINARY_BACK = [
   // Switches, buttons in place and lists.
   'card/index', 'card/controls', 'funder/controls', 'funder/billing', 'funder/family', 'per-diem/index', 'settings/assistants/index',
   'settings/funding-links', 'settings/sign-in-methods', 'settings/qualification', 'settings/referral', 'settings/profile', 'help/cases', 'funder/plans',
+  // A held payment is cancelled in place (T-1749).
+  'wallet/transaction',
   // Signing in, what is owed before the app and signing out (T-1743): the guard moves the member on.
   '(auth)/sign-in', '(auth)/consent', '(auth)/profile', '(tabs)/home',
 ];
@@ -33,7 +35,7 @@ const ORDINARY_BACK = [
 /** No writing button of its own: it reaches a write only through a module it shares with a screen above. */
 const SHARED_MODULE_ONLY = [
   'club/esim/usage', 'funder/member', 'help/index', 'intent', 'pay/qr', 'pay/who', 'payout/index', 'settings/legal',
-  'wallet/index', 'wallet/transaction',
+  'wallet/index',
 ];
 
 /** The operations of `sdkApi` that are not a read: the method names the models call on their `api` or `deps`. */
@@ -74,7 +76,7 @@ const listed = [...ENDS.flatMap((e) => e.split(':')), ...ORDINARY_BACK, ...SHARE
 
 describe('every writing screen has a decided way out (T-1958)', () => {
   it('the writing operations are read from sdkApi', () => {
-    for (const name of ['send', 'createLoad', 'convert', 'create', 'setStatus', 'updateControls', 'activate', 'orderPhysical', 'close', 'createAddonOrder', 'invite', 'cancelMembership', 'set', 'record']) expect(WRITES, name).toContain(name);
+    for (const name of ['send', 'createLoad', 'convert', 'create', 'setStatus', 'updateControls', 'activate', 'orderPhysical', 'replaceVirtual', 'close', 'createAddonOrder', 'invite', 'cancelMembership', 'set', 'record']) expect(WRITES, name).toContain(name);
     for (const name of ['listCards', 'getCard', 'listAccounts', 'members', 'memberships', 'getUsage']) expect(WRITES, name).not.toContain(name);
     expect(screens.length).toBeGreaterThanOrEqual(50);
   });

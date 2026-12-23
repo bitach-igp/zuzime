@@ -359,7 +359,7 @@ describe('card status step-up (T-1771)', () => {
     const seen: { url: string; body: unknown; headers: Headers }[] = [];
     let stepUps = 0;
     const fetch = (async (url: URL, init?: RequestInit) => {
-      seen.push({ url: new URL(url).pathname, body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+      seen.push({ url: new URL(url).pathname, body: init?.body === undefined ? undefined : JSON.parse(String(init.body)), headers: new Headers(init?.headers) });
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
@@ -381,6 +381,15 @@ describe('card status step-up (T-1771)', () => {
     const { api, seen, stepUps } = wire();
     await api.cards.setStatus('c1', status, 'k-87654321', reason);
     expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key')]).toEqual(['/v1/cards/c1/status', { status, ...(reason ? { reason } : {}) }, 'k-87654321']);
+    expect(seen[0]!.headers.get('x-step-up')).toBe('STEP-UP');
+    expect(stepUps()).toBe(1);
+  });
+
+  // TST-CRD-001
+  it('a new virtual card sends the key and one step-up, and no body (T-1778)', async () => {
+    const { api, seen, stepUps } = wire();
+    await api.cards.replaceVirtual('k-24682468');
+    expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key')]).toEqual(['/v1/cards/virtual', undefined, 'k-24682468']);
     expect(seen[0]!.headers.get('x-step-up')).toBe('STEP-UP');
     expect(stepUps()).toBe(1);
   });

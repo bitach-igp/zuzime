@@ -12,6 +12,8 @@ import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import type { Database } from '../db.ts';
+import { CONSENT_GATED_OPERATIONS } from '../legal/gate.ts';
+import { ROUTES } from '../routes.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 
@@ -766,5 +768,165 @@ describe('REQ-INS-020: a staff invite is built on the configured console origin 
     expect(await send(prod(), 'origin-staff-01')).toMatchObject({ status: 201, body: first.body });
     expect((await send(prod(), 'origin-staff-02', 'not-an-address')).status).toBe(422);
     expect(mails()).toHaveLength(1);
+  });
+});
+
+describe('REQ-INS-020: a staff invite is shown before it is accepted (T-1896)', () => {
+  const DAY = 86_400_000;
+  let n = 0;
+  const nextPhone = () => `+97250123${6000 + n++}`;
+  /** A pending invite of Ohr: its token and the expiry instant stored. */
+  const invite = async (role: 'staff' | 'finance' | 'admin' = 'staff') => {
+    const phone = nextPhone();
+    expect((await call('rivka', 'POST', `/institutions/${OHR}/staff-invites`, { phone, role }, { key: `t1896-${phone}` })).status).toBe(201);
+    const token = tokenOf(phone);
+    const row = (await db.query<{ expires_at: Date }>('select expires_at from org.staff_invite where token_hash = $1', [createHash('sha256').update(token).digest('hex')])).rows[0]!;
+    return { token, expires: row.expires_at };
+  };
+  const join = async (name: string) => {
+    await person(name, nextPhone(), ['member']);
+    return name;
+  };
+  const staffAt = (name: string, inst: string, active = true) =>
+    db.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', $3) on conflict (party_id) do update set institution_id = excluded.institution_id, active = excluded.active`, [people[name]!.partyId, inst, active]);
+  const view = (who: string, token: string, at?: Date) => call(who, 'GET', `/staff-invites/${token}`, undefined, at ? { at } : {});
+  const accept = (who: string, token: string, at?: Date) => call(who, 'POST', `/staff-invites/${token}/accept`, undefined, at ? { at } : {});
+  const written = async (who: string) => ({
+    staff: (await db.query('select * from org.staff order by party_id')).rows,
+    invites: (await db.query('select * from org.staff_invite order by id')).rows,
+    acceptances: (await db.query('select * from org.staff_invite_acceptance order by invite_id')).rows,
+    requests: (await db.query('select * from ops.approval_request order by id')).rows,
+    audit: (await db.query('select count(*)::int as n from audit.entry')).rows,
+    roles: (await app.services.identity.findUser(people[who]!.partyId))?.roles,
+    messages: host.simulators.notify.sent.length,
+  });
+  const told = (r: Awaited<ReturnType<typeof call>>) => {
+    const { traceId: _, ...rest } = r.body as Record<string, unknown>;
+    return { status: r.status, ...rest };
+  };
+  /** Both calls give this one answer, and neither writes. */
+  const refusesBoth = async (who: string, token: string, answer: Record<string, unknown>, at?: Date) => {
+    const before = await written(who);
+    const shown = told(await view(who, token, at));
+    expect(shown).toMatchObject(answer);
+    expect(told(await accept(who, token, at))).toEqual(shown);
+    expect(await written(who)).toEqual(before);
+  };
+  const conflict = (reason: string, detail: string) => ({ status: 409, code: 'IDEMPOTENCY_CONFLICT', reason, detail });
+
+  it.each(['staff', 'finance', 'admin'] as const)('a %s invite shows the institution, the role and the end, nothing else, and writes nothing', async (role) => {
+    const who = await join(`t1896-${role}`);
+    const inv = await invite(role);
+    const before = await written(who);
+    for (let i = 0; i < 2; i++) {
+      const r = await view(who, inv.token);
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({ institutionName: 'Yeshivat Ohr', role, expiresAt: new Date(NOW.getTime() + 7 * DAY).toISOString() });
+    }
+    expect(await written(who)).toEqual(before);
+    // It is still there to accept.
+    expect((await accept(who, inv.token)).status).toBe(200);
+  });
+
+  it('an unknown token is 404', async () => {
+    const who = await join('t1896-unknown');
+    for (const token of ['unknown-token', 'a'.repeat(200)]) await refusesBoth(who, token, { status: 404, code: 'NOT_FOUND', detail: 'Invite not found' });
+  });
+
+  it('an invite is shown to its last millisecond, then reads expired', async () => {
+    const who = await join('t1896-late');
+    const inv = await invite();
+    expect((await view(who, inv.token, new Date(inv.expires.getTime() - 1))).status).toBe(200);
+    await refusesBoth(who, inv.token, conflict('expired', 'This invite has expired; ask for a new one'), inv.expires);
+  });
+
+  it('an invite another person accepted reads accepted, before its end and after', async () => {
+    const owner = await join('t1896-owner');
+    const other = await join('t1896-other');
+    const inv = await invite();
+    expect((await accept(owner, inv.token)).status).toBe(200);
+    for (const at of [NOW, inv.expires]) await refusesBoth(other, inv.token, conflict('accepted', 'This invite was already accepted'), at);
+  });
+
+  it('staff of another institution are told so; staff of this one, or once of another, see the invite', async () => {
+    const who = await join('t1896-elsewhere');
+    const inv = await invite();
+    await staffAt(who, SOLO);
+    await refusesBoth(who, inv.token, conflict('other_institution', 'Already staff of another institution'));
+    await staffAt(who, SOLO, false);
+    expect((await view(who, inv.token)).status).toBe(200);
+    await staffAt(who, OHR);
+    expect((await view(who, inv.token)).status).toBe(200);
+  });
+
+  it('the person who accepted still sees it, also after its end, until they are removed or join another institution', async () => {
+    const who = await join('t1896-again');
+    const inv = await invite('finance');
+    expect((await accept(who, inv.token)).status).toBe(200);
+    const before = await written(who);
+    for (const at of [NOW, new Date(inv.expires.getTime() + DAY)]) expect(await view(who, inv.token, at)).toMatchObject({ status: 200, body: { institutionName: 'Yeshivat Ohr', role: 'finance' } });
+    expect(await written(who)).toEqual(before);
+    await staffAt(who, OHR, false);
+    await refusesBoth(who, inv.token, conflict('accepted', 'This invite was already accepted'));
+    await staffAt(who, SOLO);
+    await refusesBoth(who, inv.token, conflict('other_institution', 'Already staff of another institution'));
+  });
+
+  /** Runs `change` just before the accept's first statement that starts with `sql`: what another request committed meanwhile. */
+  const justBefore = (sql: string, change: () => Promise<unknown>) => {
+    const real = db.query.bind(db);
+    let armed = true;
+    return vi.spyOn(db, 'query').mockImplementation((async (text: string, params?: unknown[]) => {
+      if (armed && text.trimStart().startsWith(sql)) {
+        armed = false;
+        await change();
+      }
+      return real(text, params as never);
+    }) as never);
+  };
+
+  it('an accept that loses to a change made after its checks carries the reason too', async () => {
+    const [first, late] = [await join('t1896-race-first'), await join('t1896-race-late')];
+    const taken = await invite();
+    let spy = justBefore('insert into org.staff_invite_acceptance', () => accept(first, taken.token));
+    expect(told(await accept(late, taken.token))).toMatchObject(conflict('accepted', 'This invite was already accepted'));
+    spy.mockRestore();
+    const open = await invite();
+    spy = justBefore('insert into org.staff ', () => staffAt(late, SOLO));
+    expect(told(await accept(late, open.token))).toMatchObject(conflict('other_institution', 'Already staff of another institution'));
+    spy.mockRestore();
+  });
+
+  it('a person removed between the checks and the heal of a repeat is told the invite was accepted', async () => {
+    const who = await join('t1896-heal');
+    const inv = await invite();
+    expect((await accept(who, inv.token)).status).toBe(200);
+    vi.spyOn(app.services.team, 'healRole').mockResolvedValueOnce(false);
+    expect(told(await accept(who, inv.token))).toMatchObject(conflict('accepted', 'This invite was already accepted'));
+  });
+
+  it('it is open to exactly those who may accept: a signed-in person, in a recovery hold too, never without a session and never a staff token', async () => {
+    const who = await join('t1896-held');
+    const inv = await invite();
+    const paths = [['GET', `/v1/staff-invites/${inv.token}`], ['POST', `/v1/staff-invites/${inv.token}/accept`]] as const;
+    const before = await written(who);
+    for (const [method, url] of paths) expect(await dispatch(app, { method, url, headers: {}, rawBody: '', now: NOW })).toMatchObject({ status: 401, body: { code: 'UNAUTHENTICATED' } });
+    for (const op of ['getStaffInvite', 'acceptStaffInvite']) {
+      const principal = { kind: 'staff' as const, partyId: people[who]!.partyId, roles: ['admin'], sessionId: 's', deviceId: 'd' };
+      expect(await app.handlers[op]!({ method: 'GET', path: '', params: { token: inv.token }, query: {}, headers: {}, body: undefined, principal, traceId: 't', now: NOW })).toMatchObject({ status: 403, body: { code: 'FORBIDDEN' } });
+    }
+    expect(await written(who)).toEqual(before);
+    const { partyId } = people[who]!;
+    await app.services.identity.setRestriction(partyId, new Date(NOW.getTime() + DAY).toISOString(), 'otp_recovery');
+    people[who]!.access = (await app.services.tokens.issue({ partyId, deviceId: 'web-held', roles: ['member'] })).accessToken;
+    expect((await view(who, inv.token)).status).toBe(200);
+    expect((await accept(who, inv.token)).status).toBe(200);
+  });
+
+  it('it stands under the same conditions as accepting: signed in, and in no gate that accepting is not in', () => {
+    const of = (id: string) => ROUTES.find((r) => r.operationId === id)!;
+    expect(of('getStaffInvite')).toEqual({ method: 'GET', path: '/staff-invites/{token}', operationId: 'getStaffInvite' });
+    expect(of('acceptStaffInvite').public).toBeUndefined();
+    for (const id of ['getStaffInvite', 'acceptStaffInvite']) expect(CONSENT_GATED_OPERATIONS).not.toContain(id);
   });
 });

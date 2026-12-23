@@ -17,7 +17,7 @@ import { useSignOut } from '../../src/sign-out.ts';
 import { createIntentGate, createProfileGate } from '../intent.model.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { createHomeModel, declinedCopy, fmt, frozenCard, greeting, heroActions, heroOf, HERO_ACTIONS, incidentBanner, kycCard, moneyOn, purseRows, quickActions, showBalanceHero, showRecentActivity, signedAmount, walletOn, type HomeModel } from './home.model.ts';
+import { createHomeModel, fmt, frozenCard, greeting, heroActions, heroOf, HERO_ACTIONS, incidentBanner, kycCard, moneyOn, purseRows, quickActions, rowText, showBalanceHero, showRecentActivity, signedAmount, walletOn, type HomeModel } from './home.model.ts';
 
 /** A short decorative glyph above each quick action's label (hidden from screen readers). */
 const GLYPH: Record<string, string> = { add: '+', send: '↗', convert: '⇄', card: '▭', requests: '≡' };
@@ -168,12 +168,12 @@ export function HomeView({ model }: { model: HomeModel }) {
           <Txt variant="headline">{t('home.recent', locale)}</Txt>
           {s.activityUnavailable ? <Txt tone="secondary">{t('home.unavailable', locale)}</Txt> : null}
           {recent.map((tx, i) => {
-            const declined = declinedCopy(tx);
+            const { title, subtitle } = rowText(tx, locale);
             return (
               <ListRow
                 key={tx.id}
-                title={tx.counterparty ?? t(`tx.kind.${tx.kind}`, locale)}
-                subtitle={declined ? t('tx.declined.title', locale) : t(`tx.state.${tx.state}`, locale)}
+                title={title}
+                subtitle={subtitle}
                 trailing={fmt(signedAmount(tx), locale)}
                 onPress={() => router.push(`/wallet/transaction?id=${encodeURIComponent(tx.id)}&account=${encodeURIComponent(s.selectedAccountId ?? '')}`)}
                 last={i === recent.length - 1}

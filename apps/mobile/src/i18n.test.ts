@@ -78,6 +78,22 @@ describe('physical card order copy (T-1772, REQ-CRD-011)', () => {
   });
 });
 
+describe('new virtual card copy (T-1778, REQ-CRD-011)', () => {
+  const KEYS = ['card.new.action', 'card.new.title', 'card.new.body', 'card.new.done', 'card.new.exists', 'card.new.unconfirmed'] as const;
+
+  it('has each line in both languages, naming no provider or issuer', () => {
+    for (const key of KEYS) {
+      expect(COPY.en[key], key).not.toMatch(/crowded|issuer|provider|processor|bank/i);
+      expect(COPY.he[key], key).toMatch(/[א-ת]/);
+      expect(COPY.he[key], key).not.toMatch(/crowded|בנק|מנפיק|ספק/i);
+    }
+  });
+
+  it('a card not confirmed names the button to press again', () => {
+    for (const locale of ['en', 'he'] as const) expect(COPY[locale]['card.new.unconfirmed']).toContain(COPY[locale]['card.new.action']);
+  });
+});
+
 describe('TST-UX-001 the copy of the new screens (T-1942)', () => {
   const NEW: Partial<Record<CopyKey, string>> = {
     'home.action.add': 'Add',
@@ -89,7 +105,7 @@ describe('TST-UX-001 the copy of the new screens (T-1942)', () => {
     'home.openSettings': 'Settings',
     'settings.title': 'Settings',
     'settings.edit': 'Edit',
-    'settings.name.hint': 'The name people see when they pay you',
+    'settings.name.hint': 'The name people see when you pay or get paid',
     'settings.name.none': 'Add your name',
     'settings.group.money': 'Money',
     'settings.group.you': 'About you',
@@ -117,5 +133,17 @@ describe('TST-UX-001 the copy of the new screens (T-1942)', () => {
       if (/[A-Za-z]{3,}/.test(text.replace(/\{\w+\}/g, ''))) expect(COPY.he[key], key).toMatch(/[א-ת]/);
       else expect(COPY.he[key], key).toBe(text);
     }
+  });
+});
+
+describe('TST-PAY-008 who sees a member\'s name (T-1748)', () => {
+  it('says that the people they pay see it, as do the people who pay them or are asked to', () => {
+    expect(COPY.en['name.subtitle']).toBe('People you pay, people who pay you and people you ask to pay see your first name and the first letter of your last name.');
+    for (const words of [/שאתם משלמים/, /שמשלם לכם/, /שביקשתם ממנו לשלם/]) expect(COPY.he['name.subtitle']).toMatch(words);
+  });
+
+  it('no line about the name speaks only of the people who pay', () => {
+    expect([COPY.en['name.preview'], COPY.en['name.notSet'], COPY.en['settings.name.hint']]).toEqual(['Others will see: {name}', 'Others see no name yet.', 'The name people see when you pay or get paid']);
+    for (const key of ['name.preview', 'name.notSet', 'settings.name.hint'] as const) expect(COPY.he[key], key).not.toMatch(/שמשלם לכם|משלמים לכם/);
   });
 });
