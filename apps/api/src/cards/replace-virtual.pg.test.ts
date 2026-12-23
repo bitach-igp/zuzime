@@ -113,9 +113,11 @@ run('replacing a closed virtual card on real Postgres', () => {
     const [service] = sides.map((side) => new CardService(side, sim, app.services.kyc, flags));
     const [one, two] = [uuidv7(NOW), uuidv7(NOW)];
     const card = { ...template, cardId: `card_taken_${one}`, cardholderId: `holder_${one}` };
+    const row = async () => (await owner.query<Record<string, unknown>>(`select * from cards.card where processor_card_id = $1`, [card.cardId])).rows;
     await service!.recordCard(one, card, `card-issue:${one}`, NOW);
-    await expect(service!.recordCard(two, card, `card-issue:${two}`, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-    const rows = (await owner.query<{ party_id: string }>(`select party_id from cards.card where processor_card_id = $1`, [card.cardId])).rows;
-    expect(rows).toEqual([{ party_id: one }]);
+    const before = await row();
+    await expect(service!.recordCard(two, card, `card-issue:${two}`, new Date(NOW.getTime() + 60_000))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(before).toMatchObject([{ party_id: one }]);
+    expect(await row()).toEqual(before);
   }, 60_000);
 });
