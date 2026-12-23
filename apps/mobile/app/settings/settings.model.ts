@@ -1,5 +1,5 @@
-// The Settings page (T-1945, REQ-UX-001, REQ-UX-003): the rows of Home's settings card in groups, each with its current value. The
-// reads are the ones Home makes for those rows, plus the preferences for the receiving currency; they run side by side, and a read
+// The Settings page (T-1945, REQ-UX-001, REQ-UX-003): the rows Home's settings card had until T-1946, in groups, each with its current
+// value. Its reads are one for each row that depends on one, plus the preferences for the receiving currency; they run side by side, and a read
 // that fails, answers FEATURE_OFF or never answers costs its own row or value only. A new model holds nothing of an earlier one.
 import { surfaceOn, type Capabilities, type DisplayNameApi, type PreferencesApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type SignInMethodsApi, type Theme } from '../../src/api.ts';
 import type { IconName, TileTint } from '../../src/components/index.ts';

@@ -1,13 +1,14 @@
 // List row (T-1942): an optional icon tile, title and subtitle, then a value, an amount or a mark, and a chevron or a
 // check at the end. At least 56 high, 62 with a subtitle, with no line between rows. The chevron is an icon that points
 // onward in reading order. With large text or on a narrow phone the value and the amount move under the title instead
-// of squeezing it.
+// of squeezing it. A long word of a title or subtitle gets smaller and is never broken inside itself (T-1946).
 import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { useLocale } from '../i18n.ts';
 import { useTheme } from '../theme.ts';
+import { useWholeWords, WHOLE_WORDS } from '../whole-words.ts';
 import { Icon, type IconName } from './Icon.tsx';
 import { IconTile, type TileTint } from './IconTile.tsx';
-import { Txt } from './Txt.tsx';
+import { MAX_FONT_SCALE, scaledLineHeight, Txt, type TxtProps } from './Txt.tsx';
 
 export interface ListRowProps {
   title: string;
@@ -31,6 +32,26 @@ export interface ListRowProps {
   last?: boolean;
 }
 
+/** A glyph of the longest word, as a share of the font size: a little over the usual lowercase and Hebrew letter. */
+const LETTER = 0.58;
+
+/** The row's words. With large text one too long for the line gets a smaller size, never below the usual size on the screen. */
+function Words({ text, room, variant = 'body', style, ...rest }: Omit<TxtProps, 'children'> & { text: string; room: number }) {
+  const th = useTheme();
+  const { fontScale } = useWindowDimensions();
+  const ref = useWholeWords();
+  const type = th.typography[variant];
+  const scale = Math.min(Math.max(fontScale, 1), MAX_FONT_SCALE);
+  const longest = Math.max(...text.split(/\s+/).map((word) => word.length));
+  const size = scale > 1.3 ? Math.max(Math.ceil(type.fontSize / scale), Math.floor(room / (longest * LETTER * scale))) : type.fontSize;
+  const smaller = size < type.fontSize ? { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale) } : null;
+  return (
+    <Txt ref={ref} variant={variant} style={[style, smaller, WHOLE_WORDS]} {...rest}>
+      {text}
+    </Txt>
+  );
+}
+
 /** An amount is told by its currency sign, or by the tone only an amount has. */
 const AMOUNT = /[₪$]/;
 
@@ -41,6 +62,8 @@ export function ListRow({ title, subtitle, trailing, value, icon, selected, amou
   const webDirection = Platform.OS === 'web' ? { direction: locale === 'he' ? ('rtl' as const) : ('ltr' as const) } : null;
   const { width, fontScale } = useWindowDimensions();
   const stacked = fontScale > 1.3 || width < 340;
+  // The points the title has in a card of a screen: less the gutters, the card's sides, and what stands beside the words.
+  const room = width - 2 * th.layout.gutter.mobile - 2 * th.space[4] - (icon ? (icon.small ? th.size.tileSm : th.size.tile) + th.space[3] : 0) - (onPress ? th.icon.size.sm + th.space[3] : 0);
   const amount = trailing !== undefined && (amountTone !== undefined || AMOUNT.test(trailing));
   const state = selected === undefined ? accessibilityState : { ...accessibilityState, selected };
   const label = accessibilityLabel ?? [title, subtitle, value].filter(Boolean).join('. ');
@@ -61,14 +84,8 @@ export function ListRow({ title, subtitle, trailing, value, icon, selected, amou
     <View style={[styles.row, { minHeight: subtitle ? th.size.rowTwoLine : th.size.row, paddingVertical: th.space[2], gap: th.space[3] }, webDirection]}>
       {icon ? <IconTile name={icon.name} tint={icon.tint} {...(icon.small ? { small: true } : {})} /> : null}
       <View style={styles.text}>
-        <Txt variant={amount ? 'rowTitle' : 'body'} style={amount ? null : styles.title}>
-          {title}
-        </Txt>
-        {subtitle ? (
-          <Txt variant="caption" tone="secondary" style={styles.regular}>
-            {subtitle}
-          </Txt>
-        ) : null}
+        <Words text={title} room={room} variant={amount ? 'rowTitle' : 'body'} style={amount ? null : styles.title} />
+        {subtitle ? <Words text={subtitle} room={room} variant="caption" tone="secondary" style={styles.regular} /> : null}
         {stacked ? valueText : null}
         {trailingUnder ? trailingText : null}
       </View>
