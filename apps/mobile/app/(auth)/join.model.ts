@@ -36,6 +36,8 @@ export interface JoinModel {
   store: Store<JoinState>;
   load(): Promise<void>;
   accept(): Promise<void>;
+  /** The member has left the screen (T-1949): an answer still out may settle, and takes them nowhere. */
+  leave(): void;
   signIn(): void;
 }
 
@@ -45,10 +47,15 @@ export function createJoinModel(deps: JoinDeps): JoinModel {
     const p = await deps.api.joinPreview(store.get().token);
     store.patch({ preview: { ...p, price: fromWire(p.price) }, mode: modeOf(p.status) });
   };
+  let left = false;
   return {
     store,
+    leave() {
+      left = true;
+    },
 
     async load() {
+      left = false;
       if (!deps.token) return;
       if (!deps.signedIn()) return store.patch({ mode: 'signin' });
       store.patch({ mode: 'loading', error: undefined });
@@ -69,7 +76,7 @@ export function createJoinModel(deps: JoinDeps): JoinModel {
         // The invite is the membership's key on the server; this key only makes a double tap one request.
         await deps.api.joinAccept(s.token, `join:${s.token}`);
         store.patch({ mode: 'done', busy: false });
-        deps.router.replace('/');
+        if (!left) deps.router.replace('/');
       } catch (e) {
         if (errorIs(e, { status: 409 })) {
           // Expired, cancelled or taken since the preview: read it again to say which.

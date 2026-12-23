@@ -3,7 +3,10 @@
 import { uuidv7 } from '@zuz/domain';
 import { useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
-import { Banner, Button, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { useHeld } from '../../src/components/Screen.tsx';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
+import { useDeclineLink } from '../../src/held-link.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
@@ -25,33 +28,59 @@ export function LinkView({ model }: { model: LinkModel }) {
   const router = useRouter();
   useEffect(() => void model.load(), [model]);
   const title = t('link.title', locale);
+  // T-1949: this screen has no header back or tab bar, so a state with no control that leads away offers "Not now". It writes
+  // nothing, and waits while an acceptance is out.
+  const decline = useDeclineLink();
+  // Gone by any route, or replaced by another link in place, a late answer moves nobody.
+  useEffect(() => () => model.leave(), [model]);
+  const stays = s.mode === 'loading' || s.mode === 'signin' || s.mode === 'verify' || s.mode === 'error' || s.mode === 'open';
+  const leave = useFlowEnd({
+    ...(stays ? { href: FLOW_HOME } : {}),
+    blocked: s.busy,
+    onEnd: () => {
+      model.leave();
+      decline();
+    },
+  });
+  const held = useHeld(s.busy);
+  const notNow = <Button label={t('common.notNow', locale)} variant="tertiary" onPress={leave} disabled={held} testID="link-leave" />;
 
   if (s.mode === 'loading') {
     return (
-      <Screen title={title} testID="screen-link">
+      <Screen title={title} testID="screen-link" footer={notNow}>
         <Skeleton />
       </Screen>
     );
   }
   if (s.mode === 'signin') {
     return (
-      <Screen title={title} testID="screen-link-signin">
-        <EmptyState title={title} body={t('invite.signIn', locale)} action={<Button label={t('invite.signIn', locale)} onPress={model.signIn} testID="link-signin" />} />
+      <Screen title={title} testID="screen-link-signin" footer={notNow}>
+        <EmptyState icon="lock" title={title} body={t('invite.signIn', locale)} action={<Button label={t('invite.signIn', locale)} onPress={model.signIn} testID="link-signin" />} />
       </Screen>
     );
   }
   if (s.mode === 'verify') {
     return (
-      <Screen title={title} testID="screen-link-verify">
-        <Txt>{t('link.verify', locale)}</Txt>
-        <Button label={t('link.verify.action', locale)} onPress={model.verify} testID="link-verify" />
-        <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.load()} testID="link-recheck" />
+      <Screen
+        title={title}
+        testID="screen-link-verify"
+        footer={
+          <>
+            <Button label={t('link.verify.action', locale)} onPress={model.verify} testID="link-verify" />
+            <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.load()} testID="link-recheck" />
+            {notNow}
+          </>
+        }
+      >
+        <Card>
+          <Txt>{t('link.verify', locale)}</Txt>
+        </Card>
       </Screen>
     );
   }
   if (s.mode === 'error') {
     return (
-      <Screen title={title} testID="screen-link-error">
+      <Screen title={title} testID="screen-link-error" footer={notNow}>
         <Banner tone="danger" body={t(s.error ?? 'link.error', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} />
       </Screen>
     );
@@ -76,9 +105,20 @@ export function LinkView({ model }: { model: LinkModel }) {
       ? t('link.fromInstitution', locale, { member: s.memberName ?? '', institution: s.institutionName ?? '' })
       : t('link.fromFunder', locale, { funder: s.funderName?.trim() ? s.funderName : t('link.someone', locale) });
   return (
-    <Screen title={title} testID="screen-link-open" footer={<Button label={t('link.accept', locale)} onPress={() => void model.accept()} loading={s.busy} testID="link-accept" />}>
+    <Screen
+      title={title}
+      testID="screen-link-open"
+      footer={
+        <>
+          <Button label={t('link.accept', locale)} onPress={() => void model.accept()} loading={s.busy} testID="link-accept" />
+          {notNow}
+        </>
+      }
+    >
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="link-error" /> : null}
-      <Txt testID="link-sentence">{sentence}</Txt>
+      <Card>
+        <Txt testID="link-sentence">{sentence}</Txt>
+      </Card>
     </Screen>
   );
 }

@@ -1,7 +1,8 @@
 // "Your name" (T-0532): the name others see when they pay the member or are paid by them. See name.model.ts.
 import { useEffect, useMemo } from 'react';
+import { View } from 'react-native';
 import { useApi } from '../../src/api.ts';
-import { Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
+import { Avatar, Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { createNameModel, preview, type NameModel } from './name.model.ts';
@@ -24,6 +25,9 @@ export function NameView({ model }: { model: NameModel }) {
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.retry() }} testID="name-error" /> : null}
       {s.status === 'ready' ? (
         <Card>
+          <View style={{ alignItems: 'center' }}>
+            <Avatar {...(shown ? { name: shown } : {})} large testID="name-avatar" />
+          </View>
           {/* Member text, shown as written. */}
           <Txt tone="secondary" testID="name-current">
             {s.current ? t('name.current', locale, { name: s.current }) : t('name.notSet', locale)}

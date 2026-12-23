@@ -68,6 +68,12 @@ describe.each(['en', 'he'] as const)('the identity check has a way out (T-1957, 
     }
   });
 
+  it('says what the check is once (T-1949)', async () => {
+    mount(locale, async () => ({ status: 'none' }));
+    await act(async () => undefined);
+    expect(screen.getAllByText(COPY[locale]['kyc.subtitle'])).toHaveLength(1);
+  });
+
   it('a failed start and a failed "Check again" keep the way out, and it stays on while a call runs', async () => {
     const t = mount(locale, async () => ({ status: 'none' }), async () => Promise.reject(new Error('boom')));
     await act(async () => undefined);
@@ -108,5 +114,14 @@ describe.each(['en', 'he'] as const)('the identity check has a way out (T-1957, 
     t.view.unmount();
     await act(async () => answer({ status: 'approved', approvedTier: 'T2', current: current('approved') }));
     expect(t.router.history).toEqual([HOME]);
+  });
+});
+
+describe('a refusal with no reason given (T-1949)', () => {
+  it('draws no empty card under the banner', async () => {
+    mount('en', async () => ({ status: 'rejected', current: current('rejected') }));
+    await act(async () => undefined);
+    const banner = screen.getByTestId('kyc-rejected');
+    expect(banner.nextElementSibling).toBeNull();
   });
 });

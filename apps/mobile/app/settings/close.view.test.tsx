@@ -13,11 +13,12 @@ import { createCloseModel } from './close.model.ts';
 import { CloseView } from './close.tsx';
 
 // The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
-const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[] }));
+const phone = vi.hoisted(() => ({ os: 'web', fontScale: 1, listeners: [] as (() => boolean | null | undefined)[] }));
 vi.mock('react-native', async (orig) => {
   const real = await orig<typeof ReactNative>();
   return {
     ...real,
+    useWindowDimensions: () => ({ width: 320, height: 640, scale: 2, fontScale: phone.fontScale }),
     Platform: {
       ...real.Platform,
       get OS() {
@@ -41,6 +42,7 @@ const pressPhoneBack = async () => {
 afterEach(() => {
   cleanup();
   phone.os = 'web';
+  phone.fontScale = 1;
   phone.listeners.length = 0;
 });
 
@@ -113,5 +115,57 @@ describe('closing the account (T-1958)', () => {
     expect(await pressPhoneBack()).toBe(false);
     it.router.back();
     expect(it.router.history).toEqual([HOME]);
+  });
+});
+
+describe('Close account in the app\u2019s look (T-1954)', () => {
+  it('with large text a long amount gets smaller, so no number is broken, and what each line says is unchanged', async () => {
+    const big = { minor: '9999999999', currency: 'ILS' as const };
+    const rich = closure({ balances: [{ currency: 'ILS', available: big, holds: { minor: '0', currency: 'ILS' } }] });
+    const lines = ['close-balance-ILS', 'close-plan-ILS'];
+    const size = (id: string) => parseFloat(getComputedStyle(screen.getByTestId(id)).fontSize);
+    await open(rich);
+    const usual = lines.map((id) => [size(id), screen.getByTestId(id).textContent]);
+    cleanup();
+    phone.fontScale = 2;
+    await open(rich);
+    for (const [i, id] of lines.entries()) {
+      expect(size(id), id).toBeLessThan(usual[i]![0] as number);
+      expect(screen.getByTestId(id).textContent, id).toBe(usual[i]![1]);
+    }
+  });
+});
+
+// The widest a figure and a sign are drawn, as a share of the font size (fit-text.ts).
+const EM = (text: string): number => [...text].reduce((sum, ch) => sum + (ch === '₪' ? 0.98 : ch === ',' || ch === '.' ? 0.32 : 0.67), 0);
+
+describe('a long amount at 320 wide and doubled text (T-1954)', () => {
+  const big = { minor: '9999999999', currency: 'ILS' as const };
+  const number = '99,999,999.99';
+  const rich = closure({ balances: [{ currency: 'ILS', available: big, holds: { minor: '0', currency: 'ILS' } }] });
+  const refunding = closure({ state: 'refunding', refunds: [{ id: 'r1', state: 'pending', amount: big }] } as Partial<Closure>);
+  // Less the gutters and the button's own sides; for the banner less the card's sides, its icon tile and the gap too.
+  const places = [
+    ['the button', rich, 'close-refund', 240],
+    ['the banner', refunding, 'close-refunding', 204],
+  ] as const;
+  const words = (id: string): HTMLElement => Array.from(screen.getByTestId(id).querySelectorAll<HTMLElement>('[dir]')).find((el) => el.textContent!.includes(number))!;
+
+  it.each(places.flatMap((p) => (['en', 'he'] as const).map((l) => [...p, l] as const)))('%s: the amount fits one line and is never broken (%#)', async (_name, current, id, room, locale) => {
+    await open(current, locale);
+    const usual = [parseFloat(getComputedStyle(words(id)).fontSize), words(id).textContent];
+    cleanup();
+    phone.fontScale = 2;
+    await open(current, locale);
+    const el = words(id);
+    const size = parseFloat(getComputedStyle(el).fontSize);
+    // In Hebrew the sign stands after a space, so it is a word of its own.
+    expect(size * 2 * EM(locale === 'he' ? number : `₪${number}`)).toBeLessThanOrEqual(room);
+    // Never under the usual size on the screen.
+    expect(size * 2).toBeGreaterThanOrEqual(usual[0] as number);
+    expect(el.textContent).toBe(usual[1]);
+    expect(getComputedStyle(el).overflowWrap).toBe('normal');
+    // In a browser a word wider than its line is seen only where the text has the line's width; a banner's text has it already.
+    if (id === 'close-refund') for (const box of [el, el.parentElement!]) expect(getComputedStyle(box).alignSelf).toBe('stretch');
   });
 });

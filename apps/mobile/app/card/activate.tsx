@@ -34,7 +34,7 @@ export function ActivateCardView({ model }: { model: CardModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="activate-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="activate-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="activate-done" /> : null}
-      {shipping?.trackingUrl && !shipping.activated ? <Txt tone="secondary">{t('card.physical.tracking', locale)}: {shipping.trackingUrl}</Txt> : null}
+      {shipping?.trackingUrl && !shipping.activated ? <Txt tone="secondary">{t('card.physical.tracking', locale)}: {`\u2066${shipping.trackingUrl}\u2069`}</Txt> : null}
       {done ? null : <TextField label={t('card.activate.last4', locale)} value={s.last4} onChangeText={model.setLast4} keyboardType="number-pad" maxLength={4} testID="activate-last4" />}
     </Screen>
   );

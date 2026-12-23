@@ -28,7 +28,7 @@ export function CurrencyView({ model }: { model: CurrencyModel }) {
               key={o.value}
               title={t(o.label, locale)}
               {...(o.helper ? { subtitle: t(o.helper, locale) } : {})}
-              {...(s.receiveCurrency === o.value ? { trailing: '✓' } : {})}
+              selected={s.receiveCurrency === o.value}
               onPress={() => void model.choose(o.value)}
               accessibilityLabel={t(o.label, locale)}
               testID={`currency-${o.value}`}
