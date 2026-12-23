@@ -55,7 +55,8 @@ describe('TST-PAY-004 a split with no answer (T-1959)', () => {
     } as unknown as PayApi;
     const router = memoryRouter('/pay/split');
     let n = 0;
-    const model = createPayModel({ pay, router, newKey: () => `key-${++n}`, now: () => new Date(0), me: ME, asks: createUnansweredAsks() });
+    let ticks = 0;
+    const model = createPayModel({ pay, router, newKey: () => `key-${++n}`, now: () => new Date((ticks += 5_000)), me: ME, asks: createUnansweredAsks() });
     model.addParticipant(BOB);
     model.setSplitTotal('50');
     render(
@@ -73,6 +74,7 @@ describe('TST-PAY-004 a split with no answer (T-1959)', () => {
     expect(router.current()).toBe('/pay/inbox');
     down = false;
     fireEvent.change(screen.getByTestId('split-total'), { target: { value: '60' } });
+    expect(screen.getByTestId('split-unanswered').textContent).toContain(COPY[locale]['pay.ask.unanswered.other']);
     await press();
     expect(keys).toEqual(['key-1']);
     await press();
@@ -81,5 +83,36 @@ describe('TST-PAY-004 a split with no answer (T-1959)', () => {
     expect(screen.queryByTestId('split-unanswered')).toBeNull();
     fireEvent.change(screen.getByTestId('split-total'), { target: { value: '5' } });
     expect(screen.getByTestId('split-unanswered')).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('says an earlier split went through, and what became of one no longer open (%s)', async (locale) => {
+    let finish: (v: unknown) => void = () => undefined;
+    let answer: () => Promise<unknown> = () => new Promise((r) => (finish = r));
+    const asks = createUnansweredAsks();
+    let ticks = 0;
+    const mount = () => {
+      const model = createPayModel({ pay: { createSplit: () => answer(), listRequests: async () => ({ items: [] }) } as unknown as PayApi, router: memoryRouter('/pay/split'), newKey: () => 'key-1', now: () => new Date((ticks += 5_000)), me: ME, asks });
+      model.addParticipant(BOB);
+      model.setSplitTotal('50');
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={memoryRouter('/pay/split')}>
+            <SplitView model={model} />
+          </RouterProvider>
+        </LocaleProvider>,
+      );
+    };
+    const press = () => act(async () => void fireEvent.click(screen.getByTestId('split-create')));
+    mount();
+    await press();
+    cleanup();
+    await act(async () => finish({ id: 's-1', requests: [{ id: 'r-1', status: 'open' }] }));
+    mount();
+    expect(screen.getByTestId('split-landed').textContent).toContain(COPY[locale]['pay.ask.landed.split']);
+    answer = async () => ({ id: 's-2', requests: [{ id: 'r-2', status: 'paid' }] });
+    await press();
+    await press();
+    expect(screen.getByTestId('split-error').textContent).toContain(COPY[locale]['pay.ask.split.was']);
+    expect(screen.getByText(COPY[locale]['pay.ask.check'])).toBeTruthy();
   });
 });

@@ -2442,8 +2442,11 @@ describe('TST-PAY-004, TST-PAY-005 one key until the answer is known (T-1959)', 
   type Server = ReturnType<typeof server>;
 
   let n = 0;
+  /** A clock that moves: each reading is long enough after the last for the member to have read the screen. */
+  let ticks = 0;
+  const read = () => new Date(NOW.getTime() + ++ticks * 5_000);
   const screenOn = (s: Server, asks: UnansweredAsks, over: Partial<PayDeps> = {}) =>
-    createPayModel({ pay: s.api, router: memoryRouter('/pay'), newKey: () => `key-${++n}`, now: () => NOW, me: ME, asks, ...over });
+    createPayModel({ pay: s.api, router: memoryRouter('/pay'), newKey: () => `key-${++n}`, now: read, me: ME, asks, ...over });
   const KINDS = {
     request: {
       type: (m: ReturnType<typeof screenOn>, v: { amount?: string; to?: string; note?: string; people?: string[] } = {}) => {
@@ -2668,5 +2671,143 @@ describe('TST-PAY-004, TST-PAY-005 one key until the answer is known (T-1959)', 
     KINDS.request.type(m, { amount: '51' });
     await m.request();
     expect([s.keys.length, spent.check(ME, m.store.get().flow)]).toEqual([1, 'free']);
+  });
+
+  it.each(['UNAUTHENTICATED', 'FEATURE_OFF'] as const)('a %s on the retry keeps the key and shows beside the line', async (code) => {
+    for (const kind of ['request', 'split'] as const) {
+      const s = server();
+      s.script.push('lost', refusal(code, code === 'UNAUTHENTICATED' ? 401 : 404));
+      const m = screenOn(s, createUnansweredAsks());
+      KINDS[kind].type(m);
+      await KINDS[kind].press(m);
+      await KINDS[kind].press(m);
+      expect([m.unanswered(kind), m.store.get().error !== undefined]).toEqual([true, true]);
+      await KINDS[kind].press(m);
+      expect([new Set(s.keys).size, s.made.size]).toEqual([1, 1]);
+    }
+  });
+
+  it.each(['paid', 'declined', 'cancelled', 'expired'] as const)('a repeat that answers a %s request says so, keeps what was typed, and the next press is a new one', async (status) => {
+    const s = server();
+    s.script.push('lost');
+    let at = NOW.getTime();
+    const asks = createUnansweredAsks();
+    const m = screenOn(s, asks, { now: () => new Date(at) });
+    KINDS.request.type(m);
+    await m.request();
+    (s.made.get(s.keys[0]!) as { status: string }).status = status;
+    await m.request();
+    expect(m.store.get()).toMatchObject({ error: { key: `pay.ask.was.${status}` }, sent: false, amountText: '50', note: 'rent', busy: false });
+    expect([m.store.get().notice, m.unanswered('request')]).toEqual([undefined, false]);
+    // A fast second tap is not read yet.
+    await m.request();
+    expect(s.keys).toHaveLength(2);
+    at += 5_000;
+    await m.request();
+    expect([new Set(s.keys).size, m.store.get().sent]).toEqual([2, true]);
+  });
+
+  it('a repeat that answers a split with a request no longer open says so, and the next press is a new split', async () => {
+    const s = server();
+    s.script.push('lost');
+    const m = screenOn(s, createUnansweredAsks());
+    KINDS.split.type(m);
+    await m.createSplit();
+    (s.made.get(s.keys[0]!) as { requests: { status?: string }[] }).requests[1]!.status = 'cancelled';
+    await m.createSplit();
+    expect(m.store.get()).toMatchObject({ error: { key: 'pay.ask.split.was' }, split: { totalText: '50', participants: [BOB, CAL] }, busy: false });
+    expect([m.store.get().split.created, m.store.get().notice]).toEqual([undefined, undefined]);
+    await m.createSplit();
+    expect([new Set(s.keys).size, m.store.get().split.created !== undefined]).toEqual([2, true]);
+  });
+
+  it.each(['request', 'split'] as const)('a fast double tap does not pass the held press of a %s', async (kind) => {
+    const s = server();
+    s.script.push('lost');
+    let at = NOW.getTime();
+    const m = screenOn(s, createUnansweredAsks(), { now: () => new Date(at) });
+    KINDS[kind].type(m);
+    await KINDS[kind].press(m);
+    KINDS[kind].type(m, { amount: '51' });
+    await KINDS[kind].press(m);
+    at += 200;
+    await KINDS[kind].press(m);
+    expect(s.keys).toHaveLength(1);
+    at += 5_000;
+    await KINDS[kind].press(m);
+    expect(s.keys).toHaveLength(2);
+  });
+
+  it('every edit takes the held mark off, and the screen knows whether the words are those of the open one', async () => {
+    const s = server();
+    s.script.push('lost', 'lost');
+    const m = screenOn(s, createUnansweredAsks());
+    KINDS.request.type(m);
+    KINDS.split.type(m);
+    await m.request();
+    await m.createSplit();
+    expect([m.sameAsk('request'), m.sameAsk('split')]).toEqual([true, true]);
+    const edits = [() => m.setRecipient(CAL), () => m.setAmount('9'), () => m.setNote('x'), () => m.setCurrency('USD'), () => m.setSplitTotal('9'), () => m.addParticipant(ORG_A), () => m.removeParticipant(ORG_A)];
+    for (const edit of edits) {
+      m.store.patch({ heldBack: true });
+      edit();
+      expect(m.store.get().heldBack, String(edit)).toBe(false);
+    }
+    expect([m.sameAsk('request'), m.sameAsk('split')]).toEqual([false, false]);
+  });
+
+  it.each(['request', 'split'] as const)('a %s answered after the member left leaves word, and the same words are held once', async (kind) => {
+    const s = server();
+    s.script.push('hold');
+    const asks = createUnansweredAsks();
+    const first = screenOn(s, asks);
+    const leave = first.attach(kind);
+    KINDS[kind].type(first);
+    const out = KINDS[kind].press(first);
+    leave();
+    s.held[0]!();
+    await out;
+    const again = screenOn(s, asks);
+    const away = again.attach(kind);
+    expect([again.landed(kind), again.unanswered(kind)]).toEqual([true, false]);
+    KINDS[kind].type(again);
+    await KINDS[kind].press(again);
+    expect([s.keys.length, again.store.get().heldBack]).toEqual([1, true]);
+    await KINDS[kind].press(again);
+    expect([s.keys.length, again.landed(kind)]).toEqual([2, false]);
+    away();
+  });
+
+  it.each(['request', 'split'] as const)('word of a %s is gone once its screen showed it and was left', async (kind) => {
+    const s = server();
+    s.script.push('hold');
+    const asks = createUnansweredAsks();
+    const first = screenOn(s, asks);
+    const leave = first.attach(kind);
+    KINDS[kind].type(first);
+    const out = KINDS[kind].press(first);
+    leave();
+    s.held[0]!();
+    await out;
+    screenOn(s, asks).attach(kind)();
+    expect(screenOn(s, asks).landed(kind)).toBe(false);
+  });
+
+  it.each(['request', 'split'] as const)('with 20 of a %s unanswered a 21st makes no call and says so', async (kind) => {
+    const s = server();
+    for (let i = 0; i < 20; i++) s.script.push('lost');
+    const asks = createUnansweredAsks();
+    const spent = createSpentFlows(undefined, () => NOW);
+    const m = screenOn(s, asks, { spent });
+    for (let i = 0; i < 20; i++) {
+      KINDS[kind].type(m, { amount: `${50 + i}` });
+      await KINDS[kind].press(m);
+      if (m.store.get().heldBack) await KINDS[kind].press(m);
+    }
+    KINDS[kind].type(m, { amount: '99' });
+    await KINDS[kind].press(m);
+    await KINDS[kind].press(m);
+    expect([s.keys.length, m.store.get().error]).toEqual([20, { key: 'pay.ask.full' }]);
+    if (kind === 'request') expect(spent.check(ME, m.store.get().flow)).toBe('free');
   });
 });

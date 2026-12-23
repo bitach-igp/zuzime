@@ -19,7 +19,9 @@ import { href, type Router } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { toE164 } from '../../src/phone.ts';
 import type { SpentFlows } from '../../src/spent-flows.ts';
-import { createAskGate, keyEnds, unansweredAsks, type UnansweredAsks } from '../../src/unanswered-asks.ts';
+import { createAskGate, madeNothing, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
+
+type AskKind = 'request' | 'split';
 
 export type PayMode = 'loading' | 'ready' | 'error';
 export interface Problem {
@@ -442,7 +444,13 @@ export interface PayModel {
   /** T-1959: the open keys, for a screen to follow. */
   asks: UnansweredAsks['store'];
   /** T-1959: a request, or a split, of this member has no answer. */
-  unanswered(kind: 'request' | 'split'): boolean;
+  unanswered(kind: AskKind): boolean;
+  /** T-1959: what is filled in now is one of them, so a press finishes it. */
+  sameAsk(kind: AskKind): boolean;
+  /** T-1959: one was answered after its screen was left, and nobody has seen that. */
+  landed(kind: AskKind): boolean;
+  /** T-1959: a screen of this kind shows the model; call the answer when it is left. */
+  attach(kind: AskKind): () => void;
   /** M16. */
   request(): Promise<void>;
   /** M17. */
@@ -503,10 +511,31 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     store.patch({ busy: false, error: p });
   };
   const asks = deps.asks ?? unansweredAsks;
-  const mayAsk = createAskGate(asks);
+  const gate = createAskGate(asks, () => deps.now().getTime());
+  /** T-1959: the screen that shows this model was left, so an answer from here on is one the member has not seen. */
+  let gone = false;
+  /** What makes two presses the same request, or the same split; undefined while the fields cannot be sent. */
+  const askOf: Record<AskKind, (s: PayState) => Ask | undefined> = {
+    request: (s) => {
+      const r = parseAmount(s.amountText, s.currency);
+      return 'problem' in r ? undefined : { member: deps.me, kind: 'request', intent: [s.recipient.trim().toLowerCase(), r.amount.minor.toString(), r.amount.currency, s.note] };
+    },
+    split: (s) => {
+      const r = parseAmount(s.split.totalText, s.currency);
+      // The people in any order are the same split.
+      const people = s.split.participants.map((p) => p.toLowerCase()).sort();
+      return 'problem' in r || people.length === 0 ? undefined : { member: deps.me, kind: 'split', intent: [r.amount.minor.toString(), r.amount.currency, people.join(' '), s.note] };
+    },
+  };
+  /** False: this press makes no call. */
+  const mayAsk = (ask: Ask): boolean => {
+    if (asks.full(ask)) return store.patch({ error: { key: 'pay.ask.full' }, notice: undefined }), false;
+    if (!gate.press(ask)) return store.patch({ heldBack: true, notice: undefined }), false;
+    return true;
+  };
   /** T-1959: with the key still open the screen's own line says what to do, so no other error goes beside it. */
   const askFailed = (e: unknown) => {
-    if (!keyEnds(e)) return store.patch({ busy: false, error: undefined });
+    if (!madeNothing(e)) return store.patch({ busy: false, error: undefined });
     if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' })) return store.patch({ busy: false, error: { key: 'pay.ask.conflict' } });
     fail(e);
   };
@@ -698,12 +727,12 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     setCurrency(c) {
       pinned = true;
-      store.patch({ currency: c, error: undefined, preview: undefined });
+      store.patch({ currency: c, heldBack: false, error: undefined, preview: undefined });
     },
     setRecipient(v) {
       lookup++;
       renew();
-      store.patch({ recipient: v, sent: false, error: undefined, canInvite: false, ...(amountFromCode ? { amountText: '' } : {}) });
+      store.patch({ recipient: v, sent: false, heldBack: false, error: undefined, canInvite: false, ...(amountFromCode ? { amountText: '' } : {}) });
       amountFromCode = false;
     },
     leave() {
@@ -713,10 +742,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     setAmount(v) {
       amountFromCode = false;
       renew();
-      store.patch({ amountText: v, sent: false, unanswered: false, unchecked: false, error: undefined });
+      store.patch({ amountText: v, sent: false, heldBack: false, unanswered: false, unchecked: false, error: undefined });
     },
     setNote(v) {
-      store.patch({ note: v.slice(0, NOTE_MAX), error: undefined });
+      store.patch({ note: v.slice(0, NOTE_MAX), heldBack: false, error: undefined });
     },
     async loadContext() {
       if (!deps.capabilities) return;
@@ -1004,6 +1033,18 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     asks: asks.store,
     unanswered: (kind) => asks.open(deps.me, kind),
+    sameAsk(kind) {
+      const ask = askOf[kind](store.get());
+      return ask !== undefined && asks.keyOf(ask) !== undefined;
+    },
+    landed: (kind) => asks.landed(deps.me, kind),
+    attach(kind) {
+      gone = false;
+      return () => {
+        gone = true;
+        asks.seen(deps.me, kind);
+      };
+    },
     async request() {
       const s = store.get();
       // T-1957: one request at a time, and a sent one is not sent again until it is typed again.
@@ -1012,14 +1053,18 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const r = parseAmount(s.amountText, s.currency);
       if ('problem' in r) return store.patch({ error: { key: r.problem } });
       const to = s.recipient.trim();
-      const ask = { member: deps.me, kind: 'request', intent: [to.toLowerCase(), r.amount.minor.toString(), r.amount.currency, s.note] };
-      if (!mayAsk(ask)) return store.patch({ heldBack: true, error: undefined, notice: undefined });
+      const ask = askOf.request(s)!;
+      if (!mayAsk(ask)) return;
       store.patch({ busy: true, heldBack: false, error: undefined, notice: undefined });
       const flow = leaving();
       try {
-        await asks.send(ask, deps.newKey, (key) => deps.pay.createRequest({ payerPartyId: to, amount: toWire(r.amount), ...(s.note ? { note: s.note } : {}) }, key), (a) => typeof a === 'object' && a !== null);
+        const made = await asks.send(ask, deps.newKey, (key) => deps.pay.createRequest({ payerPartyId: to, amount: toWire(r.amount), ...(s.note ? { note: s.note } : {}) }, key), (a) => typeof a === 'object' && a !== null, { gone: () => gone });
         answered(flow);
-        store.patch({ busy: false, sent: true, notice: { key: 'pay.request.sent' }, amountText: '', note: '' });
+        // A repeat answers the stored request as it now stands. One that is no longer open was not "sent" by this press.
+        if (made.status && made.status !== 'open') {
+          gate.pause();
+          store.patch({ busy: false, error: { key: `pay.ask.was.${made.status}` } });
+        } else store.patch({ busy: false, sent: true, notice: { key: 'pay.request.sent' }, amountText: '', note: '' });
         await refreshRequests().catch(() => undefined);
       } catch (e) {
         failed(flow, e);
@@ -1027,16 +1072,16 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       }
     },
     setSplitTotal(v) {
-      store.set((s) => ({ ...s, split: { ...s.split, totalText: v, created: undefined }, notice: undefined, error: undefined }));
+      store.set((s) => ({ ...s, heldBack: false, split: { ...s.split, totalText: v, created: undefined }, notice: undefined, error: undefined }));
     },
     addParticipant(id) {
       const v = id.trim();
       if (!isMemberId(v)) return store.patch({ error: { key: 'pay.recipient.invalid' } });
       if (v === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
-      store.set((s) => ({ ...s, split: { ...s.split, participants: s.split.participants.includes(v) ? s.split.participants : [...s.split.participants, v], created: undefined }, notice: undefined, error: undefined }));
+      store.set((s) => ({ ...s, heldBack: false, split: { ...s.split, participants: s.split.participants.includes(v) ? s.split.participants : [...s.split.participants, v], created: undefined }, notice: undefined, error: undefined }));
     },
     removeParticipant(id) {
-      store.set((s) => ({ ...s, split: { ...s.split, participants: s.split.participants.filter((p) => p !== id) } }));
+      store.set((s) => ({ ...s, heldBack: false, split: { ...s.split, participants: s.split.participants.filter((p) => p !== id) } }));
     },
     async createSplit() {
       const s = store.get();
@@ -1045,13 +1090,16 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       if ('problem' in r) return store.patch({ error: { key: r.problem } });
       if (s.split.participants.length === 0) return store.patch({ error: { key: 'pay.split.noOthers' } });
       if (!splitPreview(r.amount, s.split.participants.length)) return store.patch({ error: { key: 'pay.split.tooSmall' } });
-      // The people in any order are the same split.
-      const people = s.split.participants.map((p) => p.toLowerCase()).sort();
-      const ask = { member: deps.me, kind: 'split', intent: [r.amount.minor.toString(), r.amount.currency, people.join(' '), s.note] };
-      if (!mayAsk(ask)) return store.patch({ heldBack: true, error: undefined, notice: undefined });
+      const ask = askOf.split(s)!;
+      if (!mayAsk(ask)) return;
       store.patch({ busy: true, heldBack: false, error: undefined, notice: undefined });
       try {
-        const created = await asks.send(ask, deps.newKey, (key) => deps.pay.createSplit({ total: toWire(r.amount), participants: s.split.participants, ...(s.note ? { note: s.note } : {}) }, key), (a) => Array.isArray(a?.requests));
+        const created = await asks.send(ask, deps.newKey, (key) => deps.pay.createSplit({ total: toWire(r.amount), participants: s.split.participants, ...(s.note ? { note: s.note } : {}) }, key), (a) => Array.isArray(a?.requests), { gone: () => gone });
+        if (created.requests.some((x) => x.status && x.status !== 'open')) {
+          gate.pause();
+          store.patch({ busy: false, error: { key: 'pay.ask.split.was' } });
+          return void (await refreshRequests().catch(() => undefined));
+        }
         // T-1957: the total and the people go, so a second press cannot make it twice.
         store.set((cur) => ({ ...cur, busy: false, split: { totalText: '', participants: [], created }, notice: { key: 'pay.split.created', vars: { n: created.requests.length } } }));
         await refreshRequests().catch(() => undefined);

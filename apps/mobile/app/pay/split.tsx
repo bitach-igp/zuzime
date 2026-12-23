@@ -1,6 +1,6 @@
 // M17 split: a total and the other participants; each gets a request for an equal share and the
 // member keeps the remainder.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src/components/index.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
@@ -26,12 +26,15 @@ export function SplitView({ model }: { model: PayModel }) {
   const leave = useFlowEnd(made ? { href: FLOW_HOME } : {});
   const router = useRouter();
   useStore(model.asks);
+  useEffect(() => model.attach('split'), [model]);
+  const landed = !made && model.landed('split');
   const unanswered = !s.busy && !made && model.unanswered('split');
   const toInbox = { label: t('pay.ask.check', locale), onPress: () => router.push('/pay/inbox') };
   return (
     <Screen title={t('pay.split.title', locale)} testID="screen-pay-split" footer={made ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.split.action', locale, { n })} onPress={() => void model.createSplit()} loading={s.busy} disabled={!preview} testID="split-create" />}>
-      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} {...(s.error.key === 'pay.ask.conflict' ? { action: toInbox } : {})} testID="split-error" /> : null}
-      {unanswered ? <Banner tone={s.heldBack ? 'warning' : 'info'} body={t('pay.ask.unanswered', locale)} action={toInbox} testID="split-unanswered" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} {...(s.error.key.startsWith('pay.ask.') ? { action: toInbox } : {})} testID="split-error" /> : null}
+      {landed ? <Banner tone="warning" body={t('pay.ask.landed.split', locale)} action={toInbox} testID="split-landed" /> : null}
+      {unanswered ? <Banner tone={s.heldBack ? 'warning' : 'info'} body={t(model.sameAsk('split') ? 'pay.ask.unanswered' : 'pay.ask.unanswered.other', locale)} action={toInbox} testID="split-unanswered" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="split-notice" /> : null}
       <TextField label={t('pay.split.total', locale)} value={s.split.totalText} onChangeText={model.setSplitTotal} keyboardType="decimal-pad" testID="split-total" {...(totalProblem ? { error: t(totalProblem, locale) } : {})} />
       <Card>

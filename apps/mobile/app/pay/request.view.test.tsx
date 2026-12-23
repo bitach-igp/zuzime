@@ -37,10 +37,11 @@ describe('M16 the amount (TST-PAY-001)', () => {
 describe('TST-PAY-004 a request with no answer (T-1959)', () => {
   const BOB = '22222222-2222-7222-8222-222222222222';
   const ME = '11111111-1111-7111-8111-111111111111';
+  let ticks = 0;
   function mount(locale: 'en' | 'he', asks: UnansweredAsks, createRequest: PayApi['createRequest']) {
     const router = memoryRouter('/pay/request');
     let n = 0;
-    const model = createPayModel({ pay: { createRequest, listRequests: async () => ({ items: [] }) } as unknown as PayApi, router, newKey: () => `key-${++n}`, now: () => new Date(0), me: ME, asks }, { recipient: BOB, amountText: '50' });
+    const model = createPayModel({ pay: { createRequest, listRequests: async () => ({ items: [] }) } as unknown as PayApi, router, newKey: () => `key-${++n}`, now: () => new Date((ticks += 5_000)), me: ME, asks }, { recipient: BOB, amountText: '50' });
     render(
       <LocaleProvider value={locale}>
         <ApiProvider value={{ requestLinks: { list: async () => ({ items: [] }) } } as unknown as Api}>
@@ -97,5 +98,46 @@ describe('TST-PAY-004 a request with no answer (T-1959)', () => {
     expect(screen.queryByTestId('request-unanswered')).toBeNull();
     fireEvent.click(screen.getByText(COPY[locale]['pay.ask.check']));
     expect(t.router.current()).toBe('/pay/inbox');
+  });
+
+  it.each(['en', 'he'] as const)('says other words once the fields are not those of the open one (%s)', async (locale) => {
+    const t = mount(locale, createUnansweredAsks(), lost);
+    await t.press();
+    const words = () => screen.getByTestId('request-unanswered').textContent;
+    expect(words()).toContain(COPY[locale]['pay.ask.unanswered']);
+    fireEvent.change(screen.getByTestId('request-amount'), { target: { value: '51' } });
+    expect(words()).toContain(COPY[locale]['pay.ask.unanswered.other']);
+    expect(words()).not.toContain(COPY[locale]['pay.ask.unanswered']);
+    fireEvent.change(screen.getByTestId('request-amount'), { target: { value: '50' } });
+    expect(words()).toContain(COPY[locale]['pay.ask.unanswered']);
+  });
+
+  it.each(['en', 'he'] as const)('says what became of an earlier one, with the way to the requests (%s)', async (locale) => {
+    let down = true;
+    const t = mount(locale, createUnansweredAsks(), async () => {
+      if (down) throw new TypeError('down');
+      return { id: 'r-1', status: 'cancelled' } as never;
+    });
+    await t.press();
+    down = false;
+    await t.press();
+    expect(screen.getByTestId('request-error').textContent).toContain(COPY[locale]['pay.ask.was.cancelled']);
+    expect(screen.queryByText(COPY[locale]['pay.request.sent'])).toBeNull();
+    fireEvent.click(screen.getByText(COPY[locale]['pay.ask.check']));
+    expect(t.router.current()).toBe('/pay/inbox');
+  });
+
+  it.each(['en', 'he'] as const)('says an earlier one went through when it was answered after the member left, until that screen is left (%s)', async (locale) => {
+    const asks = createUnansweredAsks();
+    let finish: (v: never) => void = () => undefined;
+    const first = mount(locale, asks, () => new Promise<never>((r) => (finish = r)));
+    await first.press();
+    cleanup();
+    await act(async () => finish({ id: 'r-1', status: 'open' } as never));
+    mount(locale, asks, lost);
+    expect(screen.getByTestId('request-landed').textContent).toContain(COPY[locale]['pay.ask.landed.request']);
+    cleanup();
+    mount(locale, asks, lost);
+    expect(screen.queryByTestId('request-landed')).toBeNull();
   });
 });
