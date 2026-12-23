@@ -325,6 +325,8 @@ const en = {
   'card.tokens.suspended': 'Paused',
   'card.tokens.deleted': 'Removed',
   'card.stepUp': 'Confirm with your passkey to continue.',
+  'card.controls.closed.title': 'Your card is closed',
+  'card.controls.closed.body': 'A closed card has no controls to change.',
   'card.controls.title': 'Card controls',
   'card.controls.atm': 'ATM withdrawals',
   'card.controls.online': 'Online purchases',
@@ -938,6 +940,41 @@ const en = {
   'signInMethods.error.cancelled': 'You did not confirm with your passkey. Nothing was changed.',
   'signInMethods.error.refused': '{provider} was not added. Try again.',
   'signInMethods.error.offline': 'No connection. Check your internet and try again.',
+  'passkeys.title': 'Passkeys and devices',
+  'passkeys.list': 'Passkeys',
+  'passkeys.unnamed': 'Passkey ending in {hint}',
+  'passkeys.thisDevice': 'This device',
+  'passkeys.added': 'Added {date}',
+  'passkeys.used': 'Last used {date}',
+  'passkeys.only': 'This is your only passkey. To remove it, add another first.',
+  'passkeys.remove': 'Remove passkey',
+  'passkeys.remove.ask': '{name}: remove this passkey?',
+  'passkeys.remove.there': 'It will no longer sign you in, and the device it was added on is signed out. Your other devices stay signed in, and ask you to confirm again before a payment or a change.',
+  'passkeys.remove.here': 'It will no longer sign you in. You stay signed in here, but need another of your passkeys to confirm a payment or a change. Your other devices stay signed in, and ask you to confirm again.',
+  'passkeys.done': 'The passkey was removed.',
+  'passkeys.error.last': 'The passkey was not removed, because you have no other.',
+  'passkeys.error.sharedHint': 'The passkey was not removed. Two of your passkeys end with the same characters, so it cannot be told apart from the other one.',
+  'passkeys.error.gone': 'That passkey was already removed.',
+  'passkeys.error.unknown': 'No answer came back, so we do not know if the passkey was removed. Check the list.',
+  'passkeys.add': 'Add a passkey',
+  'passkeys.add.done': 'The passkey was added.',
+  'passkeys.add.error.failed': 'The passkey was not added. Try again.',
+  'passkeys.add.error.expired': 'The passkey was not added, because it took too long or could not be verified. Try again.',
+  'passkeys.add.error.exists': 'There is already a passkey for your account here, so another one was not added.',
+  'passkeys.add.error.hold': 'Your account was recently recovered, so a passkey cannot be added yet.',
+  'passkeys.add.error.unsupported': 'A passkey cannot be made on this device.',
+  'passkeys.add.error.unknown': 'No answer came back, so we do not know if the passkey was added. Check the list.',
+  'devices.list': 'Signed-in devices',
+  'devices.unnamed': 'Another device',
+  'devices.lastSeen': 'Last sign-in or passkey added: {date}',
+  'devices.useSignOut': 'To sign out of this device, use "{signOut}" in Settings.',
+  'devices.signOut': 'Sign out',
+  'devices.signOut.ask': '{name}: sign it out?',
+  'devices.signOut.about': 'Its passkeys stay and can sign in there again. You can remove them above.',
+  'devices.done': 'The device was signed out.',
+  'devices.error.inUse': 'This is the device you are using, so it was not signed out here.',
+  'devices.error.gone': 'That device was already signed out.',
+  'devices.error.unknown': 'No answer came back, so we do not know if the device was signed out. Check the list.',
   'connect.title': 'Connect an assistant',
   'connect.asks': '{name} is asking to connect to your Zuz account.',
   'connect.tier.read': 'See',
@@ -1395,7 +1432,7 @@ const he: Record<CopyKey, string> = {
   'signin.signup.title': 'יצירת חשבון',
   'signin.signup.subtitle': 'נשלח קוד בן 6 ספרות לאימות הטלפון, ואז נגדיר מפתח גישה.',
   'signin.phone.label': 'מספר טלפון',
-  'signin.phone.helper': 'בפורמט בינלאומי, לדוגמה +972 50 123 4567',
+  'signin.phone.helper': 'בפורמט בינלאומי, לדוגמה \u200E+972 50 123 4567',
   'signin.phone.invalid': 'הזינו מספר בפורמט בינלאומי שמתחיל ב־+.',
   'signin.referral.label': 'קוד הפניה (לא חובה)',
   'signin.referral.helper': 'אם קיבלתם קוד מאדם, הזינו אותו. אפשר להירשם גם בלעדיו.',
@@ -1728,6 +1765,10 @@ const he: Record<CopyKey, string> = {
   'card.tokens.suspended': 'מושהה',
   'card.tokens.deleted': 'הוסר',
   'card.stepUp': 'אשרו עם מפתח הגישה כדי להמשיך.',
+  // DRAFT, unreviewed (T-1950): joins the open Hebrew copy review.
+  'card.controls.closed.title': 'הכרטיס שלכם סגור',
+  // DRAFT, unreviewed (T-1950): joins the open Hebrew copy review.
+  'card.controls.closed.body': 'לכרטיס סגור אין הגדרות שאפשר לשנות.',
   'card.controls.title': 'הגדרות כרטיס',
   'card.controls.atm': 'משיכות מכספומט',
   'card.controls.online': 'קניות אונליין',
@@ -2411,6 +2452,76 @@ const he: Record<CopyKey, string> = {
   'signInMethods.error.refused': '{provider} לא נוסף. נסו שוב.',
   // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
   'signInMethods.error.offline': 'אין חיבור. בדקו את האינטרנט ונסו שוב.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.title': 'מפתחות גישה ומכשירים',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.list': 'מפתחות גישה',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.unnamed': 'מפתח גישה שמסתיים ב־{hint}',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.thisDevice': 'המכשיר הזה',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.added': 'נוסף ב־{date}',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.used': 'שימוש אחרון ב־{date}',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.only': 'זה מפתח הגישה היחיד שלכם. כדי להסיר אותו, הוסיפו קודם מפתח נוסף.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.remove': 'הסרת מפתח הגישה',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.remove.ask': '{name}: להסיר את מפתח הגישה הזה?',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.remove.there': 'לא תוכלו עוד להיכנס דרכו, והמכשיר שבו הוא נוסף ינותק. המכשירים האחרים שלכם יישארו מחוברים, ויבקשו מכם לאשר שוב לפני תשלום או שינוי.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.remove.here': 'לא תוכלו עוד להיכנס דרכו. תישארו מחוברים כאן, אבל תצטרכו מפתח גישה אחר שלכם כדי לאשר תשלום או שינוי. המכשירים האחרים שלכם יישארו מחוברים, ויבקשו מכם לאשר שוב.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.done': 'מפתח הגישה הוסר.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.error.last': 'מפתח הגישה לא הוסר, כי אין לכם מפתח אחר.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.error.sharedHint': 'מפתח הגישה לא הוסר. שניים ממפתחות הגישה שלכם מסתיימים באותם תווים, ולכן אי אפשר להבדיל ביניהם.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.error.gone': 'מפתח הגישה הזה כבר הוסר.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'passkeys.error.unknown': 'לא התקבלה תשובה, ולכן לא ידוע אם מפתח הגישה הוסר. בדקו ברשימה.',
+  // DRAFT, unreviewed (T-1747): joins the open Hebrew copy review.
+  'passkeys.add': 'הוספת מפתח גישה',
+  // DRAFT, unreviewed (T-1747): joins the open Hebrew copy review.
+  'passkeys.add.done': 'מפתח הגישה נוסף.',
+  // DRAFT, unreviewed (T-1747): joins the open Hebrew copy review.
+  'passkeys.add.error.failed': 'מפתח הגישה לא נוסף. נסו שוב.',
+  // DRAFT, unreviewed (T-1747): joins the open Hebrew copy review.
+  'passkeys.add.error.expired': 'מפתח הגישה לא נוסף, כי עבר יותר מדי זמן או שלא היה אפשר לאמת אותו. נסו שוב.',
+  // DRAFT, unreviewed (T-1747): joins the open Hebrew copy review.
+  'passkeys.add.error.exists': 'כבר יש כאן מפתח גישה לחשבון שלכם, ולכן לא נוסף עוד אחד.',
+  // DRAFT, unreviewed (T-1747): joins the open Hebrew copy review.
+  'passkeys.add.error.hold': 'החשבון שוחזר לאחרונה, ולכן עדיין אי אפשר להוסיף מפתח גישה.',
+  // DRAFT, unreviewed (T-1747): joins the open Hebrew copy review.
+  'passkeys.add.error.unsupported': 'אי אפשר ליצור מפתח גישה במכשיר הזה.',
+  // DRAFT, unreviewed (T-1747): joins the open Hebrew copy review.
+  'passkeys.add.error.unknown': 'לא התקבלה תשובה, ולכן לא ידוע אם מפתח הגישה נוסף. בדקו ברשימה.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.list': 'מכשירים מחוברים',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.unnamed': 'מכשיר אחר',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.lastSeen': 'כניסה אחרונה או הוספת מפתח גישה: {date}',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.useSignOut': 'כדי להתנתק מהמכשיר הזה, השתמשו ב"{signOut}" שבהגדרות.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.signOut': 'ניתוק',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.signOut.ask': '{name}: לנתק את המכשיר?',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.signOut.about': 'מפתחות הגישה שלו נשארים, ואפשר להיכנס איתם שם שוב. אפשר להסיר אותם למעלה.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.done': 'המכשיר נותק.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.error.inUse': 'זה המכשיר שבו אתם משתמשים, ולכן הוא לא נותק כאן.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.error.gone': 'המכשיר הזה כבר נותק.',
+  // DRAFT, unreviewed (T-1746): joins the open Hebrew copy review.
+  'devices.error.unknown': 'לא התקבלה תשובה, ולכן לא ידוע אם המכשיר נותק. בדקו ברשימה.',
   'connect.title': 'חיבור עוזר',
   'connect.asks': '{name} מבקש להתחבר לחשבון זוז שלכם.',
   'connect.tier.read': 'לראות',
@@ -2593,6 +2704,7 @@ const he: Record<CopyKey, string> = {
   'tx.state.pending': 'בהמתנה',
   'tx.state.settled': 'הושלם',
   'tx.state.reversed': 'בוטל',
+  // DRAFT, unreviewed (T-1947): joins the open Hebrew copy review.
   'tx.state.unknown': 'מצב לא ידוע',
   'tx.counterparty': 'עם',
   'tx.when': 'מתי',
@@ -2862,6 +2974,9 @@ export function t(key: CopyKey, locale: Locale, vars: Record<string, string | nu
   const raw = maps[locale][key];
   return raw.replace(/\{(\w+)\}/g, (m, name: string) => (name in vars ? String(vars[name]) : m));
 }
+
+/** A data unit as it is written. The server says `gb`; any other unit stays as sent. */
+export const unitName = (unit: string): string => (unit === 'gb' ? 'GB' : unit);
 
 export const isRtl = (locale: Locale): boolean => locale === 'he';
 
