@@ -338,7 +338,7 @@ async function postSuspense(d: ClosedDeps, transfer: Transfer, loadId: string | 
 }
 
 /**
- * The tracked refund, the closure's model (`ClosureService.refundAgainst`, whose success journal debits a wallet this load never credited, so it is
+ * The tracked refund, the closure's model (`ClosureService.takeUp`, which sets the amount aside from a wallet this load never credited, so it is
  * not reused). The refund transfer is found by its key and the vendor is not asked to refund twice once it has a ref; a rerun after a crash reads
  * the refund it already made. `succeeded` books the money back out of `suspense`, `failed` fails the transfer, `pending` leaves it `submitted`
  * for T-1352's poll. An outage throws and leaves the transfer `submitted` with no ref: the rerun calls again with the same key.
