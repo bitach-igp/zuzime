@@ -30,6 +30,14 @@ describe('createLogger', () => {
     expect(last()['level']).toBe('info');
   });
 
+  it('writes the counts of the outbox drain and of the webhook deliveries (T-1826)', () => {
+    const { log, last } = capture();
+    const counts = { published: 6, failed: 5, delivered: 4, retried: 3, exhausted: 2, unrecorded: 1 };
+    log('job_ran', { job: 'outbox-publish', ms: 7, ...counts });
+    expect(last()).toMatchObject(counts);
+    expect(last()).not.toHaveProperty('dropped');
+  });
+
   it('drops any field outside the list and records only its name', () => {
     const { log, last, lines } = capture();
     log('request', { status: 200, ...({ body: { pan: '4242424242424242' }, headers: 'Bearer abc.def.ghi', member: 'Dana Levi' } as object) });

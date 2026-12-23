@@ -128,7 +128,7 @@ paths:
     get:
       operationId: listSocialProviders
       summary: The social sign-in providers on offer (Apple and Google together, or none)
-      description: REQ-AUTH-004 (T-0691). Public. Lists `apple` and `google` together while the flag `auth.social.enabled` is on, and an empty list while it is off, so a client never shows one without the other. Passkeys remain the primary sign-in.
+      description: REQ-AUTH-004 (T-0691). Public. Lists `apple` and `google` together while the flag `auth.social.enabled` is on and both are configured, and an empty list otherwise, so a client never shows one without the other. Passkeys remain the primary sign-in.
       security: []
       responses:
         "200":
@@ -137,29 +137,77 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SocialProviders" }
         default: { $ref: "#/components/responses/Problem" }
-  /auth/social/sign-in:
+  /auth/social/start:
     post:
-      operationId: signInWithSocial
-      summary: Sign in with an Apple or Google identity token for a member already linked to it
+      operationId: startSocialSignIn
+      summary: Begin a browser sign-in with Apple or Google for a member already linked to it
       description: >-
-        REQ-AUTH-004 (T-0691). Public; no Idempotency-Key because it moves no money and changes no state beyond the device
-        record and a fresh session, like the passkey sign-in. The identity token is verified against the provider (signature,
-        issuer, audience, expiry, and `nonce` as the app sent it); a token that fails answers 401 UNAUTHENTICATED. Answers 404
-        FEATURE_OFF while `auth.social.enabled` is off. An identity no member is linked to answers 404 NOT_FOUND and creates
-        no member: the person signs in with a passkey (linking from settings is a later card). A success returns the same
-        token pair as a passkey sign-in and records a new device the same way.
+        REQ-AUTH-004 (T-1916). Public. The app makes a random verifier, keeps it, and sends its S256 `challenge`. The server mints a
+        one-time state and nonce and answers the provider's address, to open in the system sign-in browser, and when the state expires
+        (10 minutes). No Idempotency-Key: it moves no money and every call starts a flow of its own, so a retry is harmless. Errors: 404
+        FEATURE_OFF while `auth.social.enabled` is off or the providers are not configured; 422 VALIDATION_FAILED for a bad body; 429
+        RATE_LIMITED past the per-address limit shared with the passkey ceremonies; 503 PROVIDER_UNAVAILABLE.
       security: []
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/SocialSignInRequest" }
+            schema: { $ref: "#/components/schemas/SocialSignInStartRequest" }
+      responses:
+        "200":
+          description: The provider's address and its expiry
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SocialSignInStart" }
+        default: { $ref: "#/components/responses/Problem" }
+  /auth/social/callback:
+    get:
+      operationId: socialCallback
+      summary: Apple or Google sends the browser back here; it is redirected on to the app with a one-time code
+      description: >-
+        REQ-AUTH-004 (T-1916). Public: the one redirect address registered at both providers, so the caller is a browser and the answer is
+        a redirect, never tokens. Every query parameter is optional on purpose: a missing or malformed one is a refusal like any other.
+        The state is good once. The answer is a 302 to the fixed address `zuz://auth/social`: `?code=` with a one-time code valid 60
+        seconds, for `exchangeSocialSignIn`; `?error=cancelled` when the person cancelled; `?error=unavailable` for an outage;
+        `?error=refused` for everything else. No address, subject or reason is in it. Not a redirect: 404 FEATURE_OFF while the feature is
+        off or not configured, and 429 RATE_LIMITED past a per-address limit of its own.
+      security: []
+      parameters:
+        - { name: state, in: query, required: false, description: The state minted at the start, schema: { type: string, maxLength: 128 } }
+        - { name: code, in: query, required: false, description: The provider's authorization code, schema: { type: string, maxLength: 2048 } }
+        - { name: error, in: query, required: false, description: Set by a provider that ends the sign-in; never repeated in the answer, schema: { type: string, maxLength: 256 } }
+      responses:
+        "302":
+          description: To the app, with a one-time code or a plain outcome
+          headers:
+            Location: { schema: { type: string, format: uri } }
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+            Referrer-Policy: { schema: { type: string, enum: [no-referrer] } }
+        default: { $ref: "#/components/responses/Problem" }
+  /auth/social/exchange:
+    post:
+      operationId: exchangeSocialSignIn
+      summary: Redeem the one-time code of a browser sign-in for the token pair
+      description: >-
+        REQ-AUTH-004 (T-1916). Public. Takes the code of the callback, the verifier whose S256 challenge was sent at the start, and the
+        same `deviceId`. The code is good once and for 60 seconds, and after 5 wrong verifiers it is dead. The session is the ordinary one:
+        the same token pair and new-device notice as a passkey sign-in, with `restrictedUntil` during the recovery hold, and no step-up.
+        Errors: 401 UNAUTHENTICATED, one answer for an unknown, spent or expired code, a wrong verifier or device and a closed account; 404
+        NOT_FOUND when the person signed in and no member is linked to that account (no member is created: sign in with a passkey); 404
+        FEATURE_OFF as for the start; 422 VALIDATION_FAILED for a malformed body; 429 RATE_LIMITED, the limit of the start.
+        No Idempotency-Key: the code is single use by design.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SocialSignInExchangeRequest" }
       responses:
         "200":
           description: A token pair
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/SocialSignInResult" }
+              schema: { $ref: "#/components/schemas/SocialSignInSession" }
         default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/sso/start:
     post:
@@ -167,7 +215,7 @@ paths:
       summary: Begin an institution staff sign-in through the institution's own IdP
       description: >-
         REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public (no bearer): for a staff member whose IdP identity is already linked.
-        No Idempotency-Key, as for `signInWithSocial`: it moves no money, and every call mints a fresh one-time state, so a retry is
+        No Idempotency-Key, as for `startSocialSignIn`: it moves no money, and every call mints a fresh one-time state, so a retry is
         harmless. Returns the IdP URL, a one-time `state` (at least 256 bits, single use, 10 minutes at most) and its expiry, and
         binds the state to the starting browser with an HttpOnly, Secure, SameSite=Lax `__Host-` cookie in `Set-Cookie`. The body
         carries `challenge`, the base64url SHA-256 of a `verifier` the console generates (S256 only): it is stored with the state,
@@ -7364,15 +7412,27 @@ components:
           type: array
           description: Both providers, or empty
           items: { $ref: "#/components/schemas/SocialProvider" }
-    SocialSignInRequest:
+    SocialSignInStartRequest:
       type: object
-      required: [provider, idToken, nonce, deviceId]
+      required: [provider, deviceId, challenge]
       properties:
         provider: { $ref: "#/components/schemas/SocialProvider" }
-        idToken: { type: string, minLength: 1, maxLength: 8192, description: The identity token the provider issued to the app }
-        nonce: { type: string, minLength: 1, maxLength: 256, description: The nonce the app sent when it asked the provider for the token }
         deviceId: { $ref: "#/components/schemas/DeviceId" }
-    SocialSignInResult:
+        challenge: { type: string, minLength: 43, maxLength: 43, pattern: "^[A-Za-z0-9_-]{43}$", description: base64url (no padding) of the SHA-256 of the app's verifier (S256) }
+    SocialSignInStart:
+      type: object
+      required: [url, expiresAt]
+      properties:
+        url: { type: string, format: uri, description: The provider's sign-in address for the system browser }
+        expiresAt: { type: string, format: date-time }
+    SocialSignInExchangeRequest:
+      type: object
+      required: [code, verifier, deviceId]
+      properties:
+        code: { type: string, minLength: 43, maxLength: 43, pattern: "^[A-Za-z0-9_-]{43}$", description: The one-time code from the callback's redirect }
+        verifier: { type: string, minLength: 43, maxLength: 128, pattern: "^[A-Za-z0-9._~-]{43,128}$", description: The random secret whose challenge was sent at the start }
+        deviceId: { $ref: "#/components/schemas/DeviceId" }
+    SocialSignInSession:
       type: object
       required: [tokens]
       properties:

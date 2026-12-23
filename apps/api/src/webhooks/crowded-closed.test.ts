@@ -92,7 +92,7 @@ describe('the closed route (both flags off)', () => {
   });
 
   it('another closed route stays 404 FEATURE_OFF', async () => {
-    const r = await post(off, '/v1/auth/social/sign-in', JSON.stringify({ provider: 'google', idToken: 'x'.repeat(20), nonce: 'n'.repeat(32), deviceId: 'device-0001' }));
+    const r = await post(off, '/v1/auth/social/start', JSON.stringify({ provider: 'google', deviceId: 'device-0001', challenge: 'c'.repeat(43) }));
     expect(r.status).toBe(404);
     expect(r.body).toMatchObject({ code: 'FEATURE_OFF' });
   });

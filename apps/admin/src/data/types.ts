@@ -74,6 +74,16 @@ export interface Complaint {
   escalatedToBank?: boolean | undefined;
 }
 
+/** A complaint staff log on a member's behalf (T-1805). `openedAt` is when it reached us, an ISO instant. */
+export interface NewComplaintInput {
+  partyId: string;
+  channel: ComplaintChannel;
+  category: string;
+  summary: string;
+  escalatedToBank: boolean;
+  openedAt: string;
+}
+
 export interface ProviderBinding {
   capability: string;
   /** Bindings are per market: each market's API serves its own providers (T-0913). */
@@ -477,6 +487,10 @@ export interface AdminData {
   listComplaints(): Promise<Complaint[]>;
   acknowledgeComplaint(id: string, by: AdminActor, now: Date): Promise<Complaint>;
   resolveComplaint(id: string, by: AdminActor, now: Date): Promise<Complaint>;
+  /** Logs a complaint (T-1805). Each call makes a new one: the API takes no attempt key. */
+  openComplaint(input: NewComplaintInput, by: AdminActor, now: Date): Promise<Complaint>;
+  /** Puts a number on the do-not-text list, compliance only; `recorded` is false when it was already there. */
+  recordPhoneOptOut(phone: string, by: AdminActor, now: Date): Promise<{ recorded: boolean }>;
 
   listBindings(): Promise<ProviderBinding[]>;
   listFlags(): Promise<FlagState[]>;
@@ -772,6 +786,12 @@ export class InstitutionOutcomeUnknownError extends AdminDataError {
 }
 /** A staff change the API gave no clear answer to (T-1801): it may or may not have been made. */
 export class StaffOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/** A complaint or phone opt-out write with no clear answer (T-1805): it may or may not have been recorded. */
+export class ComplianceOutcomeUnknownError extends AdminDataError {
   constructor(message: string) {
     super('UNAVAILABLE', message);
   }
