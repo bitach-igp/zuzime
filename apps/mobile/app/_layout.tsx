@@ -32,6 +32,7 @@ import { nativeBindings, type NativeBindings } from '../src/native-bindings';
 import { expectedRpId, nativeAuthenticator } from '../src/native-passkeys.ts';
 import { createOpenSends, OpenSendsProvider, type OpenSends } from '../src/open-send.ts';
 import { pendingLoad } from '../src/pending-load.ts';
+import { createPerDiemSends, PerDiemSendsProvider, type PerDiemSends, type WebLocks } from '../src/per-diem-send.ts';
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
 import type { IntentSeenStore } from './intent.model.ts';
@@ -64,6 +65,8 @@ export interface RootDeps {
   session: Session;
   /** The key of a per-diem send that got no answer, for each member (T-1900). Kept through sign-out. */
   openSends: OpenSends;
+  /** The one service for per-diem sends and the lock while one is unanswered (T-1937). */
+  perDiemSends: PerDiemSends;
   authenticator: Authenticator;
   opener: Opener;
   locale: Locale;
@@ -151,9 +154,12 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       // Only on leaving a signed-in session (T-1769): a launch that is still restoring keeps the pending payment.
       pendingLoad.clear();
       forgetNotificationSaves();
+      deps.perDiemSends.dropIntents();
     }
     wasSignedIn.current = signedIn;
-  }, [signedIn, entry]);
+  }, [signedIn, entry, deps.perDiemSends]);
+  // The lock of whoever is signed in now, not the last member's (T-1937).
+  useEffect(() => void deps.perDiemSends.refresh(), [account, deps.perDiemSends]);
   // A request link (T-1136): held in memory when the app opens on one, claimed once the member is signed in, owes no consent and
   // is past the sign-up screens (consent, profile, verification are (auth) screens), and T1 is approved. The token never enters a
   // route, a query string or a log, so the sign-in redirect does not carry it: this holder does.
@@ -225,6 +231,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
             <ConsentGateProvider value={deps.consent}>
               <SessionProvider value={deps.session}>
                <OpenSendsProvider value={deps.openSends}>
+               <PerDiemSendsProvider value={deps.perDiemSends}>
                <SeenStoreProvider value={deps.seenStore}>
                 <AuthenticatorProvider value={deps.authenticator}>
                   <OpenerProvider value={deps.opener}>
@@ -256,6 +263,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                   </OpenerProvider>
                 </AuthenticatorProvider>
                </SeenStoreProvider>
+               </PerDiemSendsProvider>
                </OpenSendsProvider>
               </SessionProvider>
             </ConsentGateProvider>
@@ -448,6 +456,8 @@ export interface Platform {
   language?: string | undefined;
   /** The browser's navigator, for the device binding (T-0528). */
   navigator?: BrowserNavigator | undefined;
+  /** The browser's locks, which keep two tabs from sending at once (T-1937); a phone needs none. */
+  locks?: WebLocks | undefined;
   /** The native modules of a phone build (T-1250); absent on web and in tests. */
   native?: NativeBindings | undefined;
   /** The clock the session refresh reads expiry from (T-1251); the real one when absent. */
@@ -512,11 +522,13 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   // A per-diem send takes its step-up before it pins the token (T-1738), and a step-up that never answers must not hold the send for ever.
   const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
   const opener: Opener = { openURL: (url) => Linking.openURL(url).then(() => undefined), openSettings: () => Linking.openSettings() };
+  // This device only, as the install id; the browser's storage on web (T-1900).
+  const openSends = createOpenSends(secure ? secureInstallIdStore(secure) : platform.storage);
   return {
     api,
     session,
-    // This device only, as the install id; the browser's storage on web (T-1900).
-    openSends: createOpenSends(secure ? secureInstallIdStore(secure) : platform.storage),
+    openSends,
+    perDiemSends: createPerDiemSends({ api: api.perDiem, openSends, session, locks: secure ? 'one_screen' : platform.locks }),
     authenticator,
     opener,
     // A phone's own language (T-1931), which holds a choice made for this app in the phone's settings; a browser's on web.
@@ -565,6 +577,7 @@ export default function RootLayout() {
     persona: params['persona'],
     language: globalThis.navigator?.language,
     navigator: globalThis.navigator,
+    locks: globalThis.navigator?.locks,
     native: nativeBindings(),
   });
   const root = deps.current;

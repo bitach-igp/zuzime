@@ -657,6 +657,63 @@ describe('the record of an unanswered per-diem send outlives the session (T-1900
     });
   });
 
+  describe('the built app and the per-diem lock (T-1937)', () => {
+    const jwt = `h.${btoa(JSON.stringify({ sub: MEMBER }))}.s`;
+    const INPUT = { enrolmentId: 'e1', body: { toPartyId: OTHER, amount: { minor: '2500', currency: 'USD' as const } } };
+    const dropped = (async (url: URL) => {
+      if (new URL(url).pathname.endsWith('/auth/step-up')) return new Response('{}', { status: 200 });
+      throw new TypeError('lost');
+    }) as typeof globalThis.fetch;
+    const webLocks = (names: string[]) => ({ request: <T,>(name: string, _: object, run: (lock: unknown) => Promise<T>) => (names.push(name), run({})) });
+
+    it('on web takes the browser locks it is given, and without them starts no per-diem send', async () => {
+      const { createRootDeps } = await layoutFor('preview');
+      const names: string[] = [];
+      const storage = new MemoryStorage();
+      const without = createRootDeps(config, { storage: storage as unknown as Storage, fetch: dropped });
+      without.session.signIn({ ...tokens, accessToken: jwt });
+      expect(await without.perDiemSends.send(INPUT)).toEqual({ kind: 'no_locks' });
+      storage.setItem(`zuz.openSend.${MEMBER}`, KEY);
+      const withLocks = createRootDeps(config, { storage: storage as unknown as Storage, fetch: dropped, locks: webLocks(names) });
+      withLocks.session.signIn({ ...tokens, accessToken: jwt });
+      expect(await withLocks.perDiemSends.checkAndStop()).toEqual({ kind: 'no_answer' });
+      expect(names).toEqual([`zuz.perDiemSend.${MEMBER}`]);
+    });
+
+    it('one service for the run, over the phone\'s record, which needs no locks and is provided by context', async () => {
+      const { createRootDeps, RootLayoutView } = await layoutFor('preview');
+      const { usePerDiemSends } = await import('../src/per-diem-send.ts');
+      const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
+      const deps = createRootDeps(config, { native, fetch: dropped });
+      deps.session.signIn({ ...tokens, accessToken: jwt });
+      deps.openSends.remember(MEMBER, KEY);
+      let given: unknown;
+      function Probe() {
+        given = usePerDiemSends();
+        return null;
+      }
+      render(<RootLayoutView deps={withStoredAppearance(deps)} router={memoryRouter('/')} segments={['(tabs)', 'home']}><Probe /></RootLayoutView>);
+      expect(given).toBe(deps.perDiemSends);
+      // Read as soon as a member is signed in.
+      expect(deps.perDiemSends.store.get()).toEqual({ state: 'locked', retry: false });
+      expect(await deps.perDiemSends.checkAndStop()).toEqual({ kind: 'no_answer' });
+    });
+
+    it('drops the typed intent on sign-out and keeps the key', async () => {
+      const { createRootDeps, RootLayoutView } = await layoutFor('preview');
+      const deps = createRootDeps(config, { storage: new MemoryStorage() as unknown as Storage, locks: webLocks([]) });
+      const drop = vi.spyOn(deps.perDiemSends, 'dropIntents');
+      deps.session.signIn({ ...tokens, accessToken: jwt });
+      const view = (segments: string[]) => <RootLayoutView deps={withStoredAppearance(deps)} router={memoryRouter('/')} segments={segments} />;
+      const { rerender } = render(view(['(tabs)', 'home']));
+      expect(drop).not.toHaveBeenCalled();
+      deps.session.signOut();
+      rerender(view(['(auth)', 'sign-in']));
+      expect(drop).toHaveBeenCalledTimes(1);
+      expect(deps.perDiemSends.store.get()).toEqual({ state: 'signed_out' });
+    });
+  });
+
   it('it survives a session that ended by itself', async () => {
     const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
     native.secureStore.setItem('zuz.session', JSON.stringify({ ...tokens, accessExpiresAt: '2020-01-01T00:00:00Z' }));
