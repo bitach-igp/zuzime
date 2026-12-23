@@ -73,6 +73,40 @@ describe('RosterService (REQ-INS-001)', () => {
     await expect(roster.import({ idempotencyKey: 'imp-8', institutionId, csv: 'x'.repeat(2 * 1024 * 1024 + 1), mapping, commit: false, createdBy: staff }, now)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
   });
 
+  it('REQ-NOT-002: a committed import writes one roster.import.completed; a replay, a check, a rejected file and a failed import write none (T-1818)', async () => {
+    const all = async () => (await db.query<{ aggregate_id: string }>(`select aggregate_id, payload from ops.outbox where type = 'roster.import.completed'`)).rows;
+    const before = await all();
+    const load = (idempotencyKey: string, text: string, commit: boolean, service = roster) => service.import({ idempotencyKey, institutionId, csv: text, mapping, commit, createdBy: staff }, now);
+    expect((await load('imp-event-check', csv(3), false)).status).toBe('validated');
+    expect((await load('imp-event-bad', csv(3, [2]), true)).status).toBe('rejected');
+    const failing = new RosterService({
+      query: (sql, args) => db.query(sql, args),
+      transaction: (fn) =>
+        db.transaction((tx) =>
+          fn({
+            query: async (sql, args) => {
+              const r = await tx.query(sql, args);
+              if (sql.includes('ops.outbox')) throw new Error('connection lost');
+              return r as never;
+            },
+          }),
+        ),
+    });
+    await expect(load('imp-event', csv(3), true, failing)).rejects.toThrow('connection lost');
+    expect((await db.query(`select 1 from org.roster_import where idempotency_key = 'imp-event'`)).rows).toEqual([]);
+    expect(await all()).toEqual(before);
+    const done = await load('imp-event', csv(3), true);
+    await load('imp-event', csv(3), true);
+    expect((await all()).filter((e) => !before.some((b) => b.aggregate_id === e.aggregate_id))).toEqual([{ aggregate_id: done.importId, payload: { institutionId, importId: done.importId, status: 'committed', count: '3' } }]);
+  });
+
+  it('two requests with one key at once: one import and one event (T-1818)', async () => {
+    const go = () => roster.import({ idempotencyKey: 'imp-event-twice', institutionId, csv: csv(2), mapping, commit: true, createdBy: staff }, now);
+    const [a, b] = await Promise.all([go(), go()]);
+    expect(b.importId).toBe(a.importId);
+    expect((await db.query(`select 1 from ops.outbox where type = 'roster.import.completed' and aggregate_id = $1`, [a.importId])).rows).toHaveLength(1);
+  });
+
   it('the importRoster handler requires org staff of that institution', async () => {
     const h = importRosterHandler({ roster, staffOf: async (partyId) => (partyId === staff ? { institutionId, role: 'staff' } : undefined) });
     const body = { csv: csv(1), mapping, commit: false };

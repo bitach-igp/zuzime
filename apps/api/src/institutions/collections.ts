@@ -14,15 +14,19 @@ import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
 import { institutionStaff, type StaffOf } from './staff-role.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
+import { enqueue } from '../transfers/outbox.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { MONTH } from './export.ts';
 
 export const COLLECTIONS_FLAG = 'institutions.money';
 export const FEE_JOURNAL_KIND = 'fee';
 export const feeKey = (feeItemId: string): string => `fee:${feeItemId}`;
+
+/** `collection.paid` (T-1818): called in the transaction that marked the fee paid, and only when its update moved the row. */
+export const feePaidEvent = (tx: SqlClient, institutionId: string, feeItemId: string): Promise<void> => enqueue(tx, 'fee_item', feeItemId, 'collection.paid', { institutionId, feeItemId, status: 'paid' });
 
 export interface Receipt {
   receiptNumber: string;
@@ -226,7 +230,14 @@ export class CollectionsService {
         if ((await this.transfers.get(t.id))?.state !== 'settled') throw e;
       });
     }
-    if (row.status !== 'paid') await this.db.query(`update org.fee_item set status = 'paid' where id = $1 and status <> 'paid'`, [row.id]);
+    if (row.status !== 'paid') {
+      // Its own transaction, after the settle's: it takes the fee's row lock and no other. Of two callers at once, the one whose update moves the row writes the event.
+      // The journal has taken the money, so any status but `paid` becomes `paid`.
+      await this.db.transaction(async (tx) => {
+        const moved = await tx.query(`update org.fee_item set status = 'paid' where id = $1 and status <> 'paid'`, [row.id]);
+        if (moved.rowCount > 0) await feePaidEvent(tx, row.institution_id, row.id);
+      });
+    }
     return this.toReceipt(row, journal.id, new Date(journal.effectiveAt));
   }
 
