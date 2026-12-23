@@ -24,6 +24,18 @@ Related: REQ-LED-001, REQ-LED-004; flags `payouts.nium`, `wallet.enabled`; ports
 - A `balance_break`: do not touch the cache in production. The fix is in code; the cache is rebuilt only by RUN-08's restore path (`rebuildBalanceCache` under `club_migrator`, money flags off).
 - Close the case with the disposition and the journal id of the correction.
 
+## A load with no answer (`load_unanswered`, T-2024)
+- Meaning: a load was asked of the funding provider, no answer came, and a day later the load is still `submitted` and could not be looked up. The case itself moves no money. The payload holds the transfer's id, its key (`idempotencyKey`), the amount, the payer, the member and the provider bound to `funding` when the case opened. It opens once per load, when:
+  - the provider cannot be asked for a load by its key;
+  - the read by key kept failing, or answered another amount: the errors of `load-sweep` name the transfer;
+  - our records name another provider for the load, or none.
+- Everywhere else the worker ends such a load itself: a load the provider has is booked, and one it does not have fails `NO_CHARGE_FOUND` with nothing posted, 30 minutes after it was last asked for.
+- Look the load up in the provider's records by its key.
+  - The payment is there, or the provider of the load is no longer the one bound to `funding`: page the on-call engineer with the transfer's id and what the provider shows. Do not post the load by hand while it is `submitted`: the worker may still book it.
+  - No payment: nothing is owed. The member's repeat of the same request completes the load. An auto-reload rule starts no new load until this one has ended: page the on-call engineer.
+- A payment found after a load failed `NO_CHARGE_FOUND` opens `load_paid_after_failure`; the wallet is not credited. Agree with finance whether it is refunded or credited.
+- Close the case when the load has ended.
+
 ## An unclear FX conversion (`fx_conversion_unclear`, T-1206)
 - Meaning: the FX vendor was asked to fill a conversion and it is still `submitted`. For `reserve_returned` the case opens at once and the member's reserve is no longer held. For every other reason the vendor was first asked over an hour ago and the reserve stays held until a definite vendor answer. The case itself moves no money: it failed, returned and settled nothing. `reason` says why:
   - `vendor_unanswered`: the vendor gave no definite answer to the replay. A fill may exist.

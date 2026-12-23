@@ -148,6 +148,13 @@ export interface FundingPort {
   createLoad(input: { customerId: string; method: FundingMethod; amount: Money; paymentMethodId?: string; hosted?: HostedLoadInput; metadata?: Readonly<Record<string, string>> }, idempotencyKey: string): Promise<Load>;
   getLoad(loadId: string): Promise<Load>;
   /**
+   * The load made for this customer under this key, as `getLoad` reads it now, or `undefined` when the vendor answers that there is none
+   * (T-2024). It is the lookup `createLoad` makes before it charges, and it never makes a load. Anything but a full answer (an outage, a page of
+   * a list that did not come, an answer that cannot be read) is thrown, never `undefined`: the caller ends a load on `undefined`. Optional: an
+   * implementation whose vendor cannot be asked by key leaves it out.
+   */
+  findLoad?(customerId: string, idempotencyKey: string): Promise<Load | undefined>;
+  /**
    * Returns up to the load's remaining amount to its source. Same key → the same refund, across a lost answer and a new instance.
    *
    * A load the vendor reads `failed` (declined, cancelled, or returned: it succeeded and the bank or card network sent it back;

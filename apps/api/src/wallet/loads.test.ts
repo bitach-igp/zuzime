@@ -2008,7 +2008,7 @@ describe('the export surface of wallet/loads (T-0764)', () => {
     const mod = await import('./loads.ts');
     expect(Object.keys(mod).sort()).toEqual([
       'ACH_FLAG', 'EXPIRY_GRACE_MS', 'FUNDING_PROVIDER', 'HELD_RECHECK_MS', 'HOLD_JOURNAL_KIND', 'INSTITUTION_DEPOSIT_JOURNAL_KIND', 'LATE_PAYMENT_WATCH_MS', 'LOAD_JOURNAL_KIND', 'LOAD_METHODS',
-      'LoadService', 'PURSE_CURRENCIES', 'RELEASE_JOURNAL_KIND', 'WALLET_FLAG', 'applyVendorState', 'creditAttemptState', 'creditKey', 'fundingAccountKey',
+      'LoadService', 'NO_CHARGE_FOUND', 'PURSE_CURRENCIES', 'RELEASE_JOURNAL_KIND', 'SEND_SETTLED_MS', 'UNANSWERED_CASE_AFTER_MS', 'WALLET_FLAG', 'applyVendorState', 'creditAttemptState', 'creditKey', 'fundingAccountKey',
       'holdKey', 'loadState', 'recordCreditBegan', 'recordCreditOutcome', 'releaseKey', 'runLoad', 'settleKey',
     ]);
   });

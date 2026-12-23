@@ -25,6 +25,10 @@
 // submitted load carries a settle or a hold, never both; a failure reverses whatever stands before it is recorded; and a load with a reversed
 // journal can only fail. A run that stops in between leaves a journal the next call finishes or a reversal the next failure completes.
 //
+// A load whose request got no answer (T-2024) stays `submitted` with no vendor reference. Every request to the vendor is noted first, under the lock of
+// the load's row (`noteSend`), and the sweep looks the load up by its key (`findUnlinked`): found, it is linked and goes on; not there, and the last
+// request long enough ago, it fails under the same lock. So a request and that decision never cross, and an ended load is never sent.
+//
 // `runLoad` is the deterministic workflow body, pure over `LoadActivities`, so the scheduler (ADR-002) runs
 // it and tests drive it without a vendor; `LoadService` is both the activities and the HTTP-facing entry. The vendor's
 // client secret leaves in the response and is never stored or logged. A hosted load (T-1430) carries the payer's consent from the body and
@@ -37,6 +41,7 @@ import type { Database, SqlClient } from '../db.ts';
 import type { RateService } from '../fx/rates.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostedJournal, PostgresLedger } from '../ledger/post.ts';
+import { openCase } from '../ops/cases.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import type { Transfer, TransferConversion, TransferService } from '../transfers/service.ts';
@@ -47,12 +52,12 @@ import { anyClosed, MEMBER_CLOSED } from './member-closed.ts';
 import { ClosedRaceLost, closedGuard, closedKey, closedRefundKey, countedRefund, failGuard, isClosedLoad, MemberClosedError, openClosedLateReturnCase, openClosedReturnedCase, refuseClosed, returnGuard, type ClosedVendor } from './load-closed.ts';
 import type { HostedPayer } from './load-payer.ts';
 import { contactRef, ensureFundingAccount, fundingAccountKey, type FundingDetails } from './load-accounts.ts';
-import { livePaymentIds, openPaidAfterExpiryCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
+import { livePaymentIds, openPaidAfterExpiryCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
 import { credited, conversionMetadata, eventIdOf, institutionMetadata, journalKind, loadState, mapFundingError } from './load-model.ts';
 import { destination, legs, parse, price } from './load-pricing.ts';
 import {
-  ACH_FLAG, applyVendorState, FUNDING_PROVIDER, HELD_RECHECK_MS, HOLD_JOURNAL_KIND, INSTITUTION_DEPOSIT_JOURNAL_KIND, LOAD_JOURNAL_KIND, LOAD_METHODS, PURSE_CURRENCIES, RELEASE_JOURNAL_KIND, runLoad, WALLET_FLAG,
+  ACH_FLAG, applyVendorState, FUNDING_PROVIDER, HELD_RECHECK_MS, HOLD_JOURNAL_KIND, INSTITUTION_DEPOSIT_JOURNAL_KIND, LOAD_JOURNAL_KIND, LOAD_METHODS, LoadMoved, PURSE_CURRENCIES, RELEASE_JOURNAL_KIND, runLoad, WALLET_FLAG,
   type LoadActivities, type LoadInput, type LoadRun, type LoadState, type LoadView,
 } from './load-workflow.ts';
 
@@ -73,12 +78,20 @@ export type { FundingDetails };
 export const EXPIRY_GRACE_MS = 30 * 60_000;
 /** How long after its expiry the sweep keeps re-reading an expired load, for a payment that came late (T-1460). */
 export const LATE_PAYMENT_WATCH_MS = 7 * 24 * 3_600_000;
+/** The failure code of a load whose request got no answer and that the vendor says was never made (T-2024). */
+export const NO_CHARGE_FOUND = 'NO_CHARGE_FOUND';
+/** "The vendor has no such load" ends a load only when the vendor was last asked for it at least this long before the look (T-2024): a request still on its way may charge. */
+export const SEND_SETTLED_MS = 30 * 60_000;
+/** A load still `submitted` this long after it was made, that nobody can look up, is a case for finance (T-2024). */
+export const UNANSWERED_CASE_AFTER_MS = 24 * 3_600_000;
+/** Loads failed on the vendor showing no payment: a payment that comes after all opens a case and posts nothing. */
+const ENDED_UNPAID: ReadonlySet<string | null | undefined> = new Set([PAGE_EXPIRED, NO_CHARGE_FOUND]);
 /** The vendor statuses that mean a payer paid, or is paying, a page we expired. */
 const PAID_STATUSES = new Set<string>(['succeeded', 'on_hold', 'processing']);
 
-/** Thrown inside `expireLapsed`'s guard when a settle, hold or `:closed` journal exists or the row moved: the load is not expired (T-1460). */
+/** Thrown inside `failUnpaid`'s guard when a settle, hold or `:closed` journal exists, the row moved or the caller's own check fails: the load is not failed (T-1460). */
 class ExpiryRaceLost extends Error {}
-/** Thrown by the settle and hold journals' load-row guard when the sweep expired the load first (T-1460). */
+/** Thrown by the settle and hold journals' load-row guard when the sweep failed the load as unpaid first (T-1460, T-2024). */
 class LoadExpired extends Error {}
 
 /** Thrown by the settle and hold journals' guard when the other of the two is posted: that one is finished instead (T-1996). */
@@ -120,7 +133,7 @@ const lockedLoad = async (tx: SqlClient, load: Transfer): Promise<{ state: strin
  */
 const submittedGuard = (load: Transfer, step: 'settle' | 'hold') => async (tx: SqlClient): Promise<void> => {
   const row = await lockedLoad(tx, load);
-  if (row?.state === 'failed' && row.failure_code === PAGE_EXPIRED) throw new LoadExpired();
+  if (row?.state === 'failed' && ENDED_UNPAID.has(row.failure_code)) throw new LoadExpired();
   if (row?.state !== 'submitted') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot ${step} a load that is ${row?.state ?? 'missing'}`);
   const posted = await loadJournals(tx, load);
   refuseReversed(posted);
@@ -158,6 +171,8 @@ const both = (a: ((tx: SqlClient) => Promise<void>) | undefined, b: (tx: SqlClie
 const FAMILY_MARKER = 'load_method_family';
 /** The enrolment a hosted load was admitted through, pinned to its transfer (T-1450). Write-once; holds our enrolment uuid, never a vendor id. */
 const ENROLMENT_MARKER = 'load_hosted_enrolment';
+/** One row for each request to the vendor for a load (T-2024), written before it: the value is the provider asked, `created_at` the database's clock then. */
+const SENT_MARKER = 'load_sent';
 const KEY_REUSED = () => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another load');
 /** card, Apple Pay and Google Pay are one family, ACH and RTP another, and hosted (the payer picks on the vendor's page) its own. */
 const methodFamily = (m: LoadInput['method']): 'card' | 'bank' | 'hosted' => {
@@ -311,12 +326,36 @@ export class LoadService implements LoadActivities {
   }
 
   submit(transfer: Transfer, now: Date): Promise<Transfer> {
-    return this.d.transfers.apply(transfer.id, 'submit', now);
+    // The first request is noted with the state, so every `submitted` load says which provider it is for.
+    return this.d.transfers.apply(transfer.id, 'submit', now, { guard: (tx, t) => this.recordSend(tx, t) });
+  }
+
+  /** Notes a request to the vendor, in a transaction that holds the load's row. Refused when another provider was asked before, or has the load: it may have charged. */
+  private async recordSend(tx: SqlClient, t: Transfer): Promise<void> {
+    const r = await tx.query(
+      `insert into ops.workflow_marker (kind, subject_id, seq, value, created_at)
+         select $1::text, $2::uuid, coalesce(max(seq) + 1, 0), $3::text, clock_timestamp() from ops.workflow_marker where kind = $1::text and subject_id = $2::uuid
+         having coalesce(bool_and(value = $3::text), true) and not exists (select 1 from ops.external_ref where entity_type = 'transfer' and entity_id = $2::uuid and provider <> $3::text)`,
+      [SENT_MARKER, t.id, this.d.provider]);
+    if (r.rowCount === 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This load is with another funding provider');
+  }
+
+  /** Right before the vendor is asked for a load: the request is noted and committed, and a load that is no longer `submitted` is not asked for (`LoadMoved`). */
+  private async noteSend(workflowId: string): Promise<void> {
+    const t = await this.d.transfers.byKey(workflowId);
+    if (!t) throw new Error('A load is asked for only after its transfer exists');
+    await this.d.db.transaction(async (tx) => {
+      await lockedLoad(tx, t);
+      const current = (await this.d.transfers.get(t.id, tx))!;
+      if (current.state !== 'submitted') throw new LoadMoved(current);
+      await this.recordSend(tx, current);
+    });
   }
 
   async pull(input: LoadInput, workflowId: string): Promise<VendorLoad> {
     // A hosted load is paid by the payer's contact at the vendor (`c:<id>`), not by our party id; every other method keeps the party id.
-    const customerId = input.method === 'hosted' ? await this.hostedCustomer(input, workflowId) : input.payerPartyId;
+    const customerId = input.method === 'hosted' ? await this.hostedCustomer(input.payerPartyId, workflowId) : input.payerPartyId;
+    await this.noteSend(workflowId);
     try {
       return await this.d.port.createLoad({ customerId, method: input.method, amount: input.amount, ...(input.paymentMethodId ? { paymentMethodId: input.paymentMethodId } : {}), ...(input.method === 'hosted' && input.hosted ? { hosted: input.hosted } : {}) }, workflowId);
     } catch (e) {
@@ -326,9 +365,9 @@ export class LoadService implements LoadActivities {
   }
 
   /** The payer's id at the vendor: the pinned enrolment's owner ref with a per-diem payer source (no status, count or KYB check), else the payer's contact. */
-  private async hostedCustomer(input: LoadInput, workflowId: string): Promise<string> {
+  private async hostedCustomer(payerPartyId: string, workflowId: string): Promise<string> {
     const payer = this.d.hostedPayer;
-    if (!payer) return this.contactRef(input.payerPartyId);
+    if (!payer) return this.contactRef(payerPartyId);
     const t = await this.d.transfers.byKey(workflowId);
     const enrolment = t ? await getMarker(this.d.db, ENROLMENT_MARKER, t.id) : undefined;
     const owner = enrolment ? await payer.ownerRef(enrolment) : undefined;
@@ -643,8 +682,8 @@ export class LoadService implements LoadActivities {
       await openClosedLateReturnCase(this.d.db, transfer, await this.d.transfers.byKey(closedRefundKey(transfer.id)), load.failureCode ?? 'VENDOR_FAILED', now);
       return transfer;
     }
-    // A payment after the sweep expired the page (T-1460): one case for people, nothing posted.
-    if (transfer.state === 'failed' && transfer.failureCode === PAGE_EXPIRED) {
+    // A payment after the sweep failed the load as unpaid (T-1460, T-2024): one case for people, nothing posted.
+    if (transfer.state === 'failed' && ENDED_UNPAID.has(transfer.failureCode)) {
       await this.followExpired(transfer, load, now);
       return transfer;
     }
@@ -677,14 +716,20 @@ export class LoadService implements LoadActivities {
     if (t.state !== 'submitted' || this.d.credit !== undefined || vendor.status !== 'requires_action' || page?.type !== 'payment_page' || !page.expiresAt) return undefined;
     const expiresAt = Date.parse(page.expiresAt);
     if (Number.isNaN(expiresAt) || now.getTime() < expiresAt + EXPIRY_GRACE_MS) return undefined;
+    return this.failUnpaid(t, PAGE_EXPIRED, 'payment page expired', now);
+  }
+
+  /** Fails a `submitted` load with no journal, under its row lock; `undefined` when it moved, has one, or `still` (the caller's own check there) says no. */
+  private async failUnpaid(t: Transfer, failureCode: string, reason: string, now: Date, still?: (tx: SqlClient) => Promise<boolean>): Promise<Transfer | undefined> {
     const keys = [settleKey(t.idempotencyKey), holdKey(t.idempotencyKey), closedKey(t.idempotencyKey)];
     try {
       return await this.d.transfers.apply(t.id, 'fail', now, {
-        failureCode: PAGE_EXPIRED,
-        reason: 'payment page expired',
+        failureCode,
+        reason,
         guard: async (tx, current) => {
           if (current.state !== 'submitted') throw new ExpiryRaceLost();
           if ((await tx.query('select 1 from ledger.journal where idempotency_key = any($1::text[])', [keys])).rows[0]) throw new ExpiryRaceLost();
+          if (still && !(await still(tx))) throw new ExpiryRaceLost();
         },
       });
     } catch (e) {
@@ -693,17 +738,78 @@ export class LoadService implements LoadActivities {
     }
   }
 
-  /** The sweep's watch of an expired load (and the event path): a read that shows a payment opens the case. Never moves the transfer. */
+  /** The sweep's watch of a load failed as unpaid (and the event path): a read that shows a payment opens the case. Never moves the transfer. */
   async followExpired(t: Transfer, vendor: VendorLoad, now: Date): Promise<void> {
-    if (t.state !== 'failed' || t.failureCode !== PAGE_EXPIRED || !PAID_STATUSES.has(vendor.status)) return;
-    await openPaidAfterExpiryCase(this.d.db, t, vendor.loadId, vendor.status, now, livePaymentIds(vendor));
+    if (t.state !== 'failed' || !ENDED_UNPAID.has(t.failureCode) || !PAID_STATUSES.has(vendor.status)) return;
+    await this.openLateCase(t, vendor.loadId, vendor.status, livePaymentIds(vendor), now);
   }
 
-  /** A settle or hold found the load expired: the case, no journal, and the transfer as it now is. */
+  /** The case of a late payment: `load_paid_after_expiry` for a page that lapsed, `load_paid_after_failure` for a load that was not found (T-2024). */
+  private async openLateCase(t: Transfer, loadId: string | undefined, status: string, ids: readonly string[], now: Date): Promise<void> {
+    if (t.failureCode !== NO_CHARGE_FOUND) return openPaidAfterExpiryCase(this.d.db, t, loadId, status, now, ids);
+    // A vendor that lists no payments has one per load: the load's own id names it for finance.
+    return openPaidAfterFailureCase(this.d.db, t, loadId, status, ids.length || !loadId ? ids : [loadId], now);
+  }
+
+  /** A settle or hold found the load failed as unpaid: the case, no journal, and the transfer as it now is. */
   private async lateAfterExpiry(transfer: Transfer, vendor: { loadId?: string | undefined; status: string; ids?: readonly string[] }, now: Date): Promise<Transfer> {
     const current = (await this.d.transfers.get(transfer.id)) ?? transfer;
-    await openPaidAfterExpiryCase(this.d.db, current, vendor.loadId, vendor.status, now, vendor.ids ?? []);
+    await this.openLateCase(current, vendor.loadId, vendor.status, vendor.ids ?? [], now);
     return current;
+  }
+
+  // ---- a request with no answer (T-2024) ----
+
+  /**
+   * A load with no vendor reference, looked up by its key; the vendor is never asked to make one. `load` is what the vendor has, linked now, for the
+   * caller to go on with. With none, a `submitted` load fails `NO_CHARGE_FOUND` when the last request for it was `SEND_SETTLED_MS` before this look, on
+   * the database's clock for both. That is decided under the row lock `noteSend` takes: a request noted since, or a link, leaves the load as it is.
+   * A load nobody can look up (the provider has no `findLoad`, the read keeps failing, our records name another provider or none) stays as it is, and
+   * after `UNANSWERED_CASE_AFTER_MS` one case opens for finance. `asked` is called when the vendor is.
+   */
+  async findUnlinked(t: Transfer, now: Date, asked: () => void = () => undefined): Promise<{ after: Transfer; load?: VendorLoad }> {
+    if (t.state !== 'submitted' && t.state !== 'failed') return { after: t };
+    const { port, provider } = this.d;
+    // The clock is read before the vendor is: what it answers is true of this moment at the earliest.
+    const look = (await this.d.db.query<{ at: Date | string; sent: number; elsewhere: boolean }>(
+      `select clock_timestamp() as at, count(*) filter (where sent)::int as sent, coalesce(bool_or(provider <> $3), false) as elsewhere
+         from (select value as provider, true as sent from ops.workflow_marker where kind = $1 and subject_id = $2
+               union all select provider, false from ops.external_ref where entity_type = 'transfer' and entity_id = $2) x`, [SENT_MARKER, t.id, provider])).rows[0]!;
+    if (!port.findLoad || look.elsewhere) return this.unanswered(t, now);
+    let load: VendorLoad | undefined;
+    try {
+      const customerId = (await getMarker(this.d.db, FAMILY_MARKER, t.id)) === 'hosted' ? await this.hostedCustomer(t.fromPartyId!, t.idempotencyKey) : t.fromPartyId!;
+      asked();
+      load = await port.findLoad(customerId, t.idempotencyKey);
+      if (load && (load.amount.minor !== t.amount.minor || load.amount.currency !== t.amount.currency)) throw new DomainError('VALIDATION_FAILED', 'The vendor load differs from the transfer');
+    } catch (e) {
+      await this.unanswered(t, now);
+      throw e;
+    }
+    if (load) {
+      await this.link(t, load);
+      if ((await this.byVendorLoad(load.loadId))?.id !== t.id) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The vendor load is linked to another transfer');
+      return { after: t, load };
+    }
+    if (t.state === 'failed') return { after: t };
+    if (look.sent === 0) return this.unanswered(t, now);
+    const failed = await this.failUnpaid(t, NO_CHARGE_FOUND, 'the provider has no such load', now, async (tx) =>
+      Boolean((await tx.query(
+        `select 1 from ops.workflow_marker where kind = $1 and subject_id = $2 having bool_and(value = $3) and max(created_at) <= $4::timestamptz - make_interval(secs => $5)
+           and not exists (select 1 from ops.external_ref where entity_type = 'transfer' and entity_id = $2)`,
+        [SENT_MARKER, t.id, provider, look.at, SEND_SETTLED_MS / 1000])).rows[0]));
+    return { after: failed ?? t };
+  }
+
+  /** The one case of a `submitted` load that cannot be looked up, once it is `UNANSWERED_CASE_AFTER_MS` old. It moves nothing. */
+  private async unanswered(t: Transfer, now: Date): Promise<{ after: Transfer }> {
+    if (t.state === 'submitted' && now.getTime() - Date.parse(t.createdAt) >= UNANSWERED_CASE_AFTER_MS) {
+      await openCase(this.d.db, {
+        kind: 'recon_break', dedupeKey: `load-unanswered:${t.id}`, severity: 'high', now,
+        payload: { provider: this.d.provider, reason: 'load_unanswered', transferId: t.id, idempotencyKey: t.idempotencyKey, state: t.state, amount: toWire(t.amount), payerPartyId: t.fromPartyId, memberPartyId: t.toPartyId, createdAt: t.createdAt },
+      });
+    }
+    return { after: t };
   }
 
   // ---- lookups ----
@@ -782,16 +888,17 @@ export class LoadService implements LoadActivities {
    * HELD_RECHECK_MS ago or more, or its hold is due; `submitted` and `pending` loads are always returned, least recently asked first (never asked
    * first, T-1461; the worker marks each before it reads, so stuck ones rotate), except a `submitted` load refused for a closed
    * member while the vendor holds its money (its suspense journal `{workflowId}:closed` exists, T-1351): that one waits HELD_RECHECK_MS too, on our own records and not on its case.
-   * A load the sweep expired `PAGE_EXPIRED` is returned too, for LATE_PAYMENT_WATCH_MS after it failed and once per HELD_RECHECK_MS (T-1460).
+   * A load the sweep failed as unpaid (`PAGE_EXPIRED`, `NO_CHARGE_FOUND`) is returned too, for LATE_PAYMENT_WATCH_MS after it failed and once per HELD_RECHECK_MS (T-1460).
    */
   async stale(now: Date, olderThanMs: number, limit = 100): Promise<Transfer[]> {
     // This market's loads only: another market's worker asks its own provider about its own (T-0028). An
-    // institution's ACH pull is one too (T-0617); a deposit recorded off a statement (T-0614) never met the vendor.
+    // institution's ACH pull is one too (T-0617), linked or not: `begin` marks its method. A deposit recorded off a statement (T-0614) never met the vendor.
     const r = await this.d.db.query<{ id: string }>(`select t.id from ops.transfer t
         left join ops.load_check lc on lc.transfer_id = t.id
-        where (t.kind = 'load' or (t.kind = 'deposit' and exists (select 1 from ops.external_ref r where r.entity_type = 'transfer' and r.entity_id = t.id and r.provider = $4)))
+        where (t.kind = 'load' or (t.kind = 'deposit' and (exists (select 1 from ops.external_ref r where r.entity_type = 'transfer' and r.entity_id = t.id and r.provider = $4)
+              or exists (select 1 from ops.workflow_marker m where m.kind = '${FAMILY_MARKER}' and m.subject_id = t.id))))
           and (t.state in ('submitted', 'pending_hold', 'pending')
-            or (t.state = 'failed' and t.failure_code = '${PAGE_EXPIRED}' and t.updated_at > $7
+            or (t.state = 'failed' and t.failure_code in ('${PAGE_EXPIRED}', '${NO_CHARGE_FOUND}') and t.updated_at > $7
               and not exists (select 1 from ops.load_check c where c.transfer_id = t.id and c.last_asked_at > $6)))
           and t.updated_at <= $1 and t.market = $3
           and (t.state <> 'pending_hold' or t.hold_releases_at is null or t.hold_releases_at <= $5
