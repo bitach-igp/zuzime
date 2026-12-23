@@ -51,7 +51,7 @@ export function FunderInviteView({ model }: { model: FunderInviteModel }) {
     <Button label={t('funder.invite.send', locale)} onPress={() => void model.send()} disabled={s.busy} testID="funder-invite-send" />
   );
   return (
-    <Screen title={t('funder.invite.title', locale)} subtitle={t('funder.invite.subtitle', locale)} testID="screen-funder-invite" footer={footer}>
+    <Screen writing={s.busy} title={t('funder.invite.title', locale)} subtitle={t('funder.invite.subtitle', locale)} testID="screen-funder-invite" footer={footer}>
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="funder-invite-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="funder-invite-notice" /> : null}
       <TextField label={t('funder.invite.name', locale)} value={s.form.memberName} onChangeText={(memberName) => model.setForm({ memberName })} autoComplete="name" testID="funder-invite-name" {...problem('funder.invite.name.invalid')} />

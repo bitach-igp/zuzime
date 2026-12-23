@@ -37,7 +37,7 @@ export function LinkInviteView({ model }: { model: LinkInviteModel }) {
   const problem = (key: 'funder.invite.name.invalid' | 'funder.invite.phone.invalid' | 'funder.invite.email.invalid') => (s.problems.includes(key) ? { error: t(key, locale) } : {});
   const date = (iso: string) => new Date(iso).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short' });
   return (
-    <Screen title={title} testID="screen-link-invite" footer={<Button label={t('linkInvite.send', locale)} onPress={() => void model.send()} disabled={s.busy} testID="link-invite-send" />}>
+    <Screen writing={s.busy} title={title} testID="screen-link-invite" footer={<Button label={t('linkInvite.send', locale)} onPress={() => void model.send()} disabled={s.busy} testID="link-invite-send" />}>
       <Txt tone="secondary" testID="link-invite-about">
         {t('linkInvite.about', locale)}
       </Txt>

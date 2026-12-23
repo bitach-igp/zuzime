@@ -37,7 +37,7 @@ export function SignInMethodsView({ model }: { model: SignInMethodsModel }) {
   const shown = shownMethods(s);
   const retry = s.mode === 'error' ? { footer: <Button label={t('common.retry', locale)} onPress={() => void model.load()} testID="signin-methods-retry" /> } : {};
   return (
-    <Screen title={t('signInMethods.title', locale)} testID="screen-sign-in-methods" {...retry}>
+    <Screen writing={s.busy} title={t('signInMethods.title', locale)} testID="screen-sign-in-methods" {...retry}>
       {s.notice ? <Banner tone="success" body={words(s.notice, locale)} testID="signin-methods-notice" /> : null}
       {s.error ? <Banner tone="danger" body={words(s.error, locale)} testID="signin-methods-error" /> : null}
       {s.holdUntil && shown.some((m) => offersAdd(s, m)) ? <Banner tone="info" body={t('signInMethods.hold', locale, { until: when(s.holdUntil, locale) })} testID="signin-methods-hold" /> : null}

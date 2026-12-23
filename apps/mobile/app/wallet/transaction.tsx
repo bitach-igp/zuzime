@@ -94,7 +94,7 @@ export function TransactionView({ model, hold, id, accountId }: { model: HomeMod
   const outdated = h.stale || (h.word !== undefined && onHold(tx));
   const when = new Date(tx.at).toLocaleString(intlLocale(locale));
   return (
-    <Screen title={t(p2p ? memberLine(tx) : `tx.kind.${tx.kind}`, locale)} subtitle={fmt(signedAmount(tx), locale)} testID="screen-tx" footer={<Button label={t('tx.help', locale)} variant="tertiary" onPress={() => router.push('/help')} testID="tx-help" />}>
+    <Screen writing={h.busy && h.confirming !== undefined} title={t(p2p ? memberLine(tx) : `tx.kind.${tx.kind}`, locale)} subtitle={fmt(signedAmount(tx), locale)} testID="screen-tx" footer={<Button label={t('tx.help', locale)} variant="tertiary" onPress={() => router.push('/help')} testID="tx-help" />}>
       {outdated ? null : <Badge label={t(`tx.state.${tx.state}`, locale)} />}
       {declined ? <Banner tone="warning" title={t('tx.declined.title', locale)} body={t(declined.key, locale, declined.vars)} testID="tx-declined" /> : null}
       {h.word ? <Banner tone={h.word === 'cancelled' ? 'success' : 'info'} body={t(h.word === 'cancelled' ? 'pay.hold.cancelled' : 'tx.hold.gone', locale)} testID="tx-word" /> : null}

@@ -4,7 +4,7 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { APP_LINK_PATHS, LINK_HOST, systemPathFor } from './deep-links.ts';
-import { memoryRouter, TABS, visibleTabs } from './navigation.ts';
+import { activeTab, backParent, isTabRoot, memoryRouter, TABS, visibleTabs } from './navigation.ts';
 import { ICONS } from './components/icons.generated.ts';
 import type { CapabilityState, ServiceStatus } from './api.ts';
 
@@ -21,6 +21,42 @@ describe('finish (T-1957)', () => {
     expect(r.history).toEqual(['/(tabs)/home']);
     r.back();
     expect(r.current()).toBe('/(tabs)/home');
+  });
+});
+
+// T-1943 (TST-UX-001): which screens have a back button, and where it leads with nothing behind.
+describe('the way back of each kind of route', () => {
+  const HOME = '/(tabs)/home';
+  it.each([
+    ['(tabs)/home', undefined], ['card', undefined], ['club', undefined], ['pay', undefined], ['help', undefined],
+    ['pay/amount', '/pay'], ['pay/confirm', '/pay'], ['card/controls', '/card'], ['club/esim', '/club'], ['club/esim/install', '/club'], ['help/case', '/help'],
+    ['settings', HOME], ['settings/name', HOME], ['settings/assistants/proposal', HOME], ['fund/add-money', HOME], ['wallet/transaction', HOME], ['payout/[id]', HOME],
+    ['connect/[id]', HOME],
+    ['(auth)/kyc', HOME], ['(auth)/sign-in', undefined], ['(auth)/consent', undefined], ['(auth)/profile', undefined], ['(auth)/invite', undefined], ['(auth)/join', undefined], ['(auth)/link', undefined],
+    ['intent', undefined], ['+not-found', undefined], ['', undefined],
+  ])('%s: %s', (route, parent) => {
+    const segments = route ? route.split('/') : [];
+    expect(backParent(segments, true)).toBe(parent);
+    expect(backParent(segments, false)).toBeUndefined();
+  });
+
+  it('only the five first screens are tab roots', () => {
+    expect(TABS.map((t) => isTabRoot(t.key === 'home' ? ['(tabs)', 'home'] : [t.root]))).toEqual([true, true, true, true, true]);
+    for (const route of ['pay/amount', 'card/controls', 'club/esim', 'help/cases', 'wallet', 'settings', '(auth)/kyc']) expect(isTabRoot(route.split('/')), route).toBe(false);
+  });
+
+  it('/settings belongs to no tab, and leads back to Home (T-1945)', () => {
+    expect(activeTab(['settings'])).toBeUndefined();
+    expect(backParent(['settings'], true)).toBe('/(tabs)/home');
+  });
+
+  it('memoryRouter says whether anything is behind', () => {
+    const r = memoryRouter('/pay');
+    expect(r.canGoBack()).toBe(false);
+    r.push('/pay/amount');
+    expect(r.canGoBack()).toBe(true);
+    r.back();
+    expect(r.canGoBack()).toBe(false);
   });
 });
 

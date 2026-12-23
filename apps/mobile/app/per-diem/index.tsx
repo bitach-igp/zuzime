@@ -55,21 +55,21 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
 
   if (s.mode === 'loading') {
     return (
-      <Screen {...head} testID="screen-per-diem">
+      <Screen writing={s.busy || s.funderBusy} {...head} testID="screen-per-diem">
         <Skeleton />
       </Screen>
     );
   }
   if (s.mode === 'off' || s.mode === 'missing') {
     return (
-      <Screen title={title} testID="screen-per-diem-off" footer={<Button label={t('tabs.home', locale)} onPress={model.goHome} testID="per-diem-home" />}>
+      <Screen writing={s.busy || s.funderBusy} title={title} testID="screen-per-diem-off" footer={<Button label={t('tabs.home', locale)} onPress={model.goHome} testID="per-diem-home" />}>
         <EmptyState title={t('perDiem.title', locale)} body={t('perDiem.off', locale)} />
       </Screen>
     );
   }
   if (s.mode === 'unavailable' || s.mode === 'error') {
     return (
-      <Screen {...head} testID="screen-per-diem-unavailable" footer={<Button label={t('common.retry', locale)} onPress={() => void model.retry()} testID="per-diem-retry" />}>
+      <Screen writing={s.busy || s.funderBusy} {...head} testID="screen-per-diem-unavailable" footer={<Button label={t('common.retry', locale)} onPress={() => void model.retry()} testID="per-diem-retry" />}>
         <Banner tone={s.mode === 'error' ? 'danger' : 'warning'} body={t(s.mode === 'error' && s.error ? s.error : 'perDiem.unavailable', locale)} testID="per-diem-unavailable" />
       </Screen>
     );
@@ -84,7 +84,7 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
     ) : undefined;
 
   return (
-    <Screen {...head} testID="screen-per-diem" {...(footer ? { footer } : {})}>
+    <Screen writing={s.busy || s.funderBusy} {...head} testID="screen-per-diem" {...(footer ? { footer } : {})}>
       {s.account ? <BalanceHero label={t('perDiem.balance', locale)} ils={s.account.balance} testID="per-diem-balance" /> : null}
       {funder ? <Txt tone="secondary" testID="per-diem-funder-note">{t('perDiem.funded.note', locale)}</Txt> : null}
       {s.account ? (
