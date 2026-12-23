@@ -1,4 +1,4 @@
-// A QR code drawn with plain views (T-2023): no native module. The encoder is Nayuki's, vendored in src/vendor/qrcodegen.
+// A QR code drawn with plain views (T-2023): no native module. The encoder is Nayuki's, vendored in src/third-party/qrcodegen.
 // The square is black on white in both modes, with a quiet zone of four modules and whole points to a module, so no seam
 // shows between them. The text is never part of the image's name, and is not logged or sent.
 import { useMemo, useState } from 'react';
@@ -6,7 +6,7 @@ import { useWindowDimensions, View } from 'react-native';
 import { useDevice } from '../device.ts';
 import { t, useLocale } from '../i18n.ts';
 import { useTheme } from '../theme.ts';
-import qrcodegen from '../vendor/qrcodegen/qrcodegen.ts';
+import qrcodegen from '../third-party/qrcodegen/qrcodegen.ts';
 import { Button } from './Button.tsx';
 import { Txt } from './Txt.tsx';
 
