@@ -129,7 +129,7 @@ export function ConvertView({ model }: { model: FxModel }) {
     <Screen title={t('fx.title', locale)} subtitle={t('fx.subtitle', locale)} testID="screen-convert" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('fx.stepUp', locale)} testID="fx-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fx-error" /> : null}
-      {s.notice ? <Banner tone={s.result ? 'success' : 'warning'} body={t(s.notice.key, locale, s.notice.vars)} testID="fx-notice" /> : null}
+      {s.notice ? <Banner tone={s.result ? 'success' : 'warning'} body={t(s.notice.key, locale, s.notice.vars)} wholeNumbers testID="fx-notice" /> : null}
       {late.map((w) => (
         <Banner key={w.id} tone="warning" body={t(w.key, locale, w.vars)} testID="fx-landed" />
       ))}

@@ -109,10 +109,10 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
         <Txt variant="headline">{monthText(s.month, locale)}</Txt>
         {/* Side by side where they fit. */}
         <View style={[{ flexDirection: 'row', flexWrap: 'wrap', gap: th.space[2] }, Platform.OS === 'web' ? { direction: isRtl(locale) ? ('rtl' as const) : ('ltr' as const) } : null]}>
-          <View style={{ flexGrow: 1 }}>
+          <View style={{ flexGrow: 1, flexShrink: 1, maxWidth: '100%' }}>
             <Button label={t('perDiem.prevMonth', locale)} variant="secondary" onPress={() => void model.prevMonth()} testID="per-diem-prev" />
           </View>
-          <View style={{ flexGrow: 1 }}>
+          <View style={{ flexGrow: 1, flexShrink: 1, maxWidth: '100%' }}>
             <Button label={t('perDiem.nextMonth', locale)} variant="secondary" onPress={() => void model.nextMonth()} disabled={!s.canNext} testID="per-diem-next" />
           </View>
         </View>

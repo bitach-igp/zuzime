@@ -100,7 +100,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   ) : !s.method ? undefined : needsQuote ? (
     <Button label={t('fund.quote.get', locale)} onPress={() => void model.requote()} loading={s.busy} disabled={!s.amountText.trim()} testID="fund-quote" />
   ) : (
-    <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent)} testID="fund-confirm" />
+    <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent)} wholeNumbers testID="fund-confirm" />
   );
 
   return (
@@ -109,7 +109,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fund-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice.key, locale, s.notice.vars)} testID="fund-notice" /> : null}
 
-      {s.held && !s.receipt && (s.held.restored || s.held.unknown || !s.pending) ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} testID="fund-continuing" /> : null}
+      {s.held && !s.receipt && (s.held.restored || s.held.unknown || !s.pending) ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} wholeNumbers testID="fund-continuing" /> : null}
 
       {s.pending?.expired ? (
         <Card testID="fund-hosted-pending">

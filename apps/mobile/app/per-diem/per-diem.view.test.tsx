@@ -39,8 +39,8 @@ function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; 
       calls.push(`report:${month}`);
       if (opts.reportErr) throw opts.reportErr;
       const r = report(opts.currency ?? 'USD', opts.memo, opts.leg);
-      if (opts.kind) r.rows[0]!.kind = opts.kind;
-      return { ...r, month };
+      const rows = r.rows.map((x, i) => (i === 0 && opts.kind ? { ...x, kind: opts.kind } : x));
+      return { ...r, rows, month };
     },
     async funded() {
       return { items: opts.funder ? [{ enrolmentId: 'e1', institutionName: 'Yeshiva', ...(opts.funder.memberName ? { memberName: opts.funder.memberName } : {}) }] : [] };
@@ -308,6 +308,15 @@ describe('PerDiemView rows as the activity rows (T-1953, TST-UX-001)', () => {
     expect(row).toContain(whenText('2026-12-08T09:00:00Z', NOW, 'en'));
     expect(row).toContain(COPY.en['wallet.day.yesterday']);
     expect(row).not.toContain('Dec');
+  });
+
+  it('lets each month button shrink and wrap its words where large text makes it wider than the card', async () => {
+    mount('en');
+    await settle();
+    for (const id of ['per-diem-prev', 'per-diem-next']) {
+      const wrapper = getComputedStyle(screen.getByTestId(id).parentElement!);
+      expect([wrapper.flexShrink, wrapper.maxWidth]).toEqual(['1', '100%']);
+    }
   });
 
   it('keeps the sign in front of the number in Hebrew', async () => {
