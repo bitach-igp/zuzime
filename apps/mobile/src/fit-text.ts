@@ -2,8 +2,11 @@
 // characters, because React Native's own shrinking is not used here (rtl.test.tsx refuses it) and nothing is measured.
 import { MAX_FONT_SCALE } from './components/Txt.tsx';
 
-/** Advance widths as a share of the font size. */
-const WIDE = 0.62; // a digit, a symbol and anything else that is not listed below
+// Advance widths as a share of the font size, with a margin over the widest bold glyph measured in Inter and Rubik (the
+// families the theme names) and Roboto, Noto Sans Hebrew and Heebo (fallbacks), digits tabular: a digit or `$` 0.668
+// (Rubik), the shekel sign 0.971 (Rubik Hebrew), a comma or a point 0.292 (Noto Sans, Roboto).
+const WIDE = 0.67; // a digit, a symbol and anything else that is not listed below
+const SHEKEL = 0.98;
 const NARROW = 0.32; // a comma or a point
 /** Direction marks and isolates a right-to-left amount carries; they draw nothing. */
 const INVISIBLE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
@@ -22,7 +25,7 @@ export interface FitFontSize {
 
 /** The largest size up to `base`, before the phone's text size is applied, at which `text` fits `width` on one line. */
 export function fitFontSize({ text, base, width, fontScale, min }: FitFontSize): number {
-  const units = [...text.replace(INVISIBLE, '')].reduce((sum, ch) => sum + (ch === ',' || ch === '.' ? NARROW : WIDE), 0);
+  const units = [...text.replace(INVISIBLE, '')].reduce((sum, ch) => sum + (ch === '₪' ? SHEKEL : ch === ',' || ch === '.' ? NARROW : WIDE), 0);
   if (units === 0 || width <= 0) return base;
   const fits = Math.floor(width / (units * Math.min(fontScale, MAX_FONT_SCALE)));
   return Math.min(base, Math.max(min, fits));

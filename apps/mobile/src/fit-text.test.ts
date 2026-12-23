@@ -4,9 +4,15 @@
 import { describe, expect, it } from 'vitest';
 import { fitFontSize } from './fit-text.ts';
 
-/** The estimate of the card, in units of the font size: 0.62 for a digit or a symbol, 0.32 for a comma or a point. */
-const units = (text: string) => [...text].reduce((sum, ch) => sum + (ch === ',' || ch === '.' ? 0.32 : 0.62), 0);
-const HERO = { text: '₪1,240.50', base: 44, min: 22 };
+/** The estimate, in units of the font size: 0.98 for a shekel sign, 0.32 for a comma or a point, 0.67 for the rest. */
+const units = (text: string) => [...text].reduce((sum, ch) => sum + (ch === '₪' ? 0.98 : ch === ',' || ch === '.' ? 0.32 : 0.67), 0);
+/**
+ * The widest bold glyphs measured in the fonts the app can draw with (Inter and Rubik, the two families the theme names,
+ * and Roboto, Noto Sans Hebrew and Heebo as fallbacks), with tabular digits: Rubik has the widest digit, `$` and `₪`.
+ */
+const widest = (text: string) =>
+  [...text.replace(/[\u200e\u200f]/g, '')].reduce((sum, ch) => sum + (ch === '₪' ? 0.971 : ch === ',' || ch === '.' ? 0.292 : /[ \u00a0]/.test(ch) ? 0.27 : 0.668), 0);
+const HERO = { text: '₪1,240.50', base: 44, min: 16 };
 const ENTRY = { text: '$50.00', base: 68, min: 28 };
 
 describe('TST-UX-001 fitFontSize', () => {
@@ -27,8 +33,26 @@ describe('TST-UX-001 fitFontSize', () => {
 
   it('counts a comma and a point as narrower than a digit', () => {
     const at = (text: string) => fitFontSize({ text, base: 100, min: 1, width: 100, fontScale: 1 });
-    expect(at('1111')).toBe(40);
-    expect(at('1,.1')).toBe(53);
+    expect(at('1111')).toBe(37);
+    expect(at('1,.1')).toBe(50);
+  });
+
+  it('takes a shekel sign as wider than a digit', () => {
+    const at = (text: string) => fitFontSize({ text, base: 100, min: 1, width: 100, fontScale: 1 });
+    expect(at('₪111')).toBe(33);
+    expect(at('$111')).toBe(37);
+  });
+
+  it('keeps a shekel amount of any length up to a thousand million on one line at 320 points and 200%, in the widest glyphs', () => {
+    for (let digits = 1; digits <= 9; digits++) {
+      const whole = BigInt('987654321'.slice(0, digits)).toLocaleString('en-US');
+      for (const text of [`₪${whole}.88`, `-₪${whole}.88`, `\u200f${whole}.88\u00a0\u200f₪`]) {
+        for (const width of [236, 280]) {
+          const size = fitFontSize({ text, base: 68, min: 10, width, fontScale: 2 });
+          expect(size * 2 * widest(text), `${text} in ${width}`).toBeLessThanOrEqual(width);
+        }
+      }
+    }
   });
 
   it('stops at min for an amount too long to fit, and never goes above base', () => {

@@ -4,10 +4,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mobileTheme } from '@zuz/tokens';
+import { Platform } from 'react-native';
 import { LocaleProvider, type Locale } from '../i18n.ts';
 import { ThemeOverrideProvider, type ThemeMode } from '../theme.ts';
 import { Badge, type BadgeTone } from './Badge.tsx';
@@ -126,6 +127,11 @@ describe('TST-UX-001 Button', () => {
     expect(onPress).not.toHaveBeenCalled();
   });
 
+  it('may shrink, so that two in one row share it and wrap their labels', () => {
+    show(<Button label="Go" onPress={nothing} testID="b" />);
+    expect(css(screen.getByTestId('b')).flexShrink).toBe('1');
+  });
+
   it('an enabled one is pressed once, under its own name and hint', () => {
     const onPress = vi.fn();
     show(<Button label="Go" accessibilityLabel="Go now" onPress={onPress} testID="b" />);
@@ -167,6 +173,23 @@ describe('TST-UX-001 TextField', () => {
     fireEvent.blur(input);
     expect(border()).toEqual(['1.5px', rgb(th.color.border.strong)]);
     expect(onBlur).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(MODES)('with an error, adds a ring in the focus colour while focused and drops it after (%s)', (mode) => {
+    show(<TextField label="Note" value="" error="Too long" testID="f" />, mode);
+    const th = mobileTheme[mode];
+    const input = screen.getByTestId('f');
+    const look = () => [css(input).borderTopWidth, css(input).borderTopColor, css(input).outlineWidth, css(input).paddingLeft];
+    const ring = () => [css(input).outlineStyle, css(input).outlineWidth, css(input).outlineColor, css(input).outlineOffset];
+    const resting = look();
+    expect(ring()[1]).toBe('0px');
+    fireEvent.focus(input);
+    expect(look()).not.toEqual(resting);
+    expect(ring()).toEqual(['solid', `${th.borderWidth.focus}px`, rgb(th.color.border.focus), `${th.borderWidth.focusOffset}px`]);
+    // A ring outside the box moves nothing inside it.
+    expect([look()[0], look()[1], look()[3]]).toEqual([resting[0], resting[1], resting[3]]);
+    fireEvent.blur(input);
+    expect(look()).toEqual(resting);
   });
 
   it('keeps the danger border with an error, focused or not, and announces the text below', () => {
@@ -231,6 +254,79 @@ describe('TST-UX-001 SegmentedControl', () => {
     const label = css(screen.getByText('Shekels'));
     expect([label.fontSize, label.fontWeight, label.color]).toEqual(['14px', '600', rgb(th.color.text.primary)]);
     expect(css(screen.getByText('Dollars')).color).toBe(rgb(th.color.segment.text));
+  });
+
+  function Three({ start }: { start: string }) {
+    const [value, setValue] = useState(start);
+    const options = ['a', 'b', 'c'].map((v) => ({ value: v, label: v.toUpperCase(), testID: v }));
+    return <SegmentedControl label="Letter" options={options} value={value} onChange={setValue} />;
+  }
+  const radios = () => screen.getAllByRole('radio');
+  const stops = () => radios().map((r) => r.getAttribute('tabindex'));
+  const checked = () => radios().map((r) => r.getAttribute('aria-checked') === 'true');
+  const key = (name: string) => {
+    const at = document.activeElement!;
+    // False when the handler has called preventDefault, so the page does not scroll as well.
+    const passed = fireEvent.keyDown(at, { key: name });
+    fireEvent.keyUp(at, { key: name });
+    return passed;
+  };
+
+  it('is one tab stop, on the chosen option, or on the first when none is', () => {
+    show(<Three start="b" />);
+    expect(stops()).toEqual(['-1', '0', '-1']);
+    cleanup();
+    show(<Three start="z" />);
+    expect(stops()).toEqual(['0', '-1', '-1']);
+  });
+
+  it('selects with Space and with Enter, once each', () => {
+    const onChange = vi.fn();
+    show(<SegmentedControl label="Currency" options={OPTIONS} value="USD" onChange={onChange} />);
+    screen.getByTestId('ils').focus();
+    expect(key(' ')).toBe(false);
+    expect(onChange.mock.calls).toEqual([['ILS']]);
+    key('Enter');
+    expect(onChange.mock.calls).toEqual([['ILS'], ['ILS']]);
+  });
+
+  it('moves and selects with the arrow keys, round the ends', () => {
+    show(<Three start="a" />);
+    screen.getByTestId('a').focus();
+    for (const [name, at] of [['ArrowRight', 1], ['ArrowDown', 2], ['ArrowRight', 0], ['ArrowLeft', 2], ['ArrowUp', 1]] as const) {
+      expect(key(name), name).toBe(false);
+      expect(document.activeElement, name).toBe(radios()[at]);
+      expect(checked(), name).toEqual([0, 1, 2].map((i) => i === at));
+      expect(stops()[at]).toBe('0');
+    }
+    expect(key('Tab')).toBe(true);
+  });
+
+  it('turns left and right round in Hebrew, where the row runs the other way', () => {
+    show(<Three start="a" />, 'light', 'he');
+    screen.getByTestId('a').focus();
+    key('ArrowLeft');
+    expect(checked()).toEqual([false, true, false]);
+    key('ArrowRight');
+    expect(checked()).toEqual([true, false, false]);
+    key('ArrowDown');
+    expect(checked()).toEqual([false, true, false]);
+  });
+
+  describe.each(['ios', 'android'] as const)('on %s', (os) => {
+    const web = Platform.OS;
+    beforeEach(() => {
+      Platform.OS = os;
+    });
+    afterEach(() => {
+      Platform.OS = web;
+    });
+
+    it('reads the group’s name with each option, since the phone does not read it from the group', () => {
+      show(<SegmentedControl label="Currency" options={OPTIONS} value="USD" onChange={nothing} />);
+      expect(radios().map((r) => r.getAttribute('aria-label'))).toEqual(['Currency, Dollars', 'Currency, Shekels, ILS']);
+      expect(screen.getByRole('radiogroup').getAttribute('aria-label')).toBeNull();
+    });
   });
 
   it('keeps the options in reading order and runs right to left in Hebrew', () => {

@@ -47,9 +47,12 @@ export function TextField({ label, helper, error, testID, onFocus, onBlur, ...in
           backgroundColor: th.color.bg.surface,
           borderColor,
           borderWidth,
-          // The border above is the focus mark; on the web the browser's own ring would cover its colour.
+          // The border above is the focus mark; on the web the browser's own ring would cover its colour. With an error
+          // the border stays in the danger colour, so focus is a ring outside it, which moves nothing.
           outlineStyle: 'solid',
-          outlineWidth: 0,
+          outlineWidth: error && focused ? th.borderWidth.focus : 0,
+          outlineColor: th.color.border.focus,
+          outlineOffset: th.borderWidth.focusOffset,
           // A thicker border takes its extra points from the padding, so the text does not move on focus.
           padding: th.space[4] - (borderWidth - REST_BORDER),
           color: th.color.text.primary,
