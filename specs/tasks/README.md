@@ -1335,6 +1335,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1961](T-1961.md) | PAY | A split is made whole or not at all, once per key (after T-0507; reviewer-money) | REQ-PAY-004, REQ-PAY-005 | phase 1 · CODED 2026-12-23 (#1371); the review is owed. Was: READY 2026-12-23 (build-ready). |
 | [T-1973](T-1973.md) | CRD | A funder reads the controls of a card they pay for (before T-1955; reviewer-money) | REQ-CRD-005 | phase 1 · CODED 2026-12-23 (#1435); the review is owed. |
 | [T-1974](T-1974.md) | APP | "Check and stop" on the web does not say plainly that nothing was sent: another tab may have been there (after T-1937; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | later · CODED 2026-12-23 (#1441); the review is owed. |
+| [T-1975](T-1975.md) | APP | A link opened before sign-in is where the member lands (after T-1949; reviewer-money) | REQ-BIL-003, REQ-AUTH-001 | phase 1 · CODED 2026-12-23 (#1450); the review is owed. |
 | [T-1997](T-1997.md) | PO | A payout ends once, and its reserve ends with it (reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-LED-001 | fix · BUILT 2026-12-23 (#1405). |
 | [T-1998](T-1998.md) | LED | A ledger correction and its transfer take turns (after T-1808, T-1899, T-1996, T-1997; reviewer-money) | REQ-LED-001, REQ-ADM-002 | fix · BUILT 2026-12-23 (#1422). |
 | [T-2000](T-2000.md) | PO | A payout takes money only while the purse or the institution account holds it (after T-1997, T-1853; reviewer-money) | REQ-PO-001, REQ-LED-001 | fix · BUILT 2026-12-23 (#1419). |
@@ -1359,4 +1360,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1972](T-1972.md) | UX | eSIM usage and credit wording, Hebrew units and two card paths: what is shown, and where Back leads (after T-1950; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-CRD-001, REQ-CRD-005, REQ-UX-001 | phase 1 · CODED 2026-12-23 (#1443); the review is owed. |
 | [T-2013](T-2013.md) | LED | A refund of a load and a ledger correction of that load take turns (after T-1998, T-2011; reviewer-money) | REQ-LED-001, REQ-WAL-005, REQ-ADM-002 | phase 1 · BUILT 2026-12-23 (#1447). |
 | [T-2022](T-2022.md) | OPS | The worker's app seals, opens and indexes personal data under the configured keys (after T-0022, T-0024; reviewer-money) | — | phase 1 · BUILT 2026-12-23 (#1438). |
+| [T-2023](T-2023.md) | UX | The code boxes draw a real, scannable code (reviewer-money) | REQ-ESIM-001, REQ-UX-001 | phase 1 · CODED 2026-12-23 (#1449); the review is owed. |
 | [T-1976](T-1976.md) | CRD | A funder's card change is admitted and answered as the funder's read is (after T-1973; reviewer-money) | REQ-CRD-005 | phase 1 · CODED 2026-12-23 (#1453); the review is owed. |
