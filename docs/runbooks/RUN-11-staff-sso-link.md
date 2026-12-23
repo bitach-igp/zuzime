@@ -1,14 +1,14 @@
 # RUN-11 Staff SSO link
 Owner: on-call engineer, with the security lead · Severity: SEV3 when the institution confirms the link, SEV2 when it does not · Last tested: never
 Alert: `Staff SSO link written` (`staff.sso_link_written`, 1 or more in 5 minutes) and `Staff SSO invite accepted` (`staff.sso_invite_accepted`, 1 or more in 5 minutes)
-Related: REQ-AUTH-008, T-1126 (the decision), T-1141; flag `auth.orgSso`; audit actions `institution.staff.idp_link`, `institution.staff.idp_unlink`
+Related: REQ-AUTH-008, T-1126 (the decision), T-1141; flag `auth.orgSso`; audit actions `institution.staff.idp_link`, `institution.staff.idp_unlink`, `institution.staff.sessions_ended`
 
 RUN-10 is reserved for the staff removal path (T-1117). This alert is a page by design during the pilot: the link flow has two accepted residual risks (an insider who fixates a victim's browser into the attacker's IdP session, and an invite that proves nothing about the invitee's IdP identity), and every link is how either would show up.
 
 ## First five minutes
 1. Read the log line beside the metric: `staff.sso_link_written` or `staff.sso_invite_accepted`, with the institution id and nothing else. Find the audit row `institution.staff.idp_link` at that time for the institution: it names the party and the link id, never the IdP subject.
 2. Ask the institution's admin (not the linked person, and by a channel already on file) whether someone was expected to link their account or accept an invite at that time.
-3. Expected: note it in `#incidents`, close the page, done. Not expected or no answer within 30 minutes: unlink the identity (`StaffIdpLinks.unlink`, which writes `institution.staff.idp_unlink`) and revoke every session of the party, then continue below.
+3. Expected: note it in `#incidents`, close the page, done. Not expected or no answer within 30 minutes: a Zuz admin ends the link and every session of the party in one call, `unlinkAdminInstitutionStaffSso` (`POST /admin/institutions/{id}/staff/{partyId}/sso-unlink` with a reason and a staff step-up; it writes `institution.staff.idp_unlink`). It works with `auth.orgSso` on or off; if it fails, send it again: the answer `unlinked: false` with a session count means the link was already ended and the sessions are ended now (audited as `institution.staff.sessions_ended`). The call leaves the person's staff row and role in place: after an unexpected invite, also remove them with `removeAdminInstitutionStaff`. Then continue below.
 4. An accepted invite carries the invite's role. If the role is `admin`, check that the second-admin grant did not happen; admin roles still need it.
 
 ## Resolution path
