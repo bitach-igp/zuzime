@@ -1288,7 +1288,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1932](T-1932.md) | INS | Removing an institution's staff member and changing a role are whole (after T-0924, T-1199; reviewer-money) | REQ-INS-020, REQ-ADM-004 | fix · BUILT 2026-12-22 (#1340). |
 | [T-1990](T-1990.md) | ADM | A flag change, a KYB decision and each proposal are one transaction with what they write (after T-1894; reviewer-money) | REQ-ADM-001, REQ-ADM-002, REQ-INS-008 | fix · BUILT 2026-12-22 (#1357). |
 | [T-1993](T-1993.md) | PAY | Calls that arrive together under one key get one answer (after T-1752, T-1885; reviewer-money) | REQ-PAY-004, REQ-PAY-005 | fix · BUILT 2026-12-23 (#1377). |
-| [T-1994](T-1994.md) | PAY | A held send ends once: released or cancelled (after T-1993; reviewer-money) | REQ-PAY-003, REQ-LED-001 | fix · READY 2026-12-23 (build-ready). |
+| [T-1994](T-1994.md) | PAY | A held send ends once: released or cancelled (after T-1993; reviewer-money) | REQ-PAY-003, REQ-LED-001 | fix · BUILT 2026-12-23 (#1387). |
 | [T-1992](T-1992.md) | NOT | A webhook delivery keeps its place when its signing secret cannot be read (after T-1823, T-1826; reviewer-money) | REQ-NOT-002 | phase 1 · BUILT 2026-12-23 (#1374). |
 | [T-1991](T-1991.md) | AUTH | A recovery ends the member's assistants (after T-1865, T-1917; reviewer-money) | REQ-AUTH-003, REQ-AGT-008, REQ-AGT-011 | fix · BUILT 2026-12-23 (#1372). |
 | [T-1933](T-1933.md) | APP | The Send button can pay from the member's per-diem: a source on the amount step, and the bank's answer on the confirm sheet (after T-1937, T-1948; reviewer-money) | REQ-PAY-001, REQ-PAY-003, REQ-PAY-005, REQ-PAY-006 | later · READY 2026-12-23 (build-ready). |
