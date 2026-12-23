@@ -267,6 +267,29 @@ describe('the Home screen reads the provided seen store (T-1758)', () => {
     return router.current();
   }
 
+  it('the screen the app mounts asks the API for the profile and the qualification, and shows both rows when no service is on', async () => {
+    const api = {
+      wallet, kyc, cards, club: { getCapabilities: off }, status: { get: off },
+      recipientProfile: { get: async () => ({ ...unset, category: 'oleh' }) },
+      qualification: { mine: async () => ({ status: null, reasonCategory: null, updatedAt: null }) },
+    } as unknown as Api;
+    render(
+      <RouterProvider value={memoryRouter('/(tabs)/home')}>
+        <ApiProvider value={api}>
+          <SessionProvider value={memorySession('d')}>
+            <SeenStoreProvider value={{ getItem: () => null, setItem: () => undefined }}>
+              <HomeScreen />
+            </SeenStoreProvider>
+          </SessionProvider>
+        </ApiProvider>
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    await act(async () => undefined);
+    expect(screen.getByTestId('home-profile')).toBeTruthy();
+    expect(screen.getByTestId('home-qualification')).toBeTruthy();
+  });
+
   it('asks and writes the flag there; a member it already holds is not asked', async () => {
     const items = new Map<string, string>();
     expect(await launch('0190aaaa-0000-7000-8000-0000000000e1', items)).toContain('/(auth)/profile');

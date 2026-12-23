@@ -132,8 +132,8 @@ test('the copy says what this release does, in the present tense, in both langua
 });
 
 test('the deletion sentence names the in-app path T-1260 builds, and both descriptions carry it', () => {
-  assert.match(listing.accountDeletion.en, /Home, Close account/);
-  assert.match(listing.accountDeletion.he, /בית, סגירת החשבון/);
+  assert.match(listing.accountDeletion.en, /Home, Settings, Close account/);
+  assert.match(listing.accountDeletion.he, /בית, הגדרות, סגירת החשבון/);
   for (const k of ['description', 'fullDescription']) {
     assert.ok(listing.en[k].includes(listing.accountDeletion.en), `en.${k} carries the sentence`);
     assert.ok(listing.he[k].includes(listing.accountDeletion.he), `he.${k} carries the sentence`);
