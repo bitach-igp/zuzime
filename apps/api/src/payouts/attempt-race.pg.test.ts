@@ -67,16 +67,16 @@ run('two runs of one payout, on real Postgres', () => {
   });
   /** A payout made and approved by a run that stopped before its journal: the next runs are both first attempts. */
   async function unsent(party: string, key: string): Promise<void> {
-    const stop = vi.spyOn(app.services.ledger, 'post').mockRejectedValueOnce(new Error('stopped'));
+    const stop = vi.spyOn(app.services.ledger, 'postNoOverdraft').mockRejectedValueOnce(new Error('stopped'));
     await expect(ask(party, key)).rejects.toThrow('stopped');
     stop.mockRestore();
   }
   /** Both runs reach the journal post before either makes it, so each has seen a payout never yet sent. */
   function together() {
-    const real = app.services.ledger.post.bind(app.services.ledger);
+    const real = app.services.ledger.postNoOverdraft.bind(app.services.ledger);
     const both = gate();
     let arrived = 0;
-    vi.spyOn(app.services.ledger, 'post').mockImplementation(async (input, guard) => {
+    vi.spyOn(app.services.ledger, 'postNoOverdraft').mockImplementation(async (input, guard) => {
       if (!input.idempotencyKey.endsWith(':settle')) return real(input, guard);
       const mine = ++arrived;
       if (mine === 2) both.open();
