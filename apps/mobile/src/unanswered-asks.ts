@@ -63,6 +63,8 @@ export function madeNothing(e: unknown): boolean {
   return !errorIs(e, { status: 409 }) || refusal.code === 'IDEMPOTENCY_CONFLICT';
 }
 
+/** A word that says nothing was made of the ask: it holds no press. */
+export const NOTHING_MADE = 'unmade';
 const MAX_OPEN = 20;
 /** How long what a screen has just said stays unpassable: a fast second tap is not a read one. */
 export const READ_MS = 1000;
@@ -103,7 +105,7 @@ export interface UnansweredAsks {
   told(key: string): void;
   /** Word was left that an ask of this kind was answered and nobody has seen it. */
   landed(member: string, kind: string): boolean;
-  /** The same, for these very words. */
+  /** The same, for these very words, unless what was left says that nothing was made. */
   landedSame(ask: Ask): boolean;
   /** A screen showed the word for this kind. */
   seen(member: string, kind: string): void;
@@ -201,7 +203,7 @@ export function createUnansweredAsks(): UnansweredAsks {
     landed: (member, kind) => store.get().landed.some(landedFor(member, kind)),
     landedSame: (ask) => {
       const words = wordsOf(ask);
-      return store.get().landed.some((x) => same(x, words));
+      return store.get().landed.some((x) => same(x, words) && x.word !== NOTHING_MADE);
     },
     seen(member, kind) {
       const { items, landed } = store.get();
