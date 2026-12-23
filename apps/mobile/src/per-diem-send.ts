@@ -430,7 +430,10 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
       const partyId = who();
       if (!partyId) throw new SendBlocked('signed_out');
       const m = member(partyId);
+      const before = signOuts;
       const open = () => {
+        // As in `send`: a press made before a sign-out, or for another member, starts nothing.
+        if (signOuts !== before || who() !== partyId) throw new SendBlocked('signed_out');
         sync(partyId);
         refresh();
         if (m.open.size > 0) throw new SendBlocked('locked');
@@ -453,6 +456,7 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
         if (granted) throw e;
       }
       // No lock to be had, so no tab can send from a per-diem either.
+      open();
       return run();
     },
 

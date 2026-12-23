@@ -370,6 +370,8 @@ export interface LoadRequest {
   method: 'card' | 'apple_pay' | 'google_pay' | 'ach' | 'hosted';
   purseCurrency: 'USD' | 'ILS';
   consent?: boolean;
+  /** The member's own enrolment the payment goes to, only with `hosted` (T-1780). */
+  enrolmentId?: string;
 }
 
 export interface FundApi {
