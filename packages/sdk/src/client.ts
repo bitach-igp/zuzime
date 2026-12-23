@@ -139,6 +139,7 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /requests/{id}/cancel': { idempotency: true, stepUp: false },
   'post /fx/quotes': { idempotency: true, stepUp: false },
   'post /fx/conversions': { idempotency: true, stepUp: true },
+  'post /fx/conversions/close': { idempotency: true, stepUp: false },
   'post /cards/physical': { idempotency: true, stepUp: false },
   'post /cards/virtual': { idempotency: true, stepUp: true },
   'post /cards/{id}/activate': { idempotency: true, stepUp: true },
@@ -201,9 +202,10 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
 
 /**
  * Operations where the Idempotency-Key is the caller's record of a payment, so none is generated here (T-1735, REQ-PAY-005): the start of a
- * per-diem send, whose key the caller keeps until an answer arrives, and the close, which settles the key it is given.
+ * per-diem send, whose key the caller keeps until an answer arrives, and the closes, which settle the key they are given (T-1965 for a
+ * conversion: a generated key would close one nobody used and answer `closed: true`).
  */
-const CALLER_KEY_OPS: ReadonlySet<string> = new Set(['post /per-diem/{id}/sends', 'post /per-diem-sends/close']);
+const CALLER_KEY_OPS: ReadonlySet<string> = new Set(['post /per-diem/{id}/sends', 'post /per-diem-sends/close', 'post /fx/conversions/close']);
 
 export function createClient(options: ClientOptions) {
   const doFetch = options.fetch ?? globalThis.fetch;

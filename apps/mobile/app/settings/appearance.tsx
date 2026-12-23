@@ -18,7 +18,7 @@ export function AppearanceView({ model }: { model: AppearanceModel }) {
   const locale = useLocale();
   useEffect(() => void model.load(), [model]);
   return (
-    <Screen title={t('appearance.title', locale)} subtitle={t('appearance.subtitle', locale)} testID="screen-appearance">
+    <Screen writing={s.saving} title={t('appearance.title', locale)} subtitle={t('appearance.subtitle', locale)} testID="screen-appearance">
       {s.status === 'loading' || s.status === 'idle' ? <Skeleton /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="appearance-notice" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="appearance-error" /> : null}

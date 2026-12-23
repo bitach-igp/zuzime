@@ -66,7 +66,7 @@ export function RequestLinkView({ model }: { model: RequestLinkModel }) {
   }
   const open = s.links.filter((l) => l.status === 'open');
   return (
-    <Screen title={t('pay.link.title', locale)} testID="screen-pay-request-link" footer={<Button label={t('pay.link.create', locale)} onPress={() => void model.create()} loading={s.busy} disabled={!s.amountText.trim()} testID="request-link-create" />}>
+    <Screen writing={s.busy} title={t('pay.link.title', locale)} testID="screen-pay-request-link" footer={<Button label={t('pay.link.create', locale)} onPress={() => void model.create()} loading={s.busy} disabled={!s.amountText.trim()} testID="request-link-create" />}>
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="request-link-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="request-link-notice" /> : null}
       <Txt>{t('pay.link.intro', locale)}</Txt>

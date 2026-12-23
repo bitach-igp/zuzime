@@ -34,7 +34,7 @@ export function CaseView({ model }: { model: CaseModel }) {
   const length = messageLength(s.text);
   const thread = s.thread;
   return (
-    <Screen title={thread ? t(`helpCases.kind.${thread.kind}`, locale) : t('helpCases.title', locale)} {...(thread ? { subtitle: t(`helpCases.state.${thread.state}`, locale) } : {})} testID="screen-help-case">
+    <Screen writing={s.sending} title={thread ? t(`helpCases.kind.${thread.kind}`, locale) : t('helpCases.title', locale)} {...(thread ? { subtitle: t(`helpCases.state.${thread.state}`, locale) } : {})} testID="screen-help-case">
       {s.status === 'loading' ? <Skeleton /> : null}
       {s.status === 'notFound' ? <Banner tone="info" body={t('helpCases.notFound', locale)} testID="case-not-found" /> : null}
       {s.status === 'error' && s.loadError ? <Banner tone="danger" body={t(s.loadError, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="case-load-error" /> : null}
