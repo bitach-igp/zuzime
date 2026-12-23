@@ -52,7 +52,7 @@ export function seeLink(state: HeldLink, now: LinkSeen): HeldLink {
     bound = undefined;
   }
   if (screen !== undefined) {
-    if (signedIn) held = now.waiting ? screen : undefined; // a link reached signed in takes the place of the held one
+    if (signedIn) held = now.waiting && declined === undefined ? screen : undefined; // a link reached signed in takes the place of the held one
     else if (declined === undefined) held = screen;
   }
   return { held, bound, declined, signedIn, member: signedIn ? member : undefined };

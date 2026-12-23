@@ -29,6 +29,8 @@ describe('the held link (T-1975)', () => {
     ['another link reached and opened leaves no older one', [[L, out], [out, 'a', 'waiting'], [M, 'a'], [out, 'a']], out],
     ['declined', [[L, out], [L, out, 'notNow'], [L, out], [out, out]], out],
     ['declined, then opened again', [[L, out], [L, out, 'notNow'], [out, out], [L, out]], L],
+    ['declined while a step is owed, and drawn again', [[L, 'a', 'waiting'], [L, 'a', 'notNow'], [L, 'a', 'waiting'], [out, 'a']], out],
+    ['declined while a step is owed, then opened again', [[L, 'a', 'waiting'], [L, 'a', 'notNow'], [out, 'a', 'waiting'], [L, 'a', 'waiting'], [out, 'a']], L],
     ['signed out on the link screen, for nobody', [[L, 'a'], [L, out], [L, out]], out],
     ['signed out with one still held, for nobody', [[L, 'a', 'waiting'], [out, out]], out],
     ['expired on the link screen, for the same member', [[L, 'a'], [L, out, 'expired'], [L, out], [out, out], [out, 'a']], L],
