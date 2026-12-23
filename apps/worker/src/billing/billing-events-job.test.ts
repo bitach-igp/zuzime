@@ -10,6 +10,8 @@ import { generateSigningKey } from '@zuz/api/auth/tokens';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import { MembershipService } from '@zuz/api/billing/memberships';
 import { PlanService } from '@zuz/api/billing/plans';
+import { InMemoryIdentityRepository } from '@zuz/api/auth/repository';
+import { NoticeGate } from '@zuz/api/notify/gate';
 import { createRegistry } from '@zuz/api/registry';
 import { dispatch } from '@zuz/api/server';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
@@ -49,8 +51,11 @@ const pendingIds = async () => (await store.pending(100, 'stripe')).map((e) => e
 async function membership() {
   const m = await memberships.create({ idempotencyKey: `m-${uuidv7()}`, memberPartyId: uuidv7(), funderPartyId: uuidv7(), funderEmail: 'funder@example.com', planCode: 'club' }, NOW);
   const sub = (await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'membership' and entity_id = $1`, [m.id])).rows[0]!.external_id;
+  await identity.upsertDevice({ partyId: m.funderPartyId, deviceId: 'd1', firstSeenAt: NOW.toISOString(), lastSeenAt: NOW.toISOString(), pushToken: `ExponentPushToken[${m.funderPartyId}]` });
   return { m, sub };
 }
+const identity = new InMemoryIdentityRepository();
+const gate = (listDevices = identity.listDevices.bind(identity)) => new NoticeGate({ db, identity: { findUser: identity.findUser.bind(identity), listDevices }, port: notify, optOuts: { isOptedOut: async () => false }, clock: () => NOW });
 const noticesFor = (id: string) => notify.sent.filter((n) => n.data['membershipId'] === id);
 
 beforeAll(async () => {
@@ -63,7 +68,7 @@ beforeAll(async () => {
   billing = new BillingSimulator();
   notify = new NotifySimulator();
   memberships = new MembershipService(db, plans, billing);
-  dunning = new DunningService(db, memberships, billing, notify, async (p) => ({ channel: 'email', to: `${p}@funders.test` }));
+  dunning = new DunningService(db, memberships, billing, gate());
   job = new BillingEventsJob(store, dunning, async () => flagState.on, () => NOW);
   lateJob = new BillingEventsJob(store, dunning, async () => true, () => LATER);
   await plans.ensurePlan('club', 'Club');
@@ -239,9 +244,9 @@ describe('BillingEventsJob (T-0795)', () => {
   it('any other error leaves the event pending, never processed', async () => {
     const { m, sub } = await membership();
     await deliver(failedBody('evt_other', sub, 1));
-    const flaky = new DunningService(db, memberships, billing, notify, async () => {
+    const flaky = new DunningService(db, memberships, billing, gate(async () => {
       throw new Error('contact lookup down');
-    });
+    }));
     const r = await new BillingEventsJob(store, flaky, async () => true, () => NOW).run();
     expect(r.failed).toEqual([{ eventId: 'evt_other', error: 'contact lookup down' }]);
     expect(await row('evt_other')).toMatchObject({ processed_at: null, error: 'contact lookup down' });

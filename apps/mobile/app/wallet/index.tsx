@@ -2,9 +2,9 @@
 // a kind filter, a text search over merchant and member text (as text), and paging. T-1947: the rows are Home's (icon, when, signed
 // amount) with the time only, day titles stand outside the cards, and with two purses a control picks one.
 import { useEffect } from 'react';
-import { View } from 'react-native';
-import { Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
-import { t, useLocale } from '../../src/i18n.ts';
+import { Platform, Pressable, ScrollView, View } from 'react-native';
+import { Banner, Button, Card, EmptyState, Icon, ListRow, Screen, SectionTitle, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
+import { isRtl, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
@@ -15,6 +15,41 @@ import { FILTERS, fmt, purseRows, type HomeModel } from '../(tabs)/home.model.ts
 export default function WalletScreen() {
   const params = useParams();
   return <WalletView model={useHomeModel()} accountId={params['account']} />;
+}
+
+/** The kinds as chips in one row that scrolls sideways, so that the rows stay in view; the chosen one has a check. */
+function FilterChips({ value, onChange }: { value: (typeof FILTERS)[number]; onChange: (f: (typeof FILTERS)[number]) => void }) {
+  const th = useTheme();
+  const locale = useLocale();
+  // On native the row mirrors with I18nManager; react-native-web needs the direction.
+  const webDirection = Platform.OS === 'web' ? { direction: isRtl(locale) ? ('rtl' as const) : ('ltr' as const) } : null;
+  return (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled" style={[{ flexGrow: 0 }, webDirection]} testID="wallet-filters">
+      <View style={[{ flexDirection: 'row', gap: th.space[2] }, webDirection]}>
+        {FILTERS.map((f) => {
+          const on = f === value;
+          const label = t(`wallet.filter.${f}`, locale);
+          return (
+            <Pressable
+              key={f}
+              accessibilityRole="button"
+              accessibilityLabel={label}
+              accessibilityState={{ selected: on }}
+              aria-pressed={on}
+              onPress={() => onChange(f)}
+              testID={`wallet-filter-${f}`}
+              style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: th.space[1], minHeight: th.size.touch, minWidth: th.size.touch, paddingHorizontal: th.space[4], paddingVertical: th.space[2], borderRadius: th.radius.full, backgroundColor: on ? th.color.action.primarySubtle : th.color.bg.surface, opacity: pressed ? 0.7 : 1 })}
+            >
+              {on ? <Icon name="check" size={th.icon.size.sm} color={th.color.action.onSubtle} /> : null}
+              <Txt variant="label" {...(on ? { tone: 'onSubtle' as const } : {})}>
+                {label}
+              </Txt>
+            </Pressable>
+          );
+        })}
+      </View>
+    </ScrollView>
+  );
 }
 
 export function WalletView({ model, accountId }: { model: HomeModel; accountId: string | undefined }) {
@@ -73,11 +108,7 @@ export function WalletView({ model, accountId }: { model: HomeModel; accountId: 
         </Card>
       ) : null}
       <TextField label={t('wallet.search', locale)} value={s.query} onChangeText={model.setQuery} autoCorrect={false} testID="wallet-search" />
-      <Card>
-        {FILTERS.map((f, i) => (
-          <ListRow key={f} title={t(`wallet.filter.${f}`, locale)} selected={s.filter === f} onPress={() => model.setFilter(f)} last={i === FILTERS.length - 1} testID={`wallet-filter-${f}`} />
-        ))}
-      </Card>
+      <FilterChips value={s.filter} onChange={model.setFilter} />
       {empty ? <EmptyState title={t('wallet.empty.title', locale)} body={t(unread ? 'home.unavailable' : 'wallet.empty.body', locale)} /> : null}
       {rows?.length && groups.length === 0 ? <Txt tone="secondary">{t('wallet.empty.filtered', locale)}</Txt> : null}
       {groups.map((g) => {

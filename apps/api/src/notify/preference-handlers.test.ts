@@ -22,8 +22,9 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => db.close());
 
-const fresh = async () => {
+const fresh = async (phone?: string) => {
   const id = uuidv7(NOW);
+  if (phone) await app.services.identity.createUser({ partyId: id, phone, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
   const token = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, id), deviceId: 'iphone-1', roles: ['member'] })).accessToken;
   const call = (method: string, body?: unknown, url = PATH) => dispatch(app, { method, url, headers: { authorization: `Bearer ${token}` }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
   return { id, get: () => call('GET'), patch: (body: unknown) => call('PATCH', body), call };
@@ -139,6 +140,19 @@ describe('notification preferences API (REQ-NOT-001)', () => {
     expect((await b.patch({ partyId: a.id, optOut: [] })).status).toBe(422);
     expect(await row(a.id)).toEqual(before);
     expect((await b.get()).body).toMatchObject({ optOut: ['service'], language: null });
+  });
+
+  it("a member who chose no zone reads the zone of their phone's country, and a chosen one is answered as sent (T-2010)", async () => {
+    const [us, il] = [await fresh('+12125552010'), await fresh('+972502010201')];
+    expect((await us.get()).body).toEqual({ ...DEFAULTS, timeZone: 'America/New_York' });
+    expect((await il.get()).body).toEqual(DEFAULTS);
+    expect((await us.patch({ optOut: ['marketing'] })).body).toEqual({ ...DEFAULTS, optOut: ['marketing'], timeZone: 'America/New_York' });
+    expect((await us.get()).body).toMatchObject({ timeZone: 'America/New_York' });
+    for (const timeZone of ['Asia/Jerusalem', 'Europe/London']) {
+      expect((await us.patch({ timeZone })).body).toMatchObject({ timeZone, optOut: ['marketing'] });
+      expect((await us.get()).body).toMatchObject({ timeZone });
+      expect((await us.patch({ language: 'he' })).body).toMatchObject({ timeZone });
+    }
   });
 
   it('no bearer is 401', async () => {
