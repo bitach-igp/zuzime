@@ -25,6 +25,7 @@ import { institutionStaff, type StaffOf } from './staff-role.ts';
 import { approvedBy, followStaffRole, inTx, lockStaffPerson, refuseRemovedSince, removeStaffRow, STAFF_ROLES, writeOrgRole, type StaffRole } from '../admin/institutions.ts';
 import { approvalBody } from '../admin/handlers.ts';
 import { iso } from '../dates.ts';
+import { contactLanguage } from '../notify/language.ts';
 
 export const STAFF_INVITE_BASE_URL = 'https://console.zuz.example/staff-invite?token=';
 const INVITE_TTL_MS = 7 * 86_400_000;
@@ -118,12 +119,13 @@ export class InstitutionTeam {
     const token = randomBytes(24).toString('base64url');
     const id = uuidv7(now);
     const channel = email ? 'email' : 'sms';
+    const to = email || phone;
     await this.d.db.query(
       'insert into org.staff_invite (id, institution_id, idempotency_key, role, channel, recipient_hash, token_hash, invited_by, sent_at, expires_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
       [id, institutionId, key, role, channel, sha256(email || phone), sha256(token), admin, now, new Date(now.getTime() + INVITE_TTL_MS)],
     );
     const name = (await this.d.db.query<{ name: string }>('select name from org.institution where id = $1', [institutionId])).rows[0]?.name ?? '';
-    await this.d.notify.send({ channel, to: email || phone, template: 'institution.staff_invite', locale: 'en', data: { institutionName: name, role, inviteUrl: `${STAFF_INVITE_BASE_URL}${token}` }, category: 'service' }, `staff-invite:${id}`);
+    await this.d.notify.send({ channel, to, template: 'institution.staff_invite', locale: contactLanguage(to), data: { institutionName: name, role, inviteUrl: `${STAFF_INVITE_BASE_URL}${token}` }, category: 'service' }, `staff-invite:${id}`);
     await this.d.audit.record({ actorId: admin, actorRole: 'org_admin', action: 'institution.staff.invite', subject: id, reason: `Invited as ${role}`, payload: { institutionId, role, channel } }, now);
     return this.inviteView(id);
   }

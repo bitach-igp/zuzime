@@ -18,6 +18,7 @@ import { iso } from '../dates.ts';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
 import type { StaffOf } from './ach.ts';
+import { contactLanguage } from '../notify/language.ts';
 
 export interface FunderLinkSent {
   status: 'sent';
@@ -76,7 +77,7 @@ export class InstitutionFunderLink {
     }
     if (out.mail) {
       await this.d.notify.send(
-        { channel: 'email', to: out.mail.to, template: 'funder.link_signup', locale: 'en', data: { memberName: out.mail.memberName, institutionName: out.mail.institutionName, inviteUrl: `${LINK_BASE_URL}${token}` }, category: 'service' },
+        { channel: 'email', to: out.mail.to, template: 'funder.link_signup', locale: contactLanguage(out.mail.to), data: { memberName: out.mail.memberName, institutionName: out.mail.institutionName, inviteUrl: `${LINK_BASE_URL}${token}` }, category: 'service' },
         `funding-link-invite:${out.mail.inviteId}:1`,
       );
     }
