@@ -1007,8 +1007,8 @@ const startNewConversion = (): DomainError => new DomainError('IDEMPOTENCY_CONFL
 /** One row of the sweep failed and the run goes on (T-1966): the error's name and code only, never its message. */
 const warnSweepRow = (transferId: string, e: unknown): void => console.warn(JSON.stringify({ level: 'warn', event: 'fx_sweep_row_failed', transferId, error: e instanceof Error ? e.name : 'unknown', ...(e instanceof DomainError ? { code: e.code } : {}) }));
 
-/** The conversion's reserve journal; `returned` once any journal reverses it (T-1968). */
-const reserveOf = async (db: Pick<SqlClient, 'query'>, key: string): Promise<{ id: string; returned: boolean } | undefined> =>
+/** The conversion's reserve journal; `returned` once any journal reverses it (T-1968). The rule for ledger corrections reads it too. */
+export const reserveOf = async (db: Pick<SqlClient, 'query'>, key: string): Promise<{ id: string; returned: boolean } | undefined> =>
   (await db.query<{ id: string; returned: boolean }>('select j.id, exists (select 1 from ledger.journal r where r.reverses_id = j.id) as returned from ledger.journal j where j.idempotency_key = $1', [reserveKey(key)])).rows[0];
 
 const reserveInForce = async (db: Pick<SqlClient, 'query'>, key: string): Promise<boolean> => (await reserveOf(db, key))?.returned === false;

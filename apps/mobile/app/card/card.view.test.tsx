@@ -7,15 +7,17 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { ApiProvider, type Api, type Card, type CardsApi } from '../../src/api.ts';
 import { DeviceProvider, fakeDevice } from '../../src/device.ts';
-import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
+import { LocaleProvider, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, ParamsProvider, RouterProvider } from '../../src/navigation.ts';
 import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
+import { ThemeOverrideProvider } from '../../src/theme.ts';
+import { contrastRatio, mobileTheme, WCAG_AA_TEXT } from '@zuz/tokens';
 import { memorySession, SessionProvider } from '../../src/session.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import ActivateCardScreen from './activate.tsx';
 import CardControlsScreen from './controls.tsx';
-import CardHomeScreen from './index.tsx';
+import CardHomeScreen, { CardHomeView } from './index.tsx';
 import LostCardScreen, { LostCardView } from './lost.tsx';
 import PhysicalCardScreen, { PhysicalCardView } from './physical.tsx';
 import { createCardModel, EMPTY_ADDRESS, forgetUnsettledOrder } from './card.model.ts';
@@ -733,12 +735,12 @@ describe('card controls with no card to show (T-1964)', () => {
   });
 
   it.each([
-    ['no card at all', []],
-    ['only closed cards', [{ ...virtual, status: 'closed' }]],
-  ] as [string, Card[]][])('%s: the words of the card screen and a way there, no controls', async (_name, items) => {
+    ['no card at all', [], 'card.none.title'],
+    ['only closed cards', [{ ...virtual, status: 'closed' }], 'card.controls.closed.title'],
+  ] as [string, Card[], CopyKey][])('%s: it says so, with a way to the card screen and no controls', async (_name, items, words) => {
     const { router } = mount(CardControlsScreen, {}, async () => ({ items }), { at: '/card/controls' });
     await settle();
-    expect(shown()).toContain(t('card.none.title', 'en'));
+    expect(shown()).toContain(t(words, 'en'));
     expect(skeleton()).toBeNull();
     expect(toggles()).toBeNull();
     await back();
@@ -956,5 +958,144 @@ describe('TST-CRD-001 get a new card (T-1778)', () => {
     await settle();
     await tap('card-new');
     expect(it.keys).toEqual([it.keys[0], it.keys[0]]);
+  });
+});
+
+describe('the card picture (T-1950, TST-UX-001)', () => {
+  /** Any computed colour as #RRGGBB. */
+  const hex = (colour: string) =>
+    colour.startsWith('#') ? colour.toUpperCase() : `#${colour.match(/\d+/g)!.slice(0, 3).map((n) => Number(n).toString(16).padStart(2, '0')).join('')}`.toUpperCase();
+  const mix = (a: string, b: string, x: number) =>
+    `#${[1, 3, 5].map((i) => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - x) + parseInt(b.slice(i, i + 2), 16) * x).toString(16).padStart(2, '0')).join('')}`.toUpperCase();
+  const stops = (image: string) => [...image.matchAll(/(#[0-9a-f]{6}|rgba?\([^)]*\))\s+\d+%/gi)].map((m) => hex(m[1]!));
+
+  async function picture(mode: 'light' | 'dark', status: Card['status'], locale: 'en' | 'he' = 'en') {
+    const shownCard: Card = { ...virtual, status };
+    const model = createCardModel({ cards: { listCards: async () => ({ items: [shownCard, { ...physical, status: 'active' }] }) } as unknown as CardsApi, me: 'p', router: memoryRouter('/card'), newKey: () => 'key-00000001', deviceId: () => 'd', capabilities: async () => ({ features: {} }) });
+    render(
+      <ThemeOverrideProvider value={mode}>
+        <LocaleProvider value={locale}>
+          <RouterProvider value={memoryRouter('/card')}>
+            <CardHomeView model={model} />
+          </RouterProvider>
+        </LocaleProvider>
+      </ThemeOverrideProvider>,
+    );
+    await settle();
+    await act(async () => model.select(shownCard.id));
+    const art = screen.getByTestId('card-art');
+    const overlay = screen.queryByTestId('card-art-overlay');
+    const texts = Array.from(art.querySelectorAll('[dir]')).filter((el) => !overlay?.contains(el) && el.textContent && !el.querySelector('[dir]'));
+    return { art, texts, theme: mobileTheme[mode] };
+  }
+
+  for (const mode of ['light', 'dark'] as const) {
+    it(`${mode}: an active card has the balance card's gradient, and its text is 4.5:1 on all of it`, async () => {
+      const { art, texts, theme } = await picture(mode, 'active');
+      const image = getComputedStyle(art).backgroundImage;
+      expect(image).toMatch(/^linear-gradient\(135deg,/);
+      const { start, mid, end } = theme.color.hero;
+      expect(stops(image)).toEqual([start, mid, end]);
+      const under = [start, mid, end].flatMap((a, i, all) => (all[i + 1] ? Array.from({ length: 101 }, (_, n) => mix(a, all[i + 1]!, n / 100)) : []));
+      expect(texts.length).toBeGreaterThanOrEqual(2);
+      for (const el of texts) {
+        const ink = hex(getComputedStyle(el).color);
+        expect(Math.min(...under.map((bg) => contrastRatio(ink, bg)))).toBeGreaterThanOrEqual(WCAG_AA_TEXT);
+      }
+    });
+
+    it.each(['frozen', 'inactive', 'closed'] as const)(`${mode}: a %s card keeps the plain muted fill, with its text 4.5:1`, async (status) => {
+      const { art, texts } = await picture(mode, status);
+      expect(getComputedStyle(art).backgroundImage || 'none').toBe('none');
+      const fill = hex(getComputedStyle(art).backgroundColor);
+      expect(fill).toBe(mobileTheme[mode].color.text.secondary);
+      for (const el of texts) expect(contrastRatio(hex(getComputedStyle(el).color), fill)).toBeGreaterThanOrEqual(WCAG_AA_TEXT);
+    });
+  }
+
+  it('in Hebrew the gradient is mirrored with the text, and the number stays left to right', async () => {
+    const { art } = await picture('light', 'active', 'he');
+    expect(getComputedStyle(art).backgroundImage).toMatch(/^linear-gradient\(225deg,/);
+    expect(getComputedStyle(screen.getByTestId('card-art-number')).direction).toBe('ltr');
+    expect(getComputedStyle(art).direction).toBe('rtl');
+  });
+});
+
+describe('the look of the card screens (T-1950)', () => {
+  it('the card being shown is marked selected among the cards, not with a dot', async () => {
+    mount(CardHomeScreen);
+    await settle();
+    const row = screen.getByRole('button', { name: new RegExp(`^${t('card.type.virtual', 'en')}\\.`) });
+    expect(row.getAttribute('aria-pressed')).toBe('true');
+    expect(shown()).not.toContain('•\u200b');
+    expect(screen.queryByText('•', { exact: true })).toBeNull();
+  });
+
+  it('controls with only closed cards say the card is closed, and do not ask to verify identity', async () => {
+    mount(CardControlsScreen, {}, async () => ({ items: [{ ...virtual, status: 'closed' }] }));
+    await settle();
+    expect(shown()).toContain(t('card.controls.closed.title', 'en'));
+    expect(shown()).toContain(t('card.controls.closed.body', 'en'));
+    expect(shown()).not.toContain(t('card.none.body', 'en'));
+  });
+
+  it('in Hebrew the closed-card words address the member in the same number as the card screen title', () => {
+    expect(t('card.title', 'he')).toContain('שלכם');
+    expect(t('card.controls.closed.title', 'he')).toContain('שלכם');
+  });
+
+  it('controls with no card at all keep the words of the card screen', async () => {
+    mount(CardControlsScreen, {}, async () => ({ items: [] }));
+    await settle();
+    expect(shown()).toContain(t('card.none.body', 'en'));
+    expect(shown()).not.toContain(t('card.controls.closed.title', 'en'));
+  });
+
+  /** Which of these buttons are drawn filled with the primary colour. */
+  const primaries = (...ids: string[]) => ids.filter((id) => getComputedStyle(screen.getByTestId(id)).backgroundColor === rgb(mobileTheme.light.color.action.primary));
+  const rgb = (h: string) => `rgb(${[1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)).join(', ')})`;
+  const closedVirtual: Card = { ...virtual, status: 'closed' };
+
+  it('a frozen card with a new card on offer has one primary button: "Unfreeze"', async () => {
+    mount(CardHomeScreen, {}, async () => ({ items: [closedVirtual, { ...physical, status: 'frozen' }] }), { virtualFlag: true });
+    await settle();
+    await press(new RegExp(`^${t('card.type.physical', 'en')}\\.`));
+    expect(primaries('card-unfreeze', 'card-new')).toEqual(['card-unfreeze']);
+  });
+
+  it('with no primary button in the footer the offer is the primary one', async () => {
+    mount(CardHomeScreen, {}, async () => ({ items: [closedVirtual, { ...physical, status: 'active' }] }), { virtualFlag: true });
+    await settle();
+    expect(primaries('card-new')).toEqual(['card-new']);
+  });
+
+  it('after a report, with a new card on offer, "Done" is the second button', async () => {
+    mount(LostCardScreen, { card: virtual.id }, async () => ({ items: [closedVirtual] }), { virtualFlag: true });
+    await settle();
+    expect(primaries('card-new', 'flow-done')).toEqual(['card-new']);
+  });
+
+  it('after a report with nothing on offer, "Done" is the primary button', async () => {
+    mount(LostCardScreen, { card: virtual.id }, async () => ({ items: [closedVirtual] }));
+    await settle();
+    expect(primaries('flow-done')).toEqual(['flow-done']);
+  });
+
+  it('the ways to report a card are in the danger colour', async () => {
+    mount(LostCardScreen);
+    await settle();
+    const danger = rgb(mobileTheme.light.color.status.danger);
+    for (const reason of ['lost', 'stolen', 'damaged']) {
+      const label = screen.getByTestId(`lost-${reason}`).querySelector('[dir]')!;
+      expect(getComputedStyle(label).color).toBe(danger);
+    }
+  });
+
+  it('the way out of controls leaves the card screen in history once', async () => {
+    const { router } = mount(CardControlsScreen, {}, async () => Promise.reject(new Error('down')));
+    router.push('/card/controls');
+    await settle();
+    await act(async () => void fireEvent.click(screen.getByTestId('controls-back')));
+    expect(router.history).toEqual(['/card']);
   });
 });

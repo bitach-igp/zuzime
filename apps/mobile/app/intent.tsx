@@ -3,14 +3,23 @@
 import { useEffect, useMemo } from 'react';
 import { useApi } from '../src/api.ts';
 import { Banner, Button, Card, ListRow, Screen, Skeleton } from '../src/components/index.ts';
+import type { ListRowProps } from '../src/components/ListRow.tsx';
 import { t, useLocale } from '../src/i18n.ts';
 import { useStore } from '../src/model.ts';
 import { useRouter } from '../src/navigation.ts';
 import { useSeenStore } from '../src/seen-store.ts';
 import { useSession } from '../src/session.ts';
 import { partyIdOf } from './pay/pay.model.ts';
-import { createIntentGate, createIntentModel, type IntentModel } from './intent.model.ts';
+import { createIntentGate, createIntentModel, type IntentKey, type IntentModel } from './intent.model.ts';
 import { useRequestLinksOn } from './pay/request-link.tsx';
+
+/** The tile of each choice (T-1949), as the actions on Home are drawn. */
+const ICONS: Record<IntentKey, NonNullable<ListRowProps['icon']>> = {
+  send: { name: 'arrow-up-right', tint: 'blue' },
+  receive: { name: 'arrow-down-left', tint: 'green' },
+  add: { name: 'plus', tint: 'pink' },
+  convert: { name: 'arrow-left-right', tint: 'orange' },
+};
 
 export default function IntentScreen() {
   const api = useApi();
@@ -38,8 +47,8 @@ export function IntentView({ model }: { model: IntentModel }) {
       {s.mode === 'error' ? <Banner tone="warning" body={t('intent.error', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="intent-error" /> : null}
       {s.choices.length > 0 ? (
         <Card testID="intent-choices">
-          {s.choices.map((c, i) => (
-            <ListRow key={c.key} title={t(c.label, locale)} subtitle={t(c.hint, locale)} onPress={() => model.choose(c.key)} last={i === s.choices.length - 1} testID={`intent-${c.key}`} />
+          {s.choices.map((c) => (
+            <ListRow key={c.key} title={t(c.label, locale)} subtitle={t(c.hint, locale)} icon={ICONS[c.key]} onPress={() => model.choose(c.key)} testID={`intent-${c.key}`} />
           ))}
         </Card>
       ) : null}

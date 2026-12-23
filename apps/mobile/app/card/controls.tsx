@@ -4,7 +4,7 @@ import { useEffect } from 'react';
 import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { useParams, useRouter } from '../../src/navigation.ts';
+import { finish, useParams, useRouter } from '../../src/navigation.ts';
 import { controlRows, type CardModel } from './card.model.ts';
 import { useChosenCard, useCardModel } from './index.tsx';
 
@@ -31,11 +31,12 @@ export function CardControlsView({ model }: { model: CardModel }) {
   // A read that failed, or one that found no card (T-1964): say which, with a way to the card screen.
   if (s.mode === 'none' || !card) {
     return (
-      <Screen title={t('card.controls.title', locale)} testID="screen-card-controls" footer={<Button label={t('common.back', locale)} variant="secondary" onPress={() => router.replace('/card')} testID="controls-back" />}>
+      <Screen title={t('card.controls.title', locale)} testID="screen-card-controls" footer={<Button label={t('common.back', locale)} variant="secondary" onPress={() => finish(router, '/card')} testID="controls-back" />}>
         {s.mode === 'error' ? (
           <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="controls-error" />
         ) : (
-          <EmptyState title={t('card.none.title', locale)} body={t('card.none.body', locale)} />
+          // Cards that are all closed are not a missing identity check (T-1950).
+          <EmptyState title={t(s.cards.length ? 'card.controls.closed.title' : 'card.none.title', locale)} body={t(s.cards.length ? 'card.controls.closed.body' : 'card.none.body', locale)} />
         )}
       </Screen>
     );

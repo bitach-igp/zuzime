@@ -4,7 +4,7 @@
 import { useEffect, useMemo, type ReactElement } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
-import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton } from '../../src/components/index.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
@@ -82,14 +82,15 @@ export function KycView({ model }: { model: KycModel }) {
       {s.mode === 'rejected' ? (
         <>
           <Banner tone="danger" title={t('kyc.rejected.title', locale)} body={t('kyc.rejected.body', locale)} testID="kyc-rejected" />
-          <Card>
-            {s.reasons.map((r, i) => (
-              <ListRow key={`${r.key}-${i}`} title={t(r.key, locale, r.vars)} last={i === s.reasons.length - 1} />
-            ))}
-          </Card>
+          {s.reasons.length > 0 ? (
+            <Card>
+              {s.reasons.map((r, i) => (
+                <ListRow key={`${r.key}-${i}`} title={t(r.key, locale, r.vars)} last={i === s.reasons.length - 1} />
+              ))}
+            </Card>
+          ) : null}
         </>
       ) : null}
-      {s.mode === 'none' ? <Txt tone="secondary">{t('kyc.subtitle', locale)}</Txt> : null}
     </Screen>
   );
 }
