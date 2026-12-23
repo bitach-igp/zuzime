@@ -180,7 +180,7 @@ describe('TST-NOT-001 the words of the SMS, push notices and emails', () => {
 
   it('a security text says what to do if it was not the member', () => {
     const security = unique(copied(sent).filter((s) => s.category === 'security').map((s) => s.template));
-    expect(security).toEqual(['auth.otp', 'card.perdiem.frozen', 'card.perdiem.unfrozen', 'security.account_recovered', 'security.new_device_sign_in', 'security.passkey_added', 'security.sign_in_method_added', 'security.sign_in_method_removed']);
+    expect(security).toEqual(['auth.otp', 'card.perdiem.frozen', 'card.perdiem.unfrozen', 'security.account_recovered', 'security.new_device_sign_in', 'security.passkey_added', 'security.passkey_removed', 'security.sign_in_method_added', 'security.sign_in_method_removed']);
     for (const t of texts) if (security.includes(t.template) && t.part === 'body') expect(t.text, at(t)).toMatch(t.locale === 'en' ? /\b(If this was not you, |Not you\? |Did not ask for it\? )\w/ : /(אם זה לא הייתם אתם, |לא ביקשתם\? )[א-ת]/);
   });
 

@@ -423,6 +423,82 @@ describe('T-1917 sign_in_method_added and sign_in_method_removed', () => {
   });
 });
 
+// T-2008: a removed passkey is told to every device.
+describe('passkey_removed (T-2008, TST-AUTH-006)', () => {
+  const removed = (partyId: string, changeId: string, deviceId: string): AuthEvent => ({ type: 'passkey_removed', partyId, changeId, deviceId, at: NOW.toISOString() });
+
+  it('the event reaches every device once, the one that made the change too, and its message holds the time only', async () => {
+    const m = await member('pr1', '+972502008001');
+    const tablet = 'ExponentPushToken[pr1-b]';
+    await app.services.identity.upsertDevice({ partyId: m.partyId, deviceId: 'tablet-pr1', firstSeenAt: NOW.toISOString(), lastSeenAt: NOW.toISOString(), pushToken: tablet });
+    await app.services.authEvents.emit(removed(m.partyId, 'change-1', 'tablet-pr1'));
+    await app.services.authEventDelivery.run();
+    await app.services.authEventDelivery.run();
+    for (const token of [m.token, tablet]) {
+      expect(alertsTo(token).map((n) => [n.template, n.category, n.channel, n.data])).toEqual([['security.passkey_removed', 'security', 'push', { at: NOW.toISOString() }]]);
+    }
+    expect(await deliveries(m.partyId)).toEqual([{ recipients: 2 }]);
+  });
+
+  it('two removals are two events, and a replay of one adds nothing', async () => {
+    const m = await member('pr2', '+972502008002');
+    const [one, two] = [removed(m.partyId, 'change-1', 'phone-pr2'), removed(m.partyId, 'change-2', 'phone-pr2')];
+    for (const e of [one, two, one]) await app.services.authEvents.emit(e);
+    const kept = await app.services.authEvents.list(m.partyId);
+    expect(kept).toHaveLength(2);
+    expect(kept).toEqual(expect.arrayContaining([one, two]));
+    expect((await db.query<{ key: string }>('select key from ops.auth_event where party_id = $1 order by key', [m.partyId])).rows.map((r) => r.key)).toEqual([`passkey_removed:${m.partyId}:change-1`, `passkey_removed:${m.partyId}:change-2`]);
+    await app.services.authEventDelivery.run();
+    expect(alertsTo(m.token)).toHaveLength(2);
+  });
+
+  it('its push key names the token it goes to, as a hash', async () => {
+    const m = await member('pr3', '+972502008003');
+    await app.services.authEvents.emit(removed(m.partyId, 'change-3', 'phone-pr3'));
+    const keys: string[] = [];
+    const port: NotifyPort = {
+      send: async (n: Notification, k: string) => {
+        if (n.to === m.token) keys.push(k);
+        return host.simulators.notify.send(n, k);
+      },
+      getDelivery: (id) => host.simulators.notify.getDelivery(id),
+    };
+    await new AuthEventDelivery({ db, identity: app.services.identity, notify: () => port, clock: { now: () => NOW }, metrics: { put: () => undefined } }).run();
+    const { id } = (await db.query<{ id: string }>('select id from ops.auth_event where party_id = $1', [m.partyId])).rows[0]!;
+    expect(keys).toEqual([`auth-event:${id}:${sha256Url('phone-pr3').slice(0, 22)}:${sha256Url(m.token).slice(0, 16)}`]);
+    expect(keys[0]!.length).toBeLessThanOrEqual(128);
+  });
+});
+
+describe('an event of a kind this worker does not know (T-2008, TST-AUTH-006)', () => {
+  it('stays undelivered and is counted, stops no event after it, takes no place in the limit, and goes out once from a worker that knows it', async () => {
+    while ((await app.services.authEventDelivery.run()).delivered > 0);
+    const m = await member('uk1', '+972502008004');
+    const { rows } = await db.query<{ def: string }>(`select pg_get_constraintdef(oid) as def from pg_constraint where conname = 'auth_event_type_check'`);
+    await db.query('alter table ops.auth_event drop constraint auth_event_type_check');
+    try {
+      const later = [crypto.randomUUID(), crypto.randomUUID()];
+      for (const [i, id] of later.entries()) {
+        await db.query('insert into ops.auth_event (id, key, type, party_id, device_id, occurred_at) values ($1, $2, $3, $4, $5, $6)', [id, `kind_of_a_later_release:${m.partyId}:change-${i}`, 'kind_of_a_later_release', m.partyId, 'phone-uk1', new Date(NOW.getTime() - 60_000 + i)]);
+      }
+      await app.services.authEvents.emit({ type: 'new_device_sign_in', partyId: m.partyId, deviceId: 'laptop-uk1', at: NOW.toISOString() });
+      // Older than the event this worker knows, and as many as the limit.
+      expect(await app.services.authEventDelivery.run(2)).toEqual({ delivered: 1, failed: 0, gaveUp: 0, expired: 0, unknown: 2, errorClasses: [] });
+      expect(alertsTo(m.token).map((n) => n.template)).toEqual(['security.new_device_sign_in']);
+      const touched = 'select event_id from ops.auth_event_delivery where event_id = any($1::uuid[]) union all select event_id from ops.auth_event_attempt where event_id = any($1::uuid[])';
+      expect((await db.query(touched, [later])).rows).toEqual([]);
+      // The same rows, of a kind the worker knows.
+      await db.query(`update ops.auth_event set type = 'passkey_removed' where id = any($1::uuid[])`, [later]);
+      expect(await app.services.authEventDelivery.run()).toMatchObject({ delivered: 2, unknown: 0 });
+      expect(await app.services.authEventDelivery.run()).toMatchObject({ delivered: 0, unknown: 0 });
+      expect(alertsTo(m.token).map((n) => n.template)).toEqual(['security.new_device_sign_in', 'security.passkey_removed', 'security.passkey_removed']);
+    } finally {
+      await db.query(`delete from ops.auth_event where type = 'kind_of_a_later_release'`);
+      await db.query(`alter table ops.auth_event add constraint auth_event_type_check ${rows[0]!.def}`);
+    }
+  });
+});
+
 describe('T-1846: a security alert is in the member\'s language (REQ-NOT-001)', () => {
   const chose = (partyId: string) => new PostgresPreferenceStore(db).set(partyId, { language: 'he' }, NOW);
   const newDevice = (partyId: string, deviceId: string): AuthEvent => ({ type: 'new_device_sign_in', partyId, deviceId, at: NOW.toISOString() });
