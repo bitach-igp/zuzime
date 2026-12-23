@@ -128,6 +128,16 @@ export interface AuthApi {
   authenticatePasskey(input: { response?: unknown }): Promise<PasskeyAuthenticateResult>;
 }
 
+export type SocialProvider = Schemas['SocialProvider'];
+/** T-1919 (REQ-AUTH-004): a browser sign-in with Apple or Google. `BrowserSignIn` makes the challenge and the verifier; the binding adds this install's device id. */
+export interface SocialApi {
+  /** Both providers, or none while the feature is off. */
+  providers(): Promise<{ providers: readonly SocialProvider[] }>;
+  start(input: { provider: SocialProvider; challenge: string }): Promise<Schemas['SocialSignInStart']>;
+  /** The code is good once. `NOT_FOUND`: the person signed in, and no member is linked to that account. */
+  exchange(input: { code: string; verifier: string }): Promise<Schemas['SocialSignInSession']>;
+}
+
 export interface ClubApi {
   listCatalogue(): Promise<{ items: readonly CatalogueItem[] }>;
   createAddonOrder(input: { sku: string }, idempotencyKey: string): Promise<AddonOrder>;
@@ -583,6 +593,7 @@ export const surfaceOn = (read: () => Promise<unknown>): Promise<boolean> => rea
 export interface Api {
   agent: AgentApi;
   auth: AuthApi;
+  social: SocialApi;
   club: ClubApi;
   help: HelpApi;
   kyc: KycApi;
@@ -649,6 +660,11 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
         client.post('/auth/passkeys/register', { body: { deviceId: session.deviceId(), purpose, ...(deviceName !== undefined ? { deviceName } : {}), ...(response !== undefined ? { response: response as Record<string, never> } : {}), ...(referralCode ? { referralCode } : {}) } }),
       authenticatePasskey: ({ response }) =>
         client.post('/auth/passkeys/authenticate', { body: { deviceId: session.deviceId(), ...(response !== undefined ? { response: response as Record<string, never> } : {}) } }),
+    },
+    social: {
+      providers: () => client.get('/auth/social/providers'),
+      start: ({ provider, challenge }) => client.post('/auth/social/start', { body: { provider, deviceId: session.deviceId(), challenge } }),
+      exchange: ({ code, verifier }) => client.post('/auth/social/exchange', { body: { code, verifier, deviceId: session.deviceId() } }),
     },
     club: {
       listCatalogue: () => client.get('/catalogue'),

@@ -4,6 +4,7 @@
 //
 // Later native cards add their module to `NativeBindings` in this file and the native one, in turn.
 import type { ComponentType } from 'react';
+import type { BrowserSignIn } from './browser-sign-in.ts';
 import type { Device } from './device.ts';
 import type { NativePasskeyModule } from './native-passkeys.ts';
 import type { PushSource } from './push.ts';
@@ -21,6 +22,8 @@ export interface NativeBindings {
   push: PushSource;
   /** The scanner's full-screen sheet (T-1922): the root layout mounts it for a signed-in member. Absent: no camera in this build. */
   scanSheet?: ComponentType;
+  /** The system sign-in browser (T-1919). Absent: no browser in this build. */
+  browserSignIn?: BrowserSignIn;
 }
 
 export function nativeBindings(): NativeBindings | undefined {
