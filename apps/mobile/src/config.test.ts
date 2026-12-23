@@ -474,6 +474,13 @@ describe('the app icon and the splash screen are set and their files are the rig
     expect(files.sort()).toEqual([...referenced].sort());
     for (const f of files) expect(statSync(path.join(dir, f)).size, f).toBeLessThan(1_000_000);
   });
+
+  it('assets/hero holds the four facets files and nothing else, small ones (T-1944)', () => {
+    const dir = path.resolve(here, '../assets/hero');
+    const files = readdirSync(dir).sort();
+    expect(files).toEqual(['facets.png', 'facets.web.png', 'facets@2x.png', 'facets@3x.png']);
+    expect(files.reduce((sum, f) => sum + statSync(path.join(dir, f)).size, 0)).toBeLessThan(50_000);
+  });
 });
 
 describe('the app art is clean: a pure white background, no off-white halo, a transparent adaptive foreground inside the safe zone (T-1701)', () => {

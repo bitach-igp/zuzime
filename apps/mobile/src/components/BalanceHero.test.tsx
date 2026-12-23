@@ -20,7 +20,7 @@ vi.mock('react-native', async (original) => ({
   useWindowDimensions: () => ({ width: phone.width, height: 844, scale: 1, fontScale: phone.fontScale }),
 }));
 
-import { intlLocale, LocaleProvider, type Locale } from '../i18n.ts';
+import { COPY, intlLocale, LocaleProvider, t, type Locale } from '../i18n.ts';
 import { ThemeOverrideProvider, type ThemeMode } from '../theme.ts';
 import { BalanceHero, type HeroPurse } from './BalanceHero.tsx';
 
@@ -119,9 +119,22 @@ describe('TST-UX-001 purses', () => {
     fireEvent.click(shown(ils));
     fireEvent.click(screen.getByText('$1.00 on hold'));
     expect(opened).toEqual(['USD', 'ILS', 'USD']);
-    // Only the name says "See all": the picture has no such line, and no heading over the purses.
+    // Only the name says "See all": the picture has no such line.
     expect(screen.queryByText('See all')).toBeNull();
-    expect(screen.queryByText('Your balance')).toBeNull();
+  });
+
+  it('has the heading "Your balance" for a screen reader, before the purses, drawn in no colour and taking no room', () => {
+    show(card());
+    const heading = screen.getByRole('heading', { name: 'Your balance' });
+    expect(css(heading).color).toBe('rgba(0, 0, 0, 0)');
+    expect(css(heading).position).toBe('absolute');
+    expect(css(heading).pointerEvents).toBe('none');
+    expect(heading.closest('[aria-hidden="true"]')).toBeNull();
+    expect(heading.compareDocumentPosition(screen.getAllByRole('button')[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('the copy no purse reads is gone', () => {
+    for (const locale of ['en', 'he'] as const) expect(COPY[locale]).not.toHaveProperty(['home.purse.available']);
   });
 
   it('the first purse is large on the card; the other sits in a panel with a chevron', () => {
@@ -204,15 +217,54 @@ describe('TST-UX-001 no amount is cut or shortened', () => {
     expect(css(shown(longest)).fontSize).toBe('7px');
   });
 
-  it.each([320, 390, 430])('keeps the labels and the held line in the first part of the card at %i wide; the amounts run on', (width) => {
+  it.each([320, 390, 430])('keeps the labels and the first held line in the first part of the card at %i wide; the amounts run on', (width) => {
     phone.width = width;
     show(card([purse('ILS', ils, { holds: ils, holdsText: 'held one' }), purse('USD', usd, { holds: usd, holdsText: 'held two' })]));
     const cardWidth = width - 2 * light.layout.gutter.mobile;
     // [text, how far from the card's start it begins]
-    for (const [text, start] of [['Shekels available', 22], ['held one', 22], ['Dollars available', 38], ['held two', 38]] as const) {
+    for (const [text, start] of [['Shekels available', 22], ['held one', 22], ['Dollars available', 38]] as const) {
       expect(start + parseFloat(css(textOf(text)).maxWidth)).toBeCloseTo(cardWidth * 0.6, 5);
     }
     for (const amount of [ils, usd]) expect(css(shown(amount)).maxWidth).not.toMatch(/px/);
+    // The dark panel holds the contrast everywhere (T-1938), so a held amount in it has the panel's whole line.
+    expect(css(textOf('held two')).maxWidth).not.toMatch(/px/);
+  });
+});
+
+describe('TST-UX-001 a held amount is never broken', () => {
+  /** A width no glyph exceeds, as shares of the font size (T-1941). */
+  const units = (text: string) => [...text.replace(/[\u200E\u200F]/g, '')].reduce((sum, ch) => sum + (ch === '₪' ? 0.98 : ch === ',' || ch === '.' ? 0.32 : 0.67), 0);
+  const usual = money(1_234_500n, 'ILS');
+
+  it.each(
+    (['en', 'he'] as const).flatMap((locale) => [usual, long, longest].map((held) => [locale, format(held, intlLocale(locale)), held] as const)),
+  )('at 320 and twice the text size, %s: %s fits its line on the card and in the panel', (locale, amount, held) => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    const holdsText = t('home.purse.holds', locale, { amount });
+    show(card([purse('ILS', ils, { holds: held, holdsText }), purse('USD', usd, { holds: held, holdsText })]), 'light', locale);
+    // [currency, the points the amount has: 60% of a 280 card less 22 on the card, the panel's whole line in the panel]
+    for (const [currency, room] of [['ILS', 146], ['USD', 176]] as const) {
+      const line = screen.getByTestId(`home-holds-${currency}`);
+      expect(line.textContent).toBe(holdsText);
+      // An amount too long at the caption size is a piece of the line with a size of its own; the words around it may wrap.
+      const piece = Array.from(line.querySelectorAll('*')).find((el) => el.textContent === amount) ?? line;
+      const size = parseFloat(css(piece).fontSize);
+      expect(size * 2 * units(amount)).toBeLessThanOrEqual(room);
+      // And no smaller than that needs.
+      if (size < 13) expect((size + 1) * 2 * units(amount)).toBeGreaterThan(room);
+      else expect(size).toBe(13);
+      if (held !== longest) expect(size * 2).toBeGreaterThanOrEqual(13);
+      expect(css(piece).color).toBe(rgb(light.color.hero.label));
+    }
+    for (const button of screen.getAllByRole('button')) expect(spoken(button)).toContain(holdsText);
+  });
+
+  it('a held amount that fits is one plain line at the caption size', () => {
+    show(card([purse('ILS', ils, { holds: usual, holdsText: '₪12,345.00 on hold' })]));
+    const line = screen.getByTestId('home-holds-ILS');
+    expect(line.children).toHaveLength(0);
+    expect(css(line).fontSize).toBe('13px');
   });
 });
 

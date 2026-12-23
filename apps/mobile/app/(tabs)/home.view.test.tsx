@@ -227,7 +227,7 @@ describe('Home with every money capability off (T-1696)', () => {
       for (const id of ['home-hero', 'home-empty', 'home-kyc', 'home-recent']) expect(screen.getByTestId(id), id).toBeTruthy();
       expect(screen.getByTestId('home-empty').textContent).toContain(COPY[locale]['home.empty.title']);
       expect(screen.getByTestId('home-kyc').textContent).toContain(COPY[locale]['home.kyc.none']);
-      expect(screen.getByTestId('home-hero').textContent).toContain(COPY[locale]['home.purse.available.USD']);
+      expect(screen.getByTestId('home-hero').textContent).toContain(COPY[locale]['home.hero.label']);
     });
   }
 

@@ -93,16 +93,37 @@ export function BalanceHero({ label, ils, usd, purses, testID }: BalanceHeroProp
   if (purses && purses.length > 0) {
     const [first, ...others] = purses as [HeroPurse, ...HeroPurse[]];
     const name = (p: HeroPurse, amount: string) => [p.availableLabel, amount, p.holdsText, p.seeAllLabel].filter(Boolean).join('. ');
-    const held = (p: HeroPurse, inset: number) =>
-      p.holdsText ? (
-        <Txt variant="caption" tone="heroLabel" testID={`home-holds-${p.currency}`} style={short(inset)}>
-          {p.holdsText}
+    /** The line about held money. The words may wrap; the amount gets a smaller size of its own before it would be broken. */
+    const held = (p: HeroPurse, room: number, cap: { maxWidth: number } | null) => {
+      if (!p.holdsText) return null;
+      const amount = p.holds ? format(p.holds, intlLocale(locale)) : '';
+      const [before, ...after] = amount ? p.holdsText.split(amount) : [p.holdsText];
+      const { fontSize } = th.typography.caption;
+      const size = fitFontSize({ text: amount, base: fontSize, width: room, fontScale, min: 1 });
+      return (
+        <Txt variant="caption" tone="heroLabel" testID={`home-holds-${p.currency}`} style={cap}>
+          {after.length && size < fontSize ? (
+            <>
+              {before}
+              <Txt variant="caption" tone="heroLabel" style={{ fontSize: size }}>
+                {amount}
+              </Txt>
+              {after.join(amount)}
+            </>
+          ) : (
+            p.holdsText
+          )}
         </Txt>
-      ) : null;
+      );
+    };
     const amount = format(first.available, intlLocale(locale));
     return (
       <View testID={testID} style={frame}>
         {backdrop}
+        {/* The design draws no heading over the purses; a screen reader still finds one, in the card's top inset. */}
+        <Txt variant="label" accessibilityRole="header" style={styles.unseen}>
+          {label}
+        </Txt>
         <View style={inside}>
           <Pressable accessibilityRole="button" accessibilityLabel={name(first, amount)} onPress={first.onOpen} testID={`home-wallet-${first.currency}`} style={({ pressed }) => [styles.touch, { minHeight: th.size.touch }, pressed ? styles.pressed : null]}>
             <View testID={`home-purse-${first.currency}`}>
@@ -112,7 +133,7 @@ export function BalanceHero({ label, ils, usd, purses, testID }: BalanceHeroProp
               <Txt variant="moneyHero" tone="heroText" style={mainSize(amount)}>
                 {amount}
               </Txt>
-              {held(first, INSET)}
+              {held(first, short(INSET).maxWidth, short(INSET))}
             </View>
           </Pressable>
           {others.map((p, i) => {
@@ -137,7 +158,8 @@ export function BalanceHero({ label, ils, usd, purses, testID }: BalanceHeroProp
                   <Txt variant="title2" tone="heroText" tabular style={fitted(other, PANEL_AMOUNT, panelAmountWidth, PANEL_LEAST)}>
                     {other}
                   </Txt>
-                  {held(p, panelInset)}
+                  {/* The dark panel holds the contrast everywhere (T-1938): no cap on this line. */}
+                  {held(p, panelAmountWidth, null)}
                 </View>
                 <Icon name="chevron-right" size={th.icon.size.md} color={hero.accent} />
               </Pressable>
@@ -177,4 +199,5 @@ const styles = StyleSheet.create({
   panel: { flexDirection: 'row', alignItems: 'center' },
   panelText: { flex: 1 },
   pressed: { opacity: 0.8 },
+  unseen: { position: 'absolute', top: 0, color: 'transparent', pointerEvents: 'none' },
 });
