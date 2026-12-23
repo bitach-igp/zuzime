@@ -24,6 +24,7 @@ import { LocaleProvider, t, useLocale, type Locale } from '../src/i18n.ts';
 import { useInsets } from '../src/insets';
 import { OpenerProvider, type Opener } from '../src/linking.ts';
 import { forgetUnsettledOrder } from './card/card.model.ts';
+import { forgetEsimPurchase } from './club/esim.model.ts';
 import { forgetUnanswered } from './payout/payout.model.ts';
 import { forgetNotificationSaves } from './settings/notifications.model.ts';
 import { CONSENT_HREF, ConsentGateProvider, createConsentGate, legalBuild, type ConsentGate } from '../src/consent.ts';
@@ -186,6 +187,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       resetSharedAppearance(shared);
       forgetUnanswered();
       forgetUnsettledOrder();
+      forgetEsimPurchase();
       setReleased(false);
       return;
     }

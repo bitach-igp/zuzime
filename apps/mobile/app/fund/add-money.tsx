@@ -124,7 +124,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
         </Card>
       ) : s.receipt ? (
         <Card testID="fund-receipt">
-          <Txt variant="title2">{t('fund.receipt.title', locale)}</Txt>
+          <Txt variant="title2">{t(s.receipt.state === 'processing' ? 'fund.receipt.processingTitle' : 'fund.receipt.title', locale)}</Txt>
           <Txt testID="fund-receipt-paid">{t('fund.receipt.paid', locale, { paid: fmt(s.receipt.paid, locale) })}</Txt>
           <Txt testID="fund-receipt-credited">{t('fund.receipt.credited', locale, { credited: fmt(s.receipt.credited, locale) })}</Txt>
           {s.receipt.rateVersion !== undefined ? <Txt tone="secondary">{t('fund.receipt.rate', locale, { version: s.receipt.rateVersion })}</Txt> : null}

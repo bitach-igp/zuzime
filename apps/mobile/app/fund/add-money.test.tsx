@@ -119,6 +119,20 @@ describe('P07 add money screen (T-0524)', () => {
     expect(screen.getByTestId('fund-receipt-processing')).toBeTruthy();
   });
 
+  it.each(['en', 'he'] as const)('a processing receipt does not say the money was added; a settled one does (%s)', async (locale) => {
+    for (const [state, title] of [['requires_action', 'fund.receipt.processingTitle'], ['settled', 'fund.receipt.title']] as const) {
+      const model = mount({ id: 'l1', amount: { minor: '2500', currency: 'USD' }, state, ...(state === 'requires_action' ? { clientSecret: 's' } : {}) }, { locale });
+      await screen.findByTestId('fund-amount');
+      await act(async () => model.setMethod('card'));
+      await act(async () => model.setAmount('25'));
+      await act(async () => model.confirm());
+      const card = screen.getByTestId('fund-receipt');
+      expect(card.textContent).toContain(COPY[locale][title]);
+      if (state === 'requires_action') expect(card.textContent).not.toContain(COPY[locale]['fund.receipt.title']);
+      cleanup();
+    }
+  });
+
   it('links to auto-reload (T-0525)', async () => {
     mount({ id: 'l1', amount: { minor: '5000', currency: 'USD' }, state: 'settled' });
     const link = await screen.findByTestId('fund-auto-reload');
