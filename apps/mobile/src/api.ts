@@ -230,6 +230,12 @@ export interface CardsApi {
   startProvisioning(id: string, wallet: 'apple' | 'google', deviceId: string, clientData: Record<string, string>, idempotencyKey: string): Promise<ProvisioningPayload>;
 }
 
+/** The changes P09 makes: the same two calls as the owner's, answered to a funder in the narrow shape (T-1976). */
+export interface FunderCardChangesApi {
+  setStatus(id: string, status: 'frozen' | 'active', idempotencyKey: string): Promise<FunderCard>;
+  updateControls(id: string, patch: CardControlsPatch, idempotencyKey: string): Promise<FunderCard>;
+}
+
 /** P09 (T-1973): the funder's own read of a paid-for member's card; `getCard` is the owner's alone. */
 export interface FunderCardsApi {
   funderControls(id: string): Promise<FunderCard>;
@@ -835,8 +841,10 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       listCards: () => client.get('/cards'),
       getCard: (id) => client.get('/cards/{id}', { path: { id } }),
       funderControls: (id) => client.get('/cards/{id}/controls', { path: { id } }),
-      setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey, ...(status === 'frozen' ? {} : { stepUp: true as const }) }),
-      updateControls: (id, patch, idempotencyKey) => client.patch('/cards/{id}/controls', { path: { id }, body: patch, idempotencyKey }),
+      // The contract answers Card to the owner and FunderCard to a funder (T-1976). The funder's screen reads these two as
+      // `FunderCardChangesApi`, which asks for no more than the narrow shape holds.
+      setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey, ...(status === 'frozen' ? {} : { stepUp: true as const }) }) as Promise<Card>,
+      updateControls: (id, patch, idempotencyKey) => client.patch('/cards/{id}/controls', { path: { id }, body: patch, idempotencyKey }) as Promise<Card>,
       orderPhysical: (shipTo, idempotencyKey) => client.post('/cards/physical', { body: { shipTo }, idempotencyKey }),
       replaceVirtual: (idempotencyKey) => client.post('/cards/virtual', { idempotencyKey, stepUp: true as const }),
       activate: (id, last4, idempotencyKey) => client.post('/cards/{id}/activate', { path: { id }, body: { last4 }, idempotencyKey }),

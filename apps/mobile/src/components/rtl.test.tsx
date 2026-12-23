@@ -28,7 +28,6 @@ const PHYSICAL = /\b(margin|padding|border)(Left|Right)\w*\b|[{,\s](left|right)\
 /** Fixed sizes on purely decorative shapes that never hold text, each with its reason. */
 const DECORATIVE_FIXED = new Map<string, string>([
   ['src/components/Screen.tsx', 'the 120 × 120 empty-state illustration placeholder'],
-  ['src/components/QrCode.tsx', 'the 160 × 160 QR placeholder'],
   ['app/club/esim/usage.tsx', 'the 12-point usage meter bar'],
 ]);
 
@@ -48,7 +47,10 @@ describe('every component and screen mirrors and scales (T-0013)', () => {
       expect(tag, file).toMatch(/\ballowFontScaling\b/);
       expect(tag, file).not.toMatch(/allowFontScaling=\{false\}/);
     }
-    expect(SOURCES.filter(({ text }) => /numberOfLines|adjustsFontSizeToFit/.test(text)).map((s) => s.file)).toEqual([]);
+    // One listed clamp (T-1971): an address an assistant publishes about itself, up to 200 characters, is held to two lines with its start
+    // kept, so that it does not fill the consent screen. What Zuz says about the assistant, its host, is never clamped.
+    const clamps = SOURCES.flatMap(({ file, text }) => [...text.matchAll(/numberOfLines=|adjustsFontSizeToFit/g)].map(() => file));
+    expect(clamps).toEqual(['app/connect/[id].tsx']);
   });
 
   it('puts no fixed height or width on anything that holds a label; only listed decorative shapes have one', () => {

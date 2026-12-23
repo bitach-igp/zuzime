@@ -98,6 +98,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
           {p.amount ? <Txt tone="secondary">{t('proposal.purse', locale, { currency: p.amount.currency })}</Txt> : null}
           {s.preview && p.amount && s.preview.received.currency !== p.amount.currency ? <Txt tone="secondary" testID="proposal-receives">{t('proposal.receives', locale, { received: fmt(fromWire(s.preview.received), locale) })}</Txt> : null}
           <Txt variant="caption" tone="secondary" testID="proposal-assistant">{p.untrusted.clientName ? t('proposal.from', locale, { assistant: p.untrusted.clientName }) : t('proposal.fromUnknown', locale)}</Txt>
+          {p.assistant.host ? <Txt variant="caption" testID="proposal-assistant-host">{t('connect.host', locale, { host: `\u2066${p.assistant.host}\u2069` })}</Txt> : null}
           {actionable(p, now) && left ? <Txt variant="caption" tone="secondary" testID="proposal-time-left">{left.h > 0 ? t('proposal.timeLeft', locale, left) : t('proposal.minutesLeft', locale, { m: left.m })}</Txt> : null}
           {canApprove(p, now) && !s.approved && p.kind === 'card_purchase' && p.approvalValidMinutes !== undefined ? <Txt testID="proposal-minutes">{t('proposal.minutesToBuy', locale, { m: p.approvalValidMinutes })}</Txt> : null}
           {canAct && p.change?.lockedByFunder ? <Banner tone="warning" body={t('proposal.funderLocked', locale)} testID="proposal-funder-locked" /> : null}
@@ -125,7 +126,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
           <Card>
             {s.items.map((item, i) => {
               const w = sentence(item, locale);
-              return <ListRow key={item.id} title={t(w.key, locale, w.vars)} subtitle={item.untrusted.clientName ?? ''} onPress={() => void model.open(item.id)} last={i === s.items.length - 1} testID={`proposal-row-${item.id}`} />;
+              return <ListRow key={item.id} title={t(w.key, locale, w.vars)} subtitle={[item.untrusted.clientName, item.assistant.host && `\u2066${item.assistant.host}\u2069`].filter(Boolean).join(' · ')} onPress={() => void model.open(item.id)} last={i === s.items.length - 1} testID={`proposal-row-${item.id}`} />;
             })}
           </Card>
         )

@@ -441,3 +441,46 @@ describe('M11 the list of conversions (T-1966)', () => {
     expect(COPY[locale]['fx.processing']).not.toContain(locale === 'en' ? 'set aside' : 'בצד');
   });
 });
+
+describe('M11 the look of converting (T-1953, TST-UX-001)', () => {
+  const usd = { minor: '100000', currency: 'USD' };
+  const row = (id: string, state: FxListItem['state']): FxListItem => ({ id, createdAt: '2026-11-01T09:00:00Z', from: { minor: '10000', currency: 'USD' }, state, setAside: false });
+
+  async function open(items: FxListItem[], locale: Locale) {
+    const fx = { conversions: async () => items } as unknown as FxApi & FxCloseApi & FxListApi;
+    const model = createFxModel({ fx, accounts: async () => ({ items: [{ id: 'a', currency: 'USD', settled: usd, holds: { minor: '0', currency: 'USD' }, available: usd }] as never }), newKey: () => 'k', now: () => new Date(0), locale });
+    render(
+      <LocaleProvider value={locale}>
+        <ConvertView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+  }
+  const before = (a: string, b: string) => Boolean(screen.getByTestId(a).compareDocumentPosition(screen.getByTestId(b)) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const headings = () => screen.getAllByRole('heading').map((h) => h.textContent);
+
+  it.each(['en', 'he'] as const)('only unfinished conversions stand above the form; finished ones are below it (%s)', async (locale) => {
+    await open([row('p', 'processing'), row('c', 'converted'), row('n', 'not_converted')], locale);
+    expect([before('fx-item-p', 'fx-amount'), before('fx-amount', 'fx-item-c'), before('fx-item-c', 'fx-item-n')]).toEqual([true, true, true]);
+    expect(headings()).toEqual(expect.arrayContaining([COPY[locale]['fx.list.title'], COPY[locale]['fx.list.earlier']]));
+  });
+
+  it.each(['en', 'he'] as const)('with finished ones only, their list has the list\'s own title and nothing stands above the form (%s)', async (locale) => {
+    await open([row('c', 'converted')], locale);
+    expect(screen.queryByTestId('fx-list')).toBeNull();
+    expect(before('fx-amount', 'fx-item-c')).toBe(true);
+    expect(headings()).toContain(COPY[locale]['fx.list.title']);
+    expect(headings()).not.toContain(COPY[locale]['fx.list.earlier']);
+  });
+
+  it.each([['en', '→'], ['he', '←']] as const)('the swap is a button of at least 44 points with the arrow icon, spoken as before (%s)', async (locale, arrow) => {
+    await open([], locale);
+    const swap = screen.getByRole('button', { name: `${COPY[locale]['fx.swap']} ${arrow} ILS` });
+    expect(swap.getAttribute('data-testid')).toBe('fx-swap');
+    expect(Array.from(swap.querySelectorAll('img')).map((i) => /([a-z0-9-]+)\.png$/.exec(i.getAttribute('src') ?? '')?.[1])).toEqual(['arrow-left-right']);
+    expect(swap.textContent).not.toContain(arrow);
+    expect(parseFloat(getComputedStyle(swap).minHeight)).toBeGreaterThanOrEqual(44);
+    await act(async () => void fireEvent.click(swap));
+    expect(screen.getByRole('button', { name: `${COPY[locale]['fx.swap']} ${arrow} USD` })).toBeTruthy();
+  });
+});

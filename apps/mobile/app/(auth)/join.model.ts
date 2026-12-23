@@ -78,6 +78,8 @@ export function createJoinModel(deps: JoinDeps): JoinModel {
         store.patch({ mode: 'done', busy: false });
         if (!left) deps.router.replace('/');
       } catch (e) {
+        // The session ended under the request (T-1975): offer sign-in here, so the same member can come back to this invite.
+        if (!deps.signedIn()) return store.patch({ mode: 'signin', busy: false });
         if (errorIs(e, { status: 409 })) {
           // Expired, cancelled or taken since the preview: read it again to say which.
           store.patch({ busy: false });

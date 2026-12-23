@@ -433,6 +433,19 @@ describe('the app binds no emergency case operation (T-1856)', () => {
   });
 });
 
+describe('the built app binds the eSIM usage read (T-1972, TST-ESIM-001)', () => {
+  it('has getUsage, which answers as unavailable while there is no usage read', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    await expect(createRootDeps(config).api.esim.getUsage('8997200000012345678')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', status: 503 });
+  });
+
+  it('no cast stands between the layout and the type of what sdkApi is given', () => {
+    const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '_layout.tsx'), 'utf8');
+    const call = source.split('\n').find((line) => line.includes('const api = sdkApi('))!;
+    expect(call).not.toMatch(/\bas (unknown|any|never)\b|Parameters<typeof sdkApi>/);
+  });
+});
+
 describe('the device reaches every screen (T-0528)', () => {
   it('a screen that reads the device renders under the root layout instead of throwing "DeviceProvider is missing"', async () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
@@ -2933,7 +2946,8 @@ describe('a link that was declined stays declined (T-1949)', () => {
 
     it.each([false, true])('not declined, it still comes back after sign-in (consent owed: %s)', async (consentOwed) => {
       const t = await onLink(name, false);
-      expect(await t.nextSignIn(consentOwed)).toBe(after(consentOwed, t.link));
+      // T-1975: the consent screen is not given the link in its address; the held link is what brings the member back.
+      expect(await t.nextSignIn(consentOwed)).toBe(after(consentOwed, consentOwed ? '/' : t.link));
     });
 
     it('declined and then opened again, it is held again', async () => {

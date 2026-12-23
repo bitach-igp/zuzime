@@ -28,8 +28,9 @@ export function CardControlsView({ model }: { model: CardModel }) {
       </Screen>
     );
   }
-  // A read that failed, or one that found no card (T-1964): say which, with a way to the card screen.
-  if (s.mode === 'none' || !card) {
+  // A read that failed, or one that found no card (T-1964): say which, with a way to the card screen. A closed card has no
+  // controls, also when another card is open (T-1972).
+  if (s.mode === 'none' || !card || card.status === 'closed') {
     return (
       <Screen title={t('card.controls.title', locale)} testID="screen-card-controls" footer={<Button label={t('common.back', locale)} variant="secondary" onPress={() => finish(router, '/card')} testID="controls-back" />}>
         {s.mode === 'error' ? (

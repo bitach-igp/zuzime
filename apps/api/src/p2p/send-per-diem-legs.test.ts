@@ -58,7 +58,7 @@ beforeAll(async () => {
     holds,
     kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'),
     identity,
-    noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), clock: () => NOW }),
+    noticeGate: new NoticeGate({ db, identity, port: new NotifySimulator(), optOuts: { isOptedOut: async () => false }, clock: () => NOW }),
     preferences: new PreferenceService(db),
     rates: new RateService(db, new ApprovalService(db), new AuditService(db)),
     markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS },

@@ -617,7 +617,8 @@ describe('the WAF rate-limits the SSO paths per IP (T-1133)', () => {
 
   it('the start regex covers exactly the start operations and the other regex the callback and exchange, from routes.ts', () => {
     const routes = read('apps/api/src/routes.ts');
-    const sso = [...routes.matchAll(/path: '([^']*sso[^']*)'/g)].map((m) => `/v1${m[1]!.replace(/\{[^}]+\}/g, '0198f0a1-0000-7000-8000-000000000000')}`);
+    // The staff-only unlink under /admin/ (T-1816) is no sign-in path: it needs a staff token and a step-up.
+    const sso = [...routes.matchAll(/path: '((?!\/admin\/)[^']*sso[^']*)'/g)].map((m) => `/v1${m[1]!.replace(/\{[^}]+\}/g, '0198f0a1-0000-7000-8000-000000000000')}`);
     expect(sso.length).toBeGreaterThanOrEqual(4);
     for (const p of sso) expect([start.test(p), other.test(p)], p).toEqual(p.endsWith('/start') ? [true, false] : [false, true]);
     for (const p of ['/v1/institutions/x/rosters', '/v1/institutions/x/sso', '/v1/sso', '/v1/sso/other', '/v1/auth/otp/start', '/v2/sso/callback', '/v1/institutions/x/y/sso/start']) expect(start.test(p) || other.test(p), p).toBe(false);
