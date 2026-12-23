@@ -343,7 +343,7 @@ export class ClosureService {
   /** A refund that was never sent and will not be: its set-aside is returned, once, then it ends `cancelled`. */
   private async withdraw(t: Transfer, now: Date): Promise<Transfer> {
     const { held, returned } = await this.journalsOf(t);
-    if (held && !returned) await this.returnAside(t, held, 'created', { loadCorrected: true }, now);
+    if (held && !returned) await this.returnAside(t, held, 'created', { loadNotStanding: true }, now);
     return this.d.transfers.apply(t.id, 'cancel', now, { reason: 'the load is not settled with its journals in force' });
   }
 

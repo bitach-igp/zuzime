@@ -301,8 +301,8 @@ export class LedgerCorrections {
     const existing = await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key]);
     if (existing.rowCount && existing.rowCount > 0) return;
     // The rules are read and the reversal posted in one transaction, under the locks of the rules. A refusal posts nothing and leaves the
-    // request approved with no reversal. No rule reads anything this key writes, so a second execution waiting for a lock finds the
-    // first reversal.
+    // request approved with no reversal. A second execution that waited for a lock finds the first reversal, or is refused by a rule that reads
+    // what the first one posted: either way there is one reversal.
     const rules = (await rulesFor(this.db, journalId)) ?? [];
     const guard = async (tx: SqlClient): Promise<void> => {
       for (const rule of rules) await rule.lock(tx);
