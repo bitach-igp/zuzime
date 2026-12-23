@@ -1,16 +1,18 @@
 // Tab bar (T-0671): a row of tabs along the bottom, each at least 44 points tall, the active one marked with `selected` and the
 // brand colour. On native the row mirrors with I18nManager (start/end edges only); on react-native-web it sets `direction` from the locale,
-// so the first tab sits at the reading start in both.
-import { Platform, Pressable, StyleSheet, View } from 'react-native';
+// so the first tab sits at the reading start in both. Each tab is its icon over its label (T-1939); the active one has the heavier icon,
+// a bold label and the action colour.
+import { Platform, Pressable, StyleSheet, View, type TextStyle } from 'react-native';
 import { useLocale } from '../i18n.ts';
 import { useTheme } from '../theme.ts';
+import { Icon, type TabIconName } from './Icon.tsx';
 import { Txt } from './Txt.tsx';
 
 export interface TabItem {
   key: string;
   label: string;
-  /** A short glyph shown above the label; decorative, hidden from screen readers. */
-  glyph: string;
+  /** The icon above the label; decorative, hidden from screen readers. */
+  icon: TabIconName;
 }
 
 export interface TabBarProps {
@@ -33,11 +35,9 @@ export function TabBar({ items, active, onSelect, testID }: TabBarProps) {
       {items.map((t) => {
         const on = t.key === active;
         return (
-          <Pressable key={t.key} accessibilityRole="tab" accessibilityLabel={t.label} accessibilityState={{ selected: on }} aria-selected={on} onPress={() => onSelect(t.key)} style={[styles.tab, { minHeight: 44, paddingVertical: th.space[2] }]}>
-            <Txt variant="callout" tone={on ? 'action' : 'secondary'} accessibilityElementsHidden importantForAccessibility="no">
-              {t.glyph}
-            </Txt>
-            <Txt variant="micro" tone={on ? 'action' : 'secondary'}>
+          <Pressable key={t.key} accessibilityRole="tab" accessibilityLabel={t.label} accessibilityState={{ selected: on }} aria-selected={on} onPress={() => onSelect(t.key)} style={[styles.tab, { minHeight: 44, paddingTop: 10, paddingBottom: th.space[2], gap: th.space[1] }]}>
+            <Icon name={on ? `${t.icon}-active` : t.icon} size={th.icon.size.lg} color={on ? th.color.action.primary : th.color.text.secondary} />
+            <Txt variant="micro" tone={on ? 'action' : 'secondary'} style={{ fontWeight: String(on ? th.font.weight.bold : th.font.weight.medium) as TextStyle['fontWeight'] }}>
               {t.label}
             </Txt>
           </Pressable>
@@ -47,4 +47,4 @@ export function TabBar({ items, active, onSelect, testID }: TabBarProps) {
   );
 }
 
-const styles = StyleSheet.create({ bar: { flexDirection: 'row', alignSelf: 'stretch' }, tab: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 2 } });
+const styles = StyleSheet.create({ bar: { flexDirection: 'row', alignSelf: 'stretch' }, tab: { flex: 1, alignItems: 'center', justifyContent: 'center' } });

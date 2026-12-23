@@ -7,8 +7,9 @@
 // One outcome per request (T-1885): a request leaves `open` for `paid` inside the transaction that posts or holds its send
 // (`claimRequest`, the send's guard), and for `declined`, `cancelled` or `expired` only while the row is still `open`.
 //
-// Texts (T-1752, request-notices.ts): a new request tells its payer, once however many calls raced to make it, and the call that moved one to
-// `declined` tells its requester, each after the write is committed. A claimed link, a cancel, an expiry and a replay tell nobody.
+// Texts (T-1752, request-notices.ts): a request tells its payer once, and the call that moved one to `declined` tells its requester, each after
+// the write is committed. The replay of a create or a split tells the payers an earlier run did not reach. A claimed link, a cancel and an
+// expiry tell nobody.
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -150,6 +151,7 @@ export class PaymentRequestService {
     const existing = await this.byKey(key);
     if (existing) {
       if (existing.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+      await this.notices.received([existing], now);
       return view(existing);
     }
     const request = await this.insert({ key, requester: requesterPartyId, payer, amount, note, now });
@@ -157,7 +159,7 @@ export class PaymentRequestService {
     return view(request);
   }
 
-  /** POST /splits: one request per other participant. Idempotent by key (the split id is derived from it). */
+  /** POST /splits: one request per other participant, all stored together or none. Idempotent by key (the split id is derived from it). */
   async split(requesterPartyId: string, body: unknown, key: string, now: Date): Promise<SplitView> {
     const b = (body ?? {}) as { total?: unknown; participants?: unknown; note?: unknown };
     const total = parseAmount(b.total);
@@ -176,11 +178,15 @@ export class PaymentRequestService {
     const existing = await this.bySplitKey(key);
     if (existing.length > 0) {
       if (existing[0]!.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+      await this.notices.received(existing, now);
       return { id: existing[0]!.splitId!, total: toWire(total), share: toWire(existing[0]!.amount), requests: existing.map(view) };
     }
     const splitId = uuidv7(now);
-    const requests: PaymentRequest[] = [];
-    for (const [i, payer] of others.entries()) requests.push(await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }));
+    const requests = await this.db.transaction(async (tx) => {
+      const stored: PaymentRequest[] = [];
+      for (const [i, payer] of others.entries()) stored.push(await this.insert({ key: `${key}:${i}`, requester: requesterPartyId, payer, amount: share, note, now, splitId }, tx));
+      return stored;
+    });
     await this.notices.received(requests, now);
     return { id: splitId, total: toWire(total), share: toWire(share), requests: requests.map(view) };
   }
