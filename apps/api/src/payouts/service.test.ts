@@ -153,7 +153,8 @@ describe('TST-PO-002: cooling off, approval, settlement and reversal', () => {
     expect((await app.services.payouts.view(t)).state).toBe('reversed');
     const pushes = notifySim().sent.slice(before);
     expect(pushes).toHaveLength(1);
-    expect(pushes[0]).toMatchObject({ channel: 'push', to: 'ExponentPushToken[noa]', template: 'money.payout_failed', category: 'money', data: { reason: 'ACCOUNT_CLOSED', transferId: id } });
+    expect(pushes[0]).toMatchObject({ channel: 'push', to: 'ExponentPushToken[noa]', template: 'money.payout_failed', category: 'money' });
+    expect(pushes[0]!.data).toEqual({ amount: '\u20aa2,000.00', reason: 'ACCOUNT_CLOSED', transferId: id });
     expect((await db.query<{ first_settled_at: string | null }>(`select first_settled_at from ops.payee where party_id = $1 and iban = $2`, [member, IL2])).rows[0]!.first_settled_at).toBeNull();
   });
 
@@ -927,5 +928,52 @@ describe('T-1845: a payout notice is in the payer\'s language (REQ-NOT-001)', ()
 
   it('a member with neither gets English', async () => {
     expect(await told(async () => undefined)).toEqual(['en']);
+  });
+});
+
+describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () => {
+  let seq = 0;
+  /** A member with a phone token and a payout of 1,234.50 at the rail, which will refuse it. */
+  async function atRail(language: 'en' | 'he') {
+    const n = seq++;
+    const partyId = uuidv7(now);
+    const token = `ExponentPushToken[amount-${n}]`;
+    await app.services.identity.createUser({ partyId, phone: `+97250189${String(4000 + n)}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });
+    await app.services.identity.upsertDevice({ partyId, deviceId: `amount-${n}`, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: token });
+    await app.services.accounts.provisionMember(partyId);
+    await runLoad(app.services.loads, { payerPartyId: partyId, memberPartyId: partyId, method: 'card', amount: money(200_000n, 'ILS'), paymentMethodId: 'pm_ok' }, `amount-fund-${n}`, now);
+    await new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
+    await app.services.payouts.request(partyId, { payee: { iban: IL2, name: 'FAIL' }, amount: { minor: '123450', currency: 'ILS' }, reference: 'tuition' }, `amount-po-${n}`, now);
+    const t = (await app.services.transfers.byKey(`amount-po-${n}`))!;
+    const told = (template: string) => notifySim().sent.filter((m) => m.to === token && m.template === template).map((m) => m.data);
+    return { partyId, t, told };
+  }
+  const text = { en: '\u20aa1,234.50', he: '\u20671,234.50 \u20aa\u2069' } as const;
+
+  it.each(['en', 'he'] as const)('the text carries the formatted amount and no minor units (%s)', async (language) => {
+    const { t, told } = await atRail(language);
+    await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+    expect(told('money.payout_checking')).toEqual([{ amount: text[language], transferId: t.id }]);
+    expect((await hook(sim().nextWebhook((await vendorPayoutOf(t.id))!))).status).toBe(200);
+    expect(told('money.payout_failed')).toEqual([{ amount: text[language], reason: 'ACCOUNT_CLOSED', transferId: t.id }]);
+  });
+
+  it('a notice that throws leaves the hold in place', async () => {
+    const { t } = await atRail('en');
+    const down = vi.spyOn(notifySim(), 'send').mockRejectedValue(new Error('no channel'));
+    await (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+    expect(down).toHaveBeenCalledTimes(1);
+    expect(await app.services.payouts.isHeld(t)).toBe(true);
+  });
+
+  it('a notice that throws leaves the payout failed and its money returned, and the step answers', async () => {
+    const { partyId, t, told } = await atRail('en');
+    expect((await app.services.accounts.purses(partyId)).find((p) => p.currency === 'ILS')!.available.minor).toBe(76_550n);
+    const down = vi.spyOn(notifySim(), 'send').mockRejectedValue(new Error('no channel'));
+    expect(await app.services.payouts.fail(t, 'ACCOUNT_CLOSED', now)).toMatchObject({ state: 'failed' });
+    expect(down).toHaveBeenCalledTimes(1);
+    expect(await app.services.transfers.get(t.id)).toMatchObject({ state: 'failed', failureCode: 'ACCOUNT_CLOSED' });
+    expect((await app.services.accounts.purses(partyId)).find((p) => p.currency === 'ILS')!.available.minor).toBe(200_000n);
+    expect(told('money.payout_failed')).toEqual([]);
   });
 });
