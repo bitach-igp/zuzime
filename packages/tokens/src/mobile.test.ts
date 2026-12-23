@@ -30,8 +30,13 @@ const STATUSES = ['success', 'warning', 'danger'] as const;
 
 const textPairs: readonly Pair[] = [
   ...on('text.primary', 'bg.canvas', 'bg.surface', 'bg.sunken', 'bg.stone', 'action.primarySubtle'),
-  ...on('text.secondary', 'bg.canvas', 'bg.surface'),
-  ...on('text.onAction', 'action.primary', 'action.primaryHover', 'status.danger'),
+  // bg.sunken: a neutral badge and a pressed row. primarySubtle: a member's own message in a help case.
+  ...on('text.secondary', 'bg.canvas', 'bg.surface', 'bg.sunken', 'action.primarySubtle'),
+  // text.secondary as a fill: the dimmed card art.
+  ...on('text.onAction', 'action.primary', 'action.primaryHover', 'status.danger', 'text.secondary'),
+  // A banner's body and its tertiary button on a status fill (the info banner is primarySubtle, above).
+  ...STATUSES.flatMap((s) => on('text.primary', `status.${s}Subtle`)),
+  ...STATUSES.flatMap((s) => on('action.primary', `status.${s}Subtle`)),
   ...on('action.primary', 'bg.canvas', 'bg.surface', 'action.primarySubtle'),
   ...on('action.onSubtle', 'action.primarySubtle'),
   ...TINTS.flatMap((c) => on(`tint.${c}.ink`, `tint.${c}.fill`)),
