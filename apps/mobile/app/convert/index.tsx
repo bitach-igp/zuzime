@@ -110,8 +110,10 @@ export function ConvertView({ model }: { model: FxModel }) {
     );
   }
   // The unfinished ones stand above the form; the finished ones, which can be many, below it.
-  const unfinished = s.conversions?.filter((c) => c.state === 'processing') ?? [];
-  const finished = s.conversions?.filter((c) => c.state !== 'processing') ?? [];
+  // One whose amount is still set aside is not finished, whatever its state.
+  const stillOpen = (c: FxListItem) => c.state === 'processing' || c.setAside;
+  const unfinished = s.conversions?.filter(stillOpen) ?? [];
+  const finished = s.conversions?.filter((c) => !stillOpen(c)) ?? [];
   const late = s.result ? [] : model.lateWords();
   // While it is still being processed, that is the line to show.
   const open = s.busy || s.result || s.notice?.key === 'fx.processing' ? undefined : model.openLine();

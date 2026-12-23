@@ -3,7 +3,7 @@
 import { useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { uuidv7, type Currency } from '@zuz/domain';
-import { subjectOf, useApi } from '../../src/api.ts';
+import { subjectOf, useApi, type Load } from '../../src/api.ts';
 import { onAppActive } from '../../src/app-active.ts';
 import { pendingLoad } from '../../src/pending-load.ts';
 import { useSession } from '../../src/session.ts';
@@ -14,10 +14,20 @@ import { Banner, Button, Card, ListRow, Screen, SegmentedControl, Skeleton, Text
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useOpener } from '../../src/linking.ts';
+import { markupPercent } from '../convert/fx.model.ts';
 import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { createAddMoneyModel, crossCurrency, fmt, institutionNeeded, offeredMethods, parseAmount, type AddMoneyModel } from './add-money.model.ts';
 
 const CURRENCIES: readonly Currency[] = ['USD', 'ILS'];
+
+/** Only a settled load says the money was added, and only settled or held says it was paid; any other state reads as being confirmed. */
+const BEING_CONFIRMED = { title: 'fund.receipt.processingTitle', paid: 'fund.receipt.asked', credited: 'fund.receipt.toCredit' } as const;
+const receiptWords = (state: Load['state']) =>
+  state === 'settled'
+    ? ({ title: 'fund.receipt.title', paid: 'fund.receipt.paid', credited: 'fund.receipt.credited' } as const)
+    : state === 'on_hold'
+      ? ({ title: 'fund.receipt.heldTitle', paid: 'fund.receipt.paid', credited: 'fund.receipt.heldCredit' } as const)
+      : BEING_CONFIRMED;
 
 export function useAddMoneyModel(): AddMoneyModel {
   const api = useApi();
@@ -149,12 +159,12 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
         </Card>
       ) : s.receipt ? (
         <Card testID="fund-receipt">
-          <Txt variant="title2">{t(s.receipt.state === 'processing' ? 'fund.receipt.processingTitle' : 'fund.receipt.title', locale)}</Txt>
-          <Txt testID="fund-receipt-paid">{t('fund.receipt.paid', locale, { paid: fmt(s.receipt.paid, locale) })}</Txt>
-          <Txt testID="fund-receipt-credited">{t(s.receipt.state === 'processing' ? 'fund.receipt.toCredit' : 'fund.receipt.credited', locale, { credited: fmt(s.receipt.credited, locale) })}</Txt>
+          <Txt variant="title2">{t(receiptWords(s.receipt.state).title, locale)}</Txt>
+          <Txt testID="fund-receipt-paid">{t(receiptWords(s.receipt.state).paid, locale, { paid: fmt(s.receipt.paid, locale) })}</Txt>
+          <Txt testID="fund-receipt-credited">{t(receiptWords(s.receipt.state).credited, locale, { credited: fmt(s.receipt.credited, locale) })}</Txt>
           {s.receipt.rateVersion !== undefined ? <Txt tone="secondary">{t('fund.receipt.rate', locale, { version: s.receipt.rateVersion })}</Txt> : null}
           {s.receipt.state === 'on_hold' && s.receipt.holdUntil ? <Banner tone="warning" body={t('fund.receipt.held', locale, { date: dateText(s.receipt.holdUntil, locale) })} testID="fund-receipt-hold" /> : null}
-          {s.receipt.state === 'processing' ? <Banner tone="info" body={t('fund.receipt.processing', locale)} testID="fund-receipt-processing" /> : null}
+          {receiptWords(s.receipt.state) === BEING_CONFIRMED ? <Banner tone="info" body={t('fund.receipt.processing', locale)} testID="fund-receipt-processing" /> : null}
         </Card>
       ) : s.held ? null : (
         <>
@@ -185,6 +195,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
                 <Card testID="fund-quote-card">
                   <Txt variant="title2">{t('fund.quote.lands', locale, { credited: fmt({ minor: BigInt(s.quote.total.minor), currency: s.quote.total.currency }, locale) })}</Txt>
                   <Txt tone="secondary">{t('fund.quote.rate', locale, { rate: s.quote.rate, version: s.quote.rateVersion ?? '—' })}</Txt>
+                  <Txt tone="secondary">{t('fx.markup', locale, { percent: markupPercent(s.quote.markupBps), markup: fmt({ minor: BigInt(s.quote.markup.minor), currency: s.quote.markup.currency }, locale) })}</Txt>
                   <Txt variant="caption" tone="secondary" testID="fund-countdown">{t('fund.quote.countdown', locale, { s: s.secondsLeft })}</Txt>
                 </Card>
               ) : null}

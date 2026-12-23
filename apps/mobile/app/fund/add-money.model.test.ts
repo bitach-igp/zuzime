@@ -123,7 +123,7 @@ describe('P07 add money (T-0524)', () => {
     await model.setPurse('ILS');
     now = new Date(NOW.getTime() + 31_000);
     model.tick();
-    expect(model.store.get()).toMatchObject({ quote: undefined, notice: { key: 'fund.quote.expired' } });
+    expect(model.store.get()).toMatchObject({ quote: undefined, notice: { key: 'fund.quote.ranOut' } });
     await model.confirm();
     expect(loads).toHaveLength(0);
     expect(quotes).toHaveLength(2);
@@ -1782,5 +1782,148 @@ describe('TST-WAL-002 choose the institution (T-1781)', () => {
       await t.model.confirm();
       expect(t.s()).toMatchObject({ memberPartyId: OTHER, enrolmentId: undefined, institutions: undefined, attemptKey: 'key-other' });
     });
+  });
+});
+
+/** A quote answered when the test says so. */
+function later() {
+  let answer!: (q: FxQuote) => void;
+  let fail!: (e: Error) => void;
+  const quote = new Promise<FxQuote>((resolve, reject) => ((answer = resolve), (fail = reject))) as unknown as FxQuote;
+  return { quote, answer, fail };
+}
+const ANOTHER_MEMBER = '0190aaaa-0000-7000-8000-0000000000ff';
+
+describe('P07 a quote stands only beside what it was asked for (T-2032, TST-WAL-006)', () => {
+  const CHANGES = {
+    amount: (m: AddMoneyModel) => m.setAmount('200'),
+    currency: (m: AddMoneyModel) => void m.setCurrency('ILS'),
+    purse: (m: AddMoneyModel) => void m.setPurse('USD'),
+    member: (m: AddMoneyModel) => m.setMember(ANOTHER_MEMBER),
+  };
+  async function asking(quotes: FxQuote[]) {
+    const t = setup({ quotes, members: [{ partyId: SELF, self: true }, { partyId: ANOTHER_MEMBER, self: false }] });
+    await t.model.load();
+    t.model.setAmount('100');
+    return { ...t, first: t.model.setPurse('ILS') };
+  }
+
+  it.each(Object.keys(CHANGES) as (keyof typeof CHANGES)[])('an answer that comes after the %s changed is dropped', async (what) => {
+    const one = later();
+    const t = await asking([one.quote]);
+    CHANGES[what](t.model);
+    one.answer(quoteFor('10000', '37000'));
+    await t.first;
+    expect(t.model.store.get()).toMatchObject({ quote: undefined, secondsLeft: 0, busy: false, error: undefined });
+  });
+
+  it('a refusal of a quote for an amount that is gone says nothing', async () => {
+    const one = later();
+    const t = await asking([one.quote]);
+    t.model.setAmount('200');
+    one.fail(new Problem('LIMIT_EXCEEDED', 422));
+    await t.first;
+    expect(t.model.store.get()).toMatchObject({ error: undefined, busy: false });
+  });
+
+  it('with a newer quote on its way, the older answer neither shows nor ends the wait', async () => {
+    const one = later();
+    const two = later();
+    const t = await asking([one.quote, two.quote]);
+    t.model.setAmount('200');
+    const second = t.model.requote();
+    one.answer(quoteFor('10000', '37000'));
+    await t.first;
+    expect(t.model.store.get()).toMatchObject({ quote: undefined, busy: true });
+    two.answer(quoteFor('20000', '74000'));
+    await second;
+    expect(t.model.store.get()).toMatchObject({ quote: { total: { minor: '74000' } }, busy: false });
+  });
+});
+
+describe('P07 the words of a rate that ran out (T-2032, TST-WAL-006)', () => {
+  async function quoted(opts: Parameters<typeof setup>[0] = {}) {
+    let now = NOW;
+    const t = setup({ now: () => now, ...opts });
+    await t.model.load();
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    return { ...t, pass: () => void (now = new Date(NOW.getTime() + 31_000)) };
+  }
+  const first = quoteFor('10000', '37000');
+
+  it('says to ask for a new one, and the words go once one is asked for and stands', async () => {
+    const t = await quoted();
+    t.pass();
+    t.model.tick();
+    expect(t.model.store.get().notice).toEqual({ key: 'fund.quote.ranOut' });
+    await t.model.requote();
+    expect(t.model.store.get()).toMatchObject({ quote: { quoteId: 'q1' }, notice: undefined });
+  });
+
+  it('a confirm at zero that gets no new quote claims none, and drops the old one', async () => {
+    const t = await quoted({ quotes: [first, new Problem('PROVIDER_UNAVAILABLE', 503)] });
+    t.pass();
+    await t.model.confirm();
+    expect(t.model.store.get()).toMatchObject({ quote: undefined, secondsLeft: 0, notice: { key: 'fund.quote.ranOut' }, error: { key: 'common.error.unavailable' } });
+    expect(t.loads).toHaveLength(0);
+  });
+
+  it('a load refused as expired with no new quote to be had claims none', async () => {
+    const t = await quoted({ quotes: [first, new Problem('PROVIDER_UNAVAILABLE', 503)], loads: [new Problem('QUOTE_EXPIRED', 409)] });
+    await t.model.confirm();
+    expect(t.model.store.get()).toMatchObject({ quote: undefined, notice: { key: 'fund.quote.ranOut' } });
+  });
+});
+
+describe('P07 no word about the rate over a payment that was sent (T-2032, TST-WAL-006)', () => {
+  const usd = { minor: '10000', currency: 'USD' as const };
+  async function sent(opts: Parameters<typeof setup>[0] = {}) {
+    let now = NOW;
+    const t = setup({ now: () => now, ...opts });
+    await t.model.load();
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    /** The lock runs out, and the screen's clock ticks. */
+    const pass = () => {
+      now = new Date(NOW.getTime() + 31_000);
+      t.model.tick();
+    };
+    return { ...t, pass };
+  }
+  const silent = { quote: undefined, secondsLeft: 0, notice: undefined };
+
+  it('while the request is in flight', async () => {
+    let answer!: () => void;
+    const t = await sent({ onPost: () => new Promise<void>((resolve) => (answer = resolve)) });
+    const confirming = t.model.confirm();
+    await Promise.resolve();
+    t.pass();
+    expect(t.model.store.get()).toMatchObject({ sending: true, ...silent });
+    answer();
+    await confirming;
+  });
+
+  it('over a payment that is held because no answer came', async () => {
+    const t = await sent({ loads: [new Problem('PROVIDER_UNAVAILABLE', 503)] });
+    await t.model.confirm();
+    t.pass();
+    expect(t.model.store.get()).toMatchObject({ held: { unknown: true }, ...silent });
+  });
+
+  it('over a payment pending on its page, also before the lock ends', async () => {
+    const page = { url: 'https://pay.example/1', expiresAt: new Date(NOW.getTime() + 600_000).toISOString() };
+    const t = await sent({ loads: [{ id: 'l1', amount: usd, state: 'requires_action', action: { type: 'payment_page', ...page } }] });
+    await t.model.confirm();
+    expect(t.model.store.get().pending).toBeDefined();
+    t.model.tick();
+    expect(t.model.store.get()).toMatchObject(silent);
+  });
+
+  it('over a receipt', async () => {
+    const t = await sent();
+    await t.model.confirm();
+    t.pass();
+    expect(t.model.store.get()).toMatchObject({ receipt: { state: 'settled' }, ...silent });
   });
 });
