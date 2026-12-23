@@ -4586,7 +4586,73 @@ paths:
               schema: { $ref: "#/components/schemas/FxRate" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/ledger/journals:
+    get:
+      operationId: listAdminLedgerJournals
+      tags: [admin]
+      summary: Ledger journals of one transfer, party or account, newest posting first
+      description: >-
+        REQ-LED-001, REQ-ADM-002 (T-1808). Give exactly one of transferId, partyId and accountId (none, two or a malformed id is 422).
+        partyId means every ledger account the party owns; a journal on two of them is listed once. Newest posting first, 50 a page;
+        a cursor is good only for the filter it was given with. An id that names nothing lists nothing. Staff token with the finance role.
+      security: [{ staff: [] }]
+      parameters:
+        - { name: transferId, in: query, required: false, schema: { type: string, format: uuid } }
+        - { name: partyId, in: query, required: false, schema: { type: string, format: uuid } }
+        - { name: accountId, in: query, required: false, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: A page of journals
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/AdminLedgerJournal" } }
+                  nextCursor: { type: string }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/ledger/journals/{id}:
+    get:
+      operationId: getAdminLedgerJournal
+      tags: [admin]
+      summary: One ledger journal with its postings
+      description: REQ-LED-001, REQ-ADM-002 (T-1808). An unknown or malformed id answers 404. Staff token with the finance role.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The journal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminLedgerJournal" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/ledger-corrections:
+    get:
+      operationId: listAdminLedgerCorrections
+      tags: [admin]
+      summary: Ledger corrections, newest first, optionally of one status
+      description: >-
+        REQ-LED-001, REQ-ADM-002 (T-1808). Every correction ever proposed, 50 a page; a cursor is good only for the status it was given
+        with. A correction still waiting for approvals is awaiting_second_approval, and expired once its expiresAt has passed. The reason
+        is text a person typed: show it as text. Staff token with the finance role.
+      security: [{ staff: [] }]
+      parameters:
+        - { name: status, in: query, required: false, schema: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] } }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: A page of corrections
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/LedgerCorrection" } }
+                  nextCursor: { type: string }
+        default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: proposeAdminLedgerCorrection
       tags: [admin]
@@ -6897,6 +6963,29 @@ components:
         requestedBy: { type: string }
         expiresAt: { type: string, format: date-time }
         payload: { type: object, additionalProperties: true }
+    AdminLedgerJournal:
+      type: object
+      required: [id, kind, effectiveAt, createdAt, postings]
+      properties:
+        id: { type: string, format: uuid }
+        kind: { type: string }
+        effectiveAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+        transferId: { type: string, format: uuid }
+        reversesId: { type: string, format: uuid, description: The journal this one reverses }
+        reversedById: { type: string, format: uuid, description: The journal that reverses this one }
+        postings:
+          type: array
+          description: In the order they were written; the amounts sum to zero per currency
+          items:
+            type: object
+            required: [accountId, accountType, currency, amountMinor]
+            properties:
+              accountId: { type: string, format: uuid }
+              accountType: { type: string, enum: [wallet, pending, institution_master, partner_settlement, fx_position, fee_income, interchange_income, addon_payable, suspense, payout_reserve] }
+              ownerPartyId: { type: string, format: uuid, description: The party that owns the account; absent for an account of the club }
+              currency: { type: string, enum: [USD, ILS] }
+              amountMinor: { type: string, pattern: "^-?\\d+$", description: Signed minor units }
     LedgerCorrection:
       type: object
       required: [id, journalId, reason, status, approvals, required, requestedBy, expiresAt]

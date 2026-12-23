@@ -1015,7 +1015,11 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * Ledger corrections, newest first, optionally of one status
+         * @description REQ-LED-001, REQ-ADM-002 (T-1808). Every correction ever proposed, 50 a page; a cursor is good only for the status it was given with. A correction still waiting for approvals is awaiting_second_approval, and expired once its expiresAt has passed. The reason is text a person typed: show it as text. Staff token with the finance role.
+         */
+        readonly get: operations["listAdminLedgerCorrections"];
         readonly put?: never;
         /**
          * Propose reversing one journal; two other finance users must approve it
@@ -1062,6 +1066,46 @@ export interface paths {
          * @description REQ-ADM-002 (T-0685). The proposer may withdraw it. Staff token with the finance role.
          */
         readonly post: operations["rejectAdminLedgerCorrection"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/ledger/journals": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Ledger journals of one transfer, party or account, newest posting first
+         * @description REQ-LED-001, REQ-ADM-002 (T-1808). Give exactly one of transferId, partyId and accountId (none, two or a malformed id is 422). partyId means every ledger account the party owns; a journal on two of them is listed once. Newest posting first, 50 a page; a cursor is good only for the filter it was given with. An id that names nothing lists nothing. Staff token with the finance role.
+         */
+        readonly get: operations["listAdminLedgerJournals"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/ledger/journals/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One ledger journal with its postings
+         * @description REQ-LED-001, REQ-ADM-002 (T-1808). An unknown or malformed id answers 404. Staff token with the finance role.
+         */
+        readonly get: operations["getAdminLedgerJournal"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5365,6 +5409,43 @@ export interface components {
             /** @enum {string} */
             readonly market: "US" | "IL";
             readonly name: string;
+        };
+        readonly AdminLedgerJournal: {
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** Format: date-time */
+            readonly effectiveAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            readonly kind: string;
+            /** @description In the order they were written; the amounts sum to zero per currency */
+            readonly postings: readonly {
+                /** Format: uuid */
+                readonly accountId: string;
+                /** @enum {string} */
+                readonly accountType: "wallet" | "pending" | "institution_master" | "partner_settlement" | "fx_position" | "fee_income" | "interchange_income" | "addon_payable" | "suspense" | "payout_reserve";
+                /** @description Signed minor units */
+                readonly amountMinor: string;
+                /** @enum {string} */
+                readonly currency: "USD" | "ILS";
+                /**
+                 * Format: uuid
+                 * @description The party that owns the account; absent for an account of the club
+                 */
+                readonly ownerPartyId?: string;
+            }[];
+            /**
+             * Format: uuid
+             * @description The journal that reverses this one
+             */
+            readonly reversedById?: string;
+            /**
+             * Format: uuid
+             * @description The journal this one reverses
+             */
+            readonly reversesId?: string;
+            /** Format: uuid */
+            readonly transferId?: string;
         };
         /** @description One pending request, with what the reviewer needs. The text fields are the member's own untrusted plain text. */
         readonly AdminQualification: {
@@ -9736,6 +9817,33 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listAdminLedgerCorrections: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly status?: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of corrections */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["LedgerCorrection"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly proposeAdminLedgerCorrection: {
         readonly parameters: {
             readonly query?: never;
@@ -9828,6 +9936,58 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminLedgerJournals: {
+        readonly parameters: {
+            readonly query?: {
+                readonly accountId?: string;
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly partyId?: string;
+                readonly transferId?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of journals */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["AdminLedgerJournal"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getAdminLedgerJournal: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The journal */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminLedgerJournal"];
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };
