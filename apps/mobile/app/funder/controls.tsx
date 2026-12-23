@@ -17,7 +17,7 @@ export default function FunderControlsScreen() {
 }
 
 /** "You set this" and Hand back, for a key the funder holds. */
-function HandBack({ card, k, model, busy, locale }: { card: CardData; k: FunderKey; model: ControlsModel; busy: boolean; locale: Locale }) {
+function HandBack({ card, k, model, busy, locale }: { card: Pick<CardData, 'lockedByFunder'>; k: FunderKey; model: ControlsModel; busy: boolean; locale: Locale }) {
   if (!card.lockedByFunder.includes(k)) return null;
   return <ListRow title={t('controls.locked', locale)} trailing={t('controls.handBack', locale)} onPress={() => void (busy ? undefined : model.release(k))} last testID={`controls-release-${k}`} />;
 }
