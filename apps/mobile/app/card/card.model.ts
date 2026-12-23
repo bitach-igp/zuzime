@@ -242,7 +242,9 @@ export function createCardModel(deps: CardDeps): CardModel {
   let screen = 0;
   /** The newest read of the cards: an older one that answers after it is dropped. */
   let reads = 0;
-  const replace = (card: Card) => store.set((s) => ({ ...s, cards: s.cards.some((c) => c.id === card.id) ? s.cards.map((c) => (c.id === card.id ? card : c)) : [card, ...s.cards], selectedId: card.id, mode: 'ready' }));
+  // A change's answer may come without the shipment (T-1976: the processor could not be read after it): the one held stays.
+  const merged = (card: Card, held: Card): Card => (card.shipping || !held.shipping ? card : { ...card, shipping: held.shipping });
+  const replace = (card: Card) => store.set((s) => ({ ...s, cards: s.cards.some((c) => c.id === card.id) ? s.cards.map((c) => (c.id === card.id ? merged(card, c) : c)) : [card, ...s.cards], selectedId: card.id, mode: 'ready' }));
   const selected = () => {
     const s = store.get();
     return s.closed ?? s.cards.find((c) => c.id === s.selectedId) ?? primaryCard(s.cards);

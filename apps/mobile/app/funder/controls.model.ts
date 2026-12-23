@@ -3,7 +3,7 @@
 // locked for the member, who sees the reason in M21; "Hand back" releases a key to the member. A retry of the same
 // change keeps its Idempotency-Key, so a timeout or a passkey prompt never turns one tap into two changes; a new change
 // takes a new key. Freezing needs no passkey; unfreezing does, as it does for the member.
-import { errorIs, type CardControlsPatch, type CardsApi, type FunderCard, type FunderCardsApi } from '../../src/api.ts';
+import { errorIs, type CardControlsPatch, type FunderCard, type FunderCardChangesApi, type FunderCardsApi } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { needsPasskey } from '../card/card.model.ts';
@@ -36,7 +36,7 @@ export interface ControlsState {
 }
 
 export interface ControlsDeps {
-  cards: Pick<CardsApi, 'updateControls' | 'setStatus'> & FunderCardsApi;
+  cards: FunderCardChangesApi & FunderCardsApi;
   newKey: () => string;
 }
 

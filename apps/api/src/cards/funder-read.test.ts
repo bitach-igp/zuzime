@@ -1,9 +1,9 @@
 // T-1973 GET /cards/{id}/controls over the dispatcher (REQ-CRD-005): the funder of a member's card reads its status,
 // last four digits, the four controls the funder screen sets and the keys the funder holds, and nothing else. The owner,
 // a former funder, another member's funder, a stranger and a funder whose membership is not running get 404 alike.
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
+import { CardIssuingError, CardIssuingSimulator, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -127,15 +127,105 @@ describe('what a change answers the funder (T-1973)', () => {
     await db.query(`update cards.card set type = $2 where id = $1`, [cardId, type]);
     const patched = await ben.send('PATCH', `/cards/${cardId}/controls`, { 'idempotency-key': `patch-${type}` }, { online: true });
     const answers = [patched, await status(ben, 'frozen', `freeze-${type}`), await status(ben, 'frozen', `freeze-again-${type}`), await status(ben, 'active', `unfreeze-${type}`)];
+    // The narrow FunderCard (T-1976): no token list, shipment, type or limit at all.
     for (const r of answers) {
       expect(r.status).toBe(200);
-      expect(r.body).toMatchObject({ tokens: [] });
-      expect(r.body).not.toHaveProperty('shipping');
+      expect(Object.keys(r.body as object).sort()).toEqual(['controls', 'id', 'last4', 'lockedByFunder', 'status']);
+      expect(Object.keys((r.body as { controls: object }).controls).sort()).toEqual(['atm', 'blockedMccs', 'online']);
     }
     await db.query(`update cards.card set locked_by_funder = '{}' where id = $1`, [cardId]);
   });
 
   it('the owner still gets the wallet tokens back from a change', async () => {
     expect((await status(dana, 'frozen', 'owner-freeze-1')).body).toMatchObject({ tokens: [{ wallet: 'apple', deviceId: 'iphone-1' }] });
+  });
+});
+
+describe('who may change a card, and what each is answered (T-1976, TST-CRD-005)', () => {
+  let seq = 0;
+  const key = () => `t1976-${String(++seq).padStart(6, '0')}`;
+  const patch = (p: Person, body: object = { online: false }, id = cardId) => p.send('PATCH', `/cards/${id}/controls`, { 'idempotency-key': key() }, body);
+  const status = (p: Person, to: 'frozen' | 'active' | 'closed', id = cardId) => p.send('POST', `/cards/${id}/status`, { 'idempotency-key': key(), 'x-step-up': p.stepUp }, { status: to });
+  const stored = async () => (await db.query<{ status: string; controls: unknown; locked_by_funder: string[] }>(`select status, controls, locked_by_funder from cards.card where id = $1`, [cardId])).rows[0]!;
+  const reset = () => db.query(`update cards.card set controls = $2, locked_by_funder = '{}' where id = $1`, [cardId, JSON.stringify({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } })]);
+  beforeEach(async () => void (await reset()));
+
+  it('answers the funder the narrow shape, with what changed', async () => {
+    const r = await patch(ben, { online: false, dailyLimit: { minor: '5000', currency: 'ILS' } });
+    expect(r).toMatchObject({ status: 200 });
+    expect(r.body).toEqual({ ...NARROW(), controls: { online: false, atm: false, blockedMccs: [] }, lockedByFunder: ['online', 'dailyLimit'] });
+    expect((await status(ben, 'frozen')).body).toEqual({ ...NARROW(), status: 'frozen', controls: { online: false, atm: false, blockedMccs: [] }, lockedByFunder: ['online', 'dailyLimit'] });
+  });
+
+  it.each(['active', 'past_due', 'paused'])('the funder changes while the membership is %s', async (state) => {
+    await membership(state);
+    expect((await patch(ben)).status).toBe(200);
+    expect((await status(ben, 'frozen')).status).toBe(200);
+    expect((await status(ben, 'active')).status).toBe(200);
+  });
+
+  it.each(['incomplete', 'cancelled'])('is 404 and changes nothing while the membership is %s, as the read is', async (state) => {
+    await membership(state);
+    const before = await stored();
+    for (const r of [await patch(ben), await status(ben, 'frozen'), await status(ben, 'active')]) expect(r).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
+    expect(await stored()).toEqual(before);
+  });
+
+  it('someone tied to the member by a funding link alone neither reads nor changes the card', async () => {
+    const invite = uuidv7(NOW);
+    await db.query(
+      `insert into billing.funding_link_invite (id, idempotency_key, kind, funder_party_id, member_name, contact_kind, contact, token_hash, status, expires_at, last_sent_at, sent_by, created_at)
+       values ($1, 'link-t1976', 'from_funder', $2, 'Dana', 'email', 'dana@example.com', 'hash-t1976', 'open', $3, $4, $2, $4)`,
+      [invite, tal.party, new Date(NOW.getTime() + 86_400_000), NOW],
+    );
+    await db.query(`insert into billing.funding_link (id, member_party_id, funder_party_id, source, invite_id, status, created_at) values ($1, $2, $3, 'funder_invite', $4, 'active', $5)`, [uuidv7(NOW), dana.party, tal.party, invite, NOW]);
+    const before = await stored();
+    for (const r of [await read(tal), await patch(tal), await status(tal, 'frozen'), await status(tal, 'closed')]) expect(r).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
+    expect(await stored()).toEqual(before);
+  });
+
+  it('a closed card: the funder reads it as closed, and no change is made', async () => {
+    await db.query(`update cards.card set status = 'closed' where id = $1`, [cardId]);
+    expect((await read(ben)).body).toMatchObject({ status: 'closed' });
+    const before = await stored();
+    for (const r of [await patch(ben), await status(ben, 'frozen'), await status(ben, 'active')]) expect(r).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(await status(ben, 'closed')).toMatchObject({ status: 404 });
+    expect(await stored()).toEqual(before);
+  });
+
+  it('a member who funds themselves is the owner: the full card from a change, no funder read, no locks', async () => {
+    await db.query(`update billing.membership set funder_party_id = member_party_id where id = $1`, [membershipId]);
+    try {
+      const r = await patch(dana);
+      expect(r.body).toMatchObject({ type: 'virtual', tokens: [{ wallet: 'apple' }], lockedByFunder: [] });
+      expect((await status(dana, 'frozen')).body).toMatchObject({ type: 'virtual', tokens: [{ wallet: 'apple' }] });
+      expect(await read(dana)).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
+      expect(await patch(ben)).toMatchObject({ status: 404 });
+    } finally {
+      await db.query(`update billing.membership set funder_party_id = $2 where id = $1`, [membershipId, ben.party]);
+    }
+  });
+
+  it('an owner’s change to a physical card answers 200 without the shipment when the processor cannot be read afterwards', async () => {
+    await db.query(`update cards.card set type = 'physical' where id = $1`, [cardId]);
+    const down = vi.spyOn(CardIssuingSimulator.prototype, 'getCard').mockRejectedValue(new CardIssuingError('PROVIDER_UNAVAILABLE', 'down'));
+    try {
+      const answers = [await patch(dana), await status(dana, 'frozen'), await status(dana, 'frozen'), await status(dana, 'active')];
+      expect(down).toHaveBeenCalled();
+      for (const r of answers) {
+        expect(r).toMatchObject({ status: 200, body: { id: cardId, type: 'physical' } });
+        expect(r.body).not.toHaveProperty('shipping');
+      }
+      expect((await stored()).controls).toMatchObject({ online: false });
+      // A repeat of an activation or a close that already landed is the same.
+      const activated = await dana.send('POST', `/cards/${cardId}/activate`, { 'idempotency-key': key(), 'x-step-up': dana.stepUp }, { last4: '0000' });
+      expect(activated).toMatchObject({ status: 200, body: { status: 'active' } });
+      await db.query(`update cards.card set status = 'closed' where id = $1`, [cardId]);
+      expect(await status(dana, 'closed')).toMatchObject({ status: 200, body: { status: 'closed' } });
+      // A plain read has landed nothing: it still says the processor is unavailable.
+      expect((await dana.send('GET', `/cards/${cardId}`)).status).toBe(503);
+    } finally {
+      down.mockRestore();
+    }
   });
 });
