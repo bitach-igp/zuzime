@@ -12,10 +12,11 @@ import { isPgError } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { WINDOW_MS, type AutoReloadView } from './auto-reload.ts';
-import { runLoad } from './loads.ts';
+import { applyVendorState, runLoad } from './loads.ts';
 
 let db: TestDatabase;
 let app: App;
+let host: SimulatorHost;
 const NOW = new Date('2026-11-02T09:00:00Z');
 let now = NOW;
 let member = '';
@@ -33,7 +34,7 @@ const available = async () => (await app.services.accounts.purses(member)).find(
 
 beforeAll(async () => {
   db = await createTestDatabase();
-  const host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
+  host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
   app = createApp({ db, registry: host.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'esim.airalo': true }) });
   const s = app.services;
   const started = await s.otp.start({ phone: '+12125550101', locale: 'en' });
@@ -132,6 +133,53 @@ describe('/accounts/{id}/auto-reload', () => {
     expect(await s.autoReload.due(now)).not.toContainEqual(expect.objectContaining({ accountId: usdWallet }));
     now = new Date(now.getTime() + 1);
     expect(await s.autoReload.due(now)).toContainEqual(expect.objectContaining({ accountId: usdWallet }));
+  });
+
+  it('starts no load while the load of the last attempt has no end, whatever the rule says by then; once it ended the next may start (T-2024)', async () => {
+    const s = app.services;
+    const rule = async () => (await s.autoReload.byAccount(usdWallet))!;
+    const made = async () => (await db.query<{ n: number }>(`select count(*)::int as n from ops.transfer where kind = 'load' and to_party_id = $1`, [member])).rows[0]!.n;
+    now = new Date(NOW.getTime() + 10 * WINDOW_MS);
+    await s.autoReload.set(member, usdWallet, RULE, now);
+    host.simulators.funding.loseNextLoadAnswer();
+    await expect(s.autoReload.attempt(await rule(), now)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const [n, before] = [await made(), await available()];
+    const t = (await s.transfers.byKey(`auto-reload:${(await rule()).id}:${now.getTime()}`))!;
+    expect(t.state).toBe('submitted');
+
+    now = new Date(now.getTime() + 25 * 3_600_000);
+    for (const change of [{}, { target: usd('90000') }, { paymentMethodId: 'pm_other' }, { method: 'apple_pay' }]) {
+      await s.autoReload.set(member, usdWallet, { ...RULE, ...change }, now);
+      expect(await s.autoReload.attempt(await rule(), now)).toMatchObject({ outcome: 'in_window' });
+    }
+    await s.autoReload.set(member, usdWallet, { ...RULE, enabled: false }, now);
+    expect(await s.autoReload.attempt(await rule(), now)).toMatchObject({ outcome: 'disabled' });
+    expect((await s.autoReload.due(now)).map((r) => r.accountId)).not.toContain(usdWallet);
+    expect(await made()).toBe(n);
+    expect(await available()).toBe(before);
+
+    // Off or on, the load itself is brought to its end: the charge that was made is booked, once.
+    const { load } = await s.loads.findUnlinked(t, now);
+    await applyVendorState(s.loads, t, load!, t.idempotencyKey, now);
+    expect(await available()).toBe(before + t.amount.minor);
+    await s.autoReload.set(member, usdWallet, { ...RULE, threshold: usd('30000'), target: usd('40000') }, now);
+    expect(await s.autoReload.attempt(await rule(), now)).toMatchObject({ outcome: 'loaded' });
+    expect(await available()).toBe(40_000n);
+    expect(await made()).toBe(n + 1);
+  });
+
+  it('a claim is made only over the attempt that was looked at; an attempt whose load was never sent does not hold the next (T-2024)', async () => {
+    const s = app.services;
+    const rule = async () => (await s.autoReload.byAccount(usdWallet))!;
+    now = new Date(NOW.getTime() + 20 * WINDOW_MS);
+    await s.autoReload.set(member, usdWallet, { ...RULE, threshold: usd('50000'), target: usd('60000') }, now);
+    const read = await rule();
+    const other = new Date(now.getTime() - 2 * WINDOW_MS);
+    await db.query(`update ops.auto_reload set last_attempt_at = $2 where id = $1`, [read.id, other]);
+    expect(await s.autoReload.attempt(read, now)).toMatchObject({ outcome: 'in_window' });
+    await s.transfers.create({ idempotencyKey: `auto-reload:${read.id}:${other.getTime()}`, kind: 'load', fromPartyId: member, toPartyId: member, amount: money(100n, 'USD') }, other);
+    expect(await s.autoReload.attempt(await rule(), now)).toMatchObject({ outcome: 'loaded' });
+    expect(await available()).toBe(60_000n);
   });
 
   it('every row a US app writes carries US: the rule, its loads, a webhook and an add-on order (T-0027)', async () => {

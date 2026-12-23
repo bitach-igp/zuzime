@@ -2,12 +2,13 @@
 // id, the transfer's key and the key of the vendor pull, so however often it runs there is one pull
 // and one settlement journal. The deterministic body is `runLoad` (apps/api/src/wallet/loads.ts); this
 // side runs it under the scheduler (ADR-002) and adds what only the worker does: the sweep that asks the
-// vendor about loads whose webhook never came, so a member's money is never stuck on a lost event.
+// vendor about loads whose webhook never came, so a member's money is never stuck on a lost event. A load whose request got no answer has no
+// vendor id: it is looked up by its key (`findUnlinked`, T-2024). The sweep never makes a load.
 import { applyClosedRefund, markRefundRead, openUnconfirmedRefundCase, pendingClosedRefunds } from '@zuz/api/wallet/load-closed';
 import { refOf } from '@zuz/api/ops/external-ref';
 import { applyVendorState, runLoad, type LoadInput, type LoadRun, type LoadService } from '@zuz/api/wallet/loads';
 import type { Transfer } from '@zuz/api/transfers/service';
-import { FundingError, type FundingPort } from '@zuz/ports';
+import { FundingError, type FundingPort, type Load } from '@zuz/ports';
 
 export const SWEEP_CYCLE_MS = 60_000;
 /** A load the vendor has not confirmed within this long is asked about directly. */
@@ -25,7 +26,7 @@ export interface SweepReport {
   open: number;
   /** Hosted loads failed `PAGE_EXPIRED` by this sweep (T-1460): not also counted in `failed` or `open`. */
   expired: number;
-  /** Expired loads re-read for a late payment (T-1460): never counted in `failed`, `open` or `settled`. */
+  /** Loads failed as unpaid, re-read for a late payment (T-1460, T-2024): never counted in `failed`, `open` or `settled`. */
   watched: number;
   /** How many times the sweep asked the vendor about a load, counting a failed read and the read inside `release` (T-0681). */
   vendorReads: number;
@@ -112,11 +113,15 @@ export class LoadWorkflow {
   }
 
   private async resume(t: Transfer, now: Date, asked: () => void): Promise<{ after: Transfer; expired: boolean }> {
-    // Marked before the take (T-1461): a read that throws, or a load skipped for want of a link, still goes to the back of the queue, so stuck
+    // Marked before the take (T-1461): a read that throws, or a load with no link, still goes to the back of the queue, so stuck
     // loads rotate instead of filling the limit every cycle. A held load keeps T-0558's rule: marked after a read that did not answer `failed`.
     if (t.state !== 'pending_hold') await this.loads.recordAsked(t.id, now);
     const loadId = await this.loads.vendorLoadOf(t.id);
-    if (!loadId) return { after: t, expired: false }; // submitted but the pull never returned: the member's rerun with the same key completes it
+    if (!loadId) {
+      // The pull never returned: the vendor is asked by the load's key, and what it has goes on as any load read here (T-2024).
+      const { after, load } = await this.loads.findUnlinked(t, now, asked);
+      return load ? this.follow(t, load, now) : { after, expired: false };
+    }
     asked();
     let load;
     try {
@@ -134,7 +139,12 @@ export class LoadWorkflow {
     // A held load is asked about once per HELD_RECHECK_MS (T-0558): note this read so the next sweeps leave it alone.
     // Not a `failed` answer: if failing the load then throws, it must be asked again next cycle.
     if (t.state === 'pending_hold' && load.status !== 'failed') await this.loads.recordAsked(t.id, now);
-    // An expired load is only watched for a late payment: the case is opened and nothing is applied (applying could settle a failed load).
+    return this.follow(t, load, now);
+  }
+
+  /** What a fresh read of the vendor's load means for the transfer. */
+  private async follow(t: Transfer, load: Load, now: Date): Promise<{ after: Transfer; expired: boolean }> {
+    // A load failed as unpaid is only watched for a late payment: the case is opened and nothing is applied (applying could settle a failed load).
     if (t.state === 'failed') {
       await this.loads.followExpired(t, load, now);
       return { after: t, expired: false };
@@ -144,6 +154,7 @@ export class LoadWorkflow {
     // Expiry (T-1460): only on this fresh read, on our clock, after the grace; `undefined` when the load is not expired.
     const lapsed = await this.loads.expireLapsed(t, load, now);
     if (lapsed) return { after: lapsed, expired: true };
+    await this.loads.noteWaitingReload(t, load, now);
     return { after: (await applyVendorState(this.loads, t, load, t.idempotencyKey, now)).transfer, expired: false };
   }
 }

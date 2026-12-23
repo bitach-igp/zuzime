@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { money, type Money } from '@zuz/domain';
 import { type AdvanceableClock, fixedClock } from './base.ts';
 import { FundingError, isFundingCreditPort, isHttpsUrl, isPublicIp, type FundingPort } from './funding.ts';
-import { fundingContract, fundingStatementContract, type LostRefundControls, type UnrefundableControls } from './funding.contract.ts';
+import { fundingContract, fundingStatementContract, type FindLoadControls, type LostRefundControls, type UnrefundableControls } from './funding.contract.ts';
 import { addBusinessDays, FundingSimulator } from './funding.simulator.ts';
 
 let refundKey = 0;
@@ -23,6 +23,8 @@ const unrefundable: UnrefundableControls = {
   },
   refundRequests: (port) => sim(port).refundCount(),
 };
+/** T-2024: the simulator loses the answer of the next load, or of the next read by key. */
+const findLoad: FindLoadControls = { loseNextLoadAnswer: (port) => sim(port).loseNextLoadAnswer(), failNextFind: (port) => sim(port).failNextFind() };
 /**
  * `reopen` returns the same instance: the simulator holds the vendor's state, so a new simulator would be a new vendor, not a
  * restart. So here C1b is answered by the key's in-memory replay (step 1) and never reaches a key lookup (step 3); only the
@@ -43,6 +45,7 @@ const lostRefund: LostRefundControls = {
 fundingContract('simulator', () => new FundingSimulator(), {
   unrefundable,
   lostRefund,
+  findLoad,
   goodPaymentMethod: 'pm_card_ok',
   declinedPaymentMethod: 'pm_declined',
   outagePaymentMethod: 'pm_outage',
@@ -76,6 +79,7 @@ const creditLoad = async (sim: FundingSimulator, state: 'succeeded' | 'processin
 fundingContract('simulator with credit', () => new FundingSimulator(fixedClock(), { credit: true }), {
   unrefundable,
   lostRefund,
+  findLoad,
   goodPaymentMethod: 'pm_card_ok',
   succeededWebhook: async (port, id) => (port as FundingSimulator).webhookFor(id, 'succeeded'),
   hosted: true,

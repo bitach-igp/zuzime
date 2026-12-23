@@ -121,6 +121,14 @@ fundingContract('stripe', make, {
     // Stripe prunes an Idempotency-Key once it is 24 hours old (T-1416).
     outlastReplay: (port) => clockOfFake.get(fakes.get(port)!)!.advance(86_400_000 + 1_000),
   },
+  findLoad: {
+    loseNextLoadAnswer: (port) => {
+      wraps.get(port)!.loseNextPaymentIntentAnswer = true;
+    },
+    failNextFind: (port) => {
+      fakes.get(port)!.outageRequests = 1;
+    },
+  },
 });
 
 /** Stripe serialises amounts as JSON integers; built from bigint so no number literal is money. */
@@ -606,6 +614,46 @@ describe('StripeFundingAdapter load create looks up its key before posting (T-14
     expect(b).toMatchObject({ loadId: a.loadId, status: 'requires_action' });
     expect(b.clientSecret).toMatch(/_secret_/);
     expect(posts(fake)).toBe(n);
+  });
+
+  it('L6 (T-2024): findLoad reads every page, posts nothing and returns the first made; a card back at requires_payment_method reads as getLoad does', async () => {
+    const { fake, port, wrap, clock } = setup();
+    wrap.loseNextPaymentIntentAnswer = true;
+    await expect(port.createLoad(card('c', 'pm_card_3ds'), 'k-l6-lost')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const made = (await list(fake, 'customer=c')).data[0]!.id;
+    clock.advance(1_000);
+    await port.createLoad(card(), 'k-l6-other1');
+    await port.createLoad(card('d'), 'k-l6-other2');
+    fake.settlePaymentIntent(made, 'returned');
+    clock.advance(day + 1_000);
+    const fresh = wrappedPort(fake, clock);
+    wraps.get(fresh)!.forcePiListLimit = 1;
+    const [n, before] = [posts(fake), listings(fake)];
+    const found = await fresh.findLoad('c', 'k-l6-lost');
+    expect(found).toEqual(await fresh.getLoad(made));
+    expect(found).toMatchObject({ loadId: made, status: 'requires_action' });
+    expect(listings(fake) - before).toBe(2);
+    expect(await fresh.findLoad('d', 'k-l6-lost')).toBeUndefined();
+    expect(posts(fake)).toBe(n);
+  });
+
+  it('L7 (T-2024): findLoad gives an ACH load its hold date; an outage on a later page, and a list that cannot be read, are PROVIDER_UNAVAILABLE', async () => {
+    const { fake, port, clock } = setup();
+    const a = await port.createLoad({ customerId: 'c', method: 'ach', amount, paymentMethodId: 'pm_us_bank_ok' }, 'k-l7-ach1');
+    expect(await wrappedPort(fake, clock).findLoad('c', 'k-l7-ach1')).toMatchObject({ loadId: a.loadId, status: 'on_hold', holdUntil: a.holdUntil });
+    let page = 0;
+    const answers = [
+      { object: 'list', has_more: true, data: [{ id: 'pi_x', metadata: {} }] },
+      { error: { type: 'api_error', message: 'down' } },
+    ];
+    const broken = (bodies: unknown[]) => new StripeFundingAdapter({ secretKey, webhookSecret, clock, fetch: (async () => { const b = bodies[page++]!; return new Response(JSON.stringify(b), { status: 'error' in (b as object) ? 503 : 200 }); }) as typeof fetch });
+    await expect(broken(answers).findLoad('c', 'k-l7-none')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(page).toBe(2);
+    page = 0;
+    await expect(broken([{ object: 'list' }]).findLoad('c', 'k-l7-none')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    page = 0;
+    const others = { id: 'pi_y', customer: 'd', amount: wire(10_000n), currency: 'usd', status: 'succeeded', metadata: { method: 'card', loadKey: 'k-l7-none' } };
+    await expect(broken([{ object: 'list', has_more: false, data: [others] }]).findLoad('c', 'k-l7-none')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
   });
 
   it('L5b: an outage on the listing is PROVIDER_UNAVAILABLE and nothing is posted', async () => {
