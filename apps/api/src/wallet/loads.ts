@@ -133,8 +133,8 @@ const heldGuard = (load: Transfer) => async (tx: SqlClient): Promise<void> => {
   refuseReversed(await loadJournals(tx, load));
 };
 /**
- * The turn of a vendor credit (T-1996): the guard of the journal it is for, so nothing is credited that the journal would be refused for, and no credit
- * for a load a closed member's refusal already booked to suspense (that refusal may refund it).
+ * The turn of a vendor credit (T-1996): the load's own guard of the journal it is for, so nothing is credited for a load whose state or journals refuse
+ * that journal, and nothing for a load a closed member's refusal already booked to suspense (that refusal may refund it). A closure is not read here.
  */
 const creditTurn = (load: Transfer, journalGuard: (tx: SqlClient) => Promise<void>) => async (tx: SqlClient): Promise<void> => {
   await journalGuard(tx);
@@ -457,7 +457,7 @@ export class LoadService implements LoadActivities {
     const fresh = await this.d.transfers.get(transfer.id);
     if (fresh?.state !== 'pending_hold' && fresh?.state !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', 'The load is no longer held');
     // The closure is read before the journals, as in `settle`: a release posted before it is finished, not refused. A reversed hold refuses the release
-    // of a closed member's load too, as it did under T-1351: that failure ends the load, and nothing is booked to suspense or refunded.
+    // of a closed member's load too, as it did under T-1351: that load is left to its failure.
     const closed = fresh.state === 'pending_hold' && (await this.closedMember(transfer));
     const posted = await loadJournals(this.d.db, transfer);
     refuseReversed(posted);

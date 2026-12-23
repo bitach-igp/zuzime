@@ -91,7 +91,7 @@ export interface CreditStepResult {
  * refusal opens no case at first (retried with the same key) but does after the third in a row for that key (T-0786).
  * A thrown outage leaves everything as it was. The credit is per load at the vendor, so a crash after it and before the journal
  * calls it again, is answered `credited`, and the one journal follows.
- * `turn` (T-1996) locks the load's row and refuses, by a throw, a load the journal would be refused for. It commits with the `began` marker, before the
+ * `turn` (T-1996) locks the load's row and refuses, by a throw, a load whose state or journals refuse the journal. It commits with the `began` marker, before the
  * vendor is asked: a failure recorded first stops the credit, and one recorded after it finds the marker and opens its case.
  */
 export async function creditStep(d: CreditDeps, transfer: Transfer, vendor: VendorLoad | undefined, now: Date, turn: (tx: SqlClient) => Promise<void>): Promise<CreditStepResult> {
