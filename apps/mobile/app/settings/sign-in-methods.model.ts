@@ -4,12 +4,16 @@
 // Adding: the start call (the API binding takes the passkey step-up for it), the browser, the completion, the list. The link is made by the
 // completion alone, so a flow that was ended before it, by leaving the screen or by another press, links nothing. Once a completion or a
 // removal is out, nothing else starts until the list has answered.
+// Leaving while the passkey sheet of a removal is open does not call it off: the removal goes if the member, who said yes before, confirms there too.
 import { definiteRefusal, errorIs, problemOf, type SignInMethods, type SignInMethodsApi, type SocialProvider } from '../../src/api.ts';
 import type { BrowserAnswer, BrowserSignIn } from '../../src/browser-sign-in.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import type { Session } from '../../src/session.ts';
+
+/** A longer `setTimeout` fires at once. */
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
 
 export type SignInMethod = SignInMethods['methods'][number];
 
@@ -84,13 +88,17 @@ const plainLine = (e: unknown): CopyKey => {
   return 'common.error.generic';
 };
 
-/** `linkedNow`: what the list says after the refusal. A conflict says no more than that this account cannot be added, unless the member has the provider already. */
+/**
+ * Only an answer of the API says that something was refused; a gateway's page or a server error says nothing about what was done.
+ * `linkedNow`: what the list says after the refusal. A conflict says no more than that this account cannot be added, unless the member has the provider already.
+ */
 function failureLine(e: unknown, adding: boolean, linkedNow: boolean): CopyKey {
   const passkey = passkeyLine(e);
   if (passkey) return passkey;
   if (errorIs(e, { code: 'STEP_UP_REQUIRED' })) return 'signInMethods.stepUp';
-  if (adding && errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' })) return linkedNow ? 'signInMethods.error.alreadyAdded' : 'signInMethods.error.cannotAdd';
-  if (adding && ['UNAUTHENTICATED', 'VALIDATION_FAILED', 'RECOVERY_HOLD'].some((code) => errorIs(e, { code }))) return 'signInMethods.error.refused';
+  const refusal = adding ? definiteRefusal(e) : undefined;
+  if (refusal?.code === 'IDEMPOTENCY_CONFLICT') return linkedNow ? 'signInMethods.error.alreadyAdded' : 'signInMethods.error.cannotAdd';
+  if (refusal && ['UNAUTHENTICATED', 'VALIDATION_FAILED', 'RECOVERY_HOLD'].includes(refusal.code)) return 'signInMethods.error.refused';
   return plainLine(e);
 }
 
@@ -100,12 +108,18 @@ export function createSignInMethodsModel(deps: SignInMethodsDeps): SignInMethods
   const store = createStore<SignInMethodsState>({ mode: 'loading', ...nothing, hasBrowser: browser !== undefined, busy: false });
   // Each load, add and removal has a number: what an earlier one brings is dropped.
   let turn = 0;
-  /** The end of a hold the server named in a refusal: it counts over what the session knows, until the screen is loaded anew. */
+  /** The end of a hold the server named in a refusal: the session may not know of it. Forgotten when the screen is loaded anew. */
   let refusedUntil: string | undefined;
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const holdUntil = (): string | undefined => {
-    const known = deps.session.restrictedUntil();
-    return refusedUntil ?? (known && Date.parse(known) > deps.now().getTime() ? known : undefined);
+  const holdUntil = (): string | undefined => [refusedUntil, deps.session.restrictedUntil()].find((at) => at !== undefined && Date.parse(at) > deps.now().getTime());
+
+  /** Shows the hold there is now, and looks again at the moment it ends. */
+  const watchHold = (): void => {
+    clearTimeout(holdTimer);
+    const until = holdUntil();
+    store.patch({ holdUntil: until });
+    if (until) holdTimer = setTimeout(watchHold, Math.min(Date.parse(until) - deps.now().getTime(), LONGEST_TIMER_MS));
   };
 
   /** Takes the next number, ending an open browser flow. */
@@ -137,19 +151,19 @@ export function createSignInMethodsModel(deps: SignInMethodsDeps): SignInMethods
     const unanswered = failure !== undefined && !definiteRefusal(failure) && !passkeyLine(failure);
     const done = outcome === 'done' ? met !== false : unanswered && met === true;
     const until = errorIs(failure, { code: 'RECOVERY_HOLD' }) ? problemOf(failure)?.['restrictedUntil'] : undefined;
-    const held = typeof until === 'string' && !Number.isNaN(Date.parse(until));
-    if (held) refusedUntil = until;
+    if (typeof until === 'string') refusedUntil = until;
+    const held = until !== undefined && holdUntil() !== undefined;
 
     let key: CopyKey | undefined;
     if (outcome === 'refused') key = 'signInMethods.error.refused';
     else if (outcome === 'unavailable') key = 'common.error.unavailable';
     // The hold has a line of its own, with its end.
     else if (failure !== undefined && !done && !held) key = failureLine(failure, linked, linkedNow);
+    watchHold();
     store.patch({
       ...list,
       busy: false,
       adding: undefined,
-      holdUntil: holdUntil(),
       confirming: key === 'signInMethods.stepUp' && !linked && linkedNow ? provider : undefined,
       notice: done ? { key: linked ? 'signInMethods.done.added' : 'signInMethods.done.removed', provider } : undefined,
       // With nothing linked and nothing to add, the closing line says it all.
@@ -165,7 +179,9 @@ export function createSignInMethodsModel(deps: SignInMethodsDeps): SignInMethods
       refusedUntil = undefined;
       store.patch({ mode: 'loading', ...nothing, holdUntil: undefined, adding: undefined, confirming: undefined, busy: false, notice: undefined, error: undefined });
       const list = await read();
-      if (mine === turn) store.patch({ ...list, holdUntil: holdUntil() });
+      if (mine !== turn) return;
+      watchHold();
+      store.patch(list);
     },
 
     async add(provider) {
@@ -217,6 +233,7 @@ export function createSignInMethodsModel(deps: SignInMethodsDeps): SignInMethods
 
     leave() {
       next();
+      clearTimeout(holdTimer);
       store.patch({ adding: undefined, confirming: undefined, busy: false });
     },
   };

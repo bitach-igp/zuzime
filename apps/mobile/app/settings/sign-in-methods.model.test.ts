@@ -1,6 +1,6 @@
 // T-1920 TST-AUTH-013: what the Sign-in methods screen asks, in which order, and what it says after each end. The model runs over the app's
 // own API binding and SDK client; the server, the passkey sheet and the browser are the test's.
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createClient } from '@zuz/sdk';
 import { sdkApi, type SignInMethods, type SocialProvider } from '../../src/api.ts';
 import { createBrowserSignIn, type BrowserAnswer, type BrowserModule, type BrowserSignIn, type CryptoModule } from '../../src/browser-sign-in.ts';
@@ -17,6 +17,9 @@ const START = 'POST /me/social-links';
 const COMPLETE = 'POST /me/social-links/complete';
 const REMOVE = (p: SocialProvider) => `DELETE /me/social-links/${p}`;
 const code: BrowserAnswer = { status: 'code', code: 'CODE', verifier: 'VERIFIER' };
+/** A gateway's own page: no problem body, so not an answer of the API. */
+const html = (status: number) => () => new Response('<html>Bad gateway</html>', { status, headers: { 'content-type': 'text/html' } });
+afterEach(() => vi.useRealTimers());
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 const json = (status: number, body: unknown) => new Response(status === 204 ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -34,6 +37,7 @@ interface Options {
   back?: BrowserAnswer | 'waits';
   stepUp?: () => Promise<string>;
   restrictedUntil?: string;
+  now?: () => Date;
   noBrowser?: boolean;
   browser?: BrowserSignIn;
 }
@@ -87,7 +91,7 @@ function setup(o: Options = {}) {
     },
     end: ended,
   };
-  const model = createSignInMethodsModel({ signInMethods: api.signInMethods, session, now: () => NOW, ...(o.noBrowser ? {} : { browser: o.browser ?? browser }) });
+  const model = createSignInMethodsModel({ signInMethods: api.signInMethods, session, now: o.now ?? (() => NOW), ...(o.noBrowser ? {} : { browser: o.browser ?? browser }) });
   const state = () => model.store.get();
   return { model, calls, bodies, nextAnswer, waiting, ended, server, state, linkedNow: () => state().methods.filter((m) => m.linked).map((m) => m.provider) };
 }
@@ -231,6 +235,57 @@ describe('sign-in methods (T-1920, TST-AUTH-013)', () => {
     expect(remove.state()).toMatchObject({ confirming: 'apple', error: { key: 'signInMethods.stepUp' } });
     await remove.model.confirmRemove();
     expect(remove.calls).toEqual(['passkey', `${REMOVE('apple')} [tap-1]`, LIST, 'passkey', `${REMOVE('apple')} [tap-2]`, LIST]);
+  });
+
+  it('a gateway page is no answer: with the list unread too, neither "not added" nor "cannot be added" is said', async () => {
+    for (const status of [401, 409, 422, 502, 504]) {
+      for (const change of ['add', 'remove'] as const) {
+        const s = await ready({ linked: change === 'add' ? [] : ['apple'], replies: { [COMPLETE]: [html(status)], [REMOVE('apple')]: [html(status)] } });
+        s.nextAnswer(LIST, html(502));
+        await (change === 'add' ? s.model.add('apple') : removeNow(s, 'apple'));
+        expect(s.state(), `${change} ${status}`).toMatchObject({ mode: 'error', methods: [], notice: undefined, error: { key: 'common.error.generic' } });
+      }
+    }
+    // With the list read, it decides.
+    const s = await ready({ replies: { [COMPLETE]: [() => (s.server.linked.add('apple'), html(502)())] } });
+    await s.model.add('apple');
+    expect(s.state()).toMatchObject({ error: undefined, notice: { key: 'signInMethods.done.added', provider: 'apple' } });
+  });
+
+  it('a hold ends by itself at its time, whether the session knew of it or a refusal told', async () => {
+    const at = '2026-12-23T10:30:00.000Z';
+    for (const from of ['session', 'refusal']) {
+      vi.useFakeTimers({ now: NOW });
+      const s = setup({ now: () => new Date(), ...(from === 'session' ? { restrictedUntil: at } : { replies: { [START]: [problem(403, 'RECOVERY_HOLD', { restrictedUntil: at })] } }) });
+      await s.model.load();
+      if (from === 'refusal') await s.model.add('apple');
+      s.calls.length = 0;
+      await vi.advanceTimersByTimeAsync(30 * 60_000 - 1);
+      expect(s.state().holdUntil, from).toBe(at);
+      await s.model.add('apple');
+      expect(s.calls, from).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(s.state().holdUntil, from).toBeUndefined();
+      expect(vi.getTimerCount(), from).toBe(0);
+      await s.model.add('apple');
+      expect(s.linkedNow(), from).toEqual(['apple']);
+    }
+  });
+
+  it('leaving the screen stops the wait for the end of a hold, and one refresh of the list keeps a single wait', async () => {
+    vi.useFakeTimers({ now: NOW });
+    const s = setup({ now: () => new Date(), linked: ['google'], restrictedUntil: HOLD });
+    await s.model.load();
+    await removeNow(s, 'google');
+    expect(vi.getTimerCount()).toBe(1);
+    s.model.leave();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a hold that is over by the phone\'s clock is a plain refusal', async () => {
+    const s = await ready({ replies: { [START]: [problem(403, 'RECOVERY_HOLD', { restrictedUntil: '2026-12-23T09:59:00.000Z' })] } });
+    await s.model.add('apple');
+    expect(s.state()).toMatchObject({ holdUntil: undefined, error: { key: 'signInMethods.error.refused', provider: 'apple' } });
   });
 
   it('the recovery hold turns "Add" off until its end, and removing stays', async () => {
