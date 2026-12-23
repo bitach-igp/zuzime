@@ -36,7 +36,7 @@ export function useWholeNumbers(on: boolean, text: string, variant: 'button' | '
   const min = Math.ceil(type.fontSize / Math.min(Math.max(fontScale, 1), MAX_FONT_SCALE));
   const size = Math.min(...text.split(/\s+/).map((word) => fitFontSize({ text: word, base: type.fontSize, width: room, fontScale, min })));
   const smaller = size < type.fontSize ? { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale) } : null;
-  return { ref, style: [styles.line, smaller, WHOLE_WORDS] };
+  return { ref, style: [styles.line, styles.figures, smaller, WHOLE_WORDS] };
 }
 
 function look(th: Theme, variant: ButtonVariant) {
@@ -99,6 +99,8 @@ const styles = StyleSheet.create({
   label: { textAlign: 'center' },
   // The text has the button's whole width, so that a browser can tell a word that is wider than its line.
   line: { alignSelf: 'stretch' },
+  // Figures of one width, which is what `fitFontSize` counts (T-2042).
+  figures: { fontVariant: ['tabular-nums'] },
   hidden: { position: 'absolute', opacity: 0 },
   pressed: { transform: [{ scale: 0.98 }] },
 });

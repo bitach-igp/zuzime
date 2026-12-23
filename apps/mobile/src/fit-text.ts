@@ -3,8 +3,9 @@
 import { MAX_FONT_SCALE } from './components/Txt.tsx';
 
 // Advance widths as a share of the font size, with a margin over the widest bold glyph measured in Inter and Rubik (the
-// families the theme names) and Roboto, Noto Sans Hebrew and Heebo (fallbacks), digits tabular: a digit or `$` 0.668
-// (Rubik), the shekel sign 0.971 (Rubik Hebrew), a comma or a point 0.292 (Noto Sans, Roboto).
+// families the theme names, built into the app) and Roboto, Noto Sans Hebrew and Heebo (fallbacks), digits tabular: a digit or
+// `$` 0.668 (Rubik), the shekel sign 0.971 (Rubik), a comma or a point 0.292 (Noto Sans, Roboto). A label that must keep a
+// number whole asks for tabular figures (useWholeNumbers): Inter's proportional figures and comma are a little wider.
 const WIDE = 0.67; // a digit, a symbol and anything else that is not listed below
 const SHEKEL = 0.98;
 const NARROW = 0.32; // a comma or a point
