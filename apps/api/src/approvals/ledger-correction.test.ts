@@ -5,6 +5,7 @@ import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
+import { signedUp } from '../test-accounts.ts';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { dispatch } from '../server.ts';
@@ -281,5 +282,92 @@ describe('a correction of a card hold (T-1899)', () => {
     // A key that ends like a hold's end, with no hold under it.
     const other = await app.services.ledger.post({ idempotencyKey: 'other:end', kind: 'adjustment', postings: [{ accountId: acct.ils, currency: 'ILS', amountMinor: 5n }, { accountId: acct.ils3, currency: 'ILS', amountMinor: -5n }] });
     await correctIt(await correctIt(other.id));
+  });
+});
+
+describe('GET /v1/admin/ledger-corrections (T-1808)', () => {
+  const list = (query = '', roles = ['finance']) => call('GET', `/v1/admin/ledger-corrections${query}`, undefined, 'fin-9', roles);
+  const page = async (query = '') => {
+    const r = await list(query);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    return r.body as { items: { id: string; status: string }[]; nextCursor?: string };
+  };
+  const pages = async (query = '') => {
+    const out = [await page(`?${query}`)];
+    while (out.at(-1)!.nextCursor && out.length < 20) out.push(await page(`?${query}&cursor=${out.at(-1)!.nextCursor}`));
+    return out;
+  };
+  const counts = async () =>
+    (await db.query(`select (select count(*) from ledger.journal)::int as journals, (select count(*) from ledger.posting)::int as postings, (select coalesce(json_agg(b order by b.account_id), '[]') from ops.account_balance b)::text as balances,
+        (select json_agg(r order by r.id) from ops.approval_request r)::text as requests`)).rows[0];
+  /** One correction in each state, the newest first: open, lapsed (its time is past and no decision came), expired, rejected, approved. */
+  const ids: Record<'open' | 'lapsed' | 'expired' | 'rejected' | 'approved', string> = { open: '', lapsed: '', expired: '', rejected: '', approved: '' };
+  let journalOfApproved: string;
+
+  beforeAll(async () => {
+    let minute = 0;
+    for (const state of ['open', 'lapsed', 'expired', 'rejected', 'approved'] as const) {
+      const jid = await journal(`list-${state}`);
+      const id = (ids[state] = body(await propose(jid, `key-list-${state}`, 'fin-1', `why ${state}`))['id'] as string);
+      await db.query('update ops.approval_request set created_at = $2 where id = $1', [id, new Date(NOW.getTime() + 60_000 * (10 - minute++))]);
+      if (state === 'lapsed') await db.query('update ops.approval_request set expires_at = $2 where id = $1', [id, NOW]);
+      if (state === 'expired') await app.services.approvals.expire(id, NOW);
+      if (state === 'rejected') await call('POST', `/v1/admin/ledger-corrections/${id}/reject`, { reason: 'no' }, 'fin-2');
+      if (state === 'approved') {
+        journalOfApproved = jid;
+        for (const who of ['fin-2', 'fin-3']) await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, who);
+      }
+    }
+    // Another kind of approval, newer than all of them.
+    await app.services.approvals.request({ kind: 'fx_rate', subject: 'not-a-correction', scope: 'platform', requestedBy: { partyId: uuidv7(), role: 'finance' }, payload: { journalId: uuidv7(), reason: 'x' } }, new Date(NOW.getTime() + 3_600_000));
+  });
+
+  it('lists every state newest first with its status, the approved one with its reversal, and changes nothing', async () => {
+    const before = await counts();
+    const items = (await page()).items.slice(0, 5);
+    expect(items.map((c) => [c.id, c.status])).toEqual([[ids.open, 'awaiting_second_approval'], [ids.lapsed, 'expired'], [ids.expired, 'expired'], [ids.rejected, 'rejected'], [ids.approved, 'approved']]);
+    expect(items[0]).toEqual({ id: ids.open, journalId: expect.any(String), reason: 'why open', status: 'awaiting_second_approval', approvals: 0, required: 2, requestedBy: staffOf(db, 'fin-1').staffId, expiresAt: expect.any(String) });
+    const reversal = await db.query<{ id: string }>('select id from ledger.journal where reverses_id = $1', [journalOfApproved]);
+    expect(items[4]).toMatchObject({ journalId: journalOfApproved, approvals: 2, reversal: { journalId: reversal.rows[0]!.id, effectiveAt: NOW.toISOString(), totals: [{ currency: 'USD', minor: '0' }, { currency: 'ILS', minor: '0' }] } });
+    // The same body as the approval of it answered.
+    expect(items[4]).toEqual((await call('POST', `/v1/admin/ledger-corrections/${ids.approved}/approve`, undefined, 'fin-3')).body);
+    expect(await counts()).toEqual(before);
+  });
+
+  it('the status filter gives that status only: a lapsed request is expired, not open', async () => {
+    const want = { awaiting_second_approval: [ids.open], expired: [ids.lapsed, ids.expired], rejected: [ids.rejected], approved: [ids.approved], pending: [] };
+    for (const [status, mine] of Object.entries(want)) {
+      const items = (await pages(`status=${status}`)).flatMap((p) => p.items);
+      expect(items.every((c) => c.status === status), status).toBe(true);
+      expect(items.filter((c) => Object.values(ids).includes(c.id)).map((c) => c.id), status).toEqual(mine);
+    }
+    for (const bad of ['open', '', 'APPROVED']) expect((await list(`?status=${bad}`)).status, bad).toBe(422);
+  });
+
+  it('pages 50 at a time with no gap and no repeat, requests of one instant included', async () => {
+    const made: string[] = [];
+    const at = new Date(NOW.getTime() + 7_200_000);
+    for (let i = 0; i < 110; i++) made.push((await app.services.approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:burst-${i}`, scope: 'platform', requestedBy: { partyId: uuidv7(), role: 'finance' }, payload: { journalId: uuidv7(), reason: 'burst' } }, at)).id);
+    const total = (await db.query<{ n: number }>(`select count(*)::int as n from ops.approval_request where kind = 'ledger_correction'`)).rows[0]!.n;
+    const all = await pages();
+    expect(all.slice(0, 2).map((p) => p.items.length)).toEqual([50, 50]);
+    const seen = all.flatMap((p) => p.items.map((c) => c.id));
+    expect(seen).toHaveLength(total);
+    expect(new Set(seen).size).toBe(total);
+    expect(seen.slice(0, 110)).toEqual(made.sort().reverse());
+
+    const cursor = all[0]!.nextCursor!;
+    const enc = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
+    const mine = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as object;
+    for (const c of ['nope', `${cursor}x`, enc(null), enc({ ...mine, id: 'x' }), enc({ ...mine, at: '+275760-09-13T00:00:00.000Z' }), enc({ ...mine, at: '2026' }), enc({ ...mine, at: 5 })]) expect((await list(`?cursor=${c}`)).status, c).toBe(422);
+    expect((await list(`?status=approved&cursor=${cursor}`)).status).toBe(422); // given for the unfiltered list
+  });
+
+  it('is for the finance role: another staff role and a member are 403, no token is 401', async () => {
+    for (const role of ['admin', 'compliance', 'ops', 'support']) expect((await call('GET', '/v1/admin/ledger-corrections', undefined, `r-${role}`, [role])).status, role).toBe(403);
+    const member = await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, uuidv7()), roles: ['member'], deviceId: 'd1' });
+    const as = (headers: Record<string, string>) => dispatch(app, { method: 'GET', url: '/v1/admin/ledger-corrections', headers, rawBody: '', now: NOW });
+    expect((await as({ authorization: `Bearer ${member.accessToken}` })).status).toBe(403);
+    expect((await as({})).status).toBe(401);
   });
 });

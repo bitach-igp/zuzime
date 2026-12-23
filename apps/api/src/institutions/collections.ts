@@ -52,6 +52,10 @@ export interface OwedFee {
   description: string;
   amount: ReturnType<typeof toWire>;
   dueAt: string;
+  /** The batch the fee was billed in (T-0629); absent on a fee made outside one. */
+  batchId?: string;
+  /** Present when the provider answered a payment page for the fee (T-0652). */
+  usCollection?: true;
 }
 
 const sumByCurrency = (rows: readonly { amount_minor: string; currency: Currency }[]): ReturnType<typeof toWire>[] => {
@@ -172,15 +176,17 @@ export class CollectionsService {
     );
     const items = r.rows.map((x) => ({ ...this.toReceipt(x, x.journal_id, new Date(x.effective_at)), memberName: x.member_name ?? '' }));
     // Who still owes, whatever month the fee falls due in (T-0611): unpaid items, the oldest due first.
-    const o = await this.db.query<FeeRow & { member_name: string | null }>(
-      `select ${FEE_COLUMNS},
+    // A payment page is known by the provider's id for it, which UsCollections keeps under 'fee_item_us_intent'.
+    const o = await this.db.query<FeeRow & { member_name: string | null; batch_id: string | null; us_page: boolean }>(
+      `select ${FEE_COLUMNS}, f.batch_id,
+              exists (select 1 from ops.external_ref x where x.entity_type = 'fee_item_us_intent' and x.entity_id = f.id) as us_page,
               (select m.member_name from org.member m where m.institution_id = f.institution_id and m.member_party_id = f.member_party_id order by m.updated_at desc limit 1) as member_name
          from org.fee_item f join org.institution i on i.id = f.institution_id
         where f.institution_id = $1 and f.status = 'due'
         order by f.due_at, f.id limit 500`,
       [institutionId],
     );
-    const owed = o.rows.map((x) => ({ feeItemId: x.id, memberName: x.member_name ?? '', description: x.description, amount: toWire(money(BigInt(x.amount_minor), x.currency)), dueAt: new Date(x.due_at).toISOString().slice(0, 10) }));
+    const owed: OwedFee[] = o.rows.map((x) => ({ feeItemId: x.id, memberName: x.member_name ?? '', description: x.description, amount: toWire(money(BigInt(x.amount_minor), x.currency)), dueAt: new Date(x.due_at).toISOString().slice(0, 10), ...(x.batch_id ? { batchId: x.batch_id } : {}), ...(x.us_page ? { usCollection: true as const } : {}) }));
     return { month, items, total: sumByCurrency(r.rows), owed, owedTotal: sumByCurrency(o.rows) };
   }
 
