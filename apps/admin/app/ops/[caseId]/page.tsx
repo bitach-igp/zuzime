@@ -145,7 +145,7 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
         </form>
       ) : null}
 
-      <KeepNote caseId={c.id} />
+      <KeepNote caseId={c.id} subject={actor.subject} />
       {can.resolve || can.dismiss ? (
         <form method="post" action={action} className="card" aria-label="Decide">
           <h2>Decide</h2>

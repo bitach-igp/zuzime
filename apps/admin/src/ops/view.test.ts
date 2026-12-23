@@ -3,6 +3,7 @@
 // finance record it; the note is 1 to 500 characters; a suspense case prefills the deposit form with its credit
 // in bigint, and a payload that is not a credit prefills nothing; the filter ignores what it does not know. A decision
 // carries the version of the case on the screen, and a case that changed since is shown as it is now (T-2001).
+import { isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
@@ -268,6 +269,17 @@ describe('T-2001: a decision counts for the case on the screen', () => {
     expect(errorWords('version_missing')).toMatch(/Nothing changed/);
     sent.mockRejectedValue(new AdminDataError('CONFLICT', 'This case is already resolved'));
     expect((await decide('a1'.repeat(16))).get('error')).toBe('CONFLICT');
+  });
+
+  it('the kept note is keyed to the signed-in person and the case', async () => {
+    const { default: Page } = await import('../../app/ops/[caseId]/page.tsx');
+    const { KeepNote } = await import('../../app/ops/[caseId]/KeepNote.tsx');
+    const find = (n: ReactNode): unknown[] => {
+      if (Array.isArray(n)) return n.flatMap(find);
+      if (!isValidElement<{ children?: ReactNode }>(n)) return [];
+      return n.type === KeepNote ? [n.props] : find(n.props.children);
+    };
+    expect(find(await Page({ params: Promise.resolve({ caseId: id }), searchParams: Promise.resolve({}) }))).toEqual([{ caseId: id, subject: OPS.subject }]);
   });
 
   it('assigning a case keeps its version', async () => {
