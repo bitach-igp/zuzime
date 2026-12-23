@@ -81,9 +81,7 @@ describe('TST-NOT-001 the words of the SMS, push notices and emails', () => {
   it('the values the scan is told are the ones the source gives', () => {
     const source = (f: string) => readFileSync(join(ROOT, f), 'utf8');
     for (const key of Object.keys(ELSEWHERE)) expect(source(key.split(' ')[0]!), key).toContain(key.split(' ')[1]);
-    expect(Object.keys(ELSEWHERE)).toHaveLength(2);
-    // Where the worker looks up the funder: the one place that makes a recipient with a channel.
-    expect([...source('apps/worker/src/jobs.ts').matchAll(/\{ channel: ([^,]+), to\b/g)].map((m) => m[1])).toEqual(["'push'"]);
+    expect(Object.keys(ELSEWHERE)).toHaveLength(1);
     expect(source('apps/api/src/wallet/per-diem-notices.ts')).toContain("  template: 'wallet.perdiem.debit' | 'wallet.perdiem.credit';");
   });
 
@@ -180,7 +178,7 @@ describe('TST-NOT-001 the words of the SMS, push notices and emails', () => {
 
   it('a security text says what to do if it was not the member', () => {
     const security = unique(copied(sent).filter((s) => s.category === 'security').map((s) => s.template));
-    expect(security).toEqual(['auth.otp', 'card.perdiem.frozen', 'card.perdiem.unfrozen', 'security.account_recovered', 'security.new_device_sign_in', 'security.passkey_added', 'security.sign_in_method_added', 'security.sign_in_method_removed']);
+    expect(security).toEqual(['auth.otp', 'card.perdiem.frozen', 'card.perdiem.unfrozen', 'security.account_recovered', 'security.new_device_sign_in', 'security.passkey_added', 'security.passkey_removed', 'security.sign_in_method_added', 'security.sign_in_method_removed']);
     for (const t of texts) if (security.includes(t.template) && t.part === 'body') expect(t.text, at(t)).toMatch(t.locale === 'en' ? /\b(If this was not you, |Not you\? |Did not ask for it\? )\w/ : /(אם זה לא הייתם אתם, |לא ביקשתם\? )[א-ת]/);
   });
 

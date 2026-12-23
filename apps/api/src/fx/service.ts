@@ -17,6 +17,10 @@
 // (T-1235: the sweep replays it, a bounded cursor, and returns the reserve of a failed one stranded within 24 h). A conversion no vendor was asked about is still voided once its quote is gone, by a retry or
 // by voidStale. Close, attempt record, reserve return and settle journal all decide under the ops.transfer row lock
 // (T-1232's guards), so no key ever has both a settle journal and a returned reserve.
+// The reserve takes only what the purse holds (T-2012): the balance is read under the wallet's lock, in the posting transaction. Short of it,
+// nothing is posted, the vendor is not asked and the conversion fails with INSUFFICIENT_FUNDS. Lock order of the reserve: the wallet's advisory
+// `wallet:{id}` lock, the ops.transfer row, the balance rows in account-id order. The settle, the return and a correction take the row and then
+// the balance rows; the close takes the row alone. Nothing here waits for a wallet's lock while it holds a row.
 import { add, applyBps, DomainError, fromWire, money, sub, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { applyRate, FxError, RATE_SCALE, type FxConversion, type FxPort, type FxQuote } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
@@ -163,10 +167,10 @@ export const hedgeKey = (workflowId: string): string => `${workflowId}:hedge:2`;
 export const reserveKey = (workflowId: string): string => `${workflowId}:reserve`;
 export const unreserveKey = (workflowId: string): string => `${workflowId}:unreserve`;
 
-/** A guarded close refused under the transfer lock: the settle journal exists, or a higher attempt than the refused one was recorded (T-1233). */
+/** A guarded close refused under the transfer lock: the settle journal exists, a higher attempt than the refused one was recorded (T-1233), or a shortage finds the reserve posted (T-2012). */
 class CloseRefused extends Error {
-  readonly why: 'settled' | 'attempt';
-  constructor(why: 'settled' | 'attempt') {
+  readonly why: 'settled' | 'attempt' | 'reserved';
+  constructor(why: 'settled' | 'attempt' | 'reserved') {
     super(`close refused: ${why}`);
     this.why = why;
   }
@@ -221,7 +225,7 @@ export class FxService {
     if (prior) return view(prior);
     const { from, to } = parse(body);
     const purse = (await this.d.accounts.purses(partyId)).find((p) => p.currency === from.currency)!;
-    if (purse.available.minor < from.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse to convert', { available: purse.available.minor.toString(), currency: from.currency });
+    if (purse.available.minor < from.minor) throw notEnough({ available: purse.available.minor.toString(), currency: from.currency });
     const markupBps = await this.markupFor(partyId);
     // The club rate, or PROVIDER_UNAVAILABLE when none is valid now (REQ-FX-004): nothing is guessed.
     const rate = await this.d.rates.rateFor(from.currency, to, now);
@@ -285,10 +289,15 @@ export class FxService {
       if (!replay) throw new DomainError('QUOTE_EXPIRED', 'This quote expired after 30 seconds; get a fresh one', { quoteId: b.quoteId, expiredAt: held.quote.expiresAt });
     }
     const q = held.quote;
-    // A retry of a conversion already reserved has its amount out of `available` already: the check is for the first try.
-    const alreadyReserved = existing !== undefined && (await this.journalIdOf(reserveKey(key))) !== undefined;
-    const purse = (await this.d.accounts.purses(partyId)).find((p) => p.currency === q.from.currency)!;
-    if (!alreadyReserved && purse.available.minor < q.from.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse to convert', { available: purse.available.minor.toString(), currency: q.from.currency });
+    // An early answer that leaves nothing behind, for a key with no conversion yet. For one that has it the reserve decides, under the wallet's lock (T-2012).
+    if (!existing) {
+      const purse = (await this.d.accounts.purses(partyId)).find((p) => p.currency === q.from.currency)!;
+      if (purse.available.minor < q.from.minor) {
+        // The same key, asked twice at once, may have reserved the amount since: then this is a replay of that conversion.
+        if (await this.d.transfers.byKey(key)) return this.convert(partyId, body, key, now);
+        throw notEnough({ available: purse.available.minor.toString(), currency: q.from.currency });
+      }
+    }
     // Spend the quote under this key before anything moves; one quote per key, and keys are global (T-1234).
     await this.claim(partyId, q.quoteId, key, now);
 
@@ -760,13 +769,24 @@ export class FxService {
    * The one way a conversion is failed (T-1233): `fail` FIRST, under the transfer's row lock, and the reserve is returned only after it committed.
    * The guard refuses when the settle journal exists (the caller settles with it) or when an attempt higher than `refusedAttempt` was recorded
    * (resolves to undefined: the caller replays the highest attempt). A transfer already settled or failed by another request is answered as it is
-   * (a failed one has its reserve returned, guarded and idempotent).
+   * (a failed one has its reserve returned, guarded and idempotent). A shortage (T-2012) closes only a conversion with no reserve journal: with one
+   * the guard refuses, undefined too, and the caller goes on from that reserve.
    */
   private async close(t: Transfer, code: string, reason: string, now: Date, refusedAttempt: 0 | 1 | 2): Promise<Transfer | undefined> {
     const key = t.idempotencyKey;
+    // Another request may have settled it with that journal by now: then it is answered as it is.
+    const settled = async (journalId: string): Promise<Transfer> => {
+      try {
+        return await this.d.transfers.apply(t.id, 'settle', now, { journalId });
+      } catch (e) {
+        const cur = await this.d.transfers.get(t.id);
+        if (cur?.state !== 'settled') throw e;
+        return cur;
+      }
+    };
     // A conversion whose settle journal already posted has paid out: it is settled, never failed with its reserve returned.
     const posted = await standingSettlement(this.d.db, key);
-    if (posted) return this.d.transfers.apply(t.id, 'settle', now, { journalId: posted });
+    if (posted) return settled(posted);
     let failed: Transfer;
     try {
       failed = await this.d.transfers.apply(t.id, 'fail', now, {
@@ -776,12 +796,13 @@ export class FxService {
           if (cur.state !== 'submitted') return; // the state machine answers
           if (await standingSettlement(tx, key)) throw new CloseRefused('settled');
           if ((await tx.query('select 1 from ops.fx_hedge_attempt where transfer_id = $1 and attempt > $2', [t.id, refusedAttempt])).rowCount > 0) throw new CloseRefused('attempt');
+          if (code === 'INSUFFICIENT_FUNDS' && (await reserveOf(tx, key))) throw new CloseRefused('reserved');
         },
       });
     } catch (e) {
       if (e instanceof CloseRefused) {
-        if (e.why === 'attempt') return undefined;
-        return this.d.transfers.apply(t.id, 'settle', now, { journalId: (await standingSettlement(this.d.db, key))! });
+        if (e.why !== 'settled') return undefined;
+        return settled((await standingSettlement(this.d.db, key))!);
       }
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return cur;
@@ -880,6 +901,10 @@ export class FxService {
     return (await this.d.db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [key])).rows[0]?.id;
   }
 
+  /**
+   * The amount from the wallet to `pending`, once, and only while the wallet holds it under its lock (T-2012). Short of it, the conversion ends
+   * `failed`; one that another request with the key took further is not failed: this returns when it is reserved, and `Resolved` answers its end.
+   */
   private async reserve(partyId: string, from: Money, t: Transfer, key: string, now: Date): Promise<void> {
     if (await this.journalIdOf(reserveKey(key))) return;
     const wallet = await this.d.accounts.memberAccount(partyId, 'wallet', from.currency);
@@ -891,7 +916,7 @@ export class FxService {
       if (state !== 'submitted') throw new MovedOn();
     };
     try {
-      await this.d.ledger.post(
+      await this.d.ledger.postNoOverdraft(
         {
           idempotencyKey: reserveKey(key),
           kind: FX_JOURNAL_KIND,
@@ -906,6 +931,12 @@ export class FxService {
         stillSubmitted,
       );
     } catch (e) {
+      if (e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS') {
+        const ended = await this.close(t, 'INSUFFICIENT_FUNDS', 'the purse no longer held the amount', now, 0);
+        if (!ended) return;
+        if (ended.failureCode === 'INSUFFICIENT_FUNDS') throw notEnough(e.extra);
+        throw new Resolved(ended);
+      }
       if (!(e instanceof MovedOn)) throw e;
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') throw new Resolved(cur);
@@ -1159,8 +1190,12 @@ function otherQuote(quoteId: string): DomainError {
   return new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names a conversion of another quote', { quoteId });
 }
 
+/** The one answer of a purse that does not hold the amount. */
+const notEnough = (extra: Record<string, unknown> | undefined): DomainError => new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse to convert', extra);
+
 /** A replay of a conversion that already failed answers as the first attempt did. */
 function failedConversion(t: Transfer): DomainError {
+  if (t.failureCode === 'INSUFFICIENT_FUNDS') return notEnough({ transferId: t.id });
   if (t.failureCode === 'QUOTE_EXPIRED' || t.failureCode === 'UNKNOWN_QUOTE') return new DomainError('QUOTE_EXPIRED', 'This conversion did not go through; get a fresh quote', { transferId: t.id });
   return new DomainError('VALIDATION_FAILED', 'This conversion did not go through', { transferId: t.id, failureCode: t.failureCode });
 }

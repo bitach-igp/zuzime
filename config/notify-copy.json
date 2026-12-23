@@ -342,6 +342,18 @@
         }
       }
     },
+    "security.passkey_removed": {
+      "push": {
+        "title": {
+          "en": "A passkey was removed",
+          "he": "הוסר מפתח גישה"
+        },
+        "body": {
+          "en": "A passkey was removed from your Zuz account. Other devices may still be signed in. If this was not you, contact support right away.",
+          "he": "מפתח גישה הוסר מהחשבון שלכם בזוז. ייתכן שמכשירים אחרים עדיין מחוברים. אם זה לא הייתם אתם, פנו מיד לתמיכה."
+        }
+      }
+    },
     "security.sign_in_method_added": {
       "push": {
         "title": {

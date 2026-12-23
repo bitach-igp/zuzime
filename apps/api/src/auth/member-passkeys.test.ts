@@ -3,18 +3,21 @@
 import { randomBytes } from 'node:crypto';
 import { exportJWK, generateKeyPair } from 'jose';
 import { Secret } from '@zuz/domain';
-import { AuthSimulator, SimPasskeyDevice, fixedClock, type PasskeyAuthenticationOptions, type PasskeyRegistrationOptions } from '@zuz/ports';
+import { AuthSimulator, NotifyError, SimPasskeyDevice, fixedClock, type Delivery, type PasskeyAuthenticationOptions, type PasskeyRegistrationOptions } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { credentialIdHint } from '../admin/staff-passkeys.ts';
 import { createApp, type App, type AppOptions } from '../app.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import type { HttpResponse } from '../http.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { signUpPhone, type PhoneSession } from '../test-social.ts';
 import { staffFor } from '../test-staff.ts';
+import { MemoryAuthEvents } from './auth-events.ts';
+import { MemberPasskeys } from './member-passkeys.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { InMemoryIdentityRepository } from './repository.ts';
 import { STEP_UP_TTL_MS } from './step-up.ts';
@@ -24,6 +27,8 @@ const T0 = new Date('2026-12-22T09:00:00Z');
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
 let now = T0;
 let raw: TestDatabase;
+let host: SimulatorHost;
+let openTransactions = 0;
 let staffKey: CryptoKey;
 let options: AppOptions;
 let app: App;
@@ -34,11 +39,22 @@ let refuse: string | undefined;
 beforeAll(async () => {
   raw = await createTestDatabase();
   const guarded = (c: SqlClient): SqlClient => ({ query: (t, p) => (refuse && t.includes(refuse) ? Promise.reject(new Error('refused by the test')) : c.query(t, p)) });
-  const db: Database = { ...guarded(raw), transaction: (fn) => raw.transaction((tx) => fn(guarded(tx))) };
+  const db: Database = {
+    ...guarded(raw),
+    transaction: async (fn) => {
+      openTransactions += 1;
+      try {
+        return await raw.transaction((tx) => fn(guarded(tx)));
+      } finally {
+        openTransactions -= 1;
+      }
+    },
+  };
+  host = new SimulatorHost();
   const pair = await generateKeyPair('ES256');
   staffKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  options = { db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, pii, identity: new PostgresIdentityRepository(db, pii), staffJwks: [jwk], staffAuth: new AuthSimulator(fixedClock(T0.toISOString())), authCeremonyRatePerMinute: 1_000 };
+  options = { db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, pii, identity: new PostgresIdentityRepository(db, pii), staffJwks: [jwk], staffAuth: new AuthSimulator(fixedClock(T0.toISOString())), authCeremonyRatePerMinute: 1_000 };
   app = createApp(options);
 }, 60_000);
 afterAll(async () => raw.close());
@@ -46,6 +62,7 @@ beforeEach(() => {
   now = T0;
   refuse = undefined;
 });
+afterEach(() => void vi.restoreAllMocks());
 
 const LIST = '/v1/me/passkeys';
 const send = (method: string, url: string, headers: Record<string, string>, body?: unknown): Promise<HttpResponse> => dispatch(app, { method, url, headers, rawBody: body === undefined ? '' : JSON.stringify(body), now });
@@ -96,6 +113,8 @@ const ids = (...s: PhoneSession[]) => s.map((x) => x.passkey.credentialId).sort(
 const push = async (s: PhoneSession) => (await app.services.identity.listDevices(s.partyId)).find((d) => d.deviceId === s.deviceId)?.pushToken;
 const audits = async (s: PhoneSession) =>
   (await raw.query<{ action: string; actor_id: string; actor_role: string; subject: string; payload: unknown }>(`select action, actor_id, actor_role, subject, payload from audit.entry where actor_id = $1 order by seq`, [s.partyId])).rows;
+/** The events of the member's removals; the ones of the sign-ins that made the devices are left out. */
+const removals = async (s: PhoneSession) => (await app.services.authEvents.list(s.partyId)).filter((e) => e.type === 'passkey_removed');
 /** What a refusal must leave as it was. */
 const untouched = async (m: { phone: PhoneSession; tablet: PhoneSession }) => {
   expect(await stored(m.phone)).toEqual(ids(m.phone, m.tablet));
@@ -285,6 +304,127 @@ describe("a member's passkeys (T-1744, REQ-AUTH-006)", () => {
       expect(await stored(m.phone)).toEqual([...ids(m.phone, m.tablet), twin].sort());
       expect(await alive(m.tablet)).toBe(true);
       expect(await audits(m.phone)).toEqual([]);
+    });
+  });
+
+  describe('the notice of a removal (T-2008, TST-AUTH-006)', () => {
+    const tokenOf = (s: PhoneSession) => `ExponentPushToken[${s.deviceId}]`;
+    const notices = (s: PhoneSession) =>
+      host.simulators.notify.sent.filter((n) => n.template === 'security.passkey_removed' && n.to === tokenOf(s)).map(({ channel, to, template, category, locale, data }) => ({ channel, to, template, category, locale, data }));
+    const notice = (locale: 'en' | 'he') => ({ channel: 'push', template: 'security.passkey_removed', category: 'security', locale, data: { at: now.toISOString() } });
+    /** The worker's job, until nothing is due. */
+    const outbox = async () => {
+      while ((await app.services.authEventDelivery.run()).delivered > 0);
+    };
+    const REFUSED = ['insert into ops.auth_event', 'insert into audit.entry'];
+
+    it('a removal writes one event that names the device that asked, and no credential id or hint', async () => {
+      const m = await member();
+      expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(204);
+      expect(await removals(m.phone)).toEqual([{ type: 'passkey_removed', partyId: m.phone.partyId, deviceId: m.phone.deviceId, at: now.toISOString(), changeId: expect.stringMatching(/^[0-9a-f-]{36}$/) }]);
+      const row = JSON.stringify((await raw.query(`select * from ops.auth_event where party_id = $1 and type = 'passkey_removed'`, [m.phone.partyId])).rows);
+      for (const text of [m.tablet.passkey.credentialId, hintOf(m.tablet), m.tablet.deviceId]) expect(row).not.toContain(text);
+    });
+
+    it("the device whose passkey was removed is told once, in the member's language, on the push token the removal cleared; the others are told by the outbox", async () => {
+      const m = await member();
+      await new PostgresPreferenceStore(raw).set(m.phone.partyId, { language: 'he' }, now);
+      const send = host.simulators.notify.send.bind(host.simulators.notify);
+      const keys: [string, number][] = [];
+      vi.spyOn(host.simulators.notify, 'send').mockImplementation(async (n, k) => (keys.push([k, openTransactions]), send(n, k)));
+      expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(204);
+      expect(notices(m.tablet)).toEqual([{ ...notice('he'), to: tokenOf(m.tablet) }]);
+      expect(notices(m.phone)).toEqual([]);
+      const [event] = await removals(m.phone);
+      // Under the id of the change, and after the commit.
+      expect(keys).toEqual([[`passkey-removed:${(event as { changeId: string }).changeId}`, 0]]);
+      await outbox();
+      expect(notices(m.phone)).toEqual([{ ...notice('he'), to: tokenOf(m.phone) }]);
+      expect(notices(m.tablet)).toHaveLength(1);
+    });
+
+    it("of the passkey of the caller's own device, the notice comes from the outbox only, once for each device", async () => {
+      const m = await member();
+      expect((await remove(m.phone, hintOf(m.phone))).status).toBe(204);
+      expect([notices(m.phone), notices(m.tablet)]).toEqual([[], []]);
+      await outbox();
+      expect([notices(m.phone), notices(m.tablet)]).toEqual([[{ ...notice('en'), to: tokenOf(m.phone) }], [{ ...notice('en'), to: tokenOf(m.tablet) }]]);
+    });
+
+    it('a device with no push token gets none, and another member on the same install gets none', async () => {
+      const m = await member();
+      const laptop = await addDevice(m.phone, `laptop-${seq}`);
+      const sent = vi.spyOn(host.simulators.notify, 'send');
+      expect((await remove(m.phone, hintOf(laptop))).status).toBe(204);
+      expect(sent).not.toHaveBeenCalled();
+      // The same install and the same push token, now of another member.
+      const stranger = await member();
+      const there = await signedIn(stranger.phone, stranger.phone.passkey, m.tablet.deviceId);
+      expect((await send('POST', '/v1/me/push-token', auth(there), { pushToken: tokenOf(m.tablet) })).status).toBe(204);
+      expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(204);
+      expect(sent).not.toHaveBeenCalled();
+      // Nor when the token went to them between the read of the device and the clear, which then clears nothing.
+      const again = await member();
+      vi.spyOn(PostgresIdentityRepository.prototype, 'clearPushTokenIf').mockResolvedValueOnce(false);
+      expect((await remove(again.phone, hintOf(again.tablet))).status).toBe(204);
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('a provider that refuses or fails leaves the removal done and answered 204', async () => {
+      const failed: Delivery = { messageId: 'm', channel: 'push', status: 'failed', failureCode: 'INVALID_RECIPIENT' };
+      const answers = [
+        () => Promise.reject(new NotifyError('PROVIDER_UNAVAILABLE', 'down')),
+        () => Promise.reject(new NotifyError('VALIDATION_FAILED', 'unknown template')),
+        () => Promise.resolve(failed),
+        () => {
+          throw new Error('not built');
+        },
+      ];
+      for (const given of answers) {
+        const m = await member();
+        const sent = vi.spyOn(host.simulators.notify, 'send').mockImplementationOnce(given);
+        expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(204);
+        expect(sent).toHaveBeenCalledTimes(1);
+        sent.mockRestore();
+        expect(await stored(m.phone)).toEqual(ids(m.phone));
+        expect([await removals(m.phone), await audits(m.phone)]).toMatchObject([[{ type: 'passkey_removed' }], [{ action: 'member.passkey.remove' }]]);
+      }
+    });
+
+    it('a removal that is refused, or whose audit row or event cannot be written, writes no event, sends nothing and leaves the passkey', async () => {
+      const m = await member();
+      const sent = vi.spyOn(host.simulators.notify, 'send');
+      expect(await remove({ bearer: m.phone.bearer }, hintOf(m.tablet))).toMatchObject(answer(401, 'STEP_UP_REQUIRED'));
+      expect(await remove(m.phone, '______')).toMatchObject(answer(404, 'NOT_FOUND'));
+      for (const statement of REFUSED) {
+        refuse = statement;
+        expect((await remove(m.phone, hintOf(m.tablet))).status, statement).toBe(500);
+        refuse = undefined;
+        expect(await removals(m.phone), statement).toEqual([]);
+        await untouched(m);
+      }
+      expect(sent).not.toHaveBeenCalled();
+      // The last passkey stays too: one event for the one removal that was made.
+      expect((await remove(m.phone, hintOf(m.tablet))).status).toBe(204);
+      expect(await remove(m.phone, hintOf(m.phone))).toMatchObject(answer(409, 'IDEMPOTENCY_CONFLICT'));
+      expect(await removals(m.phone)).toHaveLength(1);
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it('with identities in memory the event goes to the sink the service is given, and the cleared device is told', async () => {
+      const outer = app;
+      const identity = new InMemoryIdentityRepository();
+      app = createApp({ ...options, identity });
+      try {
+        const m = await member();
+        const events = new MemoryAuthEvents();
+        const service = new MemberPasskeys({ identity, audit: app.services.audit, events, notify: host.simulators.notify, db: raw });
+        await service.remove(await app.services.tokens.verifyAccess(m.phone.bearer), hintOf(m.tablet), now);
+        expect(events.items).toMatchObject([{ type: 'passkey_removed', partyId: m.phone.partyId, deviceId: m.phone.deviceId }]);
+        expect(notices(m.tablet)).toHaveLength(1);
+      } finally {
+        app = outer;
+      }
     });
   });
 

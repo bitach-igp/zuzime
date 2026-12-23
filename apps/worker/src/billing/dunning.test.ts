@@ -4,7 +4,9 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { BillingSimulator, NotifySimulator } from '@zuz/ports';
+import { BillingSimulator, NotifyError, NotifySimulator, type NotifyPort } from '@zuz/ports';
+import { InMemoryIdentityRepository } from '@zuz/api/auth/repository';
+import { MAX_TRIES, NoticeGate } from '@zuz/api/notify/gate';
 import { MembershipService } from '@zuz/api/billing/memberships';
 import { PlanService } from '@zuz/api/billing/plans';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
@@ -19,6 +21,10 @@ let billing: BillingSimulator;
 let notify: NotifySimulator;
 let dunning: DunningService;
 const t0 = new Date('2026-11-01T10:00:00Z');
+const identity = new InMemoryIdentityRepository();
+const tokenOf = (partyId: string) => `ExponentPushToken[${partyId}]`;
+const device = (partyId: string) => identity.upsertDevice({ partyId, deviceId: 'd1', firstSeenAt: t0.toISOString(), lastSeenAt: t0.toISOString(), pushToken: tokenOf(partyId) });
+const dunningOn = (port: NotifyPort) => new DunningService(db, memberships, billing, new NoticeGate({ db, identity, port, optOuts: { isOptedOut: async () => false }, clock: () => new Date(0) }));
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -26,14 +32,15 @@ beforeAll(async () => {
   billing = new BillingSimulator();
   notify = new NotifySimulator();
   memberships = new MembershipService(db, plans, billing);
-  dunning = new DunningService(db, memberships, billing, notify, async (p) => ({ channel: 'email', to: `${p}@funders.test` }));
+  dunning = dunningOn(notify);
   await plans.ensurePlan('club', 'Club');
   await plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
 }, 60_000);
 afterAll(async () => db.close());
 
-async function activeMembership(email = 'funder@example.com') {
-  const m = await memberships.create({ idempotencyKey: `m-${uuidv7()}`, memberPartyId: uuidv7(), funderPartyId: uuidv7(), funderEmail: email, planCode: 'club' }, t0);
+async function activeMembership(o: { device?: boolean } = {}) {
+  const m = await memberships.create({ idempotencyKey: `m-${uuidv7()}`, memberPartyId: uuidv7(), funderPartyId: uuidv7(), funderEmail: 'funder@example.com', planCode: 'club' }, t0);
+  if (o.device !== false) await device(m.funderPartyId);
   const sub = (await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'membership' and entity_id = $1`, [m.id])).rows[0]!.external_id;
   return { m, sub };
 }
@@ -42,13 +49,13 @@ const failed = (sub: string, attempt: number) => billing.webhookFor(sub, 'invoic
 const paid = (sub: string) => billing.webhookFor(sub, 'invoice.paid');
 
 describe('dunning', () => {
-  it('first failure: membership past_due, funder emailed, next retry scheduled at +3 days', async () => {
+  it('first failure: membership past_due, funder told, next retry scheduled at +3 days', async () => {
     const { m, sub } = await activeMembership();
     const hook = failed(sub, 1);
     const r = await dunning.onBillingEvent(await billing.parseWebhook(hook.headers, hook.rawBody), t0);
     expect(r).toMatchObject({ membershipId: m.id, status: 'past_due', attempt: 1, nextRetryAt: new Date(t0.getTime() + DUNNING_SCHEDULE_DAYS[0]! * 86_400_000).toISOString() });
     expect((await memberships.get(m.id))!.status).toBe('past_due');
-    expect(notify.sent.at(-1)).toMatchObject({ channel: 'email', template: 'billing.payment_failed', category: 'money', data: expect.objectContaining({ attempt: '1', retryDays: '3' }) });
+    expect(notify.sent.at(-1)).toMatchObject({ channel: 'push', template: 'billing.payment_failed', category: 'money', data: expect.objectContaining({ attempt: '1', retryDays: '3' }) });
   });
 
   it('after the third failure the membership is paused at the vendor and the funder told how to resume', async () => {
@@ -131,16 +138,16 @@ describe('dunning', () => {
     expect(await new InboundEventStore(db, 'IL').pending(100, 'stripe')).toEqual([]);
   });
 
-  it('notices go to the funder by party lookup, not a placeholder address; no contact means no send', async () => {
+  it('notices go to the device of the funder, not a placeholder address; no device means no send, and the event is applied', async () => {
     const { m, sub } = await activeMembership();
     const hook = failed(sub, 1);
     await dunning.onBillingEvent(await billing.parseWebhook(hook.headers, hook.rawBody), t0);
-    expect(notify.sent.at(-1)).toMatchObject({ channel: 'email', to: `${m.funderPartyId}@funders.test`, template: 'billing.payment_failed' });
-    const silent = new NotifySimulator();
-    const none = new DunningService(db, memberships, billing, silent, async () => undefined);
-    const h2 = failed(sub, 2);
-    await none.onBillingEvent(await billing.parseWebhook(h2.headers, h2.rawBody), t0);
-    expect(silent.sent).toEqual([]);
+    expect(notify.sent.at(-1)).toMatchObject({ channel: 'push', to: tokenOf(m.funderPartyId), template: 'billing.payment_failed' });
+    const none = await activeMembership({ device: false });
+    const sent = notify.sent.length;
+    const h2 = failed(none.sub, 1);
+    expect(await dunning.onBillingEvent(await billing.parseWebhook(h2.headers, h2.rawBody), t0)).toMatchObject({ status: 'past_due', attempt: 1 });
+    expect(notify.sent).toHaveLength(sent);
     expect(readFileSync(new URL('./dunning.ts', import.meta.url), 'utf8')).not.toContain('members.zuz.example');
   });
 
@@ -167,7 +174,7 @@ describe('T-1845: billing notices are in the funder\'s language (REQ-NOT-001)', 
     await prepare(m);
     const hook = failed(sub, 1);
     await dunning.onBillingEvent(await billing.parseWebhook(hook.headers, hook.rawBody), t0);
-    return notify.sent.filter((n) => n.to === `${m.funderPartyId}@funders.test`).map((n) => n.locale);
+    return notify.sent.filter((n) => n.to === tokenOf(m.funderPartyId)).map((n) => n.locale);
   }
 
   it('a member who chose Hebrew gets Hebrew', async () => {
@@ -185,5 +192,122 @@ describe('T-1845: billing notices are in the funder\'s language (REQ-NOT-001)', 
   it('the funder\'s language is used, not the member\'s', async () => {
     expect(await told((m) => chose(m.memberPartyId, 'he'))).toEqual(['en']);
     expect(await told(async (m) => { await chose(m.memberPartyId, 'en'); await chose(m.funderPartyId, 'he'); })).toEqual(['he']);
+  });
+});
+
+describe('T-1854: billing notices go through the gate (REQ-NOT-001)', () => {
+  const NIGHT = new Date('2026-11-02T00:00:00Z'); // 02:00 in Israel
+  const failure = async (sub: string, attempt = 1) => {
+    const hook = failed(sub, attempt);
+    return billing.parseWebhook(hook.headers, hook.rawBody);
+  };
+  const toldTo = (partyId: string) => notify.sent.filter((n) => n.to === tokenOf(partyId));
+
+  it('the funder is told in their language, by push at any hour', async () => {
+    const { m, sub } = await activeMembership();
+    await new PostgresPreferenceStore(db).set(m.funderPartyId, { language: 'he' }, t0);
+    await dunning.onBillingEvent(await failure(sub), NIGHT);
+    expect(toldTo(m.funderPartyId)).toMatchObject([{ channel: 'push', locale: 'he', template: 'billing.payment_failed', category: 'money', data: { membershipId: m.id, attempt: '1', retryDays: '3' } }]);
+  });
+
+  it('a repeated billing event tells once', async () => {
+    const { m, sub } = await activeMembership();
+    const e = await failure(sub);
+    // The first run stops after the notice: nothing is recorded, and the event is applied again.
+    const stop = vi.spyOn(memberships, 'setStatus').mockRejectedValueOnce(new Error('database unavailable'));
+    await expect(dunning.onBillingEvent(e, t0)).rejects.toThrow('database unavailable');
+    stop.mockRestore();
+    for (let i = 0; i < 2; i += 1) await dunning.onBillingEvent(e, t0);
+    expect(toldTo(m.funderPartyId)).toHaveLength(1);
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 1 });
+  });
+
+  it('a funder who turned money messages off is not told, and the event is applied', async () => {
+    const { m, sub } = await activeMembership();
+    await new PostgresPreferenceStore(db).set(m.funderPartyId, { optOut: ['money'] }, t0);
+    expect(await dunning.onBillingEvent(await failure(sub), t0)).toMatchObject({ status: 'past_due', attempt: 1 });
+    expect(toldTo(m.funderPartyId)).toEqual([]);
+  });
+
+  it('a push the provider did not take is asked for again with its event, under a key of its own', async () => {
+    const { m, sub } = await activeMembership();
+    const keys: string[] = [];
+    const port: NotifyPort = {
+      send: async (n, key) => {
+        keys.push(key);
+        return { messageId: key, channel: n.channel, ...(keys.length < 3 ? { status: 'failed', failureCode: 'RATE_LIMITED' } : { status: 'sent' }) };
+      },
+      getDelivery: () => Promise.reject(new Error('not used')),
+    };
+    const service = dunningOn(port);
+    const e = await failure(sub);
+    for (let i = 0; i < 2; i += 1) await expect(service.onBillingEvent(e, t0)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((await memberships.get(m.id))!.status).toBe('active');
+    await service.onBillingEvent(e, t0);
+    const key = `billing.payment_failed:${m.id}:${e.eventId}`;
+    expect(keys).toEqual([`${key}:d1`, `${key}:r1:d1`, `${key}:r2:d1`]);
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 1 });
+  });
+
+  it('an event that is applied again after a second try took its push tells once', async () => {
+    const { m, sub } = await activeMembership();
+    const real = new NotifySimulator();
+    let down = true;
+    const service = dunningOn({
+      send: async (n, key) => {
+        if (down) throw new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+        return real.send(n, key);
+      },
+      getDelivery: (id) => real.getDelivery(id),
+    });
+    const e = await failure(sub);
+    await expect(service.onBillingEvent(e, t0)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    down = false;
+    const stop = vi.spyOn(memberships, 'setStatus').mockRejectedValueOnce(new Error('database unavailable'));
+    await expect(service.onBillingEvent(e, t0)).rejects.toThrow('database unavailable');
+    stop.mockRestore();
+    await service.onBillingEvent(e, t0);
+    expect(real.sent).toHaveLength(1);
+    expect((await memberships.get(m.id))!.dunningAttempts).toBe(1);
+  });
+
+  it('an error that is not the provider\'s leaves the event pending, however often it comes', async () => {
+    const { m, sub } = await activeMembership();
+    const service = new DunningService(db, memberships, billing, { send: () => Promise.reject(new Error('database unavailable')) });
+    const e = await failure(sub);
+    for (let i = 0; i <= MAX_TRIES; i += 1) await expect(service.onBillingEvent(e, t0)).rejects.toThrow('database unavailable');
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'active', dunningAttempts: 0 });
+  });
+
+  it('a pause and a resume by hand stand when the push is not taken', async () => {
+    const { m, sub } = await activeMembership();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const service = dunningOn({ send: () => Promise.reject(new NotifyError('PROVIDER_UNAVAILABLE', 'down')), getDelivery: () => Promise.reject(new Error('not used')) });
+    expect((await service.pause(m.id, 'funder request', t0)).status).toBe('paused');
+    expect((await service.resume(m.id, t0)).status).toBe('active');
+    expect((await billing.get(sub)).status).toBe('active');
+    expect(warn).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
+  });
+
+  it('a push provider that stays down does not keep a billing event from being applied', async () => {
+    const { m, sub } = await activeMembership();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let asked = 0;
+    const service = dunningOn({
+      send: async (n) => {
+        asked += 1;
+        throw new NotifyError('PROVIDER_UNAVAILABLE', `down for ${n.to}`);
+      },
+      getDelivery: () => Promise.reject(new Error('not used')),
+    });
+    const e = await failure(sub);
+    for (let i = 1; i < MAX_TRIES; i += 1) await expect(service.onBillingEvent(e, t0)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await service.onBillingEvent(e, t0)).toMatchObject({ status: 'past_due', attempt: 1 });
+    expect(asked).toBe(MAX_TRIES);
+    // One line, with the template and nothing of the member.
+    expect(warn.mock.calls).toEqual([[JSON.stringify({ level: 'warn', event: 'notice_not_sent', template: 'billing.payment_failed' })]]);
+    warn.mockRestore();
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 1 });
   });
 });

@@ -24,8 +24,9 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { memberLanguage } from '../notify/language.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
+import { MemberPreferences } from '../notify/zone.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
-import { DEFAULT_PREFERENCES, NotifyError, NotifyService, quietWindow, type Channel, type NotifyPort, type Preferences } from '@zuz/ports';
+import { NotifyError, NotifyService, quietWindow, type Channel, type NotifyPort } from '@zuz/ports';
 
 export const NOTIFY_INTENTS_CYCLE_MS = 60_000;
 export const AGENT_INTENT_TEMPLATE = 'agent.intent';
@@ -82,10 +83,12 @@ type Handled = 'skipped' | 'finished' | 'answered' | 'unknown';
 
 export class NotifyIntentsJob {
   private readonly d: NotifyIntentsJobDeps;
+  private readonly preferences: MemberPreferences;
   private readonly maxMembers: number;
   private readonly clock: () => Date;
   constructor(deps: NotifyIntentsJobDeps, maxMembers = 200) {
     this.d = deps;
+    this.preferences = new MemberPreferences(new PostgresPreferenceStore(deps.db), deps.identity);
     this.maxMembers = maxMembers;
     this.clock = deps.clock ?? (() => new Date());
   }
@@ -134,10 +137,10 @@ export class NotifyIntentsJob {
   /** One member's notice. */
   private async member(port: NotifyPort, party: string, out: NotifyIntentsReport): Promise<Handled> {
     const now = this.clock();
-    const prefs: Preferences = (await new PostgresPreferenceStore(this.d.db).get(party)) ?? DEFAULT_PREFERENCES;
+    const user = await this.d.identity.findUser(party);
+    const prefs = await this.preferences.get(party, async () => user);
     const allows = (channel: Channel) => prefs.channels.money?.includes(channel) ?? true;
     const off = prefs.optOut.includes('money') || (!allows('push') && !allows('sms'));
-    const user = await this.d.identity.findUser(party);
     if (user?.status === 'closed') return 'skipped';
     if (off) {
       await this.finish(await this.waiting(this.d.db, party, now), 'turned_off');

@@ -5,6 +5,8 @@
 // so the monthly export reads it straight off the ledger. The journal is the fact: the fee item's
 // status and the transfer's state follow it, and a replay after a crash finishes whatever is left.
 // The receipt number is derived from the journal, so the same payment always has the same receipt.
+// The journal takes only what the purse holds (T-2012): the balance is read under the wallet's lock, in the posting transaction; short of it nothing
+// is posted, the fee stays due and its transfer open. Lock order: the wallet's advisory `wallet:{id}` lock, then the balance rows in account-id order.
 // Staff list a month's collections for their institution. Descriptions and roster names are data.
 import { DomainError, money, toWire, type Currency } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
@@ -99,6 +101,8 @@ export function receiptNumber(journalId: string, effectiveAt: Date): string {
   return `ZUZ-${ym}-${journalId.replaceAll('-', '').slice(-12).toUpperCase()}`;
 }
 
+const notEnough = (extra: Record<string, unknown> | undefined): DomainError => new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse for this fee', extra);
+
 export class CollectionsService {
   private readonly db: Database;
   private readonly ledger: PostgresLedger;
@@ -145,21 +149,30 @@ export class CollectionsService {
     if (row.status === 'paid') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This fee is marked paid without a payment on the ledger');
     const amount = money(BigInt(row.amount_minor), row.currency);
     const purse = (await this.accounts.purses(memberPartyId)).find((p) => p.currency === amount.currency)!;
-    if (purse.available.minor < amount.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse for this fee', { available: purse.available.minor.toString(), currency: amount.currency });
+    if (purse.available.minor < amount.minor) {
+      // This fee, paid twice at once, may have taken the amount since: then its receipt is the answer.
+      const since = await this.journal(row.id);
+      if (since) return this.finish(row, since, now);
+      throw notEnough({ available: purse.available.minor.toString(), currency: amount.currency });
+    }
     const transfer = await this.transfer(row, amount, now);
     const wallet = await this.accounts.memberAccount(memberPartyId, 'wallet', amount.currency);
     const master = await this.accounts.institutionAccount(row.institution_id, amount.currency);
-    const journal = await this.ledger.post({
-      idempotencyKey: feeKey(row.id),
-      kind: FEE_JOURNAL_KIND,
-      effectiveAt: now,
-      transferId: transfer.id,
-      postings: [
-        { accountId: wallet, currency: amount.currency, amountMinor: amount.minor },
-        { accountId: master, currency: amount.currency, amountMinor: -amount.minor },
-      ],
-      metadata: { institutionId: row.institution_id, memberPartyId, feeItemId: row.id, description: row.description },
-    });
+    const journal = await this.ledger
+      .postNoOverdraft({
+        idempotencyKey: feeKey(row.id),
+        kind: FEE_JOURNAL_KIND,
+        effectiveAt: now,
+        transferId: transfer.id,
+        postings: [
+          { accountId: wallet, currency: amount.currency, amountMinor: amount.minor },
+          { accountId: master, currency: amount.currency, amountMinor: -amount.minor },
+        ],
+        metadata: { institutionId: row.institution_id, memberPartyId, feeItemId: row.id, description: row.description },
+      })
+      .catch((e: unknown) => {
+        throw e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS' ? notEnough(e.extra) : e;
+      });
     return this.finish(row, journal, now);
   }
 
@@ -192,15 +205,27 @@ export class CollectionsService {
 
   /** The transfer for a fee: created and submitted once, found again on a replay. */
   private async transfer(row: FeeRow, amount: ReturnType<typeof money>, now: Date): Promise<Transfer> {
-    let t = await this.transfers.create({ idempotencyKey: feeKey(row.id), kind: 'fee', fromPartyId: row.member_party_id, amount }, now);
-    if (t.state === 'created') t = await this.transfers.apply(t.id, 'submit', now);
-    return t;
+    const t = await this.transfers.create({ idempotencyKey: feeKey(row.id), kind: 'fee', fromPartyId: row.member_party_id, amount }, now);
+    if (t.state !== 'created') return t;
+    try {
+      return await this.transfers.apply(t.id, 'submit', now);
+    } catch (e) {
+      // The same fee, paid twice at once: the other request submitted it first, and may have settled it. The journal's key keeps it paid once.
+      const cur = await this.transfers.get(t.id);
+      if (cur?.state !== 'submitted' && cur?.state !== 'settled') throw e;
+      return cur;
+    }
   }
 
   /** After the journal exists: settle the transfer and mark the fee paid if a crash left either undone, then the receipt. */
   private async finish(row: FeeRow, journal: JournalRef, now: Date): Promise<Receipt> {
     const t = await this.transfers.byKey(feeKey(row.id));
-    if (t && (t.state === 'submitted' || t.state === 'pending')) await this.transfers.apply(t.id, 'settle', now, { journalId: journal.id });
+    if (t && (t.state === 'submitted' || t.state === 'pending')) {
+      await this.transfers.apply(t.id, 'settle', now, { journalId: journal.id }).catch(async (e: unknown) => {
+        // The same fee, paid twice at once: the other request settled it with this journal.
+        if ((await this.transfers.get(t.id))?.state !== 'settled') throw e;
+      });
+    }
     if (row.status !== 'paid') await this.db.query(`update org.fee_item set status = 'paid' where id = $1 and status <> 'paid'`, [row.id]);
     return this.toReceipt(row, journal.id, new Date(journal.effectiveAt));
   }
