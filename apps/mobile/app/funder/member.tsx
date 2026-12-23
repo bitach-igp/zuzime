@@ -7,7 +7,9 @@ import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
+import { useSession } from '../../src/session.ts';
 import { useTheme } from '../../src/theme.ts';
+import { partyIdOf } from '../pay/pay.model.ts';
 import { fmt } from './plans.model.ts';
 import { createMemberModel, type MemberModel } from './member.model.ts';
 
@@ -15,7 +17,8 @@ export default function MemberScreen() {
   const api = useApi();
   const router = useRouter();
   const id = useParams()['id'] ?? '';
-  const model = useMemo(() => createMemberModel({ funder: api.funder, router }, id), [api, router, id]);
+  const me = partyIdOf(useSession().accessToken());
+  const model = useMemo(() => createMemberModel({ funder: api.funder, router, ...(me ? { me } : {}) }, id), [api, router, id, me]);
   return <MemberView model={model} />;
 }
 

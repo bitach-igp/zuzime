@@ -41,6 +41,8 @@ export interface MemberState {
 export interface MemberDeps {
   funder: Pick<FunderApi, 'member'>;
   router: Router;
+  /** The signed-in member's party id: their own card is opened as theirs (T-1976). */
+  me?: string | undefined;
 }
 
 /** The month's spend in one currency as bars, largest first, each a share of the largest. */
@@ -89,7 +91,8 @@ export function createMemberModel(deps: MemberDeps, partyId: string): MemberMode
     },
 
     openControls(cardId) {
-      deps.router.push(`/funder/controls?card=${encodeURIComponent(cardId)}`);
+      // A member who funds themselves is the card's owner (T-1976): the funder's screen is not theirs to open.
+      deps.router.push(deps.me === partyId ? '/card' : `/funder/controls?card=${encodeURIComponent(cardId)}`);
     },
   };
 }
