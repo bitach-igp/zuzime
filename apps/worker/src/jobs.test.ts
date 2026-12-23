@@ -17,11 +17,14 @@ import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
 import { NoticeGate, type GateNotice } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { createRegistry } from '@zuz/api/registry';
+import { runLoad } from '@zuz/api/wallet/loads';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
+import { LoadNoticesStep } from './wallet/load-notices.ts';
+import { LoadWorkflow } from './wallet/load-workflow.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
-import { BillingSimulator, EsimSimulator, fixedClock, MemberAccountSimulator, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
+import { BillingSimulator, EsimSimulator, fixedClock, FundingError, MemberAccountSimulator, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
 const SRC = new URL('./', import.meta.url);
@@ -160,6 +163,11 @@ describe('buildJobs (T-0022)', () => {
     expect(jobs.filter((j) => j.name.includes('notice')).map((j) => j.name)).toEqual(['notice-release', 'per-diem-notices']);
   });
 
+  it('the load sweep answers the counts of the followed refunds beside its report (T-2014)', () => {
+    expect(results.get('load-sweep')).toMatchObject({ refunds: { read: 0 }, followed: { taken: 0, settled: 0, failed: 0, cancelled: 0, open: 0, cases: 0, outage: false, errors: [] } });
+    expect(results.get('load-sweep')).not.toHaveProperty('followErrors');
+  });
+
   it('the outbox drain answers its own counts beside the webhook deliveries, none of them on the simulator (T-1826)', () => {
     expect(results.get('outbox-publish')).toEqual({ published: 0, failed: 0, delivered: 0, retried: 0, exhausted: 0, unrecorded: 0, deferred: 0 });
   });
@@ -237,6 +245,58 @@ describe('partner-recon (T-0684)', () => {
     expect(await job.run()).toMatchObject({ runDate: '2026-11-12', breaks: 0 });
     expect((await rdb.query(`select 1 from ops.job_run where job = 'IL:partner-recon' and run_date = '2026-11-12'`)).rowCount).toBe(1);
   });
+});
+
+// T-2014 (TST-WAL-005): `load-sweep` runs the loads, then the refunds of loads that stopped part way, then the notices, on the app's own services.
+describe('load-sweep follows the refunds of loads (T-2014)', () => {
+  it('a closure refund that stopped after its create is ended and the account closed, after the loads and before the notices', async () => {
+    const sdb = await createTestDatabase();
+    try {
+      let now = new Date('2026-11-10T09:00:00Z');
+      const { registry, simulators } = createRegistry('sim', fixedClock(now.toISOString()) as AdvanceableClock);
+      const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+      const app = createApp({ db: sdb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, pii, identity: new PostgresIdentityRepository(sdb, pii) });
+      const { loads, closure, transfers, identity } = app.services;
+      const party = uuidv7(now);
+      await identity.createUser({ partyId: party, phone: '+972501250114', status: 'active', roles: [], createdAt: now.toISOString() });
+      const { transfer } = await runLoad(loads, { payerPartyId: party, memberPartyId: party, method: 'card', amount: money(3_000n, 'USD'), paymentMethodId: 'pm_ok' }, 't2014-worker-load', now);
+      const refund = await transfers.create({ idempotencyKey: `closure:${party}:${transfer.id}`, kind: 'refund', fromPartyId: party, amount: money(3_000n, 'USD') }, now);
+
+      const order: string[] = [];
+      const seen = <T extends object>(on: T, method: keyof T & string, name: string): void => {
+        const real = on[method] as (...a: unknown[]) => Promise<unknown>;
+        vi.spyOn(on as Record<string, (...a: unknown[]) => Promise<unknown>>, method).mockImplementation(async function (this: unknown, ...a) {
+          order.push(name);
+          return real.apply(this, a);
+        });
+      };
+      seen(LoadWorkflow.prototype, 'sweep', 'loads');
+      seen(closure, 'follow', 'refunds');
+      seen(LoadNoticesStep.prototype, 'run', 'notices');
+      const sweep = buildJobs({ app, db: sdb, registry, market: 'IL', clock: () => now, runs: pgRunLog(sdb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'load-sweep')!;
+      now = new Date(now.getTime() + 10 * 60_000);
+      // The provider answers nobody: the errors are counted on the job's log line, and only their number is there.
+      const down = vi.spyOn(simulators.simulators.funding, 'refund').mockRejectedValue(new FundingError('PROVIDER_UNAVAILABLE', 'never logged'));
+      const lines: Record<string, unknown>[] = [];
+      const scheduler = new Scheduler([sweep], noLock, (event, fields) => void lines.push({ event, ...fields }));
+      scheduler.start();
+      await vi.waitFor(() => expect(lines).toHaveLength(1), { timeout: 10_000 });
+      await scheduler.stop();
+      expect(lines).toEqual([{ event: 'job_ran', job: 'load-sweep', ms: expect.any(Number) as number, vendorReads: 0, failed: 0, followErrors: 1 }]);
+      down.mockRestore();
+      order.length = 0;
+
+      now = new Date(now.getTime() + 10 * 60_000);
+      expect(await sweep.run()).toMatchObject({ attempted: 0, followed: { taken: 1, settled: 1, errors: [] }, notices: {} });
+      expect(order).toEqual(['loads', 'refunds', 'notices']);
+      expect((await transfers.get(refund.id))!.state).toBe('settled');
+      expect(simulators.simulators.funding.refundCount((await loads.vendorLoadOf(transfer.id))!)).toBe(1);
+      expect((await identity.findUser(party))!.status).toBe('closed');
+    } finally {
+      vi.restoreAllMocks();
+      await sdb.close();
+    }
+  }, 60_000);
 });
 
 // ---- T-1465 (TST-LED-004): the card-authorization sweep runs once per 6-hour bucket across the club ----------------------

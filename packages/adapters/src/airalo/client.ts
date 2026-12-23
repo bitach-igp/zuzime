@@ -2,6 +2,7 @@
 // Bearer auth, JSON replies, no retries. Credentials live in a closure; errors never carry them.
 import type { Clock } from '@zuz/ports';
 import { isRecord } from '../json.ts';
+import { MONEY_TIMEOUT_MS, withinLimit } from '../time-limit.ts';
 
 export interface AiraloClientOptions {
   clientId: string;
@@ -10,6 +11,8 @@ export interface AiraloClientOptions {
   baseUrl?: string;
   fetch?: typeof fetch;
   clock?: Clock;
+  /** How long one request may take, its answer read (T-2027). Default `MONEY_TIMEOUT_MS`. */
+  timeoutMs?: number;
 }
 
 /** A non-2xx reply from Airalo: status, `meta.message` and the per-field `data` errors. */
@@ -51,6 +54,7 @@ export const wasNotSent = (e: unknown): boolean => typeof e === 'object' && e !=
 export class AiraloClient {
   private readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
   private readonly clock: Clock;
   private readonly clientId: string;
   private readonly clientSecret: string;
@@ -60,6 +64,7 @@ export class AiraloClient {
     if (!opts.clientId || !opts.clientSecret) throw new Error('AiraloClient: clientId and clientSecret are required');
     this.baseUrl = (opts.baseUrl ?? 'https://partners-api.airalo.com').replace(/\/$/, '');
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
+    this.timeoutMs = opts.timeoutMs ?? MONEY_TIMEOUT_MS;
     this.clock = opts.clock ?? { now: () => new Date() };
     this.clientId = opts.clientId;
     this.clientSecret = opts.clientSecret;
@@ -108,29 +113,33 @@ export class AiraloClient {
   }
 
   private async send(method: 'GET' | 'POST', path: string, headers: Record<string, string>, body?: string, redirect?: 'manual'): Promise<{ status: number; body: Record<string, unknown> }> {
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body } : {}), ...(redirect ? { redirect } : {}) });
-    } catch {
-      throw new AiraloTransportError(`Airalo unreachable (${method} ${path.split('?')[0]})`);
-    }
-    let json: unknown;
-    try {
-      json = await res.json();
-    } catch {
-      if (!res.ok) throw new AiraloApiError(res.status, {}, `Airalo error ${res.status}`);
-      throw new AiraloTransportError(`Airalo returned non-JSON (${res.status})`);
-    }
-    if (!res.ok) {
-      const rec = isRecord(json) ? json : {};
-      const meta = isRecord(rec['meta']) ? rec['meta'] : {};
-      const fieldErrors: Record<string, string[]> = {};
-      if (isRecord(rec['data'])) for (const [k, v] of Object.entries(rec['data'])) if (Array.isArray(v)) fieldErrors[k] = v.filter((x): x is string => typeof x === 'string');
-      const message = typeof meta['message'] === 'string' ? meta['message'] : typeof rec['message'] === 'string' ? rec['message'] : `Airalo error ${res.status}`;
-      throw new AiraloApiError(res.status, fieldErrors, message);
-    }
-    if (!isRecord(json)) throw new AiraloTransportError('Airalo returned a non-object body');
-    return { status: res.status, body: json };
+    return withinLimit(this.timeoutMs, async (signal) => {
+      let res: Response;
+      try {
+        res = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, signal, ...(body !== undefined ? { body } : {}), ...(redirect ? { redirect } : {}) });
+      } catch {
+        throw new AiraloTransportError(`Airalo unreachable (${method} ${path.split('?')[0]})`);
+      }
+      let json: unknown;
+      try {
+        json = await res.json();
+      } catch {
+        if (!res.ok) throw new AiraloApiError(res.status, {}, `Airalo error ${res.status}`);
+        throw new AiraloTransportError(`Airalo returned non-JSON (${res.status})`);
+      }
+      if (!res.ok) {
+        const rec = isRecord(json) ? json : {};
+        const meta = isRecord(rec['meta']) ? rec['meta'] : {};
+        const fieldErrors: Record<string, string[]> = {};
+        if (isRecord(rec['data'])) for (const [k, v] of Object.entries(rec['data'])) if (Array.isArray(v)) fieldErrors[k] = v.filter((x): x is string => typeof x === 'string');
+        const message = typeof meta['message'] === 'string' ? meta['message'] : typeof rec['message'] === 'string' ? rec['message'] : `Airalo error ${res.status}`;
+        throw new AiraloApiError(res.status, fieldErrors, message);
+      }
+      if (!isRecord(json)) throw new AiraloTransportError('Airalo returned a non-object body');
+      return { status: res.status, body: json };
+    }, () => {
+      throw new AiraloTransportError(`Airalo timeout (${method} ${path.split('?')[0]})`);
+    });
   }
 }
 
