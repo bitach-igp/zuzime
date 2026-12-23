@@ -120,6 +120,8 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
 | Template | Channels | Data keys |
 |---|---|---|
 | `money.p2p_received` | SMS | `amount`, `transferId` |
+| `p2p.request_received` | SMS | `amount`, `requestId` |
+| `p2p.request_declined` | SMS | `amount`, `requestId` |
 | `money.payout_checking` | push | `amount`, `transferId` |
 | `money.payout_failed` | push | `amount`, `reason`, `transferId` |
 | `wallet.load.released` | push, SMS | `amount`, `transferId` |
@@ -131,6 +133,9 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
 - Order when the data keys change: the release first, then the templates bound in the environment (`eum_sms_templates` or the Twilio map for SMS, the Expo map
   for push). On a rollback, the templates first, then the release. A placeholder with no data key renders as nothing, and a data key with no placeholder is
   ignored: neither fails the send.
+- `p2p.request_received` goes to a member another member asked for money, `p2p.request_declined` to the member who asked (T-1752). Add both, in `en` and `he`, to the
+  SMS map of the environment before `p2p.enabled` is turned on there. A process starts without them; until they are bound the provider's adapter refuses the text, the call
+  answers as usual and the log has one line per text (`payment_request.received_text_failed`, `payment_request.declined_text_failed`) with the request id.
 - Size: a dollar amount keeps an English SMS in the GSM alphabet (160 characters, 153 in each part of a longer one). The shekel sign is not in that alphabet, so an
   English SMS with a shekel amount is counted as a Hebrew one is: 70 characters, 67 in each part. The two isolates count as one character each.
 
