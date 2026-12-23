@@ -6,7 +6,8 @@
 //   so ten concurrent calls cause one `refreshToken` call and all carry the new token.
 // - A refused refresh (401 or 403, which includes reuse of a rotated token: the server then revokes the family) signs the member out
 //   and clears the stored pair; the install id is kept. A network error or a 5xx keeps the stored pair and signs no one out; it never
-//   loops: a launch restores once, and a session retries no sooner than `RETRY_AFTER_MS` later.
+//   loops: a launch restores once, and a session retries no sooner than `RETRY_AFTER_MS` later, but for
+//   `check()`, which asks once when it is called.
 // - The new pair goes through `session.signIn`, which writes the rotated refresh token to the store before the new access token is in
 //   memory, so a crash between the two cannot leave the old, spent refresh token stored.
 //
