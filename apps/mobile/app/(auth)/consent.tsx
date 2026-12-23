@@ -9,7 +9,7 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useOpener } from '../../src/linking.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
-import { useSession } from '../../src/session.ts';
+import { useSignOut } from '../../src/sign-out.ts';
 
 /** Route component: `?returnTo=` is where the member was going. */
 export default function ConsentScreen() {
@@ -19,9 +19,9 @@ export default function ConsentScreen() {
   const locale = useLocale();
   const params = useParams();
   const gate = useConsentGate();
-  const session = useSession();
+  const signOut = useSignOut();
   const returnTo = params['returnTo'];
-  const model = useMemo(() => createConsentModel({ legal: api.legal, router, gate, locale, ...legalBuild(), returnTo, openURL: (url) => opener.openURL(url), signOut: () => session.signOut() }), [api, router, gate, locale, returnTo, opener, session]);
+  const model = useMemo(() => createConsentModel({ legal: api.legal, router, gate, locale, ...legalBuild(), returnTo, openURL: (url) => opener.openURL(url), signOut }), [api, router, gate, locale, returnTo, opener, signOut]);
   return <ConsentView model={model} />;
 }
 
