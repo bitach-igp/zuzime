@@ -1,13 +1,16 @@
 // "Connect an assistant" (T-1017): who is asking, each scope in plain words grouped by what it allows, and
 // Connect (passkey) or Not now. The assistant's name and home page are its own words: shown as text, and the
-// home page is not a link. See connect.model.ts.
+// home page is not a link. See connect.model.ts. T-1951: a kept scope is a selected row, each tier's title stands over its rows, and
+// the assistant's words are their own runs without direction controls, the address left to right.
 import { useEffect, useMemo } from 'react';
-import { Linking, Platform } from 'react-native';
+import { Linking, Platform, View } from 'react-native';
 import { useApi } from '../../src/api.ts';
-import { Banner, Button, Card, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
+import { useTheme } from '../../src/theme.ts';
+import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { createConnectModel, groups, SCOPE_WORDS, type ConnectModel } from './connect.model.ts';
 
 export default function ConnectScreen() {
@@ -23,6 +26,7 @@ export default function ConnectScreen() {
 export function ConnectView({ model }: { model: ConnectModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const th = useTheme();
   useEffect(() => void model.load(), [model]);
   const r = s.request;
   return (
@@ -47,34 +51,34 @@ export function ConnectView({ model }: { model: ConnectModel }) {
         <>
           <Card testID="connect-who">
             {/* The assistant's own words, shown as text. */}
-            <Txt variant="headline">{t('connect.asks', locale, { name: r.client.name })}</Txt>
+            <Txt variant="headline">{t('connect.asks', locale, { name: isolate(oneLine(r.client.name)) })}</Txt>
             {r.client.uri ? (
               <Txt tone="secondary" testID="connect-uri">
-                {r.client.uri}
+                {`\u2066${oneLine(r.client.uri)}\u2069`}
               </Txt>
             ) : null}
           </Card>
           {groups(r).map((g) => (
-            <Card key={g.tier} testID={`connect-tier-${g.tier}`}>
-              <Txt variant="caption" tone="secondary">
-                {t(g.label, locale)}
-              </Txt>
+            <View key={g.tier} testID={`connect-tier-${g.tier}`} style={{ gap: th.space[2] }}>
+              <SectionTitle title={t(g.label, locale)} small />
               {g.tier === 'T2' ? <Txt tone="secondary">{t('connect.proposeHelper', locale)}</Txt> : null}
-              {g.scopes.map((scope, i) => {
-                const words = SCOPE_WORDS[scope];
-                return (
-                  <ListRow
-                    key={scope}
-                    title={words ? t(words, locale) : scope}
-                    {...(s.kept.includes(scope) ? { trailing: '✓' } : {})}
-                    onPress={() => model.toggle(scope)}
-                    accessibilityLabel={words ? t(words, locale) : scope}
-                    testID={`connect-scope-${scope}`}
-                    last={i === g.scopes.length - 1}
-                  />
-                );
-              })}
-            </Card>
+              <Card>
+                {g.scopes.map((scope, i) => {
+                  const words = SCOPE_WORDS[scope];
+                  return (
+                    <ListRow
+                      key={scope}
+                      title={words ? t(words, locale) : scope}
+                      selected={s.kept.includes(scope)}
+                      onPress={() => model.toggle(scope)}
+                      accessibilityLabel={words ? t(words, locale) : scope}
+                      testID={`connect-scope-${scope}`}
+                      last={i === g.scopes.length - 1}
+                    />
+                  );
+                })}
+              </Card>
+            </View>
           ))}
           <Txt tone="secondary">{t('connect.revokeLater', locale)}</Txt>
         </>

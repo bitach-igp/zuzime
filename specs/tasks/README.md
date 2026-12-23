@@ -1190,7 +1190,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1806](T-1806.md) | FEAT | Institution console: finance or an admin opens a student's per-diem account from the student page (after T-1290, T-1376; reviewer-money) | REQ-WAL-002, REQ-INS-029 | later · BUILT 2026-12-22 (#1282). |
 | [T-1807](T-1807.md) | FEAT | Institution console: finance or an admin cancels a parent's open sign-up link (after T-1385, T-1376; reviewer) | REQ-INS-030 | later · BUILT 2026-12-22 (#1275). |
 | [T-1808](T-1808.md) | API | Finance reads ledger journals by id, transfer, party or account, and lists the ledger corrections (after T-0685; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1408). |
-| [T-1809](T-1809.md) | FEAT | Admin console: the ledger explorer finds a journal and shows its postings (after T-1808, T-0926; reviewer-money) | REQ-LED-001 | later · READY 2026-12-22 (build-ready). |
+| [T-1809](T-1809.md) | FEAT | Admin console: the ledger explorer finds a journal and shows its postings (after T-1808, T-0926; reviewer-money) | REQ-LED-001 | later · BUILT 2026-12-23 (#1418). |
 | [T-1810](T-1810.md) | FEAT | Admin console: a ledger correction is proposed, approved by two others and followed to its reversal (after T-1809, T-1495; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1811](T-1811.md) | API | Finance stops an allowance schedule (after T-0627; reviewer-money) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
 | [T-1812](T-1812.md) | FEAT | Institution console: finance stops an allowance schedule from its page (after T-1811, T-0610; reviewer) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
@@ -1320,7 +1320,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1948](T-1948.md) | PAY | Send, the amount step: who it goes to, a currency control, a large amount, and "Request it instead" (after T-1941, T-1942, T-1943, T-1959; reviewer-money) | REQ-UX-001, REQ-PAY-001, REQ-PAY-004 | phase 1 · CODED 2026-12-23 (#1402); the review is owed. Was: READY 2026-12-23 (build-ready). |
 | [T-1949](T-1949.md) | AUTH | Sweep: sign-in, consent, the profile step and the first-time choice (after T-1935, T-1941, T-1942, T-1943; reviewer-money) | REQ-UX-001 | phase 1 · CODED 2026-12-23 (#1421); the review is owed. Was: READY 2026-12-23 (build-ready). |
 | [T-1950](T-1950.md) | CRD | Sweep: the Card and Club screens (after T-1941, T-1942, T-1943; reviewer-money) | REQ-UX-001 | phase 1 · READY 2026-12-23 (build-ready). |
-| [T-1951](T-1951.md) | UX | Sweep: Help, the transaction screen and the assistant's consent (after T-1947; reviewer-money) | REQ-UX-001 | phase 1 · READY 2026-12-23 (build-ready). |
+| [T-1951](T-1951.md) | UX | Sweep: Help, the transaction screen and the assistant's consent (after T-1947; reviewer-money) | REQ-UX-001 | phase 1 · CODED 2026-12-23 (#1417); the review is owed. Was: READY 2026-12-23 (build-ready). |
 | [T-1952](T-1952.md) | PAY | Sweep: the Pay screens and the confirm sheet (after T-1933, T-1948; reviewer-money) | REQ-UX-001, REQ-PAY-005 | phase 1 · READY 2026-12-23 (build-ready). |
 | [T-1953](T-1953.md) | WAL | Sweep: adding money, converting, paying out and the per-diem account (after T-1941, T-1942, T-1943; reviewer-money) | REQ-UX-001 | phase 1 · READY 2026-12-23 (build-ready). |
 | [T-1954](T-1954.md) | UX | Sweep: the screens behind Settings (after T-1936, T-1946; reviewer-money) | REQ-UX-001 | phase 1 · READY 2026-12-23 (build-ready). |
