@@ -58,7 +58,7 @@ beforeAll(async () => {
   holds = new P2pHoldService(db, ledger, accounts, transfers);
   const plans = new PlanService(db);
   notify = new NotifySimulator();
-  send = new P2pSendService({ db, ledger, accounts, transfers, limits: new P2pLimitService(db, new MembershipService(db, plans, new BillingSimulator()), new EntitlementService(db, plans), plans), holds, kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, noticeGate: new NoticeGate({ db, identity, port: notify, clock: () => NOW }), preferences: new PreferenceService(db), rates: new RateService(db, new ApprovalService(db), new AuditService(db)), markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
+  send = new P2pSendService({ db, ledger, accounts, transfers, limits: new P2pLimitService(db, new MembershipService(db, plans, new BillingSimulator()), new EntitlementService(db, plans), plans), holds, kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, noticeGate: new NoticeGate({ db, identity, port: notify, optOuts: { isOptedOut: async () => false }, clock: () => NOW }), preferences: new PreferenceService(db), rates: new RateService(db, new ApprovalService(db), new AuditService(db)), markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
   job = new P2pReleaseHoldsJob(send, transfers, () => now);
 }, 60_000);
 afterAll(async () => db.close());

@@ -128,7 +128,7 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
     const service = (db: Database) => {
       const ledger = new PostgresLedger(db);
       const approvals = new ApprovalService(db);
-      return { approvals, payouts: new PayoutService({ db, port, ledger, accounts: new AccountService(db, ledger), transfers: new TransferService(db, 'IL'), approvals, noticeGate: new NoticeGate({ db, identity: base.identity, port: host.simulators.notify, clock: () => T0 }), flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts }) };
+      return { approvals, payouts: new PayoutService({ db, port, ledger, accounts: new AccountService(db, ledger), transfers: new TransferService(db, 'IL'), approvals, noticeGate: new NoticeGate({ db, identity: base.identity, port: host.simulators.notify, optOuts: { isOptedOut: async () => false }, clock: () => T0 }), flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts }) };
     };
     const row = async () => (await new TransferService(owner, 'IL').byKey(key))!;
     const drive = (db: Database, at: Date) => runPayout(service(db).payouts, input, key, at);

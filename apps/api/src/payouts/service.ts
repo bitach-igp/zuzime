@@ -57,8 +57,12 @@ export const FAILED_TEMPLATE = 'money.payout_failed';
 export const CHECKING_TEMPLATE = 'money.payout_checking';
 /** A reason a notice may carry: short, letters and underscores, so the gate reads neither an address nor a price in it. */
 const REASON_CODE = /^[A-Za-z_]{1,31}$/;
-/** `ops.workflow_marker` kind: this payout (the transfer) is held for a person (T-1907). Written once, last in the hold. */
+/** `ops.workflow_marker` kind: this payout (the transfer) is held for a person (T-1907). Written once; from it on no run asks the rail again. */
 const HELD_KIND = 'payout_unconfirmed';
+/** The marker's value: the payer is to be told, under `TOLD_KIND` (T-2007). An older hold has the value `held`: its payer was told before it was written. */
+const NOTICE_DUE = 'notice_due';
+/** `ops.workflow_marker` kind: a run took the notice of this payout's hold (T-2007). Written once, just before the push, which is asked for by that run only. */
+const TOLD_KIND = 'payout_checking_notice';
 export const HELD_CASE = 'payout_outcome_unknown';
 /**
  * `ops.workflow_marker` kind: one row for each call of the rail, taken before it (T-1907; value = the provider asked). Seqs are taken in
@@ -530,9 +534,10 @@ export class PayoutService implements PayoutActivities {
   }
 
   /**
-   * Holds a payout for a person. The case first and the marker last: a run that stops in between leaves the sweep still asking for it (the
-   * case is deduped, the notice keyed). A fresh payout is recorded `submitted`, which the sweep asks for while it has no reference; a
-   * cooled-off one (`pending`) gets no journal id here, because the sweep leaves a `pending` payout that has one.
+   * Holds a payout for a person: the case, the transfer recorded as sent, the marker, then the notice (T-2007). A run that stops before the
+   * marker leaves the sweep still asking for the payout (the case is deduped); one that stops after it leaves the notice to `toBeTold`. The
+   * marker does not wait for the provider of a push. A fresh payout is recorded `submitted`, which the sweep asks for while it has no
+   * reference; a cooled-off one (`pending`) gets no journal id here, because the sweep leaves a `pending` payout that has one.
    */
   private async hold(transfer: Transfer, now: Date): Promise<Transfer> {
     await openCase(this.d.db, { kind: HELD_CASE, dedupeKey: `${HELD_CASE}:${transfer.id}`, severity: 'high', payload: { transferId: transfer.id, amount: toWire(transfer.amount), provider: (await this.providerOf(transfer)) ?? this.d.provider, runbook: 'RUN-01', summary: 'A payout whose outcome at the rail is not known: the money stays reserved until a person decides' }, now });
@@ -540,10 +545,33 @@ export class PayoutService implements PayoutActivities {
     if (t.state === 'created') t = await this.markSent(t, (await this.journalIdOf(settleKey(t.idempotencyKey)))!, now, 'held: the outcome at the rail is not known');
     // Ended by the rail's message meanwhile: nothing to hold.
     if (this.d.transfers.isTerminal(t)) return t;
-    // A notice that fails does not undo the hold; the payout reads as being checked either way.
-    await this.tellPayer(t, CHECKING_TEMPLATE, 'checking', now).catch(() => noticeNotSent(CHECKING_TEMPLATE));
-    await putMarker(this.d.db, { kind: HELD_KIND, subjectId: t.id, value: 'held' });
+    await putMarker(this.d.db, { kind: HELD_KIND, subjectId: t.id, value: NOTICE_DUE });
+    // The value that stands: the first hold's.
+    if ((await getMarker(this.d.db, HELD_KIND, t.id)) === NOTICE_DUE) await this.tellHeld(t, now);
     return t;
+  }
+
+  /** Held payouts, not ended, whose notice no run has taken: a run stopped between the marker and the claim. Oldest hold first. */
+  async toBeTold(limit = 100): Promise<Transfer[]> {
+    const r = await this.d.db.query<{ id: string }>(
+      `select t.id from ops.workflow_marker h join ops.transfer t on t.id = h.subject_id
+        where h.kind = '${HELD_KIND}' and h.seq = 0 and h.value = '${NOTICE_DUE}' and t.kind = 'payout' and t.market = $1 and t.state in ('submitted', 'pending')
+          and not exists (select 1 from ops.workflow_marker c where c.kind = '${TOLD_KIND}' and c.subject_id = h.subject_id and c.seq = 0)
+        order by h.created_at, h.subject_id limit $2`,
+      [this.d.transfers.market, limit],
+    );
+    return this.d.transfers.getMany(r.rows.map((row) => row.id));
+  }
+
+  /**
+   * Tells the payer of a held payout that it is being checked, once: true when this call took the notice. A payout that has ended is left to the
+   * notice of its end. A notice that fails is not asked for again, since the provider may have it; the payout reads as being checked either way.
+   */
+  async tellHeld(transfer: Transfer, now: Date): Promise<boolean> {
+    const t = await this.d.transfers.get(transfer.id);
+    if (!t || this.d.transfers.isTerminal(t) || !(await putMarker(this.d.db, { kind: TOLD_KIND, subjectId: t.id, value: 'taken' }))) return false;
+    await this.tellPayer(t, CHECKING_TEMPLATE, 'checking', now).catch(() => noticeNotSent(CHECKING_TEMPLATE));
+    return true;
   }
 
   /** The transfer as one that went to the rail: `submitted` with its journal, or, past its cool-off (`pending`), with the journal recorded. */
