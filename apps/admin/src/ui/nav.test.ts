@@ -52,10 +52,10 @@ describe('admin navigation by staff role (T-1139)', () => {
   });
 
   it('keeps the unrestricted areas visible to everyone, in the pinned order, with the two new entries before the ops queue', () => {
-    const open = ['/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/ops', '/rates'];
+    const open = ['/catalogue', '/plans', '/providers', '/institutions', '/ops', '/rates'];
     for (const roles of [[], ['support'], ['ops'], ['finance'], ['compliance'], ['admin']]) expect(hrefs(roles).filter((h) => open.includes(h)), roles.join(',')).toEqual(open);
-    expect(hrefs(['compliance'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/qualification', '/ops', '/rates']);
-    expect(hrefs([])).toEqual(['/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates']);
+    expect(hrefs(['compliance'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/qualification', '/ops', '/rates']);
+    expect(hrefs([])).toEqual(['/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates']);
   });
 
   it('shows the team entry to the admin role only, as the API gate does, linking to /team (T-1496)', () => {
@@ -64,6 +64,13 @@ describe('admin navigation by staff role (T-1139)', () => {
     for (const roles of [[], ['finance'], ['ops'], ['support'], ['compliance'], ['Admin'], ['administrator']]) expect(hrefs(roles), roles.join(',')).not.toContain('/team');
     expect(visibleAreas(['admin']).find((a) => a.href === '/team')?.label).toBe('Team');
     expect(areaLabel('A14')).toBe('Team');
+  });
+
+  it('shows the ledger entry to the finance role only, as the API gate does, linking to /ledger (T-1809)', () => {
+    expect(hrefs(['finance'])).toContain('/ledger');
+    expect(hrefs(['support', 'finance'])).toContain('/ledger');
+    for (const roles of [[], ['support'], ['ops'], ['compliance'], ['admin']]) expect(hrefs(roles), roles.join(',')).not.toContain('/ledger');
+    expect(areaLabel('A04')).toBe('Ledger explorer');
   });
 
   it('does not mutate the area list', () => {
@@ -76,15 +83,15 @@ describe('admin navigation by staff role (T-1139)', () => {
 // T-1636: the entries behind role-gated API calls show only to the roles those calls accept.
 describe('admin navigation names the roles the API asks for (T-1636)', () => {
   const hrefs = (roles: readonly string[]) => visibleAreas(roles).map((a) => a.href);
-  const shared = ['/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates'];
+  const shared = ['/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates'];
   const customerSide = ['/customers', '/compliance/complaints'];
 
   it('(a) lists exactly the hrefs each role sees, in the pinned order', () => {
-    expect(hrefs(['support'])).toEqual(['/customers', '/compliance/complaints', '/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates']);
-    expect(hrefs(['ops'])).toEqual(['/customers', '/compliance/complaints', '/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates']);
+    expect(hrefs(['support'])).toEqual(['/customers', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates']);
+    expect(hrefs(['ops'])).toEqual(['/customers', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates']);
     expect(hrefs(['finance'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates']);
-    expect(hrefs(['compliance'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/qualification', '/ops', '/rates']);
-    expect(hrefs(['admin'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/ledger', '/catalogue', '/plans', '/providers', '/legal', '/institutions', '/referrals', '/ops', '/team', '/rates']);
+    expect(hrefs(['compliance'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/qualification', '/ops', '/rates']);
+    expect(hrefs(['admin'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/legal', '/institutions', '/referrals', '/ops', '/team', '/rates']);
     expect(hrefs([])).toEqual(shared);
   });
 
@@ -99,6 +106,10 @@ describe('admin navigation names the roles the API asks for (T-1636)', () => {
     expect(roles('A01')).toEqual(set('CUSTOMER_ROLES'));
     expect(roles('A03')).toEqual(set('COMPLAINT_ROLES'));
     expect(roles('A02')).toEqual(set('ALERT_ROLES'));
+    // T-1809: both ledger reads ask for the finance role.
+    const reads = [...read('../../../api/src/ledger/read.ts').matchAll(/requireStaff\(req, '([a-z]+)'\)/g)].map((m) => m[1]!);
+    expect(reads).toHaveLength(2);
+    expect(roles('A04')).toEqual([...new Set(reads)]);
   });
 
   it('(c) finance sees customers, alerts and complaints but not legal or team; support sees customers and complaints but not alerts', () => {

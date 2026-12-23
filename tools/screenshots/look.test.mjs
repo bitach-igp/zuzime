@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ROOT } from './lib.mjs';
-import { badState, busyPorts, fileName, leaks, loadScreens, parseArgs, personaKeys, routeFiles, screenProblems, scrollsSideways, selectorOf } from './look-lib.mjs';
+import { badState, busyPorts, fileName, leaks, loadScreens, parseArgs, personaKeys, routeFiles, screenProblems, scrollsSideways, selectorOf, enlargeText } from './look-lib.mjs';
 
 const KEYS = ['home', 'settings', 'amount'];
 const OUT = path.join(os.tmpdir(), 'look-out');
@@ -142,4 +142,24 @@ test('a port that something answers on is busy, so a second stack is not picture
   assert.deepEqual(await busyPorts([port]), [port]);
   await new Promise((done) => server.close(done));
   assert.deepEqual(await busyPorts([port]), []);
+});
+
+test('large text stops at an element\'s own cap', async () => {
+  const element = (cap) => ({
+    childNodes: [{ nodeType: 3, textContent: 'x' }],
+    style: {},
+    matches: () => false,
+    getAttribute: () => null,
+    closest: () => (cap === undefined ? null : { getAttribute: () => cap }),
+  });
+  const [free, capped, high] = [element(), element('1.3'), element('3')];
+  const before = { document: globalThis.document, window: globalThis.window, Node: globalThis.Node, getComputedStyle: globalThis.getComputedStyle };
+  Object.assign(globalThis, { document: { body: { querySelectorAll: () => [free, capped, high] } }, window: {}, Node: { TEXT_NODE: 3 }, getComputedStyle: () => ({ fontSize: '10px', lineHeight: '20px' }) });
+  try {
+    await enlargeText({ evaluate: (fn, arg) => fn(arg) }, 2);
+  } finally {
+    Object.assign(globalThis, before);
+  }
+  assert.deepEqual([free.style.fontSize, capped.style.fontSize, high.style.fontSize], ['20px', '13px', '20px']);
+  assert.deepEqual([free.style.lineHeight, capped.style.lineHeight], ['40px', '26px']);
 });
