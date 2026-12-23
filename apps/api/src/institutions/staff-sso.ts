@@ -334,7 +334,8 @@ export class StaffSso {
       throw fail('exchange_verifier');
     }
     // Re-checked at redemption: a removal in the 60 seconds since the callback is honoured.
-    const live = (await this.d.db.query('select 1 from org.staff_idp_link l join org.staff s on s.party_id = l.party_id and s.institution_id = l.institution_id and s.active where l.party_id = $1 and l.institution_id = $2 and l.unlinked_at is null', [rec.party, rec.inst])).rowCount;
+    const linkLive = async (on: SqlClient): Promise<boolean> => (await on.query('select 1 from org.staff_idp_link l join org.staff s on s.party_id = l.party_id and s.institution_id = l.institution_id and s.active where l.party_id = $1 and l.institution_id = $2 and l.unlinked_at is null', [rec.party, rec.inst])).rowCount > 0;
+    const live = await linkLive(this.d.db);
     const found = await this.d.identity.findUser(rec.party);
     if (!live || !found || found.status === 'closed') throw fail('exchange_stale');
     // T-1128: a link accepted through an invite whose post-commit settle failed has a staff row and no token role; the role is reconciled from the
@@ -351,7 +352,12 @@ export class StaffSso {
         // without the device row, so no session without the alert). T-1127: the event goes to the durable outbox BEFORE the device row, so a
         // failure in between leaves the device unknown and the retry emits again (one row, by key): the alert survives the released claim.
         await recordSignIn(this.d.identity, this.d.events, rec.party, rec.device, now.toISOString());
-        return { tokens: await this.d.tokens.issue({ partyId: rec.party, deviceId: rec.device }), institutionId: rec.inst };
+        // T-1816: the link is read again in the session's own transaction, behind the account row it shares. An admin's unlink locks that row
+        // before it ends the sessions, so a sign-in it did not see reads the ended link here.
+        const tokens = await this.d.tokens.issue({ partyId: rec.party, deviceId: rec.device }, async (_tx, sql) => {
+          if (!(await linkLive(sql ?? this.d.db))) throw fail('exchange_stale');
+        });
+        return { tokens, institutionId: rec.inst };
       } catch (e) {
         await putMarker(this.d.db, { kind: 'sso_code_released', subjectId: row.subject_id, seq: g, value: 'released' });
         throw e;

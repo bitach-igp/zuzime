@@ -4,6 +4,7 @@ import { useEffect, useMemo } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Person } from '../../src/components/Person.tsx';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { fmt } from './plans.model.ts';
@@ -55,8 +56,7 @@ export function BillingView({ model }: { model: BillingModel }) {
       {s.rows.map((r) => (
         <Card key={r.id} testID={`billing-${r.id}`}>
           {/* The member's own display name, shown as written. */}
-          <Txt variant="headline">{r.name ? t('billing.for', locale, { name: r.name }) : t('billing.someone', locale)}</Txt>
-          <Txt tone="secondary">{t('billing.plan', locale, { plan: r.planCode })}</Txt>
+          <Person name={r.name} title={r.name ? t('billing.for', locale, { name: r.name }) : t('billing.someone', locale)} subtitle={t('billing.plan', locale, { plan: r.planCode })} testID={`billing-person-${r.id}`} />
           <Txt variant="title2" tabular>
             {fmt(r.price, locale)}
           </Txt>
