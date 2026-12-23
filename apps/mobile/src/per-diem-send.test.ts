@@ -1554,7 +1554,7 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web') {
   const learn = (t: Tab, member: string, o: SendOutcome) => {
     if (o.kind === 'sent') t.owed.delete(server.recorded.get(o.send.id)!);
     // On a phone "look first" excuses nothing: there the invariants hold without it.
-    if (o.kind === 'look' || false) all(t, member);
+    if (o.kind === 'look') all(t, member);
     // The activity list shows what has been paid, not what may still arrive.
     else if (on === 'web' && (o.kind === 'sent' || o.kind === 'nothing_sent') && o.lookFirst)
       for (const [paid, was] of t.owed) if (paid.startsWith(member) && !server.live(was.key)) t.owed.delete(paid);

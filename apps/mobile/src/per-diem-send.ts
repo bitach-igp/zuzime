@@ -101,6 +101,11 @@ export interface PerDiemSends {
   /** The screen showed `kept` and the member dismissed it. False when it could not be done now, or nothing has that id. */
   acknowledge(id: number): Promise<boolean>;
   /**
+   * Nothing here can tell that no other payment was made in this outcome's place: on web, or its key was found on the record. A screen
+   * that shows its send in a later state with no money sent asks the member to look first, whatever the outcome said when it came.
+   */
+  doubts(outcome: FinalOutcome): boolean;
+  /**
    * A purse send or paying a request: made only with no key of this member open, no outcome unseen and, on web, no press under way in
    * another tab, else it rejects with `SendBlocked`. It holds the send's browser lock while the call is out.
    */
@@ -170,6 +175,8 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
   const members = new Map<string, Member>();
   const store = createStore<SendLock>({ state: 'signed_out' });
   let outcomes = 0;
+  /** The outcomes of keys found on the record. */
+  const found = new WeakSet<SendOutcome>();
   /** Counts `dropIntents`: a press made before a sign-out starts nothing after it. */
   let signOuts = 0;
   const who = (): string | undefined => subjectOf(session.accessToken());
@@ -393,7 +400,9 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
             return nothing(partyId, held.key);
           }
           const doubt = held.found === true && UNPAID.has(answer.send.state);
-          return answered(partyId, held.key, { kind: 'sent', send: answer.send, ...(doubt ? { lookFirst: true as const } : {}) });
+          const said = answered(partyId, held.key, { kind: 'sent', send: answer.send, ...(doubt ? { lookFirst: true as const } : {}) });
+          if (held.found) found.add(said);
+          return said;
         } catch (e) {
           const problem = definiteRefusal(e);
           if (problem && otherOperation(problem)) return answered(partyId, held.key, { kind: 'look' });
@@ -436,6 +445,8 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
       });
       return taken;
     },
+
+    doubts: (outcome) => locks !== 'one_screen' || found.has(outcome),
 
     async pass(run) {
       const partyId = who();
