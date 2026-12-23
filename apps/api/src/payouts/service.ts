@@ -861,6 +861,61 @@ export class PayoutService implements PayoutActivities {
     return t;
   }
 
+  /** Ends a cooling-off payout as cancelled, its reserve returned first. */
+  private async endCancelled(transfer: Transfer, now: Date): Promise<Transfer> {
+    return (await this.end(transfer, 'cancel', now, { reason: 'cancelled by the member during the cool-off', mayEnd: COOLING_OFF })) ?? (await this.d.transfers.get(transfer.id))!;
+  }
+
+  /**
+   * The one place a payout ends unpaid: it reverses what stands (the payout journal, then the reserve), then records the state, each step under the
+   * payout's row lock, where `mayEnd` and the journals are read again. A journal posted after the first look sends it back to reverse that one too.
+   * Undefined when the payout had already ended: then nothing is changed. A run that stops in between leaves a reversal, which `finishReturned` finishes.
+   */
+  private async end(transfer: Transfer, event: 'fail' | 'cancel', now: Date, o: { mayEnd?: MayEnd; failureCode?: string; reason: string; silent?: boolean }): Promise<Transfer | undefined> {
+    const key = transfer.idempotencyKey;
+    const check = (state: TransferState | 'missing', posted: PayoutJournals): void => {
+      if (state === 'missing' || TERMINAL_STATES.has(state) || (o.mayEnd && !o.mayEnd(state, posted))) throw conflict(`Cannot ${event} a payout that is ${posted.settle ? 'sent' : state}`);
+    };
+    const reverse = (journal: PayoutJournal, step: 'settle' | 'reserve', reversalKey: string) =>
+      this.d.ledger.reverse(journal.id, reversalKey, {
+        guard: async (tx) => {
+          const { state, posted } = await lockedPayout(tx, transfer);
+          check(state, posted);
+          // Another run reversed it, or the payout was sent from this reserve meanwhile.
+          if (!standing(posted[step]) || (step === 'reserve' && standing(posted.settle))) throw new JournalsMoved();
+        },
+      });
+    for (let read = 1; ; read += 1) {
+      try {
+        const posted = await payoutJournals(this.d.db, transfer);
+        let reversalJournalId = posted.settle?.reversalId ?? undefined;
+        if (standing(posted.settle)) reversalJournalId = (await reverse(posted.settle, 'settle', `${settleKey(key)}:reversal`)).id;
+        if (standing(posted.reserve)) await reverse(posted.reserve, 'reserve', unreserveKey(key));
+        return await this.d.transfers.apply(transfer.id, event, now, {
+          reason: o.reason,
+          ...(o.failureCode ? { failureCode: o.failureCode } : {}),
+          ...(reversalJournalId && !o.silent ? { reversalJournalId } : {}),
+          guard: async (tx, current) => {
+            const now2 = await payoutJournals(tx, current);
+            // No step but a posting could have made `mayEnd` false: a journal that stands sends it back to the check above, any other state is refused by the machine.
+            if (standing(now2.settle) || standing(now2.reserve)) throw new JournalsMoved();
+          },
+        });
+      } catch (e) {
+        if (e instanceof JournalsMoved && read < REREADS) continue;
+        if (isConflict(e) && this.d.transfers.isTerminal((await this.d.transfers.get(transfer.id))!)) return undefined;
+        throw e;
+      }
+    }
+  }
+
+  async answer(transfer: Transfer, a: RailAnswer, now: Date): Promise<Transfer> {
+    const t = a.status === 'settled' ? await this.settle(transfer, now) : await this.fail(transfer, a.failureReason ?? 'PAYOUT_FAILED', now);
+    // The end recorded first stands; the other answer is for a person, once for each payout and status.
+    if ((t.state === 'settled') !== (a.status === 'settled')) await this.keepForStaff(a.status === 'settled' ? 'paid_after_ended' : 'failed_after_settled', now, { ...(a.eventId ? { eventId: a.eventId } : {}), payout: { payoutId: a.payoutId, status: a.status, amount: toWire(t.amount) }, transferId: t.id });
+    return t;
+  }
+
   // ---- webhooks ----
 
   webhookVerifier(): WebhookVerifier {
