@@ -1,10 +1,10 @@
 // M21 card controls: toggles for ATM and online, the limits, blocked categories and allowed
 // countries, each marked when the funder set it and disabled for the member with the reason.
 import { useEffect } from 'react';
-import { Banner, Card, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { useParams } from '../../src/navigation.ts';
+import { useParams, useRouter } from '../../src/navigation.ts';
 import { controlRows, type CardModel } from './card.model.ts';
 import { useChosenCard, useCardModel } from './index.tsx';
 
@@ -17,18 +17,32 @@ export default function CardControlsScreen() {
 export function CardControlsView({ model }: { model: CardModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
-  useEffect(() => void (s.mode === 'loading' && model.load()), [model, s.mode]);
+  const router = useRouter();
+  // Once per screen: "Try again" reads for itself.
+  useEffect(() => void (model.store.get().mode === 'loading' && model.load()), [model]);
   const card = model.selected();
-  if (!card) {
+  if (s.mode === 'loading' && !card) {
     return (
       <Screen title={t('card.controls.title', locale)} testID="screen-card-controls">
         <Skeleton />
       </Screen>
     );
   }
+  // A read that failed, or one that found no card (T-1964): say which, with a way to the card screen.
+  if (s.mode === 'none' || !card) {
+    return (
+      <Screen title={t('card.controls.title', locale)} testID="screen-card-controls" footer={<Button label={t('common.back', locale)} variant="secondary" onPress={() => router.replace('/card')} testID="controls-back" />}>
+        {s.mode === 'error' ? (
+          <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="controls-error" />
+        ) : (
+          <EmptyState title={t('card.none.title', locale)} body={t('card.none.body', locale)} />
+        )}
+      </Screen>
+    );
+  }
   const rows = controlRows(card, locale);
   return (
-    <Screen title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}`} testID="screen-card-controls">
+    <Screen writing={s.busy} title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}`} testID="screen-card-controls">
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="controls-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
       <Card>

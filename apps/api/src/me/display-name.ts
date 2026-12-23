@@ -1,4 +1,4 @@
-// The name others see when they pay a member (T-0531, REQ-PAY-008). The member types a first and a last name
+// The name others see when they pay a member, are paid by them or are asked to pay (T-0531, REQ-PAY-008). The member types a first and a last name
 // once; only the first name and the last name's initial are kept, and others see "Avi E.". Nothing else
 // about the last name is stored, so a lookup (T-0530) can name a recipient without identifying a stranger.
 // Both parts are personal data (class P1): sealed by the PII cipher under their column's name, never written

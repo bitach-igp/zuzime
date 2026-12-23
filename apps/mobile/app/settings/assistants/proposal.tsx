@@ -49,7 +49,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
 
   if (s.mode === 'loading' && !s.current) {
     return (
-      <Screen title={t('proposal.title', locale)} testID="screen-proposal">
+      <Screen writing={s.busy} title={t('proposal.title', locale)} testID="screen-proposal">
         <Skeleton />
       </Screen>
     );
@@ -83,7 +83,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
   const merchant = p?.kind === 'card_purchase' ? p.untrusted.merchantName : undefined;
 
   return (
-    <Screen title={t('proposal.title', locale)} subtitle={t('proposal.subtitle', locale)} testID="screen-proposal" footer={footer}>
+    <Screen writing={s.busy} title={t('proposal.title', locale)} subtitle={t('proposal.subtitle', locale)} testID="screen-proposal" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('proposal.stepUp', locale)} testID="proposal-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="proposal-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="proposal-notice" /> : null}

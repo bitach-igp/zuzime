@@ -138,6 +138,20 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(headersOf(calls[1]!)['idempotency-key']).toBeUndefined();
   });
 
+  it('sign-out sends the bearer alone: no idempotency key, no step-up, no body; its 204 reads as undefined (T-1742)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 204 }));
+    let asked = 0;
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'rt_1', getStepUpToken: () => (asked++, 'su'), newIdempotencyKey: () => 'generated-key' });
+    const out = await api.post('/auth/sign-out');
+    expectTypeOf(out).toEqualTypeOf<void>();
+    expect(out).toBeUndefined();
+    expect(calls[0]!.url).toBe('https://api.zuz.example/v1/auth/sign-out');
+    expect(headersOf(calls[0]!)).toEqual({ accept: 'application/json, application/problem+json', authorization: 'Bearer rt_1' });
+    expect(calls[0]!.init.body).toBeUndefined();
+    expect(asked).toBe(0);
+    expect(operationHeaders).not.toHaveProperty('post /auth/sign-out');
+  });
+
   it('stepUp: true with no getStepUpToken on a when-asked operation rejects before any fetch', async () => {
     const { api, calls } = setup({ withToken: false });
     await expect(api.post('/cards/{id}/status', { path: { id: ID }, body: { status: 'active' }, stepUp: true })).rejects.toThrow(/step-up/);
@@ -167,6 +181,9 @@ describe('a per-diem send and its close take the caller\'s own key (T-1735, REQ-
     ['post /per-diem-sends/close', { idempotencyKey: '' }],
     ['post /per-diem/{id}/sends', { path: { id: ID }, body }],
     ['post /per-diem/{id}/sends', { path: { id: ID }, body, idempotencyKey: '' }],
+    // T-1965: the close of a conversion key settles the key it is given; a generated one would close a key nobody used.
+    ['post /fx/conversions/close', {}],
+    ['post /fx/conversions/close', { idempotencyKey: '' }],
   ])('%s with %o rejects before any fetch, passkey or key of its own', async (op, opts) => {
     const { api, calls, asked, minted } = setup();
     await expect(api.post(op.slice('post '.length) as '/per-diem-sends/close', opts as never)).rejects.toThrow(`${op} needs the caller's Idempotency-Key`);
@@ -179,6 +196,14 @@ describe('a per-diem send and its close take the caller\'s own key (T-1735, REQ-
     await api.post('/per-diem/{id}/sends', { path: { id: ID }, body, idempotencyKey: 'member-key-2' });
     expect(calls.map((c) => headersOf(c)['idempotency-key'])).toEqual(['member-key-1', 'member-key-2']);
     expect(minted()).toBe(0);
+  });
+
+  it('the close of a conversion key sends exactly the key given, with no step-up (T-1965)', async () => {
+    const { api, calls, asked, minted } = setup();
+    await api.post('/fx/conversions/close', { idempotencyKey: 'member-key-3' });
+    expect(headersOf(calls[0]!)['idempotency-key']).toBe('member-key-3');
+    expect(headersOf(calls[0]!)['x-step-up']).toBeUndefined();
+    expect([asked(), minted()]).toEqual([0, 0]);
   });
 
   it('cancel still takes a generated key: nothing is stored under it', async () => {

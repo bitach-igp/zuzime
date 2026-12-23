@@ -22,12 +22,14 @@ import { applyRate, FxError, RATE_SCALE, type FxConversion, type FxPort, type Fx
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
 import { DEFAULT_FX_MARKUP_BPS, type PlanService } from '../billing/plans.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
+import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
+import { closedKeySubject } from '../wallet/per-diem-send-store.ts';
 import type { RateService } from './rates.ts';
 
 export const FX_FLAG = 'fx.enabled';
@@ -67,6 +69,9 @@ export interface FxQuoteView {
   quotedAt: string;
   expiresAt: string;
 }
+
+/** What a close answers (T-1965): `closed` when nothing was or ever will be converted under the key. */
+export type FxCloseAnswer = { closed: true } | { closed: false; conversion?: FxConversionView };
 
 /** The OpenAPI `FxConversion`. */
 export interface FxConversionView {
@@ -148,6 +153,9 @@ class CloseRefused extends Error {
   }
 }
 
+/** A transfer is no longer in the state a guarded step needs (T-1965). */
+class MovedOn extends Error {}
+
 /** Another request already brought the transfer to a terminal state while this one was inside the hedge leg (T-1233). */
 class Resolved extends Error {
   readonly transfer: Transfer;
@@ -199,6 +207,8 @@ export class FxService {
     const b = (body ?? {}) as { quoteId?: unknown };
     if (typeof b.quoteId !== 'string' || !b.quoteId) throw new DomainError('VALIDATION_FAILED', 'quoteId is required');
     const existing = await this.d.transfers.byKey(key);
+    // T-1965: a key its member closed converts nothing, whatever the quote. A transfer under the key is read first, so a replay is not refused.
+    if (!existing && (await isKeyClosed(this.d.db, partyId, key))) throw startNewConversion();
     if (existing) {
       if (existing.kind !== 'fx' || existing.fromPartyId !== partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
       if (existing.state === 'settled') return this.settledView(existing);
@@ -246,7 +256,12 @@ export class FxService {
     // Spend the quote under this key before anything moves; one quote per key, and keys are global (T-1234).
     await this.claim(partyId, q.quoteId, key, now);
 
-    let t: Transfer = existing ?? (await this.d.transfers.create({ idempotencyKey: key, kind: 'fx', fromPartyId: partyId, toPartyId: partyId, amount: q.from }, now));
+    // T-1965: the claim is its own transaction, so the insert looks for a close again, under the same lock and in its own.
+    const notClosed = async (tx: SqlClient): Promise<void> => {
+      await lockFxKey(tx, key);
+      if (await isKeyClosed(tx, partyId, key)) throw startNewConversion();
+    };
+    let t: Transfer = existing ?? (await this.d.transfers.create({ idempotencyKey: key, kind: 'fx', fromPartyId: partyId, toPartyId: partyId, amount: q.from }, now, notClosed));
     if (t.kind !== 'fx' || t.fromPartyId !== partyId) {
       // The claim can commit before its transfer exists: `create` handed back another member's conversion, or another operation, under
       // this key. Release the quote (it stays usable under another key) and carry on with nothing.
@@ -265,13 +280,16 @@ export class FxService {
         t = cur;
       }
     }
+    // Ended by another request before this one got here (the sweep, or a close): answer as a replay does, with nothing reserved or asked.
+    if (t.state === 'settled') return this.settledView(t);
+    if (t.state === 'failed') throw await this.failedReplay(t);
     // The amount leaves `available` before the vendor is asked (wallet → pending): a card authorisation or another conversion during
     // the call cannot spend it. The journal below posts from pending; a void returns it once. Idempotent by key.
-    await this.reserve(partyId, q.from, t, key, now);
     // The vendor leg is the hedge (T-1196): the provider of the first vendor quote is recorded before the only call that can fill,
     // and every retry stays on it. A reject closes the conversion; an outage or anything unclassified leaves it submitted.
     let leg: Awaited<ReturnType<FxService['hedge']>>;
     try {
+      await this.reserve(partyId, q.from, t, key, now);
       leg = await this.hedge(t, q, key, memberQuoteLive, now);
     } catch (e) {
       // Another request brought the transfer to its end while this one was in the vendor leg: answer as a replay does.
@@ -585,6 +603,56 @@ export class FxService {
     return failedConversion(t);
   }
 
+  /**
+   * Whether closing this key now would write a new marker: the member has nothing under it and has not closed it. It takes no lock, so it
+   * is only good for the rate limit; `closeKey` decides again under the lock.
+   */
+  async wouldMarkClosed(partyId: string, key: string): Promise<boolean> {
+    const own = await this.d.db.query('select 1 from ops.transfer where idempotency_key = $1 and from_party_id = $2', [key, partyId]);
+    return own.rows.length === 0 && !(await isKeyClosed(this.d.db, partyId, key));
+  }
+
+  /**
+   * POST /fx/conversions/close (T-1965): what the member's key did. With nothing of the member's under it, a write-once marker is written
+   * under the key's lock, and no conversion is ever made under it from then on (`claim` and the insert in `convert` read it under the same
+   * lock). The locked transaction only reads and writes that; a `created` conversion, which the vendor was never asked about, is failed after
+   * it, and a `submitted` one is left to its retry and the sweep.
+   */
+  async closeKey(partyId: string, key: string, now: Date): Promise<FxCloseAnswer> {
+    const own = await this.d.db.transaction(async (tx) => {
+      await lockFxKey(tx, key);
+      const found = (await tx.query<{ id: string; kind: string }>('select id, kind from ops.transfer where idempotency_key = $1 and from_party_id = $2', [key, partyId])).rows[0];
+      if (!found) await putMarker(tx, { kind: FX_CLOSED_KEY_KIND, subjectId: closedKeySubject(partyId, key), value: 'closed' });
+      return found;
+    });
+    if (!own) return { closed: true };
+    if (own.kind !== 'fx') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation', { reason: 'other_operation' });
+    let t = (await this.d.transfers.get(own.id))!;
+    if (t.state === 'created') t = await this.failUnasked(t, now);
+    if (t.state === 'failed') {
+      await this.unreserve(t);
+      return { closed: true };
+    }
+    if (t.state === 'created' || t.state === 'submitted') return { closed: false };
+    return { closed: false, conversion: await this.settledView(t) };
+  }
+
+  /** Fails a conversion that is still `created` under its row lock; one that moved on meanwhile is handed back as it is. */
+  private async failUnasked(t: Transfer, now: Date): Promise<Transfer> {
+    try {
+      return await this.d.transfers.apply(t.id, 'fail', now, {
+        failureCode: 'QUOTE_EXPIRED',
+        reason: 'closed by the member before the vendor was asked',
+        guard: async (_tx, cur) => {
+          if (cur.state !== 'created') throw new MovedOn();
+        },
+      });
+    } catch (e) {
+      if (!(e instanceof MovedOn)) throw e;
+      return (await this.d.transfers.get(t.id))!;
+    }
+  }
+
   /** The quote this member's conversion under `key` spent, if any (the earliest when a defect ever left more than one). */
   private async spentQuoteId(partyId: string, key: string): Promise<string | undefined> {
     return (await this.d.db.query<{ id: string }>(`select id from ops.fx_quote where party_id = $1 and spent_key = $2 order by spent_at, id limit 1`, [partyId, key])).rows[0]?.id;
@@ -597,9 +665,10 @@ export class FxService {
    */
   private async claim(partyId: string, quoteId: string, key: string, now: Date): Promise<void> {
     await this.d.db.transaction(async (tx) => {
-      await tx.query(`select pg_advisory_xact_lock(hashtextextended('fx-claim:' || $1::text, 0))`, [key]);
+      await lockFxKey(tx, key);
       const owner = (await tx.query<{ kind: string; from_party_id: string | null }>(`select kind, from_party_id from ops.transfer where idempotency_key = $1`, [key])).rows[0];
       if (owner && (owner.kind !== 'fx' || owner.from_party_id !== partyId)) throw otherQuote(quoteId);
+      if (!owner && (await isKeyClosed(tx, partyId, key))) throw startNewConversion();
       const rival = await tx.query(`select 1 from ops.fx_quote where party_id = $1 and spent_key = $2 and id <> $3 limit 1`, [partyId, key, quoteId]);
       if (rival.rowCount > 0) throw otherQuote(quoteId);
       const claimed = await tx.query(`update ops.fx_quote set spent_key = $2, spent_at = coalesce(spent_at, $3) where id = $1 and (spent_key is null or spent_key = $2)`, [quoteId, key, now]);
@@ -615,17 +684,37 @@ export class FxService {
     if (await this.journalIdOf(reserveKey(key))) return;
     const wallet = await this.d.accounts.memberAccount(partyId, 'wallet', from.currency);
     const pending = await this.d.accounts.memberAccount(partyId, 'pending', from.currency);
-    await this.d.ledger.post({
-      idempotencyKey: reserveKey(key),
-      kind: FX_JOURNAL_KIND,
-      transferId: t.id,
-      effectiveAt: now,
-      postings: [
-        { accountId: wallet, currency: from.currency, amountMinor: from.minor },
-        { accountId: pending, currency: from.currency, amountMinor: -from.minor },
-      ],
-      metadata: { workflowId: key, reason: 'conversion at the vendor (T-0546)' },
-    });
+    // T-1965: only while the transfer is `submitted`, read under its row lock in the posting's own transaction: a close or the sweep that
+    // failed it first leaves nothing to take, and one that comes after sees the reserve and returns it.
+    const stillSubmitted = async (tx: SqlClient): Promise<void> => {
+      const state = (await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [t.id])).rows[0]?.state;
+      if (state !== 'submitted') throw new MovedOn();
+    };
+    try {
+      await this.d.ledger.post(
+        {
+          idempotencyKey: reserveKey(key),
+          kind: FX_JOURNAL_KIND,
+          transferId: t.id,
+          effectiveAt: now,
+          postings: [
+            { accountId: wallet, currency: from.currency, amountMinor: from.minor },
+            { accountId: pending, currency: from.currency, amountMinor: -from.minor },
+          ],
+          metadata: { workflowId: key, reason: 'conversion at the vendor (T-0546)' },
+        },
+        stillSubmitted,
+      );
+    } catch (e) {
+      if (!(e instanceof MovedOn)) throw e;
+      const cur = await this.d.transfers.get(t.id);
+      if (cur?.state === 'settled') throw new Resolved(cur);
+      if (cur?.state === 'failed') {
+        await this.unreserve(cur);
+        throw new Resolved(cur);
+      }
+      throw notClosable(t.id, `Cannot reserve for a conversion that is ${cur?.state ?? 'missing'}`);
+    }
   }
 
   /**
@@ -759,6 +848,18 @@ function view(h: HeldQuote): FxQuoteView {
 }
 
 /** The key already names a conversion of another quote, or another operation (T-1234). */
+/** `ops.workflow_marker` kind of a conversion key closed for good (T-1965): the subject is the per-diem close's, of member and key. Never deleted. */
+export const FX_CLOSED_KEY_KIND = 'fx_conversion_key_closed';
+
+/** By key alone: `ops.transfer.idempotency_key` is one across all members. Held until the transaction ends. */
+const lockFxKey = async (tx: SqlClient, key: string): Promise<void> => {
+  await tx.query(`select pg_advisory_xact_lock(hashtextextended('fx-claim:' || $1::text, 0))`, [key]);
+};
+
+const isKeyClosed = async (db: SqlClient, partyId: string, key: string): Promise<boolean> => (await getMarker(db, FX_CLOSED_KEY_KIND, closedKeySubject(partyId, key))) !== undefined;
+
+const startNewConversion = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was closed; start a new conversion', { reason: 'start_new_conversion' });
+
 function otherQuote(quoteId: string): DomainError {
   return new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names a conversion of another quote', { quoteId });
 }

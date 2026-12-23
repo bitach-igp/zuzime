@@ -25,8 +25,8 @@ export const MCP_PROTOCOL_VERSION = '2025-06-18';
 const FLAG_FOR_TIER = { T0: 'mcp.enabled', T1: 'mcp.write.enabled', T2: 'mcp.money.propose' } as const;
 
 /**
- * The gateway's tools over the app's services. Transactions are read as the member reads them, through the purse's own
- * ownership check and the wallet flag. The API has no eSIM usage endpoint yet, so that tool answers "not available"
+ * The gateway's tools over the app's services. Transactions are the rows of the member's own purse, through its ownership
+ * check and the wallet flag, without what the member's page says of the other side of a send (T-1748). The API has no eSIM usage endpoint yet, so that tool answers "not available"
  * rather than an empty list an assistant would read as "nothing happened".
  */
 export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBody'>; cards: Pick<CardService, 'forParty' | 'setStatus'>; intents: Pick<IntentService, 'propose'>; transactions: Pick<TransactionService, 'page' | 'reversedAmong'> }, now: Date): ToolContext {

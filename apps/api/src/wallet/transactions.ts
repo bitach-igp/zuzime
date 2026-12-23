@@ -6,12 +6,21 @@
 // what the purse gave in the end (the amount held until then, or when nothing cleared), and its state follows the
 // card's life: pending while held, settled once cleared, reversed once released and not cleared. So rows in less rows
 // out, without the reversed card spends, is the wallet's balance. A card spend carries its merchant category and
-// country; the ledger keeps no merchant text, so there is nothing untrusted.
+// country; the ledger keeps no merchant text.
+//
+// A P2P row's state follows its send (T-1748): pending until the send settles, a hold included, and reversed once it is
+// cancelled, failed or reversed; the journal that gives the money back is a row of its own. Only the member's own page
+// (`memberPage`) also names the other member and carries the note, the transfer and the release time (REQ-PAY-008): the
+// rows a funder (REQ-WAL-009) or an assistant reads are of another type and their query reads none of it. The name and
+// the note are another person's words: untrusted data, answered as stored.
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
+import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { CLEARING_JOURNAL_KIND, RELEASE_JOURNAL_KIND } from '../cards/settlement.ts';
 import type { Database } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler } from '../http.ts';
+import type { DisplayNameService } from '../me/display-name.ts';
+import type { TransferState } from '../transfers/state-machine.ts';
 import { requireWalletOn } from './flag.ts';
 
 export const PAGE = 50;
@@ -39,6 +48,8 @@ export const KIND: Record<string, TransactionKind> = {
 export const FOLDED: readonly string[] = [CLEARING_JOURNAL_KIND, RELEASE_JOURNAL_KIND];
 /** Journals that never post to a member's wallet: a load on hold, a refused load, an institution's deposit. */
 export const OFF_WALLET: readonly string[] = ['load_hold', 'load_member_closed', 'deposit'];
+/** The journals whose state is their transfer's. */
+const P2P = Object.keys(KIND).filter((k) => KIND[k] === 'p2p');
 
 /**
  * What ended the card authorisation whose hold is the journal `hold`, as `s`: whether it cleared, whether it was
@@ -55,7 +66,7 @@ export const cardEnd = (hold: string, wallet: string): string => `left join late
 /** A row's amount beside `cardEnd`, `p` its own posting: a cleared card spend's is everything its journals posted. */
 export const CHARGED = 'p.amount_minor + case when s.cleared then s.moved else 0 end';
 
-export interface Transaction {
+interface TransactionRow {
   id: string;
   kind: TransactionKind;
   direction: 'in' | 'out';
@@ -65,6 +76,33 @@ export interface Transaction {
   mcc?: string;
   country?: string;
 }
+
+/** What a P2P row carries on the member's own page, and nowhere else. */
+interface P2pDetails {
+  /** The other member's display name, when they set one and their account is open. */
+  counterparty?: string;
+  /** The sender's note as written. */
+  untrusted?: { note: string };
+  transferId?: string;
+  /** While the send is on hold. */
+  holdReleasesAt?: string;
+}
+
+/** A row as a funder or an assistant reads it: a member's own row is not assignable to it. */
+export type Transaction = TransactionRow & { [K in keyof P2pDetails]?: never };
+/** A row on the member's own page. */
+export type MemberTransaction = TransactionRow & P2pDetails;
+
+const P2P_STATE: Readonly<Record<TransferState, TransactionRow['state']>> = {
+  created: 'pending',
+  submitted: 'pending',
+  pending: 'pending',
+  pending_hold: 'pending',
+  settled: 'settled',
+  cancelled: 'reversed',
+  failed: 'reversed',
+  reversed: 'reversed',
+};
 
 interface Row {
   id: string;
@@ -76,7 +114,19 @@ interface Row {
   currency: Currency;
   cleared: boolean;
   released: boolean;
+  /** A P2P journal's transfer; null on every other row. */
+  transfer_state: TransferState | null;
 }
+
+interface MemberRow extends Row {
+  transfer_id: string | null;
+  note: string | null;
+  hold_releases_at: string | Date | null;
+  from_party_id: string | null;
+  to_party_id: string | null;
+}
+/** What the member's own page reads of a send beside its state. */
+const MEMBER_COLUMNS = ', t.id as transfer_id, t.note, t.hold_releases_at, t.from_party_id, t.to_party_id';
 
 /** The page's position: the last row's time and id, so rows minted in one millisecond never repeat or drop. */
 const encodeCursor = (at: string, id: string): string => Buffer.from(`${at}|${id}`).toString('base64url');
@@ -88,10 +138,10 @@ function decodeCursor(cursor: string | undefined): { at: Date; id: string } | un
   return { at: when, id: id! };
 }
 
-export function toTransaction(r: Row): Transaction {
+function toTransaction(r: Row): Transaction {
   const signed = BigInt(r.amount_minor);
   const kind: TransactionKind = r.reverses_id ? 'reversal' : (KIND[r.kind] ?? 'reversal');
-  const state: Transaction['state'] = r.kind === 'auth_hold' ? (r.cleared ? 'settled' : r.released ? 'reversed' : 'pending') : 'settled';
+  const state: Transaction['state'] = r.kind === 'auth_hold' ? (r.cleared ? 'settled' : r.released ? 'reversed' : 'pending') : r.transfer_state ? P2P_STATE[r.transfer_state] : 'settled';
   const mcc = typeof r.metadata['mcc'] === 'string' ? r.metadata['mcc'] : undefined;
   const country = typeof r.metadata['country'] === 'string' ? r.metadata['country'] : undefined;
   return {
@@ -107,20 +157,63 @@ export function toTransaction(r: Row): Transaction {
   };
 }
 
+function toMemberTransaction(r: MemberRow, counterparty: string | undefined): MemberTransaction {
+  return {
+    ...toTransaction(r),
+    ...(counterparty ? { counterparty } : {}),
+    ...(r.note ? { untrusted: { note: r.note } } : {}),
+    ...(r.transfer_id ? { transferId: r.transfer_id } : {}),
+    ...(r.transfer_state === 'pending_hold' && r.hold_releases_at ? { holdReleasesAt: new Date(r.hold_releases_at).toISOString() } : {}),
+  };
+}
+
+interface Page<T> {
+  items: T[];
+  nextCursor?: string;
+}
+
 export class TransactionService {
   private readonly db: Database;
   private readonly flags: FeatureFlags;
-  constructor(db: Database, flags: FeatureFlags) {
+  private readonly identity: Pick<IdentityRepository, 'findUsers'>;
+  private readonly names: Pick<DisplayNameService, 'getMany'>;
+  constructor(db: Database, flags: FeatureFlags, identity: Pick<IdentityRepository, 'findUsers'>, names: Pick<DisplayNameService, 'getMany'>) {
     this.db = db;
     this.flags = flags;
+    this.identity = identity;
+    this.names = names;
   }
 
-  /** The member's own purse, by its account id; anyone else's, or a purse that is not a wallet, answers 404. */
-  async page(accountId: string, ownerPartyId: string, cursor: string | undefined, limit = PAGE, since?: Date): Promise<{ items: Transaction[]; nextCursor?: string }> {
+  /** The member's own purse for an assistant they allowed (T-1869): the rows without the other side of a send. */
+  async page(accountId: string, ownerPartyId: string, cursor: string | undefined, limit = PAGE, since?: Date): Promise<Page<Transaction>> {
+    await this.requireOwn(accountId, ownerPartyId);
+    return this.forAccount(accountId, cursor, limit, since);
+  }
+
+  /** The member's own purse for the member: a P2P row also has the other member's name, the note, the transfer and the release time. */
+  async memberPage(accountId: string, ownerPartyId: string, cursor: string | undefined, limit = PAGE): Promise<Page<MemberTransaction>> {
+    await this.requireOwn(accountId, ownerPartyId);
+    const { items, ...rest } = await this.read<MemberRow>(accountId, cursor, limit, undefined, MEMBER_COLUMNS);
+    const others = items.map((r) => (r.from_party_id === ownerPartyId ? r.to_party_id : r.to_party_id === ownerPartyId ? r.from_party_id : null));
+    // If names cannot be read, the page answers without them: the member still sees their money. The error's text is never written, it can hold a phone.
+    const names = await this.namesOf(others.filter((id) => id !== null)).catch((e: unknown) => {
+      console.warn(JSON.stringify({ level: 'warn', event: 'activity_names_unread', error: e instanceof Error ? e.name : 'unknown' }));
+      return undefined;
+    });
+    return { items: items.map((r, i) => toMemberTransaction(r, names?.get(others[i] ?? '')?.displayName)), ...rest };
+  }
+
+  /** One read of the accounts, then one of the names. A closed account is not named, as in the recipient lookup. */
+  private async namesOf(partyIds: readonly string[]): ReturnType<DisplayNameService['getMany']> {
+    const users = await this.identity.findUsers(partyIds);
+    return this.names.getMany([...users.values()].filter((u) => u.status !== 'closed').map((u) => u.partyId));
+  }
+
+  /** The caller's own wallet by its account id; anyone else's, or an account that is not a wallet, answers 404. */
+  private async requireOwn(accountId: string, ownerPartyId: string): Promise<void> {
     await requireWalletOn(this.flags, { partyId: ownerPartyId });
     const owned = isUuidShape(accountId) ? await this.db.query('select 1 from ledger.account where id = $1 and owner_party_id = $2 and type = $3', [accountId, ownerPartyId, 'wallet']) : { rowCount: 0 };
     if (!owned.rowCount) throw new DomainError('NOT_FOUND', 'Purse not found');
-    return this.forAccount(accountId, cursor, limit, since);
   }
 
   /** Which of these journals another journal reverses. The ids come from a page its reader was already allowed. */
@@ -130,12 +223,18 @@ export class TransactionService {
   }
 
   /** One wallet account's rows, for the member or for their funder (T-0537), who has already been checked. */
-  async forAccount(accountId: string, cursor: string | undefined, limit = PAGE, since?: Date): Promise<{ items: Transaction[]; nextCursor?: string }> {
+  async forAccount(accountId: string, cursor: string | undefined, limit = PAGE, since?: Date): Promise<Page<Transaction>> {
+    const { items, ...rest } = await this.read<Row>(accountId, cursor, limit, since);
+    return { items: items.map(toTransaction), ...rest };
+  }
+
+  /** `columns` is SQL of this file, never input. */
+  private async read<R extends Row>(accountId: string, cursor: string | undefined, limit: number, since?: Date, columns = ''): Promise<Page<R>> {
     const after = decodeCursor(cursor);
-    // One query whatever the page holds: the page's rows first, then the card lookups for those rows alone.
-    const r = await this.db.query<Row>(
-      `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released
-         from (select j.id, j.idempotency_key, j.kind, j.reverses_id, j.effective_at, j.metadata, p.amount_minor, p.currency
+    // One query whatever the page holds: the page's rows first, then the card and transfer lookups for those rows alone.
+    const r = await this.db.query<R>(
+      `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released, t.state as transfer_state${columns}
+         from (select j.id, j.idempotency_key, j.kind, j.reverses_id, j.transfer_id, j.effective_at, j.metadata, p.amount_minor, p.currency
                  from ledger.journal j join ledger.posting p on p.journal_id = j.id
                 where p.account_id = $1 and j.kind <> all($2::text[])
                   and ($3::timestamptz is null or (j.effective_at, j.id) < ($3::timestamptz, $4::uuid))
@@ -143,12 +242,13 @@ export class TransactionService {
                 order by j.effective_at desc, j.id desc
                 limit $5) p
          ${cardEnd('p', '$1')}
+         left join ops.transfer t on p.kind = any($7::text[]) and t.id = p.transfer_id
         order by p.effective_at desc, p.id desc`,
-      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null],
+      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null, P2P],
     );
     const rows = r.rows.slice(0, limit);
     const last = rows.at(-1);
-    return { items: rows.map(toTransaction), ...(r.rows.length > limit && last ? { nextCursor: encodeCursor(new Date(last.effective_at).toISOString(), last.id) } : {}) };
+    return { items: rows, ...(r.rows.length > limit && last ? { nextCursor: encodeCursor(new Date(last.effective_at).toISOString(), last.id) } : {}) };
   }
 }
 
@@ -158,7 +258,7 @@ export function transactionHandlers(transactions: TransactionService): Record<st
       const p = requirePrincipal(req);
       const asked = Number(req.query['limit'] ?? PAGE);
       const limit = Number.isInteger(asked) && asked >= 1 && asked <= 100 ? asked : PAGE;
-      return ok(await transactions.page(req.params['id'] ?? '', p.partyId, req.query['cursor'], limit));
+      return ok(await transactions.memberPage(req.params['id'] ?? '', p.partyId, req.query['cursor'], limit));
     }),
   };
 }

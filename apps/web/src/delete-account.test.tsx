@@ -32,20 +32,26 @@ describe('the delete-account page', () => {
     expect(textOf('he')).toContain(COPY.he.deleteTitle);
   });
 
-  it('names the real path in the app: the Close account row on Home, then the Close account button, with the labels the app shows', () => {
+  it('names the real path in the app: Settings on Home, with Close account at its end, then the Close account button, with the labels the app shows', () => {
     const row = appCopy('close.entry');
     const button = appCopy('close.close');
     const home = appCopy('tabs.home');
+    const settings = appCopy('home.openSettings');
     for (const lang of ['en', 'he'] as const) {
       const text = textOf(lang);
       expect(text, lang).toContain(row[lang]);
       expect(text, lang).toContain(button[lang]);
       expect(text, lang).toContain(home[lang]);
+      expect(text, lang).toContain(settings[lang]);
     }
-    // the app really has that path: the row is on the Home screen and opens the close screen
-    const homeScreen = readFileSync(path.join(mobile, 'app/(tabs)/home.tsx'), 'utf8');
-    expect(homeScreen).toMatch(/t\('close\.entry', locale\)[^\n]*onPress=\{model\.goClose\}/);
-    expect(readFileSync(path.join(mobile, 'app/(tabs)/home.model.ts'), 'utf8')).toMatch(/goClose\(\) \{\s*deps\.router\.push\(deps\.closeHref \?\? '\/settings\/close'\)/);
+    // the app really has that path: Home's button opens Settings, and the button at the end of Settings opens the close screen
+    const app = (file: string) => readFileSync(path.join(mobile, 'app', file), 'utf8');
+    expect(app('(tabs)/home.tsx')).toMatch(/<SettingsButton [^\n]*onPress=\{model\.goSettings\}/);
+    expect(app('(tabs)/home.tsx')).toContain("t('home.openSettings', locale)");
+    expect(app('(tabs)/home.model.ts')).toMatch(/goSettings\(\) \{\s*deps\.router\.push\(SETTINGS_HREF\)/);
+    expect(app('(tabs)/home.model.ts')).toMatch(/const SETTINGS_HREF = '\/settings';/);
+    expect(app('settings/index.tsx')).toMatch(/t\('close\.entry', locale\)[^\n]*onPress=\{\(\) => router\.push\(model\.closeHref\)\}/);
+    expect(app('settings/settings.model.ts')).toMatch(/closeHref: '\/settings\/close'/);
   });
 
   it('says that closing ends access, and says it in one neutral sentence', () => {

@@ -1,13 +1,14 @@
 // Card view model for M20 card home, M21 controls, M22 physical order, M23 lost or stolen and M24
 // activation (T-0408). One store over the member's cards; every action is idempotent by a fresh key,
-// never retried blindly, and a STEP_UP_REQUIRED answer surfaces as `needsStepUp` for the passkey
-// sheet. Nothing here ever holds card data: the details token opens the processor's component.
+// never retried blindly (an order and a new virtual card keep their key until it is answered), and a
+// STEP_UP_REQUIRED answer surfaces as `needsStepUp` for the passkey sheet. Nothing here ever holds card data: the details token opens the processor's component.
 import { format } from '@zuz/domain';
 import { errorIs, type Card, type CardControlsPatch, type CardsApi, type ProvisioningPayload, type ShipTo } from '../../src/api.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { intlLocale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import type { Router } from '../../src/navigation.ts';
+import { madeNothing, unansweredAsks, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 
 export type CardMode = 'loading' | 'none' | 'ready' | 'error';
 export type Wallet = 'apple' | 'google';
@@ -52,6 +53,8 @@ export interface CardState {
   address: AddressForm;
   /** `card.physical` for this member, read with the cards; a read that fails counts as off. */
   physicalOn: boolean;
+  /** `card.virtual` for this member, read the same way. */
+  virtualOn: boolean;
   /** The key of an order that is on its way or whose answer was lost: the address stays as sent until it is settled. */
   orderKey?: string | undefined;
   /** An order sent before this form was filled is not confirmed: its key is used again, and the card may go to the address given then. */
@@ -63,6 +66,10 @@ export interface CardState {
 export interface CardDeps {
   cards: CardsApi;
   router: Router;
+  /** The signed-in member's party id: a kept key is theirs alone. */
+  me: string;
+  /** Where the key of a new virtual card waits for its answer (T-1778); the app's own when absent. */
+  asks?: UnansweredAsks | undefined;
   newKey: () => string;
   deviceId: () => string;
   capabilities: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
@@ -80,10 +87,13 @@ export const EMPTY_ADDRESS: AddressForm = { name: '', line1: '', line2: '', city
 export const unsettledOrder = createStore<{ key?: string | undefined }>({});
 const clearKey = (): void => unsettledOrder.set({ key: undefined });
 let signOuts = 0;
-/** For a sign-out: an answer that arrives after it stores no key. */
+/** The answer to a lost report that came after its screen had closed (T-1958): the card screen says it. Held in memory only. */
+export const lateReport = createStore<{ answer?: { cardId: string; failed: boolean; physical: boolean } | undefined }>({});
+/** For a sign-out: an answer that arrives after it stores no key and no report. */
 export const forgetUnsettledOrder = (): void => {
   signOuts += 1;
   clearKey();
+  lateReport.set({});
 };
 const dropKey = (key: string) => {
   if (unsettledOrder.get().key === key) clearKey();
@@ -137,6 +147,15 @@ export const holdsPhysical = (cards: readonly Card[]): boolean => cards.some((c)
 
 /** Card home offers the first order only for a member whose cards are read, with the flag on and no physical card held. */
 export const orderRowShown = (s: CardState): boolean => s.physicalOn && s.mode === 'ready' && !holdsPhysical(s.cards);
+
+const liveVirtual = (cards: readonly Card[]): Card | undefined => cards.find((c) => c.type === 'virtual' && c.status !== 'closed');
+/** The virtual card closed last: `GET /cards` lists the newest first, and a member holds one open at a time. */
+const closedVirtual = (cards: readonly Card[]): Card | undefined => cards.find((c) => c.type === 'virtual' && c.status === 'closed');
+
+/** T-1778: a new virtual card is offered to a member whose cards are read, with the flag on, a virtual card closed and none open. */
+export const newCardOffered = (s: CardState): boolean => s.virtualOn && (s.mode === 'ready' || s.mode === 'none') && closedVirtual(s.cards) !== undefined && !liveVirtual(s.cards);
+
+const NEW_CARD = 'new-card';
 
 /**
  * What a refused or unanswered order says about the order under its key. `unknown`: it may have landed. `kept`: refused before
@@ -198,6 +217,12 @@ export interface CardModel {
   setLimit(key: 'dailyLimit' | 'monthlyLimit', amount: { minor: string; currency: 'USD' | 'ILS' } | null): Promise<void>;
   setAddress(patch: Partial<AddressForm>): void;
   orderPhysical(): Promise<void>;
+  /** T-1778: a new virtual card in place of the closed one. One key per closed card until its answer is known, also after leaving the screen. */
+  getNewCard(): Promise<void>;
+  asks: UnansweredAsks['store'];
+  /** A new card was answered after its screen was left, and no screen has shown it. */
+  newCardLanded(): boolean;
+  newCardSeen(): void;
   /** The screen closed: the address is cleared and no answer still on its way is written. */
   close(): void;
   /** Reads the cards again after a conflict whose read failed, and says what they show. */
@@ -211,9 +236,12 @@ export interface CardModel {
 }
 
 export function createCardModel(deps: CardDeps): CardModel {
-  const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, physicalOn: false, earlier: false, last4: '' });
+  const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, physicalOn: false, virtualOn: false, earlier: false, last4: '' });
+  const asks = deps.asks ?? unansweredAsks;
   /** Moves on each close: an answer asked for before it is dropped. */
   let screen = 0;
+  /** The newest read of the cards: an older one that answers after it is dropped. */
+  let reads = 0;
   const replace = (card: Card) => store.set((s) => ({ ...s, cards: s.cards.some((c) => c.id === card.id) ? s.cards.map((c) => (c.id === card.id ? card : c)) : [card, ...s.cards], selectedId: card.id, mode: 'ready' }));
   const selected = () => {
     const s = store.get();
@@ -247,17 +275,30 @@ export function createCardModel(deps: CardDeps): CardModel {
 
   /** The order landed: the card is on its way and the address is no longer needed. */
   const ordered = () => store.patch({ busy: false, error: undefined, notice: 'card.physical.ordered', address: EMPTY_ADDRESS, orderKey: undefined });
-  /** Reads the cards again in place: whether a physical card is now held, or undefined when the read failed, which changes nothing. */
-  const reread = async (asked: number) => {
+  /** Reads the cards again in place, with `keep` still the card shown if it is there; undefined when the read failed, which changes nothing. */
+  const reread = async (asked: number, keep?: string) => {
     try {
       const { items } = await deps.cards.listCards();
       if (asked !== screen) return undefined;
-      store.patch({ cards: [...items], mode: items.some((c) => c.status !== 'closed') ? 'ready' : 'none', selectedId: primaryCard(items)?.id });
+      store.patch({ cards: [...items], mode: items.some((c) => c.status !== 'closed') ? 'ready' : 'none', selectedId: (items.find((c) => c.id === keep) ?? primaryCard(items))?.id });
       if (holdsPhysical(items)) clearKey();
-      return holdsPhysical(items);
+      return items;
     } catch {
       return undefined;
     }
+  };
+  /** Whether a physical card is now held, by a new read. */
+  const rereadPhysical = async (asked: number) => {
+    const items = await reread(asked);
+    return items && holdsPhysical(items);
+  };
+  /** Reads the cards again and shows the virtual card that is there. When there is none, `none` is said and the card shown stays: the lost screen must not turn to another one. */
+  const showVirtual = async (asked: number, none: CopyKey) => {
+    const items = await reread(asked, selected()?.id);
+    if (asked !== screen) return;
+    const card = items && liveVirtual(items);
+    if (card) return store.patch({ busy: false, closed: undefined, selectedId: card.id, notice: 'card.new.exists' });
+    store.patch({ busy: false, error: items ? none : 'card.physical.unread' });
   };
   /** What to say after a conflict: an order is called open only when the cards were read and show none. */
   const conflict = (held: boolean | undefined): CopyKey => (held === undefined ? 'card.physical.unread' : held ? 'card.physical.exists' : 'card.physical.settling');
@@ -267,23 +308,24 @@ export function createCardModel(deps: CardDeps): CardModel {
     selected,
     async load() {
       const asked = screen;
+      const read = ++reads;
       store.patch({ mode: 'loading', error: undefined });
       try {
-        const [{ items }, physicalOn] = await Promise.all([
+        const [{ items }, features] = await Promise.all([
           deps.cards.listCards(),
           Promise.resolve()
             .then(deps.capabilities)
-            .then((c) => c.features['card.physical'] === true)
-            .catch(() => false),
+            .then((c) => c.features)
+            .catch((): Readonly<Record<string, boolean>> => ({})),
         ]);
-        if (asked !== screen) return;
+        if (asked !== screen || read !== reads) return;
         const open = items.filter((c) => c.status !== 'closed');
         // A physical card that is there ends any order still waiting.
         if (holdsPhysical(items)) clearKey();
         const earlier = unsettledOrder.get().key !== undefined && store.get().orderKey === undefined;
-        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn, earlier });
+        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn: features['card.physical'] === true, virtualOn: features['card.virtual'] === true, earlier });
       } catch (e) {
-        if (asked !== screen) return;
+        if (asked !== screen || read !== reads) return;
         store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
       }
     },
@@ -305,12 +347,18 @@ export function createCardModel(deps: CardDeps): CardModel {
     async reportLost(reason) {
       const card = selected();
       if (!card || card.status === 'closed' || store.get().busy) return;
+      const asked = screen;
+      const signedIn = signOuts;
+      lateReport.set({});
       await act(() => deps.cards.setStatus(card.id, 'closed', deps.newKey(), reason), 'card.lost.done');
       const after = store.get();
-      if (after.error || after.needsStepUp) return;
+      const failed = Boolean(after.error || after.needsStepUp);
+      if (asked !== screen && signedIn === signOuts) lateReport.set({ answer: { cardId: card.id, failed, physical: card.type === 'physical' } });
+      if (failed) return;
       const stillOpen = after.cards.filter((c) => c.status !== 'closed');
       store.patch({ closed: after.cards.find((c) => c.id === card.id), selectedId: primaryCard(stillOpen)?.id, mode: stillOpen.length ? 'ready' : 'none' });
-      if (card.type === 'physical' && after.physicalOn) deps.router.push(deps.physicalHref ?? '/card/physical');
+      // The order screen takes the report's place (T-1958), so back leads to the card screen. A member who has left is not moved.
+      if (card.type === 'physical' && after.physicalOn && asked === screen) deps.router.replace(deps.physicalHref ?? '/card/physical');
     },
     setToggle(key, value) {
       return patchControls({ [key]: value });
@@ -353,7 +401,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         // Stored again: a late answer to an earlier send under this key may have dropped it.
         if (signedIn === signOuts && (outcome !== 'settled' || (exists && repeat))) unsettledOrder.set({ key });
         // Before anything is said about an order that may have landed, the cards are read again.
-        const held = outcome !== 'settled' || exists || repeat ? await reread(asked) : false;
+        const held = outcome !== 'settled' || exists || repeat ? await rereadPhysical(asked) : false;
         if (asked !== screen) return;
         if (outcome === 'unknown') return held ? ordered() : store.patch({ busy: false, error: 'card.physical.unconfirmed' });
         // A conflict on a repeat is a card ordered under another key, so it is not this order.
@@ -370,10 +418,38 @@ export function createCardModel(deps: CardDeps): CardModel {
       if (store.get().busy) return;
       const asked = screen;
       store.patch({ busy: true });
-      const held = await reread(asked);
+      const held = await rereadPhysical(asked);
       if (asked !== screen) return;
       store.patch({ busy: false, error: conflict(held), ...(held ? { earlier: false } : {}) });
     },
+    async getNewCard() {
+      const s = store.get();
+      const old = closedVirtual(s.cards);
+      if (s.busy || !old || !newCardOffered(s)) return;
+      const asked = screen;
+      // The word that the card is closed stays beside whatever this comes to.
+      store.patch({ busy: true, needsStepUp: false, error: undefined, notice: s.notice === 'card.lost.done' ? s.notice : undefined });
+      try {
+        const card = await asks.send({ member: deps.me, kind: NEW_CARD, intent: [old.id] }, deps.newKey, deps.cards.replaceVirtual, (c) => typeof c?.id === 'string' && typeof c.status === 'string', { gone: () => asked !== screen });
+        if (asked !== screen) return;
+        // A repeat can be answered with a card closed since: that is no new card.
+        if (card.status === 'closed') return await showVirtual(asked, 'card.physical.closed');
+        replace(card);
+        store.patch({ busy: false, closed: undefined, notice: 'card.new.done' });
+      } catch (e) {
+        if (asked !== screen) return;
+        if (errorIs(e, { status: 409 })) return showVirtual(asked, 'card.physical.settling');
+        if (!madeNothing(e)) return store.patch({ busy: false, error: 'card.new.unconfirmed' });
+        if (errorIs(e, { code: 'CONSENT_REQUIRED' })) return store.patch({ busy: false, error: 'payout.error.consent' });
+        if (errorIs(e, { code: 'FEATURE_OFF' })) store.patch({ virtualOn: false });
+        if (!errorIs(e, { code: 'FORBIDDEN' })) return fail(e);
+        store.patch({ busy: false });
+        deps.router.push(deps.kycHref ?? '/kyc');
+      }
+    },
+    asks: asks.store,
+    newCardLanded: () => asks.landed(deps.me, NEW_CARD),
+    newCardSeen: () => asks.seen(deps.me, NEW_CARD),
     close() {
       screen += 1;
       store.patch({ busy: false, address: EMPTY_ADDRESS, orderKey: undefined, earlier: false, fieldError: undefined, error: undefined, notice: undefined });

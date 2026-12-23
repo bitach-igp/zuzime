@@ -27,7 +27,7 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
   const v = inboxView(s.requests, me);
   const date = (iso: string) => new Date(iso).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US');
   return (
-    <Screen title={t('pay.inbox.title', locale)} testID="screen-pay-inbox">
+    <Screen writing={s.busy} title={t('pay.inbox.title', locale)} testID="screen-pay-inbox">
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="inbox-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="inbox-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="inbox-notice" /> : null}

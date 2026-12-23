@@ -1,4 +1,4 @@
-// "Your name" (T-0532): the name others see when they pay the member. See name.model.ts.
+// "Your name" (T-0532): the name others see when they pay the member or are paid by them. See name.model.ts.
 import { useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
@@ -18,7 +18,7 @@ export function NameView({ model }: { model: NameModel }) {
   useEffect(() => void model.load(), [model]);
   const shown = preview(s.firstName, s.lastName);
   return (
-    <Screen title={t('name.title', locale)} subtitle={t('name.subtitle', locale)} testID="screen-name">
+    <Screen writing={s.saving} title={t('name.title', locale)} subtitle={t('name.subtitle', locale)} testID="screen-name">
       {s.status === 'loading' || s.status === 'idle' ? <Skeleton /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="name-notice" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.retry() }} testID="name-error" /> : null}
