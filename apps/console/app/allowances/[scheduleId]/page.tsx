@@ -1,12 +1,14 @@
 // One schedule's run (T-0610): preview its members and total for a date, run it with a passkey, or see the
-// run that date already has. Finance staff run; other staff see the preview only.
+// run that date already has. Finance staff run; other staff see the preview only. Finance also
+// stops the schedule here (T-1812).
 import { notFound, redirect } from 'next/navigation';
 import { codeOf, institutionApi } from '../../../src/api.ts';
-import { cohortText, fmt } from '../../../src/allowances.ts';
+import { canStop, cohortText, fmt } from '../../../src/allowances.ts';
 import { getConfig } from '../../../src/config.ts';
 import { t } from '../../../src/i18n.ts';
 import { requestContext } from '../../../src/request.ts';
 import { RunPanel } from '../RunPanel.tsx';
+import { StopSchedule } from '../StopSchedule.tsx';
 
 export default async function SchedulePage({ params }: { params: Promise<{ scheduleId: string }> }) {
   const { scheduleId } = await params;
@@ -31,6 +33,7 @@ export default async function SchedulePage({ params }: { params: Promise<{ sched
         {fmt(schedule.amount, locale)} · {t(`allowances.cadence.${schedule.cadence}`, locale)} · {cohortText(schedule, locale)}
       </p>
       <RunPanel scheduleId={scheduleId} defaultDate={date} locale={locale} canRun={landing.role === 'finance'} runs={runs.filter((r) => r.scheduleId === scheduleId)} />
+      {canStop(landing.role) ? <StopSchedule scheduleId={scheduleId} locale={locale} /> : null}
     </>
   );
 }
