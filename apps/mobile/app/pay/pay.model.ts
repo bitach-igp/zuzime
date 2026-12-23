@@ -360,6 +360,26 @@ export function problemFor(e: unknown, locale: Locale): Problem | 'stepUp' {
   return { key: 'common.error.generic' };
 }
 
+/**
+ * T-1751: member text or an amount as its own run (U+2068, first strong isolate, to U+2069), so a name in the other writing direction
+ * leaves the rest of the sentence where it is.
+ */
+const isolate = (v: string): string => `\u2068${v}\u2069`;
+/** The requester's name as one line without direction controls, so it cannot end its own run; undefined when there is none. */
+const askerOf = (r: Pick<PaymentRequest, 'requesterName'>): string | undefined => cleanText(r.requesterName ?? '').trim() || undefined;
+
+/** M18: "Avi E. asks for ₪50.00", or "A Zuz member asks for ₪50.00" when the requester set no name. */
+export function askLine(r: Pick<PaymentRequest, 'requesterName' | 'amount'>, locale: Locale): string {
+  const member = t('pay.confirm.aMember', locale);
+  return t('pay.inbox.asks', locale, { name: isolate(askerOf(r) ?? member.charAt(0).toUpperCase() + member.slice(1)), amount: isolate(formatMoney(r.amount, locale)) });
+}
+
+/** M18 history: who asked, when the request carries a name. */
+export function askedByLine(r: Pick<PaymentRequest, 'requesterName'>, locale: Locale): string | undefined {
+  const name = askerOf(r);
+  return name ? t('pay.inbox.askedBy', locale, { name: isolate(name) }) : undefined;
+}
+
 export const formatMoney = (m: Money | MoneyWire, locale: Locale): string => format('minor' in m && typeof m.minor === 'string' ? fromWire(m as MoneyWire) : (m as Money), intlLocale(locale));
 
 // ---- the model --------------------------------------------------------------------------------

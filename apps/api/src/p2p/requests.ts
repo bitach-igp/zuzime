@@ -9,6 +9,7 @@
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database, SqlClient } from '../db.ts';
+import type { DisplayNameService } from '../me/display-name.ts';
 import type { Transfer } from '../transfers/service.ts';
 import { isLedgerSend, type P2pSendService, type TransferView } from './send.ts';
 
@@ -44,6 +45,8 @@ export interface PaymentRequestView {
   transferId?: string;
   createdAt: string;
   expiresAt: string;
+  /** Untrusted member text (T-1751): the name the requester set, only from `inbox` and only to the member asked to pay. */
+  requesterName?: string;
 }
 
 export interface SplitView {
@@ -117,14 +120,17 @@ export class PaymentRequestService {
   private readonly db: Database;
   private readonly send: P2pSendService;
   private readonly identity: IdentityRepository;
+  private readonly names: Pick<DisplayNameService, 'getMany'>;
   constructor(
     db: Database,
     send: P2pSendService,
     identity: IdentityRepository,
+    names: Pick<DisplayNameService, 'getMany'>,
   ) {
     this.db = db;
     this.send = send;
     this.identity = identity;
+    this.names = names;
   }
 
   /** POST /requests. Idempotent by key. */
@@ -178,14 +184,26 @@ export class PaymentRequestService {
     return this.insert(i, tx);
   }
 
-  /** GET /requests: what the member owes and what they asked for, open first, newest first. */
+  /**
+   * GET /requests: what the member owes and what they asked for, open first, newest first. A request the member is asked to pay, in any
+   * state, says who asked (T-1751) when the requester has set a name and their account is not closed.
+   */
   async inbox(partyId: string, now: Date): Promise<{ items: PaymentRequestView[] }> {
     await this.expireDue(now);
     const r = await this.db.query<Row>(
       `select * from ops.payment_request where payer_party_id = $1 or requester_party_id = $1 order by (status = 'open') desc, created_at desc, id desc limit 200`,
       [partyId],
     );
-    return { items: r.rows.map(toRequest).map(view) };
+    const requests = r.rows.map(toRequest);
+    const asked = (x: PaymentRequest): boolean => x.payerPartyId === partyId && x.requesterPartyId !== partyId;
+    // A name that cannot be read is left out: the member still sees what they are asked to pay.
+    const names = await this.namesOf(requests.filter(asked).map((x) => x.requesterPartyId)).catch(() => undefined);
+    return {
+      items: requests.map((x) => {
+        const name = asked(x) ? names?.get(x.requesterPartyId)?.displayName : undefined;
+        return { ...view(x), ...(name ? { requesterName: name } : {}) };
+      }),
+    };
   }
 
   /** POST /requests/{id}/pay: the payer sends the amount through the ordinary send; paying twice is one transfer. */
@@ -248,6 +266,12 @@ export class PaymentRequestService {
   }
 
   // ---- internals ----
+
+  /** The set names of these requesters: one read of the accounts, then one of the names. A closed account is not named, as in the recipient lookup. */
+  private async namesOf(partyIds: readonly string[]): ReturnType<DisplayNameService['getMany']> {
+    const users = await this.identity.findUsers(partyIds);
+    return this.names.getMany([...users.values()].filter((u) => u.status !== 'closed').map((u) => u.partyId));
+  }
 
   private async mine(requestId: string, partyId: string, role: 'payer' | 'requester'): Promise<PaymentRequest> {
     const req = await this.get(requestId);

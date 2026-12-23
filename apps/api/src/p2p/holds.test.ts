@@ -63,7 +63,7 @@ beforeAll(async () => {
   notify = new NotifySimulator();
   limits = new P2pLimitService(db, new MembershipService(db, plans, new BillingSimulator()), new EntitlementService(db, plans), plans);
   send = new P2pSendService({ db, ledger, accounts, transfers, limits, holds, kyc: new KycService(db, new KycSimulator(fixedClock(NOW.toISOString())), 'IL'), identity, notify, preferences: new PreferenceService(db), rates: new RateService(db, new ApprovalService(db), new AuditService(db)), markups: { markupFor: async () => DEFAULT_FX_MARKUP_BPS } });
-  requests = new PaymentRequestService(db, send, identity);
+  requests = new PaymentRequestService(db, send, identity, { getMany: async () => new Map() });
   // Trusted tier so the ₪1,000 monthly cap does not get in the way of the hold cases.
 }, 60_000);
 afterAll(async () => db.close());

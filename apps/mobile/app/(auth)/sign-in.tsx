@@ -3,8 +3,9 @@
 import { useCallback, useMemo } from 'react';
 import { View } from 'react-native';
 import { useApi } from '../../src/api.ts';
+import { useBrowserSignIn } from '../../src/browser-sign-in.ts';
 import { useDevice } from '../../src/device.ts';
-import { Banner, Button, OtpInput, Screen, TextField, Txt } from '../../src/components/index.ts';
+import { Banner, Button, OtpInput, ProviderButton, Screen, TextField, Txt } from '../../src/components/index.ts';
 import { useNow } from '../../src/clock.ts';
 import { useConsentGate } from '../../src/consent.ts';
 import { t, useLocale } from '../../src/i18n.ts';
@@ -13,7 +14,7 @@ import { useParams, useRouter } from '../../src/navigation.ts';
 import { useAuthenticator } from '../../src/passkeys.ts';
 import { useSession } from '../../src/session.ts';
 import { useTheme } from '../../src/theme.ts';
-import { createSignInModel, type SignInModel } from './signin.model.ts';
+import { createSignInModel, SOCIAL_BUTTONS, type SignInModel } from './signin.model.ts';
 
 export function useSignInModel(): SignInModel {
   const api = useApi();
@@ -26,11 +27,12 @@ export function useSignInModel(): SignInModel {
   const referralCode = useParams()['ref'];
   // The model name labels the passkey in the member's device list (T-1254); web has none.
   const deviceName = useDevice().info.model;
+  const browser = useBrowserSignIn();
   // The public flag answer for the sign-up referral field (T-1716): GET /status needs no bearer; the model reads it once.
   const referralFlag = useCallback(async () => (await api.status.get()).features['growth.referral'] === true, [api]);
   return useMemo(
-    () => createSignInModel({ api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, referralFlag, ...(deviceName ? { deviceName } : {}) }),
-    [api, gate, authenticator, session, router, now, locale, referralCode, referralFlag, deviceName],
+    () => createSignInModel({ api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, referralFlag, social: api.social, ...(browser ? { browser } : {}), ...(deviceName ? { deviceName } : {}) }),
+    [api, gate, authenticator, session, router, now, locale, referralCode, referralFlag, browser, deviceName],
   );
 }
 
@@ -55,11 +57,17 @@ export function SignInView({ model }: { model: SignInModel }) {
         footer={
           <>
             <Button label={t('signin.passkey', locale)} onPress={() => void model.signInWithPasskey()} loading={s.busy} testID="signin-passkey" />
+            {s.socialOffered
+              ? SOCIAL_BUTTONS.map((p) => (
+                  <ProviderButton key={p} provider={p} label={t(`signin.social.${p}`, locale)} onPress={() => void model.continueWith(p)} disabled={s.busy} loading={s.socialRunning === p} testID={`signin-${p}`} />
+                ))
+              : null}
             <Button label={t('signin.cantUsePasskey', locale)} variant="tertiary" onPress={model.cantUsePasskey} testID="signin-cant-use-passkey" />
           </>
         }
       >
         {err}
+        {s.mode === 'done' && s.recoveryHold ? <Banner tone="warning" body={t('verify.recoveryHold', locale)} testID="recovery-hold" /> : null}
         <Button label={t('signin.switch.toSignup', locale)} variant="tertiary" onPress={model.startSignUp} testID="signin-to-signup" />
       </Screen>
     );

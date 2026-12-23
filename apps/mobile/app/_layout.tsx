@@ -13,6 +13,7 @@ import { uuidv7 } from '@zuz/domain';
 import { createClient } from '@zuz/sdk';
 import { ApiProvider, SEND_CALL_TIMEOUT_MS, sdkApi, subjectOf, surfaceOn, type Api, type Capabilities, type SavedPaymentMethod, type ServiceStatus } from '../src/api.ts';
 import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
+import { BrowserSignInProvider, type BrowserSignIn } from '../src/browser-sign-in.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
 import { DeviceProvider, type Device } from '../src/device.ts';
@@ -71,6 +72,8 @@ export interface RootDeps {
   device: Device;
   /** The phone's scanner sheet (T-1922); absent on web: no camera. */
   scanSheet?: ComponentType | undefined;
+  /** The phone's sign-in browser (T-1919); absent on web. */
+  browserSignIn?: BrowserSignIn | undefined;
   /** Where the one-time prompts are remembered (T-1758); absent: in memory for the run. */
   seenStore?: IntentSeenStore | undefined;
   /** Held while the member owes a consent (T-0062). */
@@ -228,6 +231,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                <OpenSendsProvider value={deps.openSends}>
                <SeenStoreProvider value={deps.seenStore}>
                 <AuthenticatorProvider value={deps.authenticator}>
+                 <BrowserSignInProvider value={deps.browserSignIn}>
                   <OpenerProvider value={deps.opener}>
                     <DeviceProvider value={deps.device}>
                      <SupportProvider value={deps.support ?? NO_SUPPORT}>
@@ -255,6 +259,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                      </SupportProvider>
                     </DeviceProvider>
                   </OpenerProvider>
+                 </BrowserSignInProvider>
                 </AuthenticatorProvider>
                </SeenStoreProvider>
                </OpenSendsProvider>
@@ -527,6 +532,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     // A phone answers from its own modules (T-1254); web and tests keep the browser's.
     device: platform.native?.device ?? webDevice(platform.navigator),
     ...(platform.native?.scanSheet ? { scanSheet: platform.native.scanSheet } : {}),
+    ...(platform.native?.browserSignIn ? { browserSignIn: platform.native.browserSignIn } : {}),
     seenStore: createSeenStore({ secure, storage: platform.storage }),
     consent: createConsentGate(),
     appearance: createSharedAppearance(),

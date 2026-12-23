@@ -117,6 +117,29 @@ describe('systemPathFor: the allowlist (a)', () => {
   });
 });
 
+describe('the return address of a browser sign-in (T-1919, TST-AUTH-004)', () => {
+  const CODE = 'a'.repeat(43);
+  const RETURNS = ['zuz://auth/social', `zuz://auth/social?code=${CODE}`, 'zuz://auth/social?error=cancelled', `zuz://auth/social?code=${CODE}#x`];
+
+  it('the link rule answers nothing for it, so an open app stays where it is', () => {
+    for (const url of RETURNS) {
+      expect(systemPathFor(url, opts), url).toBe('');
+      expect(redirectSystemPath({ path: url, initial: false }), url).toBe('');
+    }
+  });
+
+  it('an app launched by it starts as from its icon, with no code in the route', () => {
+    for (const url of RETURNS) expect(redirectSystemPath({ path: url, initial: true }), url).toBe('/');
+  });
+
+  it('an address beside it is an unknown link like any other, and goes home', () => {
+    for (const url of ['zuz://auth', 'zuz://auth/', 'zuz://auth/social/', 'zuz://auth/social/x', 'zuz://auth/socialx', 'zuz://social/auth', 'zuz://user@auth/social', 'zuz://auth:80/social', 'https://auth/social', 'https://zuzime.com/auth/social', `zuz://auth/social?code=${'a'.repeat(2100)}`]) {
+      expect(systemPathFor(url, opts), url).toBe('/');
+      expect(redirectSystemPath({ path: url, initial: false }), url).toBe('/');
+    }
+  });
+});
+
 describe('systemPathFor: request links (b)', () => {
   it('keeps the token out of the route and the query string', () => {
     for (const url of [`https://zuzime.com/r#${TOKEN}`, `https://zuzime.com/r/#${TOKEN}`, `https://zuzime.com/r?t=${TOKEN}#${TOKEN}`]) {
@@ -174,7 +197,7 @@ describe('console (e)', () => {
     const urls = [
       `zuz://invite?token=${TOKEN}`, `https://zuzime.com/join?token=${TOKEN}`, 'zuz://connect/abc', `https://zuzime.com/r#${TOKEN}`,
       `zuz://r#${TOKEN}`, 'zuz://wallet/send?to=x', 'https://evil.example/x', '', 'not a url', `zuz://invite?token=${'a'.repeat(2100)}`,
-      'https://user:pw@zuzime.com/invite?token=x', 'https://zuzime.com/connect/%E0%A4%A',
+      'https://user:pw@zuzime.com/invite?token=x', 'https://zuzime.com/connect/%E0%A4%A', `zuz://auth/social?code=${TOKEN}`,
     ];
     for (const u of urls) {
       systemPathFor(u, opts);
