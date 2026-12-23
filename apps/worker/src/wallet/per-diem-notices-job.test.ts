@@ -160,7 +160,7 @@ describe('with `notify.projectionNotices` on (T-1447)', () => {
     expect(await m.job!.run()).toMatchObject({ sent: 0 });
     expect(m.factoryCalls.n).toBe(base);
     expect(m.bank.listCalls).toBe(0);
-    expect(m.sms.sent.map((n) => n.data['amount']).sort()).toEqual(['700', '900']);
+    expect(m.sms.sent.map((n) => n.data['amount']).sort()).toEqual(['$7.00', '$9.00']);
     expect(JSON.stringify(m.sms.sent)).not.toMatch(/Credit|Noa|d:chap/);
   });
 
@@ -201,7 +201,7 @@ describe('the job hands the sweep the device list (T-1613)', () => {
     m.bank.credit(s.accountRef, USD(700n));
     expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
     expect(await m.job!.run()).toMatchObject({ sent: 0 });
-    expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['push', TOKEN, '700']]);
+    expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['push', TOKEN, '$7.00']]);
   });
 
   it('the same on the projection source, and a member with no token still gets the SMS', async () => {
@@ -217,7 +217,7 @@ describe('the job hands the sweep the device list (T-1613)', () => {
     await m.ingest(without);
     expect(await m.job!.run()).toMatchObject({ scanned: 2, sent: 2, failed: 0, tokensCleared: 0 });
     expect(await m.job!.run()).toMatchObject({ sent: 0 });
-    expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']]).sort()).toEqual([['push', TOKEN, '700'], ['sms', without.phone, '900']]);
+    expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']]).sort()).toEqual([['push', TOKEN, '$7.00'], ['sms', without.phone, '$9.00']]);
   });
 });
 
@@ -233,10 +233,10 @@ describe('the job hands the sweep the compare-and-clear for a refused token (T-1
     m.bank.credit(s.accountRef, USD(700n));
     expect(await m.job!.run()).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
     expect((await m.app.services.identity.listDevices(s.party)).map((d) => d.pushToken)).toEqual([undefined]);
-    expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['sms', s.phone, '700']]);
+    expect(m.sms.sent.map((n) => [n.channel, n.to, n.data['amount']])).toEqual([['sms', s.phone, '$7.00']]);
     m.bank.credit(s.accountRef, USD(900n));
     expect(await m.job!.run()).toMatchObject({ sent: 1, tokensCleared: 0 });
-    expect(m.sms.sent.map((n) => [n.channel, n.data['amount']])).toEqual([['sms', '700'], ['sms', '900']]);
+    expect(m.sms.sent.map((n) => [n.channel, n.data['amount']])).toEqual([['sms', '$7.00'], ['sms', '$9.00']]);
   });
 });
 
@@ -293,7 +293,7 @@ describe('the job turns a failed receipt into the SMS and the token clear (T-164
     await db.query(`update ops.workflow_marker set created_at = $1 where kind = $2 and value like $3`, [new Date(NOW.getTime() - RECEIPT_MIN_AGE_MS), RECEIPT_MARKER_KIND, `%"partyId":"${s.party}"%`]);
     expect(await m.job!.run()).toMatchObject({ scanned: 1, sent: 0, failed: 0, tokensCleared: 1, receiptFallbacks: 1 });
     expect((await m.app.services.identity.listDevices(s.party)).map((d) => d.pushToken)).toEqual([undefined]);
-    expect(m.sms.sent.filter((n) => n.channel === 'sms').map((n) => [n.to, n.data['amount'], n.data['currency']])).toEqual([[s.phone, '700', 'USD']]);
+    expect(m.sms.sent.filter((n) => n.channel === 'sms').map((n) => [n.to, n.data])).toEqual([[s.phone, { amount: '$7.00' }]]);
     expect(await m.job!.run()).toMatchObject({ tokensCleared: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
     expect(m.sms.sent.filter((n) => n.channel === 'sms')).toHaveLength(1);
   });

@@ -175,7 +175,7 @@ describe('a converted run (TST-PAY-006)', () => {
     expect(await journals(key)).toBe(1);
     expect(await available(a, 'USD')).toBe(10_000n);
     expect(await available(b, 'ILS')).toBe(36_722n);
-    expect(notify.sent.filter((n) => n.data['transferId'] === stuck.id)).toEqual([expect.objectContaining({ data: { amount: '36722', currency: 'ILS', transferId: stuck.id } })]);
+    expect(notify.sent.filter((n) => n.data['transferId'] === stuck.id)).toEqual([expect.objectContaining({ data: { amount: '₪367.22', transferId: stuck.id } })]);
     // A fresh converted send with no valid rate is refused before anything is created.
     await expect(runSend(send, { fromPartyId: a, toPartyId: b, amount: money(1_000n, 'USD') }, `${key}-stale`, now)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     expect(await transfers.byKey(`${key}-stale`)).toBeUndefined();
