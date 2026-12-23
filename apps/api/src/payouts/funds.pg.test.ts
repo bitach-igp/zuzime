@@ -121,6 +121,8 @@ run('a payout takes only money that is there, on real Postgres', { timeout: TEST
       await owner.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
       await decideKyb(owner, party);
       await verifiedPayoutAccount(owner, party, IBAN, 'Yeshivat Example');
+      // Who asks for its payouts: its finance staff.
+      await owner.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [other, party]);
     }
     const own = who === 'institution' ? await accounts.institutionAccount(party, 'ILS') : await accounts.memberAccount(party, 'wallet', 'ILS');
     const partner = await accounts.systemAccount('partner_settlement', 'ILS');
