@@ -179,4 +179,32 @@ describe('T-0931 ops queue model', () => {
     expect(groupByKind([suspense({ id: k, kind: k, payload: {} })]).map((g) => g.kind)).toEqual([k]);
     expect(actionsFor(suspense({ id: 'f', kind: k, payload: {} }), SUPPORT)).toEqual({ assign: false, resolve: false, dismiss: false, record: false });
   });
+
+  it('T-1765: the ten load kinds follow the payouts, each with a label and a hint that say what to check and what a decision does, and name no provider', () => {
+    const ten = ['load_credit_refused', 'load_unknown', 'load_returned_after_release', 'load_paid_twice', 'load_paid_after_expiry', 'load_paid_after_failure', 'load_member_closed', 'load_member_closed_refund_failed', 'load_member_closed_returned', 'load_account_conflict'] as const;
+    expect(KINDS.slice(KINDS.indexOf('payout_webhook_unmatched') + 1, KINDS.indexOf('balance_break'))).toEqual(ten);
+    for (const k of ten) {
+      expect(KIND_WORDS[k].label, k).toMatch(/^[A-Z][A-Za-z ,-]+$/);
+      expect(`${KIND_WORDS[k].label} ${KIND_WORDS[k].hint}`, k).not.toMatch(/crowded|stripe/i);
+      expect(KIND_WORDS[k].hint, k).toContain('Resolving and dismissing');
+      expect(KIND_WORDS[k].hint, k).toMatch(/reopen/);
+      expect(filterFrom({ kind: k }), k).toEqual({ kind: k });
+      expect(groupByKind([suspense({ id: k, kind: k, payload: {} })]).map((g) => g.kind), k).toEqual([k]);
+      expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), OPS), k).toEqual({ assign: true, resolve: true, dismiss: true, record: false });
+      expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), SUPPORT), k).toEqual({ assign: false, resolve: false, dismiss: false, record: false });
+    }
+    expect(new Set(ten.map((k) => KIND_WORDS[k].label)).size).toBe(ten.length);
+    const releasing = ten.filter((k) => KIND_WORDS[k].hint.includes('do the same thing: the load goes on'));
+    expect(releasing).toEqual(['load_credit_refused', 'load_unknown']);
+    for (const k of ten) if (!releasing.includes(k)) expect(KIND_WORDS[k].hint, k).toContain('Resolving and dismissing only close this review');
+    for (const k of ['load_member_closed', 'load_account_conflict'] as const) expect(KIND_WORDS[k].hint, k).toContain('is not reopened');
+    expect(KIND_WORDS.load_account_conflict.hint).toContain('decide it only once the account link is corrected');
+    expect(KIND_WORDS.load_credit_refused.hint).toContain('RUN-12');
+    // A refusal for a closed member opens this kind too, and then nothing was returned: the label claims no return and the hint tells the two apart.
+    expect(KIND_WORDS.load_returned_after_release.label).not.toMatch(/return/i);
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/MEMBER_CLOSED: when this case opened the provider had reported no return/);
+    expect(KIND_WORDS.load_returned_after_release.hint).toContain('Any other code: the provider reported');
+    // The case does not follow what happens later, so the hint asks for today's state before anyone pays.
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/Before anyone repays the payer, check .*wallet.*other cases.*suspense.*already repaid by a return or by our own refund/);
+  });
 });
