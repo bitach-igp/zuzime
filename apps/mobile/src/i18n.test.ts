@@ -89,7 +89,7 @@ describe('TST-UX-001 the copy of the new screens (T-1942)', () => {
     'home.openSettings': 'Settings',
     'settings.title': 'Settings',
     'settings.edit': 'Edit',
-    'settings.name.hint': 'The name people see when they pay you',
+    'settings.name.hint': 'How people see you',
     'settings.name.none': 'Add your name',
     'settings.group.money': 'Money',
     'settings.group.you': 'About you',
