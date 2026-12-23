@@ -15,6 +15,7 @@ import type { AuditService } from '../audit/service.ts';
 import { approvalBody } from '../admin/handlers.ts';
 import { requireStaff, staffActor } from '../admin/staff-token.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { lockCredit } from './kyb.ts';
 import type { KybGate } from './kyb-gate.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler } from '../http.ts';
 
@@ -50,9 +51,6 @@ export async function owedByRun(client: SqlClient, run: { workflowId: string; me
   const unpaid = BigInt(Math.max(0, run.memberCount - (r.rows[0]?.paid ?? 0)));
   return money(unpaid * (run.total.minor / BigInt(run.memberCount)), run.total.currency);
 }
-
-/** The institution's credit lock, held to the end of the transaction: a run's start and a change of the limit take turns. */
-const lockCredit = (tx: SqlClient, institutionId: string) => tx.query(`select pg_advisory_xact_lock(hashtextextended('institution-credit:' || $1, 0))`, [institutionId]);
 
 export class InstitutionCredit {
   private readonly db: Database;
@@ -131,7 +129,10 @@ export class InstitutionCredit {
     return { items, pending };
   }
 
-  /** One admin proposes; nothing changes until a second approves. The key scopes the proposal, so a retry answers it. */
+  /**
+   * One admin proposes; nothing changes until a second approves. The key scopes the proposal, so a retry answers it.
+   * The request, the proposer's approval and the audit entry are one transaction. Lock order: the request's row, the audit chain.
+   */
   async propose(input: { idempotencyKey: string; institutionId: string; limit: unknown; reason: unknown }, actor: Approver, now: Date): Promise<ApprovalRequest> {
     const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, 500) : '';
     if (!reason) throw new DomainError('VALIDATION_FAILED', 'A reason is required');
@@ -145,14 +146,16 @@ export class InstitutionCredit {
     await this.requireInstitution(input.institutionId);
     await this.kyb.require(input.institutionId, 'credit');
     const payload: LimitPayload = { institutionId: input.institutionId, limitMinor: limit.minor.toString(), currency: limit.currency, reason };
-    let req = await this.approvals.request({ kind: 'credit_limit', subject: `credit:${input.institutionId}:${limit.currency}:${input.idempotencyKey}`, scope: 'platform', requestedBy: actor, amount: limit, payload: { ...payload } }, now);
-    const p = req.payload as unknown as LimitPayload;
-    if (p.limitMinor !== payload.limitMinor || p.currency !== payload.currency) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key proposed a different limit');
-    if (req.approvals === 0) {
-      req = await this.approvals.decide(req.id, actor, 'approve', now, { expectedKind: 'credit_limit', reason: 'proposed' });
-      await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.credit.propose', subject: input.institutionId, reason, payload: { currency: limit.currency, limitMinor: payload.limitMinor, requestId: req.id } }, now);
-    }
-    return req;
+    return this.db.transaction(async (tx) => {
+      const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+      const req = await this.approvals.request({ kind: 'credit_limit', subject: `credit:${input.institutionId}:${limit.currency}:${input.idempotencyKey}`, scope: 'platform', requestedBy: actor, amount: limit, payload: { ...payload } }, now, { tx });
+      const p = req.payload as unknown as LimitPayload;
+      if (p.limitMinor !== payload.limitMinor || p.currency !== payload.currency) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key proposed a different limit');
+      if (req.approvals > 0) return req;
+      const decided = await this.approvals.decide(req.id, actor, 'approve', now, { expectedKind: 'credit_limit', reason: 'proposed', tx });
+      await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.credit.propose', subject: input.institutionId, reason, payload: { currency: limit.currency, limitMinor: payload.limitMinor, requestId: req.id } }, now, txDb);
+      return decided;
+    });
   }
 
   /**

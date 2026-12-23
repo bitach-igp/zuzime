@@ -7,7 +7,7 @@
 // rows left unmarked (deferred or thrown) do not hide the rows behind them. `released` is a settled load that was held, told to the purse owner;
 // `returned` is a failed load that was held and `failed` a failed load that was not, both told to the payer alone. A load that settled with no hold, an expired
 // page (PAGE_EXPIRED), a refusal for a closed account (MEMBER_CLOSED, or a `:closed` booking, whatever later failed the load), a card load and an institution's own funding (kind `deposit`) are never told.
-// The notice holds an amount, its currency and the transfer id (`released`: what reached the purse, so the received side of a converted load; else what was paid): no name, failure code, provider or balance.
+// The notice holds an amount (as text, T-1848) and the transfer id (`released`: what reached the purse, so the received side of a converted load; else what was paid): no name, failure code, provider or balance.
 //
 // The channel is the per-diem notices' (T-1613, T-1646): push to the most recently seen device with a token seen within PUSH_DEVICE_MAX_AGE_DAYS, else SMS; a
 // push answered `failed` goes by SMS, and a refused token is cleared by compare-and-clear. The gate (opt-out, allowed channels, quiet hours) is NotifyService's:
@@ -19,10 +19,12 @@
 // Limits (T-1783): `mayStart` is asked before each load, and LOAD_NOTICE_MAX_THROWS loads in a row whose send or read threw end the run; any answer starts
 // that count again. A load not reached has no marker, so a later run tells it, and the report says `stopped`.
 import { createHash } from 'node:crypto';
+import { money, type Currency } from '@zuz/domain';
 import type { NotifyService } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
+import { noticeAmount } from '../notify/amount.ts';
 import { memberLanguage } from '../notify/language.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
 import { PAGE_EXPIRED } from './load-cases.ts';
@@ -72,10 +74,10 @@ interface Row {
   from_party_id: string;
   to_party_id: string;
   amount_minor: string;
-  currency: string;
+  currency: Currency;
   /** The purse's side of a converted load; both null when it did not convert. */
   received_minor: string | null;
-  received_currency: string | null;
+  received_currency: Currency | null;
   updated_at: Date | string;
 }
 
@@ -139,11 +141,12 @@ export class LoadNotices {
   private async tell(row: Row, event: LoadNoticeEvent, now: Date): Promise<Answer> {
     const partyId = event === 'released' ? row.to_party_id : row.from_party_id;
     // The amount and its currency come from the same side.
-    const [amount, currency] = event === 'released' && row.received_minor !== null ? [row.received_minor, row.received_currency!] : [row.amount_minor, row.currency];
+    const told = event === 'released' && row.received_minor !== null ? money(BigInt(row.received_minor), row.received_currency!) : money(BigInt(row.amount_minor), row.currency);
+    const locale = await memberLanguage(this.d.db, partyId);
     const notice = {
       template: `wallet.load.${event}`,
-      locale: await memberLanguage(this.d.db, partyId),
-      data: { amount, currency, transferId: row.id },
+      locale,
+      data: { amount: noticeAmount(told, locale), transferId: row.id },
       category: 'money' as const,
     };
     const key = `load-notice:${row.id}:${event}`;
