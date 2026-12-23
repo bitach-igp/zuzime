@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { Banner, Button, Card, QrCode, Screen, Skeleton, Txt } from '../../../src/components/index.ts';
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
+import { useFlowEnd } from '../../../src/flow-end.ts';
 import { useEsimModel } from '../esim.tsx';
 import type { EsimModel } from '../esim.model.ts';
 
@@ -16,6 +17,8 @@ export function EsimInstallView({ model }: { model: EsimModel }) {
   const locale = useLocale();
   const [help, setHelp] = useState(false);
   const i = s.install;
+  // The plan is bought by the time this screen shows, so every way out leads to the club (T-1958).
+  const leave = useFlowEnd({ href: '/club' });
   return (
     <Screen
       title={t('install.title', locale)}
@@ -27,7 +30,9 @@ export function EsimInstallView({ model }: { model: EsimModel }) {
             <Button label={t('install.done', locale)} variant={i.oneTap ? 'secondary' : 'primary'} onPress={model.installed} testID="install-done" />
             <Button label={t('install.failed.link', locale)} variant="tertiary" onPress={() => setHelp(true)} testID="install-failed-link" />
           </>
-        ) : undefined
+        ) : (
+          <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
+        )
       }
     >
       {!i ? (

@@ -1,0 +1,117 @@
+// @vitest-environment jsdom
+// T-1958 (REQ-WAL-005): a closed account has Done to Home; while refunding or blocked the screen keeps Check or the pay-out button and
+// ordinary back.
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type * as ReactNative from 'react-native';
+import type { Closure } from '../../src/api.ts';
+import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
+import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
+import { createStore } from '../../src/model.ts';
+import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { createCloseModel } from './close.model.ts';
+import { CloseView } from './close.tsx';
+
+// The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
+const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[] }));
+vi.mock('react-native', async (orig) => {
+  const real = await orig<typeof ReactNative>();
+  return {
+    ...real,
+    Platform: {
+      ...real.Platform,
+      get OS() {
+        return phone.os;
+      },
+    },
+    BackHandler: {
+      addEventListener: (_: string, l: () => boolean) => {
+        phone.listeners.push(l);
+        return { remove: () => void phone.listeners.splice(phone.listeners.indexOf(l), 1) };
+      },
+    },
+  };
+});
+const pressPhoneBack = async () => {
+  let taken = false;
+  await act(async () => void (taken = [...phone.listeners].reverse().some((l) => l() === true)));
+  return taken;
+};
+
+afterEach(() => {
+  cleanup();
+  phone.os = 'web';
+  phone.listeners.length = 0;
+});
+
+const HOME = '/(tabs)/home';
+const closure = (over: Partial<Closure> = {}): Closure => ({ state: 'open', balances: [{ currency: 'ILS', available: { minor: '0', currency: 'ILS' }, holds: { minor: '0', currency: 'ILS' } }], refunds: [], ...over }) as Closure;
+const closed = closure({ state: 'closed' });
+
+async function open(current: Closure | 'waits' | 'down', locale: Locale = 'en', closes: string[] = []) {
+  const router = memoryRouter(HOME);
+  router.push('/settings/close');
+  const end = createStore<FlowEnd | undefined>(undefined);
+  const get = async () => {
+    if (current === 'waits') return new Promise<Closure>(() => undefined);
+    if (current === 'down') throw new Error('down');
+    return current;
+  };
+  const model = createCloseModel({ closure: { get, close: async (key) => (closes.push(key), closed) }, status: { get: async () => ({ capabilities: { payouts: 'ok' } }) as never }, newKey: () => 'key-00000001' });
+  const view = render(
+    <LocaleProvider value={locale}>
+      <RouterProvider value={router}>
+        <FlowEndContext.Provider value={end}>
+          <CloseView model={model} />
+        </FlowEndContext.Provider>
+      </RouterProvider>
+    </LocaleProvider>,
+  );
+  await act(async () => undefined);
+  return { router, end, view, model };
+}
+const tap = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
+
+describe('closing the account (T-1958)', () => {
+  it.each(['en', 'he'] as const)('closed: Done to Home, with nothing behind (%s)', async (locale) => {
+    const closes: string[] = [];
+    const first = await open(closure(), locale, closes);
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+    expect(first.end.get()).toBeUndefined();
+    await tap('close-confirm');
+    expect(screen.getByTestId('flow-done').textContent).toBe(t('common.done', locale));
+    expect(screen.queryByTestId('close-confirm')).toBeNull();
+    expect(first.end.get()).toEqual({ href: HOME, blocked: false });
+    await tap('flow-done');
+    expect(first.router.history).toEqual([HOME]);
+    first.view.unmount();
+    const again = await open(closed, locale, closes);
+    expect(screen.queryByTestId('close-confirm')).toBeNull();
+    expect(again.end.get()).toEqual({ href: HOME, blocked: false });
+    expect(closes).toHaveLength(1);
+  });
+
+  it("closed: the phone's back goes where Done does", async () => {
+    phone.os = 'android';
+    const it = await open(closed);
+    expect(await pressPhoneBack()).toBe(true);
+    expect(it.router.history).toEqual([HOME]);
+  });
+
+  it.each([
+    ['refunding', closure({ state: 'refunding' }), 'close-check'],
+    ['blocked with a pay-out', closure({ state: 'blocked', blockedReason: 'NO_REFUND_SOURCE', balances: [{ currency: 'ILS', available: { minor: '100', currency: 'ILS' }, holds: { minor: '0', currency: 'ILS' } }] }), 'close-payout'],
+    ['blocked', closure({ state: 'blocked', blockedReason: 'OVERDRAWN' }), 'screen-close'],
+    ['loading', 'waits', 'screen-close'],
+    ['not loaded', 'down', 'close-error'],
+  ] as const)('%s: no Done, and ordinary back', async (_name, current, has) => {
+    phone.os = 'android';
+    const it = await open(current);
+    expect(screen.getByTestId(has)).toBeTruthy();
+    expect(screen.queryByTestId('flow-done')).toBeNull();
+    expect(it.end.get()).toBeUndefined();
+    expect(await pressPhoneBack()).toBe(false);
+    it.router.back();
+    expect(it.router.history).toEqual([HOME]);
+  });
+});
