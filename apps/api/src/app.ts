@@ -670,7 +670,7 @@ export function createApp(o: AppOptions): App {
     ...fundingLinkHandlers(s.fundingLinks, o.db, s.displayNames, s.audit),
     ...householdHandlers(s.households),
     ...transactionHandlers(s.transactions),
-    ...institutionAdminHandlers(new InstitutionAdmin(o.db, s.identity, s.approvals, s.audit)),
+    ...institutionAdminHandlers(new InstitutionAdmin(o.db, s.identity, s.approvals, s.audit), { links: new StaffIdpLinks({ db: o.db, audit: s.audit }), identity: s.identity, tokens: s.tokens, audit: s.audit }),
     ...applicationHandlers(s.applications),
     ...dashboardHandlers(new InstitutionDashboard({ db: o.db, accounts: s.accounts, staffOf })),
     ...cohortHandlers(new Cohorts(o.db), staffOf),
