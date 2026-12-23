@@ -1,7 +1,6 @@
 // M03 sign in / sign up. One screen, four states: passkey prompt (default), recovery phone,
 // sign-up phone, OTP verify, then passkey enrolment. Tab 2: "Locked out, OTP expired" edge states.
 import { useCallback, useMemo } from 'react';
-import { View } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { useBrowserSignIn } from '../../src/browser-sign-in.ts';
 import { useDevice } from '../../src/device.ts';
@@ -13,7 +12,6 @@ import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
 import { useAuthenticator } from '../../src/passkeys.ts';
 import { useSession } from '../../src/session.ts';
-import { useTheme } from '../../src/theme.ts';
 import { createSignInModel, SOCIAL_BUTTONS, type SignInModel } from './signin.model.ts';
 
 export function useSignInModel(): SignInModel {
@@ -45,7 +43,6 @@ export default function SignInScreen() {
 export function SignInView({ model }: { model: SignInModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
-  const th = useTheme();
   const err = s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="signin-error" /> : null;
 
   if (s.mode === 'passkey' || s.mode === 'done') {
@@ -123,7 +120,7 @@ export function SignInView({ model }: { model: SignInModel }) {
     return (
       <Screen
         title={t('verify.title', locale)}
-        subtitle={t('verify.subtitle', locale, { phone: s.phone })}
+        subtitle={t('verify.subtitle', locale, { phone: `\u2066${s.phone}\u2069` })}
         testID="screen-verify"
         footer={
           <>
@@ -153,7 +150,6 @@ export function SignInView({ model }: { model: SignInModel }) {
     >
       {err}
       {s.purpose === 'recovery' ? <Banner tone="warning" body={t('verify.recoveryHold', locale)} testID="recovery-hold" /> : null}
-      <View style={{ height: th.space[4] }} />
     </Screen>
   );
 }

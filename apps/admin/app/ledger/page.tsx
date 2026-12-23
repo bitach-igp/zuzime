@@ -1,8 +1,10 @@
 // A04 Ledger explorer (T-1809, REQ-LED-001): one id, of the kind the person chooses. A journal opens on its own page; a transfer, a
-// party or an account lists its journals, newest first. The form is a GET, so an address holds ids only. Read only, for Zuz finance.
+// party or an account lists its journals, newest first. The form is a GET, so an address holds ids only. It links the corrections (T-1810).
+// Read only, for Zuz finance.
 import { redirect } from 'next/navigation';
 import { getAdminData } from '../../src/data/index.ts';
 import { AdminDataError, type LedgerPage } from '../../src/data/types.ts';
+import { CORRECTIONS_HREF } from '../../src/ledger/corrections.ts';
 import { at, journalHref, KIND_WORDS, ledgerErrorWords, moreHref, problemWords, searchFrom, unbalanced } from '../../src/ledger/view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
 
@@ -25,6 +27,9 @@ export default async function LedgerExplorerPage({ searchParams }: { searchParam
   return (
     <>
       <h1>Ledger explorer</h1>
+      <p>
+        <a href={CORRECTIONS_HREF}>Ledger corrections</a>
+      </p>
       <form method="get" action="/ledger" className="card" aria-label="Find journals">
         <label>
           The id is of a{' '}

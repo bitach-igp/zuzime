@@ -151,6 +151,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'GET', path: '/per-diem/{id}/fee-authorization', operationId: 'getFeeAuthorization' },
   { method: 'POST', path: '/per-diem/{id}/fee-authorization', operationId: 'grantFeeAuthorization' },
   { method: 'POST', path: '/per-diem/{id}/fee-authorization/revoke', operationId: 'revokeFeeAuthorization' },
+  { method: 'GET', path: '/cards/{id}/controls', operationId: 'getFunderCardControls' },
   { method: 'PATCH', path: '/cards/{id}/controls', operationId: 'updateCardControls' },
   { method: 'POST', path: '/cards/{id}/provisioning/{wallet}', operationId: 'startPushProvisioning' },
   { method: 'GET', path: '/catalogue', operationId: 'listCatalogue' },
