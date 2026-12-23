@@ -17,6 +17,7 @@ import type { IdentityRepository } from '../auth/repository.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { showable } from '../mcp/cimd.ts';
 import { ok, requirePrincipal, route, type Handler, type Principal } from '../http.ts';
 import { MCP_FLAG, type OAuthConfig } from './authorize.ts';
 
@@ -26,8 +27,8 @@ export const codeHash = sha256Buf;
 
 export interface ConsentView {
   id: string;
-  /** The client's own words from its metadata document: shown as text. */
-  client: { id: string; name: string; uri?: string };
+  /** `name` and `uri` are the client's own words from its metadata document, shown as text; `host` is where that document was read from. */
+  client: { id: string; name: string; uri?: string; host: string };
   scopes: { scope: string; tier: ScopeTier }[];
   expiresAt: string;
 }
@@ -45,6 +46,11 @@ interface RequestRow {
   expires_at: string | Date;
 }
 
+/** T-1971: a request stored before the bounds on an assistant's name and address is not shown or approved outside them; it can be denied. */
+function mustBeShowable(r: RequestRow): void {
+  if (!showable({ client_name: r.client_name, ...(r.client_uri === null ? {} : { client_uri: r.client_uri }) })) throw new DomainError('AGENT_NOT_ALLOWED', "This assistant's published details cannot be shown, so it cannot be connected");
+}
+
 export class ConsentService {
   private readonly db: Database;
   private readonly audit: AuditService;
@@ -60,12 +66,14 @@ export class ConsentService {
 
   async view(id: string, partyId: string, now: Date): Promise<ConsentView> {
     const r = await this.open(id, partyId, now);
-    return { id: r.id, client: { id: r.client_id, name: r.client_name, ...(r.client_uri ? { uri: r.client_uri } : {}) }, scopes: r.scopes.map((scope) => ({ scope, tier: SCOPES[scope]! })), expiresAt: new Date(r.expires_at).toISOString() };
+    mustBeShowable(r);
+    return { id: r.id, client: { id: r.client_id, name: r.client_name, ...(r.client_uri ? { uri: r.client_uri } : {}), host: new URL(r.client_id).host }, scopes: r.scopes.map((scope) => ({ scope, tier: SCOPES[scope]! })), expiresAt: new Date(r.expires_at).toISOString() };
   }
 
   async approve(id: string, member: Pick<Principal, 'partyId' | 'sessionId'>, kept: unknown, now: Date): Promise<{ redirect: string }> {
     const { partyId, sessionId } = member;
     const r = await this.open(id, partyId, now);
+    mustBeShowable(r);
     const scopes = Array.isArray(kept) ? [...new Set(kept.filter((s): s is string => typeof s === 'string'))] : [];
     if (!scopes.length || !scopes.every((s) => r.scopes.includes(s))) throw new DomainError('VALIDATION_FAILED', 'Keep one or more of the scopes the assistant asked for', { asked: r.scopes });
     const code = randomBytes(32).toString('base64url');

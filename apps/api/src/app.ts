@@ -23,7 +23,7 @@ import { RecipientInviteService, recipientInviteHandlers } from './p2p/recipient
 import { PhoneOptOutService, phoneOptOutHandlers } from './p2p/opt-out.ts';
 import { RequestLinkService, requestLinkHandlers } from './p2p/request-link.ts';
 import { RecipientLookup } from './p2p/recipients.ts';
-import { CimdRegistry, cimdFetcher, type Fetcher, type Resolver } from './mcp/cimd.ts';
+import { CimdRegistry, cimdFetcher, clientHost, type Fetcher, type Resolver } from './mcp/cimd.ts';
 import { AuthorizeService, oauthHandlers, type OAuthConfig } from './oauth/authorize.ts';
 import { ConsentService, consentHandlers } from './oauth/consent.ts';
 import { TokenEndpoint, tokenHandler } from './oauth/token.ts';
@@ -723,7 +723,7 @@ export function createApp(o: AppOptions): App {
     listAgentGrants: route(async (req) => {
       const p = requirePrincipal(req);
       const r = await o.db.query<{ id: string; client_id: string; name: string; scopes: string[]; created_at: string | Date; last_used_at: string | Date | null }>(`select g.id, g.client_id, c.name, g.scopes, g.created_at, g.last_used_at from agent.grant g join agent.client c on c.client_id = g.client_id where g.party_id = $1 and g.status = 'active' order by g.created_at desc`, [p.partyId]);
-      return ok({ items: r.rows.map((g) => ({ id: g.id, clientName: g.name, clientId: g.client_id, scopes: g.scopes, createdAt: new Date(g.created_at).toISOString(), ...(g.last_used_at ? { lastUsedAt: new Date(g.last_used_at).toISOString() } : {}) })) });
+      return ok({ items: r.rows.map((g) => ({ id: g.id, clientName: g.name, clientId: g.client_id, ...(clientHost(g.client_id) ? { clientHost: clientHost(g.client_id) } : {}), scopes: g.scopes, createdAt: new Date(g.created_at).toISOString(), ...(g.last_used_at ? { lastUsedAt: new Date(g.last_used_at).toISOString() } : {}) })) });
     }),
     revokeAgentGrant: route(async (req) => {
       const p = requirePrincipal(req);

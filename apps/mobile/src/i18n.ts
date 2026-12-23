@@ -985,6 +985,10 @@ const en = {
   'devices.error.unknown': 'No answer came back, so we do not know if the device was signed out. Check the list.',
   'connect.title': 'Connect an assistant',
   'connect.asks': '{name} is asking to connect to your Zuz account.',
+  'connect.ownWords': 'This is how the assistant describes itself.',
+  'connect.host': 'Its details were read from {host}.',
+  'connect.noHost': 'This app cannot tell where this assistant comes from, so it cannot be connected here.',
+  'connect.unshowable': 'This assistant\'s published details cannot be shown, so it cannot be connected. Choose "Not now" to turn down its request.',
   'connect.tier.read': 'See',
   'connect.tier.act': 'Act for you',
   'connect.tier.propose': 'Propose payments for you to approve',
@@ -2548,6 +2552,14 @@ const he: Record<CopyKey, string> = {
   'devices.error.unknown': 'לא התקבלה תשובה, ולכן לא ידוע אם המכשיר נותק. בדקו ברשימה.',
   'connect.title': 'חיבור עוזר',
   'connect.asks': '{name} מבקש להתחבר לחשבון זוז שלכם.',
+  // DRAFT, unreviewed (T-1971): joins the open Hebrew copy review.
+  'connect.ownWords': 'כך העוזר מתאר את עצמו.',
+  // DRAFT, unreviewed (T-1971): joins the open Hebrew copy review.
+  'connect.host': 'הפרטים שלו נקראו מ־{host}.',
+  // DRAFT, unreviewed (T-1971): joins the open Hebrew copy review.
+  'connect.noHost': 'אי אפשר לדעת מאיפה העוזר הזה, ולכן אי אפשר לחבר אותו כאן.',
+  // DRAFT, unreviewed (T-1971): joins the open Hebrew copy review.
+  'connect.unshowable': 'אי אפשר להציג את הפרטים שהעוזר הזה מפרסם, ולכן אי אפשר לחבר אותו. לדחיית הבקשה בוחרים "לא עכשיו".',
   'connect.tier.read': 'לראות',
   'connect.tier.act': 'לפעול בשבילכם',
   'connect.tier.propose': 'להציע תשלומים לאישורכם',
