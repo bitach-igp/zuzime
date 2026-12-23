@@ -748,3 +748,97 @@ describe('the accounts list answers nested, wallets before checking (T-1665)', (
     await expect(restarted(h, nested([wallet1, wallet2])).quoteAch({ entityRef, amount: money(10_000n, 'USD') })).rejects.toMatchObject({ code: 'NOT_APPROVED' });
   });
 });
+
+describe('a payment page whose answer was lost (T-2002)', () => {
+  const dana = { name: 'Dana Ben David Levi', email: 'dana@example.com', mobile: '+12125550123' };
+  async function lostPage(respond?: (path: string, method: string) => Response | undefined, rewrite?: (path: string, method: string, res: Response) => Promise<Response>) {
+    const fake = new FakeCrowded({ token: TOKEN, pageSize: 2 });
+    let lose = false;
+    const posts: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (init?.method === 'POST') posts.push(path);
+      const instead = respond?.(path, String(init?.method));
+      if (instead) return instead;
+      const res = await fake.fetch(input, init);
+      if (lose && init?.method === 'POST' && path.endsWith('/intents')) throw new TypeError('fetch failed');
+      return rewrite ? rewrite(path, String(init?.method), res) : res;
+    };
+    const adapter = new CrowdedInstitutionBankingAdapter({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch }), payer: { ip: '203.0.113.9', consented: true } });
+    const entityRef = fake.seedChapter();
+    const { collectionRef } = await adapter.createCollection({ entityRef, title: 'Trip', amount: money(45_000n, 'USD'), idempotencyKey: 'key-col-00001' });
+    for (let n = 0; n < 3; n++) await adapter.createPaymentPage({ collectionRef, funder: { name: `Payer ${n}`, email: `p${n}@example.com`, mobile: `+1212555020${n}` }, idempotencyKey: `key-page-000${n}` });
+    lose = true;
+    await expect(adapter.createPaymentPage({ collectionRef, funder: dana, idempotencyKey: 'key-page-lost' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    lose = false;
+    posts.length = 0;
+    const find = (funder = dana) => adapter.findPaymentPage({ collectionRef, funder, idempotencyKey: 'key-page-lost', taken: [] });
+    return { fake, adapter, collectionRef, find, posts };
+  }
+
+  it('is found across pages of the list by the name and the email, whatever their case, and nothing is posted', async () => {
+    const h = await lostPage();
+    const found = await h.find({ ...dana, email: 'Dana@Example.com' });
+    expect(found.page?.paymentUrl).toMatch(/^https:/);
+    expect(found.strays).toEqual([]);
+    expect(h.posts).toEqual([]);
+    expect(h.fake.count('intents')).toBe(4);
+    // A read binds nothing: the key is still free, and the page is a stray for another contact.
+    expect((await h.find({ ...dana, name: 'Dana Levi' })).strays).toHaveLength(4);
+  });
+
+  it('is a stray for a funder whose name or email differs', async () => {
+    const h = await lostPage();
+    for (const other of [{ ...dana, name: 'Dana Levi' }, { ...dana, email: 'other@example.com' }]) {
+      const found = await h.find(other);
+      expect(found.page).toBeUndefined();
+      expect(found.strays).toHaveLength(4);
+    }
+  });
+
+  /** The list route answers as `change` rewrites the fake's answer, page by page (the first page is 0). */
+  async function changedList(change: (body: { data: Record<string, unknown>[]; meta: { pagination: { total?: unknown } } }, page: number) => unknown) {
+    let on = false;
+    let page = 0;
+    const h = await lostPage(undefined, async (path, method, res) => (on && method === 'GET' && path.endsWith('/intents') ? new Response(JSON.stringify(change((await res.json()) as never, page++)), { status: 200 }) : res));
+    on = true;
+    return h;
+  }
+
+  it.each([
+    ['the first page has another shape', (b: object, n: number) => (n === 0 ? { data: {} } : b)],
+    ['the first page has no data', (b: object, n: number) => (n === 0 ? {} : b)],
+    ['the second page has another shape', (b: object, n: number) => (n === 1 ? { data: { id: 'x' } } : b)],
+    ['the second page is empty', (b: { data: unknown[] }, n: number) => (n === 1 ? { ...b, data: [] } : b)],
+    ['a page is given twice', (b: { data: unknown[]; meta: object }, n: number) => (n === 1 ? { ...b, data: b.data.slice(0, 1).concat(b.data.slice(0, 1)) } : b)],
+    ['the total counts more than is listed', (b: { data: unknown[] }) => ({ ...b, meta: { pagination: { total: 9 } } })],
+    ['there is no total', (b: { data: unknown[] }) => ({ ...b, meta: {} })],
+    ['an item has no id', (b: { data: Record<string, unknown>[] }) => ({ ...b, data: b.data.map((i) => ({ ...i, id: undefined })) })],
+    ['an item is not an object', (b: { data: unknown[] }) => ({ ...b, data: b.data.map(() => 'x') })],
+  ])('a list that is not whole is incomplete, never "none": %s', async (_name, change) => {
+    const h = await changedList(change as never);
+    const found = await h.find({ ...dana, name: 'Someone Else', email: 'else@example.com' });
+    expect(found.page).toBeUndefined();
+    expect(found.incomplete).toBe(true);
+    expect(h.posts).toEqual([]);
+  });
+
+  it('a whole list, flat or nested, is not incomplete; a list whose page address is not https gives no page', async () => {
+    const nested = await changedList((b) => ({ data: { data: b.data, meta: b.meta } }));
+    expect((await nested.find()).page?.paymentUrl).toMatch(/^https:/);
+    const other = await nested.find({ ...dana, email: 'other@example.com' });
+    expect([other.strays.length, other.incomplete]).toEqual([4, undefined]);
+    const bad = await (await changedList((b) => ({ ...b, data: b.data.map((i) => ({ ...i, paymentUrl: 'http://pay.example/x' })) }))).find();
+    expect(bad.page).toBeUndefined();
+    expect(bad.strays).toHaveLength(4);
+  });
+
+  it('a 409 on a collection or an intent create is PROVIDER_UNAVAILABLE; a key reused with another contact stays IDEMPOTENCY_CONFLICT', async () => {
+    let on = false;
+    const h = await lostPage((_path, method) => (on && method === 'POST' ? new Response(JSON.stringify({ message: 'Conflict' }), { status: 409 }) : undefined));
+    on = true;
+    await expect(h.adapter.createPaymentPage({ collectionRef: h.collectionRef, funder: dana, idempotencyKey: 'key-page-0009' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(h.adapter.createCollection({ entityRef: h.collectionRef.split(':')[0]!, title: 'Other', amount: money(45_000n, 'USD'), idempotencyKey: 'key-col-00009' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(h.adapter.createPaymentPage({ collectionRef: h.collectionRef, funder: dana, idempotencyKey: 'key-page-0001' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+});
