@@ -34,6 +34,7 @@ import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
 import { openCase } from '../ops/cases.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
+import { feePaidEvent } from './collections.ts';
 import type { KybGate } from './kyb-gate.ts';
 import { asDomain } from './us-funding.ts';
 import { US_BANKING_FLAG, type InstitutionUsBanking } from './us-banking.ts';
@@ -348,7 +349,8 @@ export class UsCollections {
       if (item.status === 'waived') return { marked: 0, cases: paid.rowCount > 0 ? await this.openCaseIn(tx, item, p.paymentRef, 'paid_after_waive', {}, now) : 0 };
       // One payment of a fee counts: a further one is recorded, not marked, and a person settles it. The fee's lock makes this read see every earlier payment.
       if (paid.rowCount > 0 && (await this.paidBefore(tx, item, p.paymentRef))) return { marked: 0, cases: await this.openCaseIn(tx, item, p.paymentRef, 'paid_twice', {}, now) };
-      await tx.query(`update org.fee_item set status = 'paid' where id = $1 and status = 'due'`, [item.id]);
+      const moved = await tx.query(`update org.fee_item set status = 'paid' where id = $1 and status = 'due'`, [item.id]);
+      if (moved.rowCount > 0) await feePaidEvent(tx, item.institution_id, item.id);
       return { marked: paid.rowCount, cases: 0 };
     });
   }
