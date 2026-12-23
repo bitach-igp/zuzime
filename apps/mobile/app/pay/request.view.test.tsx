@@ -374,3 +374,38 @@ describe.each(['en', 'he'] as const)('M16 who and in what (T-1948, TST-PAY-004, 
     expect(said()).toBe(fill('pay.request.sentAmount', usd(5000n)));
   });
 });
+
+describe('T-1952 the name belongs to its member id', () => {
+  it('shows no frame of the last member\'s name when the screen gets another member', async () => {
+    const [BOB, DANA, ME] = ['22222222-2222-7222-8222-222222222222', '33333333-3333-7333-8333-333333333333', '11111111-1111-7111-8111-111111111111'];
+    const api = { requestLinks: { list: async () => ({ items: [] }) }, pay: { listAccounts: async () => ({ items: [] }), resolveRecipient: async ({ memberId }: { memberId: string }) => (memberId === BOB ? { partyId: BOB, displayName: 'Bob E.', canReceive: false } : new Promise<never>(() => undefined)) } } as unknown as Api;
+    const model = (recipient: string) => createPayModel({ pay: api.pay, router: memoryRouter('/pay/request'), newKey: () => 'k', now: () => new Date(0), me: ME }, { recipient });
+    const view = (m: ReturnType<typeof model>) => (
+      <LocaleProvider value="en">
+        <ApiProvider value={api}>
+          <RouterProvider value={memoryRouter('/pay/request')}>
+            <RequestView model={m} />
+          </RouterProvider>
+        </ApiProvider>
+      </LocaleProvider>
+    );
+    const shown = render(view(model(BOB)));
+    await act(async () => undefined);
+    expect(screen.getByTestId('request-person').textContent).toContain('Bob E.');
+    expect(screen.getByTestId('request-person-problem')).toBeTruthy();
+    const next = model(DANA);
+    // What is on the screen as the first effect of the new member runs: the frame a member could see.
+    const frames: string[] = [];
+    const attach = next.attach;
+    next.attach = (kind) => {
+      frames.push(screen.getByTestId('screen-pay-request').textContent ?? '');
+      return attach(kind);
+    };
+    shown.rerender(view(next));
+    await act(async () => undefined);
+    expect(frames.length).toBeGreaterThan(0);
+    expect(frames[0]).not.toContain('Bob E.');
+    expect(frames[0]).not.toContain(COPY.en['pay.confirm.unverified']);
+    expect(screen.getByTestId('request-person').textContent).not.toContain('Bob E.');
+  });
+});

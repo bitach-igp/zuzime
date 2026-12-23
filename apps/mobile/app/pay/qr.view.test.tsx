@@ -39,3 +39,25 @@ describe('M19 the amount on my code (TST-PAY-001)', () => {
     expect(screen.queryByText(COPY.en['pay.amount.zero'])).toBeNull();
   });
 });
+
+describe.each(['en', 'he'] as const)('M19 with no member id (%s, T-1952)', (locale) => {
+  it('draws no code, which would have no payee, and says so in words', () => {
+    const model = createPayModel({ pay: {} as PayApi, router: memoryRouter('/pay/qr'), newKey: () => 'k-1', now: () => new Date(0), me: '' }, { currency: 'ILS' });
+    render(
+      <LocaleProvider value={locale}>
+        <QrView model={model} />
+      </LocaleProvider>,
+    );
+    expect(screen.getByTestId('qr-unavailable').textContent).toBe(COPY[locale]['pay.qr.unavailable']);
+    expect(screen.queryByLabelText(COPY[locale]['pay.qr.label'])).toBeNull();
+    expect(screen.queryByTestId('qr-amount')).toBeNull();
+    expect(screen.queryByText(COPY[locale]['pay.qr.body'])).toBeNull();
+    expect(document.body.textContent).not.toContain('zuz://');
+  });
+
+  it('with a member id the code is there', () => {
+    type('', locale);
+    expect(screen.getByLabelText(COPY[locale]['pay.qr.label'])).toBeTruthy();
+    expect(screen.queryByTestId('qr-unavailable')).toBeNull();
+  });
+});

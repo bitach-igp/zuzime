@@ -20,6 +20,16 @@ export interface FundingContractOptions {
   unrefundable: UnrefundableControls;
   /** How a refund whose answer was lost is made, or why an implementation cannot (T-1411). Required for the same reason; a skip says why. */
   lostRefund: LostRefundControls | { skip: string };
+  /** The fixtures of `findLoad` (T-2024). An implementation that has the read must pass them. */
+  findLoad?: FindLoadControls;
+}
+
+/** What the `findLoad` cases need from an implementation (T-2024). Both take the port `make()` built. */
+export interface FindLoadControls {
+  /** The next load is made at the vendor and its answer lost, so `createLoad` rejects PROVIDER_UNAVAILABLE. */
+  loseNextLoadAnswer: (port: FundingPort) => void;
+  /** The next `findLoad` gets no answer from the vendor. */
+  failNextFind: (port: FundingPort) => void;
 }
 
 /** What the "never refund a failed or returned load" case needs from an implementation. All take the port `make()` built. */
@@ -287,6 +297,49 @@ export function fundingContract(name: string, make: () => FundingPort, opts: Fun
         expect(b.method).toBe(a.method);
         if (method === 'ach') expect(b.holdUntil).toBe(a.holdUntil);
         expect(await p2.getLoad(a.loadId)).toMatchObject({ loadId: a.loadId, amount: a.amount, method: a.method });
+      });
+    }
+
+    // T-2024 (TST-WAL-002): the read of a load by the key it was made under.
+    it('an implementation with findLoad passes its cases', () => {
+      expect(make().findLoad === undefined).toBe(opts.findLoad === undefined);
+    });
+    const find = opts.findLoad;
+    if (find) {
+      describe('findLoad: the load made under a key (T-2024)', () => {
+        const input = { customerId: 'c1', method: 'card' as const, amount, paymentMethodId: opts.goodPaymentMethod };
+
+        it('a load whose answer was lost is found by its key and customer, as getLoad reads it now', async () => {
+          const port = make();
+          find.loseNextLoadAnswer(port);
+          await expect(port.createLoad(input, 'F-lost-key')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+          const found = (await port.findLoad!('c1', 'F-lost-key'))!;
+          expect(found).toMatchObject({ method: 'card', amount });
+          expect(await port.getLoad(found.loadId)).toEqual(found);
+          // The key still names that load: a create under it makes no other.
+          expect((await port.createLoad(input, 'F-lost-key')).loadId).toBe(found.loadId);
+        });
+
+        it('a key nothing was made under is undefined, and asking makes nothing', async () => {
+          const port = make();
+          await port.createLoad(input, 'F-some-key');
+          expect(await port.findLoad!('c1', 'F-none-key')).toBeUndefined();
+          expect(await port.findLoad!('c1', 'F-none-key')).toBeUndefined();
+        });
+
+        it('a key another customer used is undefined', async () => {
+          const port = make();
+          const a = await port.createLoad(input, 'F-owner-key');
+          expect(await port.findLoad!('c2', 'F-owner-key')).toBeUndefined();
+          expect((await port.findLoad!('c1', 'F-owner-key'))!.loadId).toBe(a.loadId);
+        });
+
+        it('an outage is PROVIDER_UNAVAILABLE, never undefined', async () => {
+          const port = make();
+          find.failNextFind(port);
+          await expect(port.findLoad!('c1', 'F-down-key')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+          expect(await port.findLoad!('c1', 'F-down-key')).toBeUndefined();
+        });
       });
     }
 

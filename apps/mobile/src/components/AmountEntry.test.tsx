@@ -167,3 +167,33 @@ describe('under the amount', () => {
     expect(vi.mocked(AccessibilityInfo.announceForAccessibility).mock.calls).toEqual([['Too much']]);
   });
 });
+
+describe.each(['en', 'he'] as const)('a long amount is shown grouped below (%s, T-1952)', (locale) => {
+  const grouped = () => screen.queryByTestId('amount-grouped');
+
+  it.each([
+    ['12345678901234567', '$12,345,678,901,234,567'],
+    ['1234567.5', '$1,234,567.5'],
+    ['1,234,567', '$1,234,567'],
+    ['1000000', '$1,000,000'],
+  ])('%s reads as %s, left to right', (value, shown) => {
+    show({ value }, locale);
+    expect(grouped()!.textContent).toBe(shown);
+    expect(getComputedStyle(grouped()!).direction).toBe('ltr');
+    // What is typed is left as typed.
+    expect(input().value).toBe(value);
+  });
+
+  it.each(['', '999999', '999999.99', '1,50', '12345x67', '1,234567'])('"%s" has no such line', (value) => {
+    show({ value }, locale);
+    expect(grouped()).toBeNull();
+  });
+
+  it('keeps the line beside a problem, and fits it at 320 with large text', () => {
+    window(320, 2);
+    show({ value: '12345678901234567', problem: 'Too much' }, locale);
+    const size = parseFloat(getComputedStyle(grouped()!).fontSize);
+    expect(size).toBe(amountSize('$12,345,678,901,234,567', mobileTheme.light.typography.label.fontSize, 320 - 40, 2));
+    expect(screen.getByText('Too much')).toBeTruthy();
+  });
+});

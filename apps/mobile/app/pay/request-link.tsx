@@ -81,7 +81,7 @@ export function RequestLinkView({ model, notice }: { model: RequestLinkModel; no
       <Txt>{t('pay.link.intro', locale)}</Txt>
       <Card testID="request-link-currency">
         {(['ILS', 'USD'] as const).map((c, i) => (
-          <ListRow key={c} title={t(c === 'ILS' ? 'currency.ils' : 'currency.usd', locale)} {...(s.currency === c ? { trailing: '✓' } : {})} onPress={() => model.setCurrency(c)} testID={`request-link-currency-${c}`} last={i === 1} />
+          <ListRow key={c} title={t(c === 'ILS' ? 'currency.ils' : 'currency.usd', locale)} selected={s.currency === c} onPress={() => model.setCurrency(c)} testID={`request-link-currency-${c}`} last={i === 1} />
         ))}
       </Card>
       <TextField label={t('pay.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="request-link-amount" />

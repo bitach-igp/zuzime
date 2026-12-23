@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 // T-1105 review round 1: the confirm sheet shows the context problem next to the field the API named, the statement's included.
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as ReactNative from 'react-native';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiError } from '@zuz/sdk';
 import type { PayApi, PerDiemApi, PerDiemSendApi } from '../../src/api.ts';
+import { mobileTheme } from '@zuz/tokens';
+import { amountSize } from '../../src/components/AmountEntry.tsx';
 import { createOpenSends } from '../../src/open-send.ts';
 import { createPerDiemSends, type PerDiemSends, type WebLocks } from '../../src/per-diem-send.ts';
 import { memorySession } from '../../src/session.ts';
@@ -16,6 +19,11 @@ import { PASSKEY_WAIT_MS } from './index.tsx';
 import { createPayModel, createWhoHandoff, formatMoney, QUALIFICATION_BASES } from './pay.model.ts';
 import { WhoView } from './who.tsx';
 
+// The real window of the test browser, unless one test says otherwise (T-1952).
+vi.mock('react-native', async (original) => {
+  const rn = await original<typeof ReactNative>();
+  return { ...rn, useWindowDimensions: vi.fn(rn.useWindowDimensions) };
+});
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
@@ -115,7 +123,7 @@ describe.each(['en', 'he'] as const)('WhoView steps 4 and 5 (%s)', (locale) => {
     wizardMount(locale, async () => ({ items: [{ id: ORG_A, name: 'Org A' }] }));
     await act(async () => undefined);
     expect(screen.getByTestId(`who-org-${ORG_A}`).textContent).toContain('Org A');
-    expect(screen.getByTestId(`who-org-${ORG_A}`).textContent).toContain('✓');
+    expect(screen.getByTestId(`who-org-${ORG_A}`).getAttribute('aria-pressed')).toBe('true');
     expect(screen.queryByTestId('who-org-unavailable')).toBeNull();
     expect(nextDisabled()).toBe(true);
   });
@@ -123,9 +131,9 @@ describe.each(['en', 'he'] as const)('WhoView steps 4 and 5 (%s)', (locale) => {
   it('with two organizations nothing is preselected until one is tapped', async () => {
     wizardMount(locale, async () => ({ items: [{ id: ORG_A, name: 'Org A' }, { id: ORG_B, name: 'Org B' }] }));
     await act(async () => undefined);
-    expect(screen.getByTestId(`who-org-${ORG_A}`).textContent).not.toContain('✓');
+    expect(screen.getByTestId(`who-org-${ORG_A}`).getAttribute('aria-pressed')).toBe('false');
     fireEvent.click(screen.getByTestId(`who-org-${ORG_B}`));
-    expect(screen.getByTestId(`who-org-${ORG_B}`).textContent).toContain('✓');
+    expect(screen.getByTestId(`who-org-${ORG_B}`).getAttribute('aria-pressed')).toBe('true');
   });
 
   it('an empty list and a failed load each show a message and a Retry that asks again, never a dead end', async () => {
@@ -145,7 +153,7 @@ describe.each(['en', 'he'] as const)('WhoView steps 4 and 5 (%s)', (locale) => {
       await act(async () => void fireEvent.click(screen.getByTestId('who-org-retry')));
       expect(calls).toBe(2);
       expect(screen.queryByTestId('who-org-unavailable')).toBeNull();
-      expect(screen.getByTestId(`who-org-${ORG_A}`).textContent).toContain('✓');
+      expect(screen.getByTestId(`who-org-${ORG_A}`).getAttribute('aria-pressed')).toBe('true');
       cleanup();
     }
   });
@@ -402,6 +410,14 @@ describe.each(['en', 'he'] as const)('M15 from a per-diem (T-1933, %s)', (locale
     expect(screen.getByTestId('diem-kept').textContent).toBe(`${copy['pay.perDiem.earlierUnknown']} ${copy['pay.perDiem.nothing']} ${copy['pay.perDiem.lookFirst']}`);
     await press('diem-dismiss');
     expect(screen.queryByTestId('diem-kept')).toBeNull();
+  });
+
+  it('has one primary button while an answer is missing: Done, with both ways out beside it (T-1952)', async () => {
+    await diemSheet(locale, { send: 'lost' });
+    await press('confirm-send');
+    const hex = mobileTheme.light.color.action.primary;
+    const primary = `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+    expect(['diem-retry', 'diem-check', 'flow-done'].map((id) => getComputedStyle(screen.getByTestId(id)).backgroundColor === primary)).toEqual([false, false, true]);
   });
 
   /** A browser tab: it shares only the record with the others, so it can vouch for no payment made beside it (T-2031). */
@@ -707,5 +723,112 @@ describe.each(['en', 'he'] as const)('a purse call that does not end (T-1974, %s
     await act(async () => undefined);
     await press(button);
     expect(screen.getByTestId(error).textContent).toBe(copy['pay.perDiem.busy']);
+  });
+});
+
+// T-1952: who, the amount large, what they receive and the rate, the source, and then the banners.
+describe.each(['en', 'he'] as const)('the confirm sheet in the new look (%s, TST-UX-001)', (locale) => {
+  const after = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+  const amount = formatMoney({ minor: '5000', currency: 'ILS' }, locale);
+  async function sheet(over: Partial<PayApi> = {}, initial: Parameters<typeof createPayModel>[1] = { recipient: BOB, amountText: '50', currency: 'ILS' }) {
+    const unused = async () => {
+      throw new Error('not used');
+    };
+    const api = {
+      listAccounts: async () => ({ items: [] }),
+      listRequests: async () => ({ items: [] }),
+      organizations: unused,
+      resolveRecipient: async () => ({ partyId: BOB, displayName: 'Avi E.', canReceive: true }),
+      preview: async () => ({ amount: { minor: '5000', currency: 'ILS' }, received: { minor: '1300', currency: 'USD' }, rate: '3.85' }),
+      send: unused,
+      ...over,
+    } as unknown as PayApi;
+    const model = createPayModel({ pay: api, router: memoryRouter('/pay'), newKey: () => 'k-1', now: () => new Date(), me: ME, locale }, initial);
+    render(
+      <LocaleProvider value={locale}>
+        <ConfirmView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    return model;
+  }
+
+  it('shows the person, the amount, what they receive, then the banners', async () => {
+    const model = await sheet();
+    act(() => model.store.patch({ needsStepUp: true }));
+    const person = screen.getByTestId('confirm-person');
+    const sum = screen.getByTestId('confirm-amount');
+    const receives = screen.getByTestId('confirm-receives');
+    expect(person.textContent).toContain('Avi E.');
+    expect(screen.queryByTestId('confirm-change')).toBeNull();
+    expect(sum.textContent).toBe(amount);
+    expect(parseFloat(getComputedStyle(sum).fontSize)).toBe(mobileTheme.light.typography.moneyHero.fontSize);
+    expect(after(person, sum)).toBe(true);
+    expect(after(sum, receives)).toBe(true);
+    expect(after(receives, screen.getByTestId('confirm-stepup'))).toBe(true);
+    expect(screen.getByTestId('confirm-send').textContent).toBe(COPY[locale]['pay.confirm.send'].replace('{amount}', amount));
+  });
+
+  it('keeps the large amount on one line at 320 wide with the largest text', async () => {
+    const real = vi.mocked(ReactNative.useWindowDimensions).getMockImplementation()!;
+    vi.mocked(ReactNative.useWindowDimensions).mockImplementation(() => ({ width: 320, height: 640, scale: 2, fontScale: 2 }));
+    try {
+      await sheet({}, { recipient: BOB, amountText: '123456789.50', currency: 'ILS' });
+      const sum = screen.getByTestId('confirm-amount');
+      const size = parseFloat(getComputedStyle(sum).fontSize);
+      expect(size).toBe(amountSize(sum.textContent!, mobileTheme.light.typography.moneyHero.fontSize, 280, 2));
+      expect(size).toBeLessThan(mobileTheme.light.typography.moneyHero.fontSize);
+      expect(getComputedStyle(sum).whiteSpace).toBe('nowrap');
+      // The button names the same amount: with large text its number is not broken either.
+      const label = Array.from(screen.getByTestId('confirm-send').querySelectorAll('*')).find((e) => !e.children.length && e.textContent!.includes(sum.textContent!))!;
+      expect(parseFloat(getComputedStyle(label).fontSize)).toBeLessThan(mobileTheme.light.typography.button.fontSize);
+    } finally {
+      vi.mocked(ReactNative.useWindowDimensions).mockImplementation(real);
+    }
+  });
+
+  it('writes the sentence with one full stop after a name that ends with one', async () => {
+    await sheet();
+    const sentence = screen.getByText((_, e) => !e?.children.length && (e?.textContent ?? '').startsWith(COPY[locale]['pay.confirm.body'].split('{')[0]!) && (e?.textContent ?? '').includes('Avi E'));
+    expect(sentence.textContent!.replace(/[\u2068\u2069]/g, '')).toMatch(/Avi E\.$/);
+    expect(sentence.textContent).not.toMatch(/\.[\u2069]?\./);
+  });
+
+  it('a sheet with nothing to send names no person and no amount', async () => {
+    await sheet({}, { recipient: BOB });
+    expect(screen.getByTestId('confirm-nothing')).toBeTruthy();
+    expect(screen.queryByTestId('confirm-person')).toBeNull();
+    expect(screen.queryByTestId('confirm-amount')).toBeNull();
+  });
+
+  it('marks the chosen context row as selected, with no character for it', async () => {
+    await sheet({}, { recipient: BOB, amountText: '50', currency: 'ILS' });
+    cleanup();
+    const model = await sheet();
+    act(() => model.store.patch({ context: { ...model.store.get().context, enabled: true } }));
+    fireEvent.click(screen.getByTestId('context-category-camper'));
+    expect(screen.getByTestId('context-category-camper').getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByTestId('context-category-other').getAttribute('aria-pressed')).toBe('false');
+    expect(screen.getByTestId('context-category-camper').textContent).not.toContain('✓');
+  });
+});
+
+describe.each(['en', 'he'] as const)('the summary of the steps is a line of labels (%s, TST-UX-001)', (locale) => {
+  it('gives each answer its own label, with no dots between them', async () => {
+    const handoff = createWhoHandoff();
+    const a = wizardMount(locale, async () => ({ items: [{ id: ORG_A, name: 'Org A' }] }), [], 'who', handoff);
+    await act(async () => undefined);
+    fireEvent.change(screen.getByTestId('who-name'), { target: { value: 'Avi' } });
+    fireEvent.click(screen.getByTestId('who-category-camper'));
+    fireEvent.change(screen.getByTestId('who-connection'), { target: { value: 'Camp' } });
+    fireEvent.click(screen.getByTestId('who-basis-volunteering'));
+    await act(async () => void fireEvent.click(screen.getByTestId('who-next')));
+    expect(a.router.current()).toContain('/pay/amount');
+    cleanup();
+    wizardMount(locale, async () => ({ items: [{ id: ORG_A, name: 'Org A' }] }), [], 'confirm', handoff);
+    await act(async () => undefined);
+    const summary = screen.getByTestId('confirm-summary');
+    expect(summary.textContent).not.toContain('·');
+    expect(Array.from(summary.children).map((e) => e.textContent)).toEqual(['Avi', COPY[locale]['profile.category.camper'], COPY[locale]['pay.basis.volunteering'], 'Org A', formatMoney({ minor: '5000', currency: 'ILS' }, locale)]);
   });
 });
