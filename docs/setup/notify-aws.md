@@ -128,12 +128,13 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
 | `wallet.perdiem.debit` | push, SMS | `amount` |
 | `wallet.perdiem.credit` | push, SMS | `amount` |
 
-- The templates bound in an environment (`eum_sms_templates` or the Twilio map for SMS, the Expo map for push) are updated together with the release that changes
-  the data keys. A placeholder with no data key renders as nothing, and a data key with no placeholder is ignored: neither fails the send.
+- Order when the data keys change: the release first, then the templates bound in the environment (`eum_sms_templates` or the Twilio map for SMS, the Expo map
+  for push). On a rollback, the templates first, then the release. A placeholder with no data key renders as nothing, and a data key with no placeholder is
+  ignored: neither fails the send.
 - Size: a dollar amount keeps an English SMS in the GSM alphabet (160 characters, 153 in each part of a longer one). The shekel sign is not in that alphabet, so an
   English SMS with a shekel amount is counted as a Hebrew one is: 70 characters, 67 in each part. The two isolates count as one character each.
 
-`apps/api/src/notify/amount-scan.test.ts` holds this table to the senders in the source.
+`apps/api/src/notify/amount-scan.test.ts` holds the data keys of this table to the senders in the source.
 
 ## Zuz staff mails (T-1627)
 
