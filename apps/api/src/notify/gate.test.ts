@@ -1,0 +1,540 @@
+// T-1851 (REQ-NOT-001, TST-NOT-001): the gate of member notices. A text of the night is kept in `notify.queued_notice` and sent after quiet hours; the
+// address, the language and the amount's text are found when it is sent. On PGlite with the real migrations. `Recorder` keeps no keys, so a second
+// send of one notice always shows here, whatever an adapter would remember.
+import { randomBytes } from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { money, Secret, uuidv7 } from '@zuz/domain';
+import { NotifyError, type Channel, type Delivery, type Notification, type NotifyPort } from '@zuz/ports';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
+import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { noticeAmount } from './amount.ts';
+import { MAX_TRIES, NoticeGate, type GateDeps, type GateNotice } from './gate.ts';
+import { PostgresPreferenceStore } from './preferences.ts';
+
+const DAY = new Date('2026-11-01T10:00:00Z'); // 12:00 in Israel
+const NIGHT = new Date('2026-11-01T21:30:00Z'); // 23:30
+const THREE = new Date('2026-11-02T01:00:00Z'); // 03:00
+const MORNING = new Date('2026-11-02T05:00:00Z'); // 07:00
+const MIN = 60_000;
+/** Behind every `now` of a test, so the `now` it gives counts. */
+const LONG_AGO = () => new Date(0);
+const later = (d: Date, ms: number) => new Date(d.getTime() + ms);
+
+class Recorder implements NotifyPort {
+  readonly sent: (Notification & { key: string })[] = [];
+  readonly asked: string[] = [];
+  answer: (n: Notification, key: string) => Partial<Delivery> | Error | Promise<Partial<Delivery>> = () => ({ status: 'sent' });
+  async send(n: Notification, key: string): Promise<Delivery> {
+    this.asked.push(key);
+    const a = await this.answer(n, key);
+    if (a instanceof Error) throw a;
+    if (a.status !== 'failed') this.sent.push({ ...n, key });
+    return { messageId: `m-${this.asked.length}`, channel: n.channel, status: 'sent', ...a };
+  }
+  getDelivery(): Promise<Delivery> {
+    throw new Error('not used');
+  }
+}
+
+let db: TestDatabase;
+let identity: PostgresIdentityRepository;
+let prefs: PostgresPreferenceStore;
+let port: Recorder;
+let gate: NoticeGate;
+const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+const newGate = (extra: Partial<GateDeps> = {}) => new NoticeGate({ db, identity, port, clock: LONG_AGO, ...extra });
+
+beforeAll(async () => {
+  db = await createTestDatabase();
+  identity = new PostgresIdentityRepository(db, pii);
+  prefs = new PostgresPreferenceStore(db);
+}, 60_000);
+afterAll(() => db.close());
+beforeEach(async () => {
+  await db.query('truncate notify.queued_notice');
+  port = new Recorder();
+  gate = newGate();
+});
+
+let phones = 0;
+async function member(o: { phone?: string; devices?: number } = {}): Promise<string> {
+  const partyId = uuidv7();
+  await identity.createUser({ partyId, phone: o.phone ?? `+97250${String(1_000_000 + ++phones)}`, status: 'active', roles: [], createdAt: DAY.toISOString() });
+  for (let i = 1; i <= (o.devices ?? 0); i += 1) await identity.upsertDevice({ partyId, deviceId: `d${i}`, firstSeenAt: later(DAY, i).toISOString(), lastSeenAt: DAY.toISOString(), pushToken: `ExponentPushToken[${phones}-${i}]` });
+  return partyId;
+}
+const phoneOf = async (partyId: string) => (await identity.findUser(partyId))!.phone;
+const setPhone = (partyId: string, phone: string) => db.query('update identity.user_account set phone_sealed = $2, phone_index = $3 where party_id = $1', [partyId, pii.seal(phone, 'identity.user_account.phone'), pii.index(phone, 'identity.user_account.phone')]);
+
+const text = (o: Partial<GateNotice> = {}): GateNotice => ({ channel: 'sms', template: 'money.p2p_received', category: 'money', data: { transferId: uuidv7() }, amount: money(123_450n, 'USD'), ...o });
+let keys = 0;
+const newKey = () => `notice-${++keys}`;
+interface Row {
+  id: string;
+  state: string;
+  data: unknown;
+  amount_minor: string | null;
+  currency: string | null;
+  attempts: number;
+  release_at: Date;
+  done_at: Date | null;
+}
+const rows = async () => (await db.query<Row>('select * from notify.queued_notice order by created_at, id')).rows;
+const outcomes = async (now: Date, limit = 50) => (await gate.release(now, limit)).map((r) => r.outcome);
+
+describe('NoticeGate.send (REQ-NOT-001)', () => {
+  it("outside quiet hours it is sent at once, in the member's language with the amount formatted", async () => {
+    const [en, he] = [await member(), await member()];
+    await prefs.set(he, { language: 'he' }, DAY);
+    const n = text();
+    expect(await gate.send(en, n, 'k-en', DAY)).toEqual({ action: 'sent' });
+    expect(await gate.send(he, n, 'k-he', DAY)).toEqual({ action: 'sent' });
+    expect(port.sent).toEqual([
+      { channel: 'sms', to: await phoneOf(en), template: 'money.p2p_received', locale: 'en', data: { ...n.data, amount: '$1,234.50' }, category: 'money', key: 'k-en' },
+      { channel: 'sms', to: await phoneOf(he), template: 'money.p2p_received', locale: 'he', data: { ...n.data, amount: '\u20671,234.50 $\u2069' }, category: 'money', key: 'k-he' },
+    ]);
+  });
+
+  it('in quiet hours a text is stored and nothing is sent', async () => {
+    const p = await member();
+    expect(await gate.send(p, text(), newKey(), NIGHT)).toEqual({ action: 'queued', releaseAt: MORNING.toISOString() });
+    expect(port.asked).toEqual([]);
+    expect(await rows()).toMatchObject([{ state: 'queued', attempts: 0, release_at: MORNING, done_at: null, currency: 'USD' }]);
+    expect(BigInt((await rows())[0]!.amount_minor!)).toBe(123_450n);
+    expect(await outcomes(later(MORNING, -1))).toEqual([]);
+    expect(await outcomes(MORNING)).toEqual(['sent']);
+    expect(port.sent).toMatchObject([{ to: await phoneOf(p), data: { amount: '$1,234.50' } }]);
+  });
+
+  it.each(['email', 'whatsapp'] as const)('in quiet hours an %s notice waits too', async (channel) => {
+    expect(await gate.send(await member(), text({ channel }), newKey(), NIGHT)).toMatchObject({ action: 'queued' });
+    expect(port.asked).toEqual([]);
+  });
+
+  it('a push at 23:30 is sent at once and never stored, and the table refuses one', async () => {
+    const p = await member({ devices: 1 });
+    expect(await gate.send(p, text({ channel: 'push' }), 'k-push', NIGHT)).toEqual({ action: 'sent' });
+    expect(port.sent).toMatchObject([{ channel: 'push', key: 'k-push:d1' }]);
+    expect(await rows()).toEqual([]);
+    await expect(insertRaw({ channel: 'push' })).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('security and emergency are sent at 03:00 to a member who opted out of everything else, and the table refuses them', async () => {
+    const p = await member({ devices: 1 });
+    await prefs.set(p, { optOut: ['money', 'service', 'marketing'], channels: { security: ['email'], emergency: [] } }, DAY);
+    for (const category of ['security', 'emergency'] as const) {
+      for (const channel of ['sms', 'push'] as const) expect(await gate.send(p, { channel, category, template: `a.${category}`, data: {} }, newKey(), THREE)).toEqual({ action: 'sent' });
+      await expect(insertRaw({ category })).rejects.toMatchObject({ code: '23514' });
+    }
+    expect(port.sent).toHaveLength(4);
+    expect(await gate.send(p, text(), newKey(), THREE)).toEqual({ action: 'suppressed', reason: 'opted_out' });
+    expect(await rows()).toEqual([]);
+  });
+
+  it('a security message the provider did not take is an error for its sender, and it names no address', async () => {
+    const p = await member();
+    port.answer = (n) => new NotifyError('PROVIDER_UNAVAILABLE', `down for ${n.to}`);
+    const e = await gate.send(p, { channel: 'sms', category: 'security', template: 'a.b', data: {} }, newKey(), THREE).catch((x: unknown) => x);
+    expect(e).toMatchObject({ name: 'NotifyError', code: 'PROVIDER_UNAVAILABLE' });
+    expect(String(e)).not.toContain(await phoneOf(p));
+    expect(await rows()).toEqual([]);
+  });
+
+  it('a refusal for good is `dropped`, for a security message too: told from a send, and not an error, which asks for another try', async () => {
+    const p = await member({ devices: 1 });
+    const final: (() => Partial<Delivery> | Error)[] = [
+      () => new NotifyError('VALIDATION_FAILED', 'no such template'),
+      () => new NotifyError('UNSUPPORTED_CHANNEL', 'no such channel'),
+      () => ({ status: 'failed', failureCode: 'INVALID_RECIPIENT' }),
+      () => ({ status: 'failed', failureCode: 'UNSUBSCRIBED' }),
+    ];
+    for (const answer of final) for (const category of ['security', 'emergency'] as const) for (const channel of ['sms', 'push'] as const) {
+      port.answer = answer;
+      expect(await gate.send(p, { channel, category, template: 'a.b', data: {} }, newKey(), THREE)).toEqual({ action: 'dropped' });
+    }
+    // A failure that can pass is the error.
+    port.answer = () => ({ status: 'failed', failureCode: 'RATE_LIMITED' });
+    await expect(gate.send(p, { channel: 'sms', category: 'security', template: 'a.b', data: {} }, newKey(), THREE)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+  });
+
+  it('a `now` that is behind the clock is not used: the row is not due while its own send runs, and quiet hours are those of the present', async () => {
+    const p = await member();
+    const present = later(DAY, 30 * MIN);
+    const late = newGate({ clock: () => present });
+    // Another worker looks for due notices while the provider is asked.
+    const meanwhile: unknown[] = [];
+    port.answer = async () => {
+      meanwhile.push(...(await db.query('select 1 from notify.queued_notice where state = $1 and release_at <= $2', ['queued', present])).rows);
+      return { status: 'sent' };
+    };
+    expect(await late.send(p, text(), newKey(), DAY)).toEqual({ action: 'sent' });
+    const answer = port.answer;
+    port.answer = () => new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+    await gate.send(p, text(), newKey(), DAY);
+    port.answer = answer;
+    expect((await late.release(later(DAY, 5 * MIN), 10)).map((r) => r.outcome)).toEqual(['sent']);
+    expect(port.asked).toHaveLength(3);
+    expect(meanwhile).toEqual([]);
+    expect(await newGate({ clock: () => NIGHT }).send(p, text(), newKey(), DAY)).toEqual({ action: 'queued', releaseAt: MORNING.toISOString() });
+  });
+
+  it('a closed member who is not erased still gets a text', async () => {
+    const p = await member();
+    await identity.setUserStatus(p, 'closed');
+    expect(await gate.send(p, text(), newKey(), DAY)).toEqual({ action: 'sent' });
+  });
+
+  it('a member with two devices gets one push each', async () => {
+    const p = await member({ devices: 2 });
+    await identity.upsertDevice({ partyId: p, deviceId: 'no-token', firstSeenAt: DAY.toISOString(), lastSeenAt: DAY.toISOString() });
+    await gate.send(p, text({ channel: 'push' }), 'k-two', DAY);
+    expect(port.sent.map((n) => n.key)).toEqual(['k-two:d1', 'k-two:d2']);
+    expect(new Set(port.sent.map((n) => n.to)).size).toBe(2);
+  });
+
+  it('one device that fails leaves the other its push; when none took it the sender hears of it, and a final refusal is a drop', async () => {
+    const p = await member({ devices: 2 });
+    const down = new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+    port.answer = (_n, key) => (key.endsWith(':d1') ? down : { status: 'queued' });
+    expect(await gate.send(p, text({ channel: 'push' }), 'k-one', DAY)).toEqual({ action: 'sent' });
+    port.answer = () => down;
+    await expect(gate.send(p, text({ channel: 'push' }), 'k-none', DAY)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    port.answer = () => ({ status: 'failed', failureCode: 'INVALID_RECIPIENT' });
+    expect(await gate.send(p, text({ channel: 'push' }), 'k-final', DAY)).toEqual({ action: 'dropped' });
+  });
+
+  it('a member with no address is dropped, not retried', async () => {
+    const p = await member();
+    expect(await gate.send(p, text({ channel: 'push' }), newKey(), DAY)).toEqual({ action: 'dropped' });
+    expect(await gate.send(uuidv7(), text(), newKey(), DAY)).toEqual({ action: 'dropped' });
+    expect(await gate.send(uuidv7(), text(), newKey(), NIGHT)).toMatchObject({ action: 'queued' });
+    expect(await outcomes(MORNING)).toEqual(['dropped']);
+    expect(await outcomes(later(MORNING, 24 * 60 * MIN))).toEqual([]);
+    expect(port.asked).toEqual([]);
+  });
+
+  it('the same key never sends twice, before or after release', async () => {
+    const p = await member();
+    const n = text();
+    // Queued: asked again at night and in the day before its release.
+    const first = await gate.send(p, n, 'k-same', NIGHT);
+    expect(await gate.send(p, n, 'k-same', THREE)).toEqual(first);
+    expect(await gate.send(p, n, 'k-same', later(MORNING, MIN))).toEqual(first);
+    // Also when a new notice would be suppressed: the opt-out counts at the release.
+    await prefs.set(p, { optOut: ['money'] }, THREE);
+    expect(await gate.send(p, n, 'k-same', THREE)).toEqual(first);
+    await prefs.set(p, { optOut: [] }, THREE);
+    expect(await rows()).toHaveLength(1);
+    expect(await outcomes(MORNING)).toEqual(['sent']);
+    // Sent: by day, at night, from a new process.
+    for (const at of [DAY, THREE, later(MORNING, MIN)]) expect(await newGate().send(p, n, 'k-same', at)).toEqual({ action: 'sent' });
+    expect(port.asked).toEqual(['k-same']);
+    // Sent at once by day, asked again at night: not stored a second time.
+    await gate.send(p, n, 'k-day', later(NIGHT, -60 * MIN));
+    expect(await newGate().send(p, n, 'k-day', NIGHT)).toEqual({ action: 'sent' });
+    expect(await outcomes(later(MORNING, 60 * MIN))).toEqual([]);
+    expect(port.asked).toEqual(['k-same', 'k-day']);
+    // Dropped: the first answer, although the member could be reached now.
+    const gone = uuidv7();
+    await gate.send(gone, n, 'k-gone', DAY);
+    await identity.createUser({ partyId: gone, phone: '+972509999991', status: 'active', roles: [], createdAt: DAY.toISOString() });
+    expect(await gate.send(gone, n, 'k-gone', DAY)).toEqual({ action: 'dropped' });
+    expect(port.asked).toHaveLength(2);
+  });
+
+  it('two calls at once with one key send one text', async () => {
+    const p = await member();
+    const n = text();
+    await Promise.all([gate.send(p, n, 'k-both', DAY), newGate().send(p, n, 'k-both', DAY)]);
+    expect(port.asked).toEqual(['k-both']);
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it('data that looks like an address or a token, is too long or states money is refused, at any hour and with nothing stored or repeated in the error', async () => {
+    const p = await member();
+    const bad: Record<string, string>[] = [
+      { note: '+972501234567' }, { note: 'call 050-123-4567 now' }, { note: '(212) 555-0100 12' }, { note: 'dana@example.com' }, { t: 'ExponentPushToken[abc]' },
+      { t: 'eyJhbGciOi.eyJzdWIi.c2ln' }, { t: 'A'.repeat(43) }, { inviteUrl: 'https://zuz.example/i/ab12' }, { '+972501234567': 'x' },
+      { text: 'word '.repeat(500) }, { amount: '$5.00' }, { currency: 'USD' }, { totalMinor: '500' },
+    ];
+    for (const data of bad) for (const at of [DAY, NIGHT]) {
+      const e = await gate.send(p, text({ data }), newKey(), at).catch((x: unknown) => x);
+      expect(e, JSON.stringify(data)).toMatchObject({ code: 'VALIDATION_FAILED' });
+      for (const v of Object.values(data)) expect(String(e)).not.toContain(v);
+    }
+    for (const key of ['', 'k'.repeat(301), 'n:+972501234567', 'n:dana@example.com', 'n:ExponentPushToken[a]']) await expect(gate.send(p, text(), key, NIGHT), key).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    await expect(gate.send(p, text({ template: 'a b' }), newKey(), NIGHT)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    await expect(gate.send(p, text({ amount: money(-1n, 'USD') }), newKey(), NIGHT)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect(await rows()).toEqual([]);
+    expect(port.asked).toEqual([]);
+  });
+
+  it('money written as text is refused under any name, in both languages and both orders', async () => {
+    const p = await member();
+    const usd = money(123_450n, 'USD');
+    const ils = money(5_000n, 'ILS');
+    const written = [
+      noticeAmount(usd, 'en'), noticeAmount(usd, 'he'), noticeAmount(ils, 'en'), noticeAmount(ils, 'he'), `You got ${noticeAmount(ils, 'he')} today`,
+      '$5', '5$', '$ 5', '-$5', '$-5', '\u20ac20', 'US$20', '50 USD', 'USD 50', 'usd50', '50.00 ILS', 'NIS 50', '\u206650\u2069 \u20aa', '\u20aa\u00a050', '50 dollars', '50 shekels',
+      '50 \u05e9\u05f4\u05d7', '50 \u05e9"\u05d7', '50 \u05e9\u05e7\u05dc', '50 \u05d3\u05d5\u05dc\u05e8',
+    ];
+    for (const total of written) for (const at of [DAY, NIGHT]) {
+      const e = await gate.send(p, text({ data: { total } }), newKey(), at).catch((x: unknown) => x);
+      expect(e, total).toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect(String(e)).not.toContain(total);
+    }
+    expect(await rows()).toEqual([]);
+    expect(port.asked).toEqual([]);
+  });
+
+  it('the data of the notices sent today passes', async () => {
+    const p = await member();
+    for (const data of [{ transferId: uuidv7(), reason: 'account_closed' }, { membershipId: uuidv7(), retryDays: '1, 3, 5, 7', termEnd: '2027-08-31' }, { at: NIGHT.toISOString() }, { inviteId: uuidv7() }, { name: 'רבקה' }, { leftPct: '12', iccidLast4: '4821' }, { reason: 'CURRENCY_UNSUPPORTED' }, { days: '3', count: '1,200' }, { note: 'usdc_2 tails 5' }, { note: '15 Nisan' }, { note: '\u05de\u05e9\u05e7\u05dc 5' }, {}]) {
+      expect(await gate.send(p, text({ data }), newKey(), NIGHT)).toMatchObject({ action: 'queued' });
+    }
+  });
+});
+
+const insertRaw = (o: { channel?: Channel; category?: string; state?: string; data?: string; done?: Date | null; amount?: bigint | null; currency?: string | null }) =>
+  db.query(
+    `insert into notify.queued_notice (id, party_id, channel, template, category, data, amount_minor, currency, idempotency_key, release_at, give_up_at, state, created_at, done_at)
+     values ($1, $1, $2, 'a.b', $3, $4, $5, $6, $10, $7, $7, $8, $7, $9)`,
+    [uuidv7(), o.channel ?? 'sms', o.category ?? 'money', o.data ?? '{}', o.amount?.toString() ?? null, o.currency ?? null, NIGHT, o.state ?? 'queued', o.done ?? null, newKey()],
+  );
+
+describe('NoticeGate.release (REQ-NOT-001)', () => {
+  const queue = async (partyId: string, n = text(), key = newKey()) => {
+    expect(await gate.send(partyId, n, key, NIGHT)).toMatchObject({ action: 'queued' });
+    return key;
+  };
+
+  it('a restart loses nothing: a new gate releases it, under the key it had', async () => {
+    const key = await queue(await member());
+    port = new Recorder();
+    const [released] = await newGate().release(MORNING, 10);
+    expect(released).toEqual({ id: (await rows())[0]!.id, template: 'money.p2p_received', outcome: 'sent' });
+    expect(port.sent.map((n) => n.key)).toEqual([key]);
+  });
+
+  it('a phone changed meanwhile gets the message, the old one does not', async () => {
+    const p = await member();
+    await queue(p);
+    await setPhone(p, '+972528888888');
+    await outcomes(MORNING);
+    expect(port.sent.map((n) => n.to)).toEqual(['+972528888888']);
+  });
+
+  it('an opt-out made meanwhile drops it', async () => {
+    const [a, b, c] = [await member(), await member(), await member()];
+    for (const p of [a, b, c]) await queue(p);
+    await prefs.set(a, { optOut: ['money'] }, THREE);
+    await prefs.set(b, { channels: { money: ['push'] } }, THREE);
+    await prefs.set(c, { optOut: ['marketing'] }, THREE);
+    expect((await outcomes(MORNING)).sort()).toEqual(['dropped', 'dropped', 'sent']);
+    expect(port.sent.map((n) => n.to)).toEqual([await phoneOf(c)]);
+  });
+
+  it('a language changed meanwhile is used', async () => {
+    const p = await member();
+    await queue(p);
+    await prefs.set(p, { language: 'he' }, THREE);
+    await outcomes(MORNING);
+    expect(port.sent).toMatchObject([{ locale: 'he', data: { amount: '\u20671,234.50 $\u2069' } }]);
+  });
+
+  it('a notice that falls in new quiet hours is moved to their end, and the move is not a try', async () => {
+    const p = await member();
+    await queue(p);
+    await prefs.set(p, { quietHours: { start: '22:00', end: '09:30' } }, THREE);
+    expect(await outcomes(MORNING)).toEqual(['moved']);
+    const until = new Date('2026-11-02T07:30:00Z');
+    expect(await rows()).toMatchObject([{ state: 'queued', attempts: 0, release_at: until }]);
+    expect(await outcomes(later(until, -1))).toEqual([]);
+    expect(await outcomes(until)).toEqual(['sent']);
+  });
+
+  it('a provider failure retries, then drops after 8 tries', async () => {
+    const key = await queue(await member());
+    port.answer = () => new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+    let at = MORNING;
+    const waits: number[] = [];
+    for (let i = 1; i < MAX_TRIES; i += 1) {
+      expect(await outcomes(at), `try ${i}`).toEqual(['failed']);
+      const next = (await rows())[0]!.release_at;
+      expect(await outcomes(later(next, -1))).toEqual([]);
+      waits.push((next.getTime() - at.getTime()) / MIN);
+      at = next;
+    }
+    expect(waits).toEqual([5, 10, 20, 40, 80, 160, 320]);
+    expect(await outcomes(at)).toEqual(['dropped']);
+    expect(port.asked).toEqual(Array.from({ length: 8 }, () => key));
+    expect(await outcomes(later(at, 48 * 60 * MIN))).toEqual([]);
+  });
+
+  it('a failure at once by day is kept and sent later, under the same key', async () => {
+    port.answer = () => new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+    const p = await member();
+    expect(await gate.send(p, text(), 'k-late', DAY)).toEqual({ action: 'queued', releaseAt: later(DAY, 5 * MIN).toISOString() });
+    port.answer = () => ({ status: 'sent' });
+    expect(await outcomes(later(DAY, 5 * MIN))).toEqual(['sent']);
+    expect(port.asked).toEqual(['k-late', 'k-late']);
+  });
+
+  it('a failure the provider answered is asked again under a key of its own, since an adapter keeps its answer to the first; a final one drops', async () => {
+    const answered = new Map<string, Partial<Delivery>>();
+    let now: Partial<Delivery> = { status: 'failed', failureCode: 'RATE_LIMITED' };
+    port.answer = (_n, key) => answered.get(key) ?? (answered.set(key, now), now);
+    const key = await queue(await member());
+    expect(await outcomes(MORNING)).toEqual(['failed']);
+    now = { status: 'sent' };
+    expect(await outcomes(later(MORNING, 5 * MIN))).toEqual(['sent']);
+    expect(port.asked).toEqual([key, key, `${key}:r1`]);
+    answered.clear();
+    now = { status: 'failed', failureCode: 'UNSUBSCRIBED' };
+    await gate.send(await member(), text(), newKey(), later(NIGHT, 24 * 60 * MIN));
+    expect(await outcomes(later(MORNING, 24 * 60 * MIN))).toEqual(['dropped']);
+  });
+
+  it('a notice first due 48 hours ago is dropped unsent', async () => {
+    const [a, b] = [await member(), await member()];
+    await queue(a);
+    expect(await outcomes(later(MORNING, 48 * 60 * MIN))).toEqual(['dropped']);
+    await queue(b);
+    await prefs.set(b, { quietHours: { start: '00:00', end: '00:00' } }, THREE);
+    expect(await outcomes(later(MORNING, 48 * 60 * MIN - 1))).toEqual(['sent']);
+    expect(port.sent.map((n) => n.to)).toEqual([await phoneOf(b)]);
+  });
+
+  it('a process stopped between the claim and the settle leaves the notice due again after the wait, with the same key', async () => {
+    const key = await queue(await member());
+    // The provider takes it and the process ends before the row is settled.
+    const stopped = newGate({ db: { transaction: db.transaction, query: (t, v) => (/set state/.test(t) ? Promise.reject(new Error('stopped')) : db.query(t, v)) } });
+    expect((await stopped.release(MORNING, 10)).map((r) => r.outcome)).toEqual(['failed']);
+    expect(await rows()).toMatchObject([{ state: 'queued', attempts: 1, release_at: later(MORNING, 5 * MIN) }]);
+    expect(await outcomes(later(MORNING, 5 * MIN - 1))).toEqual([]);
+    expect(await outcomes(later(MORNING, 5 * MIN))).toEqual(['sent']);
+    expect(port.asked).toEqual([key, key]);
+  });
+
+  it('a stop at every claim still ends: the ninth claim drops it unsent', async () => {
+    await queue(await member());
+    await db.query('update notify.queued_notice set attempts = 8');
+    expect(await outcomes(MORNING)).toEqual(['dropped']);
+    expect(port.asked).toEqual([]);
+  });
+
+  it('an outcome written late: a send is recorded, a refusal does not end what a later claim holds', async () => {
+    // While the provider is asked the wait runs out and a second worker claims the row.
+    const during = (d: Partial<Delivery>) => async () => {
+      await db.query('update notify.queued_notice set attempts = attempts + 1');
+      return d;
+    };
+    await queue(await member());
+    port.answer = during({ status: 'failed', failureCode: 'UNSUBSCRIBED' });
+    // The answer is what the row says: another claim holds it, so it is still queued.
+    expect(await outcomes(MORNING, 1)).toEqual(['failed']);
+    expect(await rows()).toMatchObject([{ state: 'queued', attempts: 2 }]);
+    port.answer = during({ status: 'sent' });
+    expect(await outcomes(later(MORNING, 5 * MIN), 1)).toEqual(['sent']);
+    expect(await rows()).toMatchObject([{ state: 'sent' }]);
+    // Ended by the other worker while this one was refused.
+    await queue(await member());
+    port.answer = async () => {
+      await db.query(`update notify.queued_notice set state = 'sent', data = '{}', amount_minor = null, currency = null, done_at = $1 where state = 'queued'`, [MORNING]);
+      return { status: 'failed', failureCode: 'UNSUBSCRIBED' };
+    };
+    expect(await outcomes(MORNING, 1)).toEqual(['sent']);
+  });
+
+  it('a move written late does not undo a later claim, and is not told as a move', async () => {
+    const p = await member();
+    await queue(p);
+    await prefs.set(p, { quietHours: { start: '22:00', end: '09:30' } }, THREE);
+    const raced = newGate({ identity: { listDevices: (id) => identity.listDevices(id), findUser: async (id) => (await db.query('update notify.queued_notice set attempts = attempts + 1'), identity.findUser(id)) } });
+    expect((await raced.release(MORNING, 1)).map((r) => r.outcome)).toEqual(['failed']);
+    expect(await rows()).toMatchObject([{ attempts: 2, release_at: later(MORNING, 5 * MIN) }]);
+  });
+
+  it('a run takes no more than its limit, oldest first, and starts no new notice after a minute', async () => {
+    for (let i = 0; i < 4; i += 1) await queue(await member(), text({ template: `t.${i}` }));
+    await db.query(`update notify.queued_notice set release_at = release_at - (4 - substr(template, 3)::int) * interval '1 minute'`);
+    expect((await gate.release(MORNING, 2)).map((r) => r.template)).toEqual(['t.0', 't.1']);
+    let clock = 0;
+    const slow = newGate({ elapsedMs: () => (clock += 40_000) });
+    expect((await slow.release(MORNING, 10)).map((r) => r.template)).toEqual(['t.2']);
+    expect(await outcomes(MORNING)).toEqual(['sent']);
+  });
+
+  it('one notice whose read fails does not stop the others', async () => {
+    const [a, b] = [await member(), await member()];
+    await queue(a);
+    await queue(b);
+    const part = newGate({ identity: { listDevices: (id) => identity.listDevices(id), findUser: (id) => (id === a ? Promise.reject(new Error('down')) : identity.findUser(id)) } });
+    expect((await part.release(MORNING, 10)).map((r) => r.outcome).sort()).toEqual(['failed', 'sent']);
+  });
+
+  it('a finished row holds no data', async () => {
+    const [a, b] = [await member(), await member()];
+    await queue(a);
+    await queue(b);
+    await prefs.set(b, { optOut: ['money'] }, THREE);
+    await outcomes(MORNING);
+    await gate.send(a, text(), newKey(), later(MORNING, MIN));
+    const all = await rows();
+    expect(all.map((r) => r.state).sort()).toEqual(['dropped', 'sent', 'sent']);
+    for (const r of all) expect(r).toMatchObject({ data: {}, amount_minor: null, currency: null, done_at: expect.any(Date) });
+    // The table holds to it as well, and takes a row that keeps to it.
+    await insertRaw({});
+    await insertRaw({ state: 'dropped', done: DAY });
+    await expect(insertRaw({ state: 'sent', done: DAY, data: '{"a":"b"}' })).rejects.toMatchObject({ code: '23514' });
+    await expect(insertRaw({ state: 'dropped', done: DAY, amount: 5n, currency: 'USD' })).rejects.toMatchObject({ code: '23514' });
+    await expect(insertRaw({ state: 'sent', done: null })).rejects.toMatchObject({ code: '23514' });
+    await expect(insertRaw({ amount: 5n })).rejects.toMatchObject({ code: '23514' });
+    await expect(insertRaw({ amount: -5n, currency: 'USD' })).rejects.toMatchObject({ code: '23514' });
+    await expect(insertRaw({ data: JSON.stringify({ a: 'x'.repeat(4096) }) })).rejects.toMatchObject({ code: '23514' });
+  });
+
+  it('the row holds no address or token, asserted over every column', async () => {
+    const p = await member({ devices: 2 });
+    const phone = await phoneOf(p);
+    await queue(p);
+    await gate.send(p, text({ channel: 'push' }), newKey(), NIGHT);
+    const check = async () => {
+      const all = await rows();
+      expect(all).toHaveLength(1);
+      expect(Object.keys(all[0]!)).toHaveLength(15);
+      const whole = JSON.stringify(all);
+      for (const s of [phone, phone.slice(1), phone.slice(-7), 'PushToken', '@', '$', '1,234.50', '1234.50']) expect(whole).not.toContain(s);
+    };
+    await check();
+    port.answer = (n) => new NotifyError('PROVIDER_UNAVAILABLE', `down for ${n.to}`);
+    await outcomes(MORNING);
+    await check();
+    port.answer = () => ({ status: 'sent' });
+    await outcomes(later(MORNING, 5 * MIN));
+    await check();
+  });
+
+  it("an erased member's notice is dropped", async () => {
+    const p = await member({ devices: 1 });
+    await queue(p);
+    await prefs.set(p, { quietHours: { start: '22:00', end: '10:00' } }, THREE);
+    await identity.setUserStatus(p, 'closed');
+    await db.query('select identity.erase_closed_party($1::uuid, $2::bytea, $3::bytea)', [p, randomBytes(32), pii.seal('', 'identity.user_account.phone')]);
+    // At its first release, not moved on by quiet hours chosen before the erasure.
+    expect(await outcomes(MORNING)).toEqual(['dropped']);
+    expect(await rows()).toMatchObject([{ state: 'dropped', data: {}, amount_minor: null }]);
+    expect(await gate.send(p, text({ channel: 'push' }), newKey(), DAY)).toEqual({ action: 'dropped' });
+    expect(port.asked).toEqual([]);
+  });
+
+  it('the gate works with the rights of the service role, which cannot delete a row', async () => {
+    const p = await member();
+    await db.asRole('club_app', async () => {
+      await gate.send(p, text(), newKey(), NIGHT);
+      expect(await outcomes(MORNING)).toEqual(['sent']);
+      await expect(db.query('delete from notify.queued_notice')).rejects.toMatchObject({ code: '42501' });
+    });
+  });
+});
