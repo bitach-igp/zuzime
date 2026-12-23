@@ -36,7 +36,10 @@ export function useHomeModel(): HomeModel {
   const session = useSession();
   const account = partyIdOf(session.accessToken());
   const seen = useSeenStore();
-  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
+  // Asked when a read answers, not on a render: a signed-out member's model is not made again (T-1954).
+  const signedIn = session.accessToken() !== undefined;
+  const current = () => (session.accessToken() !== undefined) === signedIn && partyIdOf(session.accessToken()) === account;
+  return useMemo(() => createHomeModel({ current, wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, session, account, signedIn, seen]);
 }
 
 export default function HomeScreen() {

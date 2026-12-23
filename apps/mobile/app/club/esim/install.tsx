@@ -1,6 +1,7 @@
 // M27 eSIM install: one tap (iOS 17.4+ / Android), QR for another device, manual activation code.
 // Edge: install failed → help; still provisioning → preparing.
 import { useEffect, useState } from 'react';
+import { StyleSheet } from 'react-native';
 import { Banner, Button, Card, QrCode, Screen, Skeleton, Txt } from '../../../src/components/index.ts';
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
@@ -60,7 +61,7 @@ export function EsimInstallView({ model }: { model: EsimModel }) {
             <Txt variant="caption" tone="secondary">
               {t('install.lpa.label', locale)}
             </Txt>
-            <Txt tabular selectable testID="install-lpa">
+            <Txt tabular selectable style={styles.code} testID="install-lpa">
               {i.lpa}
             </Txt>
             <Button label={t(s.copied ? 'install.lpa.copied' : 'install.lpa.copy', locale)} variant="secondary" onPress={() => void model.copyActivationCode()} testID="install-copy" />
@@ -73,3 +74,6 @@ export function EsimInstallView({ model }: { model: EsimModel }) {
     </Screen>
   );
 }
+
+/** An activation code reads left to right in every language. */
+const styles = StyleSheet.create({ code: { writingDirection: 'ltr', alignSelf: 'flex-start', maxWidth: '100%' } });

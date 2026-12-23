@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { NotificationPreferences, NotificationPreferencesPatch } from '../../src/api.ts';
 import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
@@ -49,6 +49,7 @@ async function mount(locale: Locale, initial: Partial<NotificationPreferences> =
 }
 const press = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
 const text = (id: string) => screen.getByTestId(id).textContent ?? '';
+const icon = (id: string, name: string) => screen.getByTestId(id).querySelector(`img[src*="${name}"]`);
 const SWITCHES = ['notifications-quiet', 'notifications-receive-money', 'notifications-receive-service', 'notifications-receive-marketing'];
 
 describe('NotificationsView (T-1844)', () => {
@@ -91,15 +92,21 @@ describe('NotificationsView (T-1844)', () => {
   for (const locale of ['en', 'he'] as const) {
     it(`${locale}: an unselected choice shows no chevron, and the time rows read their label and time`, async () => {
       await mount(locale);
-      const chevron = locale === 'he' ? '‹' : '›';
-      for (const id of ['same', 'en', 'he']) expect(text(`notifications-language-${id}`), id).not.toContain(chevron);
+      // The chosen row draws its check, so the icons are drawn by now; no choice has a chevron.
+      await waitFor(() => expect(icon('notifications-language-same', 'check')).not.toBeNull());
+      for (const id of ['same', 'en', 'he']) expect(icon(`notifications-language-${id}`, 'chevron'), id).toBeNull();
+      for (const id of ['en', 'he']) expect(icon(`notifications-language-${id}`, 'check'), id).toBeNull();
       for (const [id, key, time] of [['notifications-from', 'notifications.quiet.from', /11:00\sPM|23:00/], ['notifications-to', 'notifications.quiet.to', /7:00/]] as const) {
         const label = screen.getByTestId(id).getAttribute('aria-label') ?? '';
         expect(label.startsWith(`${COPY[locale][key]}. `), label).toBe(true);
         expect(label).toMatch(time);
       }
       await press('notifications-from');
-      expect(text('notifications-time-06:30')).not.toContain(chevron);
+      await waitFor(() => expect(icon('notifications-time-23:00', 'check')).not.toBeNull());
+      expect(screen.getByTestId('notifications-time-23:00').getAttribute('aria-pressed')).toBe('true');
+      expect(screen.getByTestId('notifications-time-06:30').getAttribute('aria-pressed')).toBe('false');
+      expect(icon('notifications-time-06:30', 'check')).toBeNull();
+      expect(icon('notifications-time-06:30', 'chevron')).toBeNull();
     });
   }
 
@@ -259,5 +266,12 @@ describe('the row on the Settings page (T-1844, T-1946)', () => {
     expect(screen.getByTestId('home-notifications').textContent).toContain(COPY.en['notifications.title']);
     await press('home-notifications');
     expect(router.current()).toBe('/settings/notifications');
+  });
+});
+
+describe('Notifications in the app\u2019s look (T-1954)', () => {
+  it('each part is named by a heading over its card', async () => {
+    await mount('en');
+    expect(screen.getAllByRole('heading').map((h) => h.textContent)).toEqual([COPY.en['notifications.title'], COPY.en['notifications.language.title'], COPY.en['notifications.receive.title']]);
   });
 });
