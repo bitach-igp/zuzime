@@ -27,15 +27,13 @@ export function SplitView({ model }: { model: PayModel }) {
   const router = useRouter();
   useStore(model.asks);
   useEffect(() => model.attach('split'), [model]);
-  const landed = !made && model.landed('split');
-  const unmade = made ? undefined : model.unmade('split');
+  const late = made ? [] : model.lateWords('split');
   const unanswered = !s.busy && !made && model.unanswered('split');
   const toInbox = { label: t('pay.ask.check', locale), onPress: () => router.push('/pay/inbox') };
   return (
     <Screen writing={s.busy} title={t('pay.split.title', locale)} testID="screen-pay-split" footer={made ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.split.action', locale, { n })} onPress={() => void model.createSplit()} loading={s.busy} disabled={!preview} testID="split-create" />}>
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} {...(s.error.key.startsWith('pay.ask.') ? { action: toInbox } : {})} testID="split-error" /> : null}
-      {landed ? <Banner tone="warning" body={t('pay.ask.landed.split', locale)} action={toInbox} testID="split-landed" /> : null}
-      {unmade ? <Banner tone="warning" body={t(unmade, locale)} action={toInbox} testID="split-refused" /> : null}
+      {late.map((w) => <Banner key={w.id} tone="warning" body={t(w.key, locale, w.vars)} action={toInbox} testID={w.word === 'made' ? 'split-landed' : 'split-refused'} />)}
       {unanswered ? <Banner tone={s.heldBack ? 'warning' : 'info'} body={t(model.sameAsk('split') ? 'pay.ask.unanswered' : 'pay.ask.unanswered.other', locale)} action={toInbox} testID="split-unanswered" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="split-notice" /> : null}
       <TextField label={t('pay.split.total', locale)} value={s.split.totalText} onChangeText={model.setSplitTotal} keyboardType="decimal-pad" testID="split-total" {...(totalProblem ? { error: t(totalProblem, locale) } : {})} />

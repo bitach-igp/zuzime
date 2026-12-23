@@ -2769,12 +2769,12 @@ describe('TST-PAY-004, TST-PAY-005 one key until the answer is known (T-1959)', 
     await out;
     const again = screenOn(s, asks);
     const away = again.attach(kind);
-    expect([again.landed(kind), again.unanswered(kind)]).toEqual([true, false]);
+    expect([again.lateWords(kind).length, again.unanswered(kind)]).toEqual([1, false]);
     KINDS[kind].type(again);
     await KINDS[kind].press(again);
     expect([s.keys.length, again.store.get().heldBack]).toEqual([1, true]);
     await KINDS[kind].press(again);
-    expect([s.keys.length, again.landed(kind)]).toEqual([2, false]);
+    expect([s.keys.length, again.lateWords(kind)]).toEqual([2, []]);
     away();
   });
 
@@ -2791,9 +2791,9 @@ describe('TST-PAY-004, TST-PAY-005 one key until the answer is known (T-1959)', 
     await out;
     const shows = screenOn(s, asks);
     const away = shows.attach(kind);
-    expect(shows.landed(kind)).toBe(true);
+    expect(shows.lateWords(kind)).toHaveLength(1);
     away();
-    expect(screenOn(s, asks).landed(kind)).toBe(false);
+    expect(screenOn(s, asks).lateWords(kind)).toEqual([]);
   });
 
   it.each(['request', 'split'] as const)('with 20 of a %s unanswered a 21st makes no call and says so', async (kind) => {

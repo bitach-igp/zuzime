@@ -256,26 +256,288 @@ describe('T-1967 a request or a split refused after its screen was left', () => 
     unread.attach(kind)();
     const next = t.make();
     const away = next.attach(kind);
-    expect([next.unmade(kind), next.landed(kind)]).toEqual([`pay.ask.refused.${kind}`, false]);
+    expect(next.lateWords(kind).map((w) => w.key)).toEqual([`pay.ask.refused.${kind}`]);
     away();
-    expect(t.make().unmade(kind)).toBeUndefined();
+    expect(t.make().lateWords(kind)).toEqual([]);
   });
 
   it.each(['request', 'split'] as const)('a %s that went through: a screen that never showed the word leaves it owed', async (kind) => {
     const t = await left(kind, (c) => c.ok());
     t.make().attach(kind)();
-    expect([t.make().landed(kind), t.make().unmade(kind)]).toEqual([true, undefined]);
+    expect(t.make().lateWords(kind).map((w) => w.key)).toEqual([`pay.ask.landed.${kind}`]);
   });
 
   it.each(['request', 'split'] as const)('a %s refused with an earlier try unanswered says nothing', async (kind) => {
     const t = await left(kind, (c) => c.fail(new TypeError('x')));
     await left(kind, (c) => c.fail(refusal('LIMIT_EXCEEDED', 422)), t);
-    expect([t.make().unmade(kind), t.make().unanswered(kind)]).toEqual([undefined, true]);
+    expect([t.make().lateWords(kind), t.make().unanswered(kind)]).toEqual([[], true]);
   });
 
   it('a conflict after leaving is told as a conflict, not as nothing made', async () => {
     const t = await left('request', (c) => c.fail(refusal('IDEMPOTENCY_CONFLICT', 409)));
-    expect([t.make().unmade('request'), t.make().landed('request')]).toEqual(['pay.ask.conflict', false]);
+    expect(t.make().lateWords('request').map((w) => w.key)).toEqual(['pay.ask.late.conflict.request']);
+  });
+});
+
+/** What a screen of this kind is owed, as it would show it. */
+const said = (m: ReturnType<typeof setup>['m'], kind: 'request' | 'split') => m.lateWords(kind).map((w) => `${w.key} ${w.vars.amount}`);
+
+describe('T-1967 review', () => {
+  async function leftRequest(t: ReturnType<typeof setup>, to: string, amount: string, answer: (c: Call) => Promise<void>) {
+    const m = t.make();
+    const leave = m.attach('request');
+    m.setRecipient(to);
+    m.setAmount(amount);
+    void m.request();
+    // Another one unanswered: the first press only shows that line.
+    if (!t.s.calls.some((c) => c.name === 'request')) void m.request();
+    leave();
+    await answer(t.s.take('request'));
+  }
+
+  it('a refusal told as nothing made holds no press', async () => {
+    const t = setup();
+    await leftRequest(t, BOB, '50', (c) => c.fail(refusal('LIMIT_EXCEEDED', 422)));
+    const m = t.make();
+    m.attach('request');
+    expect(said(m, 'request')).toEqual(['pay.ask.refused.request ₪50.00']);
+    void m.request();
+    expect([t.s.calls.filter((c) => c.name === 'request').length, m.store.get().heldBack]).toEqual([1, false]);
+  });
+
+  it.each([
+    ['made', (c: Call) => c.ok(), 'pay.ask.landed.request'],
+    ['conflict', (c: Call) => c.fail(refusal('IDEMPOTENCY_CONFLICT', 409)), 'pay.ask.late.conflict.request'],
+  ] as const)('a word of one %s still holds a press', async (_n, answer, key) => {
+    const t = setup();
+    await leftRequest(t, BOB, '50', answer);
+    const m = t.make();
+    m.attach('request');
+    expect(said(m, 'request')).toEqual([`${key} ₪50.00`]);
+    void m.request();
+    expect([t.s.calls.filter((c) => c.name === 'request').length, m.store.get().heldBack]).toEqual([0, true]);
+  });
+
+  it('two answered off the screen are each named, whatever became of them, and each is told once', async () => {
+    const t = setup();
+    await leftRequest(t, BOB, '50', (c) => c.ok());
+    await leftRequest(t, CAL, '7', (c) => c.fail(refusal('LIMIT_EXCEEDED', 422)));
+    await leftRequest(t, CAL, '8', (c) => c.ok());
+    const m = t.make();
+    const away = m.attach('request');
+    expect(said(m, 'request').sort()).toEqual(['pay.ask.landed.request ₪50.00', 'pay.ask.landed.request ₪8.00', 'pay.ask.refused.request ₪7.00']);
+    away();
+    expect(said(t.make(), 'request')).toEqual([]);
+  });
+
+  it.each(['ok', 'fail'] as const)('Continue on the same number while its invitation is out keeps the outcome (%s)', async (how) => {
+    for (const lookupFirst of [true, false]) {
+      const s = server();
+      let finish!: () => void;
+      let refuse!: (e: unknown) => void;
+      const t = setup({ inviteRecipient: () => new Promise<void>((r, j) => ((finish = r), (refuse = j))) }, s);
+      t.m.setRecipient('+972500000009');
+      const looking = t.m.goAmount();
+      await s.take('resolve').fail(refusal('NOT_FOUND', 404));
+      await looking;
+      const inviting = t.m.inviteRecipient();
+      const again = t.m.goAmount();
+      const lookup = s.take('resolve');
+      const invite = async () => {
+        if (how === 'ok') finish();
+        else refuse(refusal('RATE_LIMITED', 429));
+        await inviting;
+      };
+      if (lookupFirst) {
+        await lookup.fail(refusal('NOT_FOUND', 404));
+        await again;
+        await invite();
+        expect(t.m.store.get()).toMatchObject(how === 'ok' ? { busy: false, canInvite: false, error: undefined, notice: { key: 'pay.invite.sent' } } : { busy: false, error: { key: 'pay.invite.tooMany' } });
+      } else {
+        await invite();
+        await lookup.fail(refusal('NOT_FOUND', 404));
+        await again;
+        expect(t.m.store.get()).toMatchObject({ busy: false, canInvite: how !== 'ok' });
+      }
+    }
+  });
+
+  it('an invitation on one number is offered again by a later Continue', async () => {
+    const s = server();
+    const t = setup({ inviteRecipient: () => Promise.resolve() }, s);
+    t.m.setRecipient('+972500000009');
+    for (const round of [1, 2]) {
+      const looking = t.m.goAmount();
+      await s.take('resolve').fail(refusal('NOT_FOUND', 404));
+      await looking;
+      expect(t.m.store.get().canInvite, String(round)).toBe(true);
+      await t.m.inviteRecipient();
+    }
+  });
+
+  const USD_ONLY = { items: [{ id: 'u', currency: 'USD', settled: { minor: '90000', currency: 'USD' }, holds: { minor: '0', currency: 'USD' }, available: { minor: '90000', currency: 'USD' } }] };
+
+  it('a preview refused while the send is out says nothing when the send goes through', async () => {
+    const t = sending();
+    void t.m.previewSend();
+    const stale = t.s.take('preview');
+    void t.m.send();
+    await stale.fail(refusal('LIMIT_EXCEEDED', 422));
+    expect(t.m.store.get()).toMatchObject({ error: undefined, busy: true });
+    await t.answer('sent');
+    expect(t.m.store.get().error).toBeUndefined();
+  });
+
+  /** A model whose purse the balances read still picks. */
+  const unpinned = () => {
+    const s = server();
+    (s.pay as { send: unknown }).send = () => Promise.resolve({ id: 't1', state: 'settled', amount: { minor: '5000', currency: 'ILS' } });
+    return { s, m: createPayModel({ pay: s.pay, router: memoryRouter('/pay'), newKey: () => 'k', now: () => new Date(0), me: ME }, { recipient: BOB, amountText: '50' }) };
+  };
+
+  it('a sent sheet takes no preview error, and no purse move asks it again', async () => {
+    const { s, m } = unpinned();
+    void m.previewSend();
+    await s.take('preview').ok();
+    const sent = m.send();
+    await settled();
+    await s.take('accounts').ok(USD_ONLY);
+    await s.take('requests').ok();
+    await sent;
+    expect(m.store.get().result).toBeDefined();
+    expect(s.calls.filter((c) => c.name === 'preview')).toEqual([]);
+    void m.previewSend();
+    await s.take('preview').fail(refusal('LIMIT_EXCEEDED', 422));
+    expect(m.store.get().error).toBeUndefined();
+  });
+
+  it('a closed sheet’s preview is not asked again when the purse moves', async () => {
+    const { s, m } = unpinned();
+    void m.previewSend();
+    await s.take('preview').ok();
+    m.closeConfirm();
+    const loading = m.load();
+    await s.take('accounts').ok(USD_ONLY);
+    await s.take('requests').ok();
+    await loading;
+    expect(m.store.get().currency).toBe('USD');
+    expect(s.calls.filter((c) => c.name === 'preview')).toEqual([]);
+  });
+
+  it('a failed read of the balances for another member says nothing', async () => {
+    const t = setup();
+    const loading = t.m.load();
+    const before = t.m.store.get().mode;
+    t.as(CAL);
+    await t.s.take('accounts').fail(new Error('x'));
+    await t.s.take('requests').ok();
+    await loading;
+    expect([t.m.store.get().mode, t.m.store.get().error]).toEqual([before, undefined]);
+  });
+
+  const sending = () => {
+    const s = server();
+    const sends: { ok: (t: unknown) => void; fail: (e: unknown) => void }[] = [];
+    (s.pay as { send: unknown }).send = () => new Promise((ok, fail) => sends.push({ ok, fail }));
+    const t = setup({}, s);
+    const answer = async (how: 'sent' | 'held' | 'refused') => {
+      if (how === 'refused') sends[0]!.fail(refusal('LIMIT_EXCEEDED', 422));
+      else sends[0]!.ok({ id: 't1', state: how === 'held' ? 'pending_hold' : 'settled', amount: { minor: '5000', currency: 'ILS' } });
+      await settled();
+    };
+    return { ...t, answer };
+  };
+
+  it('a preview refused after the send has settled says nothing on the sent sheet', async () => {
+    const t = sending();
+    void t.m.previewSend();
+    const stale = t.s.take('preview');
+    void t.m.send();
+    await t.answer('sent');
+    await stale.fail(refusal('LIMIT_EXCEEDED', 422));
+    expect(t.m.store.get()).toMatchObject({ error: undefined, previewing: false, result: { id: 't1' } });
+    expect(t.s.calls.filter((c) => c.name === 'preview')).toEqual([]);
+  });
+
+  it.each(['held', 'refused'] as const)('a preview retired by a send that ends %s is asked again, and a refusal of it adds no words', async (how) => {
+    const t = sending();
+    void t.m.previewSend();
+    const stale = t.s.take('preview');
+    void t.m.send();
+    await t.answer(how);
+    await stale.ok();
+    expect(t.m.store.get().preview).toBeUndefined();
+    const error = t.m.store.get().error;
+    const again = t.s.take('preview');
+    await again.fail(refusal('FEATURE_OFF', 404));
+    expect([t.m.store.get().error, t.m.store.get().previewing]).toEqual([error, false]);
+  });
+
+  it('a name refused after the send has settled says nothing on the sent sheet', async () => {
+    for (const how of ['cannot', 'gone'] as const) {
+      const t = sending();
+      void t.m.resolveRecipient();
+      const late = t.s.take('resolve');
+      void t.m.send();
+      await t.answer('sent');
+      if (how === 'gone') await late.fail(refusal('NOT_FOUND', 404));
+      else await late.ok({ partyId: BOB, displayName: 'Bob', canReceive: false });
+      expect(t.m.store.get().error, how).toBeUndefined();
+    }
+  });
+
+  it('a preview refused before the balances move the purse is asked again, without its error', async () => {
+    const s = server();
+    const m = createPayModel({ pay: s.pay, router: memoryRouter('/pay'), newKey: () => 'k', now: () => new Date(0), me: ME }, { recipient: BOB, amountText: '50' });
+    const loading = m.load();
+    void m.previewSend();
+    await s.take('preview').fail(refusal('LIMIT_EXCEEDED', 422));
+    expect(m.store.get().error).toBeDefined();
+    await s.take('accounts').ok({ items: [{ id: 'u', currency: 'USD', settled: { minor: '90000', currency: 'USD' }, holds: { minor: '0', currency: 'USD' }, available: { minor: '90000', currency: 'USD' } }] });
+    await s.take('requests').ok();
+    await loading;
+    expect(m.store.get().error).toBeUndefined();
+    await s.take('preview').ok();
+    expect(m.store.get().preview?.amount.currency).toBe('USD');
+  });
+
+  it('balances, requests, the invite check and the invitation are dropped for another member', async () => {
+    const t = setup();
+    const loading = t.m.load();
+    t.as(CAL);
+    await t.s.take('accounts').ok({ items: [{ id: 'theirs', currency: 'ILS', settled: { minor: '1', currency: 'ILS' }, holds: { minor: '0', currency: 'ILS' }, available: { minor: '1', currency: 'ILS' } }] });
+    await t.s.take('requests').ok({ items: [{ id: 'r', status: 'open' }] });
+    await loading;
+    expect([t.m.store.get().accounts, t.m.store.get().requests]).toEqual([[], []]);
+    t.as(ME);
+    const asking = t.m.request();
+    await t.s.take('request').ok();
+    t.as(CAL);
+    await t.s.take('requests').ok({ items: [{ id: 'r', status: 'open' }] });
+    await asking;
+    expect(t.m.store.get().requests).toEqual([]);
+
+    let available!: (v: boolean) => void;
+    let finish!: () => void;
+    const s = server();
+    const u = setup({ inviteRecipient: () => new Promise<void>((r) => (finish = r)), inviteAvailable: () => new Promise<boolean>((r) => (available = r)) }, s);
+    u.m.setRecipient('+972500000009');
+    const looking = u.m.goAmount();
+    await s.take('resolve').fail(refusal('NOT_FOUND', 404));
+    u.as(CAL);
+    available(true);
+    await looking;
+    expect([u.m.store.get().canInvite, u.m.store.get().error]).toEqual([false, undefined]);
+    u.as(ME);
+    const second = u.m.goAmount();
+    await s.take('resolve').fail(refusal('NOT_FOUND', 404));
+    available(true);
+    await second;
+    const inviting = u.m.inviteRecipient();
+    u.as(CAL);
+    finish();
+    await inviting;
+    expect(u.m.store.get()).toMatchObject({ busy: false, notice: undefined });
   });
 });
 
@@ -336,5 +598,106 @@ describe('T-1967 any order of edits and late answers', () => {
       }
     }
     expect(Math.min(counts.names, counts.previews)).toBeGreaterThan(100);
+  }, 20_000);
+});
+
+describe('T-1967 any order of two requests with different details', () => {
+  it('each answer off the screen is named and told once, and a refusal holds no press', async () => {
+    const DETAILS = [
+      [BOB, '50'],
+      [CAL, '7'],
+    ] as const;
+    const counts = { made: 0, refused: 0, free: 0 };
+    for (let seed = 1; seed <= 300; seed += 1) {
+      const random = seeded(seed);
+      const pick = <T>(list: readonly T[]) => list[Math.floor(random() * list.length)]!;
+      const t = setup();
+      type Screen = { id: number; m: ReturnType<typeof setup>['m']; leave: () => void };
+      let screens = 0;
+      let current: Screen | undefined;
+      const from = new Map<number, { screen: number; amount: string }>();
+      /** What was answered where no screen showed it, by the words it must be told in, and the screen that told it. */
+      const owedNow: { words: string; by?: number }[] = [];
+      const trail: string[] = [];
+      const why = () => `seed ${seed}: ${trail.join(', ')}`;
+      const render = () => {
+        if (!current || current.m.store.get().sent) return;
+        const shown = said(current.m, 'request');
+        // Every word shown is one that is owed or that this screen already showed.
+        const left = owedNow.filter((o) => o.by === undefined || o.by === current!.id);
+        for (const words of shown) {
+          const i = left.findIndex((o) => o.words === words);
+          expect(i, `${why()} shows ${words}`).toBeGreaterThanOrEqual(0);
+          left.splice(i, 1)[0]!.by = current.id;
+        }
+      };
+      const open = () => {
+        const m = t.make();
+        current = { id: ++screens, m, leave: m.attach('request') };
+        render();
+      };
+      open();
+      for (let step = 0; step < 40; step += 1) {
+        const action = pick(['press', 'press', 'answer', 'answer', 'fill', 'leave', 'return'] as const);
+        trail.push(action);
+        if (action === 'return' && !current) open();
+        if (action === 'leave' && current) {
+          current.leave();
+          current = undefined;
+        }
+        if (action === 'fill' && current && !current.m.store.get().busy) {
+          const [to, amount] = pick(DETAILS);
+          current.m.setRecipient(to);
+          current.m.setAmount(amount);
+          render();
+        }
+        if (action === 'press' && current && !current.m.store.get().busy && !current.m.store.get().sent) {
+          const { m, id } = current;
+          const amount = `₪${m.store.get().amountText}.00`;
+          // Nothing of any request is unanswered or owed as made: nothing may hold this press.
+          const free = !t.asks.open(ME, 'request') && !t.asks.words(ME, 'request').some((w) => w.word !== 'unmade');
+          const before = t.s.calls.length;
+          void m.request();
+          await settled();
+          const call = t.s.calls.length > before ? t.s.calls.at(-1) : undefined;
+          if (call?.name === 'request') from.set(call.n, { screen: id, amount });
+          if (free && m.store.get().amountText) {
+            expect(call?.name, why()).toBe('request');
+            counts.free += 1;
+          }
+          render();
+        }
+        if (action === 'answer') {
+          const waiting = t.s.calls.filter((c) => c.name === 'request');
+          if (!waiting.length) continue;
+          const call = pick(waiting);
+          t.s.calls.splice(t.s.calls.indexOf(call), 1);
+          const how = pick(['ok', 'refused', 'lost'] as const);
+          const sent = from.get(call.n)!;
+          const keys = () => t.asks.store.get().items.map((x) => x.key);
+          const before = keys();
+          if (how === 'ok') await call.ok();
+          else await call.fail(how === 'lost' ? new TypeError('x') : refusal('LIMIT_EXCEEDED', 422));
+          // An answered press reads the list again.
+          for (const c of t.s.calls.filter((c) => c.name === 'requests')) await c.ok();
+          t.s.calls.splice(0, t.s.calls.length, ...t.s.calls.filter((c) => c.name !== 'requests'));
+          const ended = before.length > keys().length;
+          if (ended && current?.id !== sent.screen) {
+            owedNow.push({ words: `pay.ask.${how === 'ok' ? 'landed' : 'refused'}.request ${sent.amount}` });
+            counts[how === 'ok' ? 'made' : 'refused'] += 1;
+          }
+          render();
+        }
+      }
+      current?.leave();
+      current = undefined;
+      open();
+      render();
+      current!.leave();
+      // A screen that shows its own confirmation shows no word; this last one has none.
+      expect(owedNow.filter((o) => o.by === undefined), why()).toEqual([]);
+      expect(t.asks.words(ME, 'request'), why()).toEqual([]);
+    }
+    expect(Math.min(counts.made, counts.refused, counts.free)).toBeGreaterThan(50);
   }, 20_000);
 });

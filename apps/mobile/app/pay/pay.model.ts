@@ -19,7 +19,7 @@ import { href, type Router } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { toE164 } from '../../src/phone.ts';
 import type { SpentFlows } from '../../src/spent-flows.ts';
-import { createAskGate, madeNothing, unansweredAsks, type Ask, type UnansweredAsks, type Ending } from '../../src/unanswered-asks.ts';
+import { createAskGate, NOTHING_MADE, madeNothing, unansweredAsks, type Ask, type UnansweredAsks, type Ending } from '../../src/unanswered-asks.ts';
 
 type AskKind = 'request' | 'split';
 
@@ -393,6 +393,14 @@ export const formatMoney = (m: Money | MoneyWire, locale: Locale): string => for
 
 // ---- the model --------------------------------------------------------------------------------
 
+/** One request or split answered off the screen: what became of it, in words that name it by its amount. */
+export interface LateAsk {
+  id: string;
+  word: 'made' | 'conflict' | typeof NOTHING_MADE;
+  key: CopyKey;
+  vars: { amount: string };
+}
+
 export interface PayModel {
   store: Store<PayState>;
   load(): Promise<void>;
@@ -449,10 +457,8 @@ export interface PayModel {
   unanswered(kind: AskKind): boolean;
   /** T-1959: what is filled in now is one of them, so a press finishes it. */
   sameAsk(kind: AskKind): boolean;
-  /** T-1959: one went through after its screen was left, and nobody has seen that. A screen that asks this shows it. */
-  landed(kind: AskKind): boolean;
-  /** T-1967: the words for one that was refused after its screen was left, not yet seen. A screen that asks this shows them. */
-  unmade(kind: AskKind): CopyKey | undefined;
+  /** T-1959, T-1967: what was answered after its screen was left and nobody has seen. A screen that asks this shows each. */
+  lateWords(kind: AskKind): LateAsk[];
   /** T-1959: a screen of this kind shows the model; call the answer when it is left. */
   attach(kind: AskKind): () => void;
   /** M16. */
@@ -520,14 +526,9 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   let gone = false;
   /** T-1967: the keys whose words this screen has shown. */
   const shownWords = new Set<string>();
-  const owed = (kind: AskKind, word: 'made' | 'unmade' | 'conflict'): boolean => {
-    const found = asks.words(deps.me, kind).filter((w) => w.word === word);
-    found.forEach((w) => shownWords.add(w.key));
-    return found.length > 0;
-  };
   const late = {
     gone: () => gone,
-    word: (ending: Ending<unknown>) => ('answer' in ending ? 'made' : errorIs(ending.error, { code: 'IDEMPOTENCY_CONFLICT' }) ? 'conflict' : 'unmade'),
+    word: (ending: Ending<unknown>) => ('answer' in ending ? 'made' : errorIs(ending.error, { code: 'IDEMPOTENCY_CONFLICT' }) ? 'conflict' : NOTHING_MADE),
   };
 
   // T-1967: what was read about a recipient or a preview belongs to the question it was asked for, and to the newest asking of it.
@@ -545,6 +546,11 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     if (s.recipientName !== undefined && s.recipient.trim() !== namedFor) store.patch({ recipientName: undefined });
     if (store.get().preview !== undefined && previewQuestion(s) !== previewFor) store.patch({ preview: undefined });
   });
+  /** The open sheet has asked for a preview, and the words of a refusal of it, to take back if it is asked again. */
+  let previewAsked = false;
+  let previewError: Problem | undefined;
+  /** The number an invitation was last sent to, for a lookup of it that answers later. */
+  let invited: string | undefined;
   // The newest read of each list is the one kept.
   let accountsRead = 0;
   let requestsRead = 0;
@@ -714,7 +720,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   const refreshRequests = async () => {
     const mine = ++requestsRead;
     const { items } = await deps.pay.listRequests();
-    if (mine === requestsRead) store.patch({ requests: [...items] });
+    if (mine === requestsRead && stillMe()) store.patch({ requests: [...items] });
   };
 
   /** An open request the member asked for: the only kind they can cancel. */
@@ -740,6 +746,34 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     }
   };
 
+  /** `quiet`: a refusal adds no words, as beside the words of a send. */
+  const askPreview = async (quiet = false): Promise<void> => {
+    const s = store.get();
+    const parsed = parseAmount(s.amountText, s.currency);
+    const asked = previewQuestion(s);
+    if (!isMemberId(s.recipient.trim()) || 'problem' in parsed || asked === undefined) return;
+    const n = ++previewAsk;
+    previewAsked = true;
+    const mine = () => stillMe() && store.get().flow === s.flow && previewQuestion(store.get()) === asked;
+    store.patch({ previewing: true });
+    try {
+      const preview = await deps.pay.preview({ toPartyId: s.recipient.trim(), amount: toWire(parsed.amount) });
+      // Only the newest asking ends the wait.
+      if (n !== previewAsk) return;
+      if (!mine()) return store.patch({ previewing: false });
+      previewFor = asked;
+      store.patch({ previewing: false, preview });
+    } catch (e) {
+      if (n !== previewAsk) return;
+      if (!mine()) return store.patch({ previewing: false });
+      if (quiet || store.get().result !== undefined) return store.patch({ previewing: false });
+      // The send would meet the same refusal: say it now rather than after the passkey.
+      const p = problemFor(e, locale);
+      previewError = p === 'stepUp' ? undefined : p;
+      store.patch({ previewing: false, preview: undefined, ...(previewError ? { error: previewError } : {}) });
+    }
+  };
+
   const model: PayModel = {
     store,
     async loadOffers() {
@@ -754,16 +788,16 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const mineRequests = ++requestsRead;
       try {
         const [accounts, requests] = await Promise.all([deps.pay.listAccounts(), deps.pay.listRequests()]);
-        if (mine !== accountsRead) return;
+        if (mine !== accountsRead || !stillMe()) return;
         const s = store.get();
         const typed = parseAmount(s.amountText, s.currency);
         const currency = pinned ? s.currency : defaultPurse(accounts.items, s.currency, 'amount' in typed ? typed.amount.minor : 1n);
         // A preview asked for the other purse is asked again for this one.
-        const again = currency !== s.currency && (s.previewing || s.preview !== undefined);
-        store.patch({ mode: 'ready', accounts: [...accounts.items], ...(mineRequests === requestsRead ? { requests: [...requests.items] } : {}), currency });
+        const again = currency !== s.currency && previewAsked && s.result === undefined;
+        store.patch({ mode: 'ready', accounts: [...accounts.items], ...(mineRequests === requestsRead ? { requests: [...requests.items] } : {}), currency, ...(again && previewError !== undefined && s.error === previewError ? { error: undefined } : {}) });
         if (again) void model.previewSend();
       } catch (e) {
-        if (mine !== accountsRead) return;
+        if (mine !== accountsRead || !stillMe()) return;
         store.patch({ mode: 'error', error: problemFor(e, locale) === 'stepUp' ? { key: 'common.error.generic' } : (problemFor(e, locale) as Problem) });
       }
     },
@@ -926,6 +960,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       // The scanner or the picker has not answered: its choice comes first, so Continue waits.
       if (opened) return;
       clear();
+      invited = undefined;
       const mine = ++lookup;
       const typed = store.get().recipient.trim();
       if (isPhone(typed)) {
@@ -938,8 +973,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
           if (mine !== lookup || !stillMe()) return;
           if (errorIs(e, { code: 'NOT_FOUND' })) {
             const canInvite = deps.inviteRecipient !== undefined && (deps.inviteAvailable ? await deps.inviteAvailable().catch(() => false) : true);
-            if (mine !== lookup) return;
-            return store.patch({ error: { key: 'pay.recipient.notMember' }, canInvite });
+            if (mine !== lookup || !stillMe()) return;
+            return store.patch({ error: { key: 'pay.recipient.notMember' }, canInvite: canInvite && invited !== typed.replace(/[\s()-]/g, '') });
           }
           return store.patch({ error: errorIs(e, { code: 'RATE_LIMITED' }) ? { key: 'pay.recipient.tooMany' } : { key: 'common.error.generic' } });
         }
@@ -953,14 +988,16 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const phone = s.recipient.trim().replace(/[\s()-]/g, '');
       if (!s.canInvite || !deps.inviteRecipient || !isPhone(phone)) return;
       store.patch({ busy: true, error: undefined, notice: undefined });
-      const mine = lookup;
+      // The number is what was invited: a Continue on it meanwhile changes nothing of the answer.
+      const still = () => stillMe() && store.get().recipient.trim().replace(/[\s()-]/g, '') === phone;
       try {
         await deps.inviteRecipient({ phone });
         // The number on the screen is another by now: nothing is said of the old one beside it.
-        if (mine !== lookup) return store.patch({ busy: false });
-        store.patch({ busy: false, canInvite: false, notice: { key: 'pay.invite.sent' } });
+        if (!still()) return store.patch({ busy: false });
+        invited = phone;
+        store.patch({ busy: false, canInvite: false, error: undefined, notice: { key: 'pay.invite.sent' } });
       } catch (e) {
-        if (mine !== lookup) return store.patch({ busy: false });
+        if (!still()) return store.patch({ busy: false });
         if (errorIs(e, { code: 'RATE_LIMITED' })) return store.patch({ busy: false, error: { key: 'pay.invite.tooMany' } });
         const off = errorIs(e, { code: 'FEATURE_OFF' });
         store.patch({ busy: false, ...(off ? { canInvite: false } : {}), error: { key: off || errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' } });
@@ -976,11 +1013,12 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         const r = await deps.pay.resolveRecipient({ memberId: id });
         if (!mine()) return;
         namedFor = id;
-        store.patch({ recipientName: r.displayName, ...(r.canReceive ? {} : { error: { key: 'pay.confirm.unverified' } }) });
+        // A sheet with its answer takes the name, and no words against the send it made.
+        store.patch({ recipientName: r.displayName, ...(r.canReceive || store.get().result ? {} : { error: { key: 'pay.confirm.unverified' } }) });
       } catch (e) {
         if (!mine()) return;
         // The sheet still names nobody by id: "a Zuz member", and the send meets the same refusal.
-        store.patch({ recipientName: undefined, ...(errorIs(e, { code: 'NOT_FOUND' }) ? { error: { key: 'pay.confirm.recipientGone' } } : {}) });
+        store.patch({ recipientName: undefined, ...(errorIs(e, { code: 'NOT_FOUND' }) && !store.get().result ? { error: { key: 'pay.confirm.recipientGone' } } : {}) });
       }
     },
     goConfirm() {
@@ -998,31 +1036,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       // What the sheet asked about is of no use to it once it is closed.
       nameAsk++;
       previewAsk++;
+      previewAsked = false;
       store.patch({ confirmKey: undefined, needsStepUp: false, error: undefined, preview: undefined, previewing: false });
     },
-    async previewSend() {
-      const s = store.get();
-      const parsed = parseAmount(s.amountText, s.currency);
-      const asked = previewQuestion(s);
-      if (!isMemberId(s.recipient.trim()) || 'problem' in parsed || asked === undefined) return;
-      const n = ++previewAsk;
-      const mine = () => stillMe() && store.get().flow === s.flow && previewQuestion(store.get()) === asked;
-      store.patch({ previewing: true });
-      try {
-        const preview = await deps.pay.preview({ toPartyId: s.recipient.trim(), amount: toWire(parsed.amount) });
-        // Only the newest asking ends the wait.
-        if (n !== previewAsk) return;
-        if (!mine()) return store.patch({ previewing: false });
-        previewFor = asked;
-        store.patch({ previewing: false, preview });
-      } catch (e) {
-        if (n !== previewAsk) return;
-        if (!mine()) return store.patch({ previewing: false });
-        // The send would meet the same refusal: say it now rather than after the passkey.
-        const p = problemFor(e, locale);
-        store.patch({ previewing: false, preview: undefined, ...(p === 'stepUp' ? {} : { error: p }) });
-      }
-    },
+    previewSend: () => askPreview(),
     async send() {
       const s = store.get();
       // One send at a time: a second tap while the first is in flight does nothing, so a 409 or a double tap never mints or reuses a key twice.
@@ -1049,12 +1066,20 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const withContext = wizard || (c.enabled && c.category !== undefined);
       if (!wizard && c.enabled && c.category === undefined && (text !== '' || c.required)) return store.set((cur) => ({ ...cur, context: { ...cur.context, problem: 'category' } }));
       store.patch({ busy: true, error: undefined, notice: undefined });
+      // A preview still out is of the sheet before this press. It is asked again if the send leaves a sheet that shows one.
+      const retired = store.get().previewing;
+      if (retired) {
+        previewAsk++;
+        store.patch({ previewing: false });
+      }
+      const askAgain = () => void (retired && askPreview(true));
       const flow = leaving();
       try {
         const t = await deps.pay.send({ toPartyId: s.recipient.trim(), amount: toWire(amount), ...(s.note ? { note: s.note } : {}), ...(wizard ? { recipientContext: { recipientName: w.name.trim(), category: c.category!, israelConnection: text, qualificationBasis: w.basis!, organizationId: w.organizationId! } } : withContext ? { recipientContext: { category: c.category!, ...(text ? { israelConnection: text } : {}) } } : {}) }, key);
         // T-1283: a 201 can answer a failed transfer (a retry under the kept key after a timeout): never "sent". The key is spent either way.
         if (t.state === 'failed') {
           release(flow);
+          askAgain();
           return store.patch({ busy: false, result: undefined, needsStepUp: false, confirmKey: undefined, error: { key: t.failureCode === 'RESTART_REQUIRED' ? 'pay.send.restart' : 'pay.send.failed' } });
         }
         answered(flow);
@@ -1062,8 +1087,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         const notice: Problem = received ? { key: 'pay.confirm.sentConverted', vars: { amount: formatMoney(t.amount, locale), received: formatMoney(received, locale) } } : { key: 'pay.confirm.sent' };
         handoff.clear();
         store.patch({ busy: false, result: t, needsStepUp: false, confirmKey: undefined, ...(t.state === 'pending_hold' ? {} : { notice }) });
+        if (t.state === 'pending_hold') askAgain();
         await this.load().catch(() => undefined);
       } catch (e) {
+        askAgain();
         if (failed(flow, e) && noStepUp(e)) return store.patch({ busy: false, error: { key: 'pay.send.notSent' } });
         // A refusal about the context names its field (never the text): this is the member's to fill, not a generic failure.
         const field = errorIs(e, { code: 'VALIDATION_FAILED' }) ? problemOf(e)?.['field'] : undefined;
@@ -1102,8 +1129,15 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const ask = askOf[kind](store.get());
       return ask !== undefined && asks.keyOf(ask) !== undefined;
     },
-    landed: (kind) => owed(kind, 'made'),
-    unmade: (kind) => (owed(kind, 'unmade') ? `pay.ask.refused.${kind}` : owed(kind, 'conflict') ? 'pay.ask.conflict' : undefined),
+    lateWords: (kind) =>
+      asks.words(deps.me, kind).map((w) => {
+        shownWords.add(w.key);
+        const word = w.word as LateAsk['word'];
+        // A request's words hold its recipient before the amount (`askOf`).
+        const [minor, currency] = w.intent.slice(kind === 'request' ? 1 : 0) as [string, string];
+        const key: CopyKey = word === 'made' ? `pay.ask.landed.${kind}` : word === 'conflict' ? `pay.ask.late.conflict.${kind}` : `pay.ask.refused.${kind}`;
+        return { id: w.key, word, key, vars: { amount: formatMoney({ minor, currency } as MoneyWire, locale) } };
+      }),
     attach(_kind) {
       gone = false;
       return () => {

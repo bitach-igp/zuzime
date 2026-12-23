@@ -55,7 +55,7 @@ describe.each(['request', 'split'] as const)('T-1967 a %s answered after the scr
     cleanup();
     await act(async () => fail(refused()));
     mount(kind, locale, asks, lost);
-    expect(said(`${kind}-refused`)).toContain(COPY[locale][`pay.ask.refused.${kind}`]);
+    expect(said(`${kind}-refused`)).toContain(COPY[locale][`pay.ask.refused.${kind}`].split('{amount}')[1]);
     expect(said(`${kind}-landed`)).toBe('');
     mount(kind, locale, asks, lost);
     expect(said(`${kind}-refused`)).toBe('');
@@ -75,6 +75,6 @@ describe.each(['request', 'split'] as const)('T-1967 a %s answered after the scr
     expect(screen.getByTestId('flow-done')).toBeTruthy();
     await act(async () => finish({ id: 'r-1', status: 'open', requests: [] } as never));
     mount(kind, 'en', asks, lost);
-    expect(said(`${kind}-landed`)).toContain(COPY.en[`pay.ask.landed.${kind}`]);
+    expect(said(`${kind}-landed`)).toContain(COPY.en[`pay.ask.landed.${kind}`].split('{amount}')[1]);
   });
 });
