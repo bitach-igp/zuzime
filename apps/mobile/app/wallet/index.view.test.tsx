@@ -202,3 +202,24 @@ describe.each(['en', 'he'] as const)('the wallet with nothing to list (%s)', (lo
     none();
   });
 });
+
+describe.each(['en', 'he'] as const)('the wallet\'s filters (T-1953, TST-UX-001) (%s)', (locale) => {
+  it('are chips in one row that scrolls sideways, each at least 44 points, the chosen one spoken and checked', async () => {
+    await mount(locale);
+    const row = screen.getByTestId('wallet-filters');
+    const style = getComputedStyle(row);
+    expect([style.overflowX, style.overflowY]).toEqual(['auto', 'hidden']);
+    const chips = FILTERS.map((f) => screen.getByTestId(`wallet-filter-${f}`));
+    const track = chips[0]!.parentElement!;
+    expect(row.contains(track)).toBe(true);
+    expect(getComputedStyle(track).flexDirection).toBe('row');
+    expect(chips.every((c) => c.parentElement === track)).toBe(true);
+    for (const [i, chip] of chips.entries()) {
+      expect(parseFloat(getComputedStyle(chip).minHeight)).toBeGreaterThanOrEqual(44);
+      expect(chip.getAttribute('role')).toBe('button');
+      expect(chip.getAttribute('aria-label')).toBe(COPY[locale][`wallet.filter.${FILTERS[i]!}`]);
+    }
+    await press('wallet-filter-fx');
+    expect(chips.map((c) => c.querySelectorAll('img').length)).toEqual(FILTERS.map((f) => (f === 'fx' ? 1 : 0)));
+  });
+});
