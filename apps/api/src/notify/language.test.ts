@@ -1,10 +1,10 @@
 // T-1842 (REQ-NOT-001): one function answers the language of a member's notices: the stored
 // preference, else the latest consent locale, else English.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { contactLanguage, memberLanguage, memberLanguages } from './language.ts';
+import { contactLanguage, LANGUAGE_READ_BOUND_MS, memberLanguage, memberLanguages, memberLanguagesWithin, memberLanguageWithin } from './language.ts';
 
 const T0 = new Date('2026-10-01T08:00:00Z');
 const T1 = new Date('2026-11-01T08:00:00Z');
@@ -91,6 +91,33 @@ describe('memberLanguage (REQ-NOT-001)', () => {
     const a = uuidv7(T0);
     expect(await memberLanguage(broken, a)).toBe('en');
     expect([...(await memberLanguages(broken, [a]))]).toEqual([[a, 'en']]);
+  });
+});
+
+// T-1846: a sender that must not wait reads within a bound.
+describe('the bounded read (T-1846, REQ-NOT-001)', () => {
+  it('answers the stored language when the read answers in time', async () => {
+    const a = uuidv7(T0);
+    await stored(a, 'he');
+    expect(await memberLanguageWithin(db, a)).toBe('he');
+    expect([...(await memberLanguagesWithin(db, [a]))]).toEqual([[a, 'he']]);
+  });
+
+  it('answers English at the bound when the read does not answer', async () => {
+    const hung: Database = { transaction: (fn) => db.transaction(fn), query: () => new Promise<never>(() => undefined) };
+    const a = uuidv7(T0);
+    vi.useFakeTimers();
+    try {
+      let got: string | undefined;
+      void memberLanguageWithin(hung, a).then((l) => (got = l));
+      await vi.advanceTimersByTimeAsync(LANGUAGE_READ_BOUND_MS - 1);
+      expect(got).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(got).toBe('en');
+      expect(LANGUAGE_READ_BOUND_MS).toBe(500);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
