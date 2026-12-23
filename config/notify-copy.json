@@ -1,5 +1,10 @@
 {
   "review": "DRAFT, unreviewed (T-1849): joins the open Hebrew copy review.",
+  "staffMails": [
+    "zuz_staff.founding_issued",
+    "zuz_staff.sign_in_failures",
+    "zuz_staff.suspended"
+  ],
   "templates": {
     "agent.intent": {
       "push": {
@@ -83,6 +88,42 @@
         "he": "זוז: ההקפאה של כרטיס דמי הכלכלה שלכם בוטלה ואפשר לשלם בו שוב. אם זה לא הייתם אתם, הקפיאו אותו באפליקציה ופנו מיד לתמיכה."
       }
     },
+    "concierge.case": {
+      "email": {
+        "en": {
+          "subject": "Zuz help desk: new case {{caseId}}",
+          "html": "<p>A member opened a case.</p><p>Case: <span dir=\"ltr\">{{caseId}}</span><br>Kind: <span dir=\"ltr\">{{kind}}</span><br>Member: <span dir=\"ltr\">{{memberRef}}</span><br>Phone, if given: <span dir=\"ltr\">{{phone}}</span><br>In their words:</p><p dir=\"auto\">{{summary}}</p>"
+        },
+        "he": {
+          "subject": "זוז, תמיכה: פנייה חדשה \u2066{{caseId}}\u2069",
+          "html": "<div dir=\"rtl\"><p>נפתחה פנייה חדשה.</p><p>פנייה: <span dir=\"ltr\">{{caseId}}</span><br>סוג: <span dir=\"ltr\">{{kind}}</span><br>מזהה בזוז: <span dir=\"ltr\">{{memberRef}}</span><br>טלפון, אם נמסר: <span dir=\"ltr\">{{phone}}</span><br>תוכן הפנייה:</p><p dir=\"auto\">{{summary}}</p></div>"
+        }
+      }
+    },
+    "concierge.emergency": {
+      "email": {
+        "en": {
+          "subject": "Urgent, Zuz help desk: case {{caseId}}",
+          "html": "<p>A member asked for urgent help. Handle this case right away.</p><p>Case: <span dir=\"ltr\">{{caseId}}</span><br>Kind: <span dir=\"ltr\">{{kind}}</span><br>Member: <span dir=\"ltr\">{{memberRef}}</span><br>Phone, if given: <span dir=\"ltr\">{{phone}}</span><br>In their words:</p><p dir=\"auto\">{{summary}}</p>"
+        },
+        "he": {
+          "subject": "דחוף, תמיכה של זוז: פנייה \u2066{{caseId}}\u2069",
+          "html": "<div dir=\"rtl\"><p>התקבלה בקשה לעזרה דחופה. טפלו בפנייה מיד.</p><p>פנייה: <span dir=\"ltr\">{{caseId}}</span><br>סוג: <span dir=\"ltr\">{{kind}}</span><br>מזהה בזוז: <span dir=\"ltr\">{{memberRef}}</span><br>טלפון, אם נמסר: <span dir=\"ltr\">{{phone}}</span><br>תוכן הפנייה:</p><p dir=\"auto\">{{summary}}</p></div>"
+        }
+      }
+    },
+    "concierge.message": {
+      "email": {
+        "en": {
+          "subject": "Zuz help desk: new message on case {{caseId}}",
+          "html": "<p>A member wrote on case <span dir=\"ltr\">{{caseId}}</span>:</p><p dir=\"auto\">{{text}}</p>"
+        },
+        "he": {
+          "subject": "זוז, תמיכה: הודעה חדשה בפנייה \u2066{{caseId}}\u2069",
+          "html": "<div dir=\"rtl\"><p>התקבלה הודעה חדשה בפנייה <span dir=\"ltr\">{{caseId}}</span>:</p><p dir=\"auto\">{{text}}</p></div>"
+        }
+      }
+    },
     "esim.expiring": {
       "push": {
         "title": {
@@ -108,30 +149,104 @@
       }
     },
     "funder.invite": {
+      "email": {
+        "en": {
+          "subject": "An offer to pay for your Zuz membership",
+          "html": "<p>Someone has offered to pay for your Zuz membership.</p><p><a href=\"{{inviteUrl}}\">See the offer and decide</a></p><p>If you do not accept, nothing happens.</p>"
+        },
+        "he": {
+          "subject": "הצעה לשלם עבורכם על החברות בזוז",
+          "html": "<div dir=\"rtl\"><p>הציעו לשלם עבורכם על החברות בזוז.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהצעה ולהחלטה</a></p><p>אם לא תאשרו, לא יקרה דבר.</p></div>"
+        }
+      },
       "sms": {
         "en": "Zuz: someone has offered to pay for your membership. See the offer and decide: {{inviteUrl}}",
         "he": "זוז: הציעו לשלם עבורכם על החברות. לצפייה והחלטה: {{inviteUrl}}"
       }
     },
     "funder.link_invite": {
+      "email": {
+        "en": {
+          "subject": "An offer of support on Zuz",
+          "html": "<p>Someone would like to support you on Zuz. Accepting moves no money.</p><p><a href=\"{{inviteUrl}}\">See the invite and decide</a></p><p>If you do not accept, nothing happens.</p>"
+        },
+        "he": {
+          "subject": "הצעת תמיכה בזוז",
+          "html": "<div dir=\"rtl\"><p>קיבלתם הצעת תמיכה בזוז. האישור לא מעביר כסף.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהצעה ולהחלטה</a></p><p>אם לא תאשרו, לא יקרה דבר.</p></div>"
+        }
+      },
       "sms": {
         "en": "Zuz: someone would like to support you. Accepting moves no money. See the invite and decide: {{inviteUrl}}",
         "he": "זוז: קיבלתם הצעת תמיכה. האישור לא מעביר כסף. לצפייה: {{inviteUrl}}"
       }
     },
+    "funder.link_signup": {
+      "email": {
+        "en": {
+          "subject": "An invite to support a student on Zuz",
+          "html": "<p>You are invited by <bdi>{{institutionName}}</bdi> to join Zuz as a supporter of <bdi>{{memberName}}</bdi>. You need to verify your identity before you accept. Accepting moves no money.</p><p><a href=\"{{inviteUrl}}\">See the invite and decide</a></p>"
+        },
+        "he": {
+          "subject": "הזמנה להצטרף לזוז כתומכים",
+          "html": "<div dir=\"rtl\"><p>קיבלתם הזמנה מאת <bdi>{{institutionName}}</bdi> להצטרף לזוז כתומכים של <bdi>{{memberName}}</bdi>. לפני האישור צריך לאמת את זהותכם. האישור לא מעביר כסף.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה ולהחלטה</a></p></div>"
+        }
+      }
+    },
+    "institution.admin_none": {
+      "email": {
+        "en": {
+          "subject": "Zuz staff: an institution has no active admin",
+          "html": "<p>The institution <span dir=\"ltr\">{{institutionId}}</span> was left with no active admin: a change in its staff directory removed the last one. The audit log has the event.</p>"
+        },
+        "he": {
+          "subject": "צוות זוז: מוסד בלי מנהל פעיל",
+          "html": "<div dir=\"rtl\"><p>במוסד <span dir=\"ltr\">{{institutionId}}</span> לא נשאר מנהל פעיל: שינוי בספריית הצוות של המוסד הסיר את האחרון. האירוע רשום ביומן הביקורת.</p></div>"
+        }
+      }
+    },
     "institution.invite": {
+      "email": {
+        "en": {
+          "subject": "A Zuz invite for the student you support",
+          "html": "<p>An institution has invited <bdi>{{memberName}}</bdi> to join Zuz. Please forward this email to them: the link is for the student, not for you.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p>"
+        },
+        "he": {
+          "subject": "הזמנה לזוז למי שאתם תומכים בו",
+          "html": "<div dir=\"rtl\"><p>התקבלה ממוסד הזמנה להצטרף לזוז עבור <bdi>{{memberName}}</bdi>. העבירו את ההודעה הזו הלאה: הקישור מיועד למי שאתם תומכים בו, ולא לכם.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
+        }
+      },
       "sms": {
         "en": "Zuz: an institution has invited the student you support to join. Please pass on this link: {{inviteUrl}}",
         "he": "זוז: הזמנה ממוסד למי שאתם תומכים בו. העבירו את הקישור: {{inviteUrl}}"
       }
     },
     "institution.invite_reminder": {
+      "email": {
+        "en": {
+          "subject": "Reminder: a Zuz invite for the student you support",
+          "html": "<p>The invite for <bdi>{{memberName}}</bdi> to join Zuz is still open. Please forward this email to them: it has a new link, for the student and not for you.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p>"
+        },
+        "he": {
+          "subject": "תזכורת: הזמנה לזוז למי שאתם תומכים בו",
+          "html": "<div dir=\"rtl\"><p>ההזמנה להצטרף לזוז עבור <bdi>{{memberName}}</bdi> עדיין פתוחה. העבירו את ההודעה הזו הלאה: יש בה קישור חדש, למי שאתם תומכים בו ולא לכם.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p></div>"
+        }
+      },
       "sms": {
         "en": "Zuz reminder: the invite for the student you support is still open. Please pass on this new link: {{inviteUrl}}",
         "he": "זוז: תזכורת. העבירו את ההזמנה למי שאתם תומכים בו: {{inviteUrl}}"
       }
     },
     "institution.staff_invite": {
+      "email": {
+        "en": {
+          "subject": "An invite to join an institution's team on Zuz",
+          "html": "<p>You are invited to join the team of <bdi>{{institutionName}}</bdi> on Zuz.</p><p><a href=\"{{inviteUrl}}\">See the invite</a></p><p>Did not expect it? Ignore this email.</p>"
+        },
+        "he": {
+          "subject": "הזמנה להצטרף לצוות של מוסד בזוז",
+          "html": "<div dir=\"rtl\"><p>הוזמנתם להצטרף לצוות של <bdi>{{institutionName}}</bdi> בזוז.</p><p><a href=\"{{inviteUrl}}\">לצפייה בהזמנה</a></p><p>לא ציפיתם להזמנה? התעלמו מההודעה.</p></div>"
+        }
+      },
       "sms": {
         "en": "Zuz: you are invited to join an institution's team. See the invite: {{inviteUrl}}",
         "he": "זוז: הוזמנתם להצטרף לצוות של מוסד. לצפייה בהזמנה: {{inviteUrl}}"

@@ -24,7 +24,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { signedUp } from '../test-accounts.ts';
 import { runSend } from '../p2p/send.ts';
 import { runLoad } from '../wallet/loads.ts';
-import type { Transaction } from '../wallet/transactions.ts';
+import type { MemberTransaction, Transaction } from '../wallet/transactions.ts';
 import { toolByName, type ToolContext, type ToolTransaction } from './tools/registry.ts';
 
 const DAY = 86_400_000;
@@ -72,10 +72,10 @@ const items = async (who: Person, args: Record<string, unknown>) => (await tool(
 const summary = async (who: Person, args: Record<string, unknown> = {}) => (await tool(who, 'spending_summary', args)).structuredContent.data['purses'] as Purse[];
 
 /** What the member's own route answers for the purse, at the time the assistant asks. */
-async function own(who: Person, account: string): Promise<Transaction[]> {
+async function own(who: Person, account: string): Promise<MemberTransaction[]> {
   const token = (await app.services.tokens.issue({ partyId: who.partyId, deviceId: 'phone', roles: ['member'] })).accessToken;
   const r = await dispatch(app, { method: 'GET', url: `/v1/accounts/${account}/transactions?limit=100`, headers: { authorization: `Bearer ${token}` }, rawBody: '', now });
-  return (r.body as { items: Transaction[] }).items;
+  return (r.body as { items: MemberTransaction[] }).items;
 }
 
 async function person(name: string): Promise<Person> {
@@ -168,11 +168,25 @@ describe('list_transactions from the ledger feed (TST-AGT-007, T-1869)', () => {
     const recent = route.filter((t) => new Date(t.at) >= SINCE);
     expect(route.length).toBe(recent.length + 2); // the old load and the old send are the member's, on the route
     const got = await items(noa, { accountId: noa.wallet.ILS });
-    expect(got).toEqual(recent);
+    // What a member reads about the other side of a send is theirs alone (T-1748).
+    expect(got).toEqual(recent.map(({ counterparty: _c, untrusted: _u, transferId: _t, holdReleasesAt: _h, ...row }) => row));
     expect(got.map((t) => `${t.kind} ${t.direction} ${t.amount.minor} ${t.state}`).sort()).toEqual(
       ['card out 1800 settled', 'card out 700 reversed', 'load in 500000 settled', 'p2p out 5000 settled', 'payout out 200000 settled', 'reversal in 200000 settled'].sort(),
     );
     expect(got.find((t) => t.amount.minor === '1800')).toMatchObject({ mcc: '5912', country: 'IL' });
+  });
+
+  it('a send on hold reads pending, and the answer has neither the other member, the note, the transfer nor the release time (T-1748)', async () => {
+    const from = await person('holder');
+    const to = await person('named');
+    await app.services.displayNames.set(to.partyId, { firstName: 'Tamar', lastName: 'Quill' }, now);
+    await load(from, 100_000n, 'ILS', 'holder-load');
+    const { transfer } = await runSend(app.services.p2p, { fromPartyId: from.partyId, toPartyId: to.partyId, amount: money(60_000n, 'ILS'), note: 'for the flat' }, 'holder-send', now);
+    expect((await own(from, from.wallet.ILS)).find((t) => t.kind === 'p2p')).toMatchObject({ counterparty: 'Tamar Q.', untrusted: { note: 'for the flat' }, transferId: transfer.id, holdReleasesAt: transfer.holdReleasesAt });
+    const r = await tool(from, 'list_transactions', { accountId: from.wallet.ILS, kind: 'p2p' });
+    expect(r.structuredContent).toMatchObject({ data: { items: [{ kind: 'p2p', direction: 'out', state: 'pending' }] }, untrusted: {} });
+    for (const secret of ['Tamar', 'for the flat', transfer.id, transfer.holdReleasesAt!, to.partyId]) expect(JSON.stringify(r)).not.toContain(secret);
+    expect((await summary(from, { accountId: from.wallet.ILS }))[0]!.byCategory).toEqual({ p2p: '60000' });
   });
 
   it('kind and direction filter together, also past rows that match neither', async () => {

@@ -89,7 +89,7 @@ describe('TST-UX-001 the copy of the new screens (T-1942)', () => {
     'home.openSettings': 'Settings',
     'settings.title': 'Settings',
     'settings.edit': 'Edit',
-    'settings.name.hint': 'The name people see when they pay you',
+    'settings.name.hint': 'The name people see when you pay or get paid',
     'settings.name.none': 'Add your name',
     'settings.group.money': 'Money',
     'settings.group.you': 'About you',
@@ -117,5 +117,17 @@ describe('TST-UX-001 the copy of the new screens (T-1942)', () => {
       if (/[A-Za-z]{3,}/.test(text.replace(/\{\w+\}/g, ''))) expect(COPY.he[key], key).toMatch(/[א-ת]/);
       else expect(COPY.he[key], key).toBe(text);
     }
+  });
+});
+
+describe('TST-PAY-008 who sees a member\'s name (T-1748)', () => {
+  it('says that the people they pay see it, as do the people who pay them or are asked to', () => {
+    expect(COPY.en['name.subtitle']).toBe('People you pay, people who pay you and people you ask to pay see your first name and the first letter of your last name.');
+    for (const words of [/שאתם משלמים/, /שמשלם לכם/, /שביקשתם ממנו לשלם/]) expect(COPY.he['name.subtitle']).toMatch(words);
+  });
+
+  it('no line about the name speaks only of the people who pay', () => {
+    expect([COPY.en['name.preview'], COPY.en['name.notSet'], COPY.en['settings.name.hint']]).toEqual(['Others will see: {name}', 'Others see no name yet.', 'The name people see when you pay or get paid']);
+    for (const key of ['name.preview', 'name.notSet', 'settings.name.hint'] as const) expect(COPY.he[key], key).not.toMatch(/שמשלם לכם|משלמים לכם/);
   });
 });
