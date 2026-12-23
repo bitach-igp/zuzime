@@ -14,7 +14,7 @@ import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
 import { createRegistry } from '@zuz/api/registry';
 import { runLoad } from '@zuz/api/wallet/loads';
-import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingPort, type FundingStatementPort } from '@zuz/ports';
+import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingPort, type FundingSimulator, type FundingStatementPort } from '@zuz/ports';
 import { reportReconBreaks } from '../jobs.ts';
 import { deadlineFor, ReconJob, type PartnerTransaction } from './recon.ts';
 import { FundingStatementSource } from './statement-source.ts';
@@ -103,7 +103,7 @@ describe('ReconJob over the funding flow (T-0684, REQ-LED-004)', () => {
   const DAY = '2026-11-02';
   let fdb: TestDatabase;
   let app: App;
-  let funding: FundingPort & FundingStatementPort;
+  let funding: FundingPort & FundingStatementPort & Pick<FundingSimulator, 'settleRefund'>;
   /** The nightly shape: 05:30 Israel time on the 3rd reconciles the 2nd. */
   const jobAt = (src: { fetch: FundingStatementSource['fetch'] }, iso = '2026-11-03T03:30:00Z') => new ReconJob(fdb, src, () => new Date(iso));
   const nightly = (job: ReconJob, statementDay: string = DAY) => job.run('simulator', '2026-11-03', statementDay);
@@ -193,5 +193,20 @@ describe('ReconJob over the funding flow (T-0684, REQ-LED-004)', () => {
     const metrics = { reconBreakOpenUsd: () => undefined, reconBreakOldestHours: (h: number) => void ages.push(h) } as unknown as Parameters<typeof reportReconBreaks>[1];
     await reportReconBreaks(fdb, metrics, new Date('2026-11-21T10:30:00Z'));
     expect(ages[0]).toBeGreaterThan(0);
+  });
+
+  it('a refund set aside on one day and paid on the next belongs to the day it was paid (T-2011)', async () => {
+    const day1 = new Date('2026-11-12T20:00:00Z'); // 22:00 in Israel
+    const day2 = new Date('2026-11-13T01:00:00Z'); // 03:00 the next day, before the nightly run
+    const party = await registerMember('+12125552011');
+    await runLoad(app.services.loads, { payerPartyId: party, memberPartyId: party, method: 'card', amount: money(2_500n, 'USD'), paymentMethodId: 'pm_slowrefund' }, 'recon-load-slow-1', NOW);
+    expect((await app.services.closure.close(party, day1)).state).toBe('refunding');
+    const refundId = (await fdb.query<{ id: string }>(`select x.external_id as id from ops.external_ref x join ops.transfer t on t.id = x.entity_id where x.entity_type = 'refund' and t.from_party_id = $1`, [party])).rows[0]!.id;
+    funding.settleRefund(refundId);
+    expect((await app.services.closure.status(party, day2)).state).toBe('closed');
+    const report = (statementDay: string, rows: PartnerTransaction[]) => new ReconJob(fdb, source(rows), at('2026-11-14T03:30:00Z')).run('simulator', '2026-11-14', statementDay);
+    expect((await report('2026-11-12', [])).breaks).toEqual([]);
+    expect(await report('2026-11-13', [{ provider: 'simulator', externalId: refundId, amount: money(-2_500n, 'USD') }])).toMatchObject({ matched: 1, breaks: [] });
+    expect((await report('2026-11-13', [])).breaks).toMatchObject([{ externalId: refundId, reason: 'missing_partner' }]);
   });
 });
