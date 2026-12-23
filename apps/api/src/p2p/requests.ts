@@ -195,11 +195,12 @@ export class PaymentRequestService {
       [partyId],
     );
     const requests = r.rows.map(toRequest);
-    // Only the requesters of what the member is asked to pay: the member's own id is never among them, so what they asked for has no name.
-    const names = await this.namesOf(requests.filter((x) => x.payerPartyId === partyId).map((x) => x.requesterPartyId));
+    const asked = (x: PaymentRequest): boolean => x.payerPartyId === partyId && x.requesterPartyId !== partyId;
+    // A name that cannot be read is left out: the member still sees what they are asked to pay.
+    const names = await this.namesOf(requests.filter(asked).map((x) => x.requesterPartyId)).catch(() => undefined);
     return {
       items: requests.map((x) => {
-        const name = names.get(x.requesterPartyId)?.displayName;
+        const name = asked(x) ? names?.get(x.requesterPartyId)?.displayName : undefined;
         return { ...view(x), ...(name ? { requesterName: name } : {}) };
       }),
     };

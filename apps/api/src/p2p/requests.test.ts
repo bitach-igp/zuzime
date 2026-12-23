@@ -403,6 +403,19 @@ describe('who is asking (T-1751, REQ-PAY-008)', () => {
     }
   });
 
+  it('names that cannot be read leave the list whole, without a name', async () => {
+    const [a, b] = [await register('+972504000040'), await register('+972504000041')];
+    await named(a, 'Avi');
+    const req = await ask(a, b, 'who-unread-1');
+    const read = vi.spyOn(app.services.displayNames, 'getMany').mockRejectedValue(new Error('unreadable'));
+    try {
+      expect(await inbox(b)).toEqual([req]);
+    } finally {
+      read.mockRestore();
+    }
+    expect((await inbox(b))[0]!.requesterName).toBe('Avi');
+  });
+
   it('the name stays in the payer\'s history after a payment, a decline, a cancel and an expiry; the answers themselves carry none', async () => {
     const [a, b] = [await register('+972504000030'), await register('+972504000031')];
     await named(a, 'Avi', 'Edelstein');

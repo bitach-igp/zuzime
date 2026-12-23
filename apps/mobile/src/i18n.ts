@@ -870,7 +870,7 @@ const en = {
   'connect.gone': 'This request has expired or was already answered. Go back to the assistant and start again.',
   'connect.revokeLater': 'You can disconnect it any time in Settings, Assistants.',
   'name.title': 'Your name',
-  'name.subtitle': 'People who pay you see your first name and the first letter of your last name.',
+  'name.subtitle': 'People who pay you, or whom you ask to pay, see your first name and the first letter of your last name.',
   'name.first': 'First name',
   'name.last': 'Last name',
   'name.lastHelper': 'Only its first letter is kept.',
@@ -2174,7 +2174,8 @@ const he: Record<CopyKey, string> = {
   'connect.gone': 'הבקשה פגה או שכבר נענתה. חזרו לעוזר והתחילו מחדש.',
   'connect.revokeLater': 'אפשר לנתק בכל עת בהגדרות, עוזרים.',
   'name.title': 'השם שלכם',
-  'name.subtitle': 'מי שמשלם לכם רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
+  // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
+  'name.subtitle': 'מי שמשלם לכם, או שביקשתם ממנו לשלם, רואה את השם הפרטי ואת האות הראשונה של שם המשפחה.',
   'name.first': 'שם פרטי',
   'name.last': 'שם משפחה',
   'name.lastHelper': 'נשמרת רק האות הראשונה.',
