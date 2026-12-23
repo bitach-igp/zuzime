@@ -12,22 +12,25 @@
 // TST-WAL-008 a member's own page of P2P rows (T-1748, REQ-WAL-008, REQ-PAY-003, REQ-PAY-008): a row's state follows its
 // send; it names the other member as they named themselves, and carries the note under `untrusted`, both as data. The rows
 // a funder and an assistant read are of another type and hold none of it.
+import { randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
-import { money, uuidv7, type Currency } from '@zuz/domain';
+import { money, Secret, uuidv7, type Currency } from '@zuz/domain';
 import type { CardIssuingPort, CardIssuingSimulator, PayoutSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { runSend } from '../p2p/send.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { releaseKey, runLoad } from './loads.ts';
-import { FOLDED, KIND, OFF_WALLET, type MemberTransaction, type Transaction } from './transactions.ts';
+import { FOLDED, KIND, OFF_WALLET, TransactionService, type MemberTransaction, type Transaction } from './transactions.ts';
 import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
@@ -501,6 +504,73 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
       await il.services.transactions.forAccount(me.wallet.ILS, undefined);
       expect(spy.mock.calls.map((c) => String(c[0])).join('\n')).not.toMatch(/\bnote\b|hold_releases_at|party_id/);
       spy.mockRestore();
+    });
+
+    /** The page over the accounts as Postgres holds them, with a row there for each of these members. */
+    async function onPostgres(members: readonly Person[]): Promise<TransactionService> {
+      const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+      const accounts = new PostgresIdentityRepository(store, pii);
+      for (const m of members) await accounts.createUser((await il.services.identity.findUser(m.partyId))!);
+      return new TransactionService(store, new StaticFlags(undefined, { 'wallet.enabled': true }), accounts, il.services.displayNames);
+    }
+
+    it('on Postgres the accounts of a page are one read and the names another, whatever it holds', async () => {
+      const [me] = await pair();
+      const friends: Person[] = [];
+      for (let i = 0; i < 4; i++) {
+        friends.push(await person());
+        await named(friends[i]!, 'Friend');
+        tick();
+        await noted(me, friends[i]!, 100n, 'one');
+        await noted(me, friends[i]!, 100n, 'two');
+      }
+      const service = await onPostgres(friends);
+      const spy = vi.spyOn(store, 'query');
+      const reads = async (limit: number) => {
+        spy.mockClear();
+        const { items } = await service.memberPage(me.wallet.ILS, me.partyId, undefined, limit);
+        const texts = spy.mock.calls.map((c) => String(c[0]));
+        return { named: items.filter((t) => t.counterparty === 'Friend').length, all: texts.length, accounts: texts.filter((x) => /identity\.user_account/.test(x)).length, names: texts.filter((x) => /identity\.member_display_name/.test(x)).length };
+      };
+      expect(await reads(1)).toEqual({ named: 1, all: 4, accounts: 1, names: 1 });
+      expect(await reads(50)).toEqual({ named: 8, all: 4, accounts: 1, names: 1 });
+      spy.mockRestore();
+    });
+
+    it('a stored name or phone that cannot be opened leaves the page whole, without the name', async () => {
+      const [me, friend] = await pair();
+      await named(friend, 'Avi');
+      const { transfer } = await noted(me, friend, 100n, 'lunch');
+      const service = await onPostgres([friend]);
+      const page = async () => (await service.memberPage(me.wallet.ILS, me.partyId, undefined)).items;
+      const whole = await page();
+      expect(whole[0]).toMatchObject({ counterparty: 'Avi', untrusted: { note: 'lunch' }, transferId: transfer.id });
+      expect(whole).toHaveLength(2);
+      const unnamed = whole.map(({ counterparty: _name, ...row }) => row);
+      for (const [table, column] of [['member_display_name', 'first_name'], ['user_account', 'phone_sealed']] as const) {
+        const kept = (await store.query<{ v: Uint8Array }>(`select ${column} as v from identity.${table} where party_id = $1`, [friend.partyId])).rows[0]!.v;
+        await store.query(`update identity.${table} set ${column} = $2 where party_id = $1`, [friend.partyId, randomBytes(40)]);
+        expect(await page()).toEqual(unnamed);
+        await store.query(`update identity.${table} set ${column} = $2 where party_id = $1`, [friend.partyId, kept]);
+        expect(await page()).toEqual(whole);
+      }
+    });
+
+    it('accounts or names that cannot be read leave the page whole, without a name', async () => {
+      const [me, friend] = await pair();
+      await named(friend, 'Avi');
+      await noted(me, friend, 100n, 'lunch');
+      const whole = (await own(me)).items;
+      expect(whole[0]!.counterparty).toBe('Avi');
+      for (const read of [vi.spyOn(il.services.identity, 'findUsers'), vi.spyOn(il.services.displayNames, 'getMany')]) {
+        read.mockRejectedValue(new Error('unreadable'));
+        try {
+          expect((await own(me)).items).toEqual(whole.map(({ counterparty: _name, ...row }) => row));
+        } finally {
+          read.mockRestore();
+        }
+      }
+      expect((await own(me)).items).toEqual(whole);
     });
 
     it("the member's own page answers 404 for another member's purse, and FEATURE_OFF with the wallet off", async () => {

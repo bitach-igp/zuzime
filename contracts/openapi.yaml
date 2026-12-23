@@ -1060,10 +1060,11 @@ paths:
   /me/display-name:
     get:
       operationId: getDisplayName
-      summary: The name others see when they pay this member
+      summary: The name others see when they pay this member or are paid by them
       description: >-
         REQ-PAY-008 (T-0531). Bearer only. Empty until the member sets one. Only the first name and the last initial are
-        kept, sealed; `displayName` reads "Avi E.".
+        kept, sealed; `displayName` reads "Avi E.". The other side of a payment sees it, on the send and in its activity
+        (T-1748), and so does a member asked to pay.
       security: [{ bearer: [] }]
       responses:
         "200":
@@ -1074,7 +1075,7 @@ paths:
         default: { $ref: "#/components/responses/Problem" }
     patch:
       operationId: updateDisplayName
-      summary: Set the name others see when they pay this member
+      summary: Set the name others see when they pay this member or are paid by them
       description: >-
         REQ-PAY-008 (T-0531). Bearer only; it moves no money. The first name is 1 to 40 letters in any script, with
         spaces, hyphens and apostrophes; the last name is optional and only its initial is kept. Anything else answers

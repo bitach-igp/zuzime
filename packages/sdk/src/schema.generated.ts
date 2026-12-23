@@ -3680,8 +3680,8 @@ export interface paths {
             readonly cookie?: never;
         };
         /**
-         * The name others see when they pay this member
-         * @description REQ-PAY-008 (T-0531). Bearer only. Empty until the member sets one. Only the first name and the last initial are kept, sealed; `displayName` reads "Avi E.".
+         * The name others see when they pay this member or are paid by them
+         * @description REQ-PAY-008 (T-0531). Bearer only. Empty until the member sets one. Only the first name and the last initial are kept, sealed; `displayName` reads "Avi E.". The other side of a payment sees it, on the send and in its activity (T-1748), and so does a member asked to pay.
          */
         readonly get: operations["getDisplayName"];
         readonly put?: never;
@@ -3690,7 +3690,7 @@ export interface paths {
         readonly options?: never;
         readonly head?: never;
         /**
-         * Set the name others see when they pay this member
+         * Set the name others see when they pay this member or are paid by them
          * @description REQ-PAY-008 (T-0531). Bearer only; it moves no money. The first name is 1 to 40 letters in any script, with spaces, hyphens and apostrophes; the last name is optional and only its initial is kept. Anything else answers VALIDATION_FAILED with `field`.
          */
         readonly patch: operations["updateDisplayName"];
