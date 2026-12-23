@@ -1323,7 +1323,7 @@ const en = {
   'pay.amount.change': 'Change',
   'pay.amount.requestInstead': 'Request it instead',
   'pay.request.currency': 'Currency',
-  'pay.request.sentTo': 'Request for {amount} sent to {name}. It is payable for 14 days.',
+  'pay.request.sentTo': 'You asked {name} for {amount}. The request is payable for 14 days.',
   'pay.request.sentAmount': 'Request for {amount} sent. It is payable for 14 days.',
   'pay.request.recipientGone': 'That member cannot be asked to pay right now.',
 } as const;
@@ -2769,7 +2769,7 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
   'pay.request.currency': 'מטבע',
   // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
-  'pay.request.sentTo': 'הבקשה על {amount} נשלחה אל {name}. אפשר לשלם אותה במשך 14 ימים.',
+  'pay.request.sentTo': 'נשלחה אל {name} בקשה על {amount}. אפשר לשלם אותה במשך 14 ימים.',
   // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.
   'pay.request.sentAmount': 'הבקשה על {amount} נשלחה. אפשר לשלם אותה במשך 14 ימים.',
   // DRAFT, unreviewed (T-1948): joins the open Hebrew copy review.

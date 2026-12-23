@@ -359,6 +359,11 @@ describe.each(['en', 'he'] as const)('M16 who and in what (T-1948, TST-PAY-004, 
     expect(said()).toBe(fill('pay.request.sentAmount', usd(5000n)));
   });
 
+  // A name ends with its own full stop ("Avi E."), so the sentence must not add one after it.
+  it('does not put a full stop straight after the name', () => {
+    expect(copy['pay.request.sentTo']).not.toMatch(/\{name\}\./);
+  });
+
   it('with no name it names the amount alone', async () => {
     await mount({ recipient: '', currency: 'USD' });
     fireEvent.change(screen.getByTestId('request-recipient'), { target: { value: BOB } });
