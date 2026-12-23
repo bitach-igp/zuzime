@@ -682,3 +682,54 @@ describe('a report and the way back while it is out (T-1958)', () => {
     }
   });
 });
+
+describe('card controls with no card to show (T-1964)', () => {
+  const toggles = () => screen.queryByTestId('control-atm');
+  const back = () => act(async () => void fireEvent.click(screen.getByTestId('controls-back')));
+  const skeleton = () => screen.queryByTestId('skeleton');
+
+  it('while the cards are read: a skeleton and nothing else', async () => {
+    mount(CardControlsScreen, {}, () => new Promise(() => undefined));
+    await settle();
+    expect(skeleton()).toBeTruthy();
+    expect(screen.queryByTestId('controls-back')).toBeNull();
+    expect(toggles()).toBeNull();
+  });
+
+  it('a failed read says so, with Try again, which reads once more, and a way to the card screen', async () => {
+    let reads = 0;
+    const { router } = mount(CardControlsScreen, {}, async () => {
+      if (++reads === 1) throw new Error('down');
+      return { items: [virtual] };
+    });
+    router.push('/card/controls');
+    await settle();
+    expect(shown()).toContain(t('common.error.generic', 'en'));
+    expect(skeleton()).toBeNull();
+    expect(screen.getByTestId('controls-back')).toBeTruthy();
+    await press(t('common.retry', 'en'));
+    expect(reads).toBe(2);
+    expect(toggles()).toBeTruthy();
+    expect(screen.queryByTestId('controls-back')).toBeNull();
+  });
+
+  it('the way out of a failed read leads to the card screen', async () => {
+    const { router } = mount(CardControlsScreen, {}, async () => Promise.reject(new Error('down')), { at: '/card/controls' });
+    await settle();
+    await back();
+    expect(router.current()).toBe('/card');
+  });
+
+  it.each([
+    ['no card at all', []],
+    ['only closed cards', [{ ...virtual, status: 'closed' }]],
+  ] as [string, Card[]][])('%s: the words of the card screen and a way there, no controls', async (_name, items) => {
+    const { router } = mount(CardControlsScreen, {}, async () => ({ items }), { at: '/card/controls' });
+    await settle();
+    expect(shown()).toContain(t('card.none.title', 'en'));
+    expect(skeleton()).toBeNull();
+    expect(toggles()).toBeNull();
+    await back();
+    expect(router.current()).toBe('/card');
+  });
+});
