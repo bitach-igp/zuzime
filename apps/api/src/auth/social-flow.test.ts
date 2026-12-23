@@ -220,8 +220,8 @@ describe('browser sign-in (T-1916, TST-AUTH-004)', () => {
 
   it('a provider that does not answer in time is an outage at the callback and at the start', async () => {
     const m = await member();
-    const { identity, tokens, clock, authEvents, socialLinks } = app.services;
-    const social = new SocialFlows({ flags, port: idp, identity, tokens, clock, events: authEvents, links: socialLinks, callbackUrl: SOCIAL_TEST.callbackUrl, providerWaitMs: 20 });
+    const { identity, tokens, clock, authEvents, socialLinks, revoker } = app.services;
+    const social = new SocialFlows({ flags, port: idp, identity, tokens, clock, events: authEvents, links: socialLinks, revoker: () => revoker, callbackUrl: SOCIAL_TEST.callbackUrl, providerWaitMs: 20 });
     const before = await flows();
     const flow = await web.start('apple', m.device);
     let fail = (_: Error): void => undefined;
