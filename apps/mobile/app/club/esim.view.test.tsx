@@ -968,6 +968,41 @@ describe('an eSIM answer that lands between the line and the press (T-1962)', ()
     expect(newer.lateWords()).toEqual([]);
   });
 
+  it('a repeat that answers in front of the member opens its own order, also when the first call had landed and a newer order is held', async () => {
+    const r = rig();
+    r.script.push('hold', 'ok', 'hold');
+    await r.open(plan.sku);
+    await r.press();
+    await r.open(second.sku);
+    await r.press();
+    r.read();
+    await r.press();
+    await r.open(plan.sku);
+    await r.press();
+    await r.release(0);
+    await r.release(1);
+    expect(r.router.current()).toBe('/club/esim/install');
+    expect(r.sent).toHaveLength(3);
+    const install = r.another();
+    expect(install.store.get().install?.lpa).toBe([...r.orders.values()].find((o) => o.sku === plan.sku)!.fulfilment!.installUrl);
+    // "Installed" is about that order only.
+    install.installed();
+    expect(heldPurchases.get().orders.map((h) => h.sku)).toEqual([second.sku]);
+  });
+
+  it('an order the member has installed does not come back with a second answer', async () => {
+    const r = rig();
+    r.script.push('hold', 'ok');
+    await r.open(plan.sku);
+    await r.press();
+    await r.open(plan.sku);
+    await r.press();
+    r.another().installed();
+    await r.release(0);
+    expect(heldIds()).toEqual([]);
+    forgetEsimPurchase();
+  });
+
   it('two tries of one key that both answer are one order', async () => {
     const r = rig();
     r.script.push('hold', 'hold');

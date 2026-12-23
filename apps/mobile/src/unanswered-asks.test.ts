@@ -285,6 +285,20 @@ describe('a press that needs reading first (TST-PAY-004)', () => {
     expect(t.asks.landed('m1', 'thing')).toBe(false);
   });
 
+  it('words of one kind are never pushed out by those of another (T-1962)', async () => {
+    const t = setup();
+    const land = async (a: Ask) => {
+      const w = t.waiting(a, { gone: () => true, word: () => 'done' });
+      w.answer();
+      await w.done;
+    };
+    await land(ask('mine'));
+    for (let i = 0; i < 25; i += 1) await land(ask(`x${i}`, { kind: 'other' }));
+    expect(t.asks.words('m1', 'thing').map((w) => w.intent[0])).toEqual(['mine']);
+    // Each kind keeps its newest twenty.
+    expect(t.asks.words('m1', 'other').map((w) => w.intent[0])).toEqual(Array.from({ length: 20 }, (_, i) => `x${i + 5}`));
+  });
+
   it('a clock moved back holds no press (T-1962)', async () => {
     const t = setup();
     let at = 1_000_000;

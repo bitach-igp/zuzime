@@ -375,6 +375,12 @@ const en = {
   'card.lost.done': 'The card is closed and removed from your wallets.',
   'card.lost.unconfirmed': 'We could not confirm your report. If your card still shows as open, report it again or freeze it.',
   'card.lost.replace': 'Order a replacement',
+  'card.new.action': 'Get a new card',
+  'card.new.title': 'You have no open card',
+  'card.new.body': 'You can get a new virtual card now. It keeps the limits and controls of the one that was closed.',
+  'card.new.done': 'Your new virtual card is ready.',
+  'card.new.exists': 'You already have a virtual card.',
+  'card.new.unconfirmed': 'We could not confirm your new card yet. Press Get a new card to try again. You will get one card, not two.',
   'pay.title': 'Pay',
   'pay.home.balance': 'Available',
   'pay.home.send': 'Send',
@@ -1753,6 +1759,18 @@ const he: Record<CopyKey, string> = {
   'card.lost.done': 'הכרטיס נסגר והוסר מהארנקים.',
   'card.lost.unconfirmed': 'לא הצלחנו לאשר את הדיווח. אם הכרטיס עדיין מוצג כפתוח, דווחו שוב או הקפיאו אותו.',
   'card.lost.replace': 'הזמנת כרטיס חלופי',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.action': 'קבלת כרטיס חדש',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.title': 'אין לכם כרטיס פתוח',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.body': 'אפשר לקבל עכשיו כרטיס וירטואלי חדש. המגבלות וההגדרות של הכרטיס שנסגר נשמרות בו.',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.done': 'הכרטיס הווירטואלי החדש שלכם מוכן.',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.exists': 'כבר יש לכם כרטיס וירטואלי.',
+  // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
+  'card.new.unconfirmed': 'עדיין לא קיבלנו תשובה על הכרטיס החדש. לחצו על ״קבלת כרטיס חדש״ כדי לנסות שוב. תקבלו כרטיס אחד, לא שניים.',
   'pay.title': 'תשלום',
   'pay.home.balance': 'זמין',
   'pay.home.send': 'שליחה',

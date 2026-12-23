@@ -7,7 +7,7 @@ import { recordingOpener } from '../../src/linking.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { createUnansweredAsks, READ_MS } from '../../src/unanswered-asks.ts';
-import { createEsimModel, forgetEsimPurchase, lpaFromInstallUrl, usageView } from './esim.model.ts';
+import { createEsimModel, forgetEsimPurchase, lpaFromInstallUrl, usageView, heldPurchases } from './esim.model.ts';
 
 const INSTALL = 'https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA%3A1%24smdp.example%24ABC-123';
 
@@ -190,7 +190,7 @@ const settled = () => new Promise<void>((r) => setTimeout(r, 0));
 
 describe('T-1962 any order of presses, answers and leavings', () => {
   it('a press never buys what the screen promised to finish, and what was answered off the screen is told once', async () => {
-    const counts = { bought: 0, held: 0, words: 0 };
+    const counts = { bought: 0, held: 0, told: 0, words: 0, opened: 0 };
     for (let seed = 1; seed <= 300; seed += 1) {
       const random = seeded(seed);
       const pick = <T>(list: readonly T[]) => list[Math.floor(random() * list.length)]!;
@@ -200,7 +200,8 @@ describe('T-1962 any order of presses, answers and leavings', () => {
       let keys = 0;
       const orders = new Map<string, AddonOrder>();
       const sent = new Set<string>();
-      type Call = { key: string; from: number; answer: (how: 'ok' | 'refunded' | 'lost' | 'refused') => void };
+      const installed = new Set<string>();
+      type Call = { key: string; sku: string; from: number; answer: (how: 'ok' | 'refunded' | 'lost' | 'refused') => void };
       const calls: Call[] = [];
       let screens = 0;
       /** Keys answered where no screen showed it, with the screen that then did. */
@@ -229,6 +230,7 @@ describe('T-1962 any order of presses, answers and leavings', () => {
               sent.add(key);
               calls.push({
                 key,
+                sku,
                 from: id,
                 answer: (how) => {
                   const made = orders.get(key);
@@ -247,8 +249,10 @@ describe('T-1962 any order of presses, answers and leavings', () => {
         render();
       };
       await open();
+      let raced = false;
       for (let step = 0; step < 40; step += 1) {
-        const action = pick(['press', 'press', 'press', 'answer', 'answer', 'select', 'leave', 'return', 'wait', 'render', 'signOut'] as const);
+        // An answer that lands between what a screen has said and the press is the race this is about: go for it often.
+        const action = raced && random() < 0.7 ? 'press' : pick(['press', 'press', 'press', 'answer', 'answer', 'select', 'leave', 'return', 'wait', 'render', 'signOut'] as const);
         if (action === 'wait') at += pick([READ_MS, 30_000]);
         if (action === 'render') render();
         if (action === 'return' && !current) await open();
@@ -260,6 +264,7 @@ describe('T-1962 any order of presses, answers and leavings', () => {
           forgetEsimPurchase();
           asks.clear();
           owed.clear();
+          installed.clear();
           promised.clear();
           current?.leave();
           current = undefined;
@@ -269,6 +274,7 @@ describe('T-1962 any order of presses, answers and leavings', () => {
           current.model.select(pick(items.slice(0, 2)).sku);
           render();
         }
+        if (action === 'press') raced = false;
         if (action === 'press' && current?.model.store.get().checkout && !current.model.store.get().busy) {
           const sku = current.model.store.get().checkout!.plan.sku;
           const before = sent.size;
@@ -278,6 +284,7 @@ describe('T-1962 any order of presses, answers and leavings', () => {
           await settled();
           if (promise || owes) expect(sent.size, why()).toBe(before);
           if (promise || owes) counts.held += 1;
+          if (owes) counts.told += 1;
           if (owes && owed.has(owes.key)) owed.set(owes.key, current.id);
           trail.push(`press ${sku}`);
           render();
@@ -286,6 +293,14 @@ describe('T-1962 any order of presses, answers and leavings', () => {
         if (action === 'answer' && calls.length) {
           const [call] = calls.splice(Math.floor(random() * calls.length), 1);
           const how = pick(['ok', 'ok', 'refunded', 'lost', 'refused'] as const);
+          if (call!.from !== current?.id && random() < 0.4) {
+            // Another screen stands at the checkout of the same plan and has said its line when the answer lands.
+            if (!current) await open();
+            if (!current!.model.store.get().busy) {
+              current!.model.select(call!.sku);
+              render();
+            }
+          }
           const open_ = () => [...asks.store.get().items].some((x) => x.key === call!.key);
           const wasOpen = open_();
           call!.answer(how);
@@ -293,10 +308,25 @@ describe('T-1962 any order of presses, answers and leavings', () => {
           trail.push(`answer ${how} ${call!.key} from ${call!.from}`);
           if (wasOpen && !open_() && current?.id !== call!.from) {
             owed.set(call!.key, undefined);
+            raced = true;
             counts.words += 1;
           }
-          // The screen's own answer is in front of the member.
-          if (current?.id === call!.from) render();
+          // The screen's own answer is in front of the member, and the install screen it opens shows that order.
+          if (current?.id === call!.from) {
+            render();
+            const made = orders.get(call!.key);
+            if (how !== 'lost' && made?.state === 'fulfilled') {
+              counts.opened += 1;
+              installed.delete(made.id);
+              const install = createEsimModel({ club: {} as ClubApi, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim/install'), now: () => new Date(at), newKey: () => 'k', asks });
+              expect(install.store.get().order?.id, why()).toBe(made.id);
+              if (random() < 0.3) {
+                install.installed();
+                installed.add(made.id);
+              }
+            }
+          }
+          expect(heldPurchases.get().orders.filter((h) => installed.has(h.order.id)), why()).toEqual([]);
           continue;
         }
         trail.push(action);
@@ -310,6 +340,6 @@ describe('T-1962 any order of presses, answers and leavings', () => {
       expect(asks.words('local', 'esim'), why()).toEqual([]);
       counts.bought += orders.size;
     }
-    expect(Math.min(counts.bought, counts.held, counts.words)).toBeGreaterThan(20);
+    expect(Math.min(...Object.values(counts))).toBeGreaterThan(20);
   }, 20_000);
 });

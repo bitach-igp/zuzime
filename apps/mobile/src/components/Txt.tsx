@@ -2,6 +2,7 @@
 // no fixed heights anywhere so text reflows. The token line height is scaled with the font, because
 // React Native scales the glyphs but not a fixed lineHeight, and a 200% label would clip. Alignment is
 // natural (start), so Hebrew sits on the right under native RTL; never a physical left or right.
+import type { ComponentProps } from 'react';
 import { Text, useWindowDimensions, type TextProps, type TextStyle } from 'react-native';
 import { useTheme, type Theme } from '../theme.ts';
 import { useLocale } from '../i18n.ts';
@@ -14,6 +15,8 @@ export interface TxtProps extends TextProps {
   variant?: Variant;
   tone?: Tone;
   tabular?: boolean;
+  /** The drawn line, for `useWholeWords` (T-1946). */
+  ref?: ComponentProps<typeof Text>['ref'];
 }
 
 /** Dynamic Type is honoured up to this multiple. */
