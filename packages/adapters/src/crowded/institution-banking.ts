@@ -19,6 +19,9 @@
 // - A sub-account create takes a key but never answers a repeat with the first sub-account (a repeat is a 500, a full
 //   quota a 429; T-0696). So it too is looked up by its exact name `Institution <id>` under the same parent, before the
 //   post and again after one that ends unknown, claimed like a collection, and a 429 is a quota error, never retried.
+// - An intent create takes no key either, and its answer can be lost. `findPaymentPage` (T-2002) resolves that by a read: the key ledger, else the
+//   collection's own intents (`GET .../intents`, whose items carry the contact's name and email). The caller keeps two creates for one key apart. A 409
+//   on a collection or an intent create does not say what Crowded holds: it is PROVIDER_UNAVAILABLE, never our IDEMPOTENCY_CONFLICT.
 // - A payment intent needs the payer's IP and consent. The port carries neither, and an adapter must not assert
 //   consent for someone: the caller supplies `payer` explicitly, or createPaymentPage refuses.
 // - Quoting an ACH needs a saved counterparty (`collectionCounterpartyRef`, Zuz's collection account), set up by ops.
@@ -38,6 +41,7 @@ import {
   type ApplicationStatus,
   type BankTransaction,
   type CollectedPayment,
+  type FoundPaymentPage,
   type Funder,
   type Holder,
   type InboundEvent,
@@ -155,17 +159,30 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
    * and an EIN. `before` runs after a ledger miss and before the create (a read that must pass first).
    */
   private async idem<T>(scope: string, key: string, body: unknown, make: () => Promise<T>, before?: () => Promise<void>): Promise<T> {
-    const k = `${scope}:${key}`;
-    const digest = createHash('sha256').update(JSON.stringify(body, bigintJson)).digest('hex');
-    const prior = await this.ledger.get(k);
-    if (prior) {
-      if (prior.body !== digest) throw new InstitutionBankingError('IDEMPOTENCY_CONFLICT', 'Idempotency key reused with a different body');
-      return prior.result as T;
-    }
+    const prior = await this.remembered<T>(scope, key, body);
+    if (prior) return prior.result;
     await before?.();
     const result = await make();
-    await this.ledger.put(k, { body: digest, result });
+    await this.remember(scope, key, body, result);
     return result;
+  }
+  private async remembered<T>(scope: string, key: string, body: unknown): Promise<{ result: T } | undefined> {
+    const prior = await this.ledger.get(`${scope}:${key}`);
+    if (prior && prior.body !== digestOf(body)) throw new InstitutionBankingError('IDEMPOTENCY_CONFLICT', 'Idempotency key reused with a different body');
+    return prior ? { result: prior.result as T } : undefined;
+  }
+  private remember(scope: string, key: string, body: unknown, result: unknown): Promise<void> {
+    return this.ledger.put(`${scope}:${key}`, { body: digestOf(body), result });
+  }
+
+  /** A create that takes no key: a 409 says nothing about what Crowded holds, so it is an unread answer. */
+  private async keyless(path: string, body: unknown): Promise<Record<string, unknown>> {
+    try {
+      return (await this.c.post(path, body)).data as Record<string, unknown>;
+    } catch (e) {
+      if (isDuplicate(e)) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Crowded answered a conflict');
+      throw e;
+    }
   }
 
   private async note(key: string, value: string): Promise<void> {
@@ -378,7 +395,7 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
               break;
             }
           }
-          const id = found ?? str(((await this.c.post(`/chapters/${chapterId}/collections`, { title, requestedAmount: toCents(input.amount) })).data as Record<string, unknown>)['id']);
+          const id = found ?? str((await this.keyless(`/chapters/${chapterId}/collections`, { title, requestedAmount: toCents(input.amount) }))['id']);
           await this.note(`claim:${chapterId}:${id}`, input.idempotencyKey);
           return { collectionRef: ref(chapterId!, id) };
         },
@@ -399,13 +416,35 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
         const col = await this.c.get(`/chapters/${chapterId}/collections/${collectionId}`);
         const requestedAmount = toCents(fromCents(isRecord(col.data) ? col.data['requestedAmount'] : undefined));
         const { firstName, lastName } = splitName(f.name);
-        const r = await this.c.post(`/chapters/${chapterId}/collections/${collectionId}/intents`, { firstName, lastName, email: f.email, mobile, requestedAmount, payerIp: payer.ip, userConsented: payer.consented });
-        const d = r.data as Record<string, unknown>;
-        const url = d['paymentUrl'];
-        if (typeof url !== 'string' || !/^https:\/\//.test(url)) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Crowded gave no payment page');
-        return { intentRef: ref(chapterId!, collectionId!, str(d['id'])), paymentUrl: url };
+        const d = await this.keyless(`/chapters/${chapterId}/collections/${collectionId}/intents`, { firstName, lastName, email: f.email, mobile, requestedAmount, payerIp: payer.ip, userConsented: payer.consented });
+        return { intentRef: ref(chapterId!, collectionId!, str(d['id'])), paymentUrl: pageUrl(d) };
       }),
     );
+  }
+
+  async findPaymentPage(input: { collectionRef: string; funder: Funder; idempotencyKey: string; taken: readonly string[] }): Promise<FoundPaymentPage> {
+    const [chapterId, collectionId] = parseRef(input.collectionRef, 2);
+    const { taken, ...body } = input;
+    return this.call(async () => {
+      const prior = await this.remembered<{ intentRef: string; paymentUrl: string }>('intent', input.idempotencyKey, body);
+      if (prior) return { page: prior.result, strays: [] };
+      const path = `/chapters/${chapterId}/collections/${collectionId}/intents`;
+      // `list` reads an answer of another shape as an empty one, and here "none" lets a page be made: the shape is checked first.
+      const head = (await this.c.get(path, { 'pagination[limit]': 1 })).data;
+      if (!Array.isArray(head) && !(isRecord(head) && Array.isArray(head['data']))) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Crowded gave no list of payment pages');
+      const strays = new Set<string>();
+      let mine: { intentRef: string; paymentUrl: string } | undefined;
+      for await (const item of this.c.list(path)) {
+        const i = isRecord(item) ? item : {};
+        const intentRef = ref(chapterId!, collectionId!, str(i['id']));
+        if (taken.includes(intentRef)) continue;
+        if (!mine && isFunder(i, input.funder)) mine = { intentRef, paymentUrl: pageUrl(i) };
+        else strays.add(intentRef);
+      }
+      if (!mine) return { strays: [...strays] };
+      await this.remember('intent', input.idempotencyKey, body, mine);
+      return { page: mine, strays: [] };
+    });
   }
 
   async *collectPayments(input: { entityRef: string; since: Date }): AsyncIterable<CollectedPayment> {
@@ -575,6 +614,22 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
       yield n.value;
     }
   }
+}
+
+/** SHA-256 of a request: the only thing of it the ledger keeps. */
+const digestOf = (body: unknown): string => createHash('sha256').update(JSON.stringify(body, bigintJson)).digest('hex');
+
+function pageUrl(intent: Record<string, unknown>): string {
+  const url = intent['paymentUrl'];
+  if (typeof url !== 'string' || !/^https:\/\//.test(url)) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Crowded gave no payment page');
+  return url;
+}
+
+/** An intent is this funder's when its contact has the name and the email we send for them. */
+function isFunder(intent: Record<string, unknown>, f: Funder): boolean {
+  const { firstName, lastName } = splitName(f.name);
+  const same = (v: unknown, want: string) => typeof v === 'string' && v.trim().toLowerCase() === want.trim().toLowerCase();
+  return same(intent['firstName'], firstName) && same(intent['lastName'], lastName) && same(intent['email'], f.email);
 }
 
 /** One payment out of a payments response: the object itself, or the first of `payments` / `results`. */

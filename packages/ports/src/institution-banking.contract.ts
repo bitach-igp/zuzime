@@ -4,6 +4,7 @@
 //   four digits and a USD balance in bigint, never the number;
 // - refuses any currency but USD, and an ACH addenda over 80 characters or outside printable ASCII, before the provider;
 // - makes one payment page per key, and lists each collected payment once, across pages;
+// - finds a funder's page without making one (T-2002): by its key, else among the collection's pages that are not taken;
 // - sends one ACH per key, cancels it only while it has not been sent, and reports its status;
 // - lists the account's transactions each exactly once, across pages;
 // - for a platform entity: makes one sub-account per key, and either gives it an account of its own (it can then be
@@ -111,6 +112,28 @@ export function institutionBankingContract<P extends InstitutionBankingPort>(nam
       }
       expect(seen).toHaveLength(5);
       expect(new Set(seen).size).toBe(5);
+    });
+
+    it('finds a payment page without making one: by its key, else this funder\'s among the pages not taken; what it cannot tell apart is a stray (T-2002)', async () => {
+      const port = make();
+      const entityRef = await approved(port);
+      const { collectionRef } = await port.createCollection({ entityRef, title: 'Trip', amount: money(45_000n, 'USD'), idempotencyKey: 'key-col-00001' });
+      const funder = (n: number) => ({ name: `Funder Number${n}`, email: `f${n}@example.com`, mobile: `+1212555012${n}` });
+      const find = (n: number, key: string, taken: string[] = []) => port.findPaymentPage({ collectionRef, funder: funder(n), idempotencyKey: key, taken });
+      expect(await find(0, 'key-page-0000')).toEqual({ strays: [] });
+      const pages = [];
+      for (let n = 0; n < 3; n++) pages.push(await port.createPaymentPage({ collectionRef, funder: funder(n), idempotencyKey: `key-page-000${n}` }));
+      const refs = pages.map((p) => p.intentRef);
+      expect(await find(1, 'key-page-0001')).toEqual({ page: pages[1], strays: [] });
+      await expect(find(2, 'key-page-0001')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      // A funder with no page: every page not taken is a stray, and none once all are taken.
+      expect((await find(4, 'key-page-0004')).strays.sort()).toEqual([...refs].sort());
+      expect(await find(4, 'key-page-0004', refs.slice(1))).toEqual({ strays: [refs[0]] });
+      expect(await find(4, 'key-page-0004', refs)).toEqual({ strays: [] });
+      expect(await find(2, 'key-page-0005', refs)).toEqual({ strays: [] });
+      // A page made under a key whose answer was lost: found by the funder, and from then on the key's page.
+      expect(await find(2, 'key-page-0006', refs.slice(0, 2))).toEqual({ page: pages[2], strays: [] });
+      expect(await port.createPaymentPage({ collectionRef, funder: funder(2), idempotencyKey: 'key-page-0006' })).toEqual(pages[2]);
     });
 
     it('sends one ACH per key, cancels only before it is sent, and reports its status', async () => {

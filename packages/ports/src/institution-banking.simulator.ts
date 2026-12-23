@@ -9,6 +9,7 @@
 //   create the provider answers with a 201 whose status is Rejected, which the port reports as REJECTED.
 // - webhook: `webhook()` signs a batch with `x-webhook-signature: sha256=sim`; `wh_bad_sig` breaks that signature
 //   and `wh_dup` repeats the first event id in the batch.
+// - `loseNextPage()`: the next payment page is made and its answer is lost (PROVIDER_UNAVAILABLE); `findPaymentPage` finds it (T-2002).
 // The panel's hooks: `decide` settles an application, `pay` pays a payment page, `settleAch` finishes a sent ACH,
 // `post` posts a transaction on the account, `webhook` builds a signed batch.
 import { type Money, money } from '@zuz/domain';
@@ -19,6 +20,7 @@ import {
   type BankTransaction,
   type CollectedPayment,
   type CollectedPaymentStatus,
+  type FoundPaymentPage,
   type Funder,
   type Holder,
   type InboundEvent,
@@ -34,6 +36,8 @@ const SIG_HEADER = 'x-webhook-signature';
 const fail = (code: ConstructorParameters<typeof InstitutionBankingError>[0], message: string): never => {
   throw new InstitutionBankingError(code, message);
 };
+
+const pageOf = (intentRef: string): { intentRef: string; paymentUrl: string } => ({ intentRef, paymentUrl: `https://pay.sim.invalid/${intentRef}` });
 
 interface Entity {
   entityRef: string;
@@ -60,6 +64,7 @@ interface Intent {
   collectionRef: string;
   entityRef: string;
   amount: Money;
+  funder: Funder;
   fixture: 'pay_ok' | 'pay_declined' | 'pay_refunded';
   payment?: CollectedPayment;
 }
@@ -76,6 +81,8 @@ export class InstitutionBankingSimulator implements InstitutionBankingPort {
   private readonly keyed = new Map<string, { body: string; result: unknown }>();
   private readonly ids = { ent: new Sequence('ent'), acct: new Sequence('acct'), sub: new Sequence('sub'), bk: new Sequence('bk'), col: new Sequence('col'), int: new Sequence('int'), pay: new Sequence('pay'), ach: new Sequence('ach'), txn: new Sequence('txn'), ev: new Sequence('ev') };
 
+  private loseNext = false;
+
   /** `pageSize` is the provider's page: small values make the iterators cross page boundaries in tests. */
   constructor(clock: Clock = fixedClock(), pageSize = 100) {
     this.clock = clock;
@@ -84,16 +91,22 @@ export class InstitutionBankingSimulator implements InstitutionBankingPort {
 
   /** A create keyed by `key`: the same body answers the same object, another body is IDEMPOTENCY_CONFLICT. */
   private once<T>(scope: string, key: string, body: unknown, make: () => T): T {
-    const k = `${scope}:${key}`;
-    const text = JSON.stringify(body, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
-    const prior = this.keyed.get(k);
-    if (prior) {
-      if (prior.body !== text) fail('IDEMPOTENCY_CONFLICT', 'Idempotency key reused with a different body');
-      return prior.result as T;
-    }
+    const prior = this.remembered<T>(scope, key, body);
+    if (prior) return prior.result;
     const result = make();
-    this.keyed.set(k, { body: text, result });
+    this.remember(scope, key, body, result);
     return result;
+  }
+  private text(body: unknown): string {
+    return JSON.stringify(body, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
+  }
+  private remembered<T>(scope: string, key: string, body: unknown): { result: T } | undefined {
+    const prior = this.keyed.get(`${scope}:${key}`);
+    if (prior && prior.body !== this.text(body)) fail('IDEMPOTENCY_CONFLICT', 'Idempotency key reused with a different body');
+    return prior ? { result: prior.result as T } : undefined;
+  }
+  private remember(scope: string, key: string, body: unknown, result: unknown): void {
+    this.keyed.set(`${scope}:${key}`, { body: this.text(body), result });
   }
 
   private entity(ref: string): Entity {
@@ -185,9 +198,31 @@ export class InstitutionBankingSimulator implements InstitutionBankingPort {
       const intentRef = this.ids.int.next();
       const name = input.funder.name;
       const fixture = name.startsWith('pay_declined') ? 'pay_declined' : name.startsWith('pay_refunded') ? 'pay_refunded' : 'pay_ok';
-      this.intents.set(intentRef, { intentRef, collectionRef: input.collectionRef, entityRef: col.entityRef, amount: col.amount, fixture });
-      return { intentRef, paymentUrl: `https://pay.sim.invalid/${intentRef}` };
+      this.intents.set(intentRef, { intentRef, collectionRef: input.collectionRef, entityRef: col.entityRef, amount: col.amount, funder: input.funder, fixture });
+      if (this.loseNext) {
+        this.loseNext = false;
+        fail('PROVIDER_UNAVAILABLE', 'Simulated lost answer');
+      }
+      return pageOf(intentRef);
     });
+  }
+
+  /** Control hook: the next payment page is made at the provider and its answer never arrives. */
+  loseNextPage(): void {
+    this.loseNext = true;
+  }
+
+  async findPaymentPage(input: { collectionRef: string; funder: Funder; idempotencyKey: string; taken: readonly string[] }): Promise<FoundPaymentPage> {
+    const { taken, ...body } = input;
+    const prior = this.remembered<{ intentRef: string; paymentUrl: string }>('intent', input.idempotencyKey, body);
+    if (prior) return { page: prior.result, strays: [] };
+    if (!this.collections.has(input.collectionRef)) fail('NOT_FOUND', `Unknown collection ${input.collectionRef}`);
+    const free = [...this.intents.values()].filter((i) => i.collectionRef === input.collectionRef && !taken.includes(i.intentRef));
+    const mine = free.find((i) => i.funder.name.toLowerCase() === input.funder.name.toLowerCase() && i.funder.email.toLowerCase() === input.funder.email.toLowerCase());
+    if (!mine) return { strays: free.map((i) => i.intentRef) };
+    const page = pageOf(mine.intentRef);
+    this.remember('intent', input.idempotencyKey, body, page);
+    return { page, strays: [] };
   }
 
   /** Control hook: the funder pays the page; the payment settles as the funder's fixture says. Answers the signed webhook batch. */

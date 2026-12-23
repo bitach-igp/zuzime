@@ -748,3 +748,69 @@ describe('the accounts list answers nested, wallets before checking (T-1665)', (
     await expect(restarted(h, nested([wallet1, wallet2])).quoteAch({ entityRef, amount: money(10_000n, 'USD') })).rejects.toMatchObject({ code: 'NOT_APPROVED' });
   });
 });
+
+describe('a payment page whose answer was lost (T-2002)', () => {
+  const dana = { name: 'Dana Ben David Levi', email: 'dana@example.com', mobile: '+12125550123' };
+  async function lostPage(respond?: (path: string, method: string) => Response | undefined) {
+    const fake = new FakeCrowded({ token: TOKEN, pageSize: 2 });
+    let lose = false;
+    const posts: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (init?.method === 'POST') posts.push(path);
+      const instead = respond?.(path, String(init?.method));
+      if (instead) return instead;
+      const res = await fake.fetch(input, init);
+      if (lose && init?.method === 'POST' && path.endsWith('/intents')) throw new TypeError('fetch failed');
+      return res;
+    };
+    const adapter = new CrowdedInstitutionBankingAdapter({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch }), payer: { ip: '203.0.113.9', consented: true } });
+    const entityRef = fake.seedChapter();
+    const { collectionRef } = await adapter.createCollection({ entityRef, title: 'Trip', amount: money(45_000n, 'USD'), idempotencyKey: 'key-col-00001' });
+    for (let n = 0; n < 3; n++) await adapter.createPaymentPage({ collectionRef, funder: { name: `Payer ${n}`, email: `p${n}@example.com`, mobile: `+1212555020${n}` }, idempotencyKey: `key-page-000${n}` });
+    lose = true;
+    await expect(adapter.createPaymentPage({ collectionRef, funder: dana, idempotencyKey: 'key-page-lost' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    lose = false;
+    posts.length = 0;
+    const find = (funder = dana) => adapter.findPaymentPage({ collectionRef, funder, idempotencyKey: 'key-page-lost', taken: [] });
+    return { fake, adapter, collectionRef, find, posts };
+  }
+
+  it('is found across pages of the list by the name and the email, whatever their case, and nothing is posted', async () => {
+    const h = await lostPage();
+    const found = await h.find({ ...dana, email: 'Dana@Example.com' });
+    expect(found.page?.paymentUrl).toMatch(/^https:/);
+    expect(found.strays).toEqual([]);
+    expect(h.posts).toEqual([]);
+    expect(h.fake.count('intents')).toBe(4);
+    // It is the key's page from now on: another contact under the key is a conflict.
+    await expect(h.find({ ...dana, name: 'Dana Levi' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+
+  it('is a stray for a funder whose name or email differs', async () => {
+    const h = await lostPage();
+    for (const other of [{ ...dana, name: 'Dana Levi' }, { ...dana, email: 'other@example.com' }]) {
+      const found = await h.find(other);
+      expect(found.page).toBeUndefined();
+      expect(found.strays).toHaveLength(4);
+    }
+  });
+
+  it('a list in a shape we do not know, or an item without an id, is PROVIDER_UNAVAILABLE and never "none"', async () => {
+    for (const data of [{}, null, 'none', [{ email: 'dana@example.com' }]]) {
+      let on = false;
+      const h = await lostPage((path, method) => (on && method === 'GET' && path.endsWith('/intents') ? new Response(JSON.stringify({ data }), { status: 200 }) : undefined));
+      on = true;
+      await expect(h.find()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    }
+  });
+
+  it('a 409 on a collection or an intent create is PROVIDER_UNAVAILABLE; a key reused with another contact stays IDEMPOTENCY_CONFLICT', async () => {
+    let on = false;
+    const h = await lostPage((_path, method) => (on && method === 'POST' ? new Response(JSON.stringify({ message: 'Conflict' }), { status: 409 }) : undefined));
+    on = true;
+    await expect(h.adapter.createPaymentPage({ collectionRef: h.collectionRef, funder: dana, idempotencyKey: 'key-page-0009' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(h.adapter.createCollection({ entityRef: h.collectionRef.split(':')[0]!, title: 'Other', amount: money(45_000n, 'USD'), idempotencyKey: 'key-col-00009' })).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(h.adapter.createPaymentPage({ collectionRef: h.collectionRef, funder: dana, idempotencyKey: 'key-page-0001' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+});
