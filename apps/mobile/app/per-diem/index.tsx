@@ -3,12 +3,16 @@
 // and moves none. The bank's memo is untrusted text: a `Txt` only, never a link.
 import { useEffect, useMemo } from 'react';
 import { uuidv7, type Money } from '@zuz/domain';
+import { Platform, View } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
 import { BalanceHero, Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
-import { intlLocale, t, useLocale, type Locale } from '../../src/i18n.ts';
+import { intlLocale, isRtl, t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
+import { useTheme } from '../../src/theme.ts';
+import type { Transaction } from '../../src/api.ts';
+import { rowIcon, whenText, type RowIcon } from '../(tabs)/activity.model.ts';
 import { fmt } from '../(tabs)/home.model.ts';
 import { createPerDiemModel, type FunderCandidate, type PerDiemModel, type PerDiemRow } from './per-diem.model.ts';
 
@@ -32,8 +36,15 @@ export default function PerDiemScreen() {
   return <PerDiemView model={usePerDiemModel()} viewer={useViewer()} enrolmentId={useParams()['enrolment']} />;
 }
 
-const signed = (kind: 'credit' | 'debit', amount: Money, locale: Locale): string => `${kind === 'credit' ? '+' : '-'}${fmt(amount, locale)}`;
-const when = (iso: string, locale: Locale): string => new Date(iso).toLocaleString(intlLocale(locale), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+/** In Hebrew the amount is held left to right, so that its sign stays in front of the number. */
+const signed = (kind: 'credit' | 'debit', amount: Money, locale: Locale): string => {
+  const text = `${kind === 'credit' ? '+' : '-'}${fmt(amount, locale)}`;
+  return isRtl(locale) ? `\u2066${text}\u2069` : text;
+};
+/** The activity rows' icon (T-1947) for what the row says it is: one of our legs, or else a kind nothing is known of. */
+const LEG_KIND = { p2p_out: 'p2p', p2p_in: 'p2p', allowance: 'allowance', reversal: 'reversal' } as const;
+const legIcon = (r: PerDiemRow): RowIcon =>
+  rowIcon({ kind: (r.leg && (LEG_KIND as Partial<Record<string, string>>)[r.leg]) || 'unknown', direction: r.kind === 'credit' ? 'in' : 'out' } as Transaction);
 /** T-1686: a row that is one of our legs shows our own copy (existing keys), never the bank's text; any other row shows its memo as written. */
 const LEG_COPY = { p2p_out: 'member.tx.p2p.out', p2p_in: 'member.tx.p2p.in', allowance: 'member.tx.allowance', reversal: 'member.tx.reversal' } as const;
 const rowText = (r: PerDiemRow, locale: Locale): string | undefined => {
@@ -47,6 +58,8 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
   const s = useStore(model.store);
   const locale = useLocale();
   const router = useRouter();
+  const th = useTheme();
+  const now = useNow()();
   useEffect(() => void model.load(), [model]);
   const funder = viewer === 'funder';
   const title = funder ? (s.memberName ? t('perDiem.funded.title', locale, { name: s.memberName }) : t('perDiem.funded.titleNoName', locale)) : t('perDiem.title', locale);
@@ -80,7 +93,7 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
     funder ? undefined : s.card === 'active' ? (
       <Button label={t('card.freeze', locale)} variant="secondary" onPress={() => void model.freeze()} loading={s.busy} testID="per-diem-freeze" />
     ) : s.card === 'frozen' ? (
-      <Button label={t('card.unfreeze', locale)} onPress={() => void model.unfreeze()} loading={s.busy} testID="per-diem-unfreeze" />
+      <Button label={t('card.unfreeze', locale)} variant={s.confirming ? 'secondary' : 'primary'} onPress={() => void model.unfreeze()} loading={s.busy} testID="per-diem-unfreeze" />
     ) : undefined;
 
   return (
@@ -94,8 +107,15 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
       ) : null}
       <Card>
         <Txt variant="headline">{monthText(s.month, locale)}</Txt>
-        <Button label={t('perDiem.prevMonth', locale)} variant="secondary" onPress={() => void model.prevMonth()} testID="per-diem-prev" />
-        <Button label={t('perDiem.nextMonth', locale)} variant="secondary" onPress={() => void model.nextMonth()} disabled={!s.canNext} testID="per-diem-next" />
+        {/* Side by side where they fit. */}
+        <View style={[{ flexDirection: 'row', flexWrap: 'wrap', gap: th.space[2] }, Platform.OS === 'web' ? { direction: isRtl(locale) ? ('rtl' as const) : ('ltr' as const) } : null]}>
+          <View style={{ flexGrow: 1 }}>
+            <Button label={t('perDiem.prevMonth', locale)} variant="secondary" onPress={() => void model.prevMonth()} testID="per-diem-prev" />
+          </View>
+          <View style={{ flexGrow: 1 }}>
+            <Button label={t('perDiem.nextMonth', locale)} variant="secondary" onPress={() => void model.nextMonth()} disabled={!s.canNext} testID="per-diem-next" />
+          </View>
+        </View>
         {s.totals ? (
           <>
             <ListRow title={t('perDiem.in', locale)} trailing={fmt(s.totals.in, locale)} />
@@ -108,7 +128,7 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
         <Card>
           {rows.map((r, i) => {
             const text = rowText(r, locale);
-            return <ListRow key={`${r.postedAt}-${i}`} title={when(r.postedAt, locale)} {...(text !== undefined ? { subtitle: text } : {})} trailing={signed(r.kind, r.amount, locale)} last={i === rows.length - 1} testID={`per-diem-row-${i}`} />;
+            return <ListRow key={`${r.postedAt}-${i}`} icon={legIcon(r)} title={whenText(r.postedAt, now, locale)} {...(text !== undefined ? { subtitle: text } : {})} trailing={signed(r.kind, r.amount, locale)} {...(r.kind === 'credit' ? { amountTone: 'in' as const } : {})} last={i === rows.length - 1} testID={`per-diem-row-${i}`} />;
           })}
         </Card>
       ) : null}

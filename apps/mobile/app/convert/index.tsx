@@ -1,13 +1,15 @@
 // M11 convert: amount and direction, a quote with rate, markup and total counting down 30 seconds,
 // convert under the passkey step-up; an expired quote is replaced on its own.
 import { useEffect, useMemo } from 'react';
+import { Platform, Pressable, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
 import { subjectOf, useApi, type FxListItem } from '../../src/api.ts';
 import { useSession } from '../../src/session.ts';
 import { useNow } from '../../src/clock.ts';
-import { Banner, Button, Card, ListRow, Screen, SectionTitle, Skeleton, TextField, Txt, type IconName, type TileTint } from '../../src/components/index.ts';
-import { intlLocale, onward, t, useLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
+import { Banner, Button, Card, Icon, ListRow, Screen, SectionTitle, Skeleton, TextField, Txt, type IconName, type TileTint } from '../../src/components/index.ts';
+import { intlLocale, isRtl, onward, t, useLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useTheme } from '../../src/theme.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { available, createFxModel, fmt, markupPercent, other, type FxModel } from './fx.model.ts';
@@ -42,6 +44,45 @@ function ConversionRow({ item, locale }: { item: FxListItem; locale: Locale }) {
   return <ListRow testID={`fx-item-${item.id}`} icon={look.icon} title={t(look.word, locale)} subtitle={details} trailing={fmt(item.from, locale)} />;
 }
 
+/** The other way round: the two currencies with the arrow icon between them. Spoken with where the money would go. */
+function SwapButton({ to, onPress, locale }: { to: string; onPress: () => void; locale: Locale }) {
+  const th = useTheme();
+  // On native the row mirrors with I18nManager; react-native-web needs the direction.
+  const webDirection = Platform.OS === 'web' ? { direction: isRtl(locale) ? ('rtl' as const) : ('ltr' as const) } : null;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${t('fx.swap', locale)} ${onward(locale).arrow} ${to}`}
+      onPress={onPress}
+      testID="fx-swap"
+      style={({ pressed }) => ({ minHeight: th.size.touch, paddingHorizontal: th.space[4], paddingVertical: th.space[2], borderRadius: th.radius.button, backgroundColor: th.color.action.primarySubtle, justifyContent: 'center', alignSelf: 'center', maxWidth: '100%', opacity: pressed ? 0.7 : 1 })}
+    >
+      <View style={[{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: th.space[2] }, webDirection]}>
+        <Txt variant="button" tone="onSubtle">
+          {t('fx.swap', locale)}
+        </Txt>
+        <Icon name="arrow-left-right" size={th.icon.size.md} color={th.color.action.onSubtle} />
+        <Txt variant="button" tone="onSubtle">
+          {to}
+        </Txt>
+      </View>
+    </Pressable>
+  );
+}
+
+/** A group of conversions under its title. */
+function ConversionList({ items, title, locale, testID }: { items: readonly FxListItem[]; title: CopyKey; locale: Locale; testID: string }) {
+  if (!items.length) return null;
+  return (
+    <Card testID={testID}>
+      <SectionTitle title={t(title, locale)} small />
+      {items.map((item) => (
+        <ConversionRow key={item.id} item={item} locale={locale} />
+      ))}
+    </Card>
+  );
+}
+
 export default function ConvertScreen() {
   return <ConvertView model={useFxModel()} />;
 }
@@ -68,6 +109,9 @@ export function ConvertView({ model }: { model: FxModel }) {
       </Screen>
     );
   }
+  // The unfinished ones stand above the form; the finished ones, which can be many, below it.
+  const unfinished = s.conversions?.filter((c) => c.state === 'processing') ?? [];
+  const finished = s.conversions?.filter((c) => c.state !== 'processing') ?? [];
   const late = s.result ? [] : model.lateWords();
   // While it is still being processed, that is the line to show.
   const open = s.busy || s.result || s.notice?.key === 'fx.processing' ? undefined : model.openLine();
@@ -92,20 +136,13 @@ export function ConvertView({ model }: { model: FxModel }) {
       {open ? <Banner tone="warning" body={t(open === 'this' ? 'fx.noAnswer' : 'fx.noAnswer.other', locale)} testID="fx-unanswered" /> : null}
       {s.listFailed ? <Banner tone="warning" body={t('fx.list.failed', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.loadConversions() }} testID="fx-list-failed" /> : null}
       {s.conversions === undefined && !s.listFailed ? <Skeleton testID="fx-list-loading" lines={2} /> : null}
-      {s.conversions?.length ? (
-        <Card testID="fx-list">
-          <SectionTitle title={t('fx.list.title', locale)} small />
-          {s.conversions.map((item) => (
-            <ConversionRow key={item.id} item={item} locale={locale} />
-          ))}
-        </Card>
-      ) : null}
+      <ConversionList items={unfinished} title="fx.list.title" locale={locale} testID="fx-list" />
       {s.result ? null : (
         <Card>
           <Txt variant="caption" tone="secondary">
             {t('fx.from', locale)}: {s.from} · {t('pay.home.balance', locale)} {fmt(available(s.accounts, s.from), locale)}
           </Txt>
-          <Button label={`${t('fx.swap', locale)} ${onward(locale).arrow} ${other(s.from)}`} variant="tertiary" onPress={model.swap} testID="fx-swap" />
+          <SwapButton to={other(s.from)} onPress={model.swap} locale={locale} />
           <TextField label={t('fx.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fx-amount" />
         </Card>
       )}
@@ -119,6 +156,7 @@ export function ConvertView({ model }: { model: FxModel }) {
           </Txt>
         </Card>
       ) : null}
+      <ConversionList items={finished} title={unfinished.length ? 'fx.list.earlier' : 'fx.list.title'} locale={locale} testID="fx-list-done" />
     </Screen>
   );
 }

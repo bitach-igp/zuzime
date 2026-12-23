@@ -35,3 +35,25 @@ describe('P07 the threshold and the target (TST-WAL-004)', () => {
     expect(saved).toEqual([]);
   });
 });
+
+describe('P07 the look of auto-reload (T-1953, TST-UX-001)', () => {
+  it.each(['en', 'he'] as const)('the purse and the method are segmented controls and a saved method is a row spoken as selected (%s)', async (locale) => {
+    const reload = { paymentMethods: async () => [{ id: 'pm_a', label: 'Visa 4242' }, { id: 'pm_b', label: 'Visa 1111' }] } as unknown as AutoReloadApi;
+    const model = createAutoReloadModel({ reload, accounts: async () => ({ items: [] }), newKey: () => 'k-1' });
+    render(
+      <LocaleProvider value={locale}>
+        <AutoReloadView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    const radios = screen.getAllByRole('radiogroup').map((g) => Array.from(g.querySelectorAll('[role="radio"]')).map((r) => r.getAttribute('data-testid')));
+    expect(radios).toEqual([
+      ['reload-purse-USD', 'reload-purse-ILS'],
+      ['reload-method-card', 'reload-method-apple_pay', 'reload-method-google_pay'],
+    ]);
+    const pressed = () => ['pm_a', 'pm_b'].map((id) => screen.getByTestId(`reload-pm-${id}`).getAttribute('aria-pressed'));
+    expect(pressed()).toEqual(['true', 'false']);
+    await act(async () => void fireEvent.click(screen.getByTestId('reload-pm-pm_b')));
+    expect(pressed()).toEqual(['false', 'true']);
+  });
+});

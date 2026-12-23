@@ -5,6 +5,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { NowProvider } from '../../src/clock.ts';
+import { whenText } from '../(tabs)/activity.model.ts';
 import { createPerDiemModel } from './per-diem.model.ts';
 import { PerDiemView } from './index.tsx';
 
@@ -22,7 +24,7 @@ const report = (currency: 'USD' | 'ILS', memo?: string, leg?: 'p2p_out' | 'p2p_i
   ],
 });
 
-function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal'; reportErr?: Error; items?: 'none'; funder?: { memberName?: string }; fd?: PerDiemFunderView } = {}) {
+function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal'; kind?: 'credit' | 'debit'; reportErr?: Error; items?: 'none'; funder?: { memberName?: string }; fd?: PerDiemFunderView } = {}) {
   const calls: string[] = [];
   let card: PerDiemCard['status'] = 'active';
   let fd: PerDiemFunderView = opts.fd ?? { candidates: [] };
@@ -36,7 +38,9 @@ function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; 
     async report(_id, month) {
       calls.push(`report:${month}`);
       if (opts.reportErr) throw opts.reportErr;
-      return { ...report(opts.currency ?? 'USD', opts.memo, opts.leg), month };
+      const r = report(opts.currency ?? 'USD', opts.memo, opts.leg);
+      if (opts.kind) r.rows[0]!.kind = opts.kind;
+      return { ...r, month };
     },
     async funded() {
       return { items: opts.funder ? [{ enrolmentId: 'e1', institutionName: 'Yeshiva', ...(opts.funder.memberName ? { memberName: opts.funder.memberName } : {}) }] : [] };
@@ -68,7 +72,9 @@ function mount(locale: Locale, opts: { currency?: 'USD' | 'ILS'; memo?: string; 
   render(
     <LocaleProvider value={locale}>
       <RouterProvider value={router}>
-        <PerDiemView model={model} {...(opts.funder ? { viewer: 'funder' as const } : {})} />
+        <NowProvider value={() => NOW}>
+          <PerDiemView model={model} {...(opts.funder ? { viewer: 'funder' as const } : {})} />
+        </NowProvider>
       </RouterProvider>
     </LocaleProvider>,
   );
@@ -283,5 +289,31 @@ describe('PerDiemView funder section (T-1363, TST-WAL-014, TST-WAL-015)', () => 
     mount('en', { funder: { memberName: 'Dan' }, fd: cands });
     await settle();
     expect(screen.queryByText(COPY.en['perDiem.funder.title'])).toBeNull();
+  });
+});
+
+describe('PerDiemView rows as the activity rows (T-1953, TST-UX-001)', () => {
+  const icons = (i: number) => Array.from(screen.getByTestId(`per-diem-row-${i}`).querySelectorAll('img')).map((img) => /([a-z0-9-]+)\.png$/.exec(img.getAttribute('src') ?? '')?.[1]);
+
+  it.each([['p2p_out', 'arrow-up-right'], ['p2p_in', 'arrow-down-left'], ['allowance', 'arrow-down-left'], ['reversal', 'undo-2'], [undefined, 'receipt']] as const)('a %s row has the icon %s', async (leg, name) => {
+    mount('en', leg ? { leg, ...(leg === 'p2p_in' || leg === 'allowance' ? { kind: 'credit' as const } : {}) } : {});
+    await settle();
+    expect(icons(0)).toEqual([name]);
+  });
+
+  it('writes when by the activity rows\' rule', async () => {
+    mount('en');
+    await settle();
+    const row = screen.getByTestId('per-diem-row-0').textContent;
+    expect(row).toContain(whenText('2026-12-08T09:00:00Z', NOW, 'en'));
+    expect(row).toContain(COPY.en['wallet.day.yesterday']);
+    expect(row).not.toContain('Dec');
+  });
+
+  it('keeps the sign in front of the number in Hebrew', async () => {
+    mount('he', { currency: 'ILS' });
+    await settle();
+    expect(screen.getByTestId('per-diem-row-0').textContent).toContain('\u2066-3.00 ₪\u2069');
+    expect(screen.getByTestId('per-diem-row-1').textContent).toContain('\u2066+100.00 ₪\u2069');
   });
 });
