@@ -17,7 +17,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { refundKey, refundSettleKey, type ClosureView } from './closure.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
-import { holdKey } from '../transfers/journal-keys.ts';
+import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import { runLoad } from './loads.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { ErasureService } from '../identity/erasure.ts';
@@ -757,6 +757,164 @@ describe("TST-WAL-005: a refund's amount is set aside first (T-2011)", () => {
       expect((await app.services.identity.findUser(m.partyId))!.status).toBe('active');
       expect(await close2(m)).toMatchObject({ state: 'closed' });
       expect(await booked(key)).toEqual([HELD(900), PAID(900)]);
+    });
+  });
+
+  // T-2013 (REQ-LED-001): a load is given back by a refund or by a correction of its journals, never by both.
+  describe('a load whose journals were corrected (T-2013)', () => {
+    const THURSDAY = new Date('2026-11-05T09:00:00Z');
+    let seq = 0;
+    const journalId = async (key: string) => (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key])).rows[0]!.id;
+    /** A correction proposed and approved by finance; answers the reversing journal. */
+    const correct = async (id: string): Promise<string> => {
+      const corrections = new LedgerCorrections(db, app.services.approvals, app.services.ledger, app.services.audit);
+      const by = () => ({ partyId: uuidv7(), role: 'finance' });
+      const { id: approval } = await corrections.propose({ journalId: id, reason: 'booked twice', idempotencyKey: `t2013-corr-${++seq}` }, by(), NOW);
+      await corrections.approve(approval, by(), NOW);
+      return (await corrections.approve(approval, by(), NOW)).reversal!.journalId;
+    };
+    const settleOf = (l: { transfer: { idempotencyKey: string } }) => journalId(settleKey(l.transfer.idempotencyKey));
+    /** An ACH load the bank held and released. */
+    async function achLoad(m: Member, minor: bigint) {
+      const l = await runLoad(app.services.loads, { payerPartyId: m.partyId, memberPartyId: m.partyId, method: 'ach', amount: money(minor, 'USD'), paymentMethodId: 'pm_bank' }, `t2013-ach-${m.partyId}`, NOW);
+      expect((await app.services.loads.release(l.transfer, THURSDAY)).state).toBe('settled');
+      return l;
+    }
+    const refunds = async (m: Member) => (await db.query<{ key: string; state: string }>(`select idempotency_key as key, state from ops.transfer where kind = 'refund' and from_party_id = $1 order by id`, [m.partyId])).rows.map((r) => [r.key, r.state]);
+
+    it('a corrected settle: the load is not refunded and the provider is not asked for it, the next load is refunded', async () => {
+      const m = await register('+12125556601');
+      const older = await load(m, 3_000n);
+      const newer = await load(m, 2_000n);
+      await correct(await settleOf(newer));
+      const ask = vi.spyOn(funding(), 'refund');
+      expect(await close2(m)).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '3000' }, state: 'settled' }] });
+      expect(ask.mock.calls.map((c) => c[1])).toEqual([keyOf(m, older)]);
+      expect(await refunds(m)).toEqual([[keyOf(m, older), 'settled']]);
+      expect(funding().refundCount(await vendorOf(newer))).toBe(0);
+    });
+
+    it('a corrected release, then its hold: the load is not refunded, the next load is', async () => {
+      const m = await register('+12125556602');
+      const older = await load(m, 3_000n);
+      const ach = await achLoad(m, 2_000n);
+      const ask = vi.spyOn(funding(), 'refund');
+      await correct(await journalId(releaseKey(ach.transfer.idempotencyKey)));
+      // The money stands in the member's holds until the hold is corrected too.
+      expect(await close2(m)).toMatchObject({ state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING', refunds: [] });
+      await correct(await journalId(holdKey(ach.transfer.idempotencyKey)));
+      expect(await close2(m)).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '3000' }, state: 'settled' }] });
+      expect(ask.mock.calls.map((c) => c[1])).toEqual([keyOf(m, older)]);
+    });
+
+    it('a corrected release alone, with the holds empty again: the load is still not refunded', async () => {
+      const m = await register('+12125556603');
+      const ach = await achLoad(m, 2_000n);
+      await correct(await journalId(releaseKey(ach.transfer.idempotencyKey)));
+      await held(m, 2_000n);
+      await bump(await walletId(m), -2_000n);
+      const ask = vi.spyOn(funding(), 'refund');
+      expect(await close2(m)).toMatchObject({ state: 'blocked', blockedReason: 'NO_REFUND_SOURCE', refunds: [] });
+      expect(ask).not.toHaveBeenCalled();
+      expect(await refunds(m)).toEqual([]);
+    });
+
+    it('put back in force, the load is refunded once', async () => {
+      const m = await register('+12125556604');
+      const l = await load(m, 3_000n);
+      const out = await correct(await settleOf(l));
+      await bump(await walletId(m), -100n);
+      expect(await close2(m)).toMatchObject({ state: 'blocked', blockedReason: 'NO_REFUND_SOURCE' });
+      await bump(await walletId(m), 100n);
+      await correct(out);
+      expect(await close2(m)).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '3000' }, state: 'settled' }] });
+      expect(await booked(keyOf(m, l))).toEqual([HELD(3_000), PAID(3_000)]);
+      expect(funding().refundCount(await vendorOf(l))).toBe(1);
+      await expect(correct(await settleOf(l))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    });
+
+    it.each(['the load is corrected', 'the load is settled no more'] as const)('%s between the read of the loads and the create: no refund of it, and the next load is refunded', async (what) => {
+      const corrected = what === 'the load is corrected';
+      const m = await register(corrected ? '+12125556605' : '+12125556606');
+      const older = await load(m, 3_000n);
+      const newer = await load(m, 2_000n);
+      const real = app.services.transfers.create.bind(app.services.transfers);
+      vi.spyOn(app.services.transfers, 'create').mockImplementationOnce(async (...a) => {
+        expect(a[0].idempotencyKey).toBe(keyOf(m, newer));
+        if (corrected) await correct(await settleOf(newer));
+        else await app.services.transfers.apply(newer.transfer.id, 'reverse', NOW);
+        return real(...a);
+      });
+      const ask = vi.spyOn(funding(), 'refund');
+      expect((await close2(m)).refunds).toMatchObject([{ amount: { minor: '3000' }, state: 'settled' }]);
+      expect(ask.mock.calls.map((c) => c[1])).toEqual([keyOf(m, older)]);
+      expect(await refunds(m)).toEqual([[keyOf(m, older), 'settled']]);
+      expect(await purse(m)).toEqual([corrected ? 0n : 2_000n, 0n]);
+    });
+
+    /** A refund `created` for a load that was corrected before; the member has a second, older load. */
+    async function createdEarlier(phone: string) {
+      const m = await register(phone);
+      const older = await load(m, 3_000n);
+      const l = await load(m, 2_000n);
+      const out = await correct(await settleOf(l));
+      const t = await app.services.transfers.create({ idempotencyKey: keyOf(m, l), kind: 'refund', fromPartyId: m.partyId, amount: money(2_000n, 'USD') }, NOW);
+      return { m, older, l, out, id: t.id, key: keyOf(m, l) };
+    }
+
+    it('a refund created earlier for it gets its set-aside back once and ends cancelled; the next load is refunded', async () => {
+      const { m, older, id, key } = await createdEarlier('+12125556607');
+      const ask = vi.spyOn(funding(), 'refund');
+      expect(await close2(m)).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '3000' }, state: 'settled' }] });
+      expect(await booked(key)).toEqual([HELD(2_000), BACK(2_000)]);
+      expect((await app.services.transfers.history(id)).map((e) => e.to)).toEqual(['created', 'cancelled']);
+      expect(ask.mock.calls.map((c) => c[1])).toEqual([keyOf(m, older)]);
+      expect(await purse(m)).toEqual([0n, 0n]);
+    });
+
+    it('a run that stops after the set-aside came back is finished by the next Close: cancelled and never sent, also when the load is in force again', async () => {
+      const { m, l, out, key } = await createdEarlier('+12125556608');
+      const reached = stopAfter(app.services.ledger, 'post', (...a) => (a[0] as { idempotencyKey: string }).idempotencyKey === `${holdKey(key)}:reversal`);
+      await expect(close2(m)).rejects.toBe(stopped);
+      reached();
+      expect([(await refundOf(key)).state, await purse(m)]).toEqual(['created', [3_000n, 0n]]);
+      await app.services.ledger.reverse(out, 't2013-put-back');
+      const ask = vi.spyOn(funding(), 'refund');
+      await close2(m);
+      expect([(await refundOf(key)).state, await booked(key)]).toEqual(['cancelled', [HELD(2_000), BACK(2_000)]]);
+      expect(ask.mock.calls.map((c) => c[1])).not.toContain(key);
+      expect(await close2(m)).toMatchObject({ state: 'closed' });
+      expect(await booked(`${key}:2`)).toEqual([HELD(2_000), PAID(2_000)]);
+      expect(funding().refundCount(await vendorOf(l))).toBe(1);
+    });
+
+    it('another run sent the refund before the set-aside was to come back: it goes on, and nothing is given back', async () => {
+      const { m, out, key } = await createdEarlier('+12125556609');
+      // This run found the load corrected; it is in force again and the refund sent before this run gives the amount back.
+      const real = app.services.ledger.post.bind(app.services.ledger);
+      const post = vi.spyOn(app.services.ledger, 'post').mockImplementationOnce(async (...a) => {
+        expect(a[0].idempotencyKey).toBe(`${holdKey(key)}:reversal`);
+        post.mockRestore();
+        await app.services.ledger.reverse(out, 't2013-back-again');
+        const reached = stopAfter(app.services.transfers, 'apply', (...b) => b[1] === 'submit');
+        await expect(close2(m)).rejects.toBe(stopped);
+        reached();
+        return real(...a);
+      });
+      await close2(m);
+      expect(await close2(m)).toMatchObject({ state: 'closed' });
+      expect(await booked(key)).toEqual([HELD(2_000), PAID(2_000)]);
+    });
+
+    it('a refund that was sent stands: the correction of its load is refused while the refund is under way and once it was made', async () => {
+      const m = await register('+12125556610');
+      const l = await load(m, 1_200n, 'pm_slowrefund');
+      await close2(m);
+      const id = (await refundOf(keyOf(m, l))).id;
+      await expect(correct(await settleOf(l))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining(`under way (${id})`) as unknown });
+      funding().settleRefund(await vendorRefund(keyOf(m, l)));
+      expect(await read(m)).toMatchObject({ state: 'closed' });
+      await expect(correct(await settleOf(l))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining(`was made (${id})`) as unknown });
     });
   });
 

@@ -6,6 +6,7 @@ import { sha256Url } from '../crypto/hash.ts';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { passkeyCredentialId, type AuthPort, type Clock, type PasskeyAuthenticationOptions, type PasskeyAuthenticationResponse } from '@zuz/ports';
 import type { HttpRequest, Principal } from '../http.ts';
+import { requirePasskey } from './passkeys.ts';
 import type { IdentityRepository } from './repository.ts';
 
 export const STEP_UP_TTL_MS = 5 * 60_000;
@@ -33,6 +34,10 @@ export class StepUpService {
     return { options };
   }
 
+  /**
+   * The assertion is verified first; then the counter and the token are ONE transaction (T-2009), the account row shared first, so a removal of
+   * the passkey, a sign-out, a recovery or a closure commits either before the reads here, and refuses the step-up, or after both writes.
+   */
   async complete(principal: Principal, response: PasskeyAuthenticationResponse): Promise<{ stepUpToken: string; expiresAt: string }> {
     const now = this.clock.now();
     const pending = await this.repo.takeCeremony('step_up', principal.sessionId, now.toISOString());
@@ -47,10 +52,16 @@ export class StepUpService {
       throw new DomainError('UNAUTHENTICATED', 'Step-up assertion rejected');
     }
     if (!result.verified) throw new DomainError('UNAUTHENTICATED', 'Step-up assertion rejected');
-    if (!(await this.repo.updatePasskeyCounter(stored.credentialId, result.newCounter, now.toISOString()))) throw new DomainError('UNAUTHENTICATED', 'Step-up assertion rejected');
+    const { newCounter } = result;
+    const { partyId, sessionId } = principal;
     const expiresAt = now.getTime() + STEP_UP_TTL_MS;
     const token = `su_${randomBytes(24).toString('base64url')}`;
-    await this.repo.putStepUp({ sessionId: principal.sessionId, tokenHash: sha256Url(token), expiresAt: new Date(expiresAt).toISOString() }, now.toISOString());
+    await this.repo.withTransaction(async (tx) => {
+      await requireStanding(tx, principal);
+      await requirePasskey(tx, stored.credentialId, partyId);
+      if (!(await tx.updatePasskeyCounter(stored.credentialId, newCounter, now.toISOString()))) throw new DomainError('UNAUTHENTICATED', 'Step-up assertion rejected');
+      await tx.putStepUp({ sessionId, tokenHash: sha256Url(token), expiresAt: new Date(expiresAt).toISOString() }, now.toISOString());
+    });
     return { stepUpToken: token, expiresAt: new Date(expiresAt).toISOString() };
   }
 
@@ -67,6 +78,13 @@ export class StepUpService {
     const b = Buffer.from(sha256Url(token));
     return a.length === b.length && timingSafeEqual(a, b);
   }
+}
+
+/** Shares the account row for the rest of the transaction, and refuses an account that is closed and a session that has ended (T-2009). */
+export async function requireStanding(tx: IdentityRepository, p: Pick<Principal, 'partyId' | 'sessionId'>): Promise<void> {
+  const user = await tx.shareUser(p.partyId);
+  const session = await tx.findSession(p.sessionId);
+  if (!user || user.status === 'closed' || !session || session.revokedAt) throw new DomainError('UNAUTHENTICATED', 'Session ended');
 }
 
 /** Guard for money handlers. Reads X-Step-Up; throws STEP_UP_REQUIRED (401) so the client runs the ceremony. */
