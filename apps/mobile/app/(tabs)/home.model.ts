@@ -307,9 +307,12 @@ export function signedAmount(tx: Transaction): Money {
 /** T-1749: member text as its own run (U+2068, first strong isolate, to U+2069), a line at a time, so each reads in its own direction. */
 export const isolate = (v: string): string => v.split('\n').map((line) => `\u2068${line}\u2069`).join('\n');
 
-/** The name on a row, the other member's or a merchant's, as one line without direction controls; undefined when there is none. */
-export function memberName(tx: Transaction): string | undefined {
-  const name = (tx.counterparty ?? '').replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+/** Somebody else's words as one line without direction controls; empty when nothing is left. */
+export const oneLine = (v: string): string => v.replace(/[\r\n\t\u2028\u2029]+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+
+/** The name on a row, the other member's or a merchant's, in its own run; undefined when there is none. */
+export function memberName(tx: Pick<Transaction, 'counterparty'>): string | undefined {
+  const name = oneLine(tx.counterparty ?? '');
   return name ? isolate(name) : undefined;
 }
 
@@ -323,16 +326,20 @@ const STATES: ReadonlySet<string> = new Set(['pending', 'settled', 'reversed']);
 /** False for a direction this build does not know: such a row says neither way, and shows no amount. */
 export const knownDirection = (tx: Transaction): boolean => tx.direction === 'in' || tx.direction === 'out';
 
+// The words for a row's kind, state and member line, here and on the transaction screen. A state with no words is said to be
+// unknown: saying nothing would read as done.
+export const kindWords = (tx: Transaction, locale: Locale): string => t(KINDS.has(tx.kind) ? `tx.kind.${tx.kind}` : 'tx.title', locale);
+export const stateWords = (tx: Transaction, locale: Locale): string => t(STATES.has(tx.state) ? `tx.state.${tx.state}` : 'tx.state.unknown', locale);
+export const memberWords = (tx: Transaction, locale: Locale): string => t(knownDirection(tx) ? memberLine(tx) : 'tx.kind.p2p', locale);
+
 /**
  * The two lines of an activity row, on Home and in the wallet: what it is, its state unless it is settled, and `when` (T-1947).
  * A merchant's name is drawn as a member's is: its own run, one line, without direction controls.
  */
 export function rowText(tx: Transaction, locale: Locale, when: string): { title: string; subtitle: string } {
-  // A state with no words is said to be unknown: saying nothing would read as done.
-  const state = declinedCopy(tx) ? t('tx.declined.title', locale) : tx.state === 'settled' ? '' : t(STATES.has(tx.state) ? `tx.state.${tx.state}` : 'tx.state.unknown', locale);
-  const title = memberName(tx) ?? t(KINDS.has(tx.kind) ? `tx.kind.${tx.kind}` : 'tx.title', locale);
-  const member = tx.kind === 'p2p' ? t(knownDirection(tx) ? memberLine(tx) : 'tx.kind.p2p', locale) : '';
-  return { title, subtitle: [member, state, when].filter(Boolean).join(' · ') };
+  const state = declinedCopy(tx) ? t('tx.declined.title', locale) : tx.state === 'settled' ? '' : stateWords(tx, locale);
+  const title = memberName(tx) ?? kindWords(tx, locale);
+  return { title, subtitle: [tx.kind === 'p2p' ? memberWords(tx, locale) : '', state, when].filter(Boolean).join(' · ') };
 }
 
 export const fmt = (m: Money, locale: Locale): string => format(m, intlLocale(locale));
