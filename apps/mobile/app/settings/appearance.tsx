@@ -29,7 +29,7 @@ export function AppearanceView({ model }: { model: AppearanceModel }) {
               key={o.value}
               title={t(o.label, locale)}
               {...(o.helper ? { subtitle: t(o.helper, locale) } : {})}
-              {...(s.theme === o.value ? { trailing: '✓' } : {})}
+              selected={s.theme === o.value}
               onPress={() => void model.choose(o.value)}
               accessibilityLabel={t(o.label, locale)}
               testID={`appearance-${o.value}`}

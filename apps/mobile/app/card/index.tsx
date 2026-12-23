@@ -2,17 +2,17 @@
 // details (through the processor's component) and physical ordering or activation. Nothing on this
 // screen is card data.
 import { useEffect, useMemo } from 'react';
-import { StyleSheet, View } from 'react-native';
+import { Platform, StyleSheet, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
-import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
 import { CONSENT_HREF } from '../../src/consent.ts';
 import { useDevice } from '../../src/device.ts';
-import { t, useLocale } from '../../src/i18n.ts';
+import { isRtl, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { href, useRouter } from '../../src/navigation.ts';
 import { useSession } from '../../src/session.ts';
-import { useTheme } from '../../src/theme.ts';
+import { useTheme, useThemeMode } from '../../src/theme.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { cardArt, createCardModel, holdsPhysical, lateReport, newCardOffered, orderRowShown, shippingView, statusBanner, type CardModel } from './card.model.ts';
 
@@ -37,7 +37,7 @@ export default function CardHomeScreen() {
 }
 
 /** T-1778: "Get a new card" while one is offered, and the way to the documents that are owed first. */
-export function NewCardOffer({ model }: { model: CardModel }) {
+export function NewCardOffer({ model, variant = 'primary' }: { model: CardModel; variant?: 'primary' | 'secondary' }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const router = useRouter();
@@ -45,7 +45,7 @@ export function NewCardOffer({ model }: { model: CardModel }) {
   return (
     <>
       {s.error === 'payout.error.consent' ? <Button label={t('payout.consent.review', locale)} variant="secondary" onPress={() => router.push(href(CONSENT_HREF, { returnTo: '/card' }))} testID="card-consent" /> : null}
-      <Button label={t('card.new.action', locale)} onPress={() => void model.getNewCard()} loading={s.busy} testID="card-new" />
+      <Button label={t('card.new.action', locale)} variant={variant} onPress={() => void model.getNewCard()} loading={s.busy} testID="card-new" />
     </>
   );
 }
@@ -124,21 +124,22 @@ export function CardHomeView({ model }: { model: CardModel }) {
       {said}
       {banner ? <Banner tone={banner.tone} body={t(banner.key, locale)} testID={`card-banner-${card.status}`} /> : null}
       <CardArtView card={card} />
-      <NewCardOffer model={model} />
+      {/* One primary button: with "Unfreeze" in the footer the offer is the second. */}
+      <NewCardOffer model={model} {...(card.status === 'frozen' ? { variant: 'secondary' as const } : {})} />
       <Card>
-        <ListRow title={t(`card.status.${card.status}`, locale)} trailing={card.last4} />
-        {shipping?.shipped && !shipping.activated ? <ListRow title={t('card.physical.ordered', locale)} {...(shipping.trackingUrl ? { subtitle: shipping.trackingUrl } : {})} /> : null}
-        {shipping && !shipping.activated ? <ListRow title={t('card.activate.title', locale)} onPress={() => router.push(href('/card/activate', { card: card.id }))} /> : null}
-        {orderRowShown(s) ? <ListRow title={t('card.physical.title', locale)} onPress={() => router.push('/card/physical')} /> : null}
-        <ListRow title={t('card.controls', locale)} onPress={() => router.push(href('/card/controls', { card: card.id }))} />
-        <ListRow title={t('card.details', locale)} onPress={() => void model.showDetails()} />
-        <ListRow title={t('card.lost', locale)} onPress={() => router.push(href('/card/lost', { card: card.id }))} last />
+        <ListRow title={t(`card.status.${card.status}`, locale)} trailing={card.last4} icon={{ name: 'credit-card', tint: 'blue' }} />
+        {shipping?.shipped && !shipping.activated ? <ListRow title={t('card.physical.ordered', locale)} {...(shipping.trackingUrl ? { subtitle: shipping.trackingUrl } : {})} icon={{ name: 'calendar-days', tint: 'orange' }} /> : null}
+        {shipping && !shipping.activated ? <ListRow title={t('card.activate.title', locale)} icon={{ name: 'check', tint: 'green' }} onPress={() => router.push(href('/card/activate', { card: card.id }))} /> : null}
+        {orderRowShown(s) ? <ListRow title={t('card.physical.title', locale)} icon={{ name: 'credit-card', tint: 'orange' }} onPress={() => router.push('/card/physical')} /> : null}
+        <ListRow title={t('card.controls', locale)} icon={{ name: 'shield-check', tint: 'blue' }} onPress={() => router.push(href('/card/controls', { card: card.id }))} />
+        <ListRow title={t('card.details', locale)} icon={{ name: 'file-text', tint: 'blue' }} onPress={() => void model.showDetails()} />
+        <ListRow title={t('card.lost', locale)} icon={{ name: 'lock', tint: 'pink' }} onPress={() => router.push(href('/card/lost', { card: card.id }))} last />
       </Card>
-      <Txt variant="display">{t('card.tokens.title', locale)}</Txt>
+      <SectionTitle title={t('card.tokens.title', locale)} />
       <Card>
         {card.tokens.length === 0 ? <ListRow title={t('card.tokens.none', locale)} last /> : null}
         {card.tokens.map((tok, i) => (
-          <ListRow key={`${tok.wallet}-${tok.deviceId}`} title={tok.deviceId} trailing={t(`card.tokens.${tok.status}`, locale)} last={i === card.tokens.length - 1} />
+          <ListRow key={`${tok.wallet}-${tok.deviceId}`} title={tok.deviceId} icon={{ name: 'smartphone', tint: 'blue' }} trailing={t(`card.tokens.${tok.status}`, locale)} last={i === card.tokens.length - 1} />
         ))}
       </Card>
       {card.status === 'active' ? (
@@ -150,7 +151,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
       {s.cards.length > 1 ? (
         <Card>
           {s.cards.map((c, i) => (
-            <ListRow key={c.id} title={t(`card.type.${c.type}`, locale)} subtitle={t(c.type === 'physical' && c.status === 'inactive' ? 'card.physical.ordered' : `card.status.${c.status}`, locale)} {...(c.id === card.id ? { trailing: '•' } : {})} onPress={() => model.select(c.id)} last={i === s.cards.length - 1} />
+            <ListRow key={c.id} title={t(`card.type.${c.type}`, locale)} subtitle={t(c.type === 'physical' && c.status === 'inactive' ? 'card.physical.ordered' : `card.status.${c.status}`, locale)} selected={c.id === card.id} onPress={() => model.select(c.id)} last={i === s.cards.length - 1} />
           ))}
         </Card>
       ) : null}
@@ -160,25 +161,34 @@ export function CardHomeView({ model }: { model: CardModel }) {
 }
 
 /**
- * The card illustration: navy face, the type and last four; while frozen, not activated or closed the face turns to the muted text colour
- * (never `opacity`, which would dim the text too) and a status chip sits on it. White on the muted face is 6.1:1 light, and the dark
- * theme's onAction on it 8.1:1.
+ * The card illustration (T-1950): the balance card's gradient without its facets, the type and last four in white, which is
+ * over 4.5:1 on every stop; the gradient is mirrored in Hebrew. While frozen, not activated or closed the face is the plain
+ * muted text colour (never `opacity`, which would dim the text too) and a status chip sits on it: white on it is 6.1:1
+ * light, and the dark theme's onAction 8.1:1.
  */
 function CardArtView({ card }: { card: Parameters<typeof cardArt>[0] }) {
   const th = useTheme();
+  const mode = useThemeMode();
   const locale = useLocale();
   const art = cardArt(card);
+  const { hero } = th.color;
+  const face = art.dimmed
+    ? { backgroundColor: th.color.text.secondary }
+    : { backgroundColor: hero.mid, backgroundImage: `linear-gradient(${isRtl(locale) ? 225 : 135}deg, ${hero.start} 0%, ${hero.mid} ${mode === 'dark' ? 50 : 55}%, ${hero.end} 100%)` };
+  const tone = art.dimmed ? 'onAction' : 'heroText';
+  // On native the face mirrors with I18nManager; react-native-web needs the direction.
+  const webDirection = Platform.OS === 'web' ? { direction: isRtl(locale) ? ('rtl' as const) : ('ltr' as const) } : null;
   return (
     <View
       testID="card-art"
       accessible
       accessibilityLabel={`${art.brand} ${t(art.typeKey, locale)}. ${t('card.ending', locale, { last4: card.last4 })}${art.overlayKey ? `. ${t(art.overlayKey, locale)}` : ''}`}
-      style={[styles.art, { backgroundColor: art.dimmed ? th.color.text.secondary : th.color.action.primary, borderRadius: th.radius.card, padding: th.space[5], gap: th.space[6] }]}
+      style={[styles.art, face, { borderRadius: th.radius.card, padding: th.space[5], gap: th.space[6] }, webDirection]}
     >
-      <Txt variant="caption" tone="onAction">
+      <Txt variant="caption" tone={tone}>
         {`${art.brand} · ${t(art.typeKey, locale)}`}
       </Txt>
-      <Txt variant="title2" tone="onAction" tabular>
+      <Txt variant="title2" tone={tone} tabular style={styles.number} testID="card-art-number">
         {art.masked}
       </Txt>
       {art.overlayKey ? (
@@ -192,4 +202,4 @@ function CardArtView({ card }: { card: Parameters<typeof cardArt>[0] }) {
   );
 }
 
-const styles = StyleSheet.create({ art: { alignSelf: 'stretch' }, overlay: { alignSelf: 'flex-start' } });
+const styles = StyleSheet.create({ art: { alignSelf: 'stretch' }, number: { writingDirection: 'ltr', alignSelf: 'flex-start' }, overlay: { alignSelf: 'flex-start' } });

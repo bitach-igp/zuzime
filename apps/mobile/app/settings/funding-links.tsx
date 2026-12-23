@@ -1,11 +1,13 @@
 // Settings, "Funding links" (T-1374, REQ-WAL-015): two lists (who supports you, whom you support), each row ended in one step after a
 // confirm sentence, and a button to invite. Names are untrusted text shown as text only. No amount, account, card, phone or email.
 import { useEffect, useMemo } from 'react';
+import { View } from 'react-native';
 import { useApi } from '../../src/api.ts';
-import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
 import { intlLocale, t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
+import { useTheme } from '../../src/theme.ts';
 import { createFundingLinksEntryModel, createFundingLinksModel, type FundingLinkRow, type FundingLinkSection, type FundingLinksEntryModel, type FundingLinksModel } from './funding-links.model.ts';
 
 export function useFundingLinksModel(): FundingLinksModel {
@@ -23,6 +25,7 @@ const day = (iso: string, locale: Locale): string => new Date(iso).toLocaleDateS
 export function FundingLinksView({ model }: { model: FundingLinksModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const th = useTheme();
   useEffect(() => void model.load(), [model]);
   const title = t('fundingLinks.title', locale);
 
@@ -55,10 +58,8 @@ export function FundingLinksView({ model }: { model: FundingLinksModel }) {
   const confirming = [...s.funders, ...s.funded].find((r) => r.linkId === s.confirming);
   const section = (key: FundingLinkSection, rows: FundingLinkRow[], heading: 'fundingLinks.supportsYou' | 'fundingLinks.youSupport') =>
     rows.length === 0 ? null : (
-      <>
-        <Txt variant="headline" testID={`funding-links-${key}-title`}>
-          {t(heading, locale)}
-        </Txt>
+      <View style={{ gap: th.space[2] }}>
+        <SectionTitle title={t(heading, locale)} small testID={`funding-links-${key}-title`} />
         <Card>
           {rows.map((r, i) => (
             <ListRow
@@ -70,7 +71,7 @@ export function FundingLinksView({ model }: { model: FundingLinksModel }) {
             />
           ))}
         </Card>
-      </>
+      </View>
     );
 
   return (
@@ -84,7 +85,7 @@ export function FundingLinksView({ model }: { model: FundingLinksModel }) {
             </Txt>
           ) : null}
           <Txt testID="funding-links-confirm-sentence">{t('fundingLinks.endConfirm', locale)}</Txt>
-          <Button label={t('fundingLinks.end', locale)} onPress={() => void model.confirmEnd()} loading={s.busy !== undefined} testID="funding-links-end" />
+          <Button label={t('fundingLinks.end', locale)} variant="destructive" onPress={() => void model.confirmEnd()} loading={s.busy !== undefined} testID="funding-links-end" />
           <Button label={t('common.cancel', locale)} variant="secondary" onPress={model.cancelEnd} disabled={s.busy !== undefined} testID="funding-links-cancel" />
         </Card>
       ) : null}

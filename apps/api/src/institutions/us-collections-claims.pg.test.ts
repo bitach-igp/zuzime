@@ -1,11 +1,13 @@
 // T-2002 (TST-INS-023, REQ-INS-023) on real Postgres, as `club_app` over separate connections: overlapping requests for one US fee and for one batch reach
 // the provider once, no transaction or lock is held while it is asked, and of many requests that find one stopped claim a single one resolves it.
+// T-2015: two payments of one fee recorded at the same moment take turns on the fee's row, so one counts and the other opens its case.
 // Runs only when TEST_PG_URL (owner) and TEST_PG_URL_APP name a migrated Postgres 16; CI's `postgres` job runs it.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { money, uuidv7 } from '@zuz/domain';
 import { InstitutionBankingSimulator, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { createPgDatabase, type PooledPgDatabase } from '../pg.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { UsCollections } from './us-collections.ts';
@@ -55,9 +57,10 @@ run('T-2002 one payment page for one US fee on real Postgres', () => {
   let entityRef = '';
 
   /** One "process": its own connections. */
-  function processOf(): UsCollections {
-    const db = createPgDatabase(appUrl!, { max: 3 });
-    open.push(db);
+  function processOf(wrap: (db: PooledPgDatabase) => Database = (d) => d): UsCollections {
+    const pool = createPgDatabase(appUrl!, { max: 3 });
+    open.push(pool);
+    const db = wrap(pool);
     return new UsCollections({
       db,
       flags: new StaticFlags(undefined, { 'institutions.usBanking': true }),
@@ -167,5 +170,40 @@ run('T-2002 one payment page for one US fee on real Postgres', () => {
     expect(sim.creates).toBe(1);
     expect(await links('fee_item_us_intent', fees[0]!)).toBe(1);
     expect((await admin.query(`select 1 from ops.workflow_marker where kind = 'us_fee_page_claim' and subject_id = $1`, [fees[0]])).rows).toHaveLength(2);
+  }, 30_000);
+
+  it('two payments of one fee at the same moment: the second waits for the fee\'s row, then one counts, one case is opened and both rows are written (T-2015)', async () => {
+    const { fees } = await batchOf(1);
+    const fee = fees[0]!;
+    const page = `page_${fee}`;
+    await admin.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('fee_item_us_intent', $1, $2, $3)`, [fee, PROVIDER, page]);
+    const [parked, go, pid] = [deferred(), deferred(), { of: 0 }];
+    // The first process stops in its transaction: it has read the fee and written its payment row, and marks the fee only when told to go on.
+    const a = processOf((d) => ({ query: d.query, transaction: (fn) => d.transaction(async (tx) => {
+      pid.of = (await tx.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!.pid;
+      const slow: SqlClient = { query: async (text, params) => {
+        if (/^\s*update org\.fee_item/.test(text)) {
+          parked.release();
+          await go.wait;
+        }
+        return tx.query(text, params);
+      } };
+      return fn(slow);
+    }) }));
+    const b = processOf();
+    const payment = (n: number) => ({ paymentRef: `pay_${fee}_${n}`, intentRef: page, amount: money(25_000n, 'USD'), status: 'paid' as const });
+    const first = a.applyPayment(payment(1), PROVIDER, NOW);
+    await Promise.race([parked.wait, first]);
+    let done = false;
+    const second = b.applyPayment(payment(2), PROVIDER, NOW).finally(() => (done = true));
+    let waiting = false;
+    for (const end = Date.now() + 5_000; !waiting && !done && Date.now() < end; await new Promise((r) => setTimeout(r, 20)))
+      waiting = (await admin.query(`select 1 from pg_stat_activity where wait_event_type = 'Lock' and query like '%from org.fee_item%' and $1 = any(pg_blocking_pids(pid))`, [pid.of])).rows.length === 1;
+    go.release();
+    const got = await Promise.all([first, second]);
+    expect({ waiting, got }).toEqual({ waiting: true, got: [{ marked: 1, cases: 0 }, { marked: 0, cases: 1 }] });
+    expect((await admin.query(`select kind, provider_payment_ref as ref from org.fee_external_payment where fee_item_id = $1 order by seq`, [fee])).rows).toEqual([1, 2].map((n) => ({ kind: 'payment', ref: payment(n).paymentRef })));
+    expect((await admin.query(`select payload->>'reason' as reason, payload->>'paymentRef' as ref from ops.case where kind = 'us_fee_collection' and payload->>'feeItemId' = $1`, [fee])).rows).toEqual([{ reason: 'paid_twice', ref: payment(2).paymentRef }]);
+    expect((await admin.query('select status from org.fee_item where id = $1', [fee])).rows).toEqual([{ status: 'paid' }]);
   }, 30_000);
 });

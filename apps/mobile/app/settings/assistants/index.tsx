@@ -1,8 +1,9 @@
 // Assistants: every agent grant with client, scopes and last use; one-tap revoke (T-1006).
 import { useEffect, useMemo } from 'react';
-import { View } from 'react-native';
+import { Platform, useWindowDimensions, View } from 'react-native';
 import { useApi } from '../../../src/api.ts';
-import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, Icon, Screen, Skeleton, Txt } from '../../../src/components/index.ts';
+import { scaledLineHeight } from '../../../src/components/Txt.tsx';
 import { useNow } from '../../../src/clock.ts';
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
@@ -20,6 +21,9 @@ export function AssistantsView({ model }: { model: GrantsModel }) {
   const locale = useLocale();
   const now = useNow();
   const th = useTheme();
+  const { fontScale } = useWindowDimensions();
+  // On native the row mirrors with I18nManager; react-native-web needs the direction.
+  const webDirection = Platform.OS === 'web' ? { direction: locale === 'he' ? ('rtl' as const) : ('ltr' as const) } : null;
   useEffect(() => void model.load(), [model]);
   return (
     <Screen writing={s.grants.some((g) => g.revoking)} title={t('grants.title', locale)} subtitle={t('grants.subtitle', locale)} testID="screen-assistants">
@@ -44,9 +48,15 @@ export function AssistantsView({ model }: { model: GrantsModel }) {
               {g.scopes.map((scope) => {
                 const c = scopeCopy(scope);
                 return (
-                  <Txt key={scope} variant="body">
-                    {`• ${t(c.key, locale, c.vars)}`}
-                  </Txt>
+                  <View key={scope} testID={`grant-${g.id}-scope-${scope}`} style={[{ flexDirection: 'row', alignItems: 'flex-start', gap: th.space[2] }, webDirection]}>
+                    {/* In the middle of the first line, at any text size. */}
+                    <View style={{ minHeight: scaledLineHeight(th.typography.body.lineHeight, fontScale), justifyContent: 'center' }}>
+                      <Icon name="check" size={th.icon.size.sm} color={th.color.icon.muted} />
+                    </View>
+                    <Txt variant="body" style={{ flex: 1 }}>
+                      {t(c.key, locale, c.vars)}
+                    </Txt>
+                  </View>
                 );
               })}
             </View>

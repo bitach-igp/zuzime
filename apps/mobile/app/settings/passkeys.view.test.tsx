@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 // T-1746 (REQ-AUTH-006, REQ-AUTH-007): "Passkeys and devices" as drawn in English and Hebrew: the rows, this device, a name as it was
-// written, the question before each removal, the last passkey, and the Settings row that leads here.
+// written, the question before each removal, the last passkey, and the Settings row that leads here. T-1747 (REQ-AUTH-006): "Add a passkey".
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiProvider, type Api, type MemberDevice, type MemberPasskey, type PasskeysAndDevicesApi } from '../../src/api.ts';
+import { DeviceProvider, fakeDevice } from '../../src/device.ts';
 import { COPY, intlLocale, LocaleProvider, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
-import { PasskeyCancelled } from '../../src/passkeys.ts';
+import { AuthenticatorProvider, fakeAuthenticator, PasskeyCancelled, type Authenticator } from '../../src/passkeys.ts';
 import { memorySession, SessionProvider } from '../../src/session.ts';
 import PasskeysScreen from './passkeys.tsx';
 
@@ -21,7 +22,11 @@ const here: MemberDevice = { deviceId: 'd-here', name: 'My phone', firstSeenAt: 
 const there: MemberDevice = { deviceId: 'd-there', name: MARKUP, firstSeenAt: '2026-11-01T12:00:00Z', lastSeenAt: '2026-12-02T12:00:00Z', current: false };
 const unnamed: MemberDevice = { deviceId: 'd-other', firstSeenAt: '2026-10-01T12:00:00Z', lastSeenAt: '2026-10-02T12:00:00Z', current: false };
 
-async function mount(locale: Locale, o: { passkeys?: MemberPasskey[]; devices?: MemberDevice[]; api?: Partial<PasskeysAndDevicesApi> } = {}) {
+const fresh: MemberPasskey = { credentialIdHint: 'ddd444', deviceName: 'Pixel 8', createdAt: '2026-12-22T12:00:00Z', currentDevice: true };
+const MEMBER = '00000000-0000-7000-8000-000000000001';
+const accessToken = `h.${btoa(JSON.stringify({ sub: MEMBER }))}.s`;
+
+async function mount(locale: Locale, o: { passkeys?: MemberPasskey[]; devices?: MemberDevice[]; api?: Partial<PasskeysAndDevicesApi>; authenticator?: Authenticator; model?: string } = {}) {
   let passkeys = o.passkeys ?? [phone, laptop, nameless];
   let devices = o.devices ?? [here, there, unnamed];
   const calls: string[] = [];
@@ -30,16 +35,24 @@ async function mount(locale: Locale, o: { passkeys?: MemberPasskey[]; devices?: 
     devices: async () => ({ items: devices }),
     removePasskey: async (hint) => void (calls.push(`passkey ${hint}`), (passkeys = passkeys.filter((k) => k.credentialIdHint !== hint))),
     removeDevice: async (id) => void (calls.push(`device ${id}`), (devices = devices.filter((d) => d.deviceId !== id))),
+    startPasskey: async (...input) => {
+      calls.push(`add ${JSON.stringify(input)}`);
+      return { options: {}, store: async () => void (passkeys = [fresh, ...passkeys]) };
+    },
     ...o.api,
   };
   const session = memorySession('install-1');
-  session.signIn({ accessToken: 'a', refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
+  session.signIn({ accessToken, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
   render(
     <RouterProvider value={memoryRouter('/settings/passkeys')}>
       <LocaleProvider value={locale}>
         <ApiProvider value={{ passkeysAndDevices } as unknown as Api}>
           <SessionProvider value={session}>
-            <PasskeysScreen />
+            <DeviceProvider value={fakeDevice(o.model ? { model: o.model } : {})}>
+              <AuthenticatorProvider value={o.authenticator ?? fakeAuthenticator()}>
+                <PasskeysScreen />
+              </AuthenticatorProvider>
+            </DeviceProvider>
           </SessionProvider>
         </ApiProvider>
       </LocaleProvider>
@@ -133,6 +146,7 @@ for (const locale of ['en', 'he'] as const) {
       const names = screen.getAllByRole('button').map((b) => b.getAttribute('aria-label'));
       expect(names).toEqual([
         ...[own('My phone'), own(MARKUP), say('passkeys.unnamed', { hint: '\u2066-_c333\u2069' })].map((n) => `${c['passkeys.remove']}: ${n}`),
+        c['passkeys.add'],
         ...[own(MARKUP), c['devices.unnamed']].map((n) => `${c['devices.signOut']}: ${n}`),
       ]);
     });
@@ -200,6 +214,34 @@ for (const locale of ['en', 'he'] as const) {
       expect(screen.getByTestId('passkeys-device-0')).toBeTruthy();
     });
 
+    it('"Add a passkey" adds this phone\'s, by its model name, then shows it and says so (T-1747)', async () => {
+      const m = await mount(locale, { model: 'Pixel 8' });
+      expect(text('passkeys-add')).toBe(c['passkeys.add']);
+      await press('passkeys-add');
+      expect(m.calls).toEqual([`add ${JSON.stringify([MEMBER, 'Pixel 8'])}`]);
+      expect(text('passkeys-line')).toBe(c['passkeys.add.done']);
+      expect(text('passkeys-passkey-0')).toContain(own('Pixel 8'));
+    });
+
+    it('while one is being added the button is busy and every other action is off (T-1747)', async () => {
+      await mount(locale, { authenticator: { ...fakeAuthenticator(), create: () => new Promise(() => undefined) } });
+      await press('passkeys-add');
+      expect(screen.getByTestId('passkeys-add').getAttribute('aria-busy')).toBe('true');
+      expect(screen.getAllByRole('button').filter((b) => b.getAttribute('aria-disabled') !== 'true')).toEqual([]);
+    });
+
+    it('a cancelled sheet shows no line, and the button is ready again (T-1747)', async () => {
+      await mount(locale, { authenticator: fakeAuthenticator({ create: 'cancel' }) });
+      await press('passkeys-add');
+      expect(gone('passkeys-line')).toBeNull();
+      expect(screen.getByTestId('passkeys-add').getAttribute('aria-disabled')).not.toBe('true');
+    });
+
+    it('a platform without passkeys has no such button (T-1747)', async () => {
+      await mount(locale, { authenticator: { ...fakeAuthenticator(), supported: () => false } });
+      expect(gone('passkeys-add')).toBeNull();
+    });
+
     it('while a call is out every other action is off', async () => {
       await mount(locale, { api: { removePasskey: () => new Promise(() => undefined) } });
       await press('passkeys-remove-1');
@@ -219,11 +261,16 @@ describe('Passkeys and devices, the screen itself (T-1746)', () => {
     let waits = false;
     const answer = <T,>(items: T[]) => (waits ? new Promise<{ items: T[] }>(() => undefined) : Promise.resolve({ items }));
     const api = { passkeysAndDevices: { passkeys: () => answer([phone, laptop]), devices: () => answer([here, there]) } } as unknown as Api;
+    const [device, authenticator] = [fakeDevice(), fakeAuthenticator()];
     const tree = () => (
       <RouterProvider value={memoryRouter('/settings/passkeys')}>
         <ApiProvider value={api}>
           <SessionProvider value={session}>
-            <PasskeysScreen />
+            <DeviceProvider value={device}>
+              <AuthenticatorProvider value={authenticator}>
+                <PasskeysScreen />
+              </AuthenticatorProvider>
+            </DeviceProvider>
           </SessionProvider>
         </ApiProvider>
       </RouterProvider>
