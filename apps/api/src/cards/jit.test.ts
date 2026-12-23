@@ -11,7 +11,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { CARD_SPEND_ENTITLEMENT, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey, JitService, VELOCITY_LIMIT_PER_MINUTE, type SpendLimitHit } from './jit.ts';
+import { CARD_SPEND_ENTITLEMENT, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey, JitService, replacedCards, VELOCITY_LIMIT_PER_MINUTE, type SpendLimitHit } from './jit.ts';
 import { AGENT_PURCHASE_ACTION, agentGrantIdFor } from '../intents/service.ts';
 import { provisionAuthorisationSystemAccounts } from '../ledger/accounts.ts';
 import { HOLD_RELEASE_MS } from './settlement.ts';
@@ -824,7 +824,7 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
       const { decision } = await app.services.jit.decide({ authId, cardId: card.processor_card_id, amount: money(amount, 'ILS'), merchant: MERCHANT, channel: 'pos', receivedAt: now.toISOString() }, now);
       return { authId, answer: decision.approve ? 'APPROVED' : decision.reason };
     };
-    return { party, purse, replace, spend };
+    return { party, purse, live, replace, spend };
   }
 
   it('daily: spent to the limit, closed and replaced, the next authorisation is LIMIT_EXCEEDED; the next day it is approved', async () => {
@@ -856,6 +856,53 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
     const m = await member({ daily: 1_000n });
     await m.replace(at(60_000));
     expect((await m.spend(1_000n, at(120_000))).answer).toBe('APPROVED');
+  });
+
+  it('the per-minute rule counts the approvals of the cards before it, across two replacements', async () => {
+    const m = await member({});
+    const spendTimes = async (n: number, from: number) => {
+      for (let i = 0; i < n; i++) expect((await m.spend(1n, at(from + i))).answer).toBe('APPROVED');
+    };
+    await spendTimes(4, 0);
+    await m.replace(at(5_000));
+    await spendTimes(3, 10_000);
+    await m.replace(at(15_000));
+    await spendTimes(VELOCITY_LIMIT_PER_MINUTE - 7, 20_000);
+    expect((await m.spend(1n, at(30_000))).answer).toBe(LIM);
+    // The first card's four approvals are a minute old.
+    expect((await m.spend(1n, at(60_010))).answer).toBe('APPROVED');
+  });
+
+  it('at the start of a month: the last minute of the month before counts, and so does an approval written after the close was stamped', async () => {
+    const edge = Date.UTC(2026, 10, 1);
+    const near = (ms: number) => new Date(edge + ms);
+    const m = await member({});
+    for (let i = 0; i < VELOCITY_LIMIT_PER_MINUTE; i++) expect((await m.spend(1n, near(-20_000 + i))).answer).toBe('APPROVED');
+    await m.replace(near(-10_000));
+    expect((await m.spend(1n, near(5_000))).answer).toBe(LIM);
+
+    const late = await member({ monthly: 1_000n });
+    // The close was asked for before the month began; the card still answered while the issuer was closing it.
+    expect((await late.spend(900n, near(1_000))).answer).toBe('APPROVED');
+    await late.replace(near(-1_000));
+    expect((await late.spend(101n, near(5_000))).answer).toBe(LIM);
+    expect((await late.spend(100n, near(6_000))).answer).toBe('APPROVED');
+  });
+
+  it('the cards before it are read back to those closed around the start of the month, and not further', async () => {
+    const m = await member({});
+    const ids: string[] = [];
+    for (const day of ['2026-08-10', '2026-09-10', '2026-10-31', '2026-11-05', '2026-11-10']) {
+      ids.push((await m.live()).id);
+      await m.replace(new Date(`${day}T12:00:00Z`));
+    }
+    const wf = (await db.query<{ workflow_id: string }>(`select workflow_id from cards.card where id = $1`, [(await m.live()).id])).rows[0]!.workflow_id;
+    expect((await replacedCards(db, wf, N)).sort()).toEqual(ids.slice(2).sort());
+    expect(await replacedCards(db, wf, new Date('2027-01-15T12:00:00Z'))).toEqual([]);
+    const log: string[] = [];
+    const counting = { query: ((t: string, p?: readonly unknown[]) => (log.push(t), db.query(t, p))) as Database['query'] };
+    expect(await replacedCards(counting, `card-issue:${m.party}`, N)).toEqual([]);
+    expect(log).toEqual([]);
   });
 
   // The limits count what was approved in the window. What ends a hold later moves the money and never the count, on one card or on two.

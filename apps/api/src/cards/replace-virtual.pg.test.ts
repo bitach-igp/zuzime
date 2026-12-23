@@ -11,7 +11,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { dispatch } from '../server.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
-import { firstSpendLimitHit } from './jit.ts';
+import { firstSpendLimitHit, replacedCards } from './jit.ts';
 import { CardService } from './service.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
@@ -85,7 +85,9 @@ run('replacing a closed virtual card on real Postgres', () => {
     expect(b.id).toBe(a.id);
     expect(sim.made.size).toBe(1);
 
-    const hit = (minor: bigint) => firstSpendLimitHit(sides[0]!, { cardId: a.id, replaces: first.id, pendingAccount: pending, now: later, amount: money(minor, 'ILS'), dailyLimit: money(1_000n, 'ILS') });
+    const before = await replacedCards(sides[0]!, rows[1]!.workflow_id, later);
+    expect(before).toEqual([first.id]);
+    const hit = (minor: bigint) => firstSpendLimitHit(sides[0]!, { cardId: a.id, replaced: before, pendingAccount: pending, now: later, amount: money(minor, 'ILS'), dailyLimit: money(1_000n, 'ILS') });
     expect([await hit(100n), await hit(101n)]).toEqual([undefined, 'daily']);
   }, 60_000);
 });
