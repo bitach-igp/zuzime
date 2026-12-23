@@ -90,7 +90,7 @@ export interface Page {
   status: 'collecting' | 'paid';
   paymentUrl: string;
 }
-export type Why = 'not_approved' | 'kyb' | 'not_due' | 'contact' | 'invalid' | 'off' | 'forbidden' | 'signed_out' | 'try_again';
+export type Why = 'not_approved' | 'kyb' | 'not_due' | 'other_contact' | 'contact' | 'invalid' | 'off' | 'forbidden' | 'signed_out' | 'try_again';
 export type Refused = { kind: 'refused'; why: Why; feeItemId?: string };
 export type Answer = { kind: 'done'; pages: Page[] } | Refused | { kind: 'unknown' };
 
@@ -112,7 +112,7 @@ export function answerOfError(e: unknown): Refused | { kind: 'unknown' } {
   const named = typeof fee === 'string' ? { feeItemId: fee } : undefined;
   switch (`${e.status} ${codeOf(e)}`) {
     case '409 IDEMPOTENCY_CONFLICT':
-      return named ? { kind: 'refused', why: 'not_due', ...named } : { kind: 'unknown' };
+      return named ? { kind: 'refused', why: e.problem['reason'] === 'other_contact' ? 'other_contact' : 'not_due', ...named } : { kind: 'unknown' };
     case '422 VALIDATION_FAILED':
       return named ? { kind: 'refused', why: 'contact', ...named } : { kind: 'refused', why: 'invalid' };
     case '404 FEATURE_OFF':
@@ -148,7 +148,7 @@ export async function submitCollect(d: CollectDeps, batchId: string, rows: reado
 /** The sentence for an answer without pages. A refused fee is named as the page lists it. */
 export function noteOf(a: Refused | { kind: 'unknown' }, rows: readonly OwedFee[]): { key: CopyKey; vars: Record<string, string> } {
   if (a.kind === 'unknown') return { key: 'usCollect.unknown', vars: {} };
-  if (a.why !== 'not_due' && a.why !== 'contact') return { key: `usCollect.refused.${a.why}`, vars: {} };
+  if (a.why !== 'not_due' && a.why !== 'other_contact' && a.why !== 'contact') return { key: `usCollect.refused.${a.why}`, vars: {} };
   const row = rows.find((r) => r.feeItemId === a.feeItemId);
   return row ? { key: `usCollect.refused.${a.why}`, vars: { member: row.memberName, description: row.description } } : { key: 'usCollect.refused.invalid', vars: {} };
 }

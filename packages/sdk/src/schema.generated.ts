@@ -2845,8 +2845,10 @@ export interface paths {
          * Collect a USD fee batch from US funders on the provider's payment page
          * @description REQ-INS-023 (T-0652). Finance staff and admins of the institution; the US account must be approved and open in KYB. Each listed fee item
          *     of the batch gets a payment page for its funder; the money lands in the institution's own US account and nothing posts to Zuz's ledger.
-         *     Safe to repeat: the provider's keys are the item and the batch. The funder's contact is sent to the provider and not stored. An item is
-         *     marked paid only when the provider says so (never from a webhook body).
+         *     Safe to repeat with the same contacts: the provider's keys are the item and the batch. The funder's contact is sent to the provider and
+         *     not stored. An item is marked paid only when the provider says so (never from a webhook body). A 409 IDEMPOTENCY_CONFLICT about one fee
+         *     names it in `feeItemId`: with `reason: other_contact` a page was already made for it with another contact, without a `reason` it is no
+         *     longer due.
          */
         readonly post: operations["collectFeeBatchInUs"];
         readonly delete?: never;

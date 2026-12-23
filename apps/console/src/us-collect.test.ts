@@ -24,6 +24,7 @@ import * as actions from '../app/collections/actions.ts';
 import CollectionsPage from '../app/collections/page.tsx';
 import { Collect } from '../app/collections/us/[batchId]/Collect.tsx';
 import UsCollectPage from '../app/collections/us/[batchId]/page.tsx';
+import nextConfig from '../next.config.ts';
 import { COPY } from './i18n.ts';
 import { encodeLanding } from './session.ts';
 import { answerOfError, checkFunders, COLLECT_TIMEOUT_MS, httpsUrl, MAX_FUNDERS, noteOf, offered, READ_TIMEOUT_MS, submitCollect, usBatches, type Answer, type CollectDeps, type OwedFee, type Row } from './us-collect.ts';
@@ -139,6 +140,7 @@ describe('what an answer reads as (TST-INS-023, T-1813)', () => {
     ['the flag is off', problem(404, 'FEATURE_OFF'), { kind: 'refused', why: 'off' }],
     ['the batch is not found', problem(404, 'NOT_FOUND'), { kind: 'refused', why: 'off' }],
     ['a fee is no longer due', problem(409, 'IDEMPOTENCY_CONFLICT', { feeItemId: B }), { kind: 'refused', why: 'not_due', feeItemId: B }],
+    ['the fee has a page with another contact', problem(409, 'IDEMPOTENCY_CONFLICT', { feeItemId: B, reason: 'other_contact' }), { kind: 'refused', why: 'other_contact', feeItemId: B }],
     ['a contact is refused', problem(422, 'VALIDATION_FAILED', { feeItemId: B }), { kind: 'refused', why: 'contact', feeItemId: B }],
     ['the request is refused', problem(422, 'VALIDATION_FAILED'), { kind: 'refused', why: 'invalid' }],
     ['another role', problem(403, 'FORBIDDEN'), { kind: 'refused', why: 'forbidden' }],
@@ -159,6 +161,7 @@ describe('what an answer reads as (TST-INS-023, T-1813)', () => {
   it('a refused fee is named by its member and description; a fee the page does not list is not made up', () => {
     const rows = [owed(A), owed(B, { memberName: 'Ari', description: 'Trip' })];
     expect(noteOf({ kind: 'refused', why: 'not_due', feeItemId: B }, rows)).toEqual({ key: 'usCollect.refused.not_due', vars: { member: 'Ari', description: 'Trip' } });
+    expect(noteOf({ kind: 'refused', why: 'other_contact', feeItemId: B }, rows)).toEqual({ key: 'usCollect.refused.other_contact', vars: { member: 'Ari', description: 'Trip' } });
     expect(noteOf({ kind: 'refused', why: 'contact', feeItemId: B }, rows)).toEqual({ key: 'usCollect.refused.contact', vars: { member: 'Ari', description: 'Trip' } });
     expect(noteOf({ kind: 'refused', why: 'not_due', feeItemId: C }, rows)).toEqual({ key: 'usCollect.refused.invalid', vars: {} });
     expect(noteOf({ kind: 'unknown' }, rows)).toEqual({ key: 'usCollect.unknown', vars: {} });
@@ -319,7 +322,7 @@ describe('the form (TST-INS-023, T-1813)', () => {
       fireEvent.click(screen.getByTestId(`us-copy-${A}`));
     });
     expect(writeText.mock.calls).toEqual([['https://pay.example/a']]);
-    // The same fees again: a new press, the same page.
+    // The same fee and contact again: a new press, the same page.
     await press();
     expect(calls(COLLECT)[3]!.headers['idempotency-key']).not.toBe(c[0]!.headers['idempotency-key']);
     expect(screen.getByTestId(`us-page-${A}`).getAttribute('href')).toBe('https://pay.example/a');
@@ -362,6 +365,25 @@ describe('the form (TST-INS-023, T-1813)', () => {
     expect(note()).toBe(COPY.en['usCollect.refused.invalid']);
     await press();
     expect(note()).toBe(COPY.en['usCollect.refused.invalid']);
+  });
+
+  it('a fee whose page has another contact is named, every row keeps what was typed, and the press without that row goes through', async () => {
+    replies[COLLECT] = [failed(409, 'IDEMPOTENCY_CONFLICT', { feeItemId: B, reason: 'other_contact' }), made()];
+    show();
+    fill(A);
+    fill(B);
+    await press();
+    expect(note()).toBe("A payment page was already made for Ari's fee (Tuition <b>) with other details. Use the same details or leave that row blank, then press again.");
+    for (const id of [A, B]) for (const f of ['name', 'email', 'mobile'] as const) expect(input(f, id).value).toBe(contact[f]);
+    fill(B, blank);
+    await press();
+    expect(calls(COLLECT).map((c) => (JSON.parse(c.body!) as { funders: { feeItemId: string }[] }).funders.map((f) => f.feeItemId))).toEqual([[A, B], [A]]);
+    expect(screen.getByTestId(`us-page-${A}`)).toBeTruthy();
+    expect(note()).toBe(COPY.en['usCollect.done']);
+  });
+
+  it('the development server does not print the arguments of a server action, which hold the contacts', () => {
+    expect(nextConfig.logging).toMatchObject({ serverFunctions: false });
   });
 
   it('a half-filled row is named at the row and nothing is called', async () => {
