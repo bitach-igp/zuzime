@@ -761,6 +761,7 @@ const en = {
   'fund.receipt.processingTitle': 'Payment being confirmed',
   'fund.receipt.paid': 'You paid {paid}',
   'fund.receipt.credited': '{credited} in the purse',
+  'fund.receipt.toCredit': '{credited} goes to the purse once confirmed',
   'fund.receipt.rate': 'At club rate version {version}',
   'fund.receipt.held': 'On hold until {date}. It becomes available then.',
   'fund.receipt.processing': 'Your bank is confirming it. The money appears once it does.',
@@ -887,6 +888,7 @@ const en = {
   'fx.wasConverted': 'Your earlier conversion went through and you received {total}. Get a new quote only to convert again.',
   'fx.processing': 'Your earlier conversion is still being processed. Try again shortly.',
   'fx.list.title': 'Your conversions',
+  'fx.list.earlier': 'Earlier conversions',
   'fx.list.processing': 'Being processed',
   'fx.list.converted': 'Converted',
   'fx.list.notConverted': 'Not converted',
@@ -2255,6 +2257,8 @@ const he: Record<CopyKey, string> = {
   'fund.receipt.processingTitle': 'התשלום ממתין לאישור',
   'fund.receipt.paid': 'שילמתם {paid}',
   'fund.receipt.credited': '{credited} בארנק',
+  // DRAFT, unreviewed (T-1953): joins the open Hebrew copy review.
+  'fund.receipt.toCredit': '{credited} ייכנסו לארנק לאחר האישור',
   'fund.receipt.rate': 'לפי גרסת שער מועדון {version}',
   'fund.receipt.held': 'בהמתנה עד {date}. הכסף יהיה זמין אז.',
   'fund.receipt.processing': 'הבנק מאשר את התשלום. הכסף יופיע לאחר האישור.',
@@ -2385,6 +2389,8 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1966): joins the open Hebrew copy review.
   'fx.processing': 'ההמרה הקודמת עדיין בטיפול. נסו שוב בעוד זמן קצר.',
   'fx.list.title': 'ההמרות שלכם',
+  // DRAFT, unreviewed (T-1953): joins the open Hebrew copy review.
+  'fx.list.earlier': 'המרות קודמות',
   'fx.list.processing': 'בטיפול',
   'fx.list.converted': 'הומר',
   'fx.list.notConverted': 'לא הומר',
