@@ -2474,6 +2474,28 @@ describe('back waits while a write is out, and only then (T-1943)', () => {
     expect(off()).toBe(true);
   });
 
+  it('wallet/transaction: taking back a payment on hold holds back until it is answered, and the rows read again do not', async () => {
+    const row = { id: 'row', kind: 'p2p', direction: 'out', amount: wire('100'), at: '2026-11-01T00:00:00Z', state: 'pending', transferId: 't', holdReleasesAt: '2999-01-01T00:00:00Z' };
+    let answer!: (v: unknown) => void;
+    let reading = false;
+    const wallet = {
+      listAccounts: () => (reading ? never() : Promise.resolve({ items: [{ id: 'a', currency: 'ILS', settled: wire('100'), holds: wire('100'), available: wire('0') }] })),
+      listTransactions: () => (reading ? never() : Promise.resolve({ items: [row] })),
+    };
+    const none = new Proxy({}, { get: () => () => Promise.reject(new Error('off')) });
+    const others = Object.fromEntries(['kyc', 'cards', 'status', 'proposals', 'displayName', 'recipientProfile', 'referral', 'qualification', 'perDiem', 'signInMethods'].map((k) => [k, none]));
+    await mountData('wallet/transaction', { ...others, wallet, pay: { cancelTransfer: () => new Promise((r) => (answer = r)) } }, { id: 'row', account: 'a' });
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    expect(off()).toBe(false);
+    await act(async () => void fireEvent.click(screen.getByTestId('tx-cancel')));
+    expect(off()).toBe(false);
+    await act(async () => void fireEvent.click(screen.getByTestId('tx-cancel-yes')));
+    expect(off()).toBe(true);
+    reading = true;
+    await act(async () => answer({ id: 't', state: 'cancelled' }));
+    expect(off()).toBe(false);
+  });
+
   it('payout/index and wallet: load more holds nothing, and an empty list has its way out', async () => {
     let calls = 0;
     await mountData('payout/index', { payouts: { list: () => (calls++ ? never() : Promise.resolve({ items: [payout], nextCursor: 'n' })) } });
