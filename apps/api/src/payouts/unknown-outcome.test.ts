@@ -9,10 +9,12 @@ import { AuditService } from '../audit/service.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { TransferService } from '../transfers/service.ts';
 import { runLoad } from '../wallet/loads.ts';
-import { CHECKING_TEMPLATE, COOL_OFF_MS, FAILED_TEMPLATE, runPayout, settleKey, STRANDED_AFTER_MS } from './service.ts';
+import { CHECKING_TEMPLATE, COOL_OFF_MS, FAILED_TEMPLATE, PayoutService, runPayout, settleKey, STRANDED_AFTER_MS } from './service.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -514,5 +516,196 @@ describe('T-1907: a hold that stopped part way is taken up again', () => {
     expect((await resume(key)).waiting).toBe('review');
     expect(await app.services.payouts.view(await transfer(key))).toMatchObject({ state: 'processing', beingChecked: true });
     expect(await heldCases(t.id)).toBe(1);
+  });
+});
+
+describe('T-2007: a payout is held before its payer is told, and the payer is told once', () => {
+  const notify = () => host.simulators.notify as NotifySimulator;
+  const holdNow = (t: unknown) => (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+  const due = async (id: string) => (await app.services.payouts.toBeTold(1000)).some((t) => t.id === id);
+  /** The payout sweep, for one payout: resumes it when it is listed, then finishes its hold when that is listed. Six minutes on, past the wait of a retry. */
+  async function sweep(key: string): Promise<void> {
+    advance(6 * 60_000);
+    const t = await transfer(key);
+    if ((await app.services.payouts.resumable(now, 1000)).some((x) => x.id === t.id)) await resume(key);
+    for (const held of (await app.services.payouts.toBeTold(1000)).filter((x) => x.id === t.id)) await app.services.payouts.tellHeld(held, now);
+  }
+  /** A payout first asked for more than 30 minutes ago and never answered: the next attempt holds it. Not yet marked as sent, so each step of the hold writes. */
+  async function stranded(devices = 1): Promise<string> {
+    for (let i = 2; i <= devices; i += 1) await app.services.identity.upsertDevice({ partyId: a, deviceId: `more-${i}`, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: `ExponentPushToken[more-${++n}]` });
+    const key = fresh();
+    vi.spyOn(sim(), 'createPayout').mockRejectedValue(new Error('socket closed'));
+    await expect(ask(a, key)).rejects.toThrow('socket closed');
+    expect((await transfer(key)).state).toBe('created');
+    advance(STRANDED_AFTER_MS + 60_000);
+    return key;
+  }
+  /** The process stops once a statement `after` names is committed: nothing it asks of the database afterwards happens. */
+  function stopsAfter(after: (sql: string, params: readonly unknown[]) => boolean): () => void {
+    let stopped = false;
+    const [query, transaction] = [db.query.bind(db), db.transaction.bind(db)];
+    const gone = () => Promise.reject(new Error('stopped'));
+    const spies = [
+      vi.spyOn(db, 'query').mockImplementation((async (sql: string, params: readonly unknown[] = []) => {
+        if (stopped) return gone();
+        const r = await query(sql, params);
+        stopped ||= after(sql, params);
+        return r;
+      }) as typeof db.query),
+      vi.spyOn(db, 'transaction').mockImplementation((async (fn: Parameters<typeof db.transaction>[0]) => {
+        if (stopped) return gone();
+        let last = false;
+        const r = await transaction((tx) => fn({ query: (sql, params) => ((last ||= after(sql, params ?? [])), tx.query(sql, params)) }));
+        stopped ||= last;
+        return r;
+      }) as typeof db.transaction),
+    ];
+    return () => {
+      expect(stopped).toBe(true);
+      for (const s of spies) s.mockRestore();
+    };
+  }
+  const marker = (kind: string) => (sql: string, params: readonly unknown[]) => sql.includes('insert into ops.workflow_marker') && params[0] === kind;
+
+  // Up to the marker the payout is as any other with no answer: the sweep asks the rail once more, under the same key, and holds it. From the marker on it does not.
+  it.each([
+    ['the case', (sql: string) => sql.includes('insert into ops.case'), 1, 1],
+    ['the transfer recorded as sent', (sql: string) => sql.includes('insert into ops.transfer_event'), 1, 1],
+    ['the marker', marker('payout_unconfirmed'), 0, 1],
+    ['the claim of the notice', marker('payout_checking_notice'), 0, 0],
+  ] as const)('a stop after %s, then the sweep: one case, one held payout', async (_step, after, railCalls, pushed) => {
+    const key = await stranded();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const asked = vi.spyOn(notify(), 'send');
+    const restart = stopsAfter(after);
+    await resume(key).catch(() => undefined);
+    restart();
+    const t = await transfer(key);
+    expect(asked).not.toHaveBeenCalled();
+    const rail = vi.spyOn(sim(), 'createPayout');
+    rail.mockClear();
+    for (let i = 0; i < 3; i += 1) await sweep(key);
+    expect(rail).toHaveBeenCalledTimes(railCalls);
+    expect(asked).toHaveBeenCalledTimes(pushed);
+    expect(await heldCases(t.id)).toBe(1);
+    expect((await resume(key)).waiting).toBe('review');
+    expect(await transfer(key)).toMatchObject({ state: 'submitted', journalId: expect.any(String) });
+    expect(await app.services.payouts.view(await transfer(key))).toMatchObject({ state: 'processing', beingChecked: true });
+    expect(await due(t.id)).toBe(false);
+  });
+
+  it('a push that never answers leaves the marker written, and neither the rail nor the push is asked for again', async () => {
+    const key = await stranded();
+    let answer!: () => void;
+    const asked = vi.spyOn(notify(), 'send').mockImplementation(() => new Promise((_, reject) => (answer = () => reject(new Error('late')))));
+    const run = resume(key);
+    await vi.waitFor(() => expect(asked).toHaveBeenCalledTimes(1));
+    const t = await transfer(key);
+    expect(await getMarker(db, 'payout_unconfirmed', t.id)).toBe('notice_due');
+    const rail = vi.spyOn(sim(), 'createPayout');
+    rail.mockClear();
+    await sweep(key);
+    expect((await ask(a, key)).beingChecked).toBe(true);
+    expect(rail).not.toHaveBeenCalled();
+    expect(asked).toHaveBeenCalledTimes(1);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    answer();
+    expect((await run).waiting).toBe('review');
+  });
+
+  it('two runs and a sweep that come to the claim at once ask for one push per device', async () => {
+    const key = await stranded(2);
+    const t = await transfer(key);
+    const asked = vi.spyOn(notify(), 'send');
+    // Each run waits before the case until both are there, so both hold; each claim waits until all three are there.
+    const barrier = (size: number) => {
+      let [here, open] = [0, () => undefined as void];
+      const all = new Promise<void>((r) => (open = r));
+      return { arrive: () => (++here === size && open(), all), here: () => here };
+    };
+    const [cases, claims] = [barrier(2), barrier(3)];
+    const query = db.query.bind(db);
+    vi.spyOn(db, 'query').mockImplementation((async (sql: string, params?: readonly unknown[]) => {
+      if (sql.includes('insert into ops.case')) await cases.arrive();
+      if (marker('payout_checking_notice')(sql, params ?? [])) await claims.arrive();
+      return query(sql, params);
+    }) as typeof db.query);
+    const runs = [resume(key), resume(key)];
+    await vi.waitFor(() => expect(claims.here()).toBe(2), 10_000);
+    const [due] = (await app.services.payouts.toBeTold(1000)).filter((x) => x.id === t.id);
+    const swept = app.services.payouts.tellHeld(due!, now);
+    expect((await Promise.all(runs)).map((r) => r.waiting)).toEqual(['review', 'review']);
+    await swept;
+    const keys = asked.mock.calls.map(([, k]) => k);
+    expect(keys).toHaveLength(2);
+    expect(new Set(keys).size).toBe(2);
+    expect(await heldCases(t.id)).toBe(1);
+  });
+
+  it('a payout held with the value `held` reads as held and is not told again, by the sweep or by another hold', async () => {
+    const key = await stranded();
+    const t = await transfer(key);
+    await putMarker(db, { kind: 'payout_unconfirmed', subjectId: t.id, value: 'held' });
+    expect(await app.services.payouts.isHeld(t)).toBe(true);
+    const asked = vi.spyOn(notify(), 'send');
+    await sweep(key);
+    await holdNow(t);
+    expect(await due(t.id)).toBe(false);
+    expect(asked).not.toHaveBeenCalled();
+    expect((await resume(key)).waiting).toBe('review');
+  });
+
+  it.each(['settled', 'failed'] as const)('a payout that ended (%s) after its hold gets no notice that it is being checked', async (status) => {
+    const key = fresh();
+    const lost = answerLost();
+    await expect(ask(a, key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    advance(STRANDED_AFTER_MS + 60_000);
+    railDown();
+    const restart = stopsAfter(marker('payout_unconfirmed'));
+    await resume(key).catch(() => undefined);
+    restart();
+    // The sweep has read it before it ends.
+    const [read] = (await app.services.payouts.toBeTold(1000)).filter((t) => t.idempotencyKey === key);
+    expect(read).toBeDefined();
+    expect((await hook(message(lost.made!.payoutId, { status }))).status).toBe(200);
+    expect((await transfer(key)).state).toBe(status);
+    expect(await due(read!.id)).toBe(false);
+    await sweep(key);
+    expect(await app.services.payouts.tellHeld(read!, now)).toBe(false);
+    expect(told(read!.id, CHECKING_TEMPLATE)).toBe(0);
+    expect(told(read!.id, FAILED_TEMPLATE)).toBe(status === 'failed' ? 1 : 0);
+  });
+
+  it('a payout that cooled off, whose hold stopped after the marker, is told once by the sweep', async () => {
+    const key = fresh();
+    expect((await ask(a, key, 300_000n)).state).toBe('cooling_off');
+    advance(COOL_OFF_MS);
+    railDown();
+    await expect(resume(key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    advance(STRANDED_AFTER_MS);
+    const restart = stopsAfter(marker('payout_unconfirmed'));
+    await resume(key).catch(() => undefined);
+    restart();
+    const t = await transfer(key);
+    expect(t.state).toBe('pending');
+    const asked = vi.spyOn(notify(), 'send');
+    const rail = vi.spyOn(sim(), 'createPayout');
+    rail.mockClear();
+    for (let i = 0; i < 2; i += 1) await sweep(key);
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(rail).not.toHaveBeenCalled();
+    expect(await due(t.id)).toBe(false);
+  });
+
+  it('a payout of another market is left to its own sweep', async () => {
+    const key = await stranded();
+    const restart = stopsAfter(marker('payout_unconfirmed'));
+    await resume(key).catch(() => undefined);
+    restart();
+    const { id } = await transfer(key);
+    const { d } = app.services.payouts as unknown as { d: ConstructorParameters<typeof PayoutService>[0] };
+    const elsewhere = new PayoutService({ ...d, transfers: new TransferService(db, 'US') });
+    expect((await elsewhere.toBeTold(1000)).map((t) => t.id)).not.toContain(id);
+    expect(await due(id)).toBe(true);
   });
 });
