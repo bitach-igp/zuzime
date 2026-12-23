@@ -10,13 +10,16 @@ import type { ControlsPatch } from './controls.ts';
 import { parseShipTo, type CloseReason, type PhysicalCardService } from './physical.ts';
 import type { ProvisioningService, Wallet } from './provisioning.ts';
 import type { JitService } from './jit.ts';
-import type { CardService, CardView } from './service.ts';
+import { funderCardView, type CardService, type CardView } from './service.ts';
 
 export function cardHandlers(cards: CardService, jit: JitService, provisioning: ProvisioningService, stepUp: StepUpService, physical: PhysicalCardService): Record<string, Handler> {
-  // A change's answer: wallet tokens and shipping go to the owner only, so a funder's answer has an empty list and no shipment (T-1973).
-  const viewFor = async (card: CardView, partyId: string) => {
-    if (!(await cards.getCard(partyId, card.id))) return { ...card, tokens: [] };
-    return card.type === 'physical' ? physical.view(card.id, partyId) : card;
+  // Makes a change and answers it: the owner gets the card, anyone else who may change it the narrow funder shape (T-1976).
+  // Whose card it is is read before the change, and the shipment after it is optional: a change that landed answers 200.
+  const change = async (id: string, partyId: string, make: () => Promise<CardView>) => {
+    const owner = (await cards.actorFor(partyId, id))?.by === 'member';
+    const card = await make();
+    if (!owner) return funderCardView(card);
+    return card.type === 'physical' ? physical.view(card.id, partyId, undefined, true) : card;
   };
   return {
     cardAuthorization: route(async (req: HttpRequest) => {
@@ -66,10 +69,10 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const key = requireIdempotencyKey(req);
       const b = (req.body ?? {}) as { status?: unknown; reason?: unknown };
       const id = req.params['id'] ?? '';
-      if (b.status === 'frozen') return ok(await viewFor(await cards.setStatus(p.partyId, id, 'frozen', key, req.now), p.partyId));
+      if (b.status === 'frozen') return ok(await change(id, p.partyId, () => cards.setStatus(p.partyId, id, 'frozen', key, req.now)));
       // Unfreezing and closing move money's exposure the other way: both need a fresh step-up.
       await requireStepUp(stepUp, req);
-      if (b.status === 'active') return ok(await viewFor(await cards.setStatus(p.partyId, id, 'active', key, req.now), p.partyId));
+      if (b.status === 'active') return ok(await change(id, p.partyId, () => cards.setStatus(p.partyId, id, 'active', key, req.now)));
       if (b.status === 'closed') {
         const reasons: readonly string[] = ['lost', 'stolen', 'damaged', 'other'];
         const reason = typeof b.reason === 'string' && reasons.includes(b.reason) ? (b.reason as CloseReason) : 'other';
@@ -97,7 +100,8 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const p = requirePrincipal(req);
       const key = requireIdempotencyKey(req);
       if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) throw new DomainError('VALIDATION_FAILED', 'A controls patch is required');
-      return ok(await viewFor(await cards.updateControls(p.partyId, req.params['id'] ?? '', req.body as ControlsPatch, key, req.now), p.partyId));
+      const id = req.params['id'] ?? '';
+      return ok(await change(id, p.partyId, () => cards.updateControls(p.partyId, id, req.body as ControlsPatch, key, req.now)));
     }),
   };
 }

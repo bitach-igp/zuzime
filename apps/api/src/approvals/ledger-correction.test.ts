@@ -15,6 +15,7 @@ import { reserveKey, unreserveKey } from '../fx/service.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import type { TransferKind } from '../transfers/service.ts';
 import type { TransferEvent } from '../transfers/state-machine.ts';
+import { closedRefundKey, refundKey } from '../wallet/load-refunds.ts';
 import { LedgerCorrections } from './ledger-correction.ts';
 
 let db: TestDatabase;
@@ -538,6 +539,124 @@ describe('a correction and its transfer take turns (T-1998)', () => {
     const listed = (await fx.list(party)).items;
     expect(listed.map((x) => [x.state, x.setAside])).toEqual(listed.map(() => ['not_converted', false]));
     expect(listed).toHaveLength(4);
+  });
+});
+
+describe('a correction and a refund of the load take turns (T-2013)', () => {
+  type Step = 'settle' | 'hold' | 'release' | 'closed';
+  type RefundOf = 'closure' | 'closed member';
+  /** What takes a refund to the state. */
+  const TO = { created: [], submitted: ['submit'], settled: ['submit', 'settle'], failed: ['submit', 'fail'], cancelled: ['cancel'] } as const satisfies Record<string, readonly TransferEvent[]>;
+  const FLOWS = [
+    { of: 'closure', steps: ['settle'] },
+    { of: 'closed member', steps: ['closed'] },
+  ] as const satisfies readonly { of: RefundOf; steps: readonly Step[] }[];
+  const under = (states: readonly (keyof typeof TO)[]) => FLOWS.flatMap((f) => states.map((state) => ({ ...f, state })));
+  let seq = 0;
+  const legs = [{ accountId: acct.ils, currency: 'ILS' as const, amountMinor: 700n }, { accountId: acct.ils2, currency: 'ILS' as const, amountMinor: -700n }];
+  const amount = { minor: 700n, currency: 'ILS' as const };
+  const apply = async (id: string, events: readonly TransferEvent[]) => {
+    for (const e of events) await app.services.transfers.apply(id, e, NOW);
+  };
+  /** A load that has ended, with the journals of `steps`: settled, or failed when it was refused for a closed member. */
+  async function load(steps: readonly Step[]) {
+    const key = `t2013-${++seq}-load`;
+    const party = uuidv7();
+    const t = await app.services.transfers.create({ idempotencyKey: key, kind: 'load', fromPartyId: party, toPartyId: party, amount }, NOW);
+    const journals: Partial<Record<Step, string>> = {};
+    for (const s of steps) journals[s] = (await app.services.ledger.post({ idempotencyKey: `${key}:${s}`, kind: 'load', transferId: t.id, postings: legs })).id;
+    await apply(t.id, ['submit', steps.includes('closed') ? 'fail' : 'settle']);
+    return { id: t.id, party, journal: (s: Step) => journals[s]! };
+  }
+  type Load = Awaited<ReturnType<typeof load>>;
+  const keyFor = (of: RefundOf, l: { id: string; party: string }, n = 1) => (of === 'closure' ? `${refundKey(l.party, l.id)}${n > 1 ? `:${n}` : ''}` : closedRefundKey(l.id));
+  async function refund(key: string, party: string, state: keyof typeof TO): Promise<string> {
+    const t = await app.services.transfers.create({ idempotencyKey: key, kind: 'refund', fromPartyId: party, amount }, NOW);
+    await apply(t.id, TO[state]);
+    return t.id;
+  }
+  const words = (state: keyof typeof TO, id: string) => (state === 'settled' ? `A refund of this load was made (${id})` : `A refund of this load is under way (${id})`);
+  const again = (id: string) => call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');
+  const proposed = async (journalId: string): Promise<string> => {
+    const p = await proposeAny(journalId);
+    expect(p.status, JSON.stringify(body(p))).toBe(201);
+    return body(p)['id'] as string;
+  };
+
+  it.each(under(['created', 'submitted', 'settled']))("the refund of the $of is $state: a proposal and an execution are refused, nothing is posted and the approval stays", async ({ of, steps, state }) => {
+    const l = await load(steps);
+    const journalId = l.journal(steps[0]);
+    const early = await proposed(journalId);
+    const refundId = await refund(keyFor(of, l), l.party, state);
+    const before = await balances();
+    expectRefused(await proposeAny(journalId), words(state, refundId));
+    expectRefused(await approveTwice(early), words(state, refundId));
+    expectRefused(await again(early), words(state, refundId));
+    expect(await reversalsOf(journalId)).toBe(0);
+    expect(await balances()).toEqual(before);
+    expect(await app.services.approvals.get(early)).toMatchObject({ status: 'approved', approvals: 2 });
+    expect((await app.services.audit.list(`journal:${journalId}`)).filter((e) => e.action === 'ledger_correction.execute')).toHaveLength(0);
+  });
+
+  it.each(under(['failed', 'cancelled']))("the refund of the $of ended $state: a proposal is accepted, and the approval refused before posts once", async ({ of, steps, state }) => {
+    const l = await load(steps);
+    const journalId = l.journal(steps[0]);
+    const early = await proposed(journalId);
+    const refundId = await refund(keyFor(of, l), l.party, 'created');
+    expectRefused(await approveTwice(early), words('created', refundId));
+    await apply(refundId, TO[state]);
+    await proposed(journalId);
+    for (let i = 0; i < 2; i += 1) expect((await again(early)).status).toBe(200);
+    expect(await reversalsOf(journalId)).toBe(1);
+  });
+
+  it.each([['the settle of a card load', ['settle'], 'settle', 'closure'], ['the hold of an ACH load', ['hold', 'release'], 'hold', 'closure'], ['the release of an ACH load', ['hold', 'release'], 'release', 'closure'], ['the booking of a refused load', ['closed'], 'closed', 'closed member'], ['the hold of a refused load', ['hold', 'closed'], 'hold', 'closed member']] as const)('%s and every correction in its line are judged by the load', async (_name, steps, step, of) => {
+    const l = await load(steps);
+    // The hold is corrected after the release over it.
+    if (step === 'hold' && of === 'closure') await correctIt(l.journal('release'));
+    const out = await correctIt(l.journal(step));
+    const back = await correctIt(out);
+    const refundId = await refund(keyFor(of, l), l.party, 'submitted');
+    expectRefused(await proposeAny(back), words('submitted', refundId));
+    await apply(refundId, ['fail']);
+    const outAgain = await correctIt(back);
+    const next = of === 'closure' ? await refund(keyFor(of, l, 2), l.party, 'settled') : undefined;
+    if (next) expectRefused(await proposeAny(outAgain), words('settled', next));
+    expect(await reversalsOf(outAgain)).toBe(0);
+  });
+
+  it.each(['hold', 'release'] as const)('the %s of a refunded ACH load is refused at the first correction', async (step) => {
+    const l = await load(['hold', 'release']);
+    const refundId = await refund(keyFor('closure', l), l.party, 'settled');
+    expectRefused(await proposeAny(l.journal(step)), words('settled', refundId));
+  });
+
+  it('a refund under a numbered key counts, beside earlier ones that were cancelled', async () => {
+    const l = await load(['settle']);
+    for (const n of [1, 2]) await refund(keyFor('closure', l, n), l.party, 'cancelled');
+    const early = await proposed(l.journal('settle'));
+    const refundId = await refund(keyFor('closure', l, 3), l.party, 'submitted');
+    expectRefused(await proposeAny(l.journal('settle')), words('submitted', refundId));
+    expectRefused(await approveTwice(early), words('submitted', refundId));
+  });
+
+  it('a refund of another load, and one of another member, hold nothing back', async () => {
+    const l = await load(['settle']);
+    const other: Load = await load(['settle']);
+    await refund(keyFor('closure', { id: other.id, party: l.party }), l.party, 'settled');
+    await refund(keyFor('closed member', other), l.party, 'settled');
+    await refund(keyFor('closure', { id: l.id, party: other.party }), other.party, 'settled');
+    await correctIt(l.journal('settle'));
+    expect(await reversalsOf(l.journal('settle'))).toBe(1);
+  });
+
+  it.each(FLOWS)("the correction of the refund of the $of that was made leaves its load closed for correction", async ({ of, steps }) => {
+    const l = await load(steps);
+    const key = keyFor(of, l);
+    const refundId = await refund(key, l.party, 'settled');
+    const paid = await app.services.ledger.post({ idempotencyKey: `${key}:settle`, kind: 'refund', transferId: refundId, postings: legs });
+    await correctIt(paid.id);
+    expectRefused(await proposeAny(l.journal(steps[0])), words('settled', refundId));
   });
 });
 

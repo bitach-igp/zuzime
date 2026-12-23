@@ -42,12 +42,12 @@ import { linkRef, refOf } from '../ops/external-ref.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { openPaidAfterExpiryCase, PAGE_EXPIRED, reopenableCase } from './load-cases.ts';
+import { CLOSED_REFUND_PREFIX, closedRefundKey } from './load-refunds.ts';
 import { anyClosed, MEMBER_CLOSED, noneClosed } from './member-closed.ts';
 
 /** The suspense journal of a refused load, on the load transfer. Not `settleKey`: a replay of `settle` must never find it and settle the load. */
 export const closedKey = (workflowId: string): string => `${workflowId}:closed`;
-/** The refund transfer's idempotency key; its prefix never matches the closure's `closure:{partyId}:` refunds. */
-export const closedRefundKey = (loadTransferId: string): string => `closed-load:${loadTransferId}`;
+export { closedRefundKey };
 export const CLOSED_JOURNAL_KIND = 'load_member_closed';
 export const CLOSED_CASE = 'load_member_closed';
 export const CLOSED_REFUND_FAILED_CASE = 'load_member_closed_refund_failed';
@@ -442,7 +442,6 @@ const refundOpenGuard = (refundId: string) => async (tx: SqlClient): Promise<voi
 
 const loadIdOf = (refund: Transfer): string => refund.idempotencyKey.slice(CLOSED_REFUND_PREFIX.length);
 
-const CLOSED_REFUND_PREFIX = 'closed-load:';
 /** A refund the vendor has not confirmed or refused this long after the refund transfer was made is put in front of a person. */
 export const REFUND_UNCONFIRMED_AFTER_MS = 24 * 3_600_000;
 export const REFUND_UNCONFIRMED = 'REFUND_UNCONFIRMED';

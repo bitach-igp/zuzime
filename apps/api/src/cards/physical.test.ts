@@ -69,6 +69,12 @@ describe('ordering (TST-CRD-009)', () => {
     expect(Object.keys(card).sort()).toEqual(['controls', 'id', 'last4', 'lockedByFunder', 'shipping', 'status', 'tokens', 'type']);
     expect((await order(IL)).body).toMatchObject({ id: card.id });
     expect((await order(US, 'physical-order-2')).status).toBe(409);
+    // The order has landed: the same key answers it even when the processor cannot say where the shipment is (T-1976).
+    const down = vi.spyOn(CardIssuingSimulator.prototype, 'getCard').mockRejectedValue(new CardIssuingError('PROVIDER_UNAVAILABLE', 'down'));
+    const again = await order(IL);
+    down.mockRestore();
+    expect(again).toMatchObject({ status: 201, body: { id: card.id, type: 'physical' } });
+    expect(again.body).not.toHaveProperty('shipping');
     // The address is forwarded, never stored.
     const dump = JSON.stringify((await db.query(`select * from cards.card`)).rows);
     expect(dump).not.toContain('Herzl');
