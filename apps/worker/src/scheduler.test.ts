@@ -159,6 +159,21 @@ describe('Scheduler', () => {
     expect(lines[0]).toEqual({ event: 'job_ran', fields: { job: 'outbox-publish', ms: 0, published: 3, failed: 1 } });
   });
 
+  it('the webhook delivery counts ride the same line, and a delivery error by its class alone (T-1826)', async () => {
+    const counts = { delivered: 4, retried: 3, exhausted: 2, unrecorded: 1 };
+    const job = (name: string, deliveryError: unknown): Job => ({ name, scope: 'club', everyMs: 10_000, run: async () => ({ ...counts, deliveryError }) });
+    const { log, lines } = recorder();
+    const s = new Scheduler([job('class', '23-514'), job('text', 'refused msg_1'), job('none', undefined)], noLock, log);
+    s.start();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await s.stop();
+    expect(lines.map((l) => l.fields)).toEqual([
+      { job: 'class', ms: 0, ...counts, error: '23-514' },
+      { job: 'text', ms: 0, ...counts },
+      { job: 'none', ms: 0, ...counts },
+    ]);
+  });
+
   it('P5: a run that returns a fixed-word `skipped` logs it on job_ran, and only that (T-1483); a non-string or malformed one is dropped', async () => {
     const jobs: Job[] = [
       { name: 'stood-down', scope: 'market', everyMs: 60_000, run: async () => ({ skipped: 'crowded_hosted_recon', breaks: 3 }) },

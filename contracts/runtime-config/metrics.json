@@ -103,6 +103,26 @@
       "name": "transfer.stuck"
     },
     {
+      "dimensions": [],
+      "name": "webhook.claim_failed"
+    },
+    {
+      "dimensions": [],
+      "name": "webhook.delivery_exhausted"
+    },
+    {
+      "dimensions": [],
+      "name": "webhook.delivery_failed"
+    },
+    {
+      "dimensions": [],
+      "name": "webhook.delivery_succeeded"
+    },
+    {
+      "dimensions": [],
+      "name": "webhook.delivery_unrecorded"
+    },
+    {
       "dimensions": [
         "market"
       ],
