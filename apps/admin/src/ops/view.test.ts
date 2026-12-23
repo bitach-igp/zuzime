@@ -3,6 +3,7 @@
 // finance record it; the note is 1 to 500 characters; a suspense case prefills the deposit form with its credit
 // in bigint, and a payload that is not a credit prefills nothing; the filter ignores what it does not know. A decision
 // carries the version of the case on the screen, and a case that changed since is shown as it is now (T-2001).
+import { readFileSync } from 'node:fs';
 import { isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -214,6 +215,36 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS.load_returned_after_release.hint).toContain('Any other code: the provider reported');
     // The case does not follow what happens later, so the hint asks for today's state before anyone pays.
     expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/Before anyone repays the payer, check .*wallet.*other cases.*suspense.*already repaid by a return or by our own refund/);
+  });
+
+  it('T-2003: the kinds, their words and the enum of the contract are one set', () => {
+    const contract = /^ {4}OpsCaseKind:\n {6}type: string\n {6}enum: \[([^\]]+)\]/m.exec(readFileSync(new URL('../../../../contracts/openapi.yaml', import.meta.url), 'utf8'))![1]!.split(/,\s*/).sort();
+    expect([...KINDS].sort()).toEqual(contract);
+    expect(Object.keys(KIND_WORDS).sort()).toEqual(contract);
+  });
+
+  it('T-2003: the US fee and funding kinds follow payout_account_mismatch, in words that say what to check and what a decision does, and name no provider', () => {
+    const two = ['us_fee_collection', 'us_funding_failed'] as const;
+    expect(KINDS.slice(KINDS.indexOf('payout_account_mismatch') + 1, KINDS.indexOf('payout_account_mismatch') + 3)).toEqual(two);
+    expect(two.map((k) => KIND_WORDS[k].label)).toEqual(['US fee payment to check', 'US funding request to check']);
+    for (const k of two) {
+      expect(KIND_WORDS[k].hint, k).not.toMatch(/crowded|stripe/i);
+      expect(KIND_WORDS[k].hint, k).toContain('Resolving and dismissing only close this review');
+      expect(KIND_WORDS[k].hint, k).toContain('RUN-09');
+      expect(filterFrom({ kind: k }), k).toEqual({ kind: k });
+      expect(groupByKind([suspense({ id: k, kind: k, payload: {} })]).map((g) => g.kind), k).toEqual([k]);
+      expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), OPS), k).toEqual({ assign: true, resolve: true, dismiss: true, record: false });
+      expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), SUPPORT), k).toEqual({ assign: false, resolve: false, dismiss: false, record: false });
+    }
+    const [fee, funding] = [KIND_WORDS.us_fee_collection.hint, KIND_WORDS.us_funding_failed.hint];
+    for (const reason of ['amount_mismatch', 'paid_twice', 'refunded', 'paid_after_waive', 'page_unclear', 'page_not_linked']) expect(fee).toContain(reason);
+    expect(fee).toContain('Compare the fee with the payment and the payment pages at the provider');
+    expect(fee).toContain("refunded there by the institution's finance staff");
+    expect(fee).toContain('no payment page is made and no fee is marked paid');
+    expect(fee).toContain('The same fee or payment with the same reason is not reopened');
+    for (const reason of ['send_unknown', 'rejected', 'returned', '_after_posting']) expect(funding).toContain(reason);
+    expect(funding).toMatch(/Read the payment at the bank before anything is sent again: a new request needs a new quote and a second approver/);
+    expect(funding).toContain('The same request with the same reason is not reopened');
   });
 });
 

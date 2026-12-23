@@ -21,6 +21,8 @@ import { RESUME_BLOCKED_CASE as MOVE_RESUME_BLOCKED_CASE } from '../wallet/per-d
 import { STUCK_CASE as CREDIT_STUCK_CASE, RAIL_CASE } from '../wallet/per-diem-credit.ts';
 import { RESUME_BLOCKED_CASE as ALLOWANCE_RESUME_BLOCKED_CASE } from '../institutions/allowance/resume.ts';
 import { PAYMENT_CONFLICT_CASE, LATE_LEG_CASE } from '../institutions/allowance/activities.ts';
+import { US_FEE_CASE } from '../institutions/us-collections.ts';
+import { US_FUNDING_CASE } from '../institutions/us-funding.ts';
 import { OWNER_REJECTED_CASE, OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_BANK_ANSWERED, PERDIEM_OPEN_OUTCOME, PERDIEM_OPEN_REPLAY, PERDIEM_OPEN_UNCONFIRMED_CASE } from '../wallet/member-accounts.ts';
 import { PER_DIEM_CLOSURE_CASE } from '../wallet/closure.ts';
 import { LOAD_ACCOUNT_CONFLICT_CASE } from '../wallet/load-accounts.ts';
@@ -51,6 +53,9 @@ export const OPS_CASE_KINDS = [
   // LOAD_CREDIT_REFUSED_CASE or LOAD_UNKNOWN_CASE is decided, resolved or dismissed alike, its next check asks the provider again.
   LOAD_CREDIT_REFUSED_CASE, LOAD_UNKNOWN_CASE, LOAD_RETURNED_CASE, LOAD_PAID_TWICE_CASE, LOAD_PAID_AFTER_EXPIRY_CASE, LOAD_PAID_AFTER_FAILURE_CASE,
   CLOSED_CASE, CLOSED_REFUND_FAILED_CASE, CLOSED_RETURNED_CASE, LOAD_ACCOUNT_CONFLICT_CASE,
+  // T-2003: a US fee whose payment or payment page does not match it, and a US funding request that did not go through. A decision writes the case and its
+  // audit row only, and neither is opened again for the same reason.
+  US_FEE_CASE, US_FUNDING_CASE,
 ] as const;
 export type OpsCaseKind = (typeof OPS_CASE_KINDS)[number];
 export type CaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
@@ -144,6 +149,8 @@ const amountText = (v: unknown): string => {
   const m = v as { minor?: unknown; currency?: unknown } | null | undefined;
   return minorText(m?.minor) && (m?.currency === 'USD' || m?.currency === 'ILS') ? `${m.currency} ${minorText(m.minor)}` : '';
 };
+/** A fact with the word that says what it is, or nothing when the fact is not echoed. */
+const named = (word: string, text: string): string => (text ? `${word} ${text}` : '');
 const paymentsText = (v: unknown): string => (Array.isArray(v) && v.length > 0 ? `${v.length} payment${v.length === 1 ? '' : 's'}` : '');
 
 function summaryOf(r: Row): string {
@@ -206,6 +213,12 @@ function summaryOf(r: Row): string {
         return ['closed member load returned', codeText(p['failureCode']), loadWord(p['refundState']) ? `refund ${loadWord(p['refundState'])}` : '', loadWord(p['stage']), uuidText(p['transferId'])];
       case LOAD_ACCOUNT_CONFLICT_CASE:
         return ['funding account conflict', codeText(p['code']), uuidText(p['partyId'])];
+      case US_FEE_CASE: {
+        const pages = p['intentRefs'];
+        return ['US fee to check', codeText(p['reason']), named('paid', amountText(p['paid'])), named('owed', amountText(p['owed'])), Array.isArray(pages) ? `${pages.length} payment page${pages.length === 1 ? '' : 's'}` : '', named('fee', uuidText(p['feeItemId'])), named('institution', uuidText(p['institutionId']))];
+      }
+      case US_FUNDING_CASE:
+        return ['US funding request', amountText(p['amount']), codeText(p['reason']), named('request', uuidText(p['requestId'])), named('institution', uuidText(p['institutionId']))];
       default:
         return [str(p['summary']) || str(p['reason']).replace(/_/g, ' ')];
     }
