@@ -226,17 +226,17 @@ describe('routing on the session', () => {
 
   it('signing out forgets the answer to an eSIM purchase and to a lost-card report (T-1958)', async () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
-    const { latePurchase } = await import('./club/esim.model.ts');
+    const { heldPurchases } = await import('./club/esim.model.ts');
     const { lateReport } = await import('./card/card.model.ts');
     const deps = createRootDeps(config);
     const router = memoryRouter('/');
     deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
     const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
-    latePurchase.set({ failed: true });
+    heldPurchases.set({ orders: [], failed: true });
     lateReport.set({ answer: { cardId: 'c', failed: true, physical: false } });
     deps.session.signOut();
     rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'sign-in']} />);
-    expect(latePurchase.get()).toEqual({});
+    expect(heldPurchases.get()).toEqual({ orders: [] });
     expect(lateReport.get()).toEqual({});
   });
 

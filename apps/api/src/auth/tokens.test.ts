@@ -214,3 +214,180 @@ describe('TokenService writes a session against the account as it is (T-1889, RE
     });
   }
 });
+
+describe('signOut ends one device (T-1742, REQ-AUTH-007)', () => {
+  let db: TestDatabase;
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  beforeAll(async () => {
+    db = await createTestDatabase();
+  }, 60_000);
+  afterAll(async () => db.close());
+
+  const kinds: [string, () => IdentityRepository][] = [
+    ['in memory', () => new InMemoryIdentityRepository()],
+    ['Postgres (PGlite)', () => new PostgresIdentityRepository(db, pii)],
+  ];
+  const refused = { code: 'UNAUTHENTICATED' };
+  const PUSH = 'ExponentPushToken[one]';
+
+  for (const [name, make] of kinds) {
+    describe(name, () => {
+      async function stack() {
+        const clock = fixedClock() as AdvanceableClock;
+        const repo = make();
+        const partyId = randomUUID();
+        // Install ids are of this test alone: the PGlite database is shared by the block.
+        const [phone, tablet] = [`phone-${partyId}`, `tablet-${partyId}`];
+        await member(repo, partyId);
+        const svc = new TokenService(repo, await generateSigningKey(), { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
+        const signIn = (deviceId = phone, who = partyId) => svc.issue({ partyId: who, deviceId });
+        const addDevice = async (deviceId: string, pushToken?: string, who = partyId) => {
+          const at = clock.now().toISOString();
+          await repo.upsertDevice({ partyId: who, deviceId, firstSeenAt: at, lastSeenAt: at, ...(pushToken ? { pushToken } : {}) });
+        };
+        const pushOf = async (deviceId: string, who = partyId) => (await repo.listDevices(who)).find((d) => d.deviceId === deviceId)?.pushToken;
+        const reasons = async (who = partyId) => (await repo.listSessions(who)).map((x) => x.revokedReason ?? 'live').sort();
+        return { clock, repo, svc, partyId, phone, tablet, signIn, addDevice, pushOf, reasons };
+      }
+
+      it('a current token ends the session, its access token and its refresh family, with the reason signed_out', async () => {
+        const s = await stack();
+        const pair = await s.signIn();
+        await expect(s.svc.signOut(pair.refreshToken)).resolves.toBeUndefined();
+        await expect(s.svc.verifyAccess(pair.accessToken)).rejects.toMatchObject(refused);
+        await expect(s.svc.refresh(pair.refreshToken, s.phone)).rejects.toMatchObject(refused);
+        expect(await s.reasons()).toEqual(['signed_out']);
+      });
+
+      it('an already rotated token of a live family ends it the same way, the newest token included', async () => {
+        const s = await stack();
+        const first = await s.signIn();
+        const second = await s.svc.refresh(first.refreshToken, s.phone);
+        await expect(s.svc.signOut(first.refreshToken)).resolves.toBeUndefined();
+        await expect(s.svc.verifyAccess(second.accessToken)).rejects.toMatchObject(refused);
+        await expect(s.svc.refresh(second.refreshToken, s.phone)).rejects.toMatchObject(refused);
+        expect(await s.reasons()).toEqual(['signed_out']);
+      });
+
+      it('two sessions on one device both end; another device of the member stays signed in and keeps its push token', async () => {
+        const s = await stack();
+        const [a, b, other] = [await s.signIn(), await s.signIn(), await s.signIn(s.tablet)];
+        await s.addDevice(s.phone, PUSH);
+        await s.addDevice(s.tablet, 'ExponentPushToken[tablet]');
+        await s.svc.signOut(a.refreshToken);
+        await expect(s.svc.verifyAccess(b.accessToken)).rejects.toMatchObject(refused);
+        await expect(s.svc.verifyAccess(other.accessToken)).resolves.toMatchObject({ deviceId: s.tablet });
+        expect(await s.reasons()).toEqual(['live', 'signed_out', 'signed_out']);
+        expect([await s.pushOf(s.phone), await s.pushOf(s.tablet)]).toEqual([undefined, 'ExponentPushToken[tablet]']);
+      });
+
+      it('two members on one device id: the caller alone is signed out, and the other keeps the push token', async () => {
+        const s = await stack();
+        const other = randomUUID();
+        await member(s.repo, other);
+        const [mine, theirs] = [await s.signIn(), await s.signIn(s.phone, other)];
+        await s.addDevice(s.phone, PUSH);
+        await s.addDevice(s.phone, PUSH, other);
+        await s.svc.signOut(mine.refreshToken);
+        await expect(s.svc.verifyAccess(theirs.accessToken)).resolves.toMatchObject({ partyId: other });
+        expect([await s.reasons(), await s.reasons(other)]).toEqual([['signed_out'], ['live']]);
+        expect([await s.pushOf(s.phone), await s.pushOf(s.phone, other)]).toEqual([undefined, PUSH]);
+      });
+
+      it('a push token registered after the sign-out read the row stays', async () => {
+        const s = await stack();
+        const pair = await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        const read = s.repo.listDevices;
+        s.repo.listDevices = async function (this: IdentityRepository, who) {
+          const rows = await read.call(this, who);
+          await this.setPushToken(who, s.phone, 'ExponentPushToken[newer]');
+          return rows;
+        };
+        await s.svc.signOut(pair.refreshToken);
+        s.repo.listDevices = read;
+        expect(await s.pushOf(s.phone)).toBe('ExponentPushToken[newer]');
+        expect(await s.reasons()).toEqual(['signed_out']);
+      });
+
+      it('a device with no row, and one with no push token, sign out without an error', async () => {
+        const s = await stack();
+        await expect(s.svc.signOut((await s.signIn()).refreshToken)).resolves.toBeUndefined();
+        await s.addDevice(s.phone);
+        await expect(s.svc.signOut((await s.signIn()).refreshToken)).resolves.toBeUndefined();
+        expect(await s.reasons()).toEqual(['signed_out', 'signed_out']);
+      });
+
+      it('any token of an ended family leaves a newer session of the device, and its push token, alone', async () => {
+        const s = await stack();
+        const first = await s.signIn();
+        const second = await s.svc.refresh(first.refreshToken, s.phone);
+        await s.svc.signOut(second.refreshToken);
+        const newer = await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        for (const old of [first.refreshToken, second.refreshToken]) await expect(s.svc.signOut(old)).resolves.toBeUndefined();
+        await expect(s.svc.verifyAccess(newer.accessToken)).resolves.toMatchObject({ deviceId: s.phone });
+        expect(await s.reasons()).toEqual(['live', 'signed_out']);
+        expect(await s.pushOf(s.phone)).toBe(PUSH);
+      });
+
+      it('a family that ended after the sign-out looked it up counts as ended: the session begun since stays', async () => {
+        const s = await stack();
+        const pair = await s.signIn();
+        const read = s.repo.findSessionByRefreshHash;
+        let newer: { accessToken: string } | undefined;
+        s.repo.findSessionByRefreshHash = async (hash) => {
+          const found = await read.call(s.repo, hash);
+          s.repo.findSessionByRefreshHash = read;
+          await s.svc.signOut(pair.refreshToken);
+          newer = await s.signIn();
+          return found;
+        };
+        await s.svc.signOut(pair.refreshToken);
+        await expect(s.svc.verifyAccess(newer!.accessToken)).resolves.toMatchObject({ deviceId: s.phone });
+        expect(await s.reasons()).toEqual(['live', 'signed_out']);
+      });
+
+      it('a family past its 30 days has ended: its own session is closed as expired and a newer one of the device stays', async () => {
+        const s = await stack();
+        const old = await s.signIn();
+        s.clock.advance(30 * 24 * 3_600_000);
+        const newer = await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        await expect(s.svc.signOut(old.refreshToken)).resolves.toBeUndefined();
+        await expect(s.svc.verifyAccess(newer.accessToken)).resolves.toMatchObject({ deviceId: s.phone });
+        expect(await s.reasons()).toEqual(['expired', 'live']);
+        expect(await s.pushOf(s.phone)).toBe(PUSH);
+      });
+
+      it('an unknown token and a second call change nothing and do not throw', async () => {
+        const s = await stack();
+        const pair = await s.signIn();
+        await expect(s.svc.signOut(`rt_${randomBytes(32).toString('base64url')}`)).resolves.toBeUndefined();
+        expect(await s.reasons()).toEqual(['live']);
+        await s.svc.signOut(pair.refreshToken);
+        const after = await s.repo.listSessions(s.partyId);
+        s.clock.advance(1_000);
+        await expect(s.svc.signOut(pair.refreshToken)).resolves.toBeUndefined();
+        expect(await s.repo.listSessions(s.partyId)).toEqual(after);
+      });
+
+      it('is one transaction: when the push token cannot be cleared the sessions stay as they were', async () => {
+        const s = await stack();
+        const pair = await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        s.repo.clearPushTokenIf = async () => Promise.reject(new Error('store down'));
+        await expect(s.svc.signOut(pair.refreshToken)).rejects.toThrow('store down');
+        expect(await s.reasons()).toEqual(['live']);
+      });
+
+      it('a session with no account behind it is ended too', async () => {
+        const s = await stack();
+        const [partyId, token] = [randomUUID(), `rt_${randomUUID()}`];
+        await s.repo.createSession({ sessionId: randomUUID(), partyId, deviceId: s.phone, roles: ['member'], currentRefreshHash: sha256Url(token), rotatedHashes: [], createdAt: s.clock.now().toISOString(), refreshExpiresAt: new Date(s.clock.now().getTime() + 60_000).toISOString() });
+        await s.svc.signOut(token);
+        expect(await s.reasons(partyId)).toEqual(['signed_out']);
+      });
+    });
+  }
+});

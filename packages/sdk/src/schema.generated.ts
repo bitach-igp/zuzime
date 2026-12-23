@@ -1764,6 +1764,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/auth/sign-out": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Sign out of this device; its sessions and refresh tokens end
+         * @description REQ-AUTH-007 (T-1742). Authenticated by the refresh token, so an expired access token never stops a sign-out. No body: the member and the device are those of the session the token belongs to. Every live session of the member on that device ends with its access tokens, step-ups and refresh tokens, and the device's push token is cleared. The member's other devices and connected assistants stay, as does any other member who uses the device. 204 for a current or rotated token, an unknown one, one whose session has already ended (a session begun on the device since then stays) and a repeated call, so a retry is harmless and no Idempotency-Key is needed. Errors: 401 UNAUTHENTICATED without a bearer token, or with an access token that does not verify; 429 RATE_LIMITED past a per-address limit of its own, with `retryAfterSeconds`.
+         */
+        readonly post: operations["signOut"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/auth/social/callback": {
         readonly parameters: {
             readonly query?: never;
@@ -10869,6 +10889,25 @@ export interface operations {
                 content: {
                     readonly "application/json": components["schemas"]["PasskeyRegisterResult"];
                 };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly signOut: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Signed out */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
             readonly default: components["responses"]["Problem"];
         };
