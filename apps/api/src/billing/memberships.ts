@@ -40,6 +40,8 @@ interface Row {
 
 /** `ops.workflow_marker` kind of a key whose subscription a lost race ended (T-0770); the claim is the key. */
 const LOST_KEY_KIND = 'membership_lost_key';
+/** The ops case of a subscription at the billing provider with no membership here. */
+export const ORPHAN_SUBSCRIPTION_CASE = 'membership_orphan_subscription';
 
 export class MembershipService {
   private readonly db: Database;
@@ -149,7 +151,10 @@ export class MembershipService {
     try {
       await this.billing.cancel(subscriptionId, 'now', `lost:${createHash('sha256').update(key).digest('hex').slice(0, 40)}`);
     } catch (e) {
-      await openCase(this.db, { kind: 'membership_orphan_subscription', dedupeKey: `membership-orphan:${subscriptionId}`, severity: 'high', payload: { memberPartyId, subscriptionId, reason: e instanceof Error ? e.message.slice(0, 200) : 'cancel failed' }, now });
+      // The code only, never the text: a provider's message may name a person.
+      const code = (e as { code?: unknown } | null | undefined)?.code;
+      const reason = typeof code === 'string' && /^[A-Z0-9_]{1,63}$/.test(code) ? code : 'UNKNOWN';
+      await openCase(this.db, { kind: ORPHAN_SUBSCRIPTION_CASE, dedupeKey: `membership-orphan:${subscriptionId}`, severity: 'high', payload: { memberPartyId, subscriptionId, reason }, now });
     }
   }
 

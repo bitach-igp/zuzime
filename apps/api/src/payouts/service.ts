@@ -89,6 +89,8 @@ const ERROR_CODE = /^([A-Z_]{1,31}|[0-9A-Z]{5})$/;
 const ATTEMPT_KIND = 'payout_attempt';
 const REFUSED = 'refused';
 export const UNMATCHED_CASE = 'payout_webhook_unmatched';
+/** Only older rows have this kind (T-1907): nothing opens it, and the ops queue still lists and decides them (T-1766). */
+export const STRANDED_CASE = 'payout_stranded';
 export type PayoutState = 'cooling_off' | 'awaiting_second_approval' | 'submitted' | 'processing' | 'settled' | 'failed' | 'reversed' | 'rejected' | 'cancelled';
 /** A second finance member rejected the payout: the transfer fails with this code before anything moved. */
 export const REJECTED = 'REJECTED';

@@ -374,6 +374,23 @@ describe('a full sub-account quota (T-0753)', () => {
     expect(c.rows[0]!.opened_at.toISOString()).toBe(later.toISOString());
   });
 
+  it('T-1766: a decided quota case, refused again, is open with no decision on it, the count up by one, and is still one row', async () => {
+    await db.query(`delete from ops.case where dedupe_key = 'subaccount-quota'`);
+    const { service } = build();
+    full();
+    const row = async () => (await db.query(`select status, payload, decided_by, decided_at, decision_note from ops.case where dedupe_key = 'subaccount-quota'`)).rows;
+    for (const status of ['resolved', 'dismissed']) {
+      await refused(service.open({ partyId: uuidv7(), purpose: PURPOSE }, NOW));
+      await db.query(`update ops.case set status = $1, decided_by = 'ops-admin-a', decided_at = $2, decision_note = 'Quota asked for' where dedupe_key = 'subaccount-quota'`, [status, NOW]);
+      await refused(service.open({ partyId: uuidv7(), purpose: PURPOSE }, new Date(NOW.getTime() + 60_000)));
+      // A decided case counts from the refusals after the decision: 1, not the old count carried over.
+      expect(await row(), status).toEqual([{ status: 'open', payload: { refused: 1 }, decided_by: null, decided_at: null, decision_note: null }]);
+      await refused(service.open({ partyId: uuidv7(), purpose: PURPOSE }, new Date(NOW.getTime() + 120_000)));
+      // While it is open again the count goes up by one.
+      expect(await row(), status).toEqual([{ status: 'open', payload: { refused: 2 }, decided_by: null, decided_at: null, decision_note: null }]);
+    }
+  });
+
   it('a reopen after two refusals starts again at 1 (the count is not carried over) and the case is open', async () => {
     await db.query(`delete from ops.case where dedupe_key = 'subaccount-quota'`);
     const { service } = build();

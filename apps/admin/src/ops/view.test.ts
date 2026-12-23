@@ -189,6 +189,32 @@ describe('T-0931 ops queue model', () => {
     expect(actionsFor(suspense({ id: 'f', kind: k, payload: {} }), SUPPORT)).toEqual({ assign: false, resolve: false, dismiss: false, record: false });
   });
 
+  it('T-1766: every kind has a label and a hint; the six others say what to check first, that a decision only closes the review, and name no provider', () => {
+    for (const k of Object.keys(KIND_WORDS) as (keyof typeof KIND_WORDS)[]) {
+      expect(KINDS.filter((x) => x === k), k).toHaveLength(1);
+      expect(KIND_WORDS[k].label.length, k).toBeGreaterThan(0);
+      expect(KIND_WORDS[k].hint.length, k).toBeGreaterThan(0);
+    }
+    const six = ['payout_stranded', 'platform_fee_charge_unconfirmed', 'membership_orphan_subscription', 'fx_rate_deviation', 'subaccount_quota_full', 'apple_revoke_failed'] as const;
+    for (const k of six) {
+      expect(KINDS, k).toContain(k);
+      expect(KIND_WORDS[k]?.label, k).toMatch(/^[A-Z][A-Za-z ,-]+$/);
+      expect(`${KIND_WORDS[k].label} ${KIND_WORDS[k].hint}`, k).not.toMatch(/crowded|stripe/i);
+      expect(KIND_WORDS[k].hint, k).toContain('Before you decide');
+      expect(KIND_WORDS[k].hint, k).toContain('Resolving and dismissing only close this review');
+      expect(filterFrom({ kind: k }), k).toEqual({ kind: k });
+      expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), OPS), k).toEqual({ assign: true, resolve: true, dismiss: true, record: false });
+      expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), SUPPORT), k).toEqual({ assign: false, resolve: false, dismiss: false, record: false });
+    }
+    expect(KIND_WORDS.payout_stranded.hint).toContain('shows failed and its journal is reversed');
+    expect(KIND_WORDS.payout_stranded.hint).toContain('RUN-01');
+    expect(KIND_WORDS.platform_fee_charge_unconfirmed.hint).toContain('never charges again');
+    expect(KIND_WORDS.fx_rate_deviation.hint).toContain('the next refused offer reopens it');
+    expect(KIND_WORDS.subaccount_quota_full.hint).toContain('next refusal while the quota is full reopens it');
+    expect(KIND_WORDS.apple_revoke_failed.hint).toContain('asks Apple nothing');
+    for (const k of ['payout_stranded', 'platform_fee_charge_unconfirmed', 'membership_orphan_subscription', 'apple_revoke_failed'] as const) expect(KIND_WORDS[k].hint, k).toContain('is not reopened');
+  });
+
   it('T-1968: the unclear conversion hint covers a returned reserve as well as a held one', () => {
     expect(KIND_WORDS.fx_conversion_unclear.hint).toContain('held or was returned by a ledger correction');
     expect(KIND_WORDS.fx_conversion_unclear.hint).toContain('RUN-03');

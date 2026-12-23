@@ -150,8 +150,8 @@ function scan(sources: ReadonlyMap<string, string>): Scan {
   return out;
 }
 
-/** The kinds of T-1766, which come into the ops queue with that card. */
-const T_1766 = ['fx_rate_deviation', 'subaccount_quota_full', 'platform_fee_charge_unconfirmed', 'membership_orphan_subscription', 'apple_revoke_failed'];
+/** The kinds a later card brings into a queue: none now. */
+const LATER: readonly string[] = [];
 /** What the scan cannot read, by file and expression, with the kinds it can be. */
 const ELSEWHERE: Readonly<Record<string, readonly string[]>> = {
   // A finding of the monitoring rules: `CaseKind` of monitoring/rules.ts.
@@ -177,9 +177,12 @@ function problems({ opened, unread }: Scan, later: readonly string[] = [], elsew
 const text = (path: string) => readFileSync(join(ROOT, path), 'utf8');
 
 describe('TST-ADM-005 every case kind the source opens is in one queue (T-2003)', () => {
-  it('the source tree: each kind is in the ops queue, in the alerts, or named for T-1766', () => {
+  it('the source tree: each kind is in the ops queue or in the alerts', () => {
     const tree = scan(new Map(sourceFiles(['apps/api/src', 'apps/worker/src']).map((f) => [f, text(f)])));
-    expect(problems(tree, T_1766, ELSEWHERE)).toEqual([]);
+    expect(problems(tree, LATER, ELSEWHERE)).toEqual([]);
+    // Only older rows have payout_stranded (T-1907): no source opens it, and it keeps its place in the queue.
+    expect(tree.opened.map((o) => o.kind)).not.toContain('payout_stranded');
+    expect(OPS_CASE_KINDS).toContain('payout_stranded');
     const loads = OPS_CASE_KINDS.filter((k) => k.startsWith('load_'));
     expect(loads).toHaveLength(10);
     expect(tree.opened.map((o) => o.kind)).toEqual(expect.arrayContaining(['us_fee_collection', 'us_funding_failed', 'recon_break', ...loads]));
