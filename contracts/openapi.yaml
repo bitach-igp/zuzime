@@ -4093,6 +4093,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AllowanceScheduleStopped" }
+        "409": { $ref: "#/components/responses/AllowanceStopRefused" }
         default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/allowance-runs:
     get:
@@ -6832,6 +6833,16 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    AllowanceStopRefused:
+      description: IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Problem"
+              - type: object
+                properties:
+                  reason: { type: string, enum: [run_in_progress] }
     StaffInviteRefused:
       description: >-
         IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by

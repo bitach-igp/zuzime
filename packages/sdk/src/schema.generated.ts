@@ -8268,6 +8268,18 @@ export interface components {
         };
     };
     responses: {
+        /** @description IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying. */
+        readonly AllowanceStopRefused: {
+            headers: {
+                readonly [name: string]: unknown;
+            };
+            content: {
+                readonly "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @enum {string} */
+                    readonly reason?: "run_in_progress";
+                };
+            };
+        };
         /** @description RFC 9457 problem details */
         readonly Problem: {
             headers: {
@@ -12824,6 +12836,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AllowanceScheduleStopped"];
                 };
             };
+            readonly 409: components["responses"]["AllowanceStopRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };
