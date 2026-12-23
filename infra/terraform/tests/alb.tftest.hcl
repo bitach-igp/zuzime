@@ -793,3 +793,53 @@ run "an_internal_load_balancer_takes_the_same_policy" {
     error_message = "T-1541: the module has one policy for every ALB (the README names the one policy); the internal and admin ALBs take it too"
   }
 }
+
+# T-1934: the webhook rule's expression against the table the API test also reads (webhook-paths.json). `rule` is what the rule matches,
+# `receiver` what the API serves as the provider webhook. The WAF's URI path holds no query or fragment, so both are cut before matching.
+run "every_spelling_of_the_webhook_takes_the_provider_allow_list" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  variables {
+    webhook_listener = { allowed_cidrs = ["198.51.100.0/24"] }
+  }
+
+  assert {
+    condition = alltrue([
+      for row in jsondecode(file("./tests/webhook-paths.json")) :
+      can(regex(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "webhooks-provider-allowlist"]).statement[0].and_statement[0].statement[0].regex_match_statement[0].regex_string, regex("^[^?#]*", row.path))) == row.rule
+    ])
+    error_message = "T-1934: the rule matches exactly the rows of webhook-paths.json marked `rule`"
+  }
+
+  assert {
+    condition     = length(aws_lb_listener.webhooks) == 1 && alltrue([for row in jsondecode(file("./tests/webhook-paths.json")) : row.rule if row.receiver])
+    error_message = "T-1934: every spelling that reaches the receiver is matched by the rule"
+  }
+
+  assert {
+    condition = (
+      one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "webhooks-provider-allowlist"]).priority == 100
+      && length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "webhooks-provider-allowlist"]).action[0].block) == 1
+      && length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "webhooks-provider-allowlist"]).statement[0].and_statement[0].statement) == 2
+      && length(one([for r in aws_wafv2_web_acl.this.rule : r if r.name == "webhooks-provider-allowlist"]).statement[0].and_statement[0].statement[1].not_statement[0].statement[0].ip_set_reference_statement) == 1
+    )
+    error_message = "T-1934: it still blocks, at priority 100, every caller outside the provider list"
+  }
+}
+
+run "no_webhook_rule_without_an_allow_list" {
+  command = plan
+
+  module {
+    source = "./modules/alb"
+  }
+
+  assert {
+    condition     = length([for r in aws_wafv2_web_acl.this.rule : r if r.name == "webhooks-provider-allowlist"]) == 0 && length(aws_wafv2_ip_set.webhook_providers) == 0 && length(aws_lb_listener.webhooks) == 0
+    error_message = "T-1934: an empty allow-list creates no rule, no IP set and no listener, as before"
+  }
+}

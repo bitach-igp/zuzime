@@ -98,7 +98,9 @@ import { AuthEventDelivery, AuthEventOutbox } from './auth/auth-events.ts';
 import { PasskeyService } from './auth/passkeys.ts';
 import { RecoveryService } from './auth/recovery.ts';
 import { InMemoryIdentityRepository, type IdentityRepository } from './auth/repository.ts';
-import { SocialSignIn, SocialTokenRevoker, socialHandlers } from './auth/social.ts';
+import { SocialTokenRevoker } from './auth/social.ts';
+import { SocialFlows, socialHandlers } from './auth/social-flow.ts';
+import { MemberSocialLinks, socialLinkHandlers } from './auth/social-link-handlers.ts';
 import { SocialLinks } from './auth/social-links.ts';
 import { requireStepUp, StepUpService } from './auth/step-up.ts';
 import { TokenService, type SigningKey } from './auth/tokens.ts';
@@ -233,8 +235,10 @@ export interface AppOptions {
   imageTag?: string;
   /** Distinct senders one phone may be texted for in a rolling 7 days (T-1135). Unset: INVITES_PER_PHONE (3). main.ts passes the validated INVITES_PER_PHONE config. */
   invitesPerPhone?: number;
-  /** Calls a minute per source address across registerPasskey, authenticatePasskey and stepUp (T-1229). Unset: 30. main.ts passes the validated AUTH_CEREMONY_RATE_PER_MINUTE config. */
+  /** Calls a minute per source address across registerPasskey, authenticatePasskey, stepUp (T-1229) and the start and exchange of a browser sign-in (T-1916). Unset: 30. main.ts passes the validated AUTH_CEREMONY_RATE_PER_MINUTE config. */
   authCeremonyRatePerMinute?: number;
+  /** Sign in with Apple and Google (T-1916): the redirect address registered at both. main.ts passes it when `socialConfigured` holds. Unset: FEATURE_OFF. */
+  social?: { callbackUrl: string };
   /** New funding link invites a minute per sender (T-1368). Unset: 5. */
   fundingInviteRatePerMinute?: number;
   /** The evidence kinds the owner approved for qualification review (T-1103, T-1112). Unset: the shipped list, which is empty, so no decision can be recorded. Tests inject one. */
@@ -336,7 +340,7 @@ function buildServices(o: AppOptions) {
   const noStaffPort: StaffPasskeyLeg = { registrationOptions: noStaffCeremony, verifyRegistration: noStaffCeremony, authenticationOptions: noStaffCeremony, verifyAuthentication: noStaffCeremony };
   const staffStepUpGuard = staffAuthServices?.stepUp ?? new StaffStepUpService({ repo: staffTeamRepo, identity, port: noStaffPort, audit, clock, limiter: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' }) });
   const socialLinks = new SocialLinks({ identity, pii, clock });
-  const social = new SocialSignIn({ db: o.db, flags, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market), identity, tokens, clock, events: authEvents });
+  const social = new SocialFlows({ flags, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market), identity, tokens, clock, events: authEvents, links: socialLinks, revoker: () => revoker, callbackUrl: o.social?.callbackUrl });
   const orders = new AddonOrderService(o.db, ledger, accounts, new CreditService(entitlements), o.market);
   const roster = new RosterService(o.db);
   const inbound = new InboundEventStore(o.db, o.market);
@@ -506,6 +510,7 @@ function buildServices(o: AppOptions) {
   if (o.registry.bindingFor('bank', o.market)) webhooks.bind(BANK_PROVIDER, { verifier: bankCreditVerifier(o.registry.resolve<BankPort>('bank', o.market)), process: (e) => deposits.applyBankEvent(e, clock.now()).then(() => undefined) });
   const usFunding = new InstitutionUsFunding({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, deposits, usBanking, collectionCounterpartyRef: () => o.usCollectionCounterpartyRef, collectionAccountRef: () => o.usCollectionAccountRef });
   const revoker = new SocialTokenRevoker({ db: o.db, links: socialLinks, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market) });
+  const memberSocialLinks = new MemberSocialLinks({ social, links: socialLinks, identity, revoker, events: authEvents });
   const erasure = new ErasureService({ db: o.db, pii, audit });
   const closure = new ClosureService({ db: o.db, port: o.registry.resolve<FundingPort>('funding', o.market), ledger, accounts, transfers, identity, audit, provider: o.registry.bindingFor('funding', o.market)?.provider ?? 'simulator', revoker, erasure, flags, ...(accountBinding ? { perDiem: { port: o.registry.resolve<unknown>('member-account', o.market), provider: accountBinding.provider } } : {}) });
   const outbound = new OutboundEventsService(o.db, eventsPort, flags);
@@ -515,7 +520,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
+  return { staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -551,7 +556,8 @@ export function createApp(o: AppOptions): App {
   const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...(o.memberAccountEligible ? { eligible: o.memberAccountEligible } : perDiemTestRule({ ...o.perDiemTest, appEnv: o.appEnv })), clock: s.clock });
   const handlers: HandlerTable = {
     ...authHandlers({ otp: s.otp, passkeys: s.passkeys, recovery: s.recovery, tokens: s.tokens, stepUp: s.stepUp, ceremonyRate: s.ceremonyRate }),
-    ...socialHandlers(s.social),
+    ...socialHandlers(s.social, s.ceremonyRate),
+    ...socialLinkHandlers(s.memberSocialLinks, s.social, s.stepUp, s.ceremonyRate),
     getCapabilities: capabilitiesHandler({ flags: s.flags, memberships: s.memberships, entitlements: s.entitlements }),
     getStatus: statusHandler({ flags: s.flags, registry: o.registry, market: o.market, imageTag: o.imageTag }),
     ...kycHandlers(s.kyc),

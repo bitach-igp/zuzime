@@ -31,6 +31,8 @@ const appUrl = process.env['TEST_PG_URL_APP'];
 const run = url && appUrl ? describe : describe.skip;
 const NOW = new Date('2026-12-09T09:00:00Z');
 const ROUND_MS = 20_000;
+/** Above two rounds, each with up to 20 s to the barrier, `PG_WAIT_MS` for the wait and 20 s for both sides: a round's own limit ends it first and names the side. */
+const TEST_MS = 100_000;
 
 /** The account row taken by a change or a closure. */
 const ACCOUNT_LOCK = /identity\.user_account[\s\S]*for update/i;
@@ -81,7 +83,7 @@ const side = (base: Database, name: string, held?: Held): Database => ({
     }),
 });
 
-run('T-1911 risk tier changes on real Postgres (two connections as club_app)', () => {
+run('T-1911 risk tier changes on real Postgres (two connections as club_app)', { timeout: TEST_MS }, () => {
   let app: PgDatabase;
   let admin: PgDatabase;
   let host: SimulatorHost;

@@ -47,11 +47,14 @@ export interface PostgresWebhookStoreOptions {
   onClaimFailed?: (errorClass: string) => void;
 }
 
-const errorClassOf = (e: unknown): string => {
+export const errorClassOf = (e: unknown): string => {
   const code = (e as { code?: unknown } | null)?.code;
   if (typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code)) return code;
   return e instanceof Error ? e.name : typeof e;
 };
+
+/** An error class as a log line takes it: a SQLSTATE in two parts (`23-505`), because the logger masks a run of four digits. */
+export const loggedClass = (errorClass: string): string => errorClass.replace(/^([0-9A-Z]{2})([0-9A-Z]{3})$/, '$1-$2');
 
 export class PostgresWebhookStore implements WebhookStore {
   private readonly db: Database;
