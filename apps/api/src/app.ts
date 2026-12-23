@@ -98,7 +98,8 @@ import { AuthEventDelivery, AuthEventOutbox } from './auth/auth-events.ts';
 import { PasskeyService } from './auth/passkeys.ts';
 import { RecoveryService } from './auth/recovery.ts';
 import { InMemoryIdentityRepository, type IdentityRepository } from './auth/repository.ts';
-import { SocialSignIn, SocialTokenRevoker, socialHandlers } from './auth/social.ts';
+import { SocialTokenRevoker } from './auth/social.ts';
+import { SocialFlows, socialHandlers } from './auth/social-flow.ts';
 import { SocialLinks } from './auth/social-links.ts';
 import { requireStepUp, StepUpService } from './auth/step-up.ts';
 import { TokenService, type SigningKey } from './auth/tokens.ts';
@@ -233,8 +234,10 @@ export interface AppOptions {
   imageTag?: string;
   /** Distinct senders one phone may be texted for in a rolling 7 days (T-1135). Unset: INVITES_PER_PHONE (3). main.ts passes the validated INVITES_PER_PHONE config. */
   invitesPerPhone?: number;
-  /** Calls a minute per source address across registerPasskey, authenticatePasskey and stepUp (T-1229). Unset: 30. main.ts passes the validated AUTH_CEREMONY_RATE_PER_MINUTE config. */
+  /** Calls a minute per source address across registerPasskey, authenticatePasskey, stepUp (T-1229) and the start and exchange of a browser sign-in (T-1916). Unset: 30. main.ts passes the validated AUTH_CEREMONY_RATE_PER_MINUTE config. */
   authCeremonyRatePerMinute?: number;
+  /** Sign in with Apple and Google (T-1916): the redirect address registered at both. main.ts passes it when `socialConfigured` holds. Unset: FEATURE_OFF. */
+  social?: { callbackUrl: string };
   /** New funding link invites a minute per sender (T-1368). Unset: 5. */
   fundingInviteRatePerMinute?: number;
   /** The evidence kinds the owner approved for qualification review (T-1103, T-1112). Unset: the shipped list, which is empty, so no decision can be recorded. Tests inject one. */
@@ -336,7 +339,7 @@ function buildServices(o: AppOptions) {
   const noStaffPort: StaffPasskeyLeg = { registrationOptions: noStaffCeremony, verifyRegistration: noStaffCeremony, authenticationOptions: noStaffCeremony, verifyAuthentication: noStaffCeremony };
   const staffStepUpGuard = staffAuthServices?.stepUp ?? new StaffStepUpService({ repo: staffTeamRepo, identity, port: noStaffPort, audit, clock, limiter: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: 10, bucketContext: 'identity.auth_rate_bucket.staff' }) });
   const socialLinks = new SocialLinks({ identity, pii, clock });
-  const social = new SocialSignIn({ db: o.db, flags, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market), identity, tokens, clock, events: authEvents });
+  const social = new SocialFlows({ flags, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market), identity, tokens, clock, events: authEvents, links: socialLinks, callbackUrl: o.social?.callbackUrl });
   const orders = new AddonOrderService(o.db, ledger, accounts, new CreditService(entitlements), o.market);
   const roster = new RosterService(o.db);
   const inbound = new InboundEventStore(o.db, o.market);
@@ -551,7 +554,7 @@ export function createApp(o: AppOptions): App {
   const memberAccounts = new MemberAccountService({ db: o.db, flags: s.flags, port: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, provider: accountBinding?.provider ?? 'none', homeOf: perDiemHomeOf, owners: o.memberAccountOwners ?? s.fundingDetails, ...(o.memberAccountEligible ? { eligible: o.memberAccountEligible } : perDiemTestRule({ ...o.perDiemTest, appEnv: o.appEnv })), clock: s.clock });
   const handlers: HandlerTable = {
     ...authHandlers({ otp: s.otp, passkeys: s.passkeys, recovery: s.recovery, tokens: s.tokens, stepUp: s.stepUp, ceremonyRate: s.ceremonyRate }),
-    ...socialHandlers(s.social),
+    ...socialHandlers(s.social, s.ceremonyRate),
     getCapabilities: capabilitiesHandler({ flags: s.flags, memberships: s.memberships, entitlements: s.entitlements }),
     getStatus: statusHandler({ flags: s.flags, registry: o.registry, market: o.market, imageTag: o.imageTag }),
     ...kycHandlers(s.kyc),

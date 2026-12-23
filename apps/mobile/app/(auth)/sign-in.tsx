@@ -89,6 +89,9 @@ export function SignInView({ model }: { model: SignInModel }) {
           inputMode="tel"
           textContentType="telephoneNumber"
           autoComplete="tel"
+          // The first field of the step: without focus a hardware keyboard's first key is spent on focusing it.
+          // Not while busy, which is a resend passing through this step on its way back to the code.
+          autoFocus={!s.busy}
           testID="signin-phone"
         />
         {signup && s.referralFieldShown ? (
@@ -122,7 +125,7 @@ export function SignInView({ model }: { model: SignInModel }) {
         }
       >
         {locked ? <Banner tone="danger" body={t('verify.locked', locale)} testID="verify-locked" /> : null}
-        <OtpInput value={s.code} onChange={model.setCode} label={t('verify.code.label', locale)} disabled={locked || s.busy} {...(s.error && !locked ? { error: t(s.error, locale) } : {})} />
+        <OtpInput value={s.code} onChange={model.setCode} label={t('verify.code.label', locale)} disabled={locked} busy={s.busy} {...(s.error && !locked ? { error: t(s.error, locale) } : {})} />
         {!locked && s.attemptsLeft > 0 && s.attemptsLeft < 5 ? (
           <Txt variant="caption" tone="warning" testID="verify-attempts">
             {t('verify.attemptsLeft', locale, { n: s.attemptsLeft })}

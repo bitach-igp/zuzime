@@ -11,7 +11,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError } from './types.ts';
+import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -1270,5 +1270,65 @@ describe('the risk level calls (T-1913)', () => {
     expect((await mem.approveRiskTier(p.id, other, later)).status).toBe('approved');
     await expect(mem.approveRiskTier(p.id, other, later)).rejects.toMatchObject({ code: 'CONFLICT' });
     expect((await mem.getRiskTier(MEMBER, WHO))!.tier).toBe('standard');
+  });
+});
+
+describe('logging a complaint and recording a phone opt-out (T-1805)', () => {
+  const WHO = { subject: 'cmp-1', roles: ['compliance'] };
+  const NOW = new Date('2026-11-10T12:00:00Z');
+  const input = { partyId: NOA, channel: 'bank' as const, category: 'fees', summary: 'Charged twice', escalatedToBank: true, openedAt: '2026-11-09T08:30:00.000Z' };
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    const state: { answer: () => Response; calls: { method: string; url: string; body: unknown }[] } = { answer: () => Response.json({ ...cmp1, ...input }, { status: 201 }), calls: [] };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, fetch: async (url, init) => {
+      state.calls.push({ method: init?.method ?? 'GET', url: String(url), body: JSON.parse(String(init?.body)) });
+      return state.answer();
+    } });
+    return { data, state };
+  };
+  const optOut = (status: number) => () => Response.json({ id: 'o-1', recordedAt: '2026-11-10T12:00:00Z' }, { status });
+
+  it('posts the complaint to /admin/complaints with the received time as openedAt', async () => {
+    const { data, state } = await make();
+    expect(await data.openComplaint(input, WHO, NOW)).toMatchObject({ channel: 'bank', openedAt: '2026-11-09T08:30:00.000Z' });
+    expect(state.calls).toEqual([{ method: 'POST', url: 'https://api-il.zuz.example/v1/admin/complaints', body: input }]);
+  });
+
+  it('posts the number in the body, and reads 201 and 200 differently', async () => {
+    const { data, state } = await make();
+    state.answer = optOut(201);
+    expect(await data.recordPhoneOptOut('+972501234567', WHO, NOW)).toEqual({ recorded: true });
+    state.answer = optOut(200);
+    expect(await data.recordPhoneOptOut('+972501234567', WHO, NOW)).toEqual({ recorded: false });
+    expect(state.calls[0]).toEqual({ method: 'POST', url: 'https://api-il.zuz.example/v1/admin/phone-opt-outs', body: { phone: '+972501234567' } });
+  });
+
+  it('maps FEATURE_OFF to UNAVAILABLE and FORBIDDEN to FORBIDDEN, and a lost answer to an unknown outcome', async () => {
+    const { data, state } = await make();
+    state.answer = () => problemOf(404, 'FEATURE_OFF', 'Phone opt-outs are not enabled');
+    const off = await data.recordPhoneOptOut('+972501234567', WHO, NOW).catch((e: unknown) => e);
+    expect(off).toMatchObject({ code: 'UNAVAILABLE' });
+    expect(off).not.toBeInstanceOf(ComplianceOutcomeUnknownError);
+    state.answer = () => problemOf(403, 'FORBIDDEN', 'Needs one of: compliance');
+    await expect(data.openComplaint(input, WHO, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    state.answer = () => new Response('gateway', { status: 502 });
+    await expect(data.openComplaint(input, WHO, NOW)).rejects.toBeInstanceOf(ComplianceOutcomeUnknownError);
+    await expect(data.recordPhoneOptOut('+972501234567', WHO, NOW)).rejects.toBeInstanceOf(ComplianceOutcomeUnknownError);
+    state.answer = optOut(202);
+    await expect(data.recordPhoneOptOut('+972501234567', WHO, NOW)).rejects.toBeInstanceOf(ComplianceOutcomeUnknownError);
+  });
+
+  it('the memory binding holds the roles, the flag and ids-only audit rows', async () => {
+    const mem = memoryAdminData();
+    await expect(mem.openComplaint(input, { subject: 'x', roles: ['marketing'] }, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(mem.openComplaint({ ...input, openedAt: '2026-11-10T12:01:00.000Z' }, WHO, NOW)).rejects.toMatchObject({ code: 'INVALID' });
+    await expect(mem.recordPhoneOptOut('+972501234567', WHO, NOW)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    await expect(mem.recordPhoneOptOut('+972501234567', { subject: 'x', roles: ['admin'] }, NOW)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    const made = await mem.openComplaint(input, WHO, NOW);
+    expect((await mem.listComplaints()).map((c) => c.id)).toContain(made.id);
+    const audit = JSON.stringify(await mem.auditLog());
+    expect(audit).toContain('complaint.opened');
+    expect(audit).not.toContain('Charged twice');
   });
 });

@@ -1,11 +1,12 @@
 // T-0120: the SDK binding sends this install's device id with both steps of every passkey ceremony, and
 // the enrolment's purpose, so the server can key the challenge, the device row and later refreshes by it.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import { createClient } from '@zuz/sdk';
 import { money } from '@zuz/domain';
-import { errorIs, problemMoney, problemOf, sdkApi, surfaceOn } from './api.ts';
+import { definiteRefusal, errorIs, problemMoney, problemOf, SEND_CALL_TIMEOUT_MS, SendNotStarted, sdkApi, surfaceOn } from './api.ts';
 import { COPY, t as copy, type CopyKey } from './i18n.ts';
+import { PasskeyCancelled } from './passkeys.ts';
 import { memorySession } from './session.ts';
 
 const unused = () => Promise.reject(new Error('not used'));
@@ -568,6 +569,382 @@ describe('member payout binding (T-1776)', () => {
       { ...read, path: '/v1/payouts/p1' },
       { method: 'POST', path: '/v1/payouts/p1/cancel', key: 'key-00000001', stepUp: null, body: undefined },
     ]);
+  });
+});
+
+// T-1900 (REQ-PAY-005): settling the key of a per-diem send that got no answer.
+describe('closeSendKey binding (T-1900)', () => {
+  const SEND = { id: 's1', state: 'pending', amount: { minor: '100', currency: 'USD' }, createdAt: '2026-12-23T10:00:00.000Z' };
+  const ME = 'member-a';
+  const token = (sub: string, n = 1) => `h.${btoa(JSON.stringify({ sub, n }))}.s`;
+  const pair = (accessToken: string) => ({ accessToken, refreshToken: 'rt', accessExpiresAt: '2099-01-01T00:00:00Z' });
+  function wire(respond: () => Response | Promise<Response> = () => new Response('{"closed":true}', { status: 200 }), options: { renew?: () => Promise<unknown>; signedIn?: string | null } = {}) {
+    const calls: { method: string; path: string; search: string; headers: Record<string, string>; body: unknown; signal: AbortSignal | null | undefined }[] = [];
+    let minted = 0;
+    let stepUps = 0;
+    const fetch = (async (url: URL, init: RequestInit) => {
+      calls.push({ method: String(init.method), path: url.pathname, search: url.search, headers: init.headers as Record<string, string>, body: init.body, signal: init.signal });
+      return respond();
+    }) as unknown as typeof globalThis.fetch;
+    const make = (getAccessToken: () => string) => createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken, getStepUpToken: () => `su-${++stepUps}`, newIdempotencyKey: () => `minted-key-${++minted}` });
+    const session = memorySession('device-7');
+    if (options.signedIn !== null) session.signIn(pair(token(options.signedIn ?? ME)));
+    // The shared client reads whoever is signed in; `clientFor` sends the token it is given and no other.
+    const api = sdkApi(make(() => session.accessToken() ?? ''), session, { esim: { getUsage: unused }, clientFor: (t) => make(() => t), ...(options.renew ? { renew: options.renew } : {}) });
+    return { api, calls, session, counts: () => [minted, stepUps] };
+  }
+  const json = (status: number, body: unknown) => () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const problem = (status: number, code: string, extra: object = {}) => json(status, { type: 'about:blank', title: code, status, code, ...extra });
+
+  it('posts once with exactly the key passed, no body, no step-up and no key of its own', async () => {
+    const w = wire();
+    expect(await w.api.perDiem.closeSendKey('stored-key-1', ME)).toEqual({ closed: true });
+    expect(w.calls).toEqual([{ method: 'POST', path: '/v1/per-diem-sends/close', search: '', headers: expect.objectContaining({ 'idempotency-key': 'stored-key-1', authorization: `Bearer ${token(ME)}` }) as never, body: undefined, signal: expect.anything() as never }]);
+    expect(w.calls[0]!.headers['x-step-up']).toBeUndefined();
+    expect(w.counts()).toEqual([0, 0]);
+  });
+
+  it('with no key nothing is sent', async () => {
+    const w = wire();
+    await expect(w.api.perDiem.closeSendKey('', ME)).rejects.toThrow("needs the caller's Idempotency-Key");
+    expect([w.calls.length, ...w.counts()]).toEqual([0, 0, 0]);
+  });
+
+  it('answers the send that is under the key', async () => {
+    const w = wire(json(200, { closed: false, send: SEND }));
+    expect(await w.api.perDiem.closeSendKey('stored-key-1', ME)).toEqual({ closed: false, send: SEND });
+  });
+
+  it.each([
+    [429, 'RATE_LIMITED', {}],
+    [404, 'FEATURE_OFF', {}],
+    [409, 'IDEMPOTENCY_CONFLICT', { reason: 'other_operation' }],
+    [500, 'INTERNAL', {}],
+    [503, 'PROVIDER_UNAVAILABLE', {}],
+  ])('a %s %s is thrown as it came, after one call', async (status, code, extra) => {
+    const w = wire(problem(status, code, extra));
+    const e = await w.api.perDiem.closeSendKey('stored-key-1', ME).catch((x: unknown) => x);
+    expect(problemOf(e)).toMatchObject({ status, code, ...extra });
+    expect(w.calls).toHaveLength(1);
+  });
+
+  it('a lost connection or a timeout is thrown, after one call', async () => {
+    for (const failure of [new TypeError('Network request failed'), Object.assign(new Error('timed out'), { name: 'AbortError' })]) {
+      const w = wire(() => {
+        throw failure;
+      });
+      await expect(w.api.perDiem.closeSendKey('stored-key-1', ME)).rejects.toBe(failure);
+      expect(w.calls).toHaveLength(1);
+    }
+  });
+
+  it.each([
+    ['not JSON', json(200, '<html>gateway</html>')],
+    ['an empty body', json(200, '')],
+    ['no content', () => new Response(null, { status: 204 })],
+    ['null', json(200, 'null')],
+    ['an empty object', json(200, {})],
+    ['a text for closed', json(200, { closed: 'true' })],
+    ['not closed and no send', json(200, { closed: false })],
+    ['not closed and a send with no state', json(200, { closed: false, send: { id: 's1' } })],
+    ['not closed and a send with no id', json(200, { closed: false, send: { state: 'pending' } })],
+    ['closed with a send', json(200, { closed: true, send: SEND })],
+  ])('an answer that is %s is no answer: it throws, without the key', async (_name, respond) => {
+    const w = wire(respond);
+    const e = await w.api.perDiem.closeSendKey('stored-key-1', ME).then(() => undefined, (x: unknown) => x);
+    expect(e).toBeInstanceOf(Error);
+    expect(String(e)).not.toContain('stored-key-1');
+    expect(w.calls).toHaveLength(1);
+  });
+
+  it.each([
+    ['nobody is signed in', null],
+    ['another member is signed in', 'member-b'],
+  ])('sends nothing when %s', async (_name, signedIn) => {
+    const w = wire(undefined, { signedIn });
+    await expect(w.api.perDiem.closeSendKey('stored-key-1', ME)).rejects.toThrow('Not signed in as this member');
+    expect(w.calls).toEqual([]);
+  });
+
+  it('never goes out with the token of a member who signed in while the token was being renewed', async () => {
+    let done!: () => void;
+    const w = wire(undefined, { renew: () => new Promise<void>((r) => (done = r)) });
+    const closing = w.api.perDiem.closeSendKey('stored-key-1', ME);
+    w.session.signOut();
+    w.session.signIn(pair(token('member-b')));
+    done();
+    await expect(closing).rejects.toThrow('Not signed in as this member');
+    expect(w.calls).toEqual([]);
+  });
+
+  it('renews first and sends the renewed token', async () => {
+    const w = wire(undefined, { renew: async () => w.session.signIn(pair(token(ME, 2))) });
+    await w.api.perDiem.closeSendKey('stored-key-1', ME);
+    expect(w.calls[0]!.headers['authorization']).toBe(`Bearer ${token(ME, 2)}`);
+  });
+
+  it.each([
+    ['closed', 200, { closed: true }],
+    ['a refusal that would unlock', 409, { type: 'about:blank', title: 'x', status: 409, code: 'IDEMPOTENCY_CONFLICT', reason: 'other_operation' }],
+  ])('an answer (%s) does not count after a sign-out, a change of member or a sign-in again while it was out', async (_name, status, body) => {
+    for (const change of [(s: ReturnType<typeof memorySession>) => s.signOut(), (s: ReturnType<typeof memorySession>) => s.signIn(pair(token('member-b'))), (s: ReturnType<typeof memorySession>) => (s.signOut(), s.signIn(pair(token(ME))))]) {
+      let answer!: (r: Response) => void;
+      const w = wire(() => new Promise<Response>((r) => (answer = r)));
+      const closing = w.api.perDiem.closeSendKey('stored-key-1', ME).then(() => 'answered', (e: unknown) => e);
+      await vi.waitFor(() => expect(w.calls).toHaveLength(1));
+      change(w.session);
+      answer(json(status, body)());
+      const e = await closing;
+      expect(String(e)).toContain('Not signed in as this member');
+      expect(problemOf(e)).toBeUndefined();
+    }
+  });
+
+  describe('time limit', () => {
+    afterEach(() => vi.useRealTimers());
+
+    it.each([
+      ['the server never answers', () => wire(() => new Promise<Response>(() => undefined)), 1],
+      ['the body never arrives', () => wire(() => ({ ok: true, status: 200, text: () => new Promise<string>(() => undefined) }) as unknown as Response), 1],
+      ['the token is never renewed', () => wire(undefined, { renew: () => new Promise<void>(() => undefined) }), 0],
+    ])('throws when %s, and aborts the request', async (_name, make, sent) => {
+      vi.useFakeTimers();
+      const w = make();
+      let outcome: unknown = 'waiting';
+      void w.api.perDiem.closeSendKey('stored-key-1', ME).then(() => (outcome = 'answered'), (e: unknown) => (outcome = e));
+      await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS - 1);
+      expect(outcome).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(String(outcome)).toContain('took too long');
+      expect(w.calls).toHaveLength(sent);
+      expect(w.calls.every((c) => c.signal?.aborted)).toBe(true);
+    });
+
+    it('a token renewed after the limit sends nothing', async () => {
+      vi.useFakeTimers();
+      let done!: () => void;
+      const w = wire(undefined, { renew: () => new Promise<void>((r) => (done = r)) });
+      const closing = w.api.perDiem.closeSendKey('stored-key-1', ME).catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS);
+      await closing;
+      done();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(w.calls).toEqual([]);
+    });
+
+    it('leaves no timer behind once answered', async () => {
+      vi.useFakeTimers();
+      await wire().api.perDiem.closeSendKey('stored-key-1', ME);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+  });
+});
+
+describe('per-diem send calls (T-1738, TST-PAY-005)', () => {
+  const ME = 'member-a';
+  const KEY = 'stored-key-1';
+  const INPUT = { toPartyId: 'member-b', amount: { minor: '2500', currency: 'USD' as const }, note: 'lunch' };
+  const SEND = { id: 's1', state: 'pending', amount: INPUT.amount, createdAt: '2026-12-23T10:00:00.000Z' };
+  const token = (sub: string, n = 1) => `h.${btoa(JSON.stringify({ sub, n }))}.s`;
+  const pair = (accessToken: string) => ({ accessToken, refreshToken: 'rt', accessExpiresAt: '2099-01-01T00:00:00Z' });
+  type Session = ReturnType<typeof memorySession>;
+  interface Options {
+    renew?: (s: Session) => unknown;
+    stepUp?: ((s: Session) => Promise<string>) | null;
+    signedIn?: string | null;
+  }
+
+  function wire(respond: () => Response | Promise<Response> = () => json(201, SEND)(), options: Options = {}) {
+    const calls: { method: string; path: string; headers: Record<string, string>; body: unknown; signal: AbortSignal | null | undefined }[] = [];
+    const order: string[] = [];
+    let minted = 0;
+    const fetch = (async (url: URL, init: RequestInit) => {
+      order.push('request');
+      calls.push({ method: String(init.method), path: url.pathname, headers: init.headers as Record<string, string>, body: init.body === undefined ? undefined : JSON.parse(String(init.body)), signal: init.signal });
+      return respond();
+    }) as unknown as typeof globalThis.fetch;
+    const make = (getAccessToken: () => string, stepUpToken?: string) =>
+      createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken, newIdempotencyKey: () => `minted-key-${++minted}`, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}) });
+    const session = memorySession('device-7');
+    if (options.signedIn !== null) session.signIn(pair(token(options.signedIn ?? ME)));
+    const stepUp = vi.fn(async () => {
+      order.push('passkey');
+      return options.stepUp ? options.stepUp(session) : 'su-1';
+    });
+    const api = sdkApi(make(() => session.accessToken() ?? ''), session, {
+      esim: { getUsage: unused },
+      clientFor: (t, su) => make(() => t, su),
+      ...(options.stepUp === null ? {} : { stepUp }),
+      renew: async () => {
+        order.push('renew');
+        await options.renew?.(session);
+      },
+    });
+    const send = () => api.perDiem.send('e1', INPUT, KEY, ME);
+    const failed = () => send().then(() => undefined, (e: unknown) => e);
+    return { api, calls, order, session, stepUp, send, failed, minted: () => minted };
+  }
+  const json = (status: number, body: unknown) => () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const problem = (status: number, code: string, extra: object = {}) => json(status, { type: 'about:blank', title: 'No', status, code, ...extra });
+
+  it('sends once: the passkey, then the renewal, then the request under the key passed, with that step-up and that member token', async () => {
+    const w = wire();
+    expect(await w.send()).toEqual(SEND);
+    expect(w.order).toEqual(['passkey', 'renew', 'request']);
+    expect(w.calls).toEqual([{ method: 'POST', path: '/v1/per-diem/e1/sends', headers: expect.objectContaining({ 'idempotency-key': KEY, 'x-step-up': 'su-1', authorization: `Bearer ${token(ME)}` }) as never, body: INPUT, signal: expect.anything() as never }]);
+    expect(w.minted()).toBe(0);
+  });
+
+  it('the reads, the cancel and the recipient lookup use their paths; only the cancel carries a key', async () => {
+    const w = wire(() => json(200, { items: [] })());
+    await w.api.perDiem.sends('e1');
+    await w.api.perDiem.getSend('e1', 's1');
+    await w.api.perDiem.cancelSend('e1', 's1', 'cancel-key-1');
+    await w.api.perDiem.resolveRecipient('e1', { phone: '+972501234567' });
+    expect(w.calls.map((c) => [c.method, c.path, c.headers['idempotency-key'], c.headers['x-step-up'], c.body])).toEqual([
+      ['GET', '/v1/per-diem/e1/sends', undefined, undefined, undefined],
+      ['GET', '/v1/per-diem/e1/sends/s1', undefined, undefined, undefined],
+      ['POST', '/v1/per-diem/e1/sends/s1/cancel', 'cancel-key-1', undefined, undefined],
+      ['POST', '/v1/per-diem/e1/recipients/resolve', undefined, undefined, { phone: '+972501234567' }],
+    ]);
+    expect(w.stepUp).not.toHaveBeenCalled();
+  });
+
+  it('a token renewed during the passkey step, and after it, is the one sent, and the 201 counts', async () => {
+    const w = wire(undefined, {
+      stepUp: async (s) => {
+        s.signIn(pair(token(ME, 2)));
+        return 'su-2';
+      },
+      renew: (s) => s.signIn(pair(token(ME, 3))),
+    });
+    expect(await w.send()).toEqual(SEND);
+    expect(w.calls[0]!.headers['authorization']).toBe(`Bearer ${token(ME, 3)}`);
+  });
+
+  it.each([
+    ['nobody is signed in', null],
+    ['another member is signed in', 'member-c'],
+  ])('asks for no passkey and sends nothing when %s', async (_name, signedIn) => {
+    const w = wire(undefined, { signedIn });
+    expect(await w.failed()).toBeInstanceOf(SendNotStarted);
+    expect([w.stepUp.mock.calls.length, w.calls.length]).toEqual([0, 0]);
+  });
+
+  const cancelled = new PasskeyCancelled();
+  it.each<[string, Options]>([
+    ['another member signed in during the passkey step', { stepUp: async (s) => (s.signIn(pair(token('member-c'))), 'su') }],
+    ['the member signed out during the passkey step', { stepUp: async (s) => (s.signOut(), 'su') }],
+    ['another member signed in during the renewal', { renew: (s) => s.signIn(pair(token('member-c'))) }],
+    ['the passkey step is cancelled', { stepUp: () => Promise.reject(cancelled) }],
+    ['the passkey step is refused', { stepUp: () => Promise.reject(Object.assign(new Error('401'), { status: 401 })) }],
+    ['the renewal fails', { renew: () => Promise.reject(new Error('offline')) }],
+    ['the build has no passkey step', { stepUp: null }],
+  ])('nothing leaves the device when %s, and the error says so', async (_name, options) => {
+    const w = wire(undefined, options);
+    const e = await w.failed();
+    expect(e).toBeInstanceOf(SendNotStarted);
+    expect(definiteRefusal(e)).toBeUndefined();
+    expect(w.calls).toEqual([]);
+  });
+
+  it('keeps why the passkey step failed', async () => {
+    const w = wire(undefined, { stepUp: () => Promise.reject(cancelled) });
+    expect(((await w.failed()) as SendNotStarted).reason).toBe(cancelled);
+  });
+
+  it.each([
+    ['closed', 201, SEND],
+    ['a refusal', 422, { type: 'about:blank', title: 'No', status: 422, code: 'INSUFFICIENT_FUNDS' }],
+  ])('an answer (%s) does not count after a sign-out, a change of member or a new sign-in while it was out', async (_name, status, body) => {
+    for (const change of [(s: Session) => s.signOut(), (s: Session) => s.signIn(pair(token('member-c'))), (s: Session) => (s.signOut(), s.signIn(pair(token(ME))))]) {
+      let answer!: (r: Response) => void;
+      const w = wire(() => new Promise<Response>((r) => (answer = r)));
+      const sending = w.failed();
+      await vi.waitFor(() => expect(w.calls).toHaveLength(1));
+      change(w.session);
+      answer(json(status, body)());
+      const e = await sending;
+      expect(String(e)).toContain('Not signed in as this member');
+      expect(e).not.toBeInstanceOf(SendNotStarted);
+      expect(definiteRefusal(e)).toBeUndefined();
+    }
+  });
+
+  it.each([
+    [401, 'STEP_UP_REQUIRED'],
+    [404, 'FEATURE_OFF'],
+    [409, 'IDEMPOTENCY_CONFLICT'],
+    [422, 'INSUFFICIENT_FUNDS'],
+    [429, 'RATE_LIMITED'],
+  ])('a %s %s from the server is a definite refusal, after one call', async (status, code) => {
+    const w = wire(problem(status, code, { reason: 'why' }));
+    const e = await w.failed();
+    expect(definiteRefusal(e)).toMatchObject({ status, code, reason: 'why' });
+    expect(e).not.toBeInstanceOf(SendNotStarted);
+    expect(w.calls).toHaveLength(1);
+  });
+
+  it.each([
+    ['a 408', problem(408, 'VALIDATION_FAILED')],
+    ['a 499', problem(499, 'VALIDATION_FAILED')],
+    ['an HTML 400', json(400, '<html>bad request</html>')],
+    ['an empty 403', json(403, '')],
+    ['a problem body with no code', json(422, { type: 'about:blank', title: 'No', status: 422 })],
+    ['a code that is not the server\'s', problem(429, 'ThrottlingException')],
+    ['a 500', problem(500, 'INTERNAL')],
+    ['a 503', problem(503, 'PROVIDER_UNAVAILABLE')],
+    ['a 201 that is not JSON', json(201, '<html>ok</html>')],
+    ['a 201 with no body', json(201, '')],
+    ['a 201 that is null', json(201, 'null')],
+    ['a 201 with no id', json(201, { state: 'pending' })],
+    ['a 201 with no state', json(201, { id: 's1' })],
+    ['a 201 with an empty id', json(201, { id: '', state: 'pending' })],
+    [
+      'a lost connection',
+      () => {
+        throw new TypeError('Network request failed');
+      },
+    ],
+  ])('%s is no answer: it throws, not as a refusal and not as nothing sent', async (_name, respond) => {
+    const w = wire(respond);
+    const e = await w.failed();
+    expect(e).toBeInstanceOf(Error);
+    expect(e).not.toBeInstanceOf(SendNotStarted);
+    expect(definiteRefusal(e)).toBeUndefined();
+    expect(String(e)).not.toContain(KEY);
+    expect(w.calls).toHaveLength(1);
+  });
+
+  describe('time limit', () => {
+    afterEach(() => vi.useRealTimers());
+
+    it.each([
+      ['the server never answers', () => new Promise<Response>(() => undefined)],
+      ['the body never arrives', () => ({ ok: true, status: 201, text: () => new Promise<string>(() => undefined) }) as unknown as Response],
+    ])('is no answer when %s, and the request is aborted', async (_name, respond) => {
+      vi.useFakeTimers();
+      const w = wire(respond);
+      let outcome: unknown = 'waiting';
+      void w.failed().then((e) => (outcome = e));
+      await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS - 1);
+      expect(outcome).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(String(outcome)).toContain('took too long');
+      expect(outcome).not.toBeInstanceOf(SendNotStarted);
+      expect(w.calls[0]!.signal?.aborted).toBe(true);
+    });
+
+    it('does not count the passkey step, and leaves no timer behind', async () => {
+      vi.useFakeTimers();
+      const w = wire(() => new Promise<Response>((r) => setTimeout(() => r(json(201, SEND)()), SEND_CALL_TIMEOUT_MS - 1)), {
+        stepUp: () => new Promise<string>((r) => setTimeout(() => r('su-slow'), 4 * SEND_CALL_TIMEOUT_MS)),
+      });
+      const sending = w.send();
+      await vi.advanceTimersByTimeAsync(5 * SEND_CALL_TIMEOUT_MS);
+      expect(await sending).toEqual(SEND);
+      expect(vi.getTimerCount()).toBe(0);
+    });
   });
 });
 

@@ -4,6 +4,7 @@ import { useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { uuidv7, type Currency } from '@zuz/domain';
 import { subjectOf, useApi } from '../../src/api.ts';
+import { onAppActive } from '../../src/app-active.ts';
 import { pendingLoad } from '../../src/pending-load.ts';
 import { useSession } from '../../src/session.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
@@ -22,7 +23,7 @@ export function useAddMoneyModel(): AddMoneyModel {
   const now = useNow();
   const opener = useOpener();
   const session = useSession();
-  return useMemo(() => createAddMoneyModel({ fund: api.fund, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()) }), [api, now, opener, session]);
+  return useMemo(() => createAddMoneyModel({ fund: api.fund, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()), onActive: (listener) => onAppActive(listener) }), [api, now, opener, session]);
 }
 
 export default function AddMoneyScreen() {
@@ -60,12 +61,14 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const router = useRouter();
+  useEffect(() => model.watch(), [model]);
   useEffect(() => void model.load(), [model]);
+  const expiring = s.pending?.expiresAt !== undefined && !s.pending.expired;
   useEffect(() => {
-    if (!s.quote) return;
+    if (!s.quote && !expiring) return;
     const id = setInterval(() => model.tick(), 1000);
     return () => clearInterval(id);
-  }, [model, s.quote]);
+  }, [model, s.quote, expiring]);
 
   if (s.mode === 'loading') {
     return (
@@ -99,9 +102,14 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fund-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice.key, locale, s.notice.vars)} testID="fund-notice" /> : null}
 
-      {s.held && !s.receipt && (s.held.restored || !s.pending) ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} testID="fund-continuing" /> : null}
+      {s.held && !s.receipt && (s.held.restored || s.held.unknown || !s.pending) ? <Banner tone="info" body={t('fund.continuing', locale, { amount: fmt(s.held.amount, locale) })} testID="fund-continuing" /> : null}
 
-      {s.pending ? (
+      {s.pending?.expired ? (
+        <Card testID="fund-hosted-pending">
+          <Txt variant="title2">{t('fund.hosted.expired.title', locale)}</Txt>
+          <Txt>{t('fund.hosted.expired.body', locale)}</Txt>
+        </Card>
+      ) : s.pending ? (
         <Card testID="fund-hosted-pending">
           <Txt variant="title2">{t('fund.hosted.pending.title', locale)}</Txt>
           <Txt>{t('fund.hosted.pending.body', locale)}</Txt>

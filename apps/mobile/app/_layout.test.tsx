@@ -521,6 +521,159 @@ describe('the layout provides the seen store (T-1758)', () => {
   });
 });
 
+describe('the record of an unanswered per-diem send outlives the session (T-1900, TST-PAY-005)', () => {
+  const MEMBER = '01890000-0000-7000-8000-00000000000a';
+  const OTHER = '01890000-0000-7000-8000-00000000000b';
+  const KEY = '01890000-0000-7000-8000-0000000000k1';
+  const tokens = { accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2099-01-01T00:00:00Z' };
+
+  async function mount(platform: Parameters<Awaited<ReturnType<typeof layoutFor>>['createRootDeps']>[1], signedIn = true) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { useOpenSends } = await import('../src/open-send.ts');
+    const deps = withStoredAppearance(createRootDeps(config, platform));
+    let sends!: ReturnType<typeof useOpenSends>;
+    function Probe() {
+      sends = useOpenSends();
+      return null;
+    }
+    if (signedIn) deps.session.signIn(tokens);
+    const view = () => (
+      <RootLayoutView deps={deps} router={memoryRouter('/')} segments={['pay']}>
+        <Probe />
+      </RootLayoutView>
+    );
+    const { rerender, unmount } = render(view());
+    await act(async () => {});
+    return { deps, sends: () => sends, rerender: () => rerender(view()), unmount };
+  }
+
+  const phone = () => {
+    const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
+    return { platform: { native }, items: (k: string) => native.secureStore.getItem(k) };
+  };
+  const web = () => {
+    const storage = new MemoryStorage();
+    return { platform: { storage: storage as unknown as Storage }, items: (k: string) => storage.getItem(k) };
+  };
+
+  it.each([
+    ['a phone', phone],
+    ['the web', web],
+  ])('on %s it survives a restart, a sign-out and the same member signing in again; another member is not held', async (_name, make) => {
+    const d = make();
+    const first = await mount(d.platform);
+    expect(first.sends().remember(MEMBER, KEY)).toBe(true);
+    expect(d.items(`zuz.openSend.${MEMBER}`)).toBe(KEY);
+    first.unmount();
+
+    const next = await mount(d.platform);
+    expect(next.sends().open(MEMBER)).toEqual({ state: 'open', key: KEY });
+    await act(async () => void next.deps.session.signOut());
+    next.rerender();
+    await act(async () => {});
+    expect(d.items(`zuz.openSend.${MEMBER}`)).toBe(KEY);
+    await act(async () => void next.deps.session.signIn(tokens));
+    next.rerender();
+    expect(next.sends().open(MEMBER)).toEqual({ state: 'open', key: KEY });
+    expect(next.sends().open(OTHER)).toEqual({ state: 'absent' });
+  });
+
+  it('the built app renews an expiring token before it closes a key, and sends the renewed one', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const jwt = (n: number) => `h.${btoa(JSON.stringify({ sub: MEMBER, n }))}.s`;
+    const sent: [string, string | null][] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      sent.push([path, new Headers(init?.headers).get('authorization')]);
+      const body = path.endsWith('/refresh') ? { accessToken: jwt(2), refreshToken: 'rt2', accessExpiresAt: '2099-01-01T00:00:00Z' } : { closed: true };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const deps = createRootDeps(config, { native: { ...fakeNativeStore(), passkey: fakePasskey().passkey }, fetch });
+    deps.session.signIn({ ...tokens, accessToken: jwt(1), accessExpiresAt: '2020-01-01T00:00:00Z' });
+    expect(await deps.api.perDiem.closeSendKey(KEY, MEMBER)).toEqual({ closed: true });
+    expect(sent).toEqual([
+      ['/auth/token/refresh', 'Bearer rt'],
+      ['/per-diem-sends/close', `Bearer ${jwt(2)}`],
+    ]);
+  });
+
+  describe('the built app and a per-diem send (T-1738)', () => {
+    const jwt = (n: number) => `h.${btoa(JSON.stringify({ sub: MEMBER, n }))}.s`;
+    const INPUT = { toPartyId: OTHER, amount: { minor: '2500', currency: 'USD' as const } };
+    const sent: { path: string; auth: string | null; stepUp: string | null; body: Record<string, unknown> }[] = [];
+    let silent: AbortSignal | undefined;
+    /** `hang`: the step-up request with this many earlier ones never answers, until it is aborted. */
+    async function built(hang?: number) {
+      const { createRootDeps } = await layoutFor('preview');
+      sent.length = 0;
+      silent = undefined;
+      let stepUps = 0;
+      const fetch = (async (url: URL, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sent.push({ path, auth: headers.get('authorization'), stepUp: headers.get('x-step-up'), body });
+        if (path === '/auth/step-up' && stepUps++ === hang) {
+          silent = init!.signal!;
+          return new Promise<Response>((_, reject) => silent!.addEventListener('abort', () => reject(new Error('aborted'))));
+        }
+        const reply =
+          path === '/auth/step-up'
+            ? body['response'] ? { stepUpToken: 'su_1' } : { options: stagingChallenge }
+            : path.endsWith('/refresh') ? { accessToken: jwt(2), refreshToken: 'rt2', accessExpiresAt: '2099-01-01T00:00:00Z' } : { id: 's1', state: 'pending' };
+        return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof globalThis.fetch;
+      const deps = createRootDeps(config, { native: { ...fakeNativeStore(), passkey: fakePasskey().passkey }, fetch });
+      deps.session.signIn({ ...tokens, accessToken: jwt(1) });
+      return deps;
+    }
+    const stagingChallenge = { challenge: 'c1', rpId: 'staging.zuzime.com' };
+
+    it('takes the passkey step-up and sends the send with its token', async () => {
+      const deps = await built();
+      expect(await deps.api.perDiem.send('e1', INPUT, KEY, MEMBER)).toEqual({ id: 's1', state: 'pending' });
+      expect(sent.map((s) => [s.path, s.stepUp])).toEqual([
+        ['/auth/step-up', null],
+        ['/auth/step-up', null],
+        ['/per-diem/e1/sends', 'su_1'],
+      ]);
+      expect(sent[2]!.auth).toBe(`Bearer ${jwt(1)}`);
+    });
+
+    it.each([0, 1])('a step-up request (%i) that never answers is cut off, and nothing is sent', async (which) => {
+      const deps = await built(which);
+      const { SendNotStarted, SEND_CALL_TIMEOUT_MS } = await import('../src/api.ts');
+      vi.useFakeTimers();
+      try {
+        let outcome: unknown = 'waiting';
+        void deps.api.perDiem.send('e1', INPUT, KEY, MEMBER).then(() => (outcome = 'sent'), (e: unknown) => (outcome = e));
+        await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS);
+        expect(outcome).toBeInstanceOf(SendNotStarted);
+        expect(silent?.aborted).toBe(true);
+        expect(sent.every((s) => s.path === '/auth/step-up')).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
+  it('it survives a session that ended by itself', async () => {
+    const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
+    native.secureStore.setItem('zuz.session', JSON.stringify({ ...tokens, accessExpiresAt: '2020-01-01T00:00:00Z' }));
+    native.secureStore.setItem(`zuz.openSend.${MEMBER}`, KEY);
+    const refused = (async () => new Response(JSON.stringify({ type: 'about:blank', title: 'UNAUTHENTICATED', status: 401, code: 'UNAUTHENTICATED' }), { status: 401 })) as typeof globalThis.fetch;
+    const m = await mount({ native, fetch: refused }, false);
+    await act(async () => void (await m.deps.restore));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    m.rerender();
+    expect(native.secureStore.getItem('zuz.session')).toBeNull();
+    expect(native.secureStore.getItem(`zuz.openSend.${MEMBER}`)).toBe(KEY);
+    await act(async () => void m.deps.session.signIn(tokens));
+    m.rerender();
+    expect(m.sends().open(MEMBER)).toEqual({ state: 'open', key: KEY });
+  });
+});
+
 describe('launch restores the stored session (T-1251, TST-AUTH-007)', () => {
   const START = Date.parse('2026-12-08T09:00:00.000Z');
   const now = () => new Date(START);
