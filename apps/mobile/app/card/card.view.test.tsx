@@ -4,12 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ReactNative from 'react-native';
 import type { ComponentType } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { ApiProvider, type Api, type Card, type CardsApi } from '../../src/api.ts';
 import { DeviceProvider, fakeDevice } from '../../src/device.ts';
-import { LocaleProvider, t } from '../../src/i18n.ts';
+import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, ParamsProvider, RouterProvider } from '../../src/navigation.ts';
 import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
+import { memorySession, SessionProvider } from '../../src/session.ts';
+import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import ActivateCardScreen from './activate.tsx';
 import CardControlsScreen from './controls.tsx';
 import CardHomeScreen from './index.tsx';
@@ -17,7 +20,10 @@ import LostCardScreen, { LostCardView } from './lost.tsx';
 import PhysicalCardScreen, { PhysicalCardView } from './physical.tsx';
 import { createCardModel, EMPTY_ADDRESS, forgetUnsettledOrder } from './card.model.ts';
 
-beforeEach(() => forgetUnsettledOrder());
+beforeEach(() => {
+  forgetUnsettledOrder();
+  unansweredAsks.clear();
+});
 afterEach(() => {
   cleanup();
   phone.os = 'web';
@@ -54,7 +60,11 @@ const controls: Card['controls'] = { blockedMccs: [], atm: false, online: true, 
 const virtual: Card = { id: 'card-virtual', type: 'virtual', status: 'active', last4: '1111', controls, lockedByFunder: [], tokens: [] };
 const physical: Card = { id: 'card-physical', type: 'physical', status: 'inactive', last4: '2222', controls, lockedByFunder: [], tokens: [] };
 
-function mount(Screen: ComponentType, params: Record<string, string> = {}, listCards: CardsApi['listCards'] = async () => ({ items: [virtual, physical] }), { flag = true, orderPhysical, at = '/card', activate: activating, setStatus: setting }: { flag?: boolean; orderPhysical?: CardsApi['orderPhysical']; at?: string; activate?: CardsApi['activate']; setStatus?: CardsApi['setStatus'] } = {}) {
+const ME = '11111111-1111-7111-8111-111111111111';
+const session = memorySession('install-7f3a');
+session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: ME }))}.s`, refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+
+function mount(Screen: ComponentType, params: Record<string, string> = {}, listCards: CardsApi['listCards'] = async () => ({ items: [virtual, physical] }), { flag = true, virtualFlag = false, orderPhysical, replaceVirtual, locale = 'en', at = '/card', activate: activating, setStatus: setting }: { flag?: boolean; virtualFlag?: boolean; replaceVirtual?: CardsApi['replaceVirtual']; locale?: Locale; orderPhysical?: CardsApi['orderPhysical']; at?: string; activate?: CardsApi['activate']; setStatus?: CardsApi['setStatus'] } = {}) {
   const router = memoryRouter(at);
   const activated: string[] = [];
   const activate = async (id: string) => {
@@ -66,20 +76,22 @@ function mount(Screen: ComponentType, params: Record<string, string> = {}, listC
     statuses.push(`${id}:${status}`);
     return { ...(id === physical.id ? physical : virtual), status };
   };
-  const cards = { listCards, activate: activating ?? activate, setStatus: setting ?? setStatus, orderPhysical } as unknown as CardsApi;
-  const club = { getCapabilities: async () => ({ features: { 'card.physical': flag } }) };
+  const cards = { listCards, activate: activating ?? activate, setStatus: setting ?? setStatus, orderPhysical, replaceVirtual } as unknown as CardsApi;
+  const club = { getCapabilities: async () => ({ features: { 'card.physical': flag, 'card.virtual': virtualFlag } }) };
   const end = createStore<FlowEnd | undefined>(undefined);
   const view = render(
-    <LocaleProvider value="en">
+    <LocaleProvider value={locale}>
       <ApiProvider value={{ cards, club } as unknown as Api}>
         <DeviceProvider value={fakeDevice()}>
-          <RouterProvider value={router}>
-            <FlowEndContext.Provider value={end}>
-              <ParamsProvider value={params}>
-                <Screen />
-              </ParamsProvider>
-            </FlowEndContext.Provider>
-          </RouterProvider>
+          <SessionProvider value={session}>
+            <RouterProvider value={router}>
+              <FlowEndContext.Provider value={end}>
+                <ParamsProvider value={params}>
+                  <Screen />
+                </ParamsProvider>
+              </FlowEndContext.Provider>
+            </RouterProvider>
+          </SessionProvider>
         </DeviceProvider>
       </ApiProvider>
     </LocaleProvider>,
@@ -285,7 +297,7 @@ describe('first physical card (T-1772, TST-CRD-009)', () => {
   });
 
   it('closing the screen empties the address', async () => {
-    const model = createCardModel({ cards: { listCards: virtualOnly } as unknown as CardsApi, router: memoryRouter('/card'), newKey: () => 'key-00000001', deviceId: () => 'd', capabilities: async () => ({ features: { 'card.physical': true } }) });
+    const model = createCardModel({ cards: { listCards: virtualOnly } as unknown as CardsApi, router: memoryRouter('/card'), me: ME, newKey: () => 'key-00000001', deviceId: () => 'd', capabilities: async () => ({ features: { 'card.physical': true } }) });
     const view = render(
       <LocaleProvider value="en">
         <RouterProvider value={memoryRouter('/card/physical')}>
@@ -513,7 +525,7 @@ describe('the ends of the card flows (T-1958)', () => {
     let answer!: (c: Card) => void;
     const router = memoryRouter('/card');
     router.push('/card/lost');
-    const model = createCardModel({ cards: { listCards: async () => ({ items: [{ ...physical, status: 'active' }] }), setStatus: () => new Promise<Card>((r) => (answer = r)) } as unknown as CardsApi, router, newKey: () => 'key-00000001', deviceId: () => 'd', capabilities: async () => ({ features: { 'card.physical': true } }) });
+    const model = createCardModel({ cards: { listCards: async () => ({ items: [{ ...physical, status: 'active' }] }), setStatus: () => new Promise<Card>((r) => (answer = r)) } as unknown as CardsApi, router, me: ME, newKey: () => 'key-00000001', deviceId: () => 'd', capabilities: async () => ({ features: { 'card.physical': true } }) });
     const view = render(
       <LocaleProvider value="en">
         <RouterProvider value={router}>
@@ -731,5 +743,218 @@ describe('card controls with no card to show (T-1964)', () => {
     expect(toggles()).toBeNull();
     await back();
     expect(router.current()).toBe('/card');
+  });
+});
+
+describe('TST-CRD-001 get a new card (T-1778)', () => {
+  const closedCard: Card = { ...virtual, status: 'closed' };
+  const fresh: Card = { ...virtual, id: 'card-fresh', last4: '3333' };
+  const button = () => screen.queryByTestId('card-new');
+  const tap = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
+  const refusal = (status: number, code: ApiProblem['code']) => new ApiError(status, { type: 'about:blank', title: code, status, code });
+
+  /** The member's cards on the server: a report closes one, and each new-card call takes the next answer. */
+  function server(cards: Card[], ...answers: ((land: () => Card) => Promise<Card>)[]) {
+    let held = cards;
+    const keys: string[] = [];
+    const land = () => {
+      held = [fresh, ...held];
+      return fresh;
+    };
+    return {
+      keys,
+      list: (async () => ({ items: held })) as CardsApi['listCards'],
+      opts: {
+        virtualFlag: true,
+        setStatus: (async (id, status) => {
+          held = held.map((c) => (c.id === id ? { ...c, status } : c));
+          return held.find((c) => c.id === id)!;
+        }) as CardsApi['setStatus'],
+        replaceVirtual: ((key) => {
+          keys.push(key);
+          return (answers[keys.length - 1] ?? (async (l) => l()))(land);
+        }) as CardsApi['replaceVirtual'],
+      },
+    };
+  }
+
+  it.each(['en', 'he'] as const)('card home with only a closed virtual card offers a new one, and shows it (%s)', async (locale) => {
+    const it = server([closedCard]);
+    mount(CardHomeScreen, {}, it.list, { ...it.opts, locale });
+    await settle();
+    expect(button()!.textContent).toBe(t('card.new.action', locale));
+    expect(shown()).toContain(t('card.new.title', locale));
+    expect(screen.queryByTestId('card-verify')).toBeNull();
+    await tap('card-new');
+    expect(it.keys).toHaveLength(1);
+    expect(shown()).toContain(t('card.new.done', locale));
+    expect(shown()).toContain(fresh.last4);
+    expect(shown()).toContain(t('card.status.closed', locale));
+    expect(button()).toBeNull();
+  });
+
+  it('card home with a live physical card offers it beside that card', async () => {
+    const it = server([closedCard, { ...physical, status: 'active' }]);
+    mount(CardHomeScreen, {}, it.list, it.opts);
+    await settle();
+    expect(screen.getByTestId('card-freeze')).toBeTruthy();
+    await tap('card-new');
+    expect(shown()).toContain(t('card.new.done', 'en'));
+    expect(shown()).toContain(t('card.ending', 'en', { last4: fresh.last4 }));
+  });
+
+  it.each([
+    ['no card at all', [], true],
+    ['the flag off', [closedCard], false],
+  ] as [string, Card[], boolean][])('card home with %s shows the identity step', async (_name, cards, virtualFlag) => {
+    const { router } = mount(CardHomeScreen, {}, async () => ({ items: cards }), { virtualFlag });
+    await settle();
+    expect(button()).toBeNull();
+    expect(shown()).toContain(t('card.none.title', 'en'));
+    await tap('card-verify');
+    expect(router.current()).toBe('/kyc');
+  });
+
+  it('the button is off while the request runs, and card home shows no skeleton for it', async () => {
+    const it = server([closedCard], () => new Promise(() => undefined));
+    mount(CardHomeScreen, {}, it.list, it.opts);
+    await settle();
+    await tap('card-new');
+    expect(button()!.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.queryByTestId('skeleton')).toBeNull();
+    await tap('card-new');
+    expect(it.keys).toHaveLength(1);
+  });
+
+  it.each(['en', 'he'] as const)('the lost screen offers it beside the closed notice, then shows the new card with nothing to report (%s)', async (locale) => {
+    const it = server([virtual]);
+    const lost = mount(LostCardScreen, { card: virtual.id }, it.list, { ...it.opts, locale });
+    lost.router.push('/card/lost');
+    await settle();
+    expect(button()).toBeNull();
+    await tap('lost-lost');
+    expect(shown()).toContain(t('card.lost.done', locale));
+    expect(button()!.textContent).toBe(t('card.new.action', locale));
+    await tap('card-new');
+    expect(shown()).toContain(t('card.new.done', locale));
+    expect(shown()).toContain(fresh.last4);
+    expect(shown()).not.toContain(t('card.lost.title', locale));
+    expect(screen.queryAllByRole('button')).toEqual([screen.getByTestId('flow-done')]);
+    await tap('flow-done');
+    expect(lost.router.history).toEqual(['/card']);
+  });
+
+  it('a conflict on the lost screen shows the card that is there with nothing to report', async () => {
+    const it = server([virtual], async (land) => {
+      land();
+      throw refusal(409, 'IDEMPOTENCY_CONFLICT');
+    });
+    mount(LostCardScreen, { card: virtual.id }, it.list, it.opts);
+    await settle();
+    await tap('lost-lost');
+    await tap('card-new');
+    expect(shown()).toContain(t('card.new.exists', 'en'));
+    expect(shown()).toContain(fresh.last4);
+    expect(screen.queryAllByRole('button')).toEqual([screen.getByTestId('flow-done')]);
+  });
+
+  it.each([
+    ['a conflict with no new card in the list', async () => Promise.reject(refusal(409, 'IDEMPOTENCY_CONFLICT')), 'card.physical.settling'],
+    ['a card closed since', async () => ({ ...fresh, status: 'closed' as const }), 'card.physical.closed'],
+  ] as [string, () => Promise<Card>, 'card.physical.settling' | 'card.physical.closed'][])('the lost screen of a closed card stays on that card after %s, and never turns to the physical one', async (_name, answer, word) => {
+    const it = server([{ ...physical, status: 'active' }, closedCard], answer);
+    mount(LostCardScreen, { card: virtual.id }, it.list, it.opts);
+    await settle();
+    await tap('card-new');
+    expect(shown()).toContain(t(word, 'en'));
+    expect(shown()).toContain(t('card.ending', 'en', { last4: virtual.last4 }));
+    expect(shown()).not.toContain(physical.last4);
+    expect(screen.getAllByRole('button').map((b) => b.getAttribute('data-testid')).sort()).toEqual(['card-new', 'flow-done']);
+  });
+
+  it('a new card not confirmed keeps the closed notice, says so and leaves the button', async () => {
+    const it = server([virtual], async () => Promise.reject(refusal(503, 'PROVIDER_UNAVAILABLE')));
+    mount(LostCardScreen, { card: virtual.id }, it.list, it.opts);
+    await settle();
+    await tap('lost-lost');
+    await tap('card-new');
+    expect(shown()).toContain(t('card.lost.done', 'en'));
+    expect(shown()).toContain(t('card.new.unconfirmed', 'en'));
+    await tap('card-new');
+    expect(it.keys).toEqual([it.keys[0], it.keys[0]]);
+  });
+
+  it.each([
+    ['live', virtual],
+    ['closed', closedCard],
+  ])('a physical card reported lost offers no new virtual card there while one is %s', async (_name, other) => {
+    const it = server([{ ...physical, status: 'active' }, other]);
+    mount(LostCardScreen, { card: physical.id }, it.list, { ...it.opts, flag: false });
+    await settle();
+    await tap('lost-lost');
+    expect(shown()).toContain(t('card.lost.done', 'en'));
+    expect(button()).toBeNull();
+  });
+
+  it.each([
+    ['card home', CardHomeScreen, closedCard],
+    ['the lost screen', LostCardScreen, virtual],
+  ] as [string, ComponentType, Card][])('on %s a consent refusal offers the documents and the way back to the card screen', async (_name, Screen, card) => {
+    const it = server([card], async () => Promise.reject(refusal(422, 'CONSENT_REQUIRED')));
+    const { router } = mount(Screen, { card: card.id }, it.list, it.opts);
+    await settle();
+    if (Screen === LostCardScreen) await tap('lost-lost');
+    expect(screen.queryByTestId('card-consent')).toBeNull();
+    await tap('card-new');
+    expect(shown()).toContain(t('payout.error.consent', 'en'));
+    await tap('card-consent');
+    expect(router.current()).toBe('/(auth)/consent?returnTo=%2Fcard');
+  });
+
+  it('a cancelled passkey on card home says what to do and leaves the button', async () => {
+    const it = server([closedCard], async () => Promise.reject(refusal(401, 'STEP_UP_REQUIRED')));
+    mount(CardHomeScreen, {}, it.list, it.opts);
+    await settle();
+    await tap('card-new');
+    expect(shown()).toContain(t('card.stepUp', 'en'));
+    expect(button()!.getAttribute('aria-disabled')).not.toBe('true');
+  });
+
+  it.each([
+    ['the lost screen', LostCardScreen, virtual],
+    ['card home', CardHomeScreen, closedCard],
+  ] as [string, ComponentType, Card][])('a card answered after %s was left shows on card home, and is said once', async (_name, Screen, card) => {
+    let answer!: () => void;
+    const it = server([card], (land) => new Promise((resolve) => (answer = () => resolve(land()))));
+    const asked = mount(Screen, { card: virtual.id }, it.list, it.opts);
+    await settle();
+    if (Screen === LostCardScreen) await tap('lost-lost');
+    await tap('card-new');
+    asked.view.unmount();
+    const home = mount(CardHomeScreen, {}, it.list, it.opts);
+    await settle();
+    expect(button()).toBeTruthy();
+    await act(async () => answer());
+    expect(shown()).toContain(t('card.new.done', 'en'));
+    expect(shown()).toContain(fresh.last4);
+    expect(button()).toBeNull();
+    home.view.unmount();
+    mount(CardHomeScreen, {}, it.list, it.opts);
+    await settle();
+    expect(shown()).toContain(fresh.last4);
+    expect(shown()).not.toContain(t('card.new.done', 'en'));
+  });
+
+  it('the key is kept for the member signed in', async () => {
+    const it = server([closedCard], async () => Promise.reject(new TypeError('Network request failed')));
+    const home = mount(CardHomeScreen, {}, it.list, it.opts);
+    await settle();
+    await tap('card-new');
+    expect(unansweredAsks.open(ME, 'new-card')).toBe(true);
+    home.view.unmount();
+    mount(CardHomeScreen, {}, it.list, it.opts);
+    await settle();
+    await tap('card-new');
+    expect(it.keys).toEqual([it.keys[0], it.keys[0]]);
   });
 });
