@@ -11,10 +11,12 @@ import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
-import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
+import { PG_WAIT_MS, roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { AuditService } from '../audit/service.ts';
-import { ConsentService } from '../oauth/consent.ts';
+import { McpTokenValidator } from '../mcp/auth.ts';
+import { codeHash, ConsentService } from '../oauth/consent.ts';
+import { TokenEndpoint } from '../oauth/token.ts';
 import { OtpService } from './otp.ts';
 import { PasskeyService } from './passkeys.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
@@ -239,6 +241,8 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
   const DEVICE_PASSKEY = 'insert into identity.passkey (';
   const CLOSED = "update identity.user_account set status = 'closed'";
   const GRANTED = 'insert into agent.grant';
+  const GRANTS_ENDED = 'update agent.grant set status';
+  const REFRESH_ROTATED = 'update agent.refresh_token set rotated_at';
   type Kind = 'recovery' | 'closure';
 
   /** A signed-up member; side `holder` stops behind `marker` once armed, side `waiter` is the one expected to queue on the user row. */
@@ -307,6 +311,26 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
       return () => consent.approve(id, { partyId, sessionId }, ['balances:read'], clock.now());
     };
 
+    /** An assistant let in before, with its token pair; it refreshes on the writing side. */
+    const assistant = async () => {
+      const [clientId, code, verifier] = [`https://assistant.example/${randomUUID()}`, randomUUID(), randomBytes(32).toString('base64url')];
+      const [grantId, issuer, resource, redirect] = [uuidv7(clock.now()), 'https://api.zuz.example', 'https://api.zuz.example/mcp', 'https://assistant.example/cb'];
+      const later = new Date(clock.now().getTime() + 60_000);
+      await admin.query(`insert into agent.client (client_id, name, metadata, status, fetched_at) values ($1, 'Trip Planner', '{}', 'active', $2)`, [clientId, clock.now()]);
+      await admin.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, '{balances:read}', 'active', $4)`, [grantId, clientId, partyId, clock.now()]);
+      await admin.query(
+        `insert into agent.authorization_request (id, client_id, redirect_uri, scopes, state, code_challenge, resource, status, party_id, grant_id, code_hash, code_expires_at, created_at, expires_at) values ($1, $2, $3, '{balances:read}', 's', $4, $5, 'approved', $6, $7, $8, $9, $10, $9)`,
+        [uuidv7(clock.now()), clientId, redirect, sha256Url(verifier), resource, partyId, grantId, codeHash(code), later, clock.now()],
+      );
+      const endpoint = (db: Database) => new TokenEndpoint(db, key, { issuer, resource, consentUrl: 'zuz://connect' });
+      const refresh = (db: Database, refreshToken: string) => endpoint(db).exchange({ grant_type: 'refresh_token', refresh_token: refreshToken, client_id: clientId }, clock.now());
+      const first = await endpoint(app).exchange({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: redirect }, clock.now());
+      const validator = new McpTokenValidator(app, { key: key.publicKey, issuer }, resource);
+      /** Whether a pair still serves: at a call, and at a refresh. */
+      const usable = async (t: { access_token: string; refresh_token: string }) => ({ call: (await validator.validate(`Bearer ${t.access_token}`, clock.now())).ok, refresh: await refresh(app, t.refresh_token).then(() => true, () => false) });
+      return { first, usable, refresh: () => refresh(write.db, first.refresh_token), rotate: () => refresh(app, first.refresh_token) };
+    };
+
     /** What is live: session devices, passkey devices and the count of active grants. */
     const live = async () => ({
       sessions: (await waiter.repo.listSessions(partyId)).filter((x) => !x.revokedAt).map((x) => x.deviceId).sort(),
@@ -331,6 +355,23 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
       return Promise.allSettled([a, b!]);
     }
 
+    /** Starts `x` on the holding side, and runs `y` to its end while `x` is behind the marker, uncommitted: `y` waits for nothing `x` holds. */
+    async function during<A, B>(x: () => Promise<A>, y: () => Promise<B>): Promise<[A, B]> {
+      barrier.arm();
+      const a = x();
+      a.catch(() => undefined);
+      let late: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([barrier.entered, a.then(() => Promise.reject(new Error('the marker was not reached')))]);
+        const b = await Promise.race([y(), new Promise<never>((_, no) => (late = setTimeout(() => no(new Error('the second waited for the first')), PG_WAIT_MS)))]);
+        barrier.release();
+        return [await a, b];
+      } finally {
+        clearTimeout(late);
+        barrier.release();
+      }
+    }
+
     /** A staff removal: the account's roles replaced, in a transaction of the side that is not writing the session. */
     const removeRole = () => () => change.repo.withTransaction((tx) => tx.setUserRoles(partyId, ['member']));
     const sessionRoles = async () => (await waiter.repo.listSessions(partyId)).filter((x) => x.deviceId === 'iphone-s').map((x) => x.roles);
@@ -345,7 +386,7 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
         });
     };
 
-    return { recovery, closing, signIn, refresh, addDevice, approve, removeRole, sessionRoles, social, live, race, repo: waiter.repo, partyId };
+    return { recovery, closing, signIn, refresh, addDevice, approve, assistant, removeRole, sessionRoles, social, live, race, during, repo: waiter.repo, partyId };
   }
 
   const closureOn = (db: Database, clock: ReturnType<typeof fixedClock>, key: Awaited<ReturnType<typeof generateSigningKey>>) => {
@@ -407,12 +448,43 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
     expect((await admin.query(`select 1 from agent.authorization_request where party_id = $1 and code_hash is not null`, [w.partyId])).rows).toEqual([]);
   });
 
-  it('an approval first, then a recovery: the recovery waits for the grant to be written', async () => {
+  it('an approval first, then a recovery: the recovery waits for the grant to be written, then ends it (T-1991)', async () => {
     const w = await world(GRANTED, 'other');
     const [other, change] = [await w.approve(), await w.recovery()];
     const out = await w.race(other, change, USER_LOCK);
     expect(out.map((o) => o.status)).toEqual(['fulfilled', 'fulfilled']);
-    expect(await w.live()).toEqual({ ...RECOVERED, grants: 1 });
+    expect(await w.live()).toEqual(RECOVERED);
+    expect((await admin.query(`select status from agent.grant where party_id = $1`, [w.partyId])).rows).toEqual([{ status: 'revoked' }]);
+  });
+
+  // T-1991: a refresh takes its token row and no account row, so it is not ordered by the account lock. Whichever commits first, no pair serves afterwards.
+  const NOT_USABLE = { call: false, refresh: false };
+
+  it('a recovery has ended the grants, then a refresh before its commit: neither waits, and no token of the grant is usable', async () => {
+    const w = await world(GRANTS_ENDED, 'recovery');
+    const [change, a] = [await w.recovery(), await w.assistant()];
+    const [, pair] = await w.during(change, a.refresh);
+    expect([await a.usable(pair), await a.usable(a.first)]).toEqual([NOT_USABLE, NOT_USABLE]);
+    expect(await w.live()).toEqual(RECOVERED);
+  });
+
+  it('a refresh has rotated its token, then a recovery before its commit: neither waits, and no token of the grant is usable', async () => {
+    const w = await world(REFRESH_ROTATED, 'other');
+    const [change, a] = [await w.recovery(), await w.assistant()];
+    const [pair] = await w.during(a.refresh, change);
+    expect([await a.usable(pair), await a.usable(a.first)]).toEqual([NOT_USABLE, NOT_USABLE]);
+    expect(await w.live()).toEqual(RECOVERED);
+  });
+
+  it.each(['recovery', 'refresh'] as const)('a refresh token used twice and a recovery both end the grant, the %s first: the other waits for it, with no deadlock', async (first) => {
+    const w = await world(GRANTS_ENDED, first === 'recovery' ? 'recovery' : 'other');
+    const [change, a] = [await w.recovery(), await w.assistant()];
+    const pair = await a.rotate();
+    const [recovered, replayed] = [done, { status: 'rejected', reason: { code: 'invalid_grant' } }];
+    const out = first === 'recovery' ? await w.race(change, a.refresh, GRANTS_ENDED) : await w.race(a.refresh, change, GRANTS_ENDED);
+    expect(out).toMatchObject(first === 'recovery' ? [recovered, replayed] : [replayed, recovered]);
+    expect(await a.usable(pair)).toEqual(NOT_USABLE);
+    expect(await w.live()).toEqual(RECOVERED);
   });
 
   /** The statement a removal waits in: its update of the account row. */
