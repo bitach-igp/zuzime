@@ -1,7 +1,7 @@
 'use server';
 // I07 server actions (T-0610): preview and run as the signed-in finance member (the step-up relay is in
-// app/step-up.ts), and create a schedule (T-0627). Errors come back as codes: server actions do not throw across the wire.
-import type { Result, RunResult, Schedule, ScheduleRequest } from '../../src/allowances.ts';
+// app/step-up.ts), create a schedule (T-0627), and stop one (T-1812). Errors come back as codes: server actions do not throw across the wire.
+import { stopRefusal, type Result, type RunResult, type Schedule, type ScheduleRequest, type StopOutcome } from '../../src/allowances.ts';
 import { asStaff } from '../../src/request.ts';
 
 export async function previewAllowance(scheduleId: string, date: string): Promise<Result<RunResult>> {
@@ -15,4 +15,17 @@ export async function runAllowance(scheduleId: string, date: string, idempotency
 
 export async function createSchedule(body: ScheduleRequest, idempotencyKey: string): Promise<Result<Schedule>> {
   return asStaff((api, id) => api.createSchedule(id, body, idempotencyKey));
+}
+
+/** The API's refusal comes back as the outcome: its reason tells a run in progress from any other conflict. */
+export async function stopSchedule(scheduleId: string): Promise<StopOutcome> {
+  const r = await asStaff(async (api, id): Promise<StopOutcome> => {
+    try {
+      await api.stopSchedule(id, scheduleId);
+      return { kind: 'stopped' };
+    } catch (e) {
+      return stopRefusal(e);
+    }
+  });
+  return r.ok ? r.value : { kind: 'refused' };
 }
