@@ -126,12 +126,15 @@ async function install(lpa: string, locale: Locale, mode: ThemeMode) {
   return model;
 }
 
+// Every case here lays out hundreds of views; a busy CI runner can take longer than the default 5 s.
+vi.setConfig({ testTimeout: 30_000 });
+
 describe('the drawn code is the code of the text (TST-ESIM-001)', () => {
   it.each([
     ['the longest activation code (255 characters are allowed)', LONG],
     ['a much longer one', VERY_LONG],
     // Thousands of views, each looked at: more than the usual five seconds on a busy machine.
-  ])('%s: the same modules as the reference, and it reads back', { timeout: 30_000 }, async (_name, payload) => {
+  ])('%s: the same modules as the reference, and it reads back', async (_name, payload) => {
     box(payload);
     const code = drawn();
     expect(matrix(code)).toEqual(await reference(payload));
