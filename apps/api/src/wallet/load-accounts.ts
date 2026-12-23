@@ -25,6 +25,9 @@ export interface FundingDetails {
   dateOfBirth?: string;
 }
 
+/** The kind this file opens (T-1765): the provider refused to set up a payer's funding account because the details conflict with one it holds. */
+export const LOAD_ACCOUNT_CONFLICT_CASE = 'load_account_conflict';
+
 /** The idempotency key of a member's funding account at the vendor: stable per party, so a retry is the same account. */
 export const fundingAccountKey = (partyId: string): string => `funding-account:${partyId}`;
 const FUNDING_REF_TYPES = ['funding_contact', 'funding_account'] as const;
@@ -56,7 +59,7 @@ export async function ensureFundingAccount(deps: AccountDeps, partyId: string, n
     if (e.code === 'PROVIDER_UNAVAILABLE') throw new DomainError('PROVIDER_UNAVAILABLE', 'Funding is temporarily unavailable; try again with the same key');
     if (e.code === 'DUPLICATE_MOBILE' || e.code === 'PARTY_CONFLICT' || e.code === 'IDEMPOTENCY_CONFLICT') {
       // For people: the case carries the party and the code, never a name, number or vendor text.
-      await openCase(deps.db, { kind: 'load_account_conflict', dedupeKey: fundingAccountKey(partyId), severity: 'medium', payload: { partyId, code: e.code }, now });
+      await openCase(deps.db, { kind: LOAD_ACCOUNT_CONFLICT_CASE, dedupeKey: fundingAccountKey(partyId), severity: 'medium', payload: { partyId, code: e.code }, now });
       throw new DomainError('IDEMPOTENCY_CONFLICT', 'Your funding account could not be set up; support has been told');
     }
     throw new DomainError('VALIDATION_FAILED', 'Your funding details were not accepted', { detailsRequired: true });
