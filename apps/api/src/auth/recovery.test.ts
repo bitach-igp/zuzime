@@ -2,15 +2,17 @@
 // payees, no agent grants) and notifies all bound devices. Within the hold, P2P send is refused
 // with RECOVERY_HOLD.
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { Secret } from '@zuz/domain';
+import { Secret, uuidv7 } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { AuthSimulator, FederatedIdPError, NotifySimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { StaticFlags, type FeatureFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
+import { codeHash } from '../oauth/consent.ts';
+import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { socialBrowser, SOCIAL_TEST } from '../test-social.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
@@ -572,5 +574,134 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
     await s.repo.linkFederated({ partyId: s.partyId, provider: 'google', subject: 'g', createdAt: 'x' });
     await recover(s);
     expect(await s.repo.listSocialLinks(s.partyId)).toEqual([]);
+  });
+});
+
+// T-1991: a member who recovers lets each assistant in again, after the hold.
+describe('a recovery ends the assistants (T-1991, REQ-AUTH-003)', () => {
+  const NOW = new Date('2026-12-23T09:00:00Z');
+  const EARLIER = new Date('2026-12-01T09:00:00Z');
+  const ISSUER = 'https://api.zuz.example';
+  const REDIRECT = 'https://assistant.example/cb';
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  let db: TestDatabase;
+  let app: App;
+  let seq = 0;
+
+  beforeAll(async () => {
+    db = await createTestDatabase();
+    app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: ISSUER, clock: () => NOW, flags: new StaticFlags(undefined, { 'mcp.enabled': true }), pii, identity: new PostgresIdentityRepository(db, pii) });
+  }, 60_000);
+  afterAll(async () => db.close());
+
+  const client = async () => {
+    const id = `https://assistant.example/${randomUUID()}`;
+    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Trip Planner', '{}', $2)`, [id, NOW]);
+    return id;
+  };
+  const grant = async (partyId: string, clientId: string, endedAt?: Date) => {
+    const id = uuidv7();
+    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at, revoked_at) values ($1, $2, $3, '{balances:read}', $4, $5, $6)`, [id, clientId, partyId, endedAt ? 'revoked' : 'active', EARLIER, endedAt ?? null]);
+    return id;
+  };
+  /** An authorization request; with a grant it is approved and holds `code`. */
+  const request = async (clientId: string, verifier: string, approved?: { partyId: string; grantId: string; code: string }) => {
+    const id = uuidv7();
+    await db.query(
+      `insert into agent.authorization_request (id, client_id, redirect_uri, scopes, state, code_challenge, resource, status, party_id, grant_id, code_hash, code_expires_at, created_at, expires_at)
+       values ($1, $2, $3, '{balances:read}', 's', $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+      [id, clientId, REDIRECT, createHash('sha256').update(verifier).digest('base64url'), `${ISSUER}/mcp`, approved ? 'approved' : 'pending', approved?.partyId ?? null, approved?.grantId ?? null, approved ? codeHash(approved.code) : null, approved ? new Date(NOW.getTime() + 60_000) : null, NOW, new Date(NOW.getTime() + 2 * RECOVERY_HOLD_MS)],
+    );
+    return id;
+  };
+  const grants = async (partyId: string, on: SqlClient = db) =>
+    (await on.query<{ id: string; status: string; revoked_at: string | Date | null }>('select id, status, revoked_at from agent.grant where party_id = $1 order by id', [partyId])).rows.map((g) => [g.id, g.status, g.revoked_at === null ? null : new Date(g.revoked_at).toISOString()]);
+
+  const token = (fields: Record<string, string>) => dispatch(app, { method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' }, rawBody: new URLSearchParams(fields).toString(), now: NOW });
+  const call = async (access: string) => (await dispatch(app, { method: 'POST', url: '/mcp', headers: { 'content-type': 'application/json', authorization: `Bearer ${access}` }, rawBody: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }), now: NOW })).status;
+
+  async function member() {
+    const n = ++seq;
+    const phone = `+97250${String(1_991_000 + n)}`;
+    const session = async (purpose: 'register' | 'recovery') => {
+      const { otpId } = await app.services.otp.start({ phone, locale: 'en' });
+      return (await app.services.otp.verify({ otpId, code: SIM_OTP_CODE, purpose })).otpSessionToken!;
+    };
+    const signUp = { otpSessionToken: await session('register'), deviceId: `old-${n}`, deviceName: 'old' };
+    const step = await app.services.passkeys.register(signUp);
+    await app.services.passkeys.register({ ...signUp, response: await new SimPasskeyDevice().register(step.options!) });
+    const partyId = (await app.services.identity.findUserByPhone(phone))!.partyId;
+    const recover = async (service: RecoveryService = app.services.recovery) => {
+      const input = { otpSessionToken: await session('recovery'), deviceId: `new-${n}`, deviceName: 'new' };
+      const options = await service.recover(input);
+      return service.recover({ ...input, response: await new SimPasskeyDevice().register(options.options!) });
+    };
+    return { partyId, recover };
+  }
+
+  it('every active grant of the member ends; one that ended earlier keeps its time, and another member\'s stays', async () => {
+    const [m, other] = [await member(), await member()];
+    const [one, two] = [await client(), await client()];
+    const active = [await grant(m.partyId, one), await grant(m.partyId, two)];
+    const ended = await grant(m.partyId, one, EARLIER);
+    const theirs = await grant(other.partyId, one);
+    await m.recover();
+    const after = await grants(m.partyId);
+    expect(after).toHaveLength(3);
+    expect(after).toEqual(expect.arrayContaining([...active.map((id) => [id, 'revoked', NOW.toISOString()]), [ended, 'revoked', EARLIER.toISOString()]]));
+    expect(await grants(other.partyId)).toEqual([[theirs, 'active', null]]);
+  });
+
+  it('a token of an ended grant is refused at the next call and at its refresh, and a code not yet traded gives none', async () => {
+    const m = await member();
+    const clientId = await client();
+    const grantId = await grant(m.partyId, clientId);
+    const verifier = randomBytes(32).toString('base64url');
+    const [traded, waiting] = [randomUUID(), randomUUID()];
+    for (const code of [traded, waiting]) await request(clientId, verifier, { partyId: m.partyId, grantId, code });
+    const trade = (code: string) => token({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: REDIRECT });
+    const refresh = (t: string) => token({ grant_type: 'refresh_token', refresh_token: t, client_id: clientId });
+    const first = (await trade(traded)).body as { refresh_token: string };
+    const live = (await refresh(first.refresh_token)).body as { access_token: string; refresh_token: string };
+    expect(await call(live.access_token)).toBe(200);
+
+    await m.recover();
+    expect(await call(live.access_token)).toBe(401);
+    expect(await refresh(live.refresh_token)).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+    expect(await trade(waiting)).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+  });
+
+  it('a recovery that fails after the grants end leaves them active', async () => {
+    const m = await member();
+    const grantId = await grant(m.partyId, await client());
+    const seen: unknown[] = [];
+    const flaky = Object.assign(Object.create(app.services.identity) as typeof app.services.identity, {
+      // `this` is the repository of the recovery's own transaction.
+      async upsertDevice(this: { db: SqlClient }) {
+        seen.push(await grants(m.partyId, this.db));
+        throw new Error('injected');
+      },
+    });
+    const service = new RecoveryService(flaky, app.services.otp, app.services.passkeys, app.services.tokens, new NotifySimulator(), { now: () => NOW });
+    await expect(m.recover(service)).rejects.toThrow('injected');
+    expect(seen).toEqual([[[grantId, 'revoked', NOW.toISOString()]]]);
+    expect(await grants(m.partyId)).toEqual([[grantId, 'active', null]]);
+  });
+
+  it('the hold refuses a new grant; after it the member lets the same assistant in again', async () => {
+    const m = await member();
+    const clientId = await client();
+    const old = await grant(m.partyId, clientId);
+    const { tokens } = await m.recover();
+    const { sessionId } = await app.services.tokens.verifyAccess(tokens!.accessToken);
+    const id = await request(clientId, 'v');
+    const approve = (at: number) => app.services.consent.approve(id, { partyId: m.partyId, sessionId }, ['balances:read'], new Date(at));
+    await expect(approve(NOW.getTime() + RECOVERY_HOLD_MS - 1)).rejects.toMatchObject({ code: 'RECOVERY_HOLD' });
+    expect((await grants(m.partyId)).map((g) => g[1])).toEqual(['revoked']);
+    await approve(NOW.getTime() + RECOVERY_HOLD_MS);
+    const after = await grants(m.partyId);
+    expect(after).toHaveLength(2);
+    expect(after.find((g) => g[0] === old)).toEqual([old, 'revoked', NOW.toISOString()]);
+    expect(after.find((g) => g[0] !== old)?.[1]).toBe('active');
   });
 });

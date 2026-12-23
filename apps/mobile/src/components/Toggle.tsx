@@ -1,5 +1,7 @@
-// Toggle (51 × 31 track, action.primary when on) with label and hint on the start side.
-import { Pressable, StyleSheet, Switch, View } from 'react-native';
+// Toggle (51 × 31 track, action.primary when on) with label and hint on the start side, at the row's type and height
+// (T-1942).
+import { Platform, Pressable, StyleSheet, Switch, View } from 'react-native';
+import { useLocale } from '../i18n.ts';
 import { useTheme } from '../theme.ts';
 import { Txt } from './Txt.tsx';
 
@@ -14,12 +16,17 @@ export interface ToggleProps {
 
 export function Toggle({ label, hint, value, onChange, disabled = false, testID }: ToggleProps) {
   const th = useTheme();
+  const locale = useLocale();
+  // On native the row mirrors with I18nManager; react-native-web needs the direction.
+  const webDirection = Platform.OS === 'web' ? { direction: locale === 'he' ? ('rtl' as const) : ('ltr' as const) } : null;
   return (
-    <Pressable accessibilityRole="switch" accessibilityLabel={label} {...(hint !== undefined ? { accessibilityHint: hint } : {})} accessibilityState={{ checked: value, disabled }} aria-checked={value} aria-disabled={disabled} disabled={disabled} onPress={() => onChange(!value)} testID={testID} style={[styles.row, { gap: th.space[3], minHeight: 44, opacity: disabled ? 0.4 : 1 }]}>
+    <Pressable accessibilityRole="switch" accessibilityLabel={label} {...(hint !== undefined ? { accessibilityHint: hint } : {})} accessibilityState={{ checked: value, disabled }} aria-checked={value} aria-disabled={disabled} disabled={disabled} onPress={() => onChange(!value)} testID={testID} style={[styles.row, { gap: th.space[3], minHeight: hint ? th.size.rowTwoLine : th.size.row, paddingVertical: th.space[2], opacity: disabled ? 0.4 : 1 }, webDirection]}>
       <View style={styles.text}>
-        <Txt variant="body">{label}</Txt>
+        <Txt variant="body" style={styles.label}>
+          {label}
+        </Txt>
         {hint ? (
-          <Txt variant="caption" tone="secondary">
+          <Txt variant="caption" tone="secondary" style={styles.hint}>
             {hint}
           </Txt>
         ) : null}
@@ -29,4 +36,4 @@ export function Toggle({ label, hint, value, onChange, disabled = false, testID 
   );
 }
 
-const styles = StyleSheet.create({ row: { flexDirection: 'row', alignItems: 'center' }, text: { flex: 1, gap: 2 } });
+const styles = StyleSheet.create({ row: { flexDirection: 'row', alignItems: 'center' }, text: { flex: 1, gap: 2 }, label: { fontWeight: '500' }, hint: { fontWeight: '400' } });
