@@ -85,7 +85,7 @@ import { PostgresOtpChallengeStore } from './auth/otp-challenge-store.ts';
 import { createPiiCipher } from './crypto/pii.ts';
 import { vendorKeyClient, type Database, type SqlClient } from './db.ts';
 import { PostgresVendorKeyLedger } from './institutions/crowded-keys.ts';
-import { PostgresWebhookStore } from './events/store.ts';
+import { loggedClass, PostgresWebhookStore } from './events/store.ts';
 import { DeliveryStatusStore } from './notify/delivery-status.ts';
 import { CROWDED_PROVIDER } from './webhooks/crowded.ts';
 
@@ -341,10 +341,12 @@ const STAFF_AUTH_RP_NAME = 'Zuz staff';
 /** T-1825: binds `events` to the in-house Standard Webhooks adapter. */
 export interface InHouseEventsOverride {
   provider: 'in-house';
-  store: WebhookStore;
+  /** `onClaimFailed` is called once for each delivery a claim sets aside, with the error's class. */
+  store: (onClaimFailed: (errorClass: string) => void) => WebhookStore;
   /** Built on the registry's clock. */
   secrets: (clock: Clock) => WebhookSecretStore;
   transport: WebhookTransport;
+  warn?: (message: string) => void;
 }
 
 export interface RegistryOverrides {
@@ -584,7 +586,12 @@ export function createRegistry(
   };
   const events = overrides.events;
   if (events) {
-    bindBoth('events', events.provider, new InHouseEvents({ store: events.store, secrets: events.secrets(clock), transport: events.transport, clock }));
+    const sink = metrics ? guarded(metrics) : undefined;
+    const store = events.store((errorClass) => {
+      sink?.put({ 'webhook.claim_failed': 1 });
+      events.warn?.(`A webhook delivery could not be claimed (${loggedClass(errorClass)})`);
+    });
+    bindBoth('events', events.provider, new InHouseEvents({ store, secrets: events.secrets(clock), transport: events.transport, clock }));
     providers.events = events.provider;
   }
   const esim = overrides.esim;
@@ -1075,7 +1082,7 @@ export function overridesFromConfig(config: ProviderConfig, db: SqlClient, warn?
     ...(passkey ? { authPasskey: { provider: 'webauthn', rpId: passkey.rpId, origins: passkey.origins } } : {}),
     ...(staffPasskey ? { staffAuthPasskey: { provider: 'webauthn', rpId: staffPasskey.rpId, origins: staffPasskey.origins } } : {}),
   };
-  const events = eventsOverride(config, db);
+  const events = eventsOverride(config, db, warn);
   if (events) marketplace.events = events;
   const institutionBanking = crowdedOverride(config, db, warn);
   const memberAccount = memberOverride(config, db, institutionBanking !== undefined ? undefined : warn, fetch);
@@ -1098,16 +1105,17 @@ export function overridesFromConfig(config: ProviderConfig, db: SqlClient, warn?
  * The in-house events override (T-1825) for `PROVIDER_EVENTS=in-house`: records in Postgres, signing secrets in Secrets Manager, and a
  * transport that connects to public addresses only. The API and the worker build it from the same keys. Names keys, never a value.
  */
-function eventsOverride(config: ProviderConfig, db: SqlClient): InHouseEventsOverride | undefined {
+function eventsOverride(config: ProviderConfig, db: SqlClient, warn?: (message: string) => void): InHouseEventsOverride | undefined {
   if (config.PROVIDER_EVENTS !== 'in-house') return undefined;
   const { EVENTS_SECRET_PREFIX: prefix, AWS_REGION: region } = config;
   if (!prefix || !region) throw new Error(needs('PROVIDER_EVENTS=in-house', { EVENTS_SECRET_PREFIX: prefix, AWS_REGION: region }));
   if (!('transaction' in db)) throw new Error('PROVIDER_EVENTS=in-house needs a Database to keep its records in');
   return {
     provider: 'in-house',
-    store: new PostgresWebhookStore(db as Database),
+    store: (onClaimFailed) => new PostgresWebhookStore(db as Database, { onClaimFailed }),
     secrets: (clock) => new SecretsManagerWebhookSecrets({ client: createSecretsManagerClient({ region }), prefix, clock }),
     transport: pinnedHttps({ resolve: async (host) => (await lookup(host, { all: true })).map((a) => a.address), isPublic: isPublicAddress }),
+    ...(warn ? { warn } : {}),
   };
 }
 

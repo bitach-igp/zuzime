@@ -230,6 +230,9 @@ export function memoryAdminData(): AdminData {
     if (!c) throw new AdminDataError('NOT_FOUND', `Unknown complaint ${id}`);
     return c;
   };
+  // Phone opt-outs (T-1805): the numbers stay in this set and never reach the audit rows.
+  const optOuts = new Set<string>();
+  let logged = 0;
   return {
     async searchCustomers(query) {
       const q = query.trim().toLowerCase();
@@ -289,6 +292,22 @@ export function memoryAdminData(): AdminData {
       Object.assign(c, { status: 'resolved', resolvedAt: now.toISOString(), acknowledgedAt: c.acknowledgedAt ?? now.toISOString(), owner: c.owner ?? by.subject });
       log(by, 'complaint.resolved', id, now);
       return structuredClone(c);
+    },
+    async openComplaint(input, by, now) {
+      if (!['support', 'ops', 'finance', 'compliance', 'admin'].some((r) => by.roles.includes(r))) throw new AdminDataError('FORBIDDEN', 'Your role cannot log complaints');
+      if (Date.parse(input.openedAt) > now.getTime()) throw new AdminDataError('INVALID', 'openedAt cannot be in the future');
+      const c: Complaint = { id: `cmp-new-${++logged}`, ...input, status: 'open' };
+      complaints.push(c);
+      log(by, 'complaint.opened', c.id, now);
+      return structuredClone(c);
+    },
+    async recordPhoneOptOut(phone, by, now) {
+      if (!by.roles.includes('compliance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz compliance records phone opt-outs');
+      if (!flag('phase1.phoneOptOut').on) throw new AdminDataError('UNAVAILABLE', 'Phone opt-outs are not enabled');
+      if (optOuts.has(phone)) return { recorded: false };
+      optOuts.add(phone);
+      log(by, 'phone_opt_out.record', `opt-out-${optOuts.size}`, now);
+      return { recorded: true };
     },
     async listBindings() {
       return structuredClone(bindings);

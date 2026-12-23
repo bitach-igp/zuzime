@@ -377,6 +377,9 @@ test('the webhook check wants a real 401 invalid_signature, skips a 404 or the c
   await assert.rejects(() => hook(problem(404, 'NOT_FOUND')), (e) => e.constructor.name === 'Skip' && /404/.test(e.message));
   const closed = () => new globalThis.Response(JSON.stringify({ status: 429, code: 'RATE_LIMITED', title: 'US banking is not available' }), { status: 429 });
   await assert.rejects(() => hook(closed), (e) => e.constructor.name === 'Skip' && /429/.test(e.message));
+  // T-1934: the edge refuses a caller outside the provider allow-list with a 403 that has no problem body; a 403 from the API has a code.
+  await assert.rejects(() => hook(() => new globalThis.Response('<html><body><h1>403 Forbidden</h1></body></html>', { status: 403 })), (e) => e.constructor.name === 'Skip' && /403/.test(e.message));
+  await assert.rejects(() => hook(problem(403, 'FORBIDDEN')), (e) => e.constructor.name !== 'Skip' && /wanted 401/.test(e.message));
   // Any other 429, a rate limit's among them, is not the closed route; a 503 is a failure.
   await assert.rejects(() => hook(problem(429, 'RATE_LIMITED')), (e) => e.constructor.name !== 'Skip' && /wanted 401/.test(e.message));
   await assert.rejects(() => hook(problem(503, 'PROVIDER_UNAVAILABLE')), (e) => e.constructor.name !== 'Skip' && /wanted 401/.test(e.message));

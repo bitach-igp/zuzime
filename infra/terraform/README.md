@@ -181,7 +181,8 @@ through the same DNS records (T-1307).
 
 Webhook ingress is switched on by setting `webhook_provider_cidrs` to the provider's published
 egress ranges; it gets its own listener on 8443 whose security group admits only those ranges, plus
-a WAF rule that blocks `/webhooks/*` from anything else.
+a WAF rule that blocks `/webhooks/*` and `/v1/webhooks/*` from anything else, on every listener (T-1934). The API serves a
+webhook only under those two spellings, as sent. `/hooks/{provider}` is not under this rule: each of those providers has its own verifier.
 
 ## How CI deploys
 
