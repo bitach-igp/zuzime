@@ -470,6 +470,18 @@ const en = {
   'pay.hold.banner': 'First payment to a new person over the limit: it is on hold until {until}. You can cancel until then.',
   'pay.hold.cancel': 'Cancel payment',
   'pay.hold.cancelled': 'Payment cancelled. The money is back in your purse.',
+  'pay.ask.unanswered': 'We did not get an answer. Press again to finish the same request, or check your requests first.',
+  'pay.ask.conflict': 'Look at your requests before you send this again.',
+  'pay.ask.check': 'Check your requests',
+  'pay.ask.unanswered.other': 'We did not get an answer about an earlier request. To finish it, fill in the same details. Anything else is a new request. Check your requests first.',
+  'pay.ask.full': 'Too many requests are still waiting for an answer. Check your requests.',
+  'pay.ask.landed.request': 'Your last request went through. Check your requests before you send it again.',
+  'pay.ask.landed.split': 'Your last split went through. Check your requests before you send it again.',
+  'pay.ask.was.paid': 'Your earlier request went through and has been paid. Check your requests. Press again only to send a new one.',
+  'pay.ask.was.declined': 'Your earlier request went through and was declined. Check your requests. Press again only to send a new one.',
+  'pay.ask.was.cancelled': 'Your earlier request went through and was cancelled. Check your requests. Press again only to send a new one.',
+  'pay.ask.was.expired': 'Your earlier request went through and has expired. Check your requests. Press again only to send a new one.',
+  'pay.ask.split.was': 'Your earlier split went through, and not all of its requests are still open. Check your requests. Press again only to send a whole new split.',
   'pay.request.title': 'Request money',
   'pay.request.action': 'Send request',
   'pay.request.sent': 'Request sent. It is payable for 14 days.',
@@ -864,6 +876,27 @@ const en = {
   'notifications.receive.service': 'Service messages',
   'notifications.receive.marketing': 'Marketing messages',
   'notifications.alwaysOn': 'Security alerts, emergencies and sign-in codes always arrive.',
+  'signInMethods.title': 'Sign-in methods',
+  'signInMethods.passkey': 'Passkey',
+  'signInMethods.passkey.main': 'Your main way to sign in',
+  'signInMethods.about.passkey': 'Your passkey is still asked for every payment and change.',
+  'signInMethods.about.privacy': 'Zuz does not receive your name or email address from Apple or Google.',
+  'signInMethods.added': 'Added',
+  'signInMethods.notAdded': 'Not added',
+  'signInMethods.add': 'Add {provider}',
+  'signInMethods.remove': 'Remove {provider}',
+  'signInMethods.remove.ask': 'Remove {provider}? You will no longer be able to sign in with it. Your passkey stays.',
+  'signInMethods.remove.yes': 'Yes, remove {provider}',
+  'signInMethods.done.added': '{provider} was added. You can now sign in with it.',
+  'signInMethods.done.removed': '{provider} was removed.',
+  'signInMethods.off': 'No Apple or Google account is linked to your account, and none can be added right now. You sign in with your passkey.',
+  'signInMethods.hold': 'Your account was recently recovered. You can add Apple or Google from {until}.',
+  'signInMethods.stepUp': 'The passkey confirmation ran out. Try again and confirm with your passkey.',
+  'signInMethods.error.cannotAdd': 'This {provider} account cannot be added.',
+  'signInMethods.error.alreadyAdded': '{provider} is already added.',
+  'signInMethods.error.cancelled': 'You did not confirm with your passkey. Nothing was changed.',
+  'signInMethods.error.refused': '{provider} was not added. Try again.',
+  'signInMethods.error.offline': 'No connection. Check your internet and try again.',
   'connect.title': 'Connect an assistant',
   'connect.asks': '{name} is asking to connect to your Zuz account.',
   'connect.tier.read': 'See',
@@ -1795,6 +1828,18 @@ const he: Record<CopyKey, string> = {
   'pay.hold.banner': 'תשלום ראשון לאדם חדש מעל הסף: הוא מוחזק עד {until}. אפשר לבטל עד אז.',
   'pay.hold.cancel': 'ביטול התשלום',
   'pay.hold.cancelled': 'התשלום בוטל. הכסף חזר לארנק.',
+  'pay.ask.unanswered': 'לא קיבלנו תשובה. לחצו שוב כדי להשלים את אותה בקשה, או בדקו קודם את הבקשות שלכם.',
+  'pay.ask.conflict': 'בדקו את הבקשות שלכם לפני שתשלחו את זה שוב.',
+  'pay.ask.check': 'לבדיקת הבקשות',
+  'pay.ask.unanswered.other': 'לא קיבלנו תשובה על בקשה קודמת. כדי להשלים אותה, מלאו את אותם פרטים. כל דבר אחר הוא בקשה חדשה. בדקו קודם את הבקשות שלכם.',
+  'pay.ask.full': 'יותר מדי בקשות עדיין מחכות לתשובה. בדקו את הבקשות שלכם.',
+  'pay.ask.landed.request': 'הבקשה האחרונה שלכם נשלחה. בדקו את הבקשות שלכם לפני שתשלחו אותה שוב.',
+  'pay.ask.landed.split': 'החלוקה האחרונה שלכם נשלחה. בדקו את הבקשות שלכם לפני שתשלחו אותה שוב.',
+  'pay.ask.was.paid': 'הבקשה הקודמת שלכם נשלחה וכבר שולמה. בדקו את הבקשות שלכם. לחצו שוב רק כדי לשלוח בקשה חדשה.',
+  'pay.ask.was.declined': 'הבקשה הקודמת שלכם נשלחה ונדחתה. בדקו את הבקשות שלכם. לחצו שוב רק כדי לשלוח בקשה חדשה.',
+  'pay.ask.was.cancelled': 'הבקשה הקודמת שלכם נשלחה ובוטלה. בדקו את הבקשות שלכם. לחצו שוב רק כדי לשלוח בקשה חדשה.',
+  'pay.ask.was.expired': 'הבקשה הקודמת שלכם נשלחה ופג תוקפה. בדקו את הבקשות שלכם. לחצו שוב רק כדי לשלוח בקשה חדשה.',
+  'pay.ask.split.was': 'החלוקה הקודמת שלכם נשלחה, ולא כל הבקשות שלה עדיין פתוחות. בדקו את הבקשות שלכם. לחצו שוב רק כדי לשלוח חלוקה שלמה חדשה.',
   'pay.request.title': 'בקשת כסף',
   'pay.request.action': 'שליחת בקשה',
   'pay.request.sent': 'הבקשה נשלחה. אפשר לשלם אותה במשך 14 ימים.',
@@ -2217,6 +2262,48 @@ const he: Record<CopyKey, string> = {
   'notifications.receive.marketing': 'הודעות שיווקיות',
   // DRAFT, unreviewed (T-1844): joins the open Hebrew copy review.
   'notifications.alwaysOn': 'התראות אבטחה, הודעות חירום וקודי כניסה מגיעים תמיד.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.title': 'דרכי כניסה',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.passkey': 'מפתח גישה',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.passkey.main': 'הדרך הראשית שלכם להיכנס',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.about.passkey': 'מפתח הגישה עדיין נדרש לכל תשלום ולכל שינוי.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.about.privacy': 'זוז לא מקבלת מ־Apple או מ־Google את השם או את כתובת האימייל שלכם.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.added': 'נוסף',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.notAdded': 'לא נוסף',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.add': 'הוספת {provider}',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.remove': 'הסרת {provider}',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.remove.ask': 'להסיר את {provider}? לא תוכלו עוד להיכנס דרכו. מפתח הגישה נשאר.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.remove.yes': 'כן, להסיר את {provider}',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.done.added': '{provider} נוסף. מעכשיו אפשר להיכנס גם דרכו.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.done.removed': '{provider} הוסר.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.off': 'אין חשבון Apple או Google שמקושר לחשבון שלכם, וכרגע אי אפשר להוסיף. נכנסים עם מפתח הגישה.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.hold': 'החשבון שוחזר לאחרונה. אפשר יהיה להוסיף Apple או Google החל מ־{until}.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.stepUp': 'תוקף האישור עם מפתח הגישה פג. נסו שוב ואשרו עם מפתח הגישה.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.error.cannotAdd': 'אי אפשר להוסיף את חשבון {provider} הזה.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.error.alreadyAdded': '{provider} כבר נוסף.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.error.cancelled': 'לא אישרתם עם מפתח הגישה. דבר לא השתנה.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.error.refused': '{provider} לא נוסף. נסו שוב.',
+  // DRAFT, unreviewed (T-1920): joins the open Hebrew copy review.
+  'signInMethods.error.offline': 'אין חיבור. בדקו את האינטרנט ונסו שוב.',
   'connect.title': 'חיבור עוזר',
   'connect.asks': '{name} מבקש להתחבר לחשבון זוז שלכם.',
   'connect.tier.read': 'לראות',
