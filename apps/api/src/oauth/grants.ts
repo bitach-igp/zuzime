@@ -1,4 +1,4 @@
-// T-1865 (REQ-AGT-008, REQ-AGT-011): a closed account ends its assistants.
+// T-1865 (REQ-AGT-008, REQ-AGT-011): a closed account ends its assistants, and so does a recovery (T-1991), inside its own transaction.
 import type { SqlClient } from '../db.ts';
 
 /** True while the grant's party (`agent.grant` aliased `g`) has no closed account; a party with no account row passes. */
