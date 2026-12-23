@@ -52,7 +52,7 @@ export default function PayoutDetailScreen() {
   );
 
   return (
-    <Screen title={say('payout.detail.title')} testID="screen-payout-detail" {...(footer ? { footer } : {})}>
+    <Screen writing={s.busy} title={say('payout.detail.title')} testID="screen-payout-detail" {...(footer ? { footer } : {})}>
       {s.mode === 'loading' ? <Skeleton /> : null}
       {s.mode === 'off' ? <Txt>{say('payout.off')}</Txt> : null}
       {s.mode === 'missing' ? <Txt>{say('payout.detail.missing')}</Txt> : null}

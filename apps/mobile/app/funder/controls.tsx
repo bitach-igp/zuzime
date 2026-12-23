@@ -44,7 +44,7 @@ export function FunderControlsView({ model }: { model: ControlsModel }) {
   );
 
   return (
-    <Screen title={t('member.card', locale, { last4: card.last4 })} testID="screen-funder-controls" footer={footer}>
+    <Screen writing={s.busy} title={t('member.card', locale, { last4: card.last4 })} testID="screen-funder-controls" footer={footer}>
       {frozen ? <Banner tone="danger" body={t('card.banner.frozen', locale)} /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('controls.stepUp', locale)} testID="controls-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="controls-error" /> : null}

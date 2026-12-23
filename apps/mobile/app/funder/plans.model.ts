@@ -36,6 +36,8 @@ export interface PlansState {
   verified: boolean;
   cardSaved: boolean;
   busy: boolean;
+  /** T-1943: the card is being saved. A market being read is `busy` without it. */
+  savingCard?: boolean;
   error?: CopyKey | undefined;
   notice?: CopyKey | undefined;
 }
@@ -113,14 +115,14 @@ export function createPlansModel(deps: PlansDeps, market: Market = 'US'): PlansM
 
     async saveCard() {
       if (store.get().busy) return;
-      store.patch({ busy: true, error: undefined, notice: undefined });
+      store.patch({ busy: true, savingCard: true, error: undefined, notice: undefined });
       try {
         const { clientSecret } = await deps.funder.setupSheet();
         const outcome = await deps.sheet.present(clientSecret);
-        store.patch(outcome === 'completed' ? { busy: false, cardSaved: true } : { busy: false, notice: 'funder.card.cancelled' });
+        store.patch(outcome === 'completed' ? { busy: false, savingCard: false, cardSaved: true } : { busy: false, savingCard: false, notice: 'funder.card.cancelled' });
       } catch (e) {
-        if (errorIs(e, { code: 'FEATURE_OFF' })) return store.patch({ mode: 'off', busy: false, error: undefined });
-        store.patch({ busy: false, error: 'common.error.generic' });
+        if (errorIs(e, { code: 'FEATURE_OFF' })) return store.patch({ mode: 'off', busy: false, savingCard: false, error: undefined });
+        store.patch({ busy: false, savingCard: false, error: 'common.error.generic' });
       }
     },
 
