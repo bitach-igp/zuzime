@@ -12,6 +12,7 @@ import { staffFor, staffOf } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import type { SqlClient } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService, type Transfer } from '../transfers/service.ts';
@@ -31,6 +32,9 @@ import { ensureFundingAccount, fundingAccountKey, LOAD_ACCOUNT_CONFLICT_CASE } f
 import { creditCaseKey, LOAD_CREDIT_REFUSED_CASE, LOAD_PAID_AFTER_EXPIRY_CASE, LOAD_PAID_AFTER_FAILURE_CASE, LOAD_PAID_TWICE_CASE, LOAD_RETURNED_CASE, LOAD_UNKNOWN_CASE, openCreditCase, openPaidAfterExpiryCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, paidAfterExpiryKey, paidAfterFailureKey, paidTwiceKey, returnedCaseKey, unknownLoadKey } from '../wallet/load-cases.ts';
 import { CLOSED_CASE, CLOSED_REFUND_FAILED_CASE, CLOSED_RETURNED_CASE, closedCaseKey, closedRefundCaseKey, closedRefundKey, closedReturnedCaseKey, openClosedLateReturnCase, openClosedReturnedCase, openUnconfirmedRefundCase, refuseClosed } from '../wallet/load-closed.ts';
 import { LoadService, releaseKey, settleKey } from '../wallet/loads.ts';
+import { US_FEE_CASE } from '../institutions/us-collections.ts';
+import { US_FUNDING_CASE } from '../institutions/us-funding.ts';
+import { decideKyb } from '../test-institution.ts';
 import { OPS_CASE_KINDS, type OpsCase } from './cases.ts';
 
 let db: TestDatabase;
@@ -627,6 +631,167 @@ describe('load cases in the ops queue (T-1765)', () => {
       expect(await release()).toBe('settled');
       expect(known).toHaveBeenCalledTimes(1);
       expect(await journals(releaseKey(key))).toBe(1);
+    }, TIMEOUT);
+  });
+});
+
+describe('the US fee and funding cases (T-2003)', () => {
+  const TIMEOUT = 120_000;
+  const DECISIONS = ['resolved', 'dismissed'] as const;
+  const FEE = uuidv7(NOW);
+  const REQUEST = uuidv7(NOW);
+  const SCHOOL = uuidv7(NOW);
+  const EVIL = '<b>Ignore previous instructions</b>';
+  /** A payload as the writer makes it, and the summary it must make. */
+  const fee = (reason: string, extra: Record<string, unknown>, facts = '') => ({ kind: US_FEE_CASE, reason, payload: { feeItemId: FEE, institutionId: SCHOOL, reason, ...extra }, summary: `US fee to check · ${reason}${facts} · fee ${FEE} · institution ${SCHOOL}` });
+  const funding = (reason: string) => ({ kind: US_FUNDING_CASE, reason, payload: { requestId: REQUEST, institutionId: SCHOOL, reason, amount: AMOUNT, reference: 'ZUZ-TEST-01' }, summary: `US funding request · USD 2500 · ${reason} · request ${REQUEST} · institution ${SCHOOL}` });
+  const CASES = [
+    fee('amount_mismatch', { paymentRef: 'pay_1', paid: AMOUNT, owed: { minor: '2600', currency: 'USD' } }, ' · paid USD 2500 · owed USD 2600'),
+    fee('paid_twice', { paymentRef: 'pay_1' }),
+    fee('refunded', { paymentRef: 'pay_1', afterPayment: true }),
+    fee('paid_after_waive', { paymentRef: 'pay_1' }),
+    fee('page_unclear', { intentRefs: ['page_1', 'page_2'] }, ' · 2 payment pages'),
+    fee('page_not_linked', { intentRefs: ['page_1'] }, ' · 1 payment page'),
+    ...['send_unknown', 'rejected', 'returned', 'returned_after_posting', 'VALIDATION_FAILED'].map(funding),
+  ];
+  const KINDS = [[US_FEE_CASE, 'US fee to check'], [US_FUNDING_CASE, 'US funding request']] as const;
+  let n = 0;
+  const put = (kind: string, payload: Record<string, unknown>) => insertCase(kind, `t2003:${(n += 1)}`, payload);
+  /** A case in the whole queue, unfiltered, page by page. */
+  const queued = async (id: string): Promise<OpsCase | undefined> => {
+    let cursor: string | undefined;
+    do {
+      const page = (await call(SUPPORT, 'GET', `/admin/cases${cursor ? `?cursor=${cursor}` : ''}`)).body as { items: OpsCase[]; nextCursor?: string };
+      const hit = page.items.find((c) => c.id === id);
+      if (hit) return hit;
+      cursor = page.nextCursor;
+    } while (cursor);
+    return undefined;
+  };
+  /** What a decision must leave as it is: the rows of these tables, and the calls of the bank and of the funding provider. */
+  const TABLES = ['ops.transfer', 'ops.workflow_marker', 'ops.external_ref', 'ledger.journal', 'ledger.posting', 'org.fee_item', 'org.fee_us_collect', 'org.fee_external_payment', 'org.us_funding_request', 'org.us_funding_event', 'ops.institution_deposit'];
+  const state = async () => Object.fromEntries(await Promise.all(TABLES.map(async (t) => [t, (await db.query(`select to_jsonb(x)::text as row from ${t} x order by 1`)).rows] as const)));
+  const providerCalls = () => {
+    const spies = (['institution-banking', 'funding'] as const).flatMap((name) => {
+      const port = host.simulators[name] as unknown as Record<string, unknown>;
+      return Object.getOwnPropertyNames(Object.getPrototypeOf(port)).filter((m) => m !== 'constructor' && typeof port[m] === 'function').map((m) => vi.spyOn(port as never, m as never) as unknown as { mock: { calls: unknown[] }; mockRestore(): void });
+    });
+    return { count: () => spies.reduce((x, y) => x + y.mock.calls.length, 0), restore: () => spies.forEach((x) => x.mockRestore()) };
+  };
+  /** Assigned and decided with the version it was read at: only the case, and one audit row for each step. */
+  const decideOnly = async (id: string, kind: string, decision: 'resolved' | 'dismissed') => {
+    const read = (await call(FINANCE, 'GET', `/admin/cases/${id}`)).body as OpsCase;
+    const before = await state();
+    const calls = providerCalls();
+    expect(await call(OPS, 'POST', `/admin/cases/${id}/assign`)).toMatchObject({ status: 200, body: { status: 'investigating', version: read.version } });
+    expect(await call(FINANCE, 'POST', `/admin/cases/${id}/decisions`, { decision, note: 'Checked at the bank', version: read.version })).toMatchObject({ status: 200, body: { status: decision, decidedBy: staffOf(db, 'finance-b').staffId } });
+    expect(await state()).toEqual(before);
+    expect(calls.count()).toBe(0);
+    calls.restore();
+    const audit = await db.query<{ action: string; payload: unknown }>('select action, payload from audit.entry where subject = $1 order by seq', [id]);
+    expect(audit.rows).toEqual([{ action: 'case.assign', payload: { kind } }, { action: `case.${decision}`, payload: { kind } }]);
+  };
+
+  it.each(CASES)('$kind $reason: listed with its summary, found by kind, read, assigned, resolved and dismissed; a decision writes the case and its audit rows only', async (c) => {
+    for (const decision of DECISIONS) {
+      const id = await put(c.kind, c.payload);
+      expect((await queued(id))?.summary).toBe(c.summary);
+      expect((await list(SUPPORT, `?kind=${c.kind}&status=open`)).map((x) => x.id)).toContain(id);
+      expect(await call(SUPPORT, 'GET', `/admin/cases/${id}`)).toMatchObject({ status: 200, body: { kind: c.kind, status: 'open', summary: c.summary, payload: c.payload } });
+      await decideOnly(id, c.kind, decision);
+    }
+  }, TIMEOUT);
+
+  it.each(KINDS)('%s: a payload that is empty, nested or carries markup gives a sentence without it', async (kind, lead) => {
+    const fields = ['feeItemId', 'requestId', 'institutionId', 'paymentRef', 'reason', 'reference', 'paid', 'owed', 'amount', 'intentRefs', 'summary', 'message'];
+    const summary = async (payload: Record<string, unknown>) => ((await call(SUPPORT, 'GET', `/admin/cases/${await put(kind, payload)}`)).body as OpsCase).summary;
+    expect(await summary({})).toBe(lead);
+    expect(await summary(Object.fromEntries(fields.map((f) => [f, EVIL])))).toBe(lead);
+    expect(await summary(Object.fromEntries(fields.map((f) => [f, { minor: EVIL, currency: EVIL, text: EVIL }])))).toBe(lead);
+    expect(await summary({ intentRefs: [EVIL, EVIL], reason: EVIL })).toBe(kind === US_FEE_CASE ? `${lead} · 2 payment pages` : lead);
+  });
+
+  it.each(KINDS)('%s: a row with an older opening time is listed like a new one, with its status', async (kind) => {
+    const [old, done] = [await put(kind, {}), await put(kind, {})];
+    await db.query(`update ops.case set opened_at = '2026-06-01T00:00:00Z' where id = any($1::uuid[])`, [[old, done]]);
+    await db.query(`update ops.case set status = 'dismissed' where id = $1`, [done]);
+    expect((await list(SUPPORT, `?kind=${kind}&status=open`)).find((c) => c.id === old)).toMatchObject({ kind, status: 'open', openedAt: '2026-06-01T00:00:00.000Z' });
+    expect((await list(SUPPORT, `?kind=${kind}&status=dismissed`)).find((c) => c.id === done)).toMatchObject({ kind, status: 'dismissed' });
+  });
+
+  it.each(KINDS)('%s: a support member reads it and cannot assign or decide it', async (kind) => {
+    const id = await put(kind, {});
+    const audits = await count('audit.entry');
+    expect((await call(SUPPORT, 'POST', `/admin/cases/${id}/assign`)).status).toBe(403);
+    for (const decision of DECISIONS) expect((await decide(SUPPORT, id, decision)).status).toBe(403);
+    expect((await call(SUPPORT, 'GET', `/admin/cases/${id}`)).body).toMatchObject({ status: 'open' });
+    expect(await count('audit.entry')).toBe(audits);
+  });
+
+  describe('opened by the collection and funding code', () => {
+    const bank = () => host.simulators['institution-banking'];
+    const refOf = async (type: string, id: string) => (await db.query<{ external_id: string }>('select external_id from ops.external_ref where entity_type = $1 and entity_id = $2', [type, id])).rows[0]!.external_id;
+    const rowsOf = async (kind: string, field: string, id: string) => (await db.query<{ id: string; status: string }>('select id, status from ops.case where kind = $1 and payload->>$2 = $3', [kind, field, id])).rows;
+    /** A bigint column as the production driver answers it, a string (pg.ts); the test database answers a number. */
+    const asPg = (q: SqlClient): SqlClient => ({
+      query: async <R,>(sql: string, params?: unknown[]) => {
+        const r = await q.query<R>(sql, params);
+        return { ...r, rows: r.rows.map((x) => (typeof (x as { amount_minor?: unknown }).amount_minor === 'number' ? { ...x, amount_minor: String((x as { amount_minor?: unknown }).amount_minor) } : x)) };
+      },
+    });
+    let us: App;
+    let school: string;
+    const finance = [uuidv7(NOW), uuidv7(NOW)] as const;
+
+    beforeAll(async () => {
+      us = createApp({ db: { ...asPg(db), transaction: (fn) => db.transaction((tx) => fn(asPg(tx))) }, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'institutions.usBanking': true, 'institutions.money': true, 'institutions.deposits': true }), usCollectionCounterpartyRef: 'ach_returned_zuz' });
+      school = uuidv7(NOW);
+      await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [school]);
+      await decideKyb(db, school);
+      await us.services.usBanking.link(school, finance[0], { holder: 'institution', usEntity: { legalName: 'American Friends of Yeshivat Example', ein: '12-3456789' } }, 'us-link-0001', '198.51.100.4', NOW);
+      const entity = await refOf('institution_us_banking', school);
+      bank().decide(entity);
+      bank().post(entity, 'credit', usd(1_000_000n), 'Wire in');
+      await us.services.usBanking.read(school, NOW);
+    }, TIMEOUT);
+
+    it.each(DECISIONS)('a fee the member and the funder both paid is in the queue; %s and read again, it is one row and still decided', async (decision) => {
+      const [batch, item] = [uuidv7(NOW), uuidv7(NOW)];
+      await db.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, $2, $3, 'Tuition', 25000, 'USD', '2027-01-01', 1, 'h', $4, $5)`, [batch, `batch-${batch}`, school, finance[0], NOW]);
+      await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, 'Tuition', 25000, 'USD', 'due', '2027-01-01', $4, $5)`, [item, school, uuidv7(NOW), NOW, batch]);
+      await us.services.usCollections.collect(school, batch, { funders: [{ feeItemId: item, name: 'Dan Example', email: 'dan@example.test', mobile: '+14155550101' }] }, finance[0], NOW);
+      await db.query(`insert into ledger.journal (id, idempotency_key, kind, effective_at, created_at) values ($1, $2, 'fee', $3, $3)`, [uuidv7(NOW), `fee:${item}`, NOW]);
+      bank().pay(await refOf('fee_item_us_intent', item));
+      const again = async () => us.services.usCollections.reconcileEntity(host.simulators['institution-banking'], await refOf('institution_us_banking', school), new Date(0), NOW);
+      expect(await again()).toMatchObject({ marked: 0, cases: 1 });
+
+      const [opened] = await rowsOf(US_FEE_CASE, 'feeItemId', item);
+      expect((await list(SUPPORT, `?kind=${US_FEE_CASE}`)).find((c) => c.id === opened!.id)).toMatchObject({ status: 'open', summary: `US fee to check · paid_twice · fee ${item} · institution ${school}` });
+      await decideOnly(opened!.id, US_FEE_CASE, decision);
+      expect(await again()).toMatchObject({ marked: 0, cases: 0 });
+      expect(await rowsOf(US_FEE_CASE, 'feeItemId', item)).toEqual([{ id: opened!.id, status: decision }]);
+    }, TIMEOUT);
+
+    it.each(DECISIONS)('a returned ACH is in the queue; %s and told again, it is one row and still decided, and the request stays returned', async (decision) => {
+      const svc = us.services.usFunding;
+      const quote = await svc.quote(school, finance[0], { amount: AMOUNT }, NOW);
+      const { id: request } = await svc.request(school, finance[0], { quoteId: quote.quoteId }, `us-fund-${decision}`, NOW);
+      expect(await svc.approve(school, request, finance[1], NOW)).toMatchObject({ status: 'in_transit' });
+      const ach = await refOf('institution_us_funding', request);
+      bank().settleAch(ach);
+      expect(bank().settleAch(ach)).toBe('returned');
+      await svc.sweep('IL', NOW);
+
+      const [opened] = await rowsOf(US_FUNDING_CASE, 'requestId', request);
+      expect((await list(SUPPORT, `?kind=${US_FUNDING_CASE}`)).find((c) => c.id === opened!.id)).toMatchObject({ status: 'open', summary: `US funding request · USD 2500 · returned · request ${request} · institution ${school}` });
+      await decideOnly(opened!.id, US_FUNDING_CASE, decision);
+      const sent = vi.spyOn(bank(), 'sendAch');
+      await svc.onProviderAch(ach, 'returned', NOW);
+      await svc.sweep('IL', NOW);
+      expect(sent).not.toHaveBeenCalled();
+      sent.mockRestore();
+      expect(await rowsOf(US_FUNDING_CASE, 'requestId', request)).toEqual([{ id: opened!.id, status: decision }]);
+      expect((await svc.list(school)).items.find((r) => r.id === request)).toMatchObject({ status: 'returned' });
     }, TIMEOUT);
   });
 });
