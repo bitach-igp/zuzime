@@ -2946,7 +2946,8 @@ describe('a link that was declined stays declined (T-1949)', () => {
 
     it.each([false, true])('not declined, it still comes back after sign-in (consent owed: %s)', async (consentOwed) => {
       const t = await onLink(name, false);
-      expect(await t.nextSignIn(consentOwed)).toBe(after(consentOwed, t.link));
+      // T-1975: the consent screen is not given the link in its address; the held link is what brings the member back.
+      expect(await t.nextSignIn(consentOwed)).toBe(after(consentOwed, consentOwed ? '/' : t.link));
     });
 
     it('declined and then opened again, it is held again', async () => {
