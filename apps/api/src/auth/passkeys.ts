@@ -10,7 +10,7 @@ import { isPgError, PG, type SqlClient } from '../db.ts';
 import { MemoryAuthEvents, type AuthEventSink } from './auth-events.ts';
 import type { Principal } from '../http.ts';
 import type { OtpService } from './otp.ts';
-import type { IdentityRepository, StoredPasskey } from './repository.ts';
+import { passkeyStored, type IdentityRepository, type StoredPasskey } from './repository.ts';
 import type { TokenPair, TokenService } from './tokens.ts';
 
 const CEREMONY_TTL_MS = 60_000;
@@ -42,11 +42,6 @@ export interface ReferralAttributor {
 const PHONE_UNIQUE = 'user_account_phone_index_key';
 /** The one answer to "this phone already has an account", from the check and from the race alike (T-1238). */
 const phoneTaken = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'An account with this phone already exists; sign in or recover');
-
-/** The staff route's answer (T-1501), whoever has the credential: it says nothing about whose it is. */
-async function refuseStoredPasskey(repo: Pick<IdentityRepository, 'findPasskey'>, credentialId: string): Promise<void> {
-  if (await repo.findPasskey(credentialId)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'That passkey is already on your account');
-}
 
 /** What authenticated a registration ceremony. It is part of the ceremony's key, so one kind never answers for another (T-1884). */
 type CeremonyVia = 'otp' | 'access' | 'recovery';
@@ -124,11 +119,11 @@ export class PasskeyService {
 
     // Add-device (a signed-in member): no OTP here.
     const stored: StoredPasskey = { credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId: input.deviceId, deviceName: input.deviceName, createdAt: now.toISOString() };
-    // Before the event, so that a refused credential raises no alert; again beside the write, for one stored in between (T-2016).
-    await refuseStoredPasskey(this.repo, cred.credentialId);
-    // The event before the writes (T-1127), keyed on the credential id: a failure after it can only repeat the insert, which the key makes a
-    // no-op. Emitting after the passkey row would lose the alert when the emit fails (the ceremony is spent, nothing retries it), and the
-    // sink is outside the identity transaction; the residual cost is an alert for a verified passkey whose rows were then not written.
+    // Before the event, so that a refused credential raises no alert; one stored in between is refused by the insert (T-2017).
+    if (await this.repo.findPasskey(cred.credentialId)) throw passkeyStored();
+    // The event before the writes (T-1127), keyed on the credential id. Emitting after the passkey row would lose the alert when the emit fails
+    // (the ceremony is spent, nothing retries it), and the sink is outside the identity transaction; the residual cost is an alert for a
+    // verified passkey whose rows were then not written.
     await this.events.emit({ type: 'passkey_added', partyId, deviceId: input.deviceId, at: now.toISOString(), credentialId: cred.credentialId });
     const sessionId = input.principal.sessionId;
     // One transaction, the account row shared first (T-1889): a recovery or a closure commits either before these reads or after both rows.
@@ -136,7 +131,6 @@ export class PasskeyService {
       const user = await tx.shareUser(partyId);
       const session = await tx.findSession(sessionId);
       if (!user || user.status === 'closed' || !session || session.revokedAt) throw new DomainError('UNAUTHENTICATED', 'Session ended');
-      await refuseStoredPasskey(tx, cred.credentialId);
       await tx.addPasskey(stored);
       await tx.upsertDevice({ partyId, deviceId: input.deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString() });
     });

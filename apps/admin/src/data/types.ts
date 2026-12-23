@@ -182,7 +182,7 @@ export interface DepositInput {
 }
 
 /** The ops queue (A12, T-0930/T-0931): every ops case that is not a compliance alert. */
-export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched' | 'load_credit_refused' | 'load_unknown' | 'load_returned_after_release' | 'load_paid_twice' | 'load_paid_after_expiry' | 'load_paid_after_failure' | 'load_member_closed' | 'load_member_closed_refund_failed' | 'load_member_closed_returned' | 'load_account_conflict';
+export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched' | 'load_credit_refused' | 'load_unknown' | 'load_returned_after_release' | 'load_paid_twice' | 'load_paid_after_expiry' | 'load_paid_after_failure' | 'load_member_closed' | 'load_member_closed_refund_failed' | 'load_member_closed_returned' | 'load_account_conflict' | 'us_fee_collection' | 'us_funding_failed';
 export type OpsCaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
 export interface OpsCase {
   id: string;
@@ -851,4 +851,50 @@ export interface AdminData {
   getLedgerJournal(id: string, by: AdminActor): Promise<LedgerJournal>;
   /** An id that names nothing lists nothing; a cursor of another filter is INVALID. */
   listLedgerJournals(filter: LedgerFilter, cursor: string | undefined, by: AdminActor): Promise<LedgerPage>;
+}
+
+// Ledger corrections (T-1810): the finance operations of T-0685 and T-1808. A correction reverses one whole journal by posting a new one.
+export type LedgerCorrectionStatus = 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
+export interface LedgerCorrectionRow {
+  id: string;
+  journalId: string;
+  /** What the proposer typed: shown as text. */
+  reason: string;
+  /** `approved` with no `reversal` is approved and not posted. */
+  status: LedgerCorrectionStatus;
+  approvals: number;
+  required: number;
+  /** The proposer's staff id: what an actor's `subject` is. */
+  requestedBy: string;
+  expiresAt: string;
+  reversal?: { journalId: string; effectiveAt: string } | undefined;
+}
+export interface LedgerCorrectionInput {
+  journalId: string;
+  reason: string;
+  /** The form's attempt key: the same key answers the first proposal made with it. */
+  key: string;
+}
+export interface LedgerCorrectionPage {
+  /** Newest first, 50 a page. */
+  items: LedgerCorrectionRow[];
+  nextCursor?: string | undefined;
+}
+/** A correction write the API gave no clear answer to: it may or may not have been recorded, and the reversal may or may not be posted. */
+export class LedgerCorrectionOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/**
+ * Zuz finance only. A refused write is told apart by `field`: FORBIDDEN `own` (the proposer) or `session`; CONFLICT `decided`, `reversed` or
+ * `rate`. A CONFLICT with no field is any other refusal, its message the API's own line: nothing was posted by it, and at an approval only the
+ * list says whether the correction is approved.
+ */
+export interface AdminData {
+  listLedgerCorrections(filter: { status?: LedgerCorrectionStatus | undefined; cursor?: string | undefined }, by: AdminActor): Promise<LedgerCorrectionPage>;
+  proposeLedgerCorrection(input: LedgerCorrectionInput, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
+  /** The last approval needed also posts. On an approved correction that is not posted it posts, and counts nobody's approval. */
+  approveLedgerCorrection(id: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
+  rejectLedgerCorrection(id: string, reason: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
 }

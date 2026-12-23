@@ -388,7 +388,7 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
         });
     };
 
-    return { recovery, closing, signIn, refresh, addDevice, approve, assistant, removeRole, sessionRoles, social, live, race, during, repo: waiter.repo, partyId };
+    return { recovery, closing, signIn, refresh, addDevice, approve, assistant, removeRole, sessionRoles, social, live, race, during, repo: waiter.repo, holding: holder.repo, partyId };
   }
 
   const closureOn = (db: Database, clock: ReturnType<typeof fixedClock>, key: Awaited<ReturnType<typeof generateSigningKey>>) => {
@@ -422,6 +422,23 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
       expect(await w.live()).toEqual(RECOVERED);
     });
   }
+
+  // T-2017: the insert of a credential id waits for another one of the same id.
+  it.each([['is refused when the first commits', false], ['is stored when the first rolls back', true]])('two inserts of one credential id: the second waits for the first and %s', async (_name, undone) => {
+    const w = await world(DEVICE_PASSKEY, 'other');
+    const key = (partyId: string, deviceId: string) => ({ partyId, deviceId, publicKey: `pk-${deviceId}`, counter: 0, deviceName: deviceId, createdAt: '2026-12-23T09:00:00.000Z' });
+    const credentialId = `cred-${randomUUID()}`;
+    const [first, second] = [{ ...key(randomUUID(), 'first'), credentialId }, { ...key(w.partyId, 'second'), credentialId }];
+    const insert = (repo: IdentityRepository, k: typeof first, fails = false) => () =>
+      repo.withTransaction(async (tx) => {
+        await tx.addPasskey(k);
+        if (fails) throw new Error('undone');
+      });
+    const out = await w.race(insert(w.holding, first, undone), insert(w.repo, second), DEVICE_PASSKEY);
+    if (undone) expect(out).toMatchObject([{ status: 'rejected', reason: { message: 'undone' } }, done]);
+    else expect(out).toMatchObject([done, { status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } }]);
+    expect(await w.repo.findPasskey(credentialId)).toEqual(undone ? second : first);
+  });
 
   // T-1917: both orders end with no link and no session from before the recovery.
   it('a recovery first, then a social session: it waits and answers 401; no link, the recovery\'s session alone', async () => {

@@ -2566,7 +2566,7 @@ paths:
     post:
       operationId: setCardStatus
       summary: Freeze, unfreeze or close (lost or stolen) a card
-      description: REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder may freeze and unfreeze the member's card. Idempotent.
+      description: REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder may freeze and unfreeze the member's card; the answer to the funder carries an empty `tokens` and no `shipping`. Idempotent.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -2622,10 +2622,25 @@ paths:
               schema: { $ref: "#/components/schemas/Card" }
         default: { $ref: "#/components/responses/Problem" }
   /cards/{id}/controls:
+    get:
+      operationId: getFunderCardControls
+      summary: The funder's read of a paid-for member's card, for the controls screen
+      description: >-
+        REQ-CRD-005 (T-1973). The funder of the owner's membership only, while it is active, past_due or paused. Anyone else,
+        the owner (who reads getCard) and a former funder included, answers 404 NOT_FOUND alike. No card type, limits, agent
+        setting, wallet token, shipping, spend or balance.
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The card's status and the controls the funder screen sets
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FunderCard" }
+        default: { $ref: "#/components/responses/Problem" }
     patch:
       operationId: updateCardControls
       summary: Change card controls; funder-set controls are locked for members
-      description: REQ-CRD-004/005. Idempotent.
+      description: REQ-CRD-004/005. Idempotent. The answer to the funder carries an empty `tokens`.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -7087,7 +7102,7 @@ components:
             properties:
               accountId: { type: string, format: uuid }
               accountType: { type: string, enum: [wallet, pending, institution_master, partner_settlement, fx_position, fee_income, interchange_income, addon_payable, suspense, payout_reserve] }
-              ownerPartyId: { type: string, format: uuid, description: The party that owns the account; absent for an account of the club }
+              ownerPartyId: { type: string, format: uuid, description: "The party that owns the account; an account of the club has the club's own system party, the same id on each of them" }
               currency: { type: string, enum: [USD, ILS] }
               amountMinor: { type: string, pattern: "^-?\\d+$", description: Signed minor units }
     LedgerCorrection:
@@ -7436,7 +7451,7 @@ components:
         escalatedToBank: { type: boolean }
     OpsCaseKind:
       type: string
-      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict]
+      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict, us_fee_collection, us_funding_failed]
     OpsCase:
       type: object
       required: [id, kind, severity, status, summary, payload, openedAt, version]
@@ -9121,6 +9136,24 @@ components:
               memo: { type: string, description: "The bank's text; untrusted data. Absent for a funder, and for a row that carries `leg`." }
               leg: { type: string, enum: [p2p_out, p2p_in, allowance, reversal], description: "What our own booking says this row is, for a row that is one of our legs; the app shows its own text for it. Absent for a funder and for every row that is not one of our legs (a card row has its memo)." }
         truncated: { type: boolean, enum: [true], description: Set when the month has more than 500 rows; the totals still cover all of them. }
+    FunderCard:
+      type: object
+      additionalProperties: false
+      required: [id, status, last4, controls, lockedByFunder]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [inactive, active, frozen, closed] }
+        last4: { type: string }
+        controls:
+          type: object
+          additionalProperties: false
+          required: [blockedMccs, atm, online]
+          properties:
+            blockedMccs: { type: array, items: { type: string } }
+            allowedCountries: { type: array, items: { type: string } }
+            atm: { type: boolean }
+            online: { type: boolean }
+        lockedByFunder: { type: array, items: { type: string } }
     Card:
       type: object
       required: [id, type, status, last4, controls, lockedByFunder, tokens]
