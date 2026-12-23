@@ -508,13 +508,8 @@ function buildServices(o: AppOptions) {
   const funderInvites = new FunderInvites({ db: o.db, plans, memberships, billing: billingPort, kyc, notify: notifyPort, flags, displayNames, webLinks });
   // One stateless `FundingLinks` (db, flags) serves the invite service, the per-diem funder service and the /funding-links routes.
   const fundingLinks = new FundingLinks({ db: o.db, flags });
-<<<<<<< HEAD
-  const fundingLinkInvites = new FundingLinkInvites({ db: o.db, notify: notifyPort, flags, displayNames, links: fundingLinks, kyc, audit, rate: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.fundingInviteRatePerMinute ?? 5 }) });
-  const transactions = new TransactionService(o.db, flags, identity, displayNames);
-=======
   const fundingLinkInvites = new FundingLinkInvites({ db: o.db, webLinks, notify: notifyPort, flags, displayNames, links: fundingLinks, kyc, audit, rate: new CeremonyRateLimiter({ repo: identity, index: (v, c) => pii.index(v, c), limitPerMinute: o.fundingInviteRatePerMinute ?? 5 }) });
-  const transactions = new TransactionService(o.db, flags);
->>>>>>> origin/main
+  const transactions = new TransactionService(o.db, flags, identity, displayNames);
   const households = new HouseholdService({ db: o.db, accounts, displayNames, invites: funderInvites, flags, transactions, cards });
   const deposits = new InstitutionDeposits({ db: o.db, ledger, accounts, transfers, approvals, audit, flags, kyb: kybGate });
   if (o.registry.bindingFor('bank', o.market)) webhooks.bind(BANK_PROVIDER, { verifier: bankCreditVerifier(o.registry.resolve<BankPort>('bank', o.market)), process: (e) => deposits.applyBankEvent(e, clock.now()).then(() => undefined) });
