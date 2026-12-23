@@ -1,6 +1,6 @@
 // PayoutWorkflow (T-0510, REQ-PO-001/002): the sweep resumes a payout whose 24 h cooling-off ended, or
 // whose second approval landed, exactly once; what is still waiting stays; reruns are replays.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { fixedClock, NotifySimulator, PayoutError, PayoutSimulator, type AdvanceableClock, type PayoutPort } from '@zuz/ports';
 import { ApprovalService } from '@zuz/api/approvals/service';
@@ -334,5 +334,228 @@ describe('T-0541: a payout hit by a rail outage is retried, not stranded (F10)',
       expect(await wf2.sweep()).toMatchObject({ notices: 1, errors: [] });
       expect(toldTo(x.party)).toEqual(['money.payout_checking']);
     });
+  });
+});
+
+describe('T-2005: the order of a sweep, and what stops it (TST-PO-002)', () => {
+  let db3: TestDatabase;
+  let p3: PayoutService;
+  let t3: TransferService;
+  let a3: AccountService;
+  let l3: PostgresLedger;
+  let wf3: PayoutWorkflow;
+  let elsewhere: PayoutWorkflow;
+  let n = 0;
+  const pushes = new NotifySimulator();
+  const c3 = fixedClock('2026-12-10T09:00:00Z') as AdvanceableClock;
+  const rail = { down: false, refuses: '', asked: [] as string[] };
+  /** A payout whose run stopped before its journal. */
+  async function stopped(): Promise<{ id: string; key: string; party: string }> {
+    const party = uuidv7(c3.now());
+    const key = `po-t2005-${++n}`;
+    await identity.createUser({ partyId: party, phone: `+97250300${1000 + n}`, status: 'active', roles: ['member'], createdAt: c3.now().toISOString() });
+    await identity.upsertDevice({ partyId: party, deviceId: 'd1', firstSeenAt: c3.now().toISOString(), lastSeenAt: c3.now().toISOString(), pushToken: `ExponentPushToken[${party}]` });
+    const [wallet, partner] = [await a3.memberAccount(party, 'wallet', 'ILS'), await a3.systemAccount('partner_settlement', 'ILS')];
+    await l3.post({ idempotencyKey: `credit-${party}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: 100_000n }, { accountId: wallet, currency: 'ILS', amountMinor: -100_000n }] });
+    const stop = vi.spyOn(l3, 'postNoOverdraft').mockRejectedValueOnce(new Error('stopped'));
+    await expect(p3.request(party, { payee: { iban: IL, name: 'Yeshivat Example' }, amount: { minor: '50000', currency: 'ILS' }, reference: 'tuition' }, key, c3.now())).rejects.toThrow('stopped');
+    stop.mockRestore();
+    // Made a second apart, so the oldest is known.
+    c3.advance(1_000);
+    return { id: (await t3.byKey(key))!.id, key, party };
+  }
+  /** `resume` throws for these payouts when it may ask the rail, and says for which it might. */
+  function throwing(ids: () => readonly string[], error: (id: string) => Error = () => new Error('broken')) {
+    const resume = p3.resume.bind(p3);
+    const tried: string[] = [];
+    vi.spyOn(p3, 'resume').mockImplementation(async (t, at, askRail = true) => {
+      if (!askRail) return resume(t, at, askRail);
+      tried.push(t.id);
+      if (!ids().includes(t.id)) return resume(t, at);
+      await db3.query('insert into ops.load_check (transfer_id, last_asked_at) values ($1, $2) on conflict (transfer_id) do update set last_asked_at = excluded.last_asked_at', [t.id, at]);
+      throw error(t.id);
+    });
+    return tried;
+  }
+
+  beforeAll(async () => {
+    db3 = await createTestDatabase();
+    const sim = new PayoutSimulator(c3);
+    const port: PayoutPort = {
+      validatePayee: (x) => sim.validatePayee(x),
+      createPayout: async (x, k) => {
+        rail.asked.push(k);
+        if (rail.refuses === k) throw new PayoutError('INVALID_PAYEE', 'NAME_MISMATCH');
+        if (rail.down) throw new PayoutError('PROVIDER_UNAVAILABLE', 'rail down');
+        return sim.createPayout(x, k);
+      },
+      getPayout: (x) => sim.getPayout(x),
+      parseWebhook: (h, b) => sim.parseWebhook(h, b),
+    };
+    l3 = new PostgresLedger(db3);
+    a3 = new AccountService(db3, l3);
+    t3 = new TransferService(db3);
+    const ap = new ApprovalService(db3);
+    const deps = { db: db3, port, ledger: l3, accounts: a3, transfers: t3, approvals: ap, noticeGate: new NoticeGate({ db: db3, identity, port: pushes, optOuts: { isOptedOut: async () => false }, clock: () => c3.now() }), flags: new StaticFlags(undefined, { 'payouts.nium': true }), provider: 'simulator', kyb: new KybGate(new InstitutionKyb(db3, ap, new AuditService(db3))), payoutAccounts: new PayoutAccounts(db3, new AuditService(db3)) };
+    p3 = new PayoutService(deps);
+    wf3 = new PayoutWorkflow(p3, () => c3.now());
+    elsewhere = new PayoutWorkflow(new PayoutService({ ...deps, transfers: new TransferService(db3, 'US') }), () => c3.now());
+  }, 60_000);
+  afterEach(() => vi.restoreAllMocks());
+  afterAll(async () => db3.close());
+
+  it('least recently tried first: with a limit of 2 and three payouts that throw, the third is tried next', async () => {
+    const all = [await stopped(), await stopped(), await stopped()];
+    const ids = all.map((x) => x.id);
+    c3.advance(5 * 60_000);
+    let broken = ids;
+    const tried = throwing(() => broken);
+    expect(await wf3.sweep(2)).toMatchObject({ attempted: 2, errors: [{ transferId: ids[0] }, { transferId: ids[1] }] });
+    c3.advance(60_000);
+    await wf3.sweep(2);
+    expect(tried).toEqual([ids[0], ids[1], ids[2], ids[0]]);
+    // One that throws does not stop the next.
+    broken = [ids[1]!];
+    c3.advance(60_000);
+    expect(await wf3.sweep()).toMatchObject({ attempted: 3, submitted: 2, errors: [{ transferId: ids[1], error: 'broken' }] });
+    broken = [];
+    expect(await wf3.sweep()).toMatchObject({ attempted: 1, submitted: 1, errors: [] });
+  });
+
+  it('a try is marked before it is made, so one that stops the run goes behind the others', async () => {
+    const [x, y] = [await stopped(), await stopped()];
+    c3.advance(5 * 60_000);
+    vi.spyOn(p3, 'inputFor').mockRejectedValueOnce(new Error('stopped'));
+    await wf3.sweep(1);
+    c3.advance(60_000);
+    expect((await p3.resumable(c3.now())).map((t) => t.id)).toEqual([y.id, x.id]);
+    expect(await wf3.sweep()).toMatchObject({ submitted: 2, errors: [] });
+  });
+
+  it('after three outages in a row the rail is asked for nothing more, and the notices still go', async () => {
+    const told = await stopped();
+    vi.spyOn(p3, 'tellFailed').mockRejectedValueOnce(new Error('stopped'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await p3.fail((await t3.get(told.id))!, 'PAYOUT_FAILED', c3.now());
+    const all = [await stopped(), await stopped(), await stopped(), await stopped(), await stopped()];
+    c3.advance(5 * 60_000);
+    rail.down = true;
+    rail.asked.length = 0;
+    expect(await wf3.sweep()).toMatchObject({ attempted: 5, submitted: 0, stillWaiting: 2, notices: 1, errors: [{}, {}, {}] });
+    expect(rail.asked).toEqual(all.slice(0, 3).map((x) => x.key));
+    expect(pushes.sent.filter((m) => m.to === `ExponentPushToken[${told.party}]`).map((m) => m.template)).toEqual(['money.payout_failed']);
+    // The next sweep starts with those not tried yet.
+    c3.advance(60_000);
+    rail.asked.length = 0;
+    await wf3.sweep();
+    expect(rail.asked.slice(0, 2)).toEqual(all.slice(3).map((x) => x.key));
+    // An error that is not the rail's changes nothing; a payout that was sent starts the count again.
+    rail.down = false;
+    c3.advance(6 * 60_000);
+    const down = () => Object.assign(new Error('down'), { code: 'PROVIDER_UNAVAILABLE', rail: 'unavailable' });
+    const order = (await p3.resumable(c3.now())).map((t) => t.id);
+    expect(order).toHaveLength(5);
+    const tried = throwing(() => order, (id) => (id === order[2] ? new Error('broken') : down()));
+    expect(await wf3.sweep()).toMatchObject({ attempted: 5, submitted: 0 });
+    expect(tried).toEqual(order.slice(0, 4));
+    vi.restoreAllMocks();
+    c3.advance(60_000);
+    const [first, second, between, ...rest] = (await p3.resumable(c3.now())).map((t) => t.id);
+    throwing(() => [first!, second!, ...rest], down);
+    expect(await wf3.sweep()).toMatchObject({ attempted: 5, submitted: 1 });
+    expect((await t3.get(between!))!.state).toBe('submitted');
+    vi.restoreAllMocks();
+    expect(await wf3.sweep()).toMatchObject({ attempted: 4, submitted: 4, errors: [], notices: 0 });
+  });
+
+  it('a payout held in the run because the rail did not answer counts as an outage: the third in a row ends the asking', async () => {
+    const all: { id: string; key: string }[] = [];
+    for (let i = 0; i < 5; i += 1) all.push(await stopped());
+    c3.advance(5 * 60_000);
+    rail.down = true;
+    for (let i = 0; i < 2; i += 1) {
+      await wf3.sweep();
+      c3.advance(1_000);
+    }
+    // Every journal is posted, and more than 30 minutes old.
+    c3.advance(31 * 60_000);
+    rail.asked.length = 0;
+    expect(await wf3.sweep()).toMatchObject({ attempted: 5, submitted: 0, stillWaiting: 5, errors: [] });
+    expect(rail.asked).toHaveLength(3);
+    c3.advance(60_000);
+    expect(await wf3.sweep()).toMatchObject({ attempted: 2, stillWaiting: 2, errors: [] });
+    expect(new Set(rail.asked)).toEqual(new Set(all.map((x) => x.key)));
+    expect(await wf3.sweep()).toMatchObject({ attempted: 0 });
+    rail.down = false;
+  });
+
+  it('after the third outage an ending that is due is still recorded, and one that needs the rail comes first next time', async () => {
+    const old = await stopped();
+    c3.advance(25 * 60 * 60_000);
+    const [, , , next] = [await stopped(), await stopped(), await stopped(), await stopped()];
+    c3.advance(5 * 60_000);
+    // Tried before the others, so its turn comes last.
+    await db3.query('insert into ops.load_check (transfer_id, last_asked_at) values ($1, $2)', [old.id, c3.now()]);
+    rail.down = true;
+    rail.asked.length = 0;
+    expect(await wf3.sweep()).toMatchObject({ attempted: 5, submitted: 1, stillWaiting: 1, errors: [{}, {}, {}] });
+    expect(rail.asked).toHaveLength(3);
+    expect((await t3.get(old.id))!.state).toBe('failed');
+    expect(pushes.sent.filter((m) => m.to === `ExponentPushToken[${old.party}]`).map((m) => m.template)).toEqual(['money.payout_failed']);
+    rail.down = false;
+    c3.advance(6 * 60_000);
+    expect((await p3.resumable(c3.now()))[0]!.id).toBe(next.id);
+    expect(await wf3.sweep()).toMatchObject({ attempted: 4, submitted: 4, errors: [] });
+  });
+
+  /** Tries them in this order in the next sweep. */
+  const inOrder = async (ids: readonly string[]) => {
+    for (const [i, id] of ids.entries()) await db3.query('insert into ops.load_check (transfer_id, last_asked_at) values ($1, $2) on conflict (transfer_id) do update set last_asked_at = excluded.last_asked_at', [id, new Date(c3.now().getTime() - 60_000 + i)]);
+  };
+
+  it('a rail that is down, with endings and errors of ours in between, is asked three times and no more', async () => {
+    const old = [await stopped(), await stopped(), await stopped()];
+    c3.advance(25 * 60 * 60_000);
+    const fresh = [await stopped(), await stopped(), await stopped(), await stopped(), await stopped()];
+    c3.advance(5 * 60_000);
+    await inOrder([fresh[0]!, old[0]!, fresh[1]!, old[1]!, fresh[2]!, old[2]!, fresh[3]!, fresh[4]!].map((x) => x.id));
+    rail.down = true;
+    rail.asked.length = 0;
+    // The second one's turn fails before the rail is asked.
+    const input = p3.inputFor.bind(p3);
+    vi.spyOn(p3, 'inputFor').mockImplementation((t) => (t.id === fresh[1]!.id ? Promise.reject(new Error('broken')) : input(t)));
+    expect(await wf3.sweep()).toMatchObject({ attempted: 8, submitted: 3, stillWaiting: 1, errors: [{}, { error: 'broken' }, {}, {}] });
+    expect(rail.asked).toEqual([fresh[0]!, fresh[2]!, fresh[3]!].map((x) => x.key));
+    for (const x of old) expect((await t3.get(x.id))!.state).toBe('failed');
+    vi.restoreAllMocks();
+    rail.down = false;
+    c3.advance(6 * 60_000);
+    expect(await wf3.sweep()).toMatchObject({ attempted: 5, submitted: 5, errors: [] });
+  });
+
+  it('a refusal is an answer: the count of outages starts again after it', async () => {
+    const all = [await stopped(), await stopped(), await stopped(), await stopped(), await stopped()];
+    c3.advance(5 * 60_000);
+    await inOrder(all.map((x) => x.id));
+    rail.down = true;
+    rail.refuses = all[2]!.key;
+    rail.asked.length = 0;
+    await wf3.sweep();
+    expect(rail.asked).toEqual(all.map((x) => x.key));
+    expect((await t3.get(all[2]!.id))!.state).toBe('failed');
+    rail.down = false;
+    c3.advance(6 * 60_000);
+    expect(await wf3.sweep()).toMatchObject({ attempted: 4, submitted: 4, errors: [] });
+  });
+
+  it('a payout of another market is not taken, nor its notice', async () => {
+    const [x, y] = [await stopped(), await stopped()];
+    vi.spyOn(p3, 'tellFailed').mockRejectedValueOnce(new Error('stopped'));
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await p3.fail((await t3.get(y.id))!, 'PAYOUT_FAILED', c3.now());
+    c3.advance(6 * 60_000);
+    expect(await elsewhere.sweep()).toMatchObject({ attempted: 0, notices: 0 });
+    expect((await t3.get(x.id))!.state).toBe('created');
+    expect(await wf3.sweep()).toMatchObject({ attempted: 1, submitted: 1, notices: 1 });
   });
 });
