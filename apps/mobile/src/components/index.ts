@@ -9,6 +9,7 @@ export { ListRow } from './ListRow.tsx';
 export { IconTile, type TileTint } from './IconTile.tsx';
 export { Avatar } from './Avatar.tsx';
 export { SectionTitle } from './SectionTitle.tsx';
+export { SegmentedControl, type SegmentOption } from './SegmentedControl.tsx';
 export { Screen, Card, EmptyState, Skeleton } from './Screen.tsx';
 export { Toggle } from './Toggle.tsx';
 export { QrCode } from './QrCode.tsx';
