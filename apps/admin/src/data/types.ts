@@ -852,3 +852,49 @@ export interface AdminData {
   /** An id that names nothing lists nothing; a cursor of another filter is INVALID. */
   listLedgerJournals(filter: LedgerFilter, cursor: string | undefined, by: AdminActor): Promise<LedgerPage>;
 }
+
+// Ledger corrections (T-1810): the finance operations of T-0685 and T-1808. A correction reverses one whole journal by posting a new one.
+export type LedgerCorrectionStatus = 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
+export interface LedgerCorrectionRow {
+  id: string;
+  journalId: string;
+  /** What the proposer typed: shown as text. */
+  reason: string;
+  /** `approved` with no `reversal` is approved and not posted. */
+  status: LedgerCorrectionStatus;
+  approvals: number;
+  required: number;
+  /** The proposer's staff id: what an actor's `subject` is. */
+  requestedBy: string;
+  expiresAt: string;
+  reversal?: { journalId: string; effectiveAt: string } | undefined;
+}
+export interface LedgerCorrectionInput {
+  journalId: string;
+  reason: string;
+  /** The form's attempt key: the same key answers the first proposal made with it. */
+  key: string;
+}
+export interface LedgerCorrectionPage {
+  /** Newest first, 50 a page. */
+  items: LedgerCorrectionRow[];
+  nextCursor?: string | undefined;
+}
+/** A correction write the API gave no clear answer to: it may or may not have been recorded, and the reversal may or may not be posted. */
+export class LedgerCorrectionOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/**
+ * Zuz finance only. A refused write is told apart by `field`: FORBIDDEN `own` (the proposer) or `session`; CONFLICT `decided`, `reversed` or
+ * `rate`. A CONFLICT with no field is any other refusal, its message the API's own line: nothing was posted by it, and at an approval only the
+ * list says whether the correction is approved.
+ */
+export interface AdminData {
+  listLedgerCorrections(filter: { status?: LedgerCorrectionStatus | undefined; cursor?: string | undefined }, by: AdminActor): Promise<LedgerCorrectionPage>;
+  proposeLedgerCorrection(input: LedgerCorrectionInput, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
+  /** The last approval needed also posts. On an approved correction that is not posted it posts, and counts nobody's approval. */
+  approveLedgerCorrection(id: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
+  rejectLedgerCorrection(id: string, reason: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
+}
