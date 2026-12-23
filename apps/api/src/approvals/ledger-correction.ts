@@ -3,6 +3,11 @@
 // the key `{approvalId}:reverse`. The ledger stays insert-only: the reversal is a new journal linked by reverses_id.
 // On a card hold (T-1899) a correction never leaves the pending account below what is held: the hold is corrected while its clearing
 // or release is out of force, that correction is final, and a clearing or release stays out of force once its hold is corrected.
+// A journal of a transfer (T-1998) is corrected only once that transfer has ended: while it is open its own steps settle, return or
+// release the money. The state is read at the proposal and again under the lock of the transfer's row, in the posting transaction, and a
+// refused approval can be repeated after the end. Of an ended transfer the settle or release is corrected before the hold or reserve it pays
+// from, and put back in force after it. Lock order: the transfer's row, then the hold's lock when the journal is also a card
+// hold's (the card steps post no transfer id today; both rules apply to one that has both), then the balance rows.
 // Finance lists every correction with its state (T-1808).
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
@@ -10,7 +15,10 @@ import type { AuditService } from '../audit/service.ts';
 import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
+import { reserveKey } from '../fx/service.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
+import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
+import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
 import { iso } from '../dates.ts';
 import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from './service.ts';
 
@@ -34,32 +42,82 @@ async function inForce(db: SqlClient, journalId: string): Promise<boolean> {
   return r.rows[0]!.in_force;
 }
 
+interface FirstJournal {
+  kind: string;
+  key: string;
+  transfer_id: string | null;
+  depth: number;
+}
+
 /** The journal a line of corrections stands on, reached from `journalId`, and how many corrections lie between; undefined when there is no such journal. */
-async function standsOn(db: SqlClient, journalId: string): Promise<{ kind: string; key: string; depth: number } | undefined> {
-  const r = await db.query<{ kind: string; key: string; depth: number }>(
+async function standsOn(db: SqlClient, journalId: string): Promise<FirstJournal | undefined> {
+  const r = await db.query<FirstJournal>(
     `with recursive line as (
-       select reverses_id, kind, idempotency_key, 0 as depth from ledger.journal where id = $1
+       select reverses_id, kind, idempotency_key, transfer_id, 0 as depth from ledger.journal where id = $1
        union all
-       select j.reverses_id, j.kind, j.idempotency_key, l.depth + 1 from line l join ledger.journal j on j.id = l.reverses_id)
-     select kind, idempotency_key as key, depth from line where reverses_id is null`,
+       select j.reverses_id, j.kind, j.idempotency_key, j.transfer_id, l.depth + 1 from line l join ledger.journal j on j.id = l.reverses_id)
+     select kind, idempotency_key as key, transfer_id, depth from line where reverses_id is null`,
     [journalId],
   );
   return r.rows[0];
 }
 
-/** What a correction on a card hold must find true: read on `require`'s client, under the lock of the hold named. */
-interface HoldRule {
-  holdJournalKey: string;
+/** What a correction must find true: read on `require`'s client, at the execution after `lock` made it take turns with the steps the rule is about. */
+interface Rule {
+  lock: (tx: SqlClient) => Promise<void>;
   require: (db: SqlClient) => Promise<void>;
 }
 
-/** The rule for correcting `journalId`: undefined when no hold's rule applies, null when there is no such journal. */
-async function holdRule(db: SqlClient, journalId: string): Promise<HoldRule | null | undefined> {
+/** The rules for correcting `journalId`, in the order of their locks; undefined when there is no such journal. */
+async function rulesFor(db: SqlClient, journalId: string): Promise<Rule[] | undefined> {
   const root = await standsOn(db, journalId);
-  if (!root) return null;
+  if (!root) return undefined;
+  const hold = await holdRule(db, root);
+  return [...(root.transfer_id ? [transferRule(root, root.transfer_id)] : []), ...(hold ? [hold] : [])];
+}
+
+/** The journals that move a transfer's money aside, and those that pay it from there. A conversion and a payout key their reserve the same way. */
+const ASIDE = { hold: holdKey, reserve: reserveKey };
+const OVER = { settle: settleKey, release: releaseKey };
+type Steps = Readonly<Record<string, (workflowId: string) => string>>;
+const stepOf = (steps: Steps, workflowId: string, key: string): string | undefined => Object.keys(steps).find((s) => steps[s]!(workflowId) === key);
+
+/** The step of `steps` whose journal is posted for this workflow and is in force, or is not; undefined when there is none. */
+async function postedStep(db: SqlClient, steps: Steps, workflowId: string, standing: boolean): Promise<string | undefined> {
+  const { rows } = await db.query<{ id: string; key: string }>('select id, idempotency_key as key from ledger.journal where idempotency_key = any($1::text[])', [Object.values(steps).map((k) => k(workflowId))]);
+  for (const row of rows) if ((await inForce(db, row.id)) === standing) return stepOf(steps, workflowId, row.key);
+  return undefined;
+}
+
+/**
+ * The transfer the first journal belongs to has ended, and a settle or a release is never in force while the hold or the reserve it pays from
+ * is not (T-1998): the later journal is corrected first and put back in force last. A transfer id that names no row refuses nothing: every step
+ * that posts for a transfer reads its row first, so there is none to take turns with.
+ */
+const transferRule = (root: FirstJournal, transferId: string): Rule => ({
+  lock: async (tx) => {
+    await tx.query('select 1 from ops.transfer where id = $1 for update', [transferId]);
+  },
+  require: async (at) => {
+    const t = (await at.query<{ state: TransferState; key: string }>('select state, idempotency_key as key from ops.transfer where id = $1', [transferId])).rows[0];
+    if (!t) return;
+    if (!TERMINAL_STATES.has(t.state)) refuse(`The transfer of this journal is ${t.state} and has not ended: wait for its end, then correct the journal`);
+    // A correction at an even depth takes the first journal out of force, one at an odd depth puts it back.
+    const putsBack = root.depth % 2 === 1;
+    const step = stepOf(putsBack ? OVER : ASIDE, t.key, root.key);
+    if (!step) return;
+    const other = await postedStep(at, putsBack ? ASIDE : OVER, t.key, !putsBack);
+    if (!other) return;
+    if (putsBack) refuse(`The ${other} of this transfer has been corrected: put it back in force first, then the ${step}`);
+    refuse(`The ${other} of this transfer is in force: correct that journal first, then the ${step}`);
+  },
+});
+
+/** The rule of a card hold, under that hold's lock: undefined when it does not apply. */
+async function holdRule(db: SqlClient, root: FirstJournal): Promise<Rule | undefined> {
   if (root.kind === 'auth_hold') {
     return {
-      holdJournalKey: root.key,
+      lock: (tx) => lockHold(tx, root.key),
       require: async (at) => {
         if (root.depth > 0) refuse('The correction of a card hold is final: a first claim after it is charged in full, and a clearing already corrected is not charged again');
         const end = await at.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${root.key}:end`]);
@@ -74,7 +132,7 @@ async function holdRule(db: SqlClient, journalId: string): Promise<HoldRule | nu
   const holdId = hold.rows[0]?.id;
   if (!holdId) return undefined;
   return {
-    holdJournalKey,
+    lock: (tx) => lockHold(tx, holdJournalKey),
     require: async (at) => {
       const corrected = await at.query('select 1 from ledger.journal where reverses_id = $1', [holdId]);
       if (corrected.rows.length === 0) return;
@@ -156,11 +214,11 @@ export class LedgerCorrections {
       if ((prior.payload as { journalId?: string }).journalId !== input.journalId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for another correction');
       return this.view(prior);
     }
-    const rule = await holdRule(this.db, input.journalId);
-    if (rule === null) throw new DomainError('NOT_FOUND', 'Journal not found');
+    const rules = await rulesFor(this.db, input.journalId);
+    if (!rules) throw new DomainError('NOT_FOUND', 'Journal not found');
     const reversed = await this.db.query<{ id: string }>('select id from ledger.journal where reverses_id = $1', [input.journalId]);
     if (reversed.rowCount && reversed.rowCount > 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Journal already reversed');
-    await rule?.require(this.db);
+    for (const rule of rules) await rule.require(this.db);
     const req = await this.approvals.request({ kind: 'ledger_correction', subject, scope: 'platform', requestedBy: by, payload: { journalId: input.journalId, reason } }, now);
     return this.view(req);
   }
@@ -222,15 +280,15 @@ export class LedgerCorrections {
     const key = reverseKey(req.id);
     const existing = await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key]);
     if (existing.rowCount && existing.rowCount > 0) return;
-    // A hold's rule is read and the reversal posted in one transaction, under the hold's lock. A refusal posts nothing and leaves the
-    // request approved with no reversal. The rule reads nothing this key writes, so a second execution waiting for the lock finds the
+    // The rules are read and the reversal posted in one transaction, under the locks of the rules. A refusal posts nothing and leaves the
+    // request approved with no reversal. No rule reads anything this key writes, so a second execution waiting for a lock finds the
     // first reversal.
-    const rule = await holdRule(this.db, journalId);
+    const rules = (await rulesFor(this.db, journalId)) ?? [];
     const guard = async (tx: SqlClient): Promise<void> => {
-      await lockHold(tx, rule!.holdJournalKey);
-      await rule!.require(tx);
+      for (const rule of rules) await rule.lock(tx);
+      for (const rule of rules) await rule.require(tx);
     };
-    const reversal = await this.ledger.reverse(journalId, key, { effectiveAt: now, ...(rule ? { guard } : {}) });
+    const reversal = await this.ledger.reverse(journalId, key, { effectiveAt: now, guard });
     await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId: reversal.id }, payload: { approvalId: req.id, journalId, reversalJournalId: reversal.id, requestedBy: req.requestedBy } }, now);
   }
 
