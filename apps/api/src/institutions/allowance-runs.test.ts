@@ -2,7 +2,7 @@
 // the institution's own finance staff. With institutions.money off it answers FEATURE_OFF; over ₪5,000 the
 // run waits until a second finance member asks for the same run (REQ-INS-004); each payment is an allowance
 // transfer keyed by the run and the member; a rerun pays nobody twice.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { MemberAccountSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -511,5 +511,115 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers running an allowance (T
     expect(await heldRun(body, NOW)).toMatchObject(refusal);
     expect(await written()).toEqual(untouched);
     expect(await heldRun(body, until)).toMatchObject({ status: 200, body: { status: 'completed' } });
+  });
+});
+
+// T-1811: finance stops a schedule. It leaves what is ahead, never what was paid; a run in progress finishes first.
+describe('stop a schedule (T-1811, TST-INS-003)', () => {
+  const stop = (id: string, o: { token?: string; on?: App; institution?: string } = {}) =>
+    dispatch(o.on ?? app, { method: 'POST', url: `/v1/institutions/${o.institution ?? INST}/allowance-schedules/${id}/stop`, headers: { authorization: `Bearer ${o.token ?? tokens.finance1}` }, rawBody: '', now: NOW });
+  const active = async (id: string) => (await db.query<{ active: boolean }>('select active from org.allowance_schedule where id = $1', [id])).rows[0]!.active;
+  const audited = async (id: string) =>
+    (await db.query<{ actor_id: string; actor_role: string; subject: string; payload: unknown }>(`select actor_id, actor_role, subject, payload from audit.entry where action = 'institution.allowance_schedule.stop' and payload->>'scheduleId' = $1`, [id])).rows;
+  const listed = async (id: string) => ((await read(app, tokens.finance1, `/institutions/${INST}/allowance-schedules`)).body as { items: { id: string }[] }).items.some((x) => x.id === id);
+  /** Whether the dashboard has it among the runs ahead (it shows the first few only). */
+  const upcoming = async (id: string) => ((await read(app, tokens.finance1, `/institutions/${INST}/dashboard`)).body as { upcomingRuns: { scheduleId: string }[] }).upcomingRuns.some((x) => x.scheduleId === id);
+  const history = async (id: string) => ((await read(app, tokens.finance1, `/institutions/${INST}/allowance-runs`)).body as { items: (RunItem & { scheduleId: string })[] }).items.filter((x) => x.scheduleId === id);
+  const moneyRows = async () => ({
+    transfers: (await db.query('select * from ops.transfer order by id')).rows,
+    journals: (await db.query('select * from ledger.journal order by id')).rows,
+    postings: (await db.query('select * from ledger.posting order by id')).rows,
+  });
+  const stopped = (id: string) => ({ status: 200, body: { id, status: 'stopped' } });
+
+  it('finance stops it: it leaves the list and the dashboard, one audit row names both ids, and a repeat answers the same and writes nothing', async () => {
+    await db.query('update org.allowance_schedule set active = false where institution_id = $1', [INST]);
+    const s = await schedule(20_000n, 1);
+    expect([await listed(s.id), await upcoming(s.id)]).toEqual([true, true]);
+    const first = await stop(s.id);
+    expect(first).toMatchObject({ status: 200 });
+    expect(first.body).toEqual({ id: s.id, status: 'stopped' });
+    expect([await listed(s.id), await upcoming(s.id), await active(s.id)]).toEqual([false, false, false]);
+    const row = [{ actor_id: F1, actor_role: 'org_finance', subject: INST, payload: { institutionId: INST, scheduleId: s.id } }];
+    expect(await audited(s.id)).toEqual(row);
+    expect(await stop(s.id, { token: tokens.finance2 })).toMatchObject(stopped(s.id));
+    expect(await audited(s.id)).toEqual(row);
+  });
+
+  it('staff and admin roles get 403, another institution and an unknown schedule 404, with institutions.money off FEATURE_OFF, in that order; nothing changes', async () => {
+    const s = await schedule(20_000n, 1);
+    const admin = uuidv7(NOW);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [admin, INST]);
+    const adminToken = (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, admin, ['org_admin']), deviceId: 'web', roles: ['org_admin'] })).accessToken;
+    for (const token of [tokens.orgStaff, adminToken]) for (const on of [app, off]) expect(await stop(s.id, { token, on, institution: OTHER })).toMatchObject({ status: 403, body: { code: 'FORBIDDEN' } });
+    for (const on of [app, off]) expect(await stop(s.id, { token: tokens.otherFinance, on })).toMatchObject({ status: 404, body: { code: 'NOT_FOUND', detail: 'Institution not found' } });
+    expect((await stop(uuidv7(), { on: off })).body).toMatchObject({ code: 'FEATURE_OFF' });
+    expect((await stop(s.id, { on: off })).body).toMatchObject({ code: 'FEATURE_OFF' });
+    // Its own institution, but not its schedule; and ids that name none.
+    expect(await stop(s.id, { token: tokens.otherFinance, institution: OTHER })).toMatchObject({ status: 404, body: { code: 'NOT_FOUND', detail: 'Schedule not found' } });
+    for (const id of [uuidv7(), 'nope']) expect(await stop(id)).toMatchObject({ status: 404, body: { code: 'NOT_FOUND', detail: 'Schedule not found' } });
+    expect(await active(s.id)).toBe(true);
+    expect(await audited(s.id)).toEqual([]);
+  });
+
+  it('a run that waits for its second approver is refused after the stop, and no money row changes', async () => {
+    const s = await schedule(300_000n, 2);
+    const body = { scheduleId: s.id, date: '2026-11-16', dryRun: false };
+    expect((await runAs(app, tokens.finance1, INST, body)).body).toMatchObject({ status: 'awaiting_second_approval' });
+    const before = await moneyRows();
+    expect(await stop(s.id)).toMatchObject(stopped(s.id));
+    expect(await runAs(app, tokens.finance2, INST, body)).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', detail: 'Schedule is not active' } });
+    expect(await moneyRows()).toEqual(before);
+    expect(await history(s.id)).toMatchObject([{ status: 'awaiting_second_approval', paid: 0 }]);
+  });
+
+  it('while a run pays, the stop answers 409 run_in_progress and changes nothing; the run completes, and then the schedule stops', async () => {
+    const s = await schedule(20_000n, 2);
+    const real = app.services.transfers.create.bind(app.services.transfers);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let enter!: () => void;
+    const paying = new Promise<void>((r) => (enter = r));
+    const spy = vi.spyOn(app.services.transfers, 'create').mockImplementation(async (...args) => {
+      enter();
+      await gate;
+      return real(...args);
+    });
+    try {
+      const run = runAs(app, tokens.finance1, INST, { scheduleId: s.id, date: '2026-11-17', dryRun: false });
+      await Promise.race([paying, run]);
+      expect(await stop(s.id)).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT', reason: 'run_in_progress' } });
+      expect([await active(s.id), await audited(s.id)]).toEqual([true, []]);
+      release();
+      expect((await run).body).toMatchObject({ status: 'completed', failures: 0, total: { minor: '40000' } });
+    } finally {
+      release();
+      spy.mockRestore();
+    }
+    expect(await stop(s.id)).toMatchObject(stopped(s.id));
+  });
+
+  it('the history lists every past run as it was, and the members keep what they were paid', async () => {
+    const s = await schedule(20_000n, 1);
+    for (const date of ['2026-11-18', '2026-11-19']) expect((await runAs(app, tokens.finance1, INST, { scheduleId: s.id, date, dryRun: false })).body).toMatchObject({ status: 'completed' });
+    const [runs, rows] = [await history(s.id), await moneyRows()];
+    expect(runs).toHaveLength(2);
+    expect(await stop(s.id)).toMatchObject(stopped(s.id));
+    expect(await history(s.id)).toEqual(runs);
+    expect(await moneyRows()).toEqual(rows);
+  });
+
+  it('a schedule with the same name can be made after a stop, and a replay of the first request still answers the first schedule', async () => {
+    const create = (key: string, stepUp: string) =>
+      dispatch(app, { method: 'POST', url: `/v1/institutions/${INST}/allowance-schedules`, headers: { authorization: `Bearer ${tokens.finance1}`, 'idempotency-key': key, 'x-step-up': stepUp }, rawBody: JSON.stringify(weekly('10000')), now: NOW });
+    const fresh = await freshStepUp();
+    const first = await create('sched-stop-1', fresh);
+    const id = (first.body as { id: string }).id;
+    expect(await stop(id)).toMatchObject(stopped(id));
+    const second = await create('sched-stop-2', fresh);
+    expect(second).toMatchObject({ status: 201, body: { name: 'Shiur Alef weekly' } });
+    expect((second.body as { id: string }).id).not.toBe(id);
+    expect(await create('sched-stop-1', fresh)).toMatchObject({ status: 201, body: first.body });
+    expect([await listed(id), await listed((second.body as { id: string }).id)]).toEqual([false, true]);
   });
 });
