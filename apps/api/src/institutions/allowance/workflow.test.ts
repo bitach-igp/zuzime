@@ -102,6 +102,58 @@ describe('allowance workflow (REQ-INS-003)', () => {
     expect(done.paid).toBe(2);
   });
 
+  const stopRow = (id: string) => db.query('update org.allowance_schedule set active = false where id = $1', [id]);
+  const paidRows = async (wf: string) => ({
+    payments: (await db.query('select 1 from org.allowance_payment where workflow_id = $1', [wf])).rowCount,
+    transfers: (await db.query('select 1 from ops.transfer where idempotency_key like $1', [`${wf}:%`])).rowCount,
+  });
+
+  it('a start whose schedule was stopped after the preview is refused before any payment row is written (T-1811)', async () => {
+    const sched = await schedule(20_000n, 2);
+    const wf = workflowId(sched, '2026-11-05');
+    // The stop lands between the run's preview and its start.
+    const late: AllowanceActivities = new Proxy(activities, {
+      get: (t, k) => {
+        if (k === 'isApproved') return async (...a: Parameters<AllowanceActivities['isApproved']>) => (await stopRow(sched), t.isApproved(...a));
+        const v = Reflect.get(t, k) as unknown;
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+      },
+    });
+    await expect(run(late, sched, '2026-11-05', finance1)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: 'Schedule is not active' });
+    expect(await paidRows(wf)).toEqual({ payments: 0, transfers: 0 });
+    expect((await db.query('select status from org.allowance_run where workflow_id = $1', [wf])).rows).toEqual([{ status: 'preview' }]);
+    expect((await db.query('select 1 from ops.workflow_marker where subject_id = $1', [sched])).rowCount).toBe(0);
+  });
+
+  it('a payment of a schedule that is stopped is refused for good and posts no journal; one already settled still answers paid (T-1811)', async () => {
+    const sched = await schedule(20_000n, 2);
+    const p = await preview(activities, sched, '2026-11-06');
+    await activities.startRun(p);
+    const [first, second] = p.members.map((m) => m.memberPartyId) as [string, string];
+    const pay = (m: string) => activities.payMember(p.workflowId, `${p.workflowId}:${m}`, m, money(20_000n, 'ILS'));
+    const paid = await pay(first);
+    expect(paid).toMatchObject({ status: 'paid' });
+    await stopRow(sched);
+    const journals = async () => (await db.query('select 1 from ledger.journal')).rowCount;
+    const before = await journals();
+    const refused = await pay(second).catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(PaymentRejected);
+    expect(refused).toMatchObject({ reason: 'schedule_stopped' });
+    expect(await pay(first)).toEqual(paid);
+    expect(await journals()).toBe(before);
+  });
+
+  it('a run that is running stays running when the same run is asked for again without its second approval (T-1811)', async () => {
+    const sched = await schedule(300_000n, 2);
+    const p = await preview(activities, sched, '2026-11-07');
+    const status = async () => (await db.query<{ status: string }>('select status from org.allowance_run where workflow_id = $1', [p.workflowId])).rows[0]!.status;
+    await activities.recordRun(p, 'awaiting_second_approval');
+    expect(await status()).toBe('awaiting_second_approval');
+    await activities.startRun(p);
+    await activities.recordRun(p, 'awaiting_second_approval');
+    expect(await status()).toBe('running');
+  });
+
   it('a failing child is retried 3× then reported; the others still get paid; parallelism is capped at 20', async () => {
     const members = Array.from({ length: 45 }, () => ({ memberPartyId: uuidv7() }));
     let inFlight = 0;
