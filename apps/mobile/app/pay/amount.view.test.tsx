@@ -5,7 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { uuidv7, type Currency } from '@zuz/domain';
 import { ApiError } from '@zuz/sdk';
-import { ApiProvider, type Account, type Api, type PayApi } from '../../src/api.ts';
+import { ApiProvider, type Account, type Api } from '../../src/api.ts';
+import type { PayApi, PerDiemApi, PerDiemSendApi } from '../../src/api.ts';
+import { createOpenSends } from '../../src/open-send.ts';
+import { createPerDiemSends } from '../../src/per-diem-send.ts';
+import { memorySession } from '../../src/session.ts';
 import { COPY, LocaleProvider } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { createSpentFlows } from '../../src/spent-flows.ts';
@@ -13,6 +17,16 @@ import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
 import { AmountView } from './amount.tsx';
 import { createPayModel, formatMoney, type PayState } from './pay.model.ts';
 import { RequestView } from './request.tsx';
+import { ConfirmView } from './confirm.tsx';
+import PayHomeScreen, { PayHomeView, PerDiemNotice } from './index.tsx';
+import { SessionProvider } from '../../src/session.ts';
+import { RecipientView } from './recipient.tsx';
+import { WhoView } from './who.tsx';
+import { SplitView } from './split.tsx';
+import { QrView } from './qr.tsx';
+import { RequestLinkView } from './request-link.tsx';
+import { createRequestLinkModel } from './request-link.model.ts';
+import { InboxView } from './inbox.tsx';
 
 afterEach(cleanup);
 
@@ -352,5 +366,255 @@ describe('M14 the layout (T-1948)', () => {
     expect(scroller!.contains(screen.getByTestId('amount-continue'))).toBe(true);
     expect(scroller!.contains(screen.getByTestId('amount-input'))).toBe(true);
     expect(getComputedStyle(scroller!.firstElementChild!).flexGrow).toBe('1');
+  });
+});
+
+// T-1933: the per-diem source and what its bank answers, on the screens. The send service is the real one over a fake server.
+const DIEM = '44444444-4444-7444-8444-444444444444';
+const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub }))}.s`;
+
+function diemWorld(over: { list?: 'ok' | 'none' | 'off' | 'fails'; send?: object | 'lost' | 'waits'; get?: object; reach?: 'no' | 'down' } = {}) {
+  const world = { list: 'ok', send: { id: 's1', state: 'settled', amount: { minor: '5000', currency: 'USD' }, createdAt: '2026-12-23T00:00:00Z' } as object | string, get: {} as object, ...over };
+  const calls: string[] = [];
+  const api = {
+    list: async () => {
+      if (world.list === 'off') throw new ApiError(404, { type: 'about:blank', title: 'FEATURE_OFF', status: 404, code: 'FEATURE_OFF' });
+      if (world.list === 'fails') throw new Error('down');
+      return { items: world.list === 'none' ? [] : [{ enrolmentId: DIEM, institutionId: 'i', institutionName: 'The School', hasCard: false }] };
+    },
+    resolveRecipient: async () => {
+      if (world.reach === 'down') throw new Error('down');
+      if (world.reach === 'no') throw new ApiError(404, { type: 'about:blank', title: 'NOT_FOUND', status: 404, code: 'NOT_FOUND' });
+      return { partyId: BOB };
+    },
+    sends: async () => ({ items: [] }),
+    send: async () => {
+      calls.push('send');
+      if (world.send === 'lost') throw new Error('lost');
+      if (world.send === 'waits') await new Promise(() => undefined);
+      return world.send;
+    },
+    getSend: async () => (calls.push('get'), world.get),
+    cancelSend: async () => world.get,
+    closeSendKey: async () => ({ closed: true as const }),
+  } as unknown as PerDiemApi & PerDiemSendApi;
+  const items = new Map<string, string>();
+  const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v) };
+  /** A run of the app over the same device. */
+  const run = () => {
+    const session = memorySession('d');
+    session.signIn({ accessToken: jwt(ME), refreshToken: 'r', accessExpiresAt: '2099-01-01T00:00:00Z' });
+    return createPerDiemSends({ api, openSends: createOpenSends(store), session, locks: 'one_screen' });
+  };
+  return { world, calls, api, run };
+}
+
+describe.each(['en', 'he'] as const)('M14 pay from a per-diem (T-1933, %s)', (locale) => {
+  async function diemMount(over: Parameters<typeof diemWorld>[0] = {}) {
+    const d = diemWorld(over);
+    const pay = { listAccounts: async () => ({ items: TWO }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, displayName: 'Avi E.', canReceive: true }) } as unknown as PayApi;
+    const router = memoryRouter('/pay/amount');
+    const sends = d.run();
+    const model = createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, perDiem: { api: d.api, sends }, names: new Map() }, { recipient: BOB });
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>
+          <AmountView model={model} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    return { ...d, router, model, sends };
+  }
+
+  it('with one, lists it above the purses, chosen, with no purse control and no balance of its own', async () => {
+    const t = await diemMount();
+    const row = screen.getByTestId(`amount-source-${DIEM}`);
+    expect(row.textContent).toContain('The School');
+    const selected = (id: string) => screen.getByTestId(id).getAttribute('aria-selected') ?? screen.getByTestId(id).getAttribute('aria-pressed');
+    expect([selected(`amount-source-${DIEM}`), selected('amount-purse-ILS'), selected('amount-purse-USD')]).toEqual(['true', 'false', 'false']);
+    expect(t.model.store.get().source).toBe(DIEM);
+    expect(screen.queryByRole('radiogroup')).toBeNull();
+    expect(screen.getByTestId('amount-purse-ILS').textContent).toContain('1,240.50');
+    expect(screen.getByTestId('amount-sources').textContent!.indexOf('The School')).toBeLessThan(screen.getByTestId('amount-sources').textContent!.indexOf('1,240.50'));
+    fireEvent.change(screen.getByTestId('amount-input'), { target: { value: '900' } });
+    await press('amount-request');
+    expect(t.router.current()).toContain('/pay/request?');
+    expect(t.router.current()).toContain('currency=USD');
+    expect(t.router.current()).not.toContain(DIEM);
+  });
+
+  it('one that cannot pay this person is shown off with its reason, and Continue waits for a tap on a purse', async () => {
+    await diemMount({ reach: 'no' });
+    expect(screen.getByTestId(`amount-source-${DIEM}`).textContent).toContain(COPY[locale]['pay.perDiem.cannotPay']);
+    fireEvent.change(screen.getByTestId('amount-input'), { target: { value: '5' } });
+    expect(disabled('amount-continue')).toBe(true);
+    await press('amount-purse-ILS');
+    expect(disabled('amount-continue')).toBe(false);
+  });
+
+  it('a check that fails is said on the account, with Try again', async () => {
+    const t = await diemMount({ reach: 'down' });
+    expect(screen.getByTestId(`amount-source-${DIEM}`).textContent).toContain(COPY[locale]['pay.perDiem.notChecked']);
+    delete t.world.reach;
+    await press('amount-source-retry');
+    expect(screen.queryByTestId('amount-source-retry')).toBeNull();
+    expect(t.model.store.get().source).toBe(DIEM);
+  });
+
+  it('Continue is off until the list is read and a source is chosen', async () => {
+    const d = diemWorld();
+    d.api.list = () => new Promise(() => undefined);
+    const pay = { listAccounts: async () => ({ items: TWO }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, canReceive: true }) } as unknown as PayApi;
+    const router = memoryRouter('/pay/amount');
+    const model = createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, perDiem: { api: d.api, sends: d.run() }, names: new Map() }, { recipient: BOB });
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>
+          <AmountView model={model} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    fireEvent.change(screen.getByTestId('amount-input'), { target: { value: '5' } });
+    expect(disabled('amount-continue')).toBe(true);
+  });
+
+  it.each(['none', 'off', 'fails'] as const)('with the list %s, the step has the control and no list', async (list) => {
+    await diemMount({ list });
+    expect(screen.queryByTestId('amount-sources')).toBeNull();
+    expect(screen.getByTestId('amount-purse-USD')).toBeTruthy();
+  });
+
+  it.each(['off', 'fails'] as const)('a kept outcome is shown with the list %s, and closed only by its button', async (list) => {
+    const d = diemWorld();
+    const sends = d.run();
+    await sends.send({ enrolmentId: DIEM, body: { toPartyId: BOB, amount: { minor: '5000', currency: 'USD' } } });
+    d.world.list = list;
+    const pay = { listAccounts: async () => ({ items: TWO }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, canReceive: true }) } as unknown as PayApi;
+    const router = memoryRouter('/pay');
+    const make = () => createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, perDiem: { api: d.api, sends }, names: new Map() }, { recipient: BOB });
+    const screens = [() => <AmountView model={make()} />, () => <PayHomeView model={make()} me={ME} />, () => <InboxView model={make()} me={ME} />, () => <ConfirmView model={make()} />];
+    for (const Page of screens) {
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={router}>
+            <Page />
+          </RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      expect(screen.getByTestId('diem-kept')).toBeTruthy();
+      cleanup();
+    }
+  });
+});
+
+// Review of T-1933: the source shown is the source used, and a kept outcome is on every pay screen.
+describe.each(['en', 'he'] as const)('M14 with a per-diem in the address (T-1933, %s)', (locale) => {
+  const copy = COPY[locale];
+  let reaching: 'no' | undefined;
+  async function mountFrom(list: 'ok' | 'none' | 'off' | 'fails', from = DIEM) {
+    const d = diemWorld({ list, ...(reaching ? { reach: reaching } : {}) });
+    reaching = undefined;
+    const pay = { listAccounts: async () => ({ items: TWO }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, canReceive: true }) } as unknown as PayApi;
+    const router = memoryRouter('/pay/amount');
+    const model = createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, perDiem: { api: d.api, sends: d.run() }, names: new Map() }, { recipient: BOB, amountText: '5', currency: 'USD', source: from });
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>
+          <AmountView model={model} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    return { ...d, model, router };
+  }
+  const marked = (id: string) => screen.getByTestId(id).getAttribute('aria-selected') ?? screen.getByTestId(id).getAttribute('aria-pressed');
+
+  it.each(['off', 'fails'] as const)('a list that is %s is said, with a retry; no purse is marked and Continue waits', async (list) => {
+    const t = await mountFrom(list);
+    expect(screen.getByTestId('amount-source-failed').textContent).toBe(copy['pay.perDiem.listFailed']);
+    expect([marked('amount-purse-ILS'), marked('amount-purse-USD')]).toEqual(['false', 'false']);
+    expect(screen.queryByRole('radiogroup')).toBeNull();
+    expect(disabled('amount-continue')).toBe(true);
+    t.world.list = 'ok';
+    await press('amount-source-retry');
+    expect(screen.queryByTestId('amount-source-failed')).toBeNull();
+    expect(marked(`amount-source-${DIEM}`)).toBe('true');
+    expect(disabled('amount-continue')).toBe(false);
+  });
+
+  it('an account in the address that cannot pay this person keeps Continue waiting, and a purse is offered', async () => {
+    reaching = 'no';
+    await mountFrom('ok');
+    expect(marked(`amount-source-${DIEM}`)).toBe('true');
+    expect(screen.getByTestId(`amount-source-${DIEM}`).textContent).toContain(copy['pay.perDiem.cannotPay']);
+    expect(disabled('amount-continue')).toBe(true);
+    await press('amount-purse-ILS');
+    expect(disabled('amount-continue')).toBe(false);
+  });
+
+  it('a tap on a purse is the way on, and it is then the source', async () => {
+    const t = await mountFrom('fails');
+    await press('amount-purse-ILS');
+    expect([t.model.store.get().source, t.model.store.get().currency]).toEqual(['purse', 'ILS']);
+    expect(screen.queryByTestId('amount-source-failed')).toBeNull();
+    expect(disabled('amount-continue')).toBe(false);
+  });
+
+  it.each([['ok', '99999999-9999-7999-8999-999999999999'], ['none', DIEM]] as const)('an account that is not in the list (%s) is said, and a purse is offered', async (list, from) => {
+    await mountFrom(list, from);
+    expect(screen.getByTestId('amount-source-gone').textContent).toBe(copy['pay.perDiem.gone']);
+    expect(disabled('amount-continue')).toBe(true);
+    await press('amount-purse-USD');
+    expect(screen.queryByTestId('amount-source-gone')).toBeNull();
+    expect(disabled('amount-continue')).toBe(false);
+  });
+});
+
+describe.each(['en', 'he'] as const)('a kept outcome on the other pay screens (T-1933, %s)', (locale) => {
+  it('is on the recipient, who, request, split, code and request link screens', async () => {
+    const d = diemWorld();
+    const sends = d.run();
+    await sends.send({ enrolmentId: DIEM, body: { toPartyId: BOB, amount: { minor: '5000', currency: 'USD' } } });
+    const pay = { listAccounts: async () => ({ items: TWO }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, canReceive: true }), organizations: async () => ({ items: [] }) } as unknown as PayApi;
+    const router = memoryRouter('/pay');
+    const make = () => createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, perDiem: { api: d.api, sends }, names: new Map() }, { recipient: BOB });
+    const links = () => createRequestLinkModel({ links: { list: async () => ({ items: [] }) } as never, share: async () => undefined, router, linkBase: 'https://zuz.test', locale });
+    const screens = [() => <RecipientView model={make()} />, () => <WhoView model={make()} />, () => <RequestView model={make()} />, () => <SplitView model={make()} />, () => <QrView model={make()} />, () => <RequestLinkView model={links()} notice={<PerDiemNotice model={make()} />} />];
+    for (const Page of screens) {
+      render(
+        <LocaleProvider value={locale}>
+          <ApiProvider value={{ requestLinks: { list: async () => ({ items: [] }) }, pay } as unknown as Api}>
+            <RouterProvider value={router}>
+              <Page />
+            </RouterProvider>
+          </ApiProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      expect(screen.queryAllByTestId('diem-kept')).toHaveLength(1);
+      cleanup();
+    }
+  });
+});
+
+describe('the pay screens in the app (T-1933)', () => {
+  it('without the per-diem service a screen is an error, not a screen with no lock', () => {
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const api = { pay: {}, perDiem: {}, club: {}, recipientInvites: {} } as unknown as Api;
+    expect(() =>
+      render(
+        <ApiProvider value={api}>
+          <SessionProvider value={memorySession('d')}>
+            <RouterProvider value={memoryRouter('/pay')}>
+              <PayHomeScreen />
+            </RouterProvider>
+          </SessionProvider>
+        </ApiProvider>,
+      ),
+    ).toThrow('PerDiemSendsProvider is missing');
+    quiet.mockRestore();
   });
 });

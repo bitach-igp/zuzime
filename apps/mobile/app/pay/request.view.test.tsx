@@ -137,6 +137,8 @@ describe('TST-PAY-004 a request with no answer (T-1959)', () => {
     await act(async () => finish({ id: 'r-1', status: 'open' } as never));
     mount(locale, asks, lost);
     expect(screen.getByTestId('request-landed').textContent).toContain(COPY[locale]['pay.ask.landed.request'].split('{amount}')[1]);
+    // The amount is its own run, so the other writing direction leaves the sentence where it is.
+    expect(screen.getByTestId('request-landed').textContent).toMatch(/\u2068[^\u2069]*50\.00[^\u2069]*\u2069/);
     cleanup();
     mount(locale, asks, lost);
     expect(screen.queryByTestId('request-landed')).toBeNull();

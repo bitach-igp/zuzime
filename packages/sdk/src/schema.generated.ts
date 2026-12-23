@@ -1688,6 +1688,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/webhook-deliveries": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Outbound webhook messages of every institution, with the attempts per endpoint
+         * @description REQ-NOT-002 (T-1828), behind webhooks.outbound. Staff token with the admin role. Newest first, 25 a page, optionally of one institution, one event type or both; an institution that does not exist lists nothing. Payloads and signing secrets are not shown. A message lists the endpoints it was tried on, so one with no attempt yet lists none. When the attempts cannot be read the call answers PROVIDER_UNAVAILABLE.
+         */
+        readonly get: operations["listAdminWebhookDeliveries"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/webhook-deliveries/{id}/replay": {
         readonly parameters: {
             readonly query?: never;
@@ -5624,6 +5644,24 @@ export interface components {
             /** @description The staff account that approved it, or `system`; absent while no level was ever set */
             readonly setBy?: string;
             readonly tier: components["schemas"]["RiskTierName"];
+        };
+        readonly AdminWebhookDelivery: {
+            readonly endpoints: readonly {
+                /** @description True while the endpoint is a live one of the message's institution. Only such an endpoint takes a replay. */
+                readonly active: boolean;
+                readonly attempts: readonly components["schemas"]["WebhookAttempt"][];
+                readonly endpointId: string;
+                /** @description The endpoint's address, origin and path only: a query string or fragment is left out. Data, shown as plain text. Absent when the endpoint is not on record for this institution. */
+                readonly url?: string;
+            }[];
+            readonly eventType: string;
+            /** Format: uuid */
+            readonly institutionId: string;
+            /** @description The institution's name: data, shown as plain text, never as markup */
+            readonly institutionName: string;
+            readonly messageId: string;
+            /** Format: date-time */
+            readonly sentAt: string;
         };
         readonly AgentConsent: {
             /** @description From the client's own metadata document; shown as text, never followed without the member's tap. */
@@ -11243,6 +11281,34 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminWebhookDeliveries: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly eventType?: components["schemas"]["WebhookEventType"];
+                readonly institutionId?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of messages */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["AdminWebhookDelivery"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };

@@ -1266,6 +1266,40 @@ describe('TST-PAY-005 I: the purse and the browser lock (T-1974)', () => {
     await expect(sends.pass(paid)).rejects.toMatchObject({ why: 'locked' });
     expect(paid).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['granted', (go: () => Promise<unknown>) => go()],
+    ['refused by a throw', () => Promise.reject(new Error('SecurityError'))],
+  ] as const)('the member is checked again once the lock is %s: after a sign-out or another sign-in nothing is paid', async (_, answer) => {
+    for (const next of [MEMBER, OTHER]) {
+      const w = world();
+      const session = memorySession('device-1');
+      session.signIn(tokens(MEMBER));
+      const locks = {
+        request: (name: string, _o: unknown, callback: (lock: unknown) => Promise<unknown>) => {
+          session.signOut();
+          sends.dropIntents();
+          session.signIn(tokens(next, 2));
+          return answer(() => callback({ name }));
+        },
+      } as unknown as WebLocks;
+      const sends: PerDiemSends = createPerDiemSends({ api: w.api, openSends: createOpenSends(w.d.store), session, locks });
+      const paid = vi.fn(run);
+      await expect(sends.pass(paid)).rejects.toMatchObject({ why: 'signed_out' });
+      expect(paid).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a lock request that throws reads the record again before the purse pays', async () => {
+    const w = world();
+    const session = memorySession('device-1');
+    session.signIn(tokens(MEMBER));
+    const locks: WebLocks = { request: () => (w.d.items.set(RECORD, 'key-of-another-tab'), Promise.reject(new Error('SecurityError'))) };
+    const sends = createPerDiemSends({ api: w.api, openSends: createOpenSends(w.d.store), session, locks });
+    const paid = vi.fn(run);
+    await expect(sends.pass(paid)).rejects.toMatchObject({ why: 'locked' });
+    expect(paid).not.toHaveBeenCalled();
+  });
 });
 
 // ------------------------------------------------------------------ random orders of events against a server that counts payments

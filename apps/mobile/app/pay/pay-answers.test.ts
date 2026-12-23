@@ -50,7 +50,7 @@ function setup(extra: Partial<PayDeps> = {}, s = server(), asks: UnansweredAsks 
   let at = 0;
   let k = 0;
   let who = ME;
-  const make = () => createPayModel({ pay: s.pay, router: memoryRouter('/pay'), newKey: () => `key-${++k}`, now: () => new Date((at += READ_MS)), me: ME, member: () => who, asks, ...extra }, { recipient: BOB, amountText: '50', currency: 'ILS' });
+  const make = () => createPayModel({ pay: s.pay, router: memoryRouter('/pay'), newKey: () => `key-${++k}`, now: () => new Date((at += READ_MS)), me: ME, member: () => who, asks, names: new Map(), ...extra }, { recipient: BOB, amountText: '50', currency: 'ILS' });
   return { s, asks, make, m: make(), as: (v: string) => void (who = v) };
 }
 
