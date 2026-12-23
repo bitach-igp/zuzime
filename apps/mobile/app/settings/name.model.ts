@@ -1,5 +1,5 @@
-// "Your name" (T-0532, REQ-PAY-008): the name others see when they pay the member. The member types a first and
-// a last name; people paying them see only "Avi E." (T-0531 keeps nothing more). The screen checks the name the
+// "Your name" (T-0532, REQ-PAY-008): the name others see when they pay the member or are paid by them. The member
+// types a first and a last name; the others see only "Avi E." (T-0531 keeps nothing more). The screen checks the name the
 // way the API does before saving, and an API refusal shows as words. The member's own text: shown as written.
 import { errorIs, problemOf, type DisplayName, type DisplayNameApi } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
