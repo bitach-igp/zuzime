@@ -116,3 +116,13 @@ describe('the referral screen follows the component rules', () => {
     expect(text).not.toMatch(/<(Text|TextInput)\b/);
   });
 });
+
+describe('Referral in the app\u2019s look (T-1954)', () => {
+  it('the code is one word that is never broken, and the counts are under a heading', async () => {
+    mount('en', { code: 'KM7Q2XDA', signUps: 5, verified: 3, firstTransfer: 2 });
+    await act(async () => undefined);
+    const code = getComputedStyle(screen.getByTestId('referral-code'));
+    expect([code.overflowWrap, code.whiteSpace]).toEqual(['normal', 'nowrap']);
+    expect(screen.getAllByRole('heading').map((h) => h.textContent)).toContain(COPY.en['referral.counts.title']);
+  });
+});

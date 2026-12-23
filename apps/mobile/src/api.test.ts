@@ -119,6 +119,69 @@ describe('passkeys and devices binding (T-1746, REQ-AUTH-006, REQ-AUTH-007)', ()
   });
 });
 
+describe('adding a passkey binding (T-1747, REQ-AUTH-006)', () => {
+  const token = (member: string, n = 1) => `h.${btoa(JSON.stringify({ sub: member, n }))}.s`;
+  const pair = (accessToken: string) => ({ accessToken, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
+  function setup(renew?: (s: ReturnType<typeof memorySession>) => void) {
+    const seen: { path: string; body: unknown; auth: string | null; stepUp: string | null }[] = [];
+    let taps = 0;
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      seen.push({ path: new URL(url).pathname, body, auth: headers.get('authorization'), stepUp: headers.get('x-step-up') });
+      return new Response(JSON.stringify(body['response'] ? { credentialId: 'x', tokens: pair('new') } : { options: { challenge: 'c' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const make = (getAccessToken: () => string | undefined, stepUpToken?: string) => createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}) });
+    const session = memorySession('install-7f3a');
+    session.signIn(pair(token('m1')));
+    const api = sdkApi(make(() => session.accessToken() ?? session.otpSession()), session, { clientFor: (t: string, su?: string) => make(() => t, su), stepUp: async () => `tap-${(taps += 1)}`, ...(renew ? { renew: async () => renew(session) } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
+    return { api, session, seen, taps: () => taps };
+  }
+
+  it('one attempt is one step-up on both requests, with the member\'s own token; the next attempt takes another', async () => {
+    const { api, session, seen } = setup();
+    for (const tap of ['tap-1', 'tap-2']) {
+      seen.length = 0;
+      const { options, store } = await api.passkeysAndDevices.startPasskey('m1', 'Pixel 8');
+      expect(options).toEqual({ challenge: 'c' });
+      expect(await store({ id: 'r' })).toBeUndefined();
+      const body = { deviceId: 'install-7f3a', purpose: 'register', deviceName: 'Pixel 8' };
+      expect(seen).toEqual([body, { ...body, response: { id: 'r' } }].map((b) => ({ path: '/v1/auth/passkeys/register', body: b, auth: `Bearer ${token('m1')}`, stepUp: tap })));
+    }
+    expect(session.current()).toEqual(pair(token('m1')));
+  });
+
+  it('another member, or no one, sends nothing: before the confirmation, after it and after the sheet', async () => {
+    const { api, session, seen, taps } = setup();
+    await expect(api.passkeysAndDevices.startPasskey('m2')).rejects.toThrow('Not signed in as this member');
+    expect([seen, taps()]).toEqual([[], 0]);
+    const { store } = await api.passkeysAndDevices.startPasskey('m1');
+    seen.length = 0;
+    session.signIn(pair(token('m2')));
+    await expect(store({ id: 'r' })).rejects.toThrow('Not signed in as this member');
+    session.signOut();
+    // The verification of a phone number is not a sign-in: it never adds a passkey to an account.
+    session.setOtpSession('otps_1');
+    await expect(store({ id: 'r' })).rejects.toThrow('Not signed in as this member');
+    expect(seen).toEqual([]);
+  });
+
+  it('an expiring token is renewed before each request, under the one step-up', async () => {
+    let n = 1;
+    const { api, seen } = setup((session) => session.signIn(pair(token('m1', (n += 1)))));
+    await (await api.passkeysAndDevices.startPasskey('m1')).store({ id: 'r' });
+    expect(seen.map(({ auth, stepUp }) => [auth, stepUp])).toEqual([2, 3].map((k) => [`Bearer ${token('m1', k)}`, 'tap-1']));
+  });
+
+  it('sign-up and recovery send no step-up', async () => {
+    const { api, session, seen } = setup();
+    session.signOut();
+    session.setOtpSession('otps_1');
+    for (const purpose of ['register', 'recovery'] as const) await api.auth.registerPasskey({ purpose, response: { id: 'r' } });
+    expect(seen.map(({ auth, stepUp }) => [auth, stepUp])).toEqual([['Bearer otps_1', null], ['Bearer otps_1', null]]);
+  });
+});
+
 // T-1136: request links and recipient invites over the SDK. Paths, methods and bodies are exact; the claim token travels in the BODY and
 // never in a URL; FEATURE_OFF and the one dead-link 404 stay two different codes the screens read.
 describe('request links and recipient invites binding (T-1136)', () => {

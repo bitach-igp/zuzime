@@ -1100,6 +1100,65 @@ describe('money calls carry a fresh passkey step-up (T-0524)', () => {
   });
 });
 
+describe('the built app adds a passkey (T-1747, REQ-AUTH-006)', () => {
+  const MEMBER = '01890000-0000-7000-8000-00000000000a';
+  const accessToken = `h.${btoa(JSON.stringify({ sub: MEMBER }))}.s`;
+
+  it('one attempt asks for one step-up, and both requests carry it with the access token; a second asks again; sign-up and recovery send none', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const sent: { path: string; auth: string | null; stepUp: string | null }[] = [];
+    let taps = 0;
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      sent.push({ path, auth: headers.get('authorization'), stepUp: headers.get('x-step-up') });
+      const stepUp = path === '/v1/auth/step-up';
+      const reply = body['response'] ? (stepUp ? { stepUpToken: `su_${++taps}` } : { credentialId: 'x' }) : { options: { challenge: 'c1' } };
+      return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const get = vi.fn(async () => ({ toJSON: () => ({ signed: 'c1' }) }));
+    vi.stubGlobal('PublicKeyCredential', { parseRequestOptionsFromJSON: (o: unknown) => o });
+    const deps = createRootDeps({ apiUrl: 'http://localhost:3000/v1', appEnv: 'preview' }, { fetch, credentials: { get, create: vi.fn() } as unknown as CredentialsContainer });
+    deps.session.signIn({ accessToken, refreshToken: 'r', accessExpiresAt: '2099-01-01T00:00:00Z' });
+    const auth = `Bearer ${accessToken}`;
+    for (const stepUp of ['su_1', 'su_2']) {
+      sent.length = 0;
+      const { store } = await deps.api.passkeysAndDevices.startPasskey(MEMBER);
+      await store({ id: 'r' });
+      expect(sent).toEqual([
+        ...[0, 1].map(() => ({ path: '/v1/auth/step-up', auth, stepUp: null })),
+        ...[0, 1].map(() => ({ path: '/v1/auth/passkeys/register', auth, stepUp })),
+      ]);
+    }
+    expect(get).toHaveBeenCalledTimes(2);
+    deps.session.signOut();
+    deps.session.setOtpSession('otps_1');
+    sent.length = 0;
+    for (const purpose of ['register', 'recovery'] as const) await deps.api.auth.registerPasskey({ purpose });
+    expect(sent).toEqual([0, 1].map(() => ({ path: '/v1/auth/passkeys/register', auth: 'Bearer otps_1', stepUp: null })));
+  });
+
+  it('a platform says whether it can make a passkey: the phone from its module, the browser from what it has', async () => {
+    const { chooseAuthenticator } = await layoutFor('preview');
+    const phone = (supported: boolean) => ({ ...fakeNativeStore(), passkey: { ...fakePasskey().passkey, isSupported: () => supported } }) as Parameters<typeof chooseAuthenticator>[2];
+    expect([true, false].map((on) => chooseAuthenticator(() => undefined, undefined, phone(on), 'preview').supported?.())).toEqual([true, false]);
+    const credentials = { get: vi.fn(), create: vi.fn() } as unknown as CredentialsContainer;
+    expect(chooseAuthenticator(() => undefined, credentials).supported?.()).toBe(false);
+    vi.stubGlobal('PublicKeyCredential', {});
+    expect(chooseAuthenticator(() => undefined, credentials).supported?.()).toBe(true);
+  });
+
+  it('a browser that already has this passkey says so when one is being made, and only then', async () => {
+    const { chooseAuthenticator } = await layoutFor('preview');
+    vi.stubGlobal('PublicKeyCredential', { parseCreationOptionsFromJSON: (o: unknown) => o, parseRequestOptionsFromJSON: (o: unknown) => o });
+    const refuse = () => Promise.reject(new DOMException('', 'InvalidStateError'));
+    const browser = chooseAuthenticator(() => undefined, { create: refuse, get: refuse } as unknown as CredentialsContainer);
+    await expect(browser.create({})).rejects.toMatchObject({ code: 'PASSKEY_EXISTS' });
+    await expect(browser.get({})).rejects.toMatchObject({ name: 'InvalidStateError' });
+  });
+});
+
 describe('build config', () => {
   it('refuses plain http unless the host is localhost, and names the key, never the value', async () => {
     const { parseMobileConfig } = await import('../src/config.ts');
@@ -1659,9 +1718,11 @@ describe('the member\'s appearance reaches every screen (T-1021, TST-UX-003)', (
     const model = createAppearanceModel({ preferences: { get: async () => ({ receiveCurrency: 'as_sent', theme: 'dark' }), set: async (p) => ({ receiveCurrency: 'as_sent', theme: 'dark', ...p }) }, shared });
     render(<LocaleProvider value="en"><AppearanceView model={model} /></LocaleProvider>);
     await act(async () => undefined);
-    expect(['system', 'light', 'dark'].map((v) => screen.getByTestId(`appearance-${v}`).textContent)).toEqual(['SystemFollow the light or dark setting of your phone.', 'Light', 'Dark✓']);
+    expect(['system', 'light', 'dark'].map((v) => screen.getByTestId(`appearance-${v}`).textContent)).toEqual(['SystemFollow the light or dark setting of your phone.', 'Light', 'Dark']);
+    const selected = () => ['system', 'light', 'dark'].map((v) => screen.getByTestId(`appearance-${v}`).getAttribute('aria-pressed'));
+    expect(selected()).toEqual(['false', 'false', 'true']);
     await act(async () => void fireEvent.click(screen.getByTestId('appearance-light')));
-    expect(screen.getByTestId('appearance-light').textContent).toBe('Light✓');
+    expect(selected()).toEqual(['false', 'true', 'false']);
     expect(shared.store.get().theme).toBe('light');
     expect(screen.getByTestId('appearance-notice')).toBeTruthy();
   });
@@ -2377,6 +2438,16 @@ describe('every screen has a way out (T-1943)', () => {
     expect(screen.getByTestId('signin-passkey')).toBeTruthy();
   });
 
+  // T-1949: these three keep no header back, so each draws its own way out while it loads and after a failed read.
+  it.each(['invite', 'join', 'link'])('(auth)/%s offers "Not now" while loading and after an error, and it leads Home', async (name) => {
+    for (const state of ['loading', 'error'] as const) {
+      const { router } = await mountRoute(`(auth)/${name}`, state, { params: { token: 'tok-1234567890abcdef' } });
+      fireEvent.click(screen.getByTestId(`${name}-leave`));
+      expect(router.history, state).toEqual(['/(tabs)/home']);
+      cleanup();
+    }
+  });
+
   it('signed out, the identity check has no header back', async () => {
     await mountRoute('(auth)/kyc', 'error', { signedIn: false });
     expect(screen.queryByTestId('screen-back')).toBeNull();
@@ -2628,7 +2699,7 @@ const HELD: [route: string, at: string, screen: Held][] = [
   ['settings/close', '/settings/close', { view: view(() => import('./settings/close.tsx'), 'CloseView'), ready: { mode: 'ready', busy: false, needsStepUp: false, closure: { state: 'open', balances: [], refunds: [] } }, writes: { 'closing the account': { busy: true } } }],
   ['settings/funding-links', '/settings/funding-links', { view: view(() => import('./settings/funding-links.tsx'), 'FundingLinksView'), ready: { mode: 'ready', funders: [], funded: [] }, writes: { 'ending a link': { busy: 'l' } } }],
   ['settings/sign-in-methods', '/settings/sign-in-methods', { view: view(() => import('./settings/sign-in-methods.tsx'), 'SignInMethodsView'), ready: { mode: 'ready', methods: [], busy: false, hasBrowser: true }, writes: { 'adding or removing a method': { busy: true } }, reads: { 'the provider\'s page open, which leaving ends': { adding: 'google', methods: [{ provider: 'google', linked: false }] } } }],
-  ['settings/passkeys', '/settings/passkeys', { view: view(() => import('./settings/passkeys.tsx'), 'PasskeysView'), ready: { passkeys: { mode: 'ready', items: [] }, devices: { mode: 'ready', items: [] }, busy: false, reading: false }, writes: { 'removing a passkey or signing a device out': { busy: true } }, reads: { 'the lists read again': { reading: true } } }],
+  ['settings/passkeys', '/settings/passkeys', { view: view(() => import('./settings/passkeys.tsx'), 'PasskeysView'), ready: { passkeys: { mode: 'ready', items: [] }, devices: { mode: 'ready', items: [] }, canAdd: true, adding: false, busy: false, reading: false }, writes: { 'removing a passkey or signing a device out': { busy: true }, 'adding a passkey': { adding: true } }, reads: { 'the lists read again': { reading: true } } }],
   ['settings/assistants/index', '/settings/assistants', { view: view(() => import('./settings/assistants/index.tsx'), 'AssistantsView'), ready: { status: 'ready', grants: [] }, writes: { 'revoking a grant': { grants: [{ id: 'g', clientName: 'c', clientId: 'x', scopes: [], createdAt: '2026-11-01T00:00:00Z', revoking: true }] } } }],
   ['settings/assistants/proposal', '/settings/assistants/proposal', { view: view(() => import('./settings/assistants/proposal.tsx'), 'ProposalView'), ready: { mode: 'ready', items: [], busy: false, needsStepUp: false }, extra: () => ({ load: async () => undefined }), writes: { 'approving or declining': { busy: true } } }],
   ['connect/[id]', '/connect/x', { view: view(() => import('./connect/[id].tsx'), 'ConnectView'), ready: { mode: 'ready', busy: false, needsStepUp: false, kept: [], request: { client: { name: 'n' }, scopes: [] } }, writes: { 'connecting or declining': { busy: true } } }],
@@ -2813,5 +2884,84 @@ describe('the back button and the phone (T-1943)', () => {
     await act(async () => receive(`https://links.example/r#${'a'.repeat(43)}`));
     expect(screen.getByTestId('link-notice')).toBeTruthy();
     expect(tops()).toEqual([47]);
+  });
+});
+
+describe('a link that was declined stays declined (T-1949)', () => {
+  const TOKEN = 'tok-1234567890abcdef';
+  const pair = (n: number) => ({ accessToken: `at${n}`, refreshToken: `rt${n}`, accessExpiresAt: '2026-11-01T09:10:00Z' });
+
+  async function onLink(name: string, signedIn: boolean) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const deps = createRootDeps(config);
+    deps.api = (await apiFor('loading')) as typeof deps.api;
+    if (signedIn) deps.session.signIn(pair(1));
+    const Page = ((await import(/* @vite-ignore */ join(APP, `(auth)/${name}.tsx`))) as { default: ComponentType }).default;
+    const router = memoryRouter(`/(auth)/${name}`);
+    const at = (segments: string[], params: Record<string, string> = {}) => (
+      <RootLayoutView deps={deps} router={router} segments={segments} params={params}>
+        {segments[1] === name ? <Page /> : null}
+      </RootLayoutView>
+    );
+    const view = render(at(['(auth)', name], { token: TOKEN }));
+    const go = async (segments: string[], params?: Record<string, string>) => act(async () => view.rerender(at(segments, params)));
+    /** Signs the next person in from the sign-in screen and answers where they are sent. */
+    const nextSignIn = async (consentOwed: boolean) => {
+      await go(['(auth)', 'sign-in']);
+      if (consentOwed) act(() => deps.consent.set({ pending: true }));
+      // The first redirect after sign-in: this test's segments stay on the sign-in screen, so later ones are not the app's.
+      const replace = vi.spyOn(router, 'replace');
+      deps.session.signIn(pair(2));
+      await go(['(auth)', 'sign-in']);
+      const [first] = replace.mock.calls[0] ?? [];
+      replace.mockRestore();
+      return first;
+    };
+    return { deps, router, go, nextSignIn, link: `/(auth)/${name}?token=${TOKEN}` };
+  }
+  const after = (consentOwed: boolean, to: string) => (consentOwed ? `/(auth)/consent?returnTo=${encodeURIComponent(to)}` : to);
+
+  describe.each(['invite', 'join', 'link'])('(auth)/%s', (name) => {
+    it.each([false, true])('"Not now" signed out: the next sign-in does not open it (consent owed: %s)', async (consentOwed) => {
+      const t = await onLink(name, false);
+      await act(async () => void fireEvent.click(screen.getByTestId(`${name}-leave`)));
+      // The same screen may be drawn again before the address changes: it does not take the link back.
+      await t.go(['(auth)', name], { token: TOKEN });
+      await t.go(['(tabs)', 'home']);
+      expect(await t.nextSignIn(consentOwed)).toBe(after(consentOwed, consentOwed ? '/' : '/(tabs)/home'));
+    });
+
+    it.each([false, true])('not declined, it still comes back after sign-in (consent owed: %s)', async (consentOwed) => {
+      const t = await onLink(name, false);
+      expect(await t.nextSignIn(consentOwed)).toBe(after(consentOwed, t.link));
+    });
+
+    it('declined and then opened again, it is held again', async () => {
+      const t = await onLink(name, false);
+      await act(async () => void fireEvent.click(screen.getByTestId(`${name}-leave`)));
+      await t.go(['(auth)', 'sign-in']);
+      await t.go(['(auth)', name], { token: TOKEN });
+      expect(await t.nextSignIn(false)).toBe(t.link);
+    });
+
+    it('a session that ends on the link screen leaves nothing for the next person', async () => {
+      const t = await onLink(name, true);
+      t.deps.session.signOut();
+      await t.go(['(auth)', name], { token: TOKEN });
+      await t.go(['(auth)', name], { token: TOKEN });
+      expect(await t.nextSignIn(false)).toBe('/(tabs)/home');
+    });
+
+    it('a sign-out from the consent screen drops the link held from before', async () => {
+      const t = await onLink(name, false);
+      await t.go(['(auth)', 'sign-in']);
+      act(() => t.deps.consent.set({ pending: true }));
+      t.deps.session.signIn(pair(1));
+      await t.go(['(auth)', 'consent']);
+      t.deps.session.signOut();
+      act(() => t.deps.consent.set({ pending: false }));
+      await t.go(['(auth)', 'consent']);
+      expect(await t.nextSignIn(false)).toBe('/(tabs)/home');
+    });
   });
 });
