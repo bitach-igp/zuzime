@@ -95,8 +95,9 @@ describe.each([
 
   it('what the merchant sent is still drawn as plain text', async () => {
     const all = await open(locale, { ...CARD, counterparty: '<b>Café</b> {code}', untrusted: { merchant: '<i>Nimrod</i>' } });
-    expect(shown('tx-counterparty')).toBe('<b>Café</b> {code}');
-    expect(shown('tx-untrusted')).toBe(`${COPY[locale]['tx.details']}merchant: <i>Nimrod</i>`);
+    // Each in its own run, so a merchant's words cannot reorder the line around them (T-1951).
+    expect(shown('tx-counterparty')).toBe('\u2068<b>Café</b> {code}\u2069');
+    expect(shown('tx-untrusted')).toBe(`${COPY[locale]['tx.details']}\u2066merchant: \u2068<i>Nimrod</i>\u2069\u2069`);
     expect(all.querySelector('b, i')).toBeNull();
   });
 });

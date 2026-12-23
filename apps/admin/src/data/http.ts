@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -359,6 +359,27 @@ const fxWrite = async (write: () => Promise<Schemas['FxRate']>): Promise<FxRateR
   }
 };
 
+/** A ledger journal (T-1809) as A04 reads it, each amount in bigint. */
+const ledgerJournal = (j: Schemas['AdminLedgerJournal']): LedgerJournal => ({
+  id: j.id,
+  kind: j.kind,
+  effectiveAt: j.effectiveAt,
+  createdAt: j.createdAt,
+  ...(j.transferId ? { transferId: j.transferId } : {}),
+  ...(j.reversesId ? { reversesId: j.reversesId } : {}),
+  ...(j.reversedById ? { reversedById: j.reversedById } : {}),
+  postings: j.postings.map((p) => ({ accountId: p.accountId, accountType: p.accountType, ...(p.ownerPartyId ? { ownerPartyId: p.ownerPartyId } : {}), amount: fromWire({ minor: p.amountMinor, currency: p.currency }) })),
+});
+/** A ledger read. Anything but the API's own refusal, an answer that cannot be read included, is UNAVAILABLE: nothing is shown in part. */
+const ledgerRead = async <T>(read: () => Promise<T>): Promise<T> => {
+  try {
+    return await read();
+  } catch (e) {
+    if (e instanceof ApiError && e.status < 500 && e.problem.title !== 'Unexpected response') return mapError(e);
+    throw new AdminDataError('UNAVAILABLE', 'The ledger could not be read');
+  }
+};
+
 const restrictedLogs = new WeakSet<object>();
 const restricted = <T extends object>(log: T): T => (restrictedLogs.add(log), log);
 /** True when `auditLog()` came back empty because the API answered 403: the log is "not shown to your role", not "nothing happened". */
@@ -688,6 +709,15 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       const path = { code: planCode, version };
       if (decision === 'approve') return planVersion(await run(() => client.post('/admin/plans/{code}/versions/{version}/approve', { path })));
       return planVersion(await run(() => client.post('/admin/plans/{code}/versions/{version}/reject', { path, body: { reason: reason ?? '' } })));
+    },
+    async getLedgerJournal(id) {
+      return ledgerRead(async () => ledgerJournal(await client.get('/admin/ledger/journals/{id}', { path: { id } })));
+    },
+    async listLedgerJournals(filter, cursor) {
+      return ledgerRead(async () => {
+        const r = await client.get('/admin/ledger/journals', { query: { [filter.by]: filter.id, ...(cursor ? { cursor } : {}) } });
+        return { items: r.items.map(ledgerJournal), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
+      });
     },
     async listFxRates() {
       // No answer at all is "not available" too, so the page keeps the message about the write before it.
