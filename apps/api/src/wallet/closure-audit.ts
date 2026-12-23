@@ -26,11 +26,12 @@ const inTx = (tx: SqlClient): Database => ({ query: tx.query.bind(tx), transacti
  * Writes the `account.closed` audit row once per member. ONE transaction: the `account_closed_audited` marker first (its primary-key insert
  * waits for a concurrent writer and then conflicts), then the audit entry, which takes the chain lock. Both stand or neither does. Lock order:
  * the marker row, then the audit chain lock; no path takes the chain lock and then this marker. False: already audited, nothing written.
+ * `byWorker` (T-2014): the worker took the closing step of the member's Close; the actor stays the member, who asked for it.
  */
-export async function recordClosedOnce(db: Database, audit: AuditService, a: { partyId: string; refunds: readonly string[]; recovered: boolean }, now: Date): Promise<boolean> {
+export async function recordClosedOnce(db: Database, audit: AuditService, a: { partyId: string; refunds: readonly string[]; recovered: boolean; byWorker?: boolean }, now: Date): Promise<boolean> {
   return db.transaction(async (tx) => {
     if (!(await putMarker(tx, { kind: CLOSED_AUDIT_MARKER, subjectId: a.partyId, value: now.toISOString() }))) return false;
-    await audit.record({ actorId: a.partyId, actorRole: 'member', action: 'account.closed', subject: a.partyId, reason: 'member closed the account (REQ-WAL-005)', payload: { refunds: [...a.refunds], ...(a.recovered ? { recovered: true } : {}) } }, now, inTx(tx));
+    await audit.record({ actorId: a.partyId, actorRole: 'member', action: 'account.closed', subject: a.partyId, reason: a.byWorker ? 'the worker finished the closing that the member asked for (REQ-WAL-005)' : 'member closed the account (REQ-WAL-005)', payload: { refunds: [...a.refunds], ...(a.recovered ? { recovered: true } : {}) } }, now, inTx(tx));
     return true;
   });
 }

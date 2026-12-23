@@ -34,7 +34,8 @@ export function walletHandlers(loads: LoadService, stepUp: StepUpService, flags:
       return ok(await autoReload.set(p.partyId, req.params['id'] ?? '', req.body, req.now));
     }),
     // Closing needs no wallet flag, since a purse may hold money from before a flag was turned off. It sends the balance back,
-    // so it waits for the end of a recovery hold; GET /me/closure still finishes a closure already started.
+    // so it waits for the end of a recovery hold; GET /me/closure still follows a refund that was sent,
+    // and closes only when that refund was made since the latest recovery (T-2014): else the member closes once more.
     getClosure: route(async (req) => ok(await closure.status(requirePrincipal(req).partyId, req.now))),
     closeAccount: route(async (req) => {
       const p = requirePrincipal(req);
