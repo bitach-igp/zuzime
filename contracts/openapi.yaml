@@ -4092,6 +4092,28 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AllowanceSchedule" }
         default: { $ref: "#/components/responses/Problem" }
+  /institutions/{id}/allowance-schedules/{scheduleId}/stop:
+    post:
+      operationId: stopAllowanceSchedule
+      summary: Stop an allowance schedule; it starts no run again
+      description: >-
+        REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a
+        schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments,
+        and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs;
+        its runs and payments stay in the history, and a run that waits for its second approver is refused from then on.
+        While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`.
+        Behind `institutions.money`.
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: scheduleId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: Stopped, now or before
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AllowanceScheduleStopped" }
+        "409": { $ref: "#/components/responses/AllowanceStopRefused" }
+        default: { $ref: "#/components/responses/Problem" }
   /institutions/{id}/allowance-runs:
     get:
       operationId: listAllowanceRuns
@@ -6830,6 +6852,16 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    AllowanceStopRefused:
+      description: IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Problem"
+              - type: object
+                properties:
+                  reason: { type: string, enum: [run_in_progress] }
     StaffInviteRefused:
       description: >-
         IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by
@@ -9323,6 +9355,12 @@ components:
             kind: { type: string, enum: [all, listed], description: "all: every active member of the institution; listed: the members the schedule names" }
             memberCount: { type: integer, minimum: 0, description: Active members a run would pay today }
         nextDate: { type: string, format: date }
+    AllowanceScheduleStopped:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string, enum: [stopped] }
     AllowanceScheduleRequest:
       type: object
       required: [name, amount, cadence, cohort]

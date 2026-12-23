@@ -2780,6 +2780,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/institutions/{id}/allowance-schedules/{scheduleId}/stop": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Stop an allowance schedule; it starts no run again
+         * @description REQ-INS-003 (T-1811). The institution's finance staff only: other staff answer 403; another institution, and a schedule that is not this institution's, 404. No body, no Idempotency-Key and no step-up: it only ends payments, and stopping a stopped schedule answers the same. The schedule leaves the list and the dashboard's upcoming runs; its runs and payments stay in the history, and a run that waits for its second approver is refused from then on. While a run of the schedule is `running` it answers 409 `IDEMPOTENCY_CONFLICT` with `reason: run_in_progress`. Behind `institutions.money`.
+         */
+        readonly post: operations["stopAllowanceSchedule"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/institutions/{id}/cohorts": {
         readonly parameters: {
             readonly query?: never;
@@ -5723,6 +5743,12 @@ export interface components {
             /** @description Staff-entered text */
             readonly name: string;
         };
+        readonly AllowanceScheduleStopped: {
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly status: "stopped";
+        };
         readonly ApplicationAddress: {
             readonly city: string;
             readonly line1: string;
@@ -8260,6 +8286,18 @@ export interface components {
         };
     };
     responses: {
+        /** @description IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying. */
+        readonly AllowanceStopRefused: {
+            headers: {
+                readonly [name: string]: unknown;
+            };
+            content: {
+                readonly "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @enum {string} */
+                    readonly reason?: "run_in_progress";
+                };
+            };
+        };
         /** @description RFC 9457 problem details */
         readonly Problem: {
             headers: {
@@ -12815,6 +12853,31 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AllowanceSchedule"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly stopAllowanceSchedule: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly scheduleId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Stopped, now or before */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AllowanceScheduleStopped"];
+                };
+            };
+            readonly 409: components["responses"]["AllowanceStopRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };
