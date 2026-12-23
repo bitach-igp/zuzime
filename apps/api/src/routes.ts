@@ -60,6 +60,8 @@ export const ROUTES: readonly Route[] = [
   { method: 'DELETE', path: '/me/social-links/{provider}', operationId: 'unlinkMySocialLink' },
   { method: 'GET', path: '/me/passkeys', operationId: 'listMyPasskeys' },
   { method: 'DELETE', path: '/me/passkeys/{credentialId}', operationId: 'removeMyPasskey' },
+  { method: 'GET', path: '/me/devices', operationId: 'listMyDevices' },
+  { method: 'DELETE', path: '/me/devices/{deviceId}', operationId: 'removeMyDevice' },
   { method: 'POST', path: '/me/push-token', operationId: 'registerPushToken' },
   { method: 'DELETE', path: '/me/push-token', operationId: 'removePushToken' },
   { method: 'GET', path: '/me/display-name', operationId: 'getDisplayName' },

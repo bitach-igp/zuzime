@@ -130,6 +130,7 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /me/social-links': { idempotency: false, stepUp: true },
   'delete /me/social-links/{provider}': { idempotency: false, stepUp: true },
   'delete /me/passkeys/{credentialId}': { idempotency: false, stepUp: true },
+  'delete /me/devices/{deviceId}': { idempotency: false, stepUp: true },
   'post /me/closure': { idempotency: true, stepUp: true },
   'post /transfers': { idempotency: true, stepUp: true },
   'post /transfers/{id}/cancel': { idempotency: true, stepUp: false },
