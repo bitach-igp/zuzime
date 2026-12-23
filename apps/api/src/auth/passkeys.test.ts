@@ -657,6 +657,24 @@ describe('PasskeyService writes against the account as it is (T-1889, REQ-AUTH-0
         expect(s.events.items.map((e) => [e.type, e.deviceId])).toEqual([['new_device_sign_in', 'iphone-2']]);
       });
 
+      it('a passkey that is stored for another account by the time of the session answers 401, with no session for either (T-2009)', async () => {
+        const s = await stack();
+        const response = await s.device.authenticate((await s.passkeys.authenticate({ deviceId: 'iphone-2' })).options!);
+        const other = randomUUID();
+        await s.repo.createUser({ partyId: other, phone: `+97250${String(6_000_000 + ++seq)}`, status: 'active', roles: ['member'], createdAt: s.clock.now().toISOString() });
+        const count = s.repo.updatePasskeyCounter.bind(s.repo);
+        s.repo.updatePasskeyCounter = async (...args) => {
+          const ok = await count(...args);
+          const key = (await s.repo.findPasskey(s.device.credentialId))!;
+          await s.repo.removePasskeys(s.partyId);
+          await s.repo.addPasskey({ ...key, partyId: other });
+          return ok;
+        };
+        await expect(s.passkeys.authenticate({ deviceId: 'iphone-2', response })).rejects.toMatchObject(refused);
+        expect(await s.sessions()).toEqual(['iphone-1']);
+        expect(await s.repo.listSessions(other)).toEqual([]);
+      });
+
       it('the first session after a sign-up needs the new passkey still stored (401, no session)', async () => {
         const s = await stack();
         const phone = `+97250${String(8_000_000 + ++seq)}`;
