@@ -180,6 +180,36 @@ describe('institution payouts (T-0527)', () => {
     expect((await call(staff.other, 'GET', `/v1/institutions/${none}/payout-account`)).body).toEqual({ changePending: false });
     expect((await pay(staff.other, '1000', 'po-none-1', none)).body).toMatchObject({ code: 'VALIDATION_FAILED', reason: 'no_verified_account' });
   });
+
+  it('the money leaving between the request and the journal: 201 with the payout failed for INSUFFICIENT_FUNDS, nothing posted or asked of the rail, and the key answers the same again (T-2000)', async () => {
+    const { accounts, ledger, payouts } = app.services;
+    const [own, partner] = [await accounts.institutionAccount(INST, 'ILS'), await accounts.systemAccount('partner_settlement', 'ILS')];
+    const held = await balance();
+    const move = (key: string, minor: bigint) => ledger.post({ idempotencyKey: key, kind: 'adjustment', effectiveAt: NOW, postings: [{ accountId: own, currency: 'ILS', amountMinor: minor }, { accountId: partner, currency: 'ILS', amountMinor: -minor }] });
+    const approved = payouts.approved.bind(payouts);
+    const spy = vi.spyOn(payouts, 'approved').mockImplementationOnce(async (...a) => {
+      const yes = await approved(...a);
+      await move('inst-gone-spend', held - 99_999n);
+      return yes;
+    });
+    const asked = vi.spyOn(sim(), 'createPayout');
+    try {
+      const r = await pay(staff.one, '100000', 'inst-po-gone');
+      expect(r.status).toBe(201);
+      expect(r.body).toMatchObject({ state: 'failed', amount: { minor: '100000' }, reference: 'roof repair' });
+      expect(await balance()).toBe(99_999n);
+      expect(await app.services.transfers.byKey('inst-po-gone')).toMatchObject({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' });
+      await move('inst-gone-back', 99_999n - held);
+      expect((await pay(staff.one, '100000', 'inst-po-gone')).body).toEqual(r.body);
+      expect(asked).not.toHaveBeenCalled();
+      expect((await db.query(`select 1 from ledger.journal where idempotency_key like 'inst-po-gone%'`)).rows).toEqual([]);
+      expect(await balance()).toBe(held);
+      expect((await list(staff.two)).items.find((x) => x.id === (r.body as Item).id)).toMatchObject({ state: 'failed' });
+    } finally {
+      spy.mockRestore();
+      asked.mockRestore();
+    }
+  });
 });
 
 describe('a cooled-off institution payout keeps its requester (T-0628)', () => {
