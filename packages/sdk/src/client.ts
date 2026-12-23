@@ -127,6 +127,8 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /kyc/sessions': { idempotency: true, stepUp: false },
   'post /loads': { idempotency: true, stepUp: true },
   'post /accounts/{id}/auto-reload': { idempotency: true, stepUp: true },
+  'post /me/social-links': { idempotency: false, stepUp: true },
+  'delete /me/social-links/{provider}': { idempotency: false, stepUp: true },
   'post /me/closure': { idempotency: true, stepUp: true },
   'post /transfers': { idempotency: true, stepUp: true },
   'post /transfers/{id}/cancel': { idempotency: true, stepUp: false },

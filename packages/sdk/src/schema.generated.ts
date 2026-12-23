@@ -1773,7 +1773,7 @@ export interface paths {
         };
         /**
          * Apple or Google sends the browser back here; it is redirected on to the app with a one-time code
-         * @description REQ-AUTH-004 (T-1916). Public: the one redirect address registered at both providers, so the caller is a browser and the answer is a redirect, never tokens. Every query parameter is optional on purpose: a missing or malformed one is a refusal like any other. The state is good once. The answer is a 302 to the fixed address `zuz://auth/social`: `?code=` with a one-time code valid 60 seconds, for `exchangeSocialSignIn`; `?error=cancelled` when the person cancelled; `?error=unavailable` for an outage; `?error=refused` for everything else. No address, subject or reason is in it. Not a redirect: 404 FEATURE_OFF while the feature is off or not configured, and 429 RATE_LIMITED past a per-address limit of its own.
+         * @description REQ-AUTH-004 (T-1916). Public: the one redirect address registered at both providers, so the caller is a browser and the answer is a redirect, never tokens. Every query parameter is optional on purpose: a missing or malformed one is a refusal like any other. The state is good once. The answer is a 302 to the fixed address `zuz://auth/social`: `?code=` with a one-time code valid 60 seconds, for `exchangeSocialSignIn` (or `completeMySocialLink`, when the flow began there); `?error=cancelled` when the person cancelled; `?error=unavailable` for an outage; `?error=refused` for everything else. No address, subject or reason is in it. Not a redirect: 404 FEATURE_OFF while the feature is off or not configured, and 429 RATE_LIMITED past a per-address limit of its own.
          */
         readonly get: operations["socialCallback"];
         readonly put?: never;
@@ -3930,6 +3930,86 @@ export interface paths {
          * @description T-1137. Bearer only; moves no money. One operation does both halves in one transaction under the member's lock: the active code is revoked (an insert-only history row; the code stays on record and nothing is updated or deleted) and the member's next code is made. A revoked code attributes nothing new: a sign-up that carries it is ignored exactly like an unknown code, with no hint. Sign-ups already attributed stand, and `signUps`, `verified` and `firstTransfer` keep counting every code the member has had. At most once per 24 hours (counted from the revocation history): sooner answers LIMIT_EXCEEDED (422) and changes nothing. A member with no active code answers IDEMPOTENCY_CONFLICT (409: a state conflict, there is nothing to replace; make one with `createMyReferralCode`). A member who is not active answers FORBIDDEN (403). No Idempotency-Key: a repeat inside the window is refused, never a second rotation, so the client reads `getMyReferral` after a lost answer. Behind growth.referral: off answers FEATURE_OFF (404), after the bearer.
          */
         readonly post: operations["rotateMyReferralCode"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/me/sign-in-methods": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Whether Apple and Google are linked to my account
+         * @description REQ-AUTH-013 (T-1918). Access token only. For each provider whether it is linked, and `canLink`, true while `auth.social.enabled` is on and both providers are configured. Never the subject or an address. While it is off, a member who still has a link reads it with `canLink` false, and one who has none gets 404 FEATURE_OFF.
+         */
+        readonly get: operations["listMySignInMethods"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/me/social-links": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Begin linking Apple or Google to my account in the browser
+         * @description REQ-AUTH-013, REQ-AUTH-006 (T-1918). Access token and a fresh step-up. As `startSocialSignIn`, for a flow bound to this member, session and device: the provider sends the browser to `socialCallback`, and the one-time code it hands the app is for `completeMySocialLink` only. No Idempotency-Key: every call starts a flow of its own. Errors: 404 FEATURE_OFF while the feature is off or not configured; 401 STEP_UP_REQUIRED for a missing or old step-up or one of another session; 403 RECOVERY_HOLD during the hold after a recovery; 409 IDEMPOTENCY_CONFLICT when this provider is already linked; 422 VALIDATION_FAILED for a bad body; 429 RATE_LIMITED, the limit of `startSocialSignIn`; 503 PROVIDER_UNAVAILABLE.
+         */
+        readonly post: operations["startMySocialLink"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/me/social-links/{provider}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        readonly post?: never;
+        /**
+         * Remove Apple or Google from my account
+         * @description REQ-AUTH-013, REQ-AUTH-006 (T-1918). Access token and a fresh step-up. An Apple token is revoked at Apple and the link ends also when that fails. 204 too when the provider is not linked, so a repeat is harmless and no Idempotency-Key is needed. Passkeys and open sessions stay. It works during the recovery hold, and while the feature is off for a member who still has a link; one who has none then gets 404 FEATURE_OFF. Errors: 401 STEP_UP_REQUIRED; 409 IDEMPOTENCY_CONFLICT when the link keeps being replaced meanwhile; 422 VALIDATION_FAILED for an unknown provider; 429 RATE_LIMITED past 5 a minute for a member. Every device of the member is told of the change.
+         */
+        readonly delete: operations["unlinkMySocialLink"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/me/social-links/complete": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Finish linking Apple or Google with the one-time code of the browser
+         * @description REQ-AUTH-013 (T-1918). Access token of the session that started the link; no new step-up. Takes the callback's code and the verifier whose S256 challenge was sent at the start; the code is good once and for 60 seconds, and stays spent whatever follows. Accounts are never merged or matched by address. Every device of the member is told of the change. Errors: 401 UNAUTHENTICATED, one answer for an unknown, spent or expired code, a wrong verifier, another member, session or device, a closed account and a session that ended; 403 RECOVERY_HOLD; 409 IDEMPOTENCY_CONFLICT when the link cannot be made because the member or the provider's account already has one, without saying which; 404 FEATURE_OFF; 422 VALIDATION_FAILED; 429 RATE_LIMITED, as for the start. No Idempotency-Key: the code is single use by design; after a lost answer read `listMySignInMethods`.
+         */
+        readonly post: operations["completeMySocialLink"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -7367,6 +7447,26 @@ export interface components {
             readonly postalCode: string;
             /** @description Required for US */
             readonly region?: string;
+        };
+        readonly SignInMethods: {
+            /** @description Whether a provider can be linked now */
+            readonly canLink: boolean;
+            /** @description Apple, then Google */
+            readonly methods: readonly {
+                readonly linked: boolean;
+                readonly provider: components["schemas"]["SocialProvider"];
+            }[];
+        };
+        readonly SocialLinkCompleteRequest: {
+            /** @description The one-time code from the callback's redirect */
+            readonly code: string;
+            /** @description The random secret whose challenge was sent at the start */
+            readonly verifier: string;
+        };
+        readonly SocialLinkStartRequest: {
+            /** @description base64url (no padding) of the SHA-256 of the app's verifier (S256) */
+            readonly challenge: string;
+            readonly provider: components["schemas"]["SocialProvider"];
         };
         /** @enum {string} */
         readonly SocialProvider: "apple" | "google";
@@ -14157,6 +14257,104 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["MyReferral"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listMySignInMethods: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The sign-in methods */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SignInMethods"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly startMySocialLink: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["SocialLinkStartRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The provider's address and its expiry */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SocialSignInStart"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly unlinkMySocialLink: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly provider: components["schemas"]["SocialProvider"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Not linked any more */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly completeMySocialLink: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["SocialLinkCompleteRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description The sign-in methods after the link */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SignInMethods"];
                 };
             };
             readonly default: components["responses"]["Problem"];
