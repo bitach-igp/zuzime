@@ -2196,6 +2196,9 @@ async function still(state: object, extra: object = {}) {
   return new Proxy(own, { get: (t, k: string) => (k in t ? t[k] : k === 'then' ? undefined : () => undefined) }) as never;
 }
 
+/** T-1959: what the request and split screens also read of the pay model. */
+const asked = async () => ({ asks: (await import('../src/model.ts')).createStore({}), landed: () => false, unanswered: () => false });
+
 const money = (minor: bigint, currency: 'ILS' | 'USD' = 'ILS') => ({ minor, currency });
 const wire = (minor: string, currency = 'ILS') => ({ minor, currency });
 const sheet = (over: object) => ({
@@ -2224,12 +2227,12 @@ describe('a finished flow has one way out: Done and the header back are the same
     }],
     ['request, sent', [HOME, '/pay', '/pay/request'], 'flow-done', HOME, async () => {
       const { RequestView } = await import('./pay/request.tsx');
-      const model = await still({ recipient: 'r', amountText: '50', note: '', busy: false, sent: true });
+      const model = await still({ recipient: 'r', amountText: '50', note: '', busy: false, sent: true }, await asked());
       return () => <RequestView model={model} />;
     }],
     ['split, made', [HOME, '/pay', '/pay/split'], 'flow-done', HOME, async () => {
       const { SplitView } = await import('./pay/split.tsx');
-      const model = await still({ currency: 'ILS', busy: false, split: { totalText: '', participants: [], created: [] } });
+      const model = await still({ currency: 'ILS', busy: false, split: { totalText: '', participants: [], created: [] } }, await asked());
       return () => <SplitView model={model} />;
     }],
     ['add money, receipt', [HOME, '/fund/add-money'], 'flow-done', HOME, async () => {
