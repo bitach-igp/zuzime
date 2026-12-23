@@ -47,6 +47,16 @@ export interface SettingsModel {
   closeHref: string;
 }
 
+/** How long the Assistants row waits for the capabilities before it takes the flag as unknown, as sign-in waits for its flag. */
+export const FLAG_WAIT_MS = 3000;
+
+/** `read`, which never rejects, or undefined once `FLAG_WAIT_MS` has passed without it. */
+const soon = <T,>(read: Promise<T>): Promise<T | undefined> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), FLAG_WAIT_MS);
+    void read.then(resolve).finally(() => clearTimeout(timer));
+  });
+
 const UNREAD: SettingsState = { nameRead: false, profile: false, qualification: false, referral: false, signInMethods: false, fundingLinks: false, funder: false, assistantsAvailable: false };
 
 export function createSettingsModel(deps: SettingsDeps): SettingsModel {
@@ -80,11 +90,12 @@ export function createSettingsModel(deps: SettingsDeps): SettingsModel {
       );
       read(
         () => features,
-        (f) => ({ fundingLinks: f?.[FUNDER_LINK_FLAG] === true, funder: f?.['billing.stripe'] === true }),
+        (f) => ({ fundingLinks: f?.[FUNDER_LINK_FLAG] === true, funder: f?.['billing.stripe'] === true, ...(f?.['mcp.enabled'] === true ? { assistantsAvailable: true } : {}) }),
       );
+      // The grants are asked unless the flag reads on in time, so capabilities that never answer do not hide a grant.
       read(
-        async () => (await features)?.['mcp.enabled'] === true || ((await deps.grants?.listAgentGrants())?.items.length ?? 0) > 0,
-        (on) => ({ assistantsAvailable: on }),
+        async () => (await soon(features))?.['mcp.enabled'] !== true && ((await deps.grants?.listAgentGrants())?.items.length ?? 0) > 0,
+        (held) => (held ? { assistantsAvailable: true } : {}),
       );
     },
   };
