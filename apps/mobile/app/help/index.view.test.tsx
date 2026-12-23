@@ -130,3 +130,29 @@ describe('Emergency without a number (T-1267)', () => {
     expect(screen.queryByTestId('emergency-call')).toBeNull();
   });
 });
+
+describe('Help rows in the app\'s look (T-1951)', () => {
+  const icons = (el: Element) => Array.from(el.querySelectorAll('img')).map((i) => /([a-z0-9-]+)\.png$/.exec(i.getAttribute('src') ?? '')?.[1]);
+
+  it('each way to reach us has its icon on a tile', () => {
+    mount(all);
+    for (const [id, icon] of [['help-call', 'smartphone'], ['help-whatsapp', 'users'], ['help-email', 'file-text'], ['help-faq', 'tab-help']] as const) expect(icons(screen.getByTestId(id))[0], id).toBe(icon);
+  });
+
+  it('and so has Write to us', async () => {
+    const base = createRootDeps({ apiUrl: 'http://localhost:3000', appEnv: 'development' });
+    const api = { ...base.api, help: { list: async () => ({ items: [] }) }, club: { getCapabilities: async () => ({ features: { 'concierge.partner': true }, entitlements: {} }) } } as unknown as typeof base.api;
+    render(
+      <RootLayoutView deps={{ ...base, api }} router={memoryRouter('/help')} segments={['help']} ready={false}>
+        <HelpHubScreen />
+      </RootLayoutView>,
+    );
+    await waitFor(() => expect(icons(screen.getByTestId('help-write'))[0]).toBe('heart-handshake'));
+  });
+
+  it('keeps one Emergency button, under the rows', () => {
+    mount(all);
+    const ids = Array.from(document.querySelectorAll('[data-testid^="help-"]')).map((e) => e.getAttribute('data-testid'));
+    expect(ids).toEqual(['help-call', 'help-whatsapp', 'help-email', 'help-faq', 'help-emergency']);
+  });
+});

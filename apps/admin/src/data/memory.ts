@@ -4,7 +4,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -675,6 +675,7 @@ export function memoryAdminData(): AdminData {
 
     ...memoryTeam(log),
     ...memoryLegal(log),
+    ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId),
 
     async staffAudit(staffId, by) {
       requireAuditReader(by);
@@ -1012,6 +1013,45 @@ function memoryFx(log: (actor: AdminActor, action: string, subject: string, now:
       r.status = 'rejected';
       log(by, 'fx_rate.reject', r.pair, now, reason);
       return structuredClone(r);
+    },
+  };
+}
+
+// The ledger explorer (T-1809): a gift between two members with its reversal, and enough loads for a second page. Newest first.
+function memoryLedger(noa: string, dana: string): Pick<AdminData, 'getLedgerJournal' | 'listLedgerJournals'> {
+  const PAGE = 50;
+  const uuid = (tail: string) => `01932e5a-0000-7000-8000-${tail.padStart(12, '0')}`;
+  const leg = (account: string, accountType: string, ownerPartyId: string, minor: bigint): LedgerPosting => ({ accountId: uuid(account), accountType, ownerPartyId, amount: money(minor, 'ILS') });
+  const between = (minor: bigint) => [leg('e1001', 'wallet', dana, minor), leg('e1002', 'wallet', noa, -minor)];
+  const gift = uuid('e0001');
+  const reversal = uuid('e0002');
+  const journals: LedgerJournal[] = [
+    { id: reversal, kind: 'reversal', effectiveAt: '2026-11-02T10:00:00Z', createdAt: '2026-11-02T10:00:00Z', transferId: uuid('e2001'), reversesId: gift, postings: between(-5_000n) },
+    { id: gift, kind: 'p2p', effectiveAt: '2026-11-01T09:00:00Z', createdAt: '2026-11-01T09:00:00Z', transferId: uuid('e2001'), reversedById: reversal, postings: between(5_000n) },
+    ...Array.from({ length: 52 }, (_, i): LedgerJournal => {
+      const at = new Date(Date.parse(T0) - i * 3_600_000).toISOString();
+      const minor = 1_000n + BigInt(i);
+      return { id: uuid(`e3${String(i).padStart(3, '0')}`), kind: 'load', effectiveAt: at, createdAt: at, transferId: uuid(`e4${String(i).padStart(3, '0')}`), postings: [leg('e1003', 'partner_settlement', '00000000-0000-7000-8000-000000000000', minor), leg('e1002', 'wallet', noa, -minor)] };
+    }),
+  ];
+  const requireFinance = (by: AdminActor) => {
+    if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only Zuz finance reads the ledger');
+  };
+  return {
+    async getLedgerJournal(id, by) {
+      requireFinance(by);
+      const j = journals.find((x) => x.id === id.toLowerCase());
+      if (!j) throw new AdminDataError('NOT_FOUND', 'Journal not found');
+      return structuredClone(j);
+    },
+    async listLedgerJournals(filter, cursor, by) {
+      requireFinance(by);
+      const id = filter.id.toLowerCase();
+      const found = journals.filter((j) => (filter.by === 'transferId' ? j.transferId === id : j.postings.some((p) => (filter.by === 'partyId' ? p.ownerPartyId : p.accountId) === id)));
+      const cursorAt = (n: number) => `${filter.by}.${id}.${n}`;
+      const from = cursor ? Number(cursor.split('.')[2]) : 0;
+      if (cursor && !(Number.isInteger(from) && cursor === cursorAt(from))) throw new AdminDataError('INVALID', 'The cursor is not one of this list');
+      return { items: structuredClone(found.slice(from, from + PAGE)), ...(found.length > from + PAGE ? { nextCursor: cursorAt(from + PAGE) } : {}) };
     },
   };
 }
