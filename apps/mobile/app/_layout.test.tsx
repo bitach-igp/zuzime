@@ -2,7 +2,7 @@
 // T-0033: the root layout routes on the session, and the authenticator is chosen by the build alone: a
 // development build signs as a picked demo persona, every other build uses the platform's WebAuthn even
 // when the API sends the simulator's options. The config refuses plain http anywhere but localhost.
-import { useEffect, type ComponentType } from 'react';
+import { useEffect, type ComponentType, type ReactNode } from 'react';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1868,6 +1868,229 @@ describe('a request link opens the app (T-1136)', () => {
     render(none.view(HOME));
     await flush();
     expect(none.claimed).toEqual([]);
+  });
+});
+
+// The app itself: the screens reach the action through the layout, and the phone's own session, push and refresh are behind it.
+describe('sign out clears the phone and ends the server session (T-1743, REQ-AUTH-007)', () => {
+  const START = Date.parse('2026-12-08T09:00:00.000Z');
+  const PARTY = 'party-ana';
+  const pair = (n: number, expiresInMs = 600_000) => ({ accessToken: `h.${btoa(JSON.stringify({ sub: PARTY, n }))}.s`, refreshToken: `REFRESH-SECRET-${n}`, accessExpiresAt: new Date(START + expiresInMs).toISOString() });
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': status >= 400 ? 'application/problem+json' : 'application/json' } });
+  const settle = () => act(async () => void (await new Promise((resolve) => setTimeout(resolve, 0))));
+
+  /** A phone holding `stored`, the calls it makes, and how sign-out and refresh are answered. */
+  function phone(stored: object = pair(1)) {
+    const items = new Map<string, string>([['zuz.installId', 'install-7'], ['zuz.session', JSON.stringify(stored)]]);
+    const secureStore: SecureKeyStore = { WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v), deleteItemAsync: async (k) => void items.delete(k) };
+    const seen: { call: string; authorization: string | null }[] = [];
+    const answers = { signOut: async () => new Response(null, { status: 204 }), refresh: async () => json(pair(2)) };
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const path = new URL(url).pathname.replace(/^\/v1/, '');
+      if (/^\/auth\/|push-token$/.test(path)) seen.push({ call: `${init?.method} ${path}`, authorization: new Headers(init?.headers).get('authorization') });
+      if (path === '/auth/sign-out') return answers.signOut();
+      if (path === '/auth/token/refresh') return answers.refresh();
+      return path === '/me/push-token' ? new Response(null, { status: 204 }) : json({ type: 'about:blank', title: 'x', status: 503, code: 'PROVIDER_UNAVAILABLE' }, 503);
+    }) as typeof globalThis.fetch;
+    const native = { secureStore, passkey: fakePasskey().passkey, device: nativeDevice, push: fakePush().push } satisfies NativeBindings;
+    return { items, seen, answers, platform: { native, fetch, now: () => new Date(START) } };
+  }
+  const api = { apiUrl: 'http://localhost:3000/v1', appEnv: 'preview' as const };
+
+  it('one call with the refresh token held before, after the push registration and with no separate removal; the consent gate is released and the layout is told', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const p = phone();
+    const deps = createRootDeps(api, p.platform);
+    await deps.restore;
+    await settle();
+    deps.consent.set({ pending: true });
+    const told = vi.fn(() => expect(deps.session.current()).toBeUndefined());
+    deps.watchSignOut?.(told);
+    deps.signOut();
+    expect(told).toHaveBeenCalledTimes(1);
+    expect(deps.session.accessToken()).toBeUndefined();
+    expect(deps.consent.get().pending).toBe(false);
+    await settle();
+    expect(p.seen).toEqual([
+      { call: 'POST /me/push-token', authorization: `Bearer ${pair(1).accessToken}` },
+      { call: 'POST /auth/sign-out', authorization: 'Bearer REFRESH-SECRET-1' },
+    ]);
+  });
+
+  it('on the web, with no secure store and no push, it ends the server session too', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const p = phone();
+    const deps = createRootDeps(api, { fetch: p.platform.fetch });
+    deps.session.signIn(pair(1));
+    deps.signOut();
+    expect(deps.session.accessToken()).toBeUndefined();
+    await settle();
+    expect(p.seen).toEqual([{ call: 'POST /auth/sign-out', authorization: 'Bearer REFRESH-SECRET-1' }]);
+  });
+
+  it('offline, a restart does not restore the session', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const p = phone();
+    p.answers.signOut = () => Promise.reject(new TypeError('Network request failed'));
+    const deps = createRootDeps(api, p.platform);
+    await deps.restore;
+    deps.signOut();
+    await settle();
+    expect([...p.items.keys()]).toEqual(['zuz.installId']);
+    const again = createRootDeps(api, p.platform);
+    await again.restore;
+    expect(again.session.current()).toBeUndefined();
+    expect(again.session.stored()).toBeUndefined();
+  });
+
+  it('a refresh answer that arrives late does not sign the member back in', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const p = phone(pair(1, 90_000));
+    let clock = START;
+    let answer!: (r: Response) => void;
+    p.answers.refresh = () => new Promise<Response>((resolve) => void (answer = resolve));
+    const deps = createRootDeps(api, { ...p.platform, now: () => new Date(clock) });
+    await deps.restore;
+    await settle();
+    clock += 60_000; // inside the skew of expiry: the next call refreshes first
+    void deps.api.preferences.get().catch(() => undefined);
+    await vi.waitFor(() => expect(p.seen.at(-1)!.call).toBe('POST /auth/token/refresh'));
+    deps.signOut();
+    await settle();
+    answer(json(pair(2)));
+    await settle();
+    expect(deps.session.current()).toBeUndefined();
+    expect(p.items.has('zuz.session')).toBe(false);
+    expect(p.seen.at(-1)).toEqual({ call: 'POST /auth/sign-out', authorization: 'Bearer REFRESH-SECRET-1' });
+  });
+
+  describe('the member signs in again while the call is out', () => {
+    async function back(platform: (p: ReturnType<typeof phone>) => object, refresh?: () => Promise<Response>) {
+      const { createRootDeps } = await layoutFor('preview');
+      const p = phone();
+      let answer!: (r: Response) => void;
+      p.answers.signOut = () => new Promise<Response>((resolve) => void (answer = resolve));
+      if (refresh) p.answers.refresh = refresh;
+      const deps = createRootDeps(api, platform(p));
+      await deps.restore;
+      if (!deps.session.current()) deps.session.signIn(pair(1));
+      await settle();
+      deps.signOut();
+      await settle();
+      deps.session.signIn(pair(5));
+      await settle();
+      const told = vi.fn();
+      deps.watchSignOut?.(told);
+      answer(new Response(null, { status: 204 }));
+      await settle();
+      return { p, deps, told, refreshes: p.seen.filter((c) => c.call === 'POST /auth/token/refresh').map((c) => c.authorization) };
+    }
+
+    it('a session the server ended leads to sign-in at once', async () => {
+      const r = await back((p) => p.platform, async () => json({ type: 'about:blank', title: 'x', status: 401, code: 'UNAUTHENTICATED' }, 401));
+      expect(r.refreshes).toEqual(['Bearer REFRESH-SECRET-5']);
+      expect(r.deps.session.current()).toBeUndefined();
+      expect(r.told).toHaveBeenCalledTimes(1);
+      expect(r.p.items.has('zuz.session')).toBe(false);
+    });
+
+    it('one that still lives keeps the member in', async () => {
+      const r = await back((p) => p.platform);
+      expect(r.refreshes).toEqual(['Bearer REFRESH-SECRET-5']);
+      expect(r.deps.session.current()).toMatchObject({ refreshToken: 'REFRESH-SECRET-2' });
+      expect(r.told).not.toHaveBeenCalled();
+    });
+
+    it('the web has no refresh, so nothing is asked', async () => {
+      const r = await back((p) => ({ fetch: p.platform.fetch }));
+      expect(r.refreshes).toEqual([]);
+      expect(r.deps.session.current()).toEqual(pair(5));
+    });
+  });
+
+  describe('through the layout', () => {
+    afterEach(() => {
+      nav.native = undefined;
+      nav.router = {};
+      nav.useApi = undefined;
+    });
+
+    it('the action re-renders the layout, the guard sends the member to sign-in and what the session held is dropped', async () => {
+      const { default: RootLayout } = await layoutFor('preview');
+      const { useSignOut } = await import('../src/sign-out.ts');
+      const { unansweredAsks } = await import('../src/unanswered-asks.ts');
+      const p = phone({ ...pair(1), accessExpiresAt: new Date(Date.now() + 600_000).toISOString() });
+      nav.native = p.platform.native;
+      const replace = vi.fn();
+      nav.router = { replace, push: vi.fn(), back: vi.fn() };
+      let signOut!: () => void;
+      nav.useApi = () => void (signOut = useSignOut());
+      vi.stubEnv('EXPO_PUBLIC_API_URL', 'https://api.staging.zuzime.com/v1');
+      vi.stubEnv('EXPO_PUBLIC_SUPPORT_EMAIL', 'support@zuzime.com');
+      vi.stubGlobal('fetch', p.platform.fetch);
+      const cleared = vi.spyOn(unansweredAsks, 'clear');
+      render(<RootLayout />);
+      await settle();
+      expect(replace).toHaveBeenLastCalledWith('/(tabs)/home');
+      expect(cleared).not.toHaveBeenCalled();
+      act(() => signOut());
+      expect(replace).toHaveBeenLastCalledWith('/(auth)/sign-in');
+      expect(cleared).toHaveBeenCalledTimes(1);
+      await settle();
+      expect(p.seen.at(-1)).toEqual({ call: 'POST /auth/sign-out', authorization: 'Bearer REFRESH-SECRET-1' });
+    });
+
+    it('from Settings: the phone is cleared, the server is told once and only sign-in is left', async () => {
+      const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+      const { default: SettingsScreen } = await import('./settings/index.tsx');
+      const p = phone();
+      const deps = withStoredAppearance(createRootDeps(api, p.platform));
+      await deps.restore;
+      await settle();
+      const router = memoryRouter('/(tabs)/home');
+      router.push('/settings');
+      const at = (segments: string[], children?: ReactNode) => (
+        <RootLayoutView deps={deps} router={router} segments={segments}>
+          {children}
+        </RootLayoutView>
+      );
+      const { rerender } = render(at(['settings'], <SettingsScreen />));
+      await settle();
+      fireEvent.click(screen.getByTestId('home-sign-out'));
+      expect(deps.session.current()).toBeDefined();
+      fireEvent.click(screen.getByTestId('home-sign-out-confirm'));
+      expect(deps.session.current()).toBeUndefined();
+      rerender(at(['(auth)', 'sign-in']));
+      await settle();
+      expect(p.items.has('zuz.session')).toBe(false);
+      expect(router.history).toEqual(['/(auth)/sign-in']);
+      expect(p.seen.map((c) => c.call)).toEqual(['POST /me/push-token', 'POST /auth/sign-out']);
+      expect(p.seen.at(-1)!.authorization).toBe('Bearer REFRESH-SECRET-1');
+    });
+
+    it('the consent screen\'s button takes the same path', async () => {
+      const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+      const { default: ConsentScreen } = await import('./(auth)/consent.tsx');
+      const p = phone();
+      const deps = withStoredAppearance(createRootDeps(api, p.platform));
+      await deps.restore;
+      await settle();
+      deps.consent.set({ pending: true });
+      const router = memoryRouter('/(auth)/consent');
+      render(
+        <RootLayoutView deps={deps} router={router} segments={['(auth)', 'consent']}>
+          <ConsentScreen />
+        </RootLayoutView>,
+      );
+      await settle();
+      fireEvent.click(screen.getByTestId('consent-sign-out'));
+      expect(deps.session.current()).toBeUndefined();
+      expect(deps.consent.get().pending).toBe(false);
+      expect(router.current()).toBe('/(auth)/sign-in');
+      await settle();
+      expect(p.seen.map((c) => c.call)).toEqual(['POST /me/push-token', 'POST /auth/sign-out']);
+      expect(p.seen.at(-1)!.authorization).toBe('Bearer REFRESH-SECRET-1');
+    });
   });
 });
 
