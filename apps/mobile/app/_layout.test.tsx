@@ -2,7 +2,7 @@
 // T-0033: the root layout routes on the session, and the authenticator is chosen by the build alone: a
 // development build signs as a picked demo persona, every other build uses the platform's WebAuthn even
 // when the API sends the simulator's options. The config refuses plain http anywhere but localhost.
-import { useEffect, type ComponentType } from 'react';
+import { useEffect, type ComponentType, type ReactNode } from 'react';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2048,6 +2048,34 @@ describe('sign out clears the phone and ends the server session (T-1743, REQ-AUT
       expect(cleared).toHaveBeenCalledTimes(1);
       await settle();
       expect(p.seen.at(-1)).toEqual({ call: 'POST /auth/sign-out', authorization: 'Bearer REFRESH-SECRET-1' });
+    });
+
+    it('from Settings: the phone is cleared, the server is told once and only sign-in is left', async () => {
+      const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+      const { default: SettingsScreen } = await import('./settings/index.tsx');
+      const p = phone();
+      const deps = withStoredAppearance(createRootDeps(api, p.platform));
+      await deps.restore;
+      await settle();
+      const router = memoryRouter('/(tabs)/home');
+      router.push('/settings');
+      const at = (segments: string[], children?: ReactNode) => (
+        <RootLayoutView deps={deps} router={router} segments={segments}>
+          {children}
+        </RootLayoutView>
+      );
+      const { rerender } = render(at(['settings'], <SettingsScreen />));
+      await settle();
+      fireEvent.click(screen.getByTestId('home-sign-out'));
+      expect(deps.session.current()).toBeDefined();
+      fireEvent.click(screen.getByTestId('home-sign-out-confirm'));
+      expect(deps.session.current()).toBeUndefined();
+      rerender(at(['(auth)', 'sign-in']));
+      await settle();
+      expect(p.items.has('zuz.session')).toBe(false);
+      expect(router.history).toEqual(['/(auth)/sign-in']);
+      expect(p.seen.map((c) => c.call)).toEqual(['POST /me/push-token', 'POST /auth/sign-out']);
+      expect(p.seen.at(-1)!.authorization).toBe('Bearer REFRESH-SECRET-1');
     });
 
     it('the consent screen\'s button takes the same path', async () => {

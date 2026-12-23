@@ -1038,32 +1038,3 @@ describe('the Notifications row (T-1844)', () => {
     expect(router.current()).toBe('/settings/notifications');
   });
 });
-
-describe('the Sign out row (T-1743, REQ-AUTH-007)', () => {
-  function home() {
-    const router = memoryRouter('/(tabs)/home');
-    const did: string[] = [];
-    const model = createHomeModel({ ...fakes(), router, now: () => NOW, signOut: () => void did.push(`signed out on ${router.current()}`) });
-    return { router, did, model };
-  }
-
-  it('the first tap only asks; cancel takes the question away and keeps the session', () => {
-    const { router, did, model } = home();
-    expect(model.store.get().askingSignOut).toBe(false);
-    model.askSignOut();
-    expect(model.store.get().askingSignOut).toBe(true);
-    model.cancelSignOut();
-    expect(model.store.get().askingSignOut).toBe(false);
-    model.confirmSignOut();
-    expect([did, router.current()]).toEqual([[], '/(tabs)/home']);
-  });
-
-  it('confirm signs out, then replaces the route with sign-in; a second confirm does nothing', () => {
-    const { router, did, model } = home();
-    model.askSignOut();
-    model.confirmSignOut();
-    model.confirmSignOut();
-    expect(did).toEqual(['signed out on /(tabs)/home']);
-    expect(router.history).toEqual(['/(auth)/sign-in']);
-  });
-});

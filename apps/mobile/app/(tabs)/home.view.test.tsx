@@ -403,9 +403,19 @@ describe('Home sign-out row (T-1743, REQ-AUTH-007)', () => {
       const { router, session } = await home(locale);
       press('home-sign-out');
       expect(screen.getByTestId('home-sign-out-confirm').textContent).toContain(COPY[locale]['signOut.entry']);
+      router.push('/(tabs)/home');
       press('home-sign-out-confirm');
       expect(session.current()).toBeUndefined();
-      expect(router.current()).toBe('/(auth)/sign-in');
+      expect(router.history).toEqual(['/(auth)/sign-in']);
+    });
+
+    it(`${locale}: a question asked while Home loads stays open when the answer comes`, async () => {
+      let answer!: (v: unknown) => void;
+      await home(locale, () => new Promise((resolve) => void (answer = resolve)));
+      press('home-sign-out');
+      await act(async () => answer({ items: [acc] }));
+      expect(screen.getByTestId('home-settings')).toBeTruthy();
+      expect(screen.getByTestId('home-sign-out-ask')).toBeTruthy();
     });
 
     for (const [name, accounts, shown] of [

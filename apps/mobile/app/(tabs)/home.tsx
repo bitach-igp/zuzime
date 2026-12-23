@@ -8,12 +8,12 @@ import { useApi } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
 import { Pressable, StyleSheet, View } from 'react-native';
 import { Banner, BalanceHero, Button, Card, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { useSignOutRow } from '../../src/components/SignOutRow.tsx';
 import { useTheme } from '../../src/theme.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useSeenStore } from '../../src/seen-store.ts';
 import { useSession } from '../../src/session.ts';
-import { useSignOut } from '../../src/sign-out.ts';
 import { createIntentGate, createProfileGate } from '../intent.model.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { useRouter } from '../../src/navigation.ts';
@@ -30,8 +30,7 @@ export function useHomeModel(): HomeModel {
   const session = useSession();
   const account = partyIdOf(session.accessToken());
   const seen = useSeenStore();
-  const signOut = useSignOut();
-  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, qualification: api.qualification, signInMethods: api.signInMethods, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale, signOut }), [api, router, now, locale, account, seen, signOut]);
+  return useMemo(() => createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, referral: api.referral, qualification: api.qualification, signInMethods: api.signInMethods, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, account, seen]);
 }
 
 export default function HomeScreen() {
@@ -43,13 +42,14 @@ export function HomeView({ model }: { model: HomeModel }) {
   const locale = useLocale();
   const router = useRouter();
   useEffect(() => void model.load(), [model]);
+  const signOutRow = useSignOutRow(model);
   if (s.mode === 'loading') {
     return (
       <Screen title={t('home.title', locale)} testID="screen-home">
         <Skeleton />
         {/* A load may never answer, and signing out must not wait for it (T-1743). */}
         <Card>
-          <SignOutRow model={model} />
+          {signOutRow}
         </Card>
       </Screen>
     );
@@ -59,7 +59,7 @@ export function HomeView({ model }: { model: HomeModel }) {
       <Screen title={t('home.title', locale)} testID="screen-home-error" footer={<Button label={t('common.retry', locale)} onPress={() => void model.load()} testID="home-retry" />}>
         <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} />
         <Card>
-          <SignOutRow model={model} />
+          {signOutRow}
         </Card>
       </Screen>
     );
@@ -145,7 +145,7 @@ export function HomeView({ model }: { model: HomeModel }) {
         {s.fundingLinksAvailable ? <ListRow title={t('fundingLinks.title', locale)} onPress={model.goFundingLinks} testID="home-funding-links" /> : null}
         {s.referralAvailable ? <ListRow title={t('referral.entry', locale)} subtitle={t('referral.entry.hint', locale)} onPress={model.goReferral} testID="home-referral" /> : null}
         <ListRow title={t('legal.entry', locale)} subtitle={t('legal.entry.hint', locale)} onPress={() => router.push(LEGAL_SETTINGS_HREF)} testID="home-legal" />
-        <SignOutRow model={model} />
+        {signOutRow}
         <ListRow title={t('close.entry', locale)} subtitle={t('close.entry.hint', locale)} onPress={model.goClose} last testID="home-close" />
       </Card>
       {/* Funder mode (decision 1): any signed-in adult may pay for someone's membership (T-0308). */}
@@ -184,20 +184,6 @@ export function HomeView({ model }: { model: HomeModel }) {
         </Card>
       ) : null}
     </Screen>
-  );
-}
-
-/** Sign out (T-1743): the tap asks once in place. The question is a polite live region, as the app's other messages are. */
-function SignOutRow({ model }: { model: HomeModel }) {
-  const { askingSignOut } = useStore(model.store);
-  const locale = useLocale();
-  if (!askingSignOut) return <ListRow title={t('signOut.entry', locale)} onPress={model.askSignOut} testID="home-sign-out" />;
-  return (
-    <Card testID="home-sign-out-ask">
-      <Txt accessibilityLiveRegion="polite">{t('signOut.ask', locale)}</Txt>
-      <Button label={t('signOut.entry', locale)} onPress={model.confirmSignOut} testID="home-sign-out-confirm" />
-      <Button label={t('common.cancel', locale)} variant="secondary" onPress={model.cancelSignOut} testID="home-sign-out-cancel" />
-    </Card>
   );
 }
 

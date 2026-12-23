@@ -89,8 +89,6 @@ export interface HomeState {
   fundingLinksAvailable: boolean;
   /** The 'Sign-in methods' row (T-1920) shows only while its read answers: while the feature is on, or for a member who still has a link. */
   signInMethodsAvailable: boolean;
-  /** T-1743: the Sign out row was tapped and asks once in place. */
-  askingSignOut: boolean;
 }
 
 export interface HomeDeps {
@@ -123,8 +121,6 @@ export interface HomeDeps {
   nameHref?: string;
   /** T-1260: where Close account goes; the close screen by default. */
   closeHref?: string;
-  /** T-1743: the member's own sign-out (`useSignOut`). */
-  signOut?: () => void;
   profileHref?: string;
   qualificationHref?: string;
   referralHref?: string;
@@ -352,10 +348,6 @@ export interface HomeModel {
   goName(): void;
   /** T-1260: Close account, the last row of the settings card; never gated. */
   goClose(): void;
-  /** T-1743: the row above Close account asks first; only a confirmed question signs out. */
-  askSignOut(): void;
-  cancelSignOut(): void;
-  confirmSignOut(): void;
   goCard(): void;
   goWallet(accountId: string): void;
   goProposals(): void;
@@ -363,7 +355,7 @@ export interface HomeModel {
 
 export function createHomeModel(deps: HomeDeps): HomeModel {
   const locale = deps.locale ?? 'en';
-  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false, fundingLinksAvailable: false, signInMethodsAvailable: false, askingSignOut: false });
+  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false, fundingLinksAvailable: false, signInMethodsAvailable: false });
   let loads = 0;
   const page = async (accountId: string, cursor?: string): Promise<void> => {
     try {
@@ -547,18 +539,6 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
     },
     goClose() {
       deps.router.push(deps.closeHref ?? '/settings/close');
-    },
-    askSignOut() {
-      store.patch({ askingSignOut: true });
-    },
-    cancelSignOut() {
-      store.patch({ askingSignOut: false });
-    },
-    confirmSignOut() {
-      if (!store.get().askingSignOut) return;
-      store.patch({ askingSignOut: false });
-      deps.signOut?.();
-      deps.router.replace('/(auth)/sign-in');
     },
     goProfile() {
       deps.router.push(deps.profileHref ?? PROFILE_SETTINGS_HREF);
