@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { applyLayoutDirection, LocaleProvider, onward, type LayoutDirection, type Locale } from '../i18n.ts';
 import { money } from '@zuz/domain';
+import { mobileLight } from '@zuz/tokens';
 import { Badge } from './Badge.tsx';
 import { BalanceHero } from './BalanceHero.tsx';
 import { ListRow } from './ListRow.tsx';
@@ -115,10 +116,10 @@ describe('redesign primitives mirror, keep money exact and are reachable (T-0671
   afterEach(cleanup);
   const big = money(123_456_789_012_345_678n, 'ILS');
   const tabs = [
-    { key: 'home', label: 'Home', glyph: '⌂' },
-    { key: 'card', label: 'Card', glyph: '▭' },
-    { key: 'help', label: 'Help', glyph: '?' },
-  ];
+    { key: 'home', label: 'Home', icon: 'tab-home' },
+    { key: 'card', label: 'Card', icon: 'tab-card' },
+    { key: 'help', label: 'Help', icon: 'tab-help' },
+  ] as const;
 
   it('BalanceHero shows a bigint amount in both currencies without losing a digit, in English and Hebrew', () => {
     const { unmount } = wrap('en', <BalanceHero label="Balance" ils={big} usd={money(9_007_199_254_740_993n, 'USD')} testID="hero" />);
@@ -149,11 +150,32 @@ describe('redesign primitives mirror, keep money exact and are reachable (T-0671
 
   it('TabBar keeps the tabs in reading order and sets the row direction per locale (native mirroring is I18nManager, checked on device)', () => {
     const { unmount } = wrap('he', <TabBar items={tabs.map((t) => ({ ...t, label: `ת-${t.key}` }))} active="home" onSelect={() => undefined} testID="tabs-he" />);
-    expect(screen.getAllByRole('tab').map((e) => e.textContent)).toEqual(['⌂ת-home', '▭ת-card', '?ת-help']);
+    expect(screen.getAllByRole('tab').map((e) => e.textContent)).toEqual(['ת-home', 'ת-card', 'ת-help']);
     expect(getComputedStyle(screen.getByTestId('tabs-he')).direction).toBe('rtl');
     unmount();
     wrap('en', <TabBar items={tabs} active="home" onSelect={() => undefined} testID="tabs-en" />);
     expect(getComputedStyle(screen.getByTestId('tabs-en')).direction).toBe('ltr');
+  });
+
+  it('TabBar puts a decorative 24 point icon over each label; the active tab has the heavier file, weight 700 and the action colour (T-1939)', () => {
+    wrap('en', <TabBar items={tabs} active="card" onSelect={() => undefined} testID="tabs" />);
+    const items = screen.getAllByRole('tab');
+    const th = mobileLight;
+    const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+    expect(items.map((e) => e.querySelector('img')!.getAttribute('src')!.split('/').pop())).toEqual(['tab-home.png', 'tab-card-active.png', 'tab-help.png']);
+    expect(items.map((e) => e.querySelector('feFlood')!.getAttribute('flood-color'))).toEqual([th.color.text.secondary, th.color.action.primary, th.color.text.secondary]);
+    for (const [i, e] of items.entries()) {
+      const icon = e.querySelector('[aria-hidden="true"]') as HTMLElement;
+      expect(getComputedStyle(icon).width).toBe(`${th.icon.size.lg}px`);
+      const label = screen.getByText(tabs[i]!.label);
+      expect(icon.compareDocumentPosition(label) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      const style = getComputedStyle(label);
+      expect([style.fontSize, style.lineHeight, style.fontWeight, style.color]).toEqual(['12px', '16px', i === 1 ? '700' : '500', rgb(i === 1 ? th.color.action.primary : th.color.text.secondary)]);
+      expect(style.textTransform).not.toBe('uppercase');
+      expect(getComputedStyle(e).paddingTop).toBe('10px');
+    }
+    const bar = getComputedStyle(screen.getByTestId('tabs'));
+    expect([bar.backgroundColor, bar.borderTopWidth, bar.borderTopColor]).toEqual([rgb(th.color.bg.surface), '1px', rgb(th.color.border.default)]);
   });
 
   it('Badge has a brand tone', () => {
