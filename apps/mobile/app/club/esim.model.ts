@@ -7,7 +7,7 @@ import { supportsOneTapInstall, type Device } from '../../src/device.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
 import { createStore, type Store } from '../../src/model.ts';
-import { href, type Router } from '../../src/navigation.ts';
+import { finish, href, type Router } from '../../src/navigation.ts';
 
 export interface PlanRow {
   sku: string;
@@ -204,7 +204,10 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
 
     installed() {
       const iccid = store.get().order?.iccid;
-      deps.router.replace(iccid ? href('/club/esim/usage', { iccid }) : '/club');
+      // Where the member lands: the usage screen, or the club. Nothing of the purchase stays behind it (T-1958).
+      const to = iccid ? href('/club/esim/usage', { iccid }) : '/club';
+      finish(deps.router, '/club');
+      if (to !== '/club') deps.router.push(to);
     },
 
     async loadUsage(iccid) {

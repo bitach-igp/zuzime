@@ -8,6 +8,7 @@ import { onAppActive } from '../../src/app-active.ts';
 import { pendingLoad } from '../../src/pending-load.ts';
 import { useSession } from '../../src/session.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { useNow } from '../../src/clock.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Toggle, Txt } from '../../src/components/index.ts';
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
@@ -69,6 +70,9 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
     const id = setInterval(() => model.tick(), 1000);
     return () => clearInterval(id);
   }, [model, s.quote, expiring]);
+  // A receipt ends the flow (T-1958): the way out leaves nothing of it behind. While a payment is pending, back stays ordinary.
+  const done = !s.pending && s.receipt !== undefined;
+  const leave = useFlowEnd(done ? { href: FLOW_HOME } : {});
 
   if (s.mode === 'loading') {
     return (
@@ -86,8 +90,11 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   const offered = offeredMethods(s);
   const footer = s.pending ? (
     <Button label={t('fund.hosted.check', locale)} onPress={() => void model.checkPending()} loading={s.busy} testID="fund-hosted-check" />
-  ) : s.receipt ? (
-    <Button label={t('fund.again', locale)} variant="secondary" onPress={model.startOver} testID="fund-again" />
+  ) : done ? (
+    <>
+      <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
+      <Button label={t('fund.again', locale)} variant="secondary" onPress={model.startOver} testID="fund-again" />
+    </>
   ) : s.held ? (
     <Button label={t('fund.hosted.check', locale)} onPress={() => void model.checkPending()} loading={s.busy} testID="fund-hosted-check" />
   ) : !s.method ? undefined : needsQuote ? (

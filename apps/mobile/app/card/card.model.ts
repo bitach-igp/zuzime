@@ -305,12 +305,14 @@ export function createCardModel(deps: CardDeps): CardModel {
     async reportLost(reason) {
       const card = selected();
       if (!card || card.status === 'closed' || store.get().busy) return;
+      const asked = screen;
       await act(() => deps.cards.setStatus(card.id, 'closed', deps.newKey(), reason), 'card.lost.done');
       const after = store.get();
       if (after.error || after.needsStepUp) return;
       const stillOpen = after.cards.filter((c) => c.status !== 'closed');
       store.patch({ closed: after.cards.find((c) => c.id === card.id), selectedId: primaryCard(stillOpen)?.id, mode: stillOpen.length ? 'ready' : 'none' });
-      if (card.type === 'physical' && after.physicalOn) deps.router.push(deps.physicalHref ?? '/card/physical');
+      // The order screen takes the report's place (T-1958), so back leads to the card screen. A member who has left is not moved.
+      if (card.type === 'physical' && after.physicalOn && asked === screen) deps.router.replace(deps.physicalHref ?? '/card/physical');
     },
     setToggle(key, value) {
       return patchControls({ [key]: value });

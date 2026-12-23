@@ -8,6 +8,7 @@ import { Banner, Button, Card, Screen, Skeleton, Txt } from '../../src/component
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { amountsText, blockedBody, createCloseModel, fmt, offersPayout, phaseOf, refundPlan, type CloseModel } from './close.model.ts';
 
 export function useCloseModel(): CloseModel {
@@ -26,6 +27,8 @@ export function CloseView({ model }: { model: CloseModel }) {
   useEffect(() => void model.load(), [model]);
 
   const c = s.closure;
+  // Closed ends the flow (T-1958); signing out is a separate matter.
+  const leave = useFlowEnd(c && phaseOf(c) === 'closed' ? { href: FLOW_HOME } : {});
   if (!c) {
     return (
       <Screen title={t('close.title', locale)} testID="screen-close">
@@ -44,6 +47,8 @@ export function CloseView({ model }: { model: CloseModel }) {
       <Button label={t('close.close', locale)} variant="destructive" onPress={() => void model.close()} loading={s.busy} testID="close-confirm" />
     ) : phase === 'refunding' ? (
       <Button label={t('close.check', locale)} variant="secondary" onPress={() => void model.load()} testID="close-check" />
+    ) : phase === 'closed' ? (
+      <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
     ) : undefined;
 
   return (

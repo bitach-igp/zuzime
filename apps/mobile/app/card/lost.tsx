@@ -5,6 +5,7 @@ import { Banner, Button, Card, ListRow, Screen, Txt } from '../../src/components
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
+import { useFlowEnd } from '../../src/flow-end.ts';
 import type { CardModel, LostReason } from './card.model.ts';
 import { useChosenCard, useCardModel } from './index.tsx';
 
@@ -19,10 +20,14 @@ const REASONS: LostReason[] = ['lost', 'stolen', 'damaged'];
 export function LostCardView({ model }: { model: CardModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  useEffect(() => () => model.close(), [model]);
   useEffect(() => void (s.mode === 'loading' && model.load()), [model, s.mode]);
   const card = model.selected();
+  // Reported, now or before this screen was opened again: there is nothing left to report here (T-1958).
+  const done = s.notice === 'card.lost.done' || card?.status === 'closed';
+  const leave = useFlowEnd(done ? { href: '/card' } : {});
   return (
-    <Screen title={t('card.lost.title', locale)} {...(card ? { subtitle: `${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}` } : {})} testID="screen-card-lost">
+    <Screen title={t('card.lost.title', locale)} {...(card ? { subtitle: `${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}` } : {})} testID="screen-card-lost" {...(done ? { footer: <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> } : {})}>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="lost-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="lost-done" /> : null}
