@@ -364,6 +364,18 @@ describe('T-1853 the notice to the sender goes through the notice gate (REQ-NOT-
     expect(texts(sender.phone)).toHaveLength(1);
     expect(await toldAt(inv.id)).toEqual(now);
   });
+
+  it('a dropped text to the sender leaves the invite claimable and one log line with the invite only', async () => {
+    const [sender, invitee] = [mk('+15555550225'), mk('+972501110074')];
+    await member(sender);
+    const inv = (await invite(sender, { phone: invitee.phone })).body as RecipientInviteView;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(app.services.noticeGate, 'send').mockResolvedValue({ action: 'dropped' });
+    await join(invitee);
+    expect(warn.mock.calls.map(([line]) => line as string).filter((line) => line.includes('claimable_text'))).toEqual([JSON.stringify({ level: 'warn', event: 'recipient_invite.claimable_text_dropped', inviteId: inv.id })]);
+    expect(await toldAt(inv.id)).toBeNull();
+    expect((await list(sender)).find((i) => i.id === inv.id)?.status).toBe('claimable');
+  });
 });
 
 describe('T-1104 review round 1', () => {

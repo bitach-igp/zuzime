@@ -315,6 +315,8 @@ export class RecipientInviteService {
     const sender = await this.d.identity.findUser(senderPartyId);
     if (!sender) return;
     const told = await this.d.noticeGate.send(senderPartyId, { channel: 'sms', template: CLAIMABLE_TEMPLATE, data: { inviteId }, category: 'service' }, `invite:${inviteId}:claimable`, now);
+    // A dropped text is final for its key: one line, so an unbound template is noticed.
+    if (told.action === 'dropped') warn('recipient_invite.claimable_text_dropped', inviteId);
     if (told.action !== 'sent' && told.action !== 'queued') return;
     await this.d.db.query('update ops.recipient_invite set sender_told_at = $2 where id = $1 and sender_told_at is null', [inviteId, now]);
   }
