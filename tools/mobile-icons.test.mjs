@@ -19,6 +19,8 @@ const SCALES = [
   [2, '@2x'],
   [3, '@3x'],
 ];
+// Metro takes `name.web.png` in place of `name.png` in a web build, whose images have no densities: it holds the 3x pixels.
+const FILES = [...SCALES, [3, '.web']];
 
 /** 8-bit RGBA, not interlaced: the pixels row by row. */
 function readPng(file) {
@@ -86,14 +88,14 @@ test('the Lucide shapes are exactly the listed ones, with the licence beside the
   assert.equal(fs.readFileSync(path.join(PNG_DIR, 'LICENSE'), 'utf8'), licence);
 });
 
-test('each icon has its three files and no other file is there', () => {
-  const want = [...icons.flatMap((i) => SCALES.map(([, suffix]) => `${i.name}${suffix}.png`)), 'LICENSE'].sort();
+test('each icon has its three files and its web file, and no other file is there', () => {
+  const want = [...icons.flatMap((i) => FILES.map(([, suffix]) => `${i.name}${suffix}.png`)), 'LICENSE'].sort();
   assert.deepEqual(fs.readdirSync(PNG_DIR).sort(), want);
 });
 
 test('each file is 24, 48 or 72 pixels, white wherever visible, and nothing reaches the edge at 3x', () => {
   for (const { name } of icons) {
-    for (const [scale, suffix] of SCALES) {
+    for (const [scale, suffix] of FILES) {
       const file = `${name}${suffix}.png`;
       const { width, height, pixels } = readPng(path.join(PNG_DIR, file));
       assert.deepEqual([width, height], [24 * scale, 24 * scale], file);
@@ -112,6 +114,34 @@ test('each file is 24, 48 or 72 pixels, white wherever visible, and nothing reac
       assert.equal(tinted, 0, `${file} has visible pixels that are not white`);
       assert.ok(solid >= 4 * scale, `${file} has no solid stroke`);
       if (scale === 3) assert.equal(edge, 0, `${file} is clipped at its edge`);
+    }
+  }
+});
+
+test('the web file is the 3x picture', () => {
+  for (const { name } of icons) {
+    assert.ok(readPng(path.join(PNG_DIR, `${name}.web.png`)).pixels.equals(readPng(path.join(PNG_DIR, `${name}@3x.png`)).pixels), name);
+  }
+});
+
+test('no two icons are the same picture, at any size', () => {
+  for (const [, suffix] of FILES) {
+    const seen = new Map();
+    for (const { name } of icons) {
+      const key = readPng(path.join(PNG_DIR, `${name}${suffix}.png`)).pixels.toString('base64');
+      assert.equal(seen.get(key), undefined, `${name}${suffix} is the same picture as ${seen.get(key)}`);
+      seen.set(key, name);
+    }
+  }
+});
+
+test('each -active file has more ink than its inactive one', () => {
+  const ink = (file) => readPng(path.join(PNG_DIR, file)).pixels.reduce((sum, byte, i) => (i % 4 === 3 ? sum + byte : sum), 0);
+  const active = icons.filter((i) => i.name.endsWith('-active'));
+  assert.equal(active.length, Object.keys(TABS).length);
+  for (const { name } of active) {
+    for (const [, suffix] of FILES) {
+      assert.ok(ink(`${name}${suffix}.png`) > ink(`${name.replace(/-active$/, '')}${suffix}.png`), `${name}${suffix}`);
     }
   }
 });
