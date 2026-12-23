@@ -1,7 +1,8 @@
 // One ops case (T-0931, REQ-ADM-005, REQ-INS-015): what opened it, shown as text (a remitter's words included,
 // never a link or markup), and what may be done: take it, resolve or dismiss it with a note, or, for a suspense
 // credit, record it against an institution. That is T-0614's deposit, prefilled from the case and carrying its id,
-// so no figure is retyped; a different finance member approves it, and the case resolves when it posts.
+// so no figure is retyped; a different finance member approves it, and the case resolves when it posts. The decision
+// form carries the version of the case it is shown with, so it counts for these facts only (T-2001).
 import { randomUUID } from 'node:crypto';
 import { Fragment } from 'react';
 import { notFound } from 'next/navigation';
@@ -9,6 +10,8 @@ import { getAdminData } from '../../../src/data/index.ts';
 import { money$ } from '../../../src/institutions/view.ts';
 import { actionsFor, depositPrefill, doneWords, errorWords, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
+import { NOTE_FIELD_ID } from '../../../src/ops/note-field.ts';
+import { KeepNote } from './KeepNote.tsx';
 
 /** A payload value as text: strings as they are, anything else as JSON. */
 const asText = (v: unknown): string => (typeof v === 'string' ? v : JSON.stringify(v));
@@ -143,14 +146,16 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
         </form>
       ) : null}
 
+      <KeepNote caseId={c.id} subject={actor.subject} />
       {can.resolve || can.dismiss ? (
         <form method="post" action={action} className="card" aria-label="Decide">
           <h2>Decide</h2>
           <input type="hidden" name="action" value="decide" />
+          <input type="hidden" name="version" value={c.version} autoComplete="off" />
           <label>
             Note
             <br />
-            <input name="note" maxLength={NOTE_MAX} required placeholder={c.kind === 'suspense' ? 'e.g. Returned to the sender on 2 Nov' : 'What you found and did'} />
+            <input id={NOTE_FIELD_ID} name="note" maxLength={NOTE_MAX} required placeholder={c.kind === 'suspense' ? 'e.g. Returned to the sender on 2 Nov' : 'What you found and did'} />
           </label>{' '}
           {can.resolve ? (
             <button type="submit" name="decision" value="resolved" className="primary">

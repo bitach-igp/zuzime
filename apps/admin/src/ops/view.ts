@@ -173,6 +173,10 @@ export function errorWords(code: string | undefined): string | undefined {
       return `Keep the note to ${NOTE_MAX} characters.`;
     case 'institution':
       return 'Choose the institution the money belongs to.';
+    case 'case_changed':
+      return 'This case changed since you opened it, so nothing was decided. This is the case as it is now: read it again, then decide.';
+    case 'version_missing':
+      return 'This page was out of date. Nothing changed; read the case again, then decide.';
     case 'CONFLICT':
       return 'This case was decided a moment ago, or this credit is already recorded as a deposit. Reload before acting again.';
     case 'FORBIDDEN':
