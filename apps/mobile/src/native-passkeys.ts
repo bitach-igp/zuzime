@@ -6,7 +6,7 @@
 // system sheet can open, and a missing rpId is refused, never defaulted. Options go to the module exactly as the server made them.
 import type { Passkey } from 'react-native-passkey';
 import type { AppEnv } from './config.ts';
-import { NoPasskey, PasskeyCancelled, type Authenticator } from './passkeys.ts';
+import { NoPasskey, PasskeyCancelled, PasskeyExists, type Authenticator } from './passkeys.ts';
 
 /** The three static methods of `Passkey` this app uses; the native binding wraps them, tests fake them. */
 export type NativePasskeyModule = Pick<typeof Passkey, 'isSupported' | 'create' | 'get'>;
@@ -34,12 +34,13 @@ function codeOf(e: unknown): string | undefined {
   return isRecord(e) && typeof e['error'] === 'string' ? e['error'] : undefined;
 }
 
-/** What the caller sees: cancel, no passkey, or a generic error that names only the library's own code. */
-function translate(e: unknown): Error {
+/** What the caller sees: cancel, no passkey, one that is there already, or a generic error that names only the library's own code. */
+function translate(e: unknown, kind: 'create' | 'get'): Error {
   const code = codeOf(e);
   if (code !== undefined) {
     if (CANCELLED.has(code)) return new PasskeyCancelled();
     if (NO_PASSKEY.has(code)) return new NoPasskey();
+    if (kind === 'create' && code === 'CredentialAlreadyExists') return new PasskeyExists();
     const message = isRecord(e) && typeof e['message'] === 'string' ? e['message'] : '';
     if (code === 'RequestFailed' && DOMAIN_REFUSED.test(message)) return new NoPasskey();
     return new Error(`Passkey ceremony failed (${code})`);
@@ -128,9 +129,9 @@ export function nativeAuthenticator(module: NativePasskeyModule, rpId: string): 
     try {
       result = await (kind === 'create' ? module.create(snapshot as never) : module.get(snapshot as never));
     } catch (e) {
-      throw translate(e);
+      throw translate(e, kind);
     }
     return toCredentialJSON(result, kind);
   };
-  return { create: (options) => ceremony(options, 'create'), get: (options) => ceremony(options, 'get') };
+  return { supported: () => module.isSupported(), create: (options) => ceremony(options, 'create'), get: (options) => ceremony(options, 'get') };
 }

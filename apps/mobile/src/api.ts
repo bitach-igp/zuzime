@@ -155,6 +155,12 @@ export interface SignInMethodsApi {
 
 export type MemberPasskey = Schemas['MemberPasskey'];
 export type MemberDevice = Schemas['MemberDevice'];
+/** A passkey being added (T-1747): what the platform makes it from, and the call that stores what it made. */
+export interface PasskeyEnrolment {
+  options: unknown;
+  /** Resolves once the server says the passkey is stored. */
+  store(response: unknown): Promise<void>;
+}
 /** T-1746 (REQ-AUTH-006, REQ-AUTH-007): the signed-in member's own passkeys and signed-in devices. */
 export interface PasskeysAndDevicesApi {
   /** Newest first. */
@@ -165,6 +171,8 @@ export interface PasskeysAndDevicesApi {
   devices(): Promise<{ items: readonly MemberDevice[] }>;
   /** Takes a passkey step-up. `deviceId` is the list's own, as given: the client encodes it as one path segment. A 409 keeps the device that asks. */
   removeDevice(deviceId: string): Promise<void>;
+  /** T-1747: takes one passkey step-up, for this request and for `store`. Both go with a token of `partyId`, or are not sent at all. */
+  startPasskey(partyId: string, deviceName?: string): Promise<PasskeyEnrolment>;
 }
 
 export interface ClubApi {
@@ -786,6 +794,27 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       removePasskey: (hint) => client.delete('/me/passkeys/{credentialId}', { path: { credentialId: hint } }),
       devices: () => client.get('/me/devices'),
       removeDevice: (deviceId) => client.delete('/me/devices/{deviceId}', { path: { deviceId } }),
+      startPasskey: async (partyId, deviceName) => {
+        tokenOf(session, partyId);
+        if (!extras.stepUp) throw new Error('No passkey step-up in this build');
+        // Kept here alone, so it is gone with the attempt.
+        const stepUpToken = await extras.stepUp();
+        const register = async (response?: unknown) => {
+          await extras.renew?.();
+          const member = extras.clientFor(tokenOf(session, partyId), stepUpToken);
+          // The name goes both times: the server takes it from the request that brings the response.
+          const body = { deviceId: session.deviceId(), purpose: 'register' as const, ...(deviceName ? { deviceName } : {}), ...(response !== undefined ? { response: response as Record<string, never> } : {}) };
+          return within((signal) => member.post('/auth/passkeys/register', { body, stepUp: true as const, signal }));
+        };
+        const { options } = await register();
+        if (!options) throw new Error('The answer could not be read');
+        return {
+          options,
+          store: async (response) => {
+            if (!(await register(response)).credentialId) throw new Error('The answer could not be read');
+          },
+        };
+      },
     },
     club: {
       listCatalogue: () => client.get('/catalogue'),
