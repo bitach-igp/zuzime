@@ -3,12 +3,16 @@
 // workflow (apps/worker/src/cards/issue-workflow.ts) and this service is its activities, each
 // idempotent by the key it receives. Reads return status, controls and wallet tokens; the PAN, CVV and
 // expiry are never here. Card details reach the app only as the processor's short-lived token.
+// A member whose virtual card is closed replaces it (T-1777): one card per closed card, `card-replace:{closedCardId}`, with that
+// card's cardholder, controls and funder locks. The workflow id is the record of what replaced what; card limits count through it (jit.ts).
+import { createHash } from 'node:crypto';
 import { DomainError, fromWire, toWire, uuidv7, type Money } from '@zuz/domain';
 import { CardIssuingError, type Card, type CardControls, type CardIssuingPort, type CardShipTo, type CardStatus, type CardType } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { KycService } from '../kyc/service.ts';
 import { provisionPendingAccounts } from '../ledger/accounts.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
 import { applyPatch, type Actor, type ControlsPatch } from './controls.ts';
 import { iso } from '../dates.ts';
@@ -19,6 +23,13 @@ export const FREEZE_MARKER = 'card.frozen';
 export const UNFREEZE_MARKER = 'card.unfrozen';
 export const ISSUE_SLA_MS = 60_000;
 export const issueWorkflowId = (partyId: string): string => `card-issue:${partyId}`;
+const REPLACE_PREFIX = 'card-replace:';
+/** One replacement per closed card; also the issuer's idempotency key. */
+export const replaceWorkflowId = (closedCardId: string): string => `${REPLACE_PREFIX}${closedCardId}`;
+/** The card that the card of this workflow replaced, if it replaced one. */
+export const replacedCardId = (workflowId: string): string | undefined => (workflowId.startsWith(REPLACE_PREFIX) ? workflowId.slice(REPLACE_PREFIX.length) : undefined);
+/** The workflow marker a replacement request leaves on the closed card: its kind holds a hash of the request's key. */
+const replaceKeyMarker = (idempotencyKey: string): string => `card_replace_key:${createHash('sha256').update(idempotencyKey).digest('hex')}`;
 
 /** CardControls on the wire (contracts/openapi.yaml CardControls): money as strings, agent mode as an object. */
 export interface WireControls {
@@ -82,11 +93,13 @@ interface Row {
   id: string;
   party_id: string;
   processor_card_id: string;
+  cardholder_id: string;
   type: CardType;
   status: CardStatus;
   last4: string;
   controls: WireControls;
   locked_by_funder: string[];
+  workflow_id: string;
   issued_at: string | Date;
 }
 
@@ -133,16 +146,20 @@ export class CardService {
 
   /** Writes our record once per workflow; a rerun returns the row the first run wrote. */
   async recordCard(partyId: string, card: Card, workflowId: string, now: Date): Promise<IssuedCard> {
+    return issued(await this.record(partyId, card, workflowId, now, { controls: controlsToWire(card.controls), locked_by_funder: [] }));
+  }
+
+  private async record(partyId: string, card: Card, workflowId: string, now: Date, set: Pick<Row, 'controls' | 'locked_by_funder'>): Promise<Row> {
     // The authorisation path only reads accounts (T-0413): the member's holds accounts exist before the card does.
     await provisionPendingAccounts(this.db, partyId);
     const r = await this.db.query<Row>(
       `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, locked_by_funder, workflow_id, issued_at, updated_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '{}', $11, $12, $12)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $13, $11, $12, $12)
        on conflict (workflow_id) do update set updated_at = cards.card.updated_at
        returning *`,
-      [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.type, card.status, card.last4, card.currency, JSON.stringify(controlsToWire(card.controls)), workflowId, now],
+      [uuidv7(now), partyId, this.processor, card.cardId, card.cardholderId, card.type, card.status, card.last4, card.currency, JSON.stringify(set.controls), workflowId, now, set.locked_by_funder],
     );
-    return issued(r.rows[0]!);
+    return r.rows[0]!;
   }
 
   // ---- the workflow body, for the API-side trigger (the worker runs the same steps) -----------------
@@ -154,6 +171,30 @@ export class CardService {
     const { cardholderId } = await this.createCardholder(partyId, e.kycSessionId, `${wf}:cardholder`);
     const card = await this.issueCard(cardholderId, `${wf}:card`);
     return this.recordCard(partyId, card, wf, now);
+  }
+
+  /**
+   * A new virtual card for a member whose last one is closed (T-1777): flag on, T2 approved, a closed virtual card and no virtual card
+   * that is not closed. The same key answers the card it asked for. The issuer's key and our row are named by the closed card, so two
+   * requests at once, or one after a lost answer, make one card. No transaction or lock is held during the issuer call.
+   */
+  async replaceVirtual(partyId: string, idempotencyKey: string, now: Date): Promise<CardView> {
+    if (!(await this.flags.isOn(ISSUE_FLAG, { partyId }))) throw new DomainError('FEATURE_OFF', 'Virtual cards are not enabled');
+    await this.kyc.requireApproved(partyId, 'T2');
+    const had = (await this.db.query<Row>(`select * from cards.card where party_id = $1 and type = 'virtual' order by updated_at desc`, [partyId])).rows;
+    const replacementOf = (cardId: string): Row | undefined => had.find((c) => c.workflow_id === replaceWorkflowId(cardId));
+    // Read after the cards: a replacement seen above has its request's marker.
+    const kind = replaceKeyMarker(idempotencyKey);
+    const asked = await this.db.query<{ subject_id: string }>(`select subject_id from ops.workflow_marker where kind = $1 and subject_id = any($2::uuid[])`, [kind, had.map((c) => c.id)]);
+    const same = asked.rows[0] && replacementOf(asked.rows[0].subject_id);
+    if (same) return this.view(same);
+    if (had.some((c) => c.status !== 'closed')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'You already have a virtual card; only a closed one is replaced');
+    const closed = had.find((c) => !replacementOf(c.id));
+    if (!closed) throw new DomainError('IDEMPOTENCY_CONFLICT', 'There is no closed virtual card to replace');
+    const wf = replaceWorkflowId(closed.id);
+    await putMarker(this.db, { kind, subjectId: closed.id, value: 'requested' });
+    const card = await this.issueCard(closed.cardholder_id, wf, 'virtual', controlsFromWire(closed.controls));
+    return this.view(await this.record(partyId, card, wf, now, closed));
   }
 
   /** The KYC webhook's second step: a T2 approval issues the card while the flag is on. Flag off is not an error. */
@@ -205,8 +246,10 @@ export class CardService {
     if (who.card.status === 'closed') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
     const applied = applyPatch(controlsFromWire(who.card.controls), who.card.locked_by_funder, patch, who.by);
     const card = await this.provider(() => this.port.updateControls(who.card.processor_card_id, applied.controls, idempotencyKey));
-    const r = await this.db.query<Row>(`update cards.card set controls = $2, locked_by_funder = $3, updated_at = $4 where id = $1 returning *`, [cardId, JSON.stringify(controlsToWire(card.controls)), applied.lockedByFunder, now]);
-    return this.view(r.rows[0]!);
+    const r = await this.db.query<Row>(`update cards.card set controls = $2, locked_by_funder = $3, updated_at = $4 where id = $1 and status <> 'closed' returning *`, [cardId, JSON.stringify(controlsToWire(card.controls)), applied.lockedByFunder, now]);
+    // Closed while the processor answered: a closed card keeps the controls its replacement carries over.
+    if (!r.rows[0]) throw new DomainError('VALIDATION_FAILED', 'Card is closed');
+    return this.view(r.rows[0]);
   }
 
   /**
@@ -221,10 +264,12 @@ export class CardService {
     if (who.card.status === status) return this.view(who.card);
     const card = await this.provider(() => this.port.setStatus(who.card.processor_card_id, status, idempotencyKey));
     return this.db.transaction(async (tx) => {
-      const r = await tx.query<Row>(`update cards.card set status = $2, updated_at = $3 where id = $1 returning *`, [cardId, card.status, now]);
+      const r = await tx.query<Row>(`update cards.card set status = $2, updated_at = $3 where id = $1 and status <> 'closed' returning *`, [cardId, card.status, now]);
+      // Closed while the processor answered: a closed card never reopens.
+      if (!r.rows[0]) throw new DomainError('VALIDATION_FAILED', 'Card is closed');
       if (status === 'frozen') await tx.query(`update cards.card_token set status = 'suspended', last_event_id = $2, updated_at = $3 where card_id = $1 and status = 'active'`, [cardId, FREEZE_MARKER, now]);
       else await tx.query(`update cards.card_token set status = 'active', last_event_id = $2, updated_at = $3 where card_id = $1 and status = 'suspended' and last_event_id = $4`, [cardId, UNFREEZE_MARKER, now, FREEZE_MARKER]);
-      return this.view(r.rows[0]!, tx);
+      return this.view(r.rows[0], tx);
     });
   }
 
