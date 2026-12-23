@@ -383,4 +383,59 @@ describe('a held send ends once: released or cancelled (T-1994, REQ-PAY-003, REQ
     await expect(h.resume()).rejects.toMatchObject(CONFLICT);
     expect((await transfers.get(h.id))!.state).toBe('pending_hold');
   });
+
+  describe('a hold corrected under another key (T-1998)', () => {
+    /** The sender has the money back by the correction alone. */
+    async function expectCorrected(h: Held, correction: string) {
+      expect(await transfers.get(h.id)).toMatchObject({ state: 'cancelled', reversalJournalId: correction });
+      expect([await journals(releaseKey(h.key)), await journals(returnKey(h.key))]).toEqual([0, 0]);
+      expect(await purse(h.a)).toEqual({ available: HELD, holds: 0n });
+      expect(await purse(h.b)).toEqual({ available: 0n, holds: 0n });
+      expect(told(h.id)).toBe(0);
+    }
+    const corrected = async (h: Held) => (await ledger.reverse(h.transfer.journalId!, `approval-${h.key}:reverse`)).id;
+
+    it('a cancel records the send as cancelled with the correction, and returns nothing more', async () => {
+      const h = await held();
+      const correction = await corrected(h);
+      for (let i = 0; i < 2; i += 1) expect((await holds.cancel(h.id, h.a, NOW)).state).toBe('cancelled');
+      await expectCorrected(h, correction);
+    });
+
+    it('a release run pays nobody and records the same end', async () => {
+      const h = await held();
+      const correction = await corrected(h);
+      await expect(holds.release(h.transfer, h.key, LATER)).rejects.toMatchObject({ ...CONFLICT, message: 'The hold was already returned to the sender' });
+      expect(await h.resume()).toMatchObject({ notified: false, transfer: { state: 'cancelled' } });
+      await expectCorrected(h, correction);
+    });
+
+    it('a release about to post finds it under the lock of the row', async () => {
+      const h = await held();
+      const real = ledger.post.bind(ledger);
+      vi.spyOn(ledger, 'post').mockImplementation(async (input, guard) => {
+        if (input.idempotencyKey === releaseKey(h.key)) await corrected(h);
+        return real(input, guard);
+      });
+      await expect(holds.release(h.transfer, h.key, LATER)).rejects.toMatchObject({ ...CONFLICT, message: 'The hold was already returned to the sender' });
+      expect(await journals(releaseKey(h.key))).toBe(0);
+      expect(await purse(h.a)).toEqual({ available: HELD, holds: 0n });
+    });
+
+    it('neither step posts for a send that has ended, whichever of its journals is corrected', async () => {
+      const paid = await held();
+      await paid.resume();
+      await ledger.reverse((await transfers.get(paid.id))!.journalId!, `approval-${paid.key}:reverse`);
+      const back = await held();
+      await holds.cancel(back.id, back.a, NOW);
+      const count = async () => (await db.query<{ n: number }>('select count(*)::int as n from ledger.journal')).rows[0]!.n;
+      const before = await count();
+      for (const h of [paid, back]) {
+        await h.resume();
+        await expect(holds.release((await transfers.get(h.id))!, h.key, LATER)).rejects.toMatchObject(CONFLICT);
+        await holds.cancel(h.id, h.a, LATER).catch((e: unknown) => expect(e).toMatchObject(CONFLICT));
+      }
+      expect(await count()).toBe(before);
+    });
+  });
 });

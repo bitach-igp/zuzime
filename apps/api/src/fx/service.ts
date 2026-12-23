@@ -156,6 +156,9 @@ class CloseRefused extends Error {
 /** A transfer is no longer in the state a guarded step needs (T-1965). */
 class MovedOn extends Error {}
 
+/** A journal has already reversed the reserve (T-1998): nothing is left to return. */
+class ReserveReturned extends Error {}
+
 /** Another request already brought the transfer to a terminal state while this one was inside the hedge leg (T-1233). */
 class Resolved extends Error {
   readonly transfer: Transfer;
@@ -467,7 +470,7 @@ export class FxService {
     const stranded = await this.d.db.query<{ id: string }>(
       `select t.id from ops.transfer t where t.kind = 'fx' and t.state = 'failed' and t.updated_at > $1
           and exists (select 1 from ledger.journal j where j.idempotency_key = t.idempotency_key || ':reserve')
-          and not exists (select 1 from ledger.journal j where j.idempotency_key = t.idempotency_key || ':unreserve')
+          and not exists (select 1 from ledger.journal j join ledger.journal r on r.reverses_id = j.id where j.idempotency_key = t.idempotency_key || ':reserve')
           and not exists (select 1 from ledger.journal j where j.idempotency_key = t.idempotency_key || ':settle')
         order by t.updated_at limit $2`,
       [new Date(now.getTime() - REPAIR_WINDOW_MS), limit],
@@ -718,9 +721,10 @@ export class FxService {
   }
 
   /**
-   * Returns the reserve to the wallet, once (the reversal key is idempotent). Nothing to do when nothing was reserved. The only way a reserve is
-   * returned, and always guarded (T-1233): under the transfer's row lock the transfer must be `failed` and have no `{key}:settle` journal, else
-   * IDEMPOTENCY_CONFLICT and nothing posts, so a key never has both a settle and an unreserve journal.
+   * Returns the reserve to the wallet, once. Nothing to do when nothing was reserved, or when a journal under any key has reversed the reserve
+   * (`reverses_id`, T-1998: a ledger correction). The only way a conversion returns its reserve, and always guarded (T-1233): under the
+   * transfer's row lock the transfer must be `failed` and have no `{key}:settle` journal, else IDEMPOTENCY_CONFLICT and nothing posts, so a key
+   * never has both a settle and an unreserve journal.
    */
   private async unreserve(t: Transfer): Promise<void> {
     const key = t.idempotencyKey;
@@ -731,7 +735,10 @@ export class FxService {
         const cur = (await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [t.id])).rows[0]?.state;
         if (cur !== 'failed') throw notClosable(t.id, `Cannot return the reserve of a conversion that is ${cur ?? 'missing'}`);
         if ((await tx.query('select 1 from ledger.journal where idempotency_key = $1', [settleKey(key)])).rowCount > 0) throw notClosable(t.id, 'Cannot return the reserve of a conversion that has its settle journal');
+        if ((await tx.query('select 1 from ledger.journal where reverses_id = $1', [id])).rowCount > 0) throw new ReserveReturned();
       },
+    }).catch((e: unknown) => {
+      if (!(e instanceof ReserveReturned)) throw e;
     });
   }
 
