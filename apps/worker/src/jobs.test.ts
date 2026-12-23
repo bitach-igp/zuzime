@@ -21,7 +21,7 @@ import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
-import { fixedClock, MemberAccountSimulator, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
+import { BillingSimulator, EsimSimulator, fixedClock, MemberAccountSimulator, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
 const SRC = new URL('./', import.meta.url);
@@ -950,5 +950,72 @@ describe("the notices of the composed app keep the quiet hours of a +1 member's 
     now = MORNING;
     expect(await run('notice-release')).toEqual({ sent: 1, dropped: 0, moved: 0, failed: 0 });
     expect(sent.map((n) => n.to)).toEqual([m.phone]);
+  });
+});
+
+// ---- T-1854 (REQ-NOT-001, REQ-ESIM-003): the eSIM and billing jobs of the composed app tell through the gate --------------------
+describe('the eSIM usage and billing jobs tell through the gate (T-1854)', () => {
+  const NIGHT = new Date('2026-11-02T00:00:00Z'); // 02:00 in Israel
+  let gdb: TestDatabase;
+  let app: ReturnType<typeof createApp>;
+  let jobs: Job[];
+  const sent: Notification[] = [];
+  const esim = new EsimSimulator(() => NIGHT);
+  const run = (name: string) => jobs.find((j) => j.name === name)!.run();
+
+  beforeAll(async () => {
+    gdb = await createTestDatabase();
+    const { registry } = createRegistry('sim', fixedClock(NIGHT.toISOString()) as AdvanceableClock);
+    const port: NotifyPort = { send: async (n) => ({ messageId: `m-${sent.push(n)}`, channel: n.channel, status: 'sent' }), getDelivery: () => Promise.reject(new Error('not used')) };
+    const billing = new BillingSimulator();
+    for (const [capability, double, mode] of [['notify', port, 'sim'], ['esim', esim, 'sim'], ['billing', billing, 'sandbox']] as const) {
+      registry.register(capability, `t1854-${capability}`, () => double);
+      registry.bind({ capability, market: 'IL', provider: `t1854-${capability}`, mode });
+    }
+    const flags = new StaticFlags(undefined, { 'billing.stripe': true });
+    app = createApp({ db: gdb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NIGHT, flags });
+    jobs = buildJobs({ app, db: gdb, registry, market: 'IL', clock: () => NIGHT, runs: pgRunLog(gdb), catalogue: loadCatalogueConfig() });
+  }, 60_000);
+  afterAll(async () => gdb.close());
+  beforeEach(() => void (sent.length = 0));
+
+  let devices = 0;
+  /** A member with two devices, and the two tokens. */
+  async function member() {
+    const partyId = uuidv7();
+    const tokens = [1, 2].map(() => `ExponentPushToken[t1854-${++devices}]`);
+    for (const pushToken of tokens) await app.services.identity.upsertDevice({ partyId, deviceId: pushToken.slice(18, -1), firstSeenAt: NIGHT.toISOString(), lastSeenAt: NIGHT.toISOString(), pushToken });
+    return { partyId, tokens };
+  }
+
+  it('low data on an eSIM: a push to each device at 02:00, and none to a member who turned service messages off', async () => {
+    const [told, off] = [await member(), await member()];
+    await new PostgresPreferenceStore(gdb).set(off.partyId, { optOut: ['service'] }, NIGHT);
+    await gdb.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, cost_minor, price_minor, currency, synced_at) values ('esim:t1854', 'esim', 'simulator', 'IL-5GB-30D', 'IL 5 GB', 950, 1199, 'USD', $1)`, [NIGHT]);
+    for (const m of [told, off]) {
+      const { iccid } = await esim.order('IL-5GB-30D', `o-${m.partyId}`);
+      esim.setUsage(iccid, 5_000);
+      const id = uuidv7();
+      await gdb.query(`insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, state, cost_minor, price_minor, list_price_minor, currency, fulfilment, market) values ($1, $2, $3, 'esim:t1854', 'esim', 'simulator', 'fulfilled', 950, 1199, 1199, 'USD', $4, 'IL')`, [id, `k-${id}`, m.partyId, JSON.stringify({ iccid })]);
+    }
+    expect(await run('esim-usage')).toEqual({ polled: 2, lowData: 1, expiring: 0, errors: 0 });
+    expect(sent.map((n) => [n.template, n.to]).sort()).toEqual(told.tokens.map((to) => ['esim.low_data', to]));
+    expect(await run('esim-usage')).toMatchObject({ polled: 2, lowData: 0 });
+    expect(sent).toHaveLength(2);
+  });
+
+  it('a failed membership payment: a push to each device of the funder at 02:00, and none to a funder who turned money messages off', async () => {
+    const [told, off] = [await member(), await member()];
+    await new PostgresPreferenceStore(gdb).set(off.partyId, { optOut: ['money'] }, NIGHT);
+    await app.services.plans.ensurePlan('club', 'Club');
+    await app.services.plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+    for (const m of [told, off]) {
+      const membership = await app.services.memberships.create({ idempotencyKey: `m-${m.partyId}`, memberPartyId: uuidv7(), funderPartyId: m.partyId, funderEmail: 'funder@example.com', planCode: 'club' }, NIGHT);
+      const subscriptionId = (await gdb.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'membership' and entity_id = $1`, [membership.id])).rows[0]!.external_id;
+      const eventId = `evt_t1854_${m.partyId.slice(-12)}`;
+      await app.services.inbound.record({ provider: 'stripe', eventId, signatureOk: true, payload: { event: { eventId, type: 'invoice.payment_failed', subscriptionId, attempt: 1 } }, receivedAt: NIGHT });
+    }
+    for (const applied of [2, 0]) expect(await run('billing-events')).toMatchObject({ active: true, applied, failed: [] });
+    expect(sent.map((n) => [n.template, n.to]).sort()).toEqual(told.tokens.map((to) => ['billing.payment_failed', to]));
   });
 });

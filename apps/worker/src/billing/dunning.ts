@@ -2,18 +2,17 @@
 // webhook store: a failed invoice moves the membership to past_due and schedules the vendor's
 // smart retry (3, 5, 7 days); the third failure pauses collection and the membership; a paid
 // invoice resumes it; the tenth paid invoice ends the academic-year term at period end.
+// The funder is told by push, through NoticeGate (T-1854), which finds their devices and language and asks their preferences.
 import { DomainError, uuidv7 } from '@zuz/domain';
-import type { BillingEvent, BillingPort, Channel, Market, NotifyPort } from '@zuz/ports';
+import { NotifyError, type BillingEvent, type BillingPort, type Market } from '@zuz/ports';
 import type { Database, SqlClient } from '@zuz/api/db';
 import type { Membership, MembershipService } from '@zuz/api/billing/memberships';
 import { refOf } from '@zuz/api/ops/external-ref';
-import { memberLanguage } from '@zuz/api/notify/language';
+import { MAX_TRIES, type NoticeGate } from '@zuz/api/notify/gate';
+import { noticeNotSent } from '@zuz/api/notify/tell';
 
 export const DUNNING_SCHEDULE_DAYS: readonly number[] = [3, 5, 7];
 export const MAX_ATTEMPTS = 3;
-
-/** Where a party can be reached right now (its latest device's push token, as the other workers resolve it), or nowhere. */
-export type RecipientLookup = (partyId: string) => Promise<{ channel: Channel; to: string } | undefined>;
 
 export interface DunningResult {
   membershipId: string;
@@ -33,23 +32,22 @@ export class DunningService {
   private readonly db: Database;
   private readonly memberships: MembershipService;
   private readonly billing: BillingPort;
-  private readonly notify: NotifyPort;
-  private readonly recipient: RecipientLookup;
+  private readonly noticeGate: Pick<NoticeGate, 'send'>;
+  /** The tries the provider did not take, by key of the notice. */
+  private readonly failedTries = new Map<string, number>();
   /** The worker's market: its dedupe markers in ops.inbound_event carry it like every other row (T-0027). */
   private readonly market: Market;
   constructor(
     db: Database,
     memberships: MembershipService,
     billing: BillingPort,
-    notify: NotifyPort,
-    recipient: RecipientLookup,
+    noticeGate: Pick<NoticeGate, 'send'>,
     market: Market = 'IL',
   ) {
     this.db = db;
     this.memberships = memberships;
     this.billing = billing;
-    this.notify = notify;
-    this.recipient = recipient;
+    this.noticeGate = noticeGate;
     this.market = market;
   }
 
@@ -74,7 +72,7 @@ export class DunningService {
     if (m.status !== 'active' && m.status !== 'past_due') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot pause a ${m.status} membership`);
     await this.billing.pause(await this.subRef(m.id), `pause:${m.id}:${now.getTime()}`);
     await this.memberships.setStatus(m.id, 'paused', now);
-    await this.email(m, 'billing.paused', { reason });
+    await this.tell(m, 'billing.paused', { reason }, now);
     return (await this.memberships.get(m.id))!;
   }
 
@@ -83,7 +81,7 @@ export class DunningService {
     if (m.status !== 'paused') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot resume a ${m.status} membership`);
     await this.billing.resume(await this.subRef(m.id), `resume:${m.id}:${now.getTime()}`);
     await this.memberships.setStatus(m.id, 'active', now, { dunningAttempts: 0 });
-    await this.email(m, 'billing.resumed', {});
+    await this.tell(m, 'billing.resumed', {}, now);
     return (await this.memberships.get(m.id))!;
   }
 
@@ -91,13 +89,13 @@ export class DunningService {
     const attempt = m.dunningAttempts + 1;
     if (attempt >= MAX_ATTEMPTS) {
       await this.billing.pause(await this.subRef(m.id), `dunning-pause:${m.id}:${attempt}`);
-      await this.email(m, 'billing.paused', { reason: 'payment_failed', attempt: String(attempt) }, eventId);
+      await this.tell(m, 'billing.paused', { reason: 'payment_failed', attempt: String(attempt) }, now, eventId);
       await this.commit(m.id, eventId, now, 'paused', { dunningAttempts: attempt });
       return this.result((await this.memberships.get(m.id))!, await this.paidCount(m.id), attempt);
     }
     const retryDays = DUNNING_SCHEDULE_DAYS[attempt - 1]!;
     const nextRetryAt = new Date(now.getTime() + retryDays * 86_400_000).toISOString();
-    await this.email(m, 'billing.payment_failed', { attempt: String(attempt), retryDays: String(retryDays) }, eventId);
+    await this.tell(m, 'billing.payment_failed', { attempt: String(attempt), retryDays: String(retryDays) }, now, eventId);
     await this.commit(m.id, eventId, now, 'past_due', { dunningAttempts: attempt });
     return { ...this.result((await this.memberships.get(m.id))!, await this.paidCount(m.id), attempt), nextRetryAt };
   }
@@ -109,7 +107,7 @@ export class DunningService {
     if (m.status === 'paused') await this.billing.resume(await this.subRef(m.id), `resume:${m.id}:${eventId}`);
     if (paid >= m.termMonths) {
       await this.billing.cancel(await this.subRef(m.id), 'period_end', `term-end:${m.id}`);
-      await this.email(m, 'billing.term_complete', { termEnd: termEnd(m.createdAt, m.termMonths) }, eventId);
+      await this.tell(m, 'billing.term_complete', { termEnd: termEnd(m.createdAt, m.termMonths) }, now, eventId);
     }
     if (reactivate) await this.commit(m.id, eventId, now, 'active', { dunningAttempts: 0 });
     else await this.marker(this.db, eventId, now);
@@ -150,12 +148,25 @@ export class DunningService {
     return m;
   }
 
-  private async email(m: Membership, template: string, data: Record<string, string>, eventId?: string): Promise<void> {
-    // The funder is reached through the party lookup; no contact, no notice.
-    const to = await this.recipient(m.funderPartyId);
-    if (!to) return;
-    const locale = await memberLanguage(this.db, m.funderPartyId);
-    await this.notify.send({ channel: to.channel, to: to.to, template, locale, data: { membershipId: m.id, ...data }, category: 'money' }, `${template}:${m.id}:${eventId ?? uuidv7()}`);
+  /**
+   * One push for each event. One the provider did not take is thrown, so the event stays pending and is applied again with its notice, under the next key (an
+   * adapter keeps a failure it answered). After the gate's own number of tries the event is applied and one line says the notice was not sent; a pause or a
+   * resume by hand, which is done by then and is not applied again, says so at once. The count stays when a try is taken, so an event that is applied again
+   * after it asks under the key that was taken.
+   */
+  private async tell(m: Membership, template: string, data: Record<string, string>, now: Date, eventId?: string): Promise<void> {
+    const key = `${template}:${m.id}:${eventId ?? uuidv7()}`;
+    const tries = this.failedTries.get(key) ?? 0;
+    try {
+      await this.noticeGate.send(m.funderPartyId, { channel: 'push', template, data: { membershipId: m.id, ...data }, category: 'money' }, tries === 0 ? key : `${key}:r${tries}`, now);
+    } catch (e) {
+      if (!(e instanceof NotifyError)) throw e;
+      if (eventId !== undefined && tries + 1 < MAX_TRIES) {
+        this.failedTries.set(key, tries + 1);
+        throw e;
+      }
+      noticeNotSent(template);
+    }
   }
 
   private result(m: Membership, paidInvoices: number, attempt = m.dunningAttempts): DunningResult {
