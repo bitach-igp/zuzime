@@ -23,6 +23,8 @@ export interface SegmentedControlProps<V extends string> {
   label: string;
   /** No choice can be made: faded, and says so. */
   disabled?: boolean;
+  /** T-1955: each option keeps its own spoken name on a phone, without the group's in front of it. */
+  plainNames?: boolean;
 }
 
 /** What react-native-web hands `onKeyDown`, which React Native's own types do not have. */
@@ -35,7 +37,7 @@ interface WebKey {
   currentTarget: { parentElement: { querySelectorAll(selector: string): ArrayLike<{ focus(): void }> } | null };
 }
 
-export function SegmentedControl<V extends string>({ options, value, onChange, label, disabled = false }: SegmentedControlProps<V>) {
+export function SegmentedControl<V extends string>({ options, value, onChange, label, disabled = false, plainNames = false }: SegmentedControlProps<V>) {
   const th = useTheme();
   const locale = useLocale();
   const web = Platform.OS === 'web';
@@ -68,7 +70,7 @@ export function SegmentedControl<V extends string>({ options, value, onChange, l
           <Pressable
             key={o.value}
             accessibilityRole="radio"
-            accessibilityLabel={web ? name : `${label}, ${name}`}
+            accessibilityLabel={web || plainNames ? name : `${label}, ${name}`}
             {...(web ? ({ tabIndex: o.value === tabStop ? 0 : -1, onKeyDown: onKey(i) } as object) : {})}
             accessibilityState={{ checked: on, disabled }}
             aria-checked={on}

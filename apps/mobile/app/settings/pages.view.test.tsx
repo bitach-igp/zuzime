@@ -81,5 +81,11 @@ describe('Assistants', () => {
       }
       expect(screen.getByTestId('grant-g1').textContent).not.toContain('\u2022');
     });
+
+    it(`${locale}: T-1971: the name stands with its host, when the server gives one`, async () => {
+      await show(<AssistantsView model={createGrantsModel({ grants: { listAgentGrants: async () => ({ items: [{ ...grant, clientHost: 'a.example' }, { ...grant, id: 'g2' }] }), revokeAgentGrant: async () => undefined } })} />, locale);
+      expect(screen.getByTestId('grant-g1-host').textContent).toBe(COPY[locale]['connect.host'].replace('{host}', '\u2066a.example\u2069'));
+      expect(screen.queryByTestId('grant-g2-host')).toBeNull();
+    });
   }
 });

@@ -41,7 +41,7 @@ function fakeClub(opts: { empty?: boolean; fail?: boolean; fulfil?: 'now' | 'lat
       return order;
     },
     async getCapabilities() {
-      return { features: { 'esim.airalo': true }, entitlements: { 'esim.data': { remaining: '5', unit: 'GB', resetsAt: '2026-12-01T00:00:00Z' } } };
+      return { features: { 'esim.airalo': true }, entitlements: { 'esim.dataGb': { remaining: '5', limit: '5', unit: 'gb', resetsAt: '2026-12-01T00:00:00Z' } } };
     },
   };
   const esim: EsimUsageApi = { getUsage: async (iccid) => ({ iccid, usedMb: 4200, totalMb: 5120, expiresAt: '2026-11-05T09:00:00Z' }) };
@@ -342,4 +342,72 @@ describe('T-1962 any order of presses, answers and leavings', () => {
     }
     expect(Math.min(...Object.values(counts))).toBeGreaterThan(20);
   }, 20_000);
+});
+
+describe('TST-ESIM-001 the meter is of the number asked for (T-1972)', () => {
+  const usage = (iccid: string) => ({ iccid, usedMb: 100, totalMb: 1024, expiresAt: '2026-11-20T00:00:00Z' });
+  function held() {
+    const reads: { ok(): void; fail(): void }[] = [];
+    const esim: EsimUsageApi = { getUsage: (iccid) => new Promise((resolve, reject) => void reads.push({ ok: () => resolve(usage(iccid)), fail: () => reject(new Error('down')) })) };
+    const model = createEsimModel({ club: {} as ClubApi, esim, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club'), now, newKey: () => 'key-1' });
+    return { reads, model };
+  }
+
+  it('while another number is read, and after that read failed, no meter of the earlier one is held', async () => {
+    const { reads, model } = held();
+    const first = model.loadUsage('899');
+    reads[0]!.ok();
+    await first;
+    const second = model.loadUsage('900');
+    expect(model.store.get()).toMatchObject({ status: 'loading', usage: undefined });
+    reads[1]!.fail();
+    await second;
+    expect(model.store.get()).toMatchObject({ status: 'error', usage: undefined });
+  });
+
+  it('a second read of the same number keeps its meter', async () => {
+    const { reads, model } = held();
+    const first = model.loadUsage('899');
+    reads[0]!.ok();
+    await first;
+    const again = model.loadUsage('899');
+    expect(model.store.get().usage?.iccid).toBe('899');
+    reads[1]!.fail();
+    await again;
+    expect(model.store.get().usage?.iccid).toBe('899');
+  });
+});
+
+describe('TST-ESIM-001 what the credit covers at checkout (T-1972, REQ-ESIM-002)', () => {
+  async function checkout(remaining: string, plan: { title: string; minor: string; creditApplies?: boolean }) {
+    const item: CatalogueItem = { sku: 'p', kind: 'esim', title: plan.title, price: { minor: plan.minor, currency: 'USD' }, ...(plan.creditApplies === undefined ? {} : { creditApplies: plan.creditApplies }) };
+    const club = {
+      listCatalogue: async () => ({ items: [item] }),
+      getCapabilities: async () => ({ features: {}, entitlements: { 'esim.dataGb': { remaining, limit: '20', unit: 'gb' } } }),
+    } as unknown as ClubApi;
+    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now, newKey: () => 'key-1' });
+    await model.loadPlans();
+    model.select('p');
+    return model.store.get().checkout!;
+  }
+
+  it('the whole plan: nothing to pay, and the units of the plan', async () => {
+    expect(await checkout('8', { title: 'IL 5 GB / 30 days', minor: '1199', creditApplies: true })).toMatchObject({ creditApplied: true, units: 5, credit: { minor: 1199n }, total: { minor: 0n }, unstated: undefined });
+  });
+
+  it('part of the plan: the matching share, rounded down as the server does, and the rest to pay', async () => {
+    expect(await checkout('3', { title: 'IL 7 GB / 30 days', minor: '1000', creditApplies: true })).toMatchObject({ creditApplied: true, units: 3, credit: { minor: 428n }, total: { minor: 572n }, unstated: undefined });
+  });
+
+  it('no credit left: the price, and nothing said of credit', async () => {
+    expect(await checkout('0', { title: 'IL 5 GB / 30 days', minor: '1199', creditApplies: true })).toMatchObject({ creditApplied: false, credit: undefined, total: { minor: 1199n }, unstated: undefined });
+  });
+
+  it('a catalogue that does not say the credit covers the plan: the price, and that the charge may be lower', async () => {
+    expect(await checkout('5', { title: 'IL 5 GB / 30 days', minor: '1199' })).toMatchObject({ creditApplied: false, credit: undefined, total: { minor: 1199n }, unstated: 5 });
+  });
+
+  it('a plan whose size the title does not say: no figure is made up', async () => {
+    expect(await checkout('5', { title: 'IL Unlimited', minor: '1199', creditApplies: true })).toMatchObject({ creditApplied: false, total: { minor: 1199n }, unstated: 5 });
+  });
 });

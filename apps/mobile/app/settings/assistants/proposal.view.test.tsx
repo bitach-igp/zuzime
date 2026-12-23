@@ -84,6 +84,15 @@ describe('proposal screen (T-1868, TST-AGT-006)', () => {
     expect(text('proposal-limit-now')).toBeUndefined();
   });
 
+  it('T-1971: the assistant\'s name stands with its host, on the proposal and in the list', async () => {
+    const from = { ...base, ...limit(), assistant: { grantId: 'g1', host: 'a.example' } };
+    await mount(from);
+    expect(text('proposal-assistant-host')).toBe(t('connect.host', 'en', { host: '\u2066a.example\u2069' }));
+    cleanup();
+    await mount(from, { open: false });
+    expect(text('proposal-row-i-1')).toContain('Budget Buddy · \u2066a.example\u2069');
+  });
+
   it('a card with no daily limit says so', async () => {
     const { currentDailyLimit: _none, ...change } = limit().change!;
     await mount({ ...base, change });
