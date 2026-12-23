@@ -92,11 +92,12 @@ describe('TST-UX-001 the bundled fonts', () => {
     expect(android.map((p) => path.basename(p))).toEqual(Object.keys(SHA256));
   });
 
-  it('keeps the files as they were published, each family with its licence', () => {
+  it('keeps the files as they were published, each family with its licence, and nothing else', () => {
+    expect(readdirSync(path.join(app, 'fonts')).sort()).toEqual([...Object.keys(SHA256), ...FAMILIES.map((f) => `OFL-${f}.txt`)].sort());
     for (const [file, sha] of Object.entries(SHA256))
-      expect(createHash('sha256').update(readFileSync(path.join(app, 'assets/fonts', file))).digest('hex'), file).toBe(sha);
+      expect(createHash('sha256').update(readFileSync(path.join(app, 'fonts', file))).digest('hex'), file).toBe(sha);
     for (const family of FAMILIES) {
-      const licence = path.join(app, 'assets/fonts', `OFL-${family}.txt`);
+      const licence = path.join(app, 'fonts', `OFL-${family}.txt`);
       expect(existsSync(licence)).toBe(true);
       expect(readFileSync(licence, 'utf8')).toContain('SIL OPEN FONT LICENSE Version 1.1');
     }

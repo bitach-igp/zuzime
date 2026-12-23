@@ -2,14 +2,14 @@
 // theme asks for and served with the app, never from another site. `font-display: fallback` holds text back for about 100 ms at
 // most, then draws the system font, and swaps only if the file comes soon after. A phone has the same files built in by the
 // expo-font plugin (app.json), so it takes `fonts.native.ts` and loads nothing.
-import inter400 from '../assets/fonts/Inter_400Regular.ttf';
-import inter500 from '../assets/fonts/Inter_500Medium.ttf';
-import inter600 from '../assets/fonts/Inter_600SemiBold.ttf';
-import inter700 from '../assets/fonts/Inter_700Bold.ttf';
-import rubik400 from '../assets/fonts/Rubik_400Regular.ttf';
-import rubik500 from '../assets/fonts/Rubik_500Medium.ttf';
-import rubik600 from '../assets/fonts/Rubik_600SemiBold.ttf';
-import rubik700 from '../assets/fonts/Rubik_700Bold.ttf';
+import inter400 from '../fonts/Inter_400Regular.ttf';
+import inter500 from '../fonts/Inter_500Medium.ttf';
+import inter600 from '../fonts/Inter_600SemiBold.ttf';
+import inter700 from '../fonts/Inter_700Bold.ttf';
+import rubik400 from '../fonts/Rubik_400Regular.ttf';
+import rubik500 from '../fonts/Rubik_500Medium.ttf';
+import rubik600 from '../fonts/Rubik_600SemiBold.ttf';
+import rubik700 from '../fonts/Rubik_700Bold.ttf';
 
 const FACES = [
   ['Inter', 400, inter400],
