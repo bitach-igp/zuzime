@@ -1659,9 +1659,11 @@ describe('the member\'s appearance reaches every screen (T-1021, TST-UX-003)', (
     const model = createAppearanceModel({ preferences: { get: async () => ({ receiveCurrency: 'as_sent', theme: 'dark' }), set: async (p) => ({ receiveCurrency: 'as_sent', theme: 'dark', ...p }) }, shared });
     render(<LocaleProvider value="en"><AppearanceView model={model} /></LocaleProvider>);
     await act(async () => undefined);
-    expect(['system', 'light', 'dark'].map((v) => screen.getByTestId(`appearance-${v}`).textContent)).toEqual(['SystemFollow the light or dark setting of your phone.', 'Light', 'Dark✓']);
+    expect(['system', 'light', 'dark'].map((v) => screen.getByTestId(`appearance-${v}`).textContent)).toEqual(['SystemFollow the light or dark setting of your phone.', 'Light', 'Dark']);
+    const selected = () => ['system', 'light', 'dark'].map((v) => screen.getByTestId(`appearance-${v}`).getAttribute('aria-pressed'));
+    expect(selected()).toEqual(['false', 'false', 'true']);
     await act(async () => void fireEvent.click(screen.getByTestId('appearance-light')));
-    expect(screen.getByTestId('appearance-light').textContent).toBe('Light✓');
+    expect(selected()).toEqual(['false', 'true', 'false']);
     expect(shared.store.get().theme).toBe('light');
     expect(screen.getByTestId('appearance-notice')).toBeTruthy();
   });
