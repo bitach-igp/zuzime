@@ -202,7 +202,9 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS.load_credit_refused.hint).toContain('RUN-12');
     // A refusal for a closed member opens this kind too, and then nothing was returned: the label claims no return and the hint tells the two apart.
     expect(KIND_WORDS.load_returned_after_release.label).not.toMatch(/return/i);
-    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/MEMBER_CLOSED: the provider reported no return/);
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/MEMBER_CLOSED: when this case opened the provider had reported no return/);
     expect(KIND_WORDS.load_returned_after_release.hint).toContain('Any other code: the provider reported');
+    // The case does not follow what happens later, so the hint asks for today's state before anyone pays.
+    expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/Before anyone repays the payer, check .*wallet.*other cases.*suspense.*already repaid by a return or by our own refund/);
   });
 });
