@@ -10,7 +10,7 @@ import { createPlansModel, planCard, type CardSheet } from './plans.model.ts';
 const US: OfferedPlan = { planCode: 'demo-club-us', name: 'Demo Club US', version: 1, market: 'US', price: { minor: '4900', currency: 'USD' }, termMonths: 10, monthlyPrice: { minor: '490', currency: 'USD' }, entitlements: { 'esim.dataGb': { limit: '5', unit: 'gb', period: 'month' }, 'p2p.monthlySendMinor': { limit: '100', unit: 'minor', period: 'month' } }, fxMarkupBps: 75 };
 const IL: OfferedPlan = { ...US, planCode: 'demo-club-il', name: 'Demo Club Israel', market: 'IL', price: { minor: '18000', currency: 'ILS' }, monthlyPrice: { minor: '1800', currency: 'ILS' }, entitlements: { 'concierge.calls': { limit: '3', unit: 'calls', period: 'term' } } };
 
-function setup(opts: { tier?: 'T1' | 'T2'; sheet?: 'completed' | 'cancelled'; capabilities?: () => Promise<{ features: Record<string, boolean> }> } = {}) {
+function setup(opts: { tier?: 'T1' | 'T2'; sheet?: 'completed' | 'cancelled'; capabilities?: () => Promise<{ features: Record<string, boolean> }>; onSheet?: () => void } = {}) {
   const pushed: string[] = [];
   const secrets: string[] = [];
   const funder: Pick<FunderApi, 'plans' | 'setupSheet'> = {
@@ -21,6 +21,7 @@ function setup(opts: { tier?: 'T1' | 'T2'; sheet?: 'completed' | 'cancelled'; ca
   const sheet: CardSheet = {
     async present(secret) {
       secrets.push(secret);
+      opts.onSheet?.();
       return opts.sheet ?? 'completed';
     },
   };
@@ -110,5 +111,21 @@ describe('T-1173 plans with the feature off', () => {
     await sheetDown.load();
     await sheetDown.saveCard();
     expect(sheetDown.store.get()).toMatchObject({ mode: 'ready', error: 'common.error.generic' });
+  });
+});
+
+describe('saving a card holds the way back; reading another market does not (T-1943)', () => {
+  it('savingCard is true only while the card is being saved', async () => {
+    const seen: (boolean | undefined)[] = [];
+    const out: { model?: ReturnType<typeof setup>['model'] } = {};
+    const t = setup({ tier: 'T1', onSheet: () => seen.push(out.model!.store.get().savingCard) });
+    const model = (out.model = t.model);
+    await model.load();
+    model.store.subscribe(() => seen.push(model!.store.get().savingCard));
+    await model.setMarket('IL');
+    expect(seen).not.toContain(true);
+    await model.saveCard();
+    expect(seen).toContain(true);
+    expect(model.store.get().savingCard).toBe(false);
   });
 });

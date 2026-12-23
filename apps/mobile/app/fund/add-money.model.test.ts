@@ -8,7 +8,7 @@ import { COPY } from '../../src/i18n.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createPendingLoadStore, type PendingLoad, type PendingLoadStore } from '../../src/pending-load.ts';
 import { recordingOpener, type Opener } from '../../src/linking.ts';
-import { createAddMoneyModel, HOSTED_DETAILS, REQUEST_TIMEOUT_MS, RETURN_GAP_MS, METHODS, methodsFor, type PaymentSheet, parseAmount } from './add-money.model.ts';
+import { createAddMoneyModel, HOSTED_DETAILS, REQUEST_TIMEOUT_MS, RETURN_GAP_MS, METHODS, methodsFor, type PaymentSheet, parseAmount, type AddMoneyModel } from './add-money.model.ts';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const SELF = '0190a0a0-0000-7000-8000-000000000001';
@@ -1437,5 +1437,37 @@ describe('TST-WAL-002 return and expiry (T-1770)', () => {
     const t = await pastBound(fresh());
     await t.refuseLate(refuse(422, 'LIMIT_EXCEEDED'));
     expect(t.model.store.get().error).toEqual({ key: 'fund.limit' });
+  });
+});
+
+describe('a load on its way for the first time holds the way back; a read or a check does not (T-1943)', () => {
+  it('sending is true while confirm posts, and false while a quote is read or a pending payment is checked', async () => {
+    const seen: (boolean | undefined)[] = [];
+    const out: { model?: AddMoneyModel } = {};
+    const t = await hosted({ loads: [pageLoad(), pageLoad()], onPost: () => seen.push(out.model!.store.get().sending) });
+    const model = (out.model = t.model);
+    await model.confirm();
+    expect(model.store.get().sending).toBe(false);
+    await model.checkPending();
+    await model.confirm(); // held: this is a check too
+    expect(seen).toEqual([true, false, false]);
+
+    const quoted: (boolean | undefined)[] = [];
+    const q = setup();
+    await q.model.load();
+    q.model.setAmount('100');
+    q.model.store.subscribe(() => quoted.push(q.model.store.get().sending));
+    await q.model.setPurse('ILS');
+    await q.model.requote();
+    expect(q.quotes.length).toBeGreaterThan(0);
+    expect(quoted).not.toContain(true);
+  });
+
+  it('a refused load lets go', async () => {
+    const t = setup({ loads: [refuse(422, 'LIMIT_EXCEEDED')] });
+    await t.model.load();
+    t.model.setAmount('100');
+    await t.model.confirm();
+    expect([t.model.store.get().sending, t.model.store.get().busy]).toEqual([false, false]);
   });
 });

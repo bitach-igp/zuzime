@@ -17,7 +17,7 @@ export function CurrencyView({ model }: { model: CurrencyModel }) {
   const locale = useLocale();
   useEffect(() => void model.load(), [model]);
   return (
-    <Screen title={t('currency.title', locale)} subtitle={t('currency.subtitle', locale)} testID="screen-currency">
+    <Screen writing={s.saving} title={t('currency.title', locale)} subtitle={t('currency.subtitle', locale)} testID="screen-currency">
       {s.status === 'loading' || s.status === 'idle' ? <Skeleton /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="currency-notice" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="currency-error" /> : null}

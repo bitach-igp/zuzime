@@ -20,7 +20,7 @@ export function RecipientView({ model }: { model: PayModel }) {
     return () => model.leave();
   }, [model]);
   return (
-    <Screen title={t('pay.recipient.title', locale)} testID="screen-pay-recipient" footer={<Button label={t('common.continue', locale)} onPress={model.goAmount} disabled={!s.recipient.trim()} testID="recipient-continue" />}>
+    <Screen writing={s.busy} title={t('pay.recipient.title', locale)} testID="screen-pay-recipient" footer={<Button label={t('common.continue', locale)} onPress={model.goAmount} disabled={!s.recipient.trim()} testID="recipient-continue" />}>
       {s.error ? <PayErrorBanner error={s.error} testID="recipient-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="recipient-notice" /> : null}
       <TextField label={t('pay.recipient.label', locale)} helper={t('pay.recipient.helper', locale)} value={s.recipient} onChangeText={model.setRecipient} autoCapitalize="none" autoCorrect={false} testID="recipient-input" />
