@@ -7,6 +7,7 @@ import type { EsimUsage } from '@zuz/ports';
 import type { Locale } from './i18n.ts';
 import type { PushRegistrar } from './push.ts';
 import type { Session } from './session.ts';
+import type { SignOutCall } from './sign-out.ts';
 
 export type OtpStart = Schemas['OtpStart'];
 export type OtpVerify = Schemas['OtpVerify'];
@@ -710,6 +711,8 @@ export interface Api {
   fundingLinks: FundingLinkApi;
   /** The push token's server side (T-1258): register with the current access token, remove with the one held before sign-out. */
   push: PushRegistrar;
+  /** Ends the server session of the refresh token it is given (T-1743). For `createSignOut`; a screen signs out through `useSignOut`. */
+  session: { signOut: SignOutCall };
 }
 
 export const ApiContext = createContext<Api | undefined>(undefined);
@@ -734,7 +737,7 @@ export function subjectOf(accessToken: string | undefined): string | undefined {
 
 /**
  * Binds the generated SDK client. `extras` cover operations the contract does not expose yet, and `clientFor`, a client that sends the
- * given access token and no other (the push removal runs after sign-out, when the session has none to give).
+ * given token and no other (the push removal and the sign-out run after the session was cleared, when it has none to give).
  */
 export function sdkApi(client: Client, session: Session, extras: PinnedExtras & { esim: EsimUsageApi; paymentMethods?: () => Promise<readonly SavedPaymentMethod[]> }): Api {
   return {
@@ -865,6 +868,9 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     push: {
       register: (pushToken) => client.post('/me/push-token', { body: { pushToken } }),
       remove: (accessToken) => extras.clientFor(accessToken).delete('/me/push-token'),
+    },
+    session: {
+      signOut: (refreshToken, signal) => extras.clientFor(refreshToken).post('/auth/sign-out', { signal }),
     },
     esim: extras.esim,
     agent: {

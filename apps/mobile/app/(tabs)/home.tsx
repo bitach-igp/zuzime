@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useApi } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
 import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
-import { Avatar, Banner, BalanceHero, Button, Card, Icon, ListRow, Screen, Skeleton, Txt, type IconName } from '../../src/components/index.ts';
+import { Avatar, Banner, BalanceHero, Button, Card, Icon, ListRow, Screen, SectionTitle, Skeleton, Txt, type IconName } from '../../src/components/index.ts';
 import { useTheme } from '../../src/theme.ts';
 import { t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useWholeWords, WHOLE_WORDS } from '../../src/whole-words.ts';
@@ -17,7 +17,8 @@ import { useSession } from '../../src/session.ts';
 import { createIntentGate, createProfileGate } from '../intent.model.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { useRouter } from '../../src/navigation.ts';
-import { createHomeModel, fmt, frozenCard, greeting, heroActions, heroOf, incidentBanner, kycCard, listActions, moneyOn, purseRows, rowText, showBalanceHero, showRecentActivity, signedAmount, walletOn, type HomeModel, type QuickAction } from './home.model.ts';
+import { activityRow, recentRows, whenText } from './activity.model.ts';
+import { createHomeModel, fmt, frozenCard, greeting, heroActions, heroOf, incidentBanner, kycCard, listActions, moneyOn, purseRows, showBalanceHero, showRecentActivity, walletOn, type HomeModel, type QuickAction } from './home.model.ts';
 
 /** The short word and the icon of each action in the row; its spoken name is the long one. */
 const FACE: Partial<Record<QuickAction, { word: CopyKey; icon: IconName }>> = {
@@ -46,6 +47,7 @@ export function HomeView({ model }: { model: HomeModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const router = useRouter();
+  const th = useTheme();
   useEffect(() => void model.load(), [model]);
   // The title and the avatar take a name only from a finished load: while loading, or with none, "Hi" and the person icon.
   const name = s.mode === 'ready' ? s.firstName || s.displayName : undefined;
@@ -74,7 +76,9 @@ export function HomeView({ model }: { model: HomeModel }) {
   // T-1695: and none while the identity surface is off.
   const identity = moneyOn(s.service) ? kycCard(s.kyc, s.kycOff) : undefined;
   const frozen = frozenCard(s.cards);
-  const recent = model.groups().flatMap((g) => g.items).slice(0, 5);
+  // T-1947: the newest five of both purses, each opening its own.
+  const recent = recentRows(s.accounts, s.transactions, 5);
+  const firstPurse = purseRows(s.accounts)[0]?.accountId;
   const incident = incidentBanner(s.service);
   const actions = listActions(s.service);
   const row = heroActions(s.service);
@@ -163,24 +167,17 @@ export function HomeView({ model }: { model: HomeModel }) {
         </Card>
       ) : null}
       {activity ? (
-        <Card testID="home-recent">
-          <Txt variant="headline">{t('home.recent', locale)}</Txt>
-          {s.activityUnavailable ? <Txt tone="secondary">{t('home.unavailable', locale)}</Txt> : null}
-          {recent.map((tx, i) => {
-            const { title, subtitle } = rowText(tx, locale);
-            return (
-              <ListRow
-                key={tx.id}
-                title={title}
-                subtitle={subtitle}
-                trailing={fmt(signedAmount(tx), locale)}
-                onPress={() => router.push(`/wallet/transaction?id=${encodeURIComponent(tx.id)}&account=${encodeURIComponent(s.selectedAccountId ?? '')}`)}
-                last={i === recent.length - 1}
-                testID={`home-tx-${tx.id}`}
-              />
-            );
-          })}
-        </Card>
+        <View testID="home-recent" style={{ gap: th.space[3] }}>
+          <SectionTitle title={t('home.recent', locale)} {...(firstPurse ? { action: { label: t('home.seeAll', locale), onPress: () => model.goWallet(firstPurse), testID: 'home-see-all' } } : {})} />
+          {s.activityUnavailable || recent.length ? (
+            <Card>
+              {s.activityUnavailable ? <Txt tone="secondary">{t('home.unavailable', locale)}</Txt> : null}
+              {recent.map(({ accountId, tx }) => (
+                <ListRow key={`${accountId}:${tx.id}`} {...activityRow(tx, locale, whenText(tx.at, model.now(), locale))} onPress={() => router.push(`/wallet/transaction?id=${encodeURIComponent(tx.id)}&account=${encodeURIComponent(accountId)}`)} testID={`home-tx-${tx.id}`} />
+              ))}
+            </Card>
+          ) : null}
+        </View>
       ) : null}
     </Screen>
   );

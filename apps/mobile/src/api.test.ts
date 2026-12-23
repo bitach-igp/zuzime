@@ -1184,3 +1184,25 @@ describe('notification preferences calls can be abandoned (T-1844)', () => {
     expect(signals.map((s) => s?.aborted)).toEqual([true, true]);
   });
 });
+
+describe('sign-out binding (T-1743, REQ-AUTH-007)', () => {
+  it('one POST with the given refresh token as the bearer: no body, no key, no step-up, and nothing asked of the signed-in session', async () => {
+    const seen: { method: string | undefined; path: string; body: unknown; headers: Headers; signal: AbortSignal | null | undefined }[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ method: init?.method, path: new URL(url).pathname, body: init?.body, headers: new Headers(init?.headers), signal: init?.signal });
+      return new Response(null, { status: 204 });
+    }) as typeof globalThis.fetch;
+    const renew = vi.fn(async () => 'ACCESS-OF-THE-NEXT-MEMBER');
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: renew });
+    const clientFor = (token: string) => createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: () => token });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, clientFor, renew } as unknown as Parameters<typeof sdkApi>[2]);
+    const abort = new AbortController();
+    await expect(api.session.signOut('REFRESH-1', abort.signal)).resolves.toBeUndefined();
+    expect(seen.map(({ method, path, body }) => ({ method, path, body }))).toEqual([{ method: 'POST', path: '/v1/auth/sign-out', body: undefined }]);
+    expect(seen[0]!.headers.get('authorization')).toBe('Bearer REFRESH-1');
+    for (const h of ['x-step-up', 'idempotency-key']) expect(seen[0]!.headers.has(h), h).toBe(false);
+    expect(renew).not.toHaveBeenCalled();
+    abort.abort();
+    expect(seen[0]!.signal?.aborted).toBe(true);
+  });
+});
