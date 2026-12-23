@@ -1,12 +1,12 @@
 // M23 lost or stolen: close the card now, remove it from every wallet, and go straight to the
 // replacement order for a physical card. Closing needs a fresh passkey step-up.
 import { useEffect } from 'react';
-import { Banner, Button, Card, ListRow, Screen, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, Screen, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
 import { useFlowEnd } from '../../src/flow-end.ts';
-import type { CardModel, LostReason } from './card.model.ts';
+import { newCardOffered, type CardModel, type LostReason } from './card.model.ts';
 import { NewCardOffer, useChosenCard, useCardModel } from './index.tsx';
 
 export default function LostCardScreen() {
@@ -29,8 +29,10 @@ export function LostCardView({ model }: { model: CardModel }) {
   const done = s.notice === 'card.lost.done' || card?.status === 'closed' || replaced;
   // Back waits for the answer to what was asked (T-1958), so that it is read here.
   const leave = useFlowEnd(s.busy ? { href: '/card', blocked: true } : done ? { href: '/card' } : {});
+  // One primary button: while a new card is offered here, "Done" is the second.
+  const offering = card?.type === 'virtual' && card.status === 'closed' && newCardOffered(s);
   return (
-    <Screen title={t(replaced ? 'card.title' : 'card.lost.title', locale)} {...(card ? { subtitle: `${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}` } : {})} testID="screen-card-lost" {...(done ? { footer: <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> } : {})}>
+    <Screen title={t(replaced ? 'card.title' : 'card.lost.title', locale)} {...(card ? { subtitle: `${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}` } : {})} testID="screen-card-lost" {...(done ? { footer: <Button label={t('common.done', locale)} variant={offering ? 'secondary' : 'primary'} onPress={leave} testID="flow-done" /> } : {})}>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="lost-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="lost-done" /> : null}
@@ -39,8 +41,8 @@ export function LostCardView({ model }: { model: CardModel }) {
         <>
           <Txt>{t(s.physicalOn ? 'card.lost.body' : 'card.lost.body.noReplacement', locale)}</Txt>
           <Card>
-            {REASONS.map((r, i) => (
-              <ListRow key={r} title={t(`card.lost.reason.${r}`, locale)} onPress={() => void model.reportLost(r)} last={i === REASONS.length - 1} testID={`lost-${r}`} />
+            {REASONS.map((r) => (
+              <Button key={r} label={t(`card.lost.reason.${r}`, locale)} variant="quietDanger" onPress={() => void model.reportLost(r)} testID={`lost-${r}`} />
             ))}
           </Card>
         </>
