@@ -1037,7 +1037,7 @@ describe('T-1196: the hedge leg on the router (TST-FX-006, TST-FX-007)', () => {
       expect((await balances(trader)).usd - before.usd).toBe(1_000n);
     });
 
-    it("interleaving 3: B voids between A's submit and A's reserve; A reserves, its record is refused, it returns the reserve and answers 409 QUOTE_EXPIRED", async () => {
+    it("interleaving 3: B voids between A's submit and A's reserve; A finds the conversion failed, reserves nothing and answers 409 QUOTE_EXPIRED", async () => {
       const e = env();
       const q = await e.svc.quote(trader, usd10, 'h33-i3-q', t0);
       const before = await balances(trader);
@@ -1061,7 +1061,8 @@ describe('T-1196: the hedge leg on the router (TST-FX-006, TST-FX-007)', () => {
       expect(b).toMatchObject({ code: 'QUOTE_EXPIRED' });
       expect(ra).toMatchObject({ code: 'QUOTE_EXPIRED' });
       expect(await state('h33-i3')).toBe('failed');
-      expect(await unreserved('h33-i3')).toBe(1);
+      // T-1965: the reserve is posted only while the transfer is submitted, so there is nothing to return.
+      expect(await unreserved('h33-i3')).toBe(0);
       expect(await journalCount('h33-i3')).toBe(0);
       expect(converts(e)).toEqual([]);
       expect(await attempts('h33-i3')).toEqual([]);

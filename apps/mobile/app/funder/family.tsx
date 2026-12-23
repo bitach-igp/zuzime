@@ -52,7 +52,7 @@ export function FamilyView({ model, openBilling }: { model: FamilyModel; openBil
   }
   const other = s.shown === 'USD' ? 'ILS' : 'USD';
   return (
-    <Screen title={t('family.title', locale)} testID="screen-family" footer={<Button label={t('family.invite', locale)} variant="secondary" onPress={model.inviteSomeone} testID="family-invite" />}>
+    <Screen writing={s.busy} title={t('family.title', locale)} testID="screen-family" footer={<Button label={t('family.invite', locale)} variant="secondary" onPress={model.inviteSomeone} testID="family-invite" />}>
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="family-notice" /> : null}
       <Button label={t('family.showIn', locale, { currency: other })} variant="tertiary" onPress={model.toggleCurrency} testID="family-currency" />

@@ -30,7 +30,7 @@ export function ActivateCardView({ model }: { model: CardModel }) {
     <Button label={t('card.activate.action', locale)} onPress={() => void model.activate()} loading={s.busy} disabled={s.last4.length !== 4} testID="activate-submit" />
   );
   return (
-    <Screen title={t('card.activate.title', locale)} {...(done ? {} : { subtitle: t('card.activate.body', locale) })} testID="screen-card-activate" footer={footer}>
+    <Screen writing={s.busy} title={t('card.activate.title', locale)} {...(done ? {} : { subtitle: t('card.activate.body', locale) })} testID="screen-card-activate" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="activate-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="activate-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="activate-done" /> : null}
