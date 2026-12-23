@@ -9,6 +9,7 @@ import { money, Secret, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -23,6 +24,7 @@ import { runSend, settleKey } from './send.ts';
 let db: TestDatabase;
 let app: App;
 let host: SimulatorHost;
+const directory = new InMemoryIdentityRepository();
 const NOW = new Date('2026-11-10T09:00:00Z');
 let now = NOW;
 
@@ -59,7 +61,7 @@ const inbox = async (m: Member) => ((await call(m, 'GET', '/v1/requests')).body 
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost();
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) });
+  app = createApp({ db, identity: directory, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) });
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -520,7 +522,7 @@ describe('T-1961 TST-PAY-004 one split per key', () => {
     for (const total of ['15000', '30000']) {
       const again = await post(a, 't1961-changed', [b, c], total, 'other');
       expect(again.status).toBe(201);
-      expect(again.body).toMatchObject({ id: first.id, share: ils('5000'), requests: first.requests });
+      expect(again.body).toMatchObject({ id: first.id, total: ils('10000'), share: ils('5000'), requests: first.requests });
     }
     expect((await rows('t1961-changed')).map((x) => [x.payer_party_id, x.amount_minor, x.note])).toEqual([[b.partyId, '5000', null]]);
   });
@@ -531,8 +533,46 @@ describe('T-1961 TST-PAY-004 one split per key', () => {
     await left('t1961-partial:0', a, b, splitId);
     const again = await post(a, 't1961-partial', [b, c], '7500', 'gift');
     expect(again.status).toBe(201);
-    expect(again.body).toMatchObject({ id: splitId, share: ils('2500'), requests: [{ payerPartyId: b.partyId, amount: ils('2500') }] });
+    expect(again.body).toMatchObject({ id: splitId, total: ils('5000'), share: ils('2500'), requests: [{ payerPartyId: b.partyId, amount: ils('2500') }] });
     expect(await rows('t1961-partial')).toHaveLength(1);
+  });
+
+  it('a repeat answers the total the stored rows give: one share for each request and one for the requester, without the remainder', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    expect((await post(a, 't1961-remainder', [b, c], '10000')).body).toMatchObject({ total: ils('10000'), share: ils('3333') });
+    expect((await post(a, 't1961-remainder', [b, c], '10000')).body).toMatchObject({ total: ils('9999'), share: ils('3333') });
+  });
+
+  it('a repeat after a participant closed their account answers the stored split, and nobody is asked twice', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    const first = (await post(a, 't1961-closed', [b, c], '9000')).body as SplitView;
+    await directory.setUserStatus(c.partyId, 'closed');
+    const again = await post(a, 't1961-closed', [b, c], '9000');
+    expect(again.status).toBe(201);
+    expect(again.body).toEqual(first);
+    expect(await rows('t1961-closed')).toHaveLength(2);
+    // A new key is still refused for the closed account.
+    expect((await post(a, 't1961-closed-new', [b, c], '9000')).body).toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('a repeated POST /requests after the payer closed their account answers the stored request', async () => {
+    const [a, b] = [await person(), await person()];
+    const ask = () => call(a, 'POST', '/v1/requests', { payerPartyId: b.partyId, amount: ils('700') }, { 'idempotency-key': 't1961-ask-closed' });
+    const first = (await ask()).body;
+    await directory.setUserStatus(b.partyId, 'closed');
+    const again = await ask();
+    expect(again.status).toBe(201);
+    expect(again.body).toEqual(first);
+  });
+
+  it('another member\'s POST /requests key is IDEMPOTENCY_CONFLICT and never their request', async () => {
+    const [a, b, d] = [await person(), await person(), await person()];
+    const ask = (m: Member) => call(m, 'POST', '/v1/requests', { payerPartyId: b.partyId, amount: ils('700') }, { 'idempotency-key': 't1961-ask-owned' });
+    await ask(a);
+    const r = await ask(d);
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(r.body).not.toHaveProperty('requesterPartyId');
   });
 
   it('a split under a longer key that starts with this key is not this split', async () => {

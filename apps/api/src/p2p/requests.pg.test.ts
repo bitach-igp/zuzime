@@ -32,6 +32,7 @@ run('one outcome per payment request on real Postgres', () => {
   let appDb: PgDatabase;
   let seed: App;
   let sut: App;
+  const identity = new InMemoryIdentityRepository();
 
   async function member(): Promise<string> {
     const s = seed.services;
@@ -59,7 +60,7 @@ run('one outcome per payment request on real Postgres', () => {
     expect((await appDb.query<{ u: string }>('select current_user as u')).rows[0]!.u).toBe('club_app');
     const host = new SimulatorHost();
     freshSimulatorIds([host]);
-    const common = { identity: new InMemoryIdentityRepository(), registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) };
+    const common = { identity, registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) };
     seed = createApp({ ...common, db: owner });
     sut = createApp({ ...common, db: appDb });
   }, 90_000);
@@ -162,13 +163,9 @@ run('one outcome per payment request on real Postgres', () => {
     expect(await available(a)).toBe(5_000n);
   });
 
-  // T-1961. An owner transaction holds an uncommitted row under the split's first request key, so the first call is parked at its
-  // insert; the second is started behind it, and the owner rolls back.
-  it('two concurrent splits with one key make one split, one request for each other participant, and both answer it', async () => {
-    const [a, b, c] = [await member(), await member(), await member()];
-    const key = `t1961-${rnd()}`;
-    const body = { total: { minor: '9000', currency: 'ILS' }, participants: [b, c] };
-    const call = () => sut.services.requests.split(a, body, key, NOW);
+  // T-1961. An owner transaction holds an uncommitted row under `key`, so a call that inserts that key is parked there; the owner
+  // rolls back when `body` is done, so only the calls' own rows remain.
+  async function holding(key: string, requester: string, payer: string, body: () => Promise<void>): Promise<void> {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     let locked!: () => void;
@@ -177,7 +174,7 @@ run('one outcome per payment request on real Postgres', () => {
       await tx.query(
         `insert into ops.payment_request (id, idempotency_key, requester_party_id, payer_party_id, amount_minor, currency, status, created_at, expires_at, updated_at)
          values ($1, $2, $3, $4, 1, 'ILS', 'open', $5, $5, $5)`,
-        [uuidv7(NOW), `${key}:0`, a, b, NOW],
+        [uuidv7(NOW), key, requester, payer, NOW],
       );
       locked();
       await gate;
@@ -185,22 +182,120 @@ run('one outcome per payment request on real Postgres', () => {
     });
     holder.catch(() => undefined);
     await got;
-    const calls: ReturnType<typeof call>[] = [];
     try {
-      for (const n of [1, 2]) {
-        calls.push(call());
-        calls[n - 1]!.catch(() => undefined);
-        await waitForWaiters(n);
-      }
+      await body();
     } finally {
       release();
       await holder.catch(() => undefined);
     }
+  }
+  const quiet = <T,>(p: Promise<T>): Promise<T> => (p.catch(() => undefined), p);
+  const nine = { minor: '9000', currency: 'ILS' };
+  const splitBy = (by: string, others: string[], key: string) => sut.services.requests.split(by, { total: nine, participants: others }, key, NOW);
+  const askBy = (by: string, payer: string, key: string) => sut.services.requests.create(by, { payerPartyId: payer, amount: { minor: '100', currency: 'ILS' } }, key, NOW);
+  const under = async (key: string) =>
+    (await owner.query<{ idempotency_key: string; requester_party_id: string; payer_party_id: string; split_id: string | null }>(
+      'select idempotency_key, requester_party_id, payer_party_id, split_id from ops.payment_request where idempotency_key = $1 or idempotency_key like $2 order by idempotency_key', [key, `${key}:%`])).rows;
+  const conflict = { status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } };
+  const people = async (n: number) => {
+    const out: string[] = [];
+    for (let i = 0; i < n; i += 1) out.push(await member());
+    return out;
+  };
+
+  it('two concurrent splits with one key make one split, one request for each other participant, and both answer it', async () => {
+    const [a, b, c] = await people(3) as [string, string, string];
+    const key = `t1961-${rnd()}`;
+    const calls: ReturnType<typeof splitBy>[] = [];
+    await holding(`${key}:0`, a, b, async () => {
+      for (const n of [1, 2]) {
+        calls.push(quiet(splitBy(a, [b, c], key)));
+        await waitForWaiters(n);
+      }
+    });
+    const [first, second] = await Promise.all(calls);
+    expect(second).toEqual({ ...first!, total: { minor: '9000', currency: 'ILS' } });
+    expect(first!.requests.map((x) => x.payerPartyId)).toEqual([b, c]);
+    expect((await under(key)).map((x) => [x.split_id, x.payer_party_id])).toEqual([b, c].map((p) => [first!.id, p]));
+  });
+
+  it('a retry sent while the first split is still being written, a participant now closed, waits and answers that split', async () => {
+    const [a, b, c] = await people(3) as [string, string, string];
+    const key = `t1961-${rnd()}`;
+    const calls: ReturnType<typeof splitBy>[] = [];
+    await holding(`${key}:0`, a, b, async () => {
+      calls.push(quiet(splitBy(a, [b, c], key)));
+      await waitForWaiters(1);
+      await identity.setUserStatus(c, 'closed');
+      calls.push(quiet(splitBy(a, [b, c], key)));
+      await waitForWaiters(2);
+    });
     const [first, second] = await Promise.all(calls);
     expect(second).toEqual(first);
-    expect(first!.requests.map((x) => x.payerPartyId)).toEqual([b, c]);
-    const stored = await owner.query<{ split_id: string; payer_party_id: string }>('select split_id, payer_party_id from ops.payment_request where requester_party_id = $1 order by idempotency_key', [a]);
-    expect(stored.rows).toEqual([b, c].map((p) => ({ split_id: first!.id, payer_party_id: p })));
+    expect(await under(key)).toHaveLength(2);
+  });
+
+  it('two members with one split key: one split, and the other member is refused with nothing written', async () => {
+    const [a, b, d, e] = await people(4) as [string, string, string, string];
+    const key = `t1961-${rnd()}`;
+    const calls: Promise<unknown>[] = [];
+    await holding(`${key}:0`, a, b, async () => {
+      calls.push(quiet(splitBy(a, [b], key)));
+      await waitForWaiters(1);
+      calls.push(quiet(splitBy(d, [e], key)));
+      await waitForWaiters(2);
+    });
+    const [first, second] = await Promise.allSettled(calls);
+    expect(first).toMatchObject({ status: 'fulfilled', value: { requests: [{ requesterPartyId: a, payerPartyId: b }] } });
+    expect(second).toMatchObject(conflict);
+    expect((await under(key)).map((x) => x.requester_party_id)).toEqual([a]);
+  });
+
+  it('two members with one POST /requests key: one request, and the other member never gets it', async () => {
+    const [a, b, d, e] = await people(4) as [string, string, string, string];
+    const key = `t1961-${rnd()}`;
+    const calls: Promise<unknown>[] = [];
+    await holding(key, a, b, async () => {
+      calls.push(quiet(askBy(a, b, key)));
+      await waitForWaiters(1);
+      calls.push(quiet(askBy(d, e, key)));
+      await waitForWaiters(2);
+    });
+    const results = await Promise.allSettled(calls);
+    const rows = await under(key);
+    expect(rows).toHaveLength(1);
+    const won = results.filter((r) => r.status === 'fulfilled');
+    expect(won).toMatchObject([{ value: { requesterPartyId: rows[0]!.requester_party_id } }]);
+    expect(results.filter((r) => r.status === 'rejected')).toMatchObject([conflict]);
+  });
+
+  it('a request written under a split key first: the split is refused and leaves none of its own', async () => {
+    const [a, b, c, d] = await people(4) as [string, string, string, string];
+    const key = `t1961-${rnd()}`;
+    let split!: Promise<unknown>;
+    await holding(`${key}:0`, a, b, async () => {
+      split = quiet(splitBy(a, [b, c], key));
+      await waitForWaiters(1);
+      await askBy(d, b, `${key}:1`);
+    });
+    expect((await Promise.allSettled([split]))[0]).toMatchObject(conflict);
+    expect((await under(key)).map((x) => [x.idempotency_key, x.requester_party_id])).toEqual([[`${key}:1`, d]]);
+  });
+
+  it('a split written first: another member\'s request under one of its keys is refused, not answered with the split\'s row', async () => {
+    const [a, b, c, d, e] = await people(5) as [string, string, string, string, string];
+    const key = `t1961-${rnd()}`;
+    const calls: Promise<unknown>[] = [];
+    await holding(`${key}:2`, a, b, async () => {
+      calls.push(quiet(splitBy(a, [b, c, e], key)));
+      await waitForWaiters(1);
+      calls.push(quiet(askBy(d, b, `${key}:1`)));
+      await waitForWaiters(2);
+    });
+    const [split, ask] = await Promise.allSettled(calls);
+    expect(split).toMatchObject({ status: 'fulfilled' });
+    expect(ask).toMatchObject(conflict);
+    expect((await under(key)).map((x) => x.requester_party_id)).toEqual([a, a, a]);
   });
 
   it('a refusal for funds and a post of the same send key give one outcome: failed with no journal, or posted with one', async () => {

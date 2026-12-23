@@ -136,20 +136,25 @@ export class PaymentRequestService {
   /** POST /requests. Idempotent by key. */
   async create(requesterPartyId: string, body: unknown, key: string, now: Date): Promise<PaymentRequestView> {
     const b = (body ?? {}) as { payerPartyId?: unknown; amount?: unknown; note?: unknown };
+    // A repeat answers what is stored, whatever has happened since to the payer (T-1961).
+    const stored = await this.byKey(key);
+    if (stored?.requesterPartyId === requesterPartyId) return view(stored);
     const payer = await this.member(b.payerPartyId, 'payerPartyId');
     if (payer === requesterPartyId) throw new DomainError('VALIDATION_FAILED', 'You cannot request money from yourself');
     const amount = parseAmount(b.amount);
     const note = parseNote(b.note);
-    const existing = await this.byKey(key);
-    if (existing) {
-      if (existing.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
-      return view(existing);
-    }
-    return view(await this.insert({ key, requester: requesterPartyId, payer, amount, note, now }));
+    // `insert` answers the row already under the key when there is one, which can be another member's.
+    const made = await this.insert({ key, requester: requesterPartyId, payer, amount, note, now });
+    if (made.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
+    return view(made);
   }
 
   /** POST /splits: one request per other participant, all or none, once per key (T-1961). */
   async split(requesterPartyId: string, body: unknown, key: string, now: Date): Promise<SplitView> {
+    // A repeat answers the member's own stored split before anything in the body is checked: a participant may have left since.
+    // The lock makes a repeat that overtakes the first call wait for it.
+    const stored = await this.db.transaction((tx) => this.lockedSplit(tx, key));
+    if (stored[0]?.requesterPartyId === requesterPartyId) return storedSplit(stored);
     const b = (body ?? {}) as { total?: unknown; participants?: unknown; note?: unknown };
     const total = parseAmount(b.total);
     if (!Array.isArray(b.participants) || b.participants.length === 0) throw new DomainError('VALIDATION_FAILED', 'participants must list the other members');
@@ -165,15 +170,10 @@ export class PaymentRequestService {
     const share = splitShares(total, others.length + 1);
     if (share.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'The total is too small to split');
     return this.db.transaction(async (tx) => {
-      // One split per key (T-1961). The lock comes first and is held to the commit, so a second call with the key waits and then
-      // reads the first one's rows: a fresh statement under READ COMMITTED. A stronger level would keep an older snapshot.
-      const lock = await tx.query<{ level: string }>(`select current_setting('transaction_isolation') as level from (select pg_advisory_xact_lock(hashtextextended('split-key:' || $1::text, 0))) l`, [key]);
-      if (lock.rows[0]?.level !== 'read committed') throw new Error('a split needs READ COMMITTED');
-      // A repeat answers what is stored and adds nothing: the first body is not kept, so it cannot be told from a changed one.
-      const existing = await this.bySplitKey(tx, key);
+      const existing = await this.lockedSplit(tx, key);
       if (existing.length > 0) {
         if (existing[0]!.requesterPartyId !== requesterPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
-        return { id: existing[0]!.splitId!, total: toWire(total), share: toWire(existing[0]!.amount), requests: existing.map(view) };
+        return storedSplit(existing);
       }
       const splitId = uuidv7(now);
       const requests: PaymentRequest[] = [];
@@ -313,6 +313,16 @@ export class PaymentRequestService {
     return r.rows[0] ? toRequest(r.rows[0]) : undefined;
   }
 
+  /**
+   * One split per key (T-1961): the lock comes first and is held to the commit, so a second call with the key waits and then
+   * reads the first one's rows, in a fresh statement under READ COMMITTED. A stronger level would keep an older snapshot.
+   */
+  private async lockedSplit(tx: SqlClient, key: string): Promise<PaymentRequest[]> {
+    const lock = await tx.query<{ level: string }>(`select current_setting('transaction_isolation') as level from (select pg_advisory_xact_lock(hashtextextended('split-key:' || $1::text, 0))) l`, [key]);
+    if (lock.rows[0]?.level !== 'read committed') throw new Error('a split needs READ COMMITTED');
+    return this.bySplitKey(tx, key);
+  }
+
   /** The requests of the split under this key, in the order they were made: `{key}:{index}` and nothing longer. */
   private async bySplitKey(tx: SqlClient, key: string): Promise<PaymentRequest[]> {
     const r = await tx.query<Row>(`select * from ops.payment_request where idempotency_key like $1 and split_id is not null`, [`${key.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_')}:%`]);
@@ -349,6 +359,17 @@ export class PaymentRequestService {
       if (!t || (answers(t, req) && !ENDED.has(t.state))) return key;
     }
   }
+}
+
+/**
+ * A stored split as answered to a repeat, which adds nothing: the first body is not kept, so it cannot be told from a changed one.
+ * The total is what the rows give, one share for each request and one for the requester; the remainder the requester absorbed
+ * (less than one minor unit for each share) is not stored and is not in it.
+ */
+function storedSplit(requests: PaymentRequest[]): SplitView {
+  const { splitId, amount } = requests[0]!;
+  const total = money(amount.minor * BigInt(requests.length + 1), amount.currency);
+  return { id: splitId!, total: toWire(total), share: toWire(amount), requests: requests.map(view) };
 }
 
 function parseAmount(v: unknown): Money {
