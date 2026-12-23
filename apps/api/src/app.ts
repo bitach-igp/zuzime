@@ -523,7 +523,7 @@ function buildServices(o: AppOptions) {
   if (o.registry.bindingFor('bank', o.market)) webhooks.bind(BANK_PROVIDER, { verifier: bankCreditVerifier(o.registry.resolve<BankPort>('bank', o.market)), process: (e) => deposits.applyBankEvent(e, clock.now()).then(() => undefined) });
   const usFunding = new InstitutionUsFunding({ db: o.db, flags, audit, kyb: kybGate, registry: o.registry, deposits, usBanking, collectionCounterpartyRef: () => o.usCollectionCounterpartyRef, collectionAccountRef: () => o.usCollectionAccountRef });
   const revoker = new SocialTokenRevoker({ db: o.db, links: socialLinks, port: () => o.registry.resolve<FederatedIdPPort>('federated-idp', o.market) });
-  const memberPasskeys = new MemberPasskeys({ identity, audit });
+  const memberPasskeys = new MemberPasskeys({ identity, audit, events: authEvents, notify: notifyPort, db: o.db });
   const memberDevices = new MemberDevices({ identity, tokens, audit });
   const memberSocialLinks = new MemberSocialLinks({ social, links: socialLinks, identity, revoker, events: authEvents });
   const erasure = new ErasureService({ db: o.db, pii, audit });

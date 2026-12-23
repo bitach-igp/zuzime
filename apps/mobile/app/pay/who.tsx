@@ -8,7 +8,7 @@ import { useEffect } from 'react';
 import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { usePayModel } from './index.tsx';
+import { PerDiemNotice, usePayModel } from './index.tsx';
 import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, QUALIFICATION_BASES, WHO_NAME_MAX, whoStepsOf, type PayModel } from './pay.model.ts';
 
 export default function WhoScreen() {
@@ -41,6 +41,7 @@ export function WhoView({ model }: { model: PayModel }) {
         </>
       }
     >
+      <PerDiemNotice model={model} />
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="who-error" /> : null}
       {s.who.prefilled ? (
         <Txt variant="caption" tone="secondary" testID="who-prefilled">
