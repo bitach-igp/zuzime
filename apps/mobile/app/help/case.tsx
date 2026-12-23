@@ -1,7 +1,7 @@
 // One help case (T-1859, REQ-MKT-001): its messages and, while it is open, a reply. Read again every 15 seconds while this screen
 // is open and in front. A message is untrusted text: plain text only, nothing in it is tappable.
 import { useEffect, useMemo } from 'react';
-import { AppState, View } from 'react-native';
+import { AppState, Platform, View } from 'react-native';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { intlLocale, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
@@ -9,6 +9,15 @@ import { useParams } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
 import { createCaseModel, MAX_MESSAGE, messageLength, plainText, type CaseModel } from './cases.model.ts';
 import { useCaseDeps } from './cases.tsx';
+
+/**
+ * In a message that reads right to left, a phone number written with spaces is drawn group by group from the right. Held left to
+ * right (T-1951); a message that reads left to right, and the spoken text, stay as they came.
+ */
+const ltrNumbers = (body: string): string => (/^[^\p{L}]*[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(body) ? body.replace(/\+?\d(?:[\d ()-]*\d)+/g, '\u2066$&\u2069') : body);
+
+/** The message's own direction, from its first letter. A browser needs its own word for it. */
+const OWN_DIRECTION = (Platform.OS === 'web' ? { unicodeBidi: 'plaintext' } : { writingDirection: 'auto' }) as object;
 
 export default function CaseScreen() {
   const deps = useCaseDeps();
@@ -38,7 +47,10 @@ export function CaseView({ model }: { model: CaseModel }) {
       {s.status === 'loading' ? <Skeleton /> : null}
       {s.status === 'notFound' ? <Banner tone="info" body={t('helpCases.notFound', locale)} testID="case-not-found" /> : null}
       {s.status === 'error' && s.loadError ? <Banner tone="danger" body={t(s.loadError, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="case-load-error" /> : null}
-      {thread?.messages.map((m, i) => {
+      {/* On native the messages mirror with I18nManager; react-native-web needs the direction. */}
+      {thread?.messages.length ? (
+        <View style={[{ gap: th.space[3] }, Platform.OS === 'web' ? { direction: locale === 'he' ? 'rtl' : 'ltr' } : null]}>
+          {thread.messages.map((m, i) => {
         const who = t(`helpCases.from.${m.from}`, locale);
         const body = plainText(m.text);
         const at = new Date(m.at).toLocaleString(intlLocale(locale), { dateStyle: 'short', timeStyle: 'short' });
@@ -53,19 +65,19 @@ export function CaseView({ model }: { model: CaseModel }) {
               maxWidth: '85%',
               gap: th.space[1],
               padding: th.space[3],
-              borderRadius: th.radius.md,
-              borderWidth: th.borderWidth.default,
-              borderColor: th.color.border.default,
+              borderRadius: th.radius.lg,
               backgroundColor: m.from === 'member' ? th.color.action.primarySubtle : th.color.bg.surface,
               overflow: 'hidden',
             }}
           >
             <Txt variant="caption" tone="secondary">{who}</Txt>
-            <Txt dataDetectorType="none" style={{ flexShrink: 1 }}>{body}</Txt>
+            <Txt dataDetectorType="none" style={[{ flexShrink: 1 }, OWN_DIRECTION]}>{ltrNumbers(body)}</Txt>
             <Txt variant="caption" tone="secondary">{at}</Txt>
           </View>
         );
       })}
+        </View>
+      ) : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="case-error" /> : null}
       {model.canReply() ? (
         <Card testID="case-reply">
