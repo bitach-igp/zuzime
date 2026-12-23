@@ -34,7 +34,7 @@ const ORDINARY_BACK = [
 
 /** No writing button of its own: it reaches a write only through a module it shares with a screen above. */
 const SHARED_MODULE_ONLY = [
-  'club/esim/usage', 'funder/member', 'help/index', 'intent', 'pay/qr', 'pay/who', 'payout/index', 'settings/legal',
+  'club/esim/usage', 'funder/member', 'help/index', 'intent', 'pay/qr', 'pay/who', 'payout/index', 'settings/index', 'settings/legal',
   'wallet/index',
 ];
 

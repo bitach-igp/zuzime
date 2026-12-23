@@ -2235,7 +2235,7 @@ const WAYS: Record<string, WayOut> = {
   'payout/[id]': 'back', 'payout/index': 'back', 'payout/new': 'back',
   'per-diem/fee-authorization': 'back', 'per-diem/index': 'back',
   'settings/appearance': 'back', 'settings/assistants/index': 'back', 'settings/assistants/proposal': 'back', 'settings/close': 'back', 'settings/currency': 'back',
-  'settings/funding-links': 'back', 'settings/legal': 'back', 'settings/name': 'back', 'settings/notifications': 'back', 'settings/profile': 'back', 'settings/qualification': 'back', 'settings/referral': 'back', 'settings/sign-in-methods': 'back',
+  'settings/funding-links': 'back', 'settings/index': 'back', 'settings/legal': 'back', 'settings/name': 'back', 'settings/notifications': 'back', 'settings/profile': 'back', 'settings/qualification': 'back', 'settings/referral': 'back', 'settings/sign-in-methods': 'back',
   'wallet/index': 'back', 'wallet/transaction': 'back',
   // Signing in, what is owed before the app, links from outside and the first-time choice: the card keeps these without a header back.
   '(auth)/sign-in': 'own', '(auth)/consent': 'own', '(auth)/profile': 'own', '(auth)/invite': 'own', '(auth)/join': 'own', '(auth)/link': 'own', intent: 'own',
