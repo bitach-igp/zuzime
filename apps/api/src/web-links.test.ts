@@ -6,7 +6,7 @@ import { isHttpsOrigin, unsetWebOrigins, webLinks } from './web-links.ts';
 
 const APP = 'https://app.example.com';
 const CONSOLE = 'https://console.example.com';
-const NOT_BARE = ['', 'http://app.example.com', 'https://app.example.com/x', 'https://app.example.com//', 'https://app.example.com?x=1', 'https://app.example.com/?', 'https://app.example.com/#', 'https://u:p@app.example.com', 'https://*.example.com', 'app.example.com', ' https://app.example.com'];
+const NOT_BARE = ['', 'http://app.example.com', 'https://app.example.com/x', 'https://app.example.com//', 'https://app.example.com?x=1', 'https://app.example.com/?', 'https://app.example.com/#', 'https://u:p@app.example.com', 'https://*.example.com', 'app.example.com', ' https://app.example.com', 'https://app.example.com:443', 'https://APP.example.com', 'https://\u00e4pp.example.com'];
 
 const refusal = (fn: () => unknown): DomainError => {
   try {

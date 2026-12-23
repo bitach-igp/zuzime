@@ -230,7 +230,7 @@ export interface AppOptions {
   usCollectionCounterpartyRef?: string;
   /** The one web origin that may read the public request-link preview from a browser (T-1109, CORS). Unset: no CORS header. */
   requestLinkWebOrigin?: string;
-  /** Where the member app and the console are served (T-1803): the links in invites are built on them. While `appEnv` is `prod`, a send whose origin is unset or not a bare https origin answers PROVIDER_UNAVAILABLE; elsewhere the example hosts stand in. */
+  /** Where the member app and the console are served (T-1803): the links in invites are built on them. While `appEnv` is `prod`, a send whose origin is unset or not a bare https origin answers PROVIDER_UNAVAILABLE; elsewhere the example hosts stand in for an unset one. */
   webOrigins?: WebOrigins;
   /** The release tag of the image this process runs (T-0095, IMAGE_TAG): `GET /status` answers it in `x-zuz-version`. Unset: no header. */
   imageTag?: string;
