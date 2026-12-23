@@ -11,6 +11,7 @@ import { DomainError, uuidv7 } from '@zuz/domain';
 import type { KycTier, NotifyPort } from '@zuz/ports';
 import { isPgError, PG, type Database } from '../db.ts';
 import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
+import { contactLanguage } from '../notify/language.ts';
 
 const INVITE_TTL_MS = 30 * 86_400_000;
 /** The member app's invite screen (M04) reads the token from the query (T-0626). */
@@ -196,7 +197,7 @@ export class InviteService {
       if (isPgError(e, PG.UNIQUE_VIOLATION)) return;
       throw e;
     }
-    await this.notify.send({ channel, to, template, locale: 'en', data: { memberName, inviteUrl: `${INVITE_BASE_URL}${token}` }, category: 'service' }, key);
+    await this.notify.send({ channel, to, template, locale: contactLanguage(to), data: { memberName, inviteUrl: `${INVITE_BASE_URL}${token}` }, category: 'service' }, key);
   }
 }
 
