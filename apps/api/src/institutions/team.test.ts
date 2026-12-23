@@ -689,3 +689,39 @@ describe('removing a member and changing a role are whole (TST-INS-020, T-1932)'
     expect(await orgRoles(party)).toEqual([]);
   });
 });
+
+describe('REQ-NOT-001: the language of a staff invite follows the address it goes to (T-1847)', () => {
+  const MEMBER_PHONE = '+15555550188';
+  const hebrewMember = uuidv7(NOW);
+  const staffInvite = (to: { phone: string } | { email: string }, key: string) => call('rivka', 'POST', `/institutions/${OHR}/staff-invites`, { ...to, role: 'staff' }, { key });
+  const localesTo = (to: string) => host.simulators.notify.sent.filter((n) => n.to === to && n.template === 'institution.staff_invite').map((n) => n.locale);
+
+  it('a +972 phone gets Hebrew', async () => {
+    expect((await staffInvite({ phone: '+972501110003' }, 'lang-invite-il')).status).toBe(201);
+    expect(localesTo('+972501110003')).toEqual(['he']);
+  });
+
+  it('a +1 phone and an email get English', async () => {
+    await staffInvite({ phone: '+15555550177' }, 'lang-invite-us');
+    await staffInvite({ email: 'lang@example.com' }, 'lang-invite-mail');
+    expect([localesTo('+15555550177'), localesTo('lang@example.com')]).toEqual([['en'], ['en']]);
+  });
+
+  it('the send makes no lookup of an account by contact', async () => {
+    await app.services.identity.createUser({ partyId: hebrewMember, phone: MEMBER_PHONE, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+    await db.query(`insert into notify.preference (party_id, language) values ($1, 'he')`, [hebrewMember]);
+    const byPhone = vi.spyOn(app.services.identity, 'findUserByPhone');
+    const queries = vi.spyOn(db, 'query');
+    const logs = (['log', 'info', 'warn', 'error'] as const).map((m) => vi.spyOn(console, m));
+    const r = await staffInvite({ phone: MEMBER_PHONE }, 'lang-invite-member');
+    expect(r.status).toBe(201);
+    expect(localesTo(MEMBER_PHONE)).toEqual(['en']);
+
+    expect(byPhone).not.toHaveBeenCalled();
+    expect(queries.mock.calls.map(([sql]) => sql).filter((sql) => /identity\.user_account|notify\.preference|legal\.consent/.test(sql))).toEqual([]);
+    // Nothing in the answer, a log or the audit names the language.
+    const audit = (await db.query('select * from audit.entry')).rows;
+    expect(JSON.stringify([r.body, audit, logs.flatMap((l) => l.mock.calls)])).not.toMatch(/locale|language|"he"|"en"|hebrew|english/i);
+    vi.restoreAllMocks();
+  });
+});
