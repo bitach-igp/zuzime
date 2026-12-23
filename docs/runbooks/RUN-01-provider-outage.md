@@ -42,8 +42,8 @@ A `payout_outcome_unknown` case names its reason:
 For `stopped`, the sweep keeps trying and the payout goes on by itself once the error is gone. Steps 4, 5 and 7 apply to it as well.
 Whatever the reason, the payout may be at the bank: the member's money MUST stay reserved until the bank's answer is recorded (T-1907).
 1. Open the case and note the transfer id, amount, provider and the payout's key (the transfer's Idempotency-Key). Set the case to being worked.
-2. Ask the bank named by the case whether it has a payout under that key, and its status. Keep the answer with the case.
-3. If the bank has it, ask it to send the status message again. A final status is applied to the payout, or opens a `payout_webhook_unmatched` case to compare with the bank.
+2. Ask the bank named by the case whether it has a payout under that key (or under the case's `reference`, when it has one), and its status. Keep the answer with the case.
+3. If the bank has it and the case has no `reference`, ask it to send the status message again. A final status is applied to the payout, or opens a `payout_webhook_unmatched` case to compare with the bank.
 4. Never send the payout again by hand or under a new key, never post a journal for it, and never edit `ops.*` or `ledger.*` rows.
 5. Tell a member who asks that the payout is being checked and the money is set aside. Do not promise a refund or a date.
 6. If the payout does not read settled or failed within 2 business days, or the bank says it has no such payout, escalate to finance and the engineering lead with the bank's answer. Keep the case open.
