@@ -10,3 +10,4 @@ export { Toggle } from './Toggle.tsx';
 export { QrCode } from './QrCode.tsx';
 export { BalanceHero, type HeroPurse } from './BalanceHero.tsx';
 export { TabBar, type TabItem } from './TabBar.tsx';
+export { Icon, type IconName, type TabIconName } from './Icon.tsx';

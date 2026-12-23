@@ -906,11 +906,11 @@ describe('the tab bar (T-0673)', () => {
     await act(async () => undefined);
     expect(screen.getByTestId('tab-bar')).toBeTruthy();
     expect(screen.getAllByRole('tab').map((e) => [e.textContent, e.getAttribute('aria-selected')])).toEqual([
-      ['⌂Home', 'false'],
-      ['▭Card', 'false'],
-      ['◇Club', 'false'],
-      ['↗Pay', 'true'],
-      ['?Help', 'false'],
+      ['Home', 'false'],
+      ['Card', 'false'],
+      ['Club', 'false'],
+      ['Pay', 'true'],
+      ['Help', 'false'],
     ]);
     rerender(<RootLayoutView deps={deps} router={memoryRouter('/fund/add-money')} segments={['fund', 'add-money']} />);
     expect(screen.queryByTestId('tab-bar')).toBeNull();
