@@ -3,8 +3,8 @@
 // only when the provider says so (a re-read, never an event body), exactly once however often it is told; a payment of another amount, one for a
 // fee the purse already paid, and a refund open a case and do not mark the fee paid. The flag off and an unapproved link answer 404 and 422.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
-import { fixedClock, InstitutionBankingError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type InstitutionBankingPort } from '@zuz/ports';
+import { money, uuidv7 } from '@zuz/domain';
+import { fixedClock, InstitutionBankingError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type CollectedPayment, type InstitutionBankingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -242,5 +242,255 @@ describe('fees to US funders (TST-INS-023, T-0652)', () => {
     for (let k = 0; k < ids.length; k++) sim().pay(await intentOf(8 + k));
     expect(await reconcile()).toMatchObject({ marked: 5 });
     for (let k = 0; k < ids.length; k++) expect(await status(8 + k)).toBe('paid');
+  });
+});
+
+// The payments of one fee, as the provider lists them (T-2015, T-2018).
+type Payment = CollectedPayment;
+type Counts = { marked: number; cases: number };
+const LINKED = ['simulator', 'crowded'] as const;
+let seq = 0;
+/** A due fee of 250 USD with a payment page linked at each of two providers. */
+const newFee = async () => {
+  const fee = uuidv7(NOW);
+  const pages = LINKED.map((p) => `page_${p}_${(seq += 1)}`) as [string, string];
+  await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, 'Tuition', 25000, 'USD', 'due', '2026-12-01', $4, $5)`, [fee, INST, uuidv7(NOW), NOW, BATCH]);
+  for (const [i, provider] of LINKED.entries()) await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('fee_item_us_intent', $1, $2, $3)`, [fee, provider, pages[i]]);
+  return { fee, pages };
+};
+const paid = (intentRef: string, status: Payment['status'] = 'paid', minor = 25_000n): Payment => ({ paymentRef: `pay_t2015_${(seq += 1)}`, intentRef, collectionRef: 'col_t2015', amount: money(minor, 'USD'), status, paidAt: NOW });
+const refunded = (p: Payment): Payment => ({ ...p, status: 'refunded' });
+const of = async (fee: string) => ({
+  status: (await db.query<{ status: string }>('select status from org.fee_item where id = $1', [fee])).rows[0]!.status,
+  rows: (await db.query<{ kind: string; ref: string }>('select kind, provider_payment_ref as ref from org.fee_external_payment where fee_item_id = $1 order by seq', [fee])).rows.map((r) => `${r.kind} ${r.ref}`),
+  cases: (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where kind = 'us_fee_collection' and payload->>'feeItemId' = $1 order by payload->>'paymentRef', payload->>'reason'`, [fee])).rows.map((r) => `${String(r.payload['reason'])} ${String(r.payload['paymentRef'])}`),
+});
+/** The two ways a payment read at the provider is recorded: the re-read of the hint, and the nightly reconciliation's one by one. */
+const WAYS: [string, (list: Payment[]) => Promise<Counts>][] = [
+  ['the hint', (list) => main.services.usCollections.reconcileEntity({ collectPayments: async function* () { yield* list; } } as unknown as InstitutionBankingPort, entityRef, new Date(0), NOW)],
+  ['the nightly path', async (list) => {
+    const sum: Counts = { marked: 0, cases: 0 };
+    for (const p of list) {
+      const r = await main.services.usCollections.applyPayment(p, p.intentRef.split('_')[1], NOW);
+      sum.marked += r.marked;
+      sum.cases += r.cases;
+    }
+    return sum;
+  }],
+];
+
+// TST-INS-023, REQ-INS-023: one payment of a fee counts; every further one is recorded and opens its own case.
+describe('a further payment of a US fee (T-2015)', () => {
+  describe.each(WAYS)('%s', (_way, record) => {
+    it.each([['one page', 0], ['two pages', 1]] as const)('two payments on %s, in one run or in two: two rows, one marked, one case naming the second; told again, nothing changes', async (_name, page) => {
+      for (const runs of [1, 2]) {
+        const { fee, pages } = await newFee();
+        const [a, b] = [paid(pages[0]), paid(pages[page])];
+        if (runs === 1) expect(await record([a, b])).toEqual({ marked: 1, cases: 1 });
+        else {
+          expect(await record([a])).toEqual({ marked: 1, cases: 0 });
+          expect(await record([a, b])).toEqual({ marked: 0, cases: 1 });
+        }
+        const after = { status: 'paid', rows: [`payment ${a.paymentRef}`, `payment ${b.paymentRef}`], cases: [`paid_twice ${b.paymentRef}`] };
+        expect(await of(fee)).toEqual(after);
+        expect(await record([a, b])).toEqual({ marked: 0, cases: 0 });
+        expect(await record([b, a])).toEqual({ marked: 0, cases: 0 });
+        expect(await of(fee)).toEqual(after);
+      }
+    });
+
+    it('a third payment opens its own case', async () => {
+      const { fee, pages } = await newFee();
+      const [a, b, c] = [paid(pages[0]), paid(pages[0]), paid(pages[1])];
+      expect(await record([a, b])).toEqual({ marked: 1, cases: 1 });
+      expect(await record([a, b, c])).toEqual({ marked: 0, cases: 1 });
+      expect((await of(fee)).cases.sort()).toEqual([`paid_twice ${b.paymentRef}`, `paid_twice ${c.paymentRef}`].sort());
+    });
+
+    it('a payment after a refunded one is the payment that counts, and the one after it is a further one', async () => {
+      const { fee, pages } = await newFee();
+      const [a, b, c] = [paid(pages[0]), paid(pages[0]), paid(pages[0])];
+      expect(await record([a])).toEqual({ marked: 1, cases: 0 });
+      expect(await record([refunded(a)])).toEqual({ marked: 0, cases: 1 });
+      expect(await record([refunded(a), b])).toEqual({ marked: 1, cases: 0 });
+      expect(await of(fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`, `refund ${a.paymentRef}`, `payment ${b.paymentRef}`], cases: [`refunded ${a.paymentRef}`] });
+      expect(await record([refunded(a), b, c])).toEqual({ marked: 0, cases: 1 });
+      expect((await of(fee)).cases).toContain(`paid_twice ${c.paymentRef}`);
+    });
+
+    it('a payment first seen refunded never counted, so the next one does', async () => {
+      const { fee, pages } = await newFee();
+      const [a, b] = [paid(pages[0], 'refunded'), paid(pages[0])];
+      expect(await record([a, b])).toEqual({ marked: 1, cases: 1 });
+      expect(await of(fee)).toEqual({ status: 'paid', rows: [`refund ${a.paymentRef}`, `payment ${b.paymentRef}`], cases: [`refunded ${a.paymentRef}`] });
+    });
+
+    it('a refund of the further payment opens its refunded case, and the fee stays paid', async () => {
+      const { fee, pages } = await newFee();
+      const [a, b] = [paid(pages[0]), paid(pages[0])];
+      await record([a, b]);
+      expect(await record([a, refunded(b)])).toEqual({ marked: 0, cases: 1 });
+      expect(await record([a, refunded(b)])).toEqual({ marked: 0, cases: 0 });
+      expect(await of(fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`, `payment ${b.paymentRef}`, `refund ${b.paymentRef}`], cases: [`paid_twice ${b.paymentRef}`, `refunded ${b.paymentRef}`] });
+    });
+
+    it('a fee that is paid with no payment recorded: the first payment at the provider is recorded and opens the case', async () => {
+      const { fee, pages } = await newFee();
+      await db.query(`update org.fee_item set status = 'paid' where id = $1`, [fee]);
+      const a = paid(pages[0]);
+      expect(await record([a])).toEqual({ marked: 0, cases: 1 });
+      expect(await record([a])).toEqual({ marked: 0, cases: 0 });
+      expect(await of(fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`], cases: [`paid_twice ${a.paymentRef}`] });
+    });
+
+    it('the other rules stay: another amount, a declined payment, a waived fee and a fee the purse paid', async () => {
+      const { fee, pages } = await newFee();
+      const [a, other, declined] = [paid(pages[0]), paid(pages[0], 'paid', 24_000n), paid(pages[0], 'declined')];
+      expect(await record([other, declined, a])).toEqual({ marked: 1, cases: 1 });
+      expect(await of(fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`], cases: [`amount_mismatch ${other.paymentRef}`] });
+      const waived = await newFee();
+      await db.query(`update org.fee_item set status = 'waived' where id = $1`, [waived.fee]);
+      const [w1, w2] = [paid(waived.pages[0]), paid(waived.pages[0])];
+      expect(await record([w1, w2])).toEqual({ marked: 0, cases: 2 });
+      expect(await of(waived.fee)).toMatchObject({ status: 'waived', cases: [w1, w2].map((p) => `paid_after_waive ${p.paymentRef}`).sort() });
+      const purse = await newFee();
+      await db.query(`insert into ledger.journal (id, idempotency_key, kind, effective_at, created_at) values ($1, $2, 'fee', $3, $3)`, [uuidv7(NOW), `fee:${purse.fee}`, NOW]);
+      const p = paid(purse.pages[0]);
+      expect(await record([p])).toEqual({ marked: 0, cases: 1 });
+      expect(await of(purse.fee)).toMatchObject({ rows: [], cases: [`paid_twice ${p.paymentRef}`] });
+    });
+  });
+
+  it('two payments of one fee recorded at the same moment give one that counts and one case', async () => {
+    const { fee, pages } = await newFee();
+    const both = [paid(pages[0]), paid(pages[1])];
+    const r = await Promise.all(both.map((p) => main.services.usCollections.applyPayment(p, undefined, NOW)));
+    expect(r.map((x) => x.marked).sort()).toEqual([0, 1]);
+    expect(r.map((x) => x.cases).sort()).toEqual([0, 1]);
+    expect(await of(fee)).toMatchObject({ status: 'paid', cases: [`paid_twice ${both[r.findIndex((x) => x.cases === 1)]!.paymentRef}`] });
+  });
+});
+
+// TST-INS-023, REQ-INS-023: a recorded payment the provider answers `declined` for went back. It is written down once, a person settles it, and it stands no longer.
+describe('a returned payment of a US fee (T-2018)', () => {
+  const returned = (p: Payment, minor?: bigint): Payment => ({ ...p, status: 'declined', ...(minor === undefined ? {} : { amount: money(minor, 'USD') }) });
+  const amounts = async (fee: string) => (await db.query<{ row: string }>(`select kind || ' ' || amount_minor::text as row from org.fee_external_payment where fee_item_id = $1 order by seq`, [fee])).rows.map((r) => r.row);
+
+  describe.each(WAYS)('%s', (_way, record) => {
+    it('writes one refund row and opens one case, and the fee keeps its status; told again, or told refunded afterwards, nothing changes', async () => {
+      const { fee, pages } = await newFee();
+      const a = paid(pages[0]);
+      expect(await record([a])).toEqual({ marked: 1, cases: 0 });
+      expect(await record([returned(a)])).toEqual({ marked: 0, cases: 1 });
+      const after = { status: 'paid', rows: [`payment ${a.paymentRef}`, `refund ${a.paymentRef}`], cases: [`returned ${a.paymentRef}`] };
+      expect(await of(fee)).toEqual(after);
+      for (const p of [returned(a), refunded(a)]) expect(await record([p])).toEqual({ marked: 0, cases: 0 });
+      expect(await of(fee)).toEqual(after);
+    });
+
+    it.each([['returned', returned], ['refunded', refunded]] as const)('a %s payment that is listed as paid again opens one case, and nothing else changes', async (reason, gone) => {
+      const { fee, pages } = await newFee();
+      const a = paid(pages[0]);
+      await record([a]);
+      await record([gone(a)]);
+      expect(await record([a])).toEqual({ marked: 0, cases: 1 });
+      const after = { status: 'paid', rows: [`payment ${a.paymentRef}`, `refund ${a.paymentRef}`], cases: [`paid_after_return ${a.paymentRef}`, `${reason} ${a.paymentRef}`] };
+      expect(await of(fee)).toEqual(after);
+      for (const p of [a, gone(a), a]) expect(await record([p])).toEqual({ marked: 0, cases: 0 });
+      expect(await of(fee)).toEqual(after);
+    });
+
+    it('a waived fee whose returned payment is listed as paid again opens the case too', async () => {
+      const { fee, pages } = await newFee();
+      const a = paid(pages[0]);
+      await record([a]);
+      await db.query(`update org.fee_item set status = 'waived' where id = $1`, [fee]);
+      await record([returned(a)]);
+      expect(await record([a])).toEqual({ marked: 0, cases: 1 });
+      expect(await of(fee)).toMatchObject({ status: 'waived', cases: [`paid_after_return ${a.paymentRef}`, `returned ${a.paymentRef}`] });
+    });
+
+    it('a refunded payment that is declined later writes and opens nothing more', async () => {
+      const { fee, pages } = await newFee();
+      const a = paid(pages[0]);
+      await record([a]);
+      expect(await record([refunded(a)])).toEqual({ marked: 0, cases: 1 });
+      expect(await record([returned(a)])).toEqual({ marked: 0, cases: 0 });
+      expect((await of(fee)).cases).toEqual([`refunded ${a.paymentRef}`]);
+    });
+
+    it('a declined payment that was never recorded writes nothing and opens nothing', async () => {
+      const { fee, pages } = await newFee();
+      expect(await record([paid(pages[0], 'declined')])).toEqual({ marked: 0, cases: 0 });
+      expect(await of(fee)).toEqual({ status: 'due', rows: [], cases: [] });
+    });
+
+    it('the payment after the returned one counts, and opens no case', async () => {
+      const { fee, pages } = await newFee();
+      const [a, b] = [paid(pages[0]), paid(pages[0])];
+      await record([a]);
+      await record([returned(a)]);
+      expect(await record([returned(a), b])).toEqual({ marked: 1, cases: 0 });
+      expect(await of(fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`, `refund ${a.paymentRef}`, `payment ${b.paymentRef}`], cases: [`returned ${a.paymentRef}`] });
+    });
+
+    it('two payments, then the first returned: the case of the second stays, one names the first, and a third payment opens its own', async () => {
+      const { fee, pages } = await newFee();
+      const [a, b, c] = [paid(pages[0]), paid(pages[0]), paid(pages[1])];
+      await record([a, b]);
+      expect(await record([returned(a), b])).toEqual({ marked: 0, cases: 1 });
+      expect((await of(fee)).cases.sort()).toEqual([`paid_twice ${b.paymentRef}`, `returned ${a.paymentRef}`].sort());
+      expect(await record([returned(a), b, c])).toEqual({ marked: 0, cases: 1 });
+      expect((await of(fee)).cases).toContain(`paid_twice ${c.paymentRef}`);
+    });
+
+    it('is recorded with the amount of the payment, whatever the fee or the listed amount is now', async () => {
+      const journal = (fee: string) => db.query(`insert into ledger.journal (id, idempotency_key, kind, effective_at, created_at) values ($1, $2, 'fee', $3, $3)`, [uuidv7(NOW), `fee:${fee}`, NOW]);
+      const waive = (fee: string) => db.query(`update org.fee_item set status = 'waived' where id = $1`, [fee]);
+      for (const [change, minor] of [[journal, undefined], [waive, undefined], [undefined, 24_000n]] as const) {
+        const { fee, pages } = await newFee();
+        const a = paid(pages[0]);
+        await record([a]);
+        await change?.(fee);
+        const { status } = await of(fee);
+        expect(await record([returned(a, minor)])).toEqual({ marked: 0, cases: 1 });
+        expect(await amounts(fee)).toEqual(['payment 25000', 'refund 25000']);
+        expect(await of(fee)).toMatchObject({ status, cases: [`returned ${a.paymentRef}`] });
+      }
+    });
+
+    it('a declined payment whose reference is recorded for another fee writes nothing', async () => {
+      const [one, other] = [await newFee(), await newFee()];
+      const a = paid(one.pages[0]);
+      await record([a]);
+      expect(await record([{ ...returned(a), intentRef: other.pages[0] }])).toEqual({ marked: 0, cases: 0 });
+      expect(await of(one.fee)).toMatchObject({ rows: [`payment ${a.paymentRef}`], cases: [] });
+      expect(await of(other.fee)).toEqual({ status: 'due', rows: [], cases: [] });
+    });
+  });
+
+  it('a list that fails halfway: the payments read before it are recorded, and the failure goes on', async () => {
+    const [one, two] = [await newFee(), await newFee()];
+    const [a, gone] = [paid(one.pages[0]), paid(two.pages[0])];
+    await WAYS[0]![1]([gone]);
+    const failing = async function* () {
+      yield a;
+      yield returned(gone);
+      throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'a row that cannot be read');
+    };
+    await expect(main.services.usCollections.reconcileEntity({ collectPayments: failing } as unknown as InstitutionBankingPort, entityRef, new Date(0), NOW)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await of(one.fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`], cases: [] });
+    expect((await of(two.fee)).cases).toEqual([`returned ${gone.paymentRef}`]);
+  });
+
+  it.each([['returned', returned], ['refunded', refunded]] as const)('one read that lists the new payment and the %s one gives the same in either order: the new one counts', async (reason, gone) => {
+    for (const flip of [false, true]) {
+      const { fee, pages } = await newFee();
+      const [a, b] = [paid(pages[0]), paid(pages[0])];
+      await WAYS[0]![1]([a]);
+      const list = [gone(a), b];
+      expect(await WAYS[0]![1](flip ? list.reverse() : list)).toEqual({ marked: 1, cases: 1 });
+      expect(await of(fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`, `refund ${a.paymentRef}`, `payment ${b.paymentRef}`], cases: [`${reason} ${a.paymentRef}`] });
+    }
   });
 });

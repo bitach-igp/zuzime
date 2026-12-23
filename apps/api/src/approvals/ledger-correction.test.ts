@@ -10,6 +10,12 @@ import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import type { Database } from '../db.ts';
+import { reserveKey, unreserveKey } from '../fx/service.ts';
+import { PostgresLedger } from '../ledger/post.ts';
+import type { TransferKind } from '../transfers/service.ts';
+import type { TransferEvent } from '../transfers/state-machine.ts';
+import { LedgerCorrections } from './ledger-correction.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -282,6 +288,256 @@ describe('a correction of a card hold (T-1899)', () => {
     // A key that ends like a hold's end, with no hold under it.
     const other = await app.services.ledger.post({ idempotencyKey: 'other:end', kind: 'adjustment', postings: [{ accountId: acct.ils, currency: 'ILS', amountMinor: 5n }, { accountId: acct.ils3, currency: 'ILS', amountMinor: -5n }] });
     await correctIt(await correctIt(other.id));
+  });
+});
+
+describe('a correction and its transfer take turns (T-1998)', () => {
+  /** A transfer of each kind up to where its journal is posted, and what ends it from there. */
+  const KINDS: readonly { name: string; kind: TransferKind; posted: string; open: readonly TransferEvent[]; before: readonly TransferEvent[]; ends: TransferEvent }[] = [
+    { name: 'a send', kind: 'p2p', posted: 'settle', before: ['submit'], open: [], ends: 'settle' },
+    { name: 'a held send', kind: 'p2p', posted: 'release', before: ['submit', 'hold'], open: ['release_hold'], ends: 'settle' },
+    { name: 'a cancelled send', kind: 'p2p', posted: 'hold', before: ['submit', 'hold'], open: [], ends: 'cancel' },
+    { name: 'a load', kind: 'load', posted: 'settle', before: ['submit'], open: [], ends: 'settle' },
+    { name: 'a held load', kind: 'load', posted: 'hold', before: ['submit'], open: ['hold', 'release_hold'], ends: 'fail' },
+    { name: 'a payout', kind: 'payout', posted: 'settle', before: ['submit', 'hold', 'release_hold'], open: [], ends: 'settle' },
+    { name: 'a conversion', kind: 'fx', posted: 'settle', before: ['submit'], open: [], ends: 'settle' },
+    { name: 'a failed conversion', kind: 'fx', posted: 'reserve', before: ['submit'], open: [], ends: 'fail' },
+  ];
+  let seq = 0;
+  const apply = (id: string, events: readonly TransferEvent[]) => events.reduce<Promise<unknown>>((p, e) => p.then(() => app.services.transfers.apply(id, e, NOW)), Promise.resolve());
+  const legs = [{ accountId: acct.ils, currency: 'ILS' as const, amountMinor: 700n }, { accountId: acct.ils2, currency: 'ILS' as const, amountMinor: -700n }];
+  /** A transfer with its journal posted and its row still open. */
+  async function begun(k: Pick<(typeof KINDS)[number], 'kind' | 'posted' | 'before'> = KINDS[0]!, over: { journalKind?: string } = {}) {
+    const key = `t1998-${++seq}-flow`;
+    const party = uuidv7();
+    const t = await app.services.transfers.create({ idempotencyKey: key, kind: k.kind, fromPartyId: party, toPartyId: party, amount: { minor: 700n, currency: 'ILS' } }, NOW);
+    await apply(t.id, k.before);
+    const j = await app.services.ledger.post({ idempotencyKey: `${key}:${k.posted}`, kind: over.journalKind ?? k.kind, transferId: t.id, postings: legs });
+    return { id: t.id, key, party, journalId: j.id };
+  }
+  /** A request on record for a journal whose transfer is open now, whatever it was when the request was made. */
+  const asked = async (journalId: string) =>
+    (await app.services.approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:t1998-${++seq}`, scope: 'platform', requestedBy: { partyId: staffOf(db, 'fin-1').staffId, role: 'finance' }, payload: { journalId, reason: 'posted twice' } }, NOW)).id;
+  const reopen = (id: string) => db.query(`update ops.transfer set state = 'pending' where id = $1`, [id]);
+  const endAgain = (id: string) => db.query(`update ops.transfer set state = 'settled' where id = $1`, [id]);
+  const again = (id: string) => call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');
+  const WAIT = 'has not ended: wait for its end';
+  const corrections = async (journalId: string) => (await app.services.audit.list(`journal:${journalId}`)).filter((e) => e.action === 'ledger_correction.execute').length;
+
+  it.each(KINDS)('$name: refused at the proposal and at the execution while it is open, accepted once it has ended', async (k) => {
+    const f = await begun(k);
+    const before = await balances();
+    const id = await asked(f.journalId);
+    expectRefused(await approveTwice(id), WAIT);
+    for (const event of [undefined, ...k.open]) {
+      if (event) await apply(f.id, [event]);
+      expectRefused(await proposeAny(f.journalId), WAIT);
+      expectRefused(await again(id), WAIT);
+    }
+    expect([await reversalsOf(f.journalId), await corrections(f.journalId)]).toEqual([0, 0]);
+    expect(await balances()).toEqual(before);
+    expect(await app.services.approvals.get(id)).toMatchObject({ status: 'approved', approvals: 2 });
+
+    await apply(f.id, [k.ends]);
+    expect((await proposeAny(f.journalId)).status).toBe(201);
+    const done = await again(id);
+    expect(done.status, JSON.stringify(body(done))).toBe(200);
+    const reversal = body(done)['reversal'] as { journalId: string };
+    expect(body(await again(id))['reversal']).toEqual(reversal);
+    expect([await reversalsOf(f.journalId), await corrections(f.journalId)]).toEqual([1, 1]);
+    expect(await balances()).toEqual({ paid: before.paid - 700n, pending: before.pending - 700n });
+  });
+
+  it('proposed after the end and approved while the transfer is open again is refused, and the same approval posts once it has ended', async () => {
+    const f = await begun();
+    await apply(f.id, ['settle']);
+    const id = body(await proposeAny(f.journalId))['id'] as string;
+    await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-2');
+    await reopen(f.id);
+    expectRefused(await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-3'), WAIT);
+    expect(await reversalsOf(f.journalId)).toBe(0);
+    await endAgain(f.id);
+    for (let i = 0; i < 2; i += 1) expect((await again(id)).status).toBe(200);
+    expect([await reversalsOf(f.journalId), await corrections(f.journalId)]).toEqual([1, 1]);
+  });
+
+  it('a transfer that opens between the reads of the execution and its lock is refused: the state is read under the lock of the row', async () => {
+    const f = await begun();
+    await apply(f.id, ['settle']);
+    const id = await asked(f.journalId);
+    const real = app.services.ledger.reverse.bind(app.services.ledger);
+    app.services.ledger.reverse = async (...a: Parameters<typeof real>) => {
+      await reopen(f.id);
+      return real(...a);
+    };
+    try {
+      expectRefused(await approveTwice(id), WAIT);
+    } finally {
+      app.services.ledger.reverse = real;
+    }
+    expect(await reversalsOf(f.journalId)).toBe(0);
+  });
+
+  it('a correction of a correction is judged by the transfer of the first journal', async () => {
+    const f = await begun();
+    await apply(f.id, ['settle']);
+    const first = await correctIt(f.journalId);
+    // The second correction carries no transfer id of its own.
+    const second = (await app.services.ledger.post({ idempotencyKey: `${f.key}:second`, kind: 'reversal', reversesId: first, postings: legs })).id;
+    await reopen(f.id);
+    const id = await asked(second);
+    expectRefused(await proposeAny(second), WAIT);
+    expectRefused(await approveTwice(id), WAIT);
+    expect(await reversalsOf(second)).toBe(0);
+    await endAgain(f.id);
+    expect((await again(id)).status).toBe(200);
+    expect(await reversalsOf(second)).toBe(1);
+  });
+
+  it('a journal whose transfer id names no transfer is corrected as one with no transfer: no step can post for it', async () => {
+    const j = await app.services.ledger.post({ idempotencyKey: 't1998-no-row', kind: 'adjustment', transferId: uuidv7(), postings: legs });
+    await correctIt(j.id);
+    expect(await reversalsOf(j.id)).toBe(1);
+  });
+
+  it('a card hold that belongs to a transfer meets both rules, the row locked first, then the hold, then the balances', async () => {
+    const f = await begun({ kind: 'p2p', posted: 'hold', before: ['submit'] }, { journalKind: 'auth_hold' });
+    expectRefused(await proposeAny(f.journalId), WAIT);
+    await apply(f.id, ['settle']);
+    const id = await asked(f.journalId);
+    const end = await app.services.ledger.post({ idempotencyKey: `${f.key}:hold:end`, kind: 'auth_release', postings: legs.map((l) => ({ ...l, amountMinor: -l.amountMinor })) });
+    expectRefused(await approveTwice(id), 'correct that journal first');
+    await correctIt(end.id);
+
+    const seen: string[] = [];
+    const watched: Database = {
+      query: (t, p) => db.query(t, p),
+      transaction: (fn) => db.transaction((tx) => fn({ query: (t, p) => {
+        const lock = /ops\.transfer .*for update/.test(t) ? 'transfer' : t.includes("'card-hold:'") ? 'hold' : t.includes('insert into ops.account_balance') ? 'balance' : undefined;
+        if (lock) seen.push(lock);
+        return tx.query(t, p);
+      } })),
+    };
+    await new LedgerCorrections(watched, app.services.approvals, new PostgresLedger(watched), app.services.audit).approve(id, { partyId: staffOf(db, 'fin-4').staffId, role: 'finance' }, NOW);
+    expect(seen).toEqual(['transfer', 'hold', 'balance', 'balance']);
+    expect(await reversalsOf(f.journalId)).toBe(1);
+  });
+
+  /** An ended transfer with two journals: the first moves the money aside, the later one pays it from there. */
+  async function built(kind: TransferKind, first: 'hold' | 'reserve', later: 'settle' | 'release') {
+    const f = await begun({ kind, posted: first, before: ['submit'] });
+    const l = await app.services.ledger.post({ idempotencyKey: `${f.key}:${later}`, kind, transferId: f.id, postings: [{ accountId: acct.ils2, currency: 'ILS', amountMinor: 700n }, { accountId: acct.ils3, currency: 'ILS', amountMinor: -700n }] });
+    await apply(f.id, ['settle']);
+    return { ...f, laterId: l.id };
+  }
+  const PAIRS = [['a held send', 'p2p', 'hold', 'release'], ['a held load', 'load', 'hold', 'release'], ['a payout', 'payout', 'reserve', 'settle'], ['a conversion', 'fx', 'reserve', 'settle']] as const;
+
+  it.each(PAIRS)('%s: of its two journals the later one is corrected first, at the proposal and at the execution', async (_name, kind, first, later) => {
+    const before = await balances();
+    const f = await built(kind, first, later);
+    const early = await asked(f.journalId);
+    // A conversion has its own words (T-1968).
+    const words = kind === 'fx' ? 'paid out of its reserve: correct its settlement first, then the reserve' : `The ${later} of this transfer is in force: correct that journal first, then the ${first}`;
+    expectRefused(await proposeAny(f.journalId), words);
+    expectRefused(await approveTwice(early), words);
+    expect(await reversalsOf(f.journalId)).toBe(0);
+    await correctIt(f.laterId);
+    expect((await again(early)).status).toBe(200);
+    expect([await reversalsOf(f.journalId), await reversalsOf(f.laterId)]).toEqual([1, 1]);
+    expect(await balances()).toEqual(before);
+  });
+
+  // A conversion's reserve is not put back in force at all: fx/corrected-reserve.test.ts (T-1968).
+  it.each(PAIRS.filter(([, kind]) => kind !== 'fx'))('%s: the later journal is put back in force only over the first one', async (_name, kind, first, later) => {
+    const f = await built(kind, first, later);
+    const out = await correctIt(f.laterId);
+    // Back in force and out again: the line may be of any length.
+    const back = await correctIt(out);
+    expectRefused(await proposeAny(f.journalId), 'correct that journal first');
+    const outAgain = await correctIt(back);
+    const early = await asked(outAgain);
+    const firstOut = await correctIt(f.journalId);
+    const before = await balances();
+    const words = `The ${first} of this transfer has been corrected: put it back in force first, then the ${later}`;
+    expectRefused(await proposeAny(outAgain), words);
+    expectRefused(await approveTwice(early), words);
+    expect(await reversalsOf(outAgain)).toBe(0);
+    expect(await balances()).toEqual(before);
+    await correctIt(firstOut);
+    expect((await again(early)).status).toBe(200);
+    expect(await reversalsOf(outAgain)).toBe(1);
+  });
+
+  it('a later journal of another transfer, or one that is no step over the first, holds nothing back', async () => {
+    const f = await begun({ kind: 'p2p', posted: 'hold', before: ['submit'] });
+    await apply(f.id, ['settle']);
+    await built('p2p', 'hold', 'release');
+    await app.services.ledger.post({ idempotencyKey: `${f.key}:closed`, kind: 'adjustment', transferId: f.id, postings: legs });
+    await correctIt(f.journalId);
+  });
+
+  it('a failed conversion whose reserve was corrected answers as one whose reserve was returned, and the money goes back once', async () => {
+    const key = `t1998-${++seq}-fx`;
+    const party = uuidv7();
+    const { accounts, transfers, ledger, fx } = app.services;
+    const [wallet, pending] = [await accounts.memberAccount(party, 'wallet', 'ILS'), await accounts.memberAccount(party, 'pending', 'ILS')];
+    const conversion = async (k: string, fails = true) => {
+      const t = await transfers.create({ idempotencyKey: k, kind: 'fx', fromPartyId: party, toPartyId: party, amount: { minor: 700n, currency: 'ILS' } }, NOW);
+      await apply(t.id, ['submit']);
+      const j = await ledger.post({ idempotencyKey: reserveKey(k), kind: 'fx', transferId: t.id, postings: [{ accountId: wallet, currency: 'ILS', amountMinor: 700n }, { accountId: pending, currency: 'ILS', amountMinor: -700n }] });
+      if (fails) await transfers.apply(t.id, 'fail', NOW, { failureCode: 'QUOTE_EXPIRED' });
+      return { id: t.id, reserve: j.id };
+    };
+    const held = async () => [await ledger.balance(wallet, 'ILS'), await ledger.balance(pending, 'ILS')];
+    const c = await conversion(key);
+    await correctIt(c.reserve);
+    expect(await held()).toEqual([0n, 0n]);
+    expect(await fx.closeKey(party, key, NOW)).toEqual({ closed: true });
+    // The correction posted after the step's first look and before its lock.
+    const late = await conversion(`${key}-late`);
+    const real = ledger.reverse.bind(ledger);
+    let once = true;
+    ledger.reverse = async (...a: Parameters<typeof real>) => {
+      if (once) {
+        once = false;
+        await correctIt(late.reserve);
+      }
+      return real(...a);
+    };
+    try {
+      expect(await fx.closeKey(party, `${key}-late`, NOW)).toEqual({ closed: true });
+    } finally {
+      ledger.reverse = real;
+    }
+    expect(await held()).toEqual([0n, 0n]);
+    expect((await db.query('select 1 from ledger.journal where idempotency_key = any($1::text[])', [[unreserveKey(key), unreserveKey(`${key}-late`)]])).rows).toEqual([]);
+
+    // The sweep's repair takes one a run here: it passes over the two that are back and returns the one that is not.
+    const open = await conversion(`${key}-open`);
+    await fx.voidStale(new Date(NOW.getTime() + 60_000), undefined, 1);
+    expect(await reversalsOf(open.reserve)).toBe(1);
+    expect(await held()).toEqual([0n, 0n]);
+
+    // One the sweep ends itself, corrected between its end and the return of its reserve: the run is a whole one.
+    const swept = await conversion(`${key}-swept`, false);
+    let ended = false;
+    ledger.reverse = async (...a: Parameters<typeof real>) => {
+      if (!ended && a[0] === swept.reserve) {
+        ended = true;
+        await correctIt(swept.reserve);
+      }
+      return real(...a);
+    };
+    try {
+      expect((await fx.voidStale(new Date(NOW.getTime() + 3_600_000))).map((t) => t.id)).toContain(swept.id);
+    } finally {
+      ledger.reverse = real;
+    }
+    expect([ended, await reversalsOf(swept.reserve)]).toEqual([true, 1]);
+    expect(await held()).toEqual([0n, 0n]);
+    const listed = (await fx.list(party)).items;
+    expect(listed.map((x) => [x.state, x.setAside])).toEqual(listed.map(() => ['not_converted', false]));
+    expect(listed).toHaveLength(4);
   });
 });
 

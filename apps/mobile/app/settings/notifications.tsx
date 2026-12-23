@@ -1,7 +1,7 @@
 // Settings, Notifications (T-1844): see notifications.model.ts. The view takes a model so tests drive it without the app.
 import { useEffect, useMemo, useState } from 'react';
 import { useApi, type NotificationPreferences } from '../../src/api.ts';
-import { Banner, Button, Card, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, ListRow, Screen, SectionTitle, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
 import { intlLocale, t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { createNotificationsModel, offeredZone, RECEIVE, timeOptions, type NotificationsModel } from './notifications.model.ts';
@@ -50,14 +50,14 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
       {p ? (
         <>
           <Card>
-            <Txt variant="headline">{t('notifications.language.title', locale)}</Txt>
+            <SectionTitle title={t('notifications.language.title', locale)} />
             <Txt tone="secondary">{t('notifications.language.hint', locale)}</Txt>
             {LANGUAGES.map((value, i) => (
               <ListRow
                 key={value ?? 'same'}
                 title={languageLabel(value)}
-                trailing={p.language === value ? '✓' : ''}
-                accessibilityState={{ selected: p.language === value, busy: busy('language'), disabled: busy('language') }}
+                selected={p.language === value}
+                accessibilityState={{ busy: busy('language'), disabled: busy('language') }}
                 onPress={() => void model.setLanguage(value)}
                 last={i === LANGUAGES.length - 1}
                 testID={`notifications-language-${value ?? 'same'}`}
@@ -88,8 +88,7 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
                   <ListRow
                     key={value}
                     title={clock(value, locale)}
-                    trailing={p.quietHours![picking] === value ? '✓' : ''}
-                    accessibilityState={{ selected: p.quietHours![picking] === value }}
+                    selected={p.quietHours![picking] === value}
                     onPress={() => {
                       setPicking(undefined);
                       void model.setTime(picking, value);
@@ -106,7 +105,7 @@ export function NotificationsView({ model }: { model: NotificationsModel }) {
             {p.quietHours && zone ? <Button variant="tertiary" label={t('notifications.quiet.useZone', locale, { zone })} loading={busy('zone')} onPress={() => void model.useZone()} testID="notifications-use-zone" /> : null}
           </Card>
           <Card>
-            <Txt variant="headline">{t('notifications.receive.title', locale)}</Txt>
+            <SectionTitle title={t('notifications.receive.title', locale)} />
             <Txt tone="secondary">{t('notifications.receive.hint', locale)}</Txt>
             {RECEIVE.map((c) => (
               <Toggle key={c} label={t(`notifications.receive.${c}`, locale)} value={!p.optOut.includes(c)} disabled={busy(c)} onChange={(on) => void model.setReceive(c, on)} testID={`notifications-receive-${c}`} />

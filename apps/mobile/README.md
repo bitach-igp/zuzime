@@ -84,6 +84,7 @@ Android Credential Manager. It imports only types from the library; `native-bind
   Otherwise the server's options go to the module unchanged.
 - The answer leaves as `PublicKeyCredential.toJSON()` (base64url, `type: 'public-key'`, `clientExtensionResults` an object).
 - Dismissed sheet: `PasskeyCancelled`. Unsupported, no credential, no create option, bad configuration or a domain the OS refuses: `NoPasskey`.
+  A create for an account that already has a passkey there: `PasskeyExists`, on web too (T-1747); a get never answers it.
   Anything else is an `Error` that names only the library's code, never the options, the response or the native message.
 - `chooseAuthenticator` picks it when native bindings are present and the build is not `development`; web keeps the browser's WebAuthn.
   The step-up signs with whichever is chosen. The web bundle contains none of the library's code.
