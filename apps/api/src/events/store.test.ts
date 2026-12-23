@@ -1,6 +1,6 @@
 // T-1823 (REQ-NOT-002): the in-house events adapter on its Postgres store, over PGlite with the real migrations.
 import { randomUUID } from 'node:crypto';
-import { InHouseEvents, LEASE_MS, MemoryWebhookSecrets, type WebhookTransport } from '@zuz/adapters';
+import { InHouseEvents, LEASE_MS, MemoryWebhookSecrets, MemoryWebhookStore, type WebhookStore, type WebhookTransport } from '@zuz/adapters';
 import { fixedClock, RETRY_SCHEDULE_MS, type AdvanceableClock, type DeliveryAttempt } from '@zuz/ports';
 import { eventsContract } from '@zuz/ports/contracts';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -68,6 +68,38 @@ eventsContract(
     },
   },
 );
+
+describe.each<[string, () => WebhookStore]>([
+  ['in memory', () => new MemoryWebhookStore()],
+  ['in Postgres', () => new PostgresWebhookStore(db)],
+])('a webhook store %s (T-1826)', (_name, make) => {
+  const at = '2026-11-01T10:00:00.000Z';
+  const now = new Date(at);
+  const endpoint = (endpointId: string) => ({ endpointId, institutionId: 'org_1', url: 'https://a.example', eventTypes: ['collection.paid' as const], active: true });
+  const message = (messageId: string, createdAt = at) => ({ messageId, key: `key-${messageId}`, institutionId: 'org_1', type: 'collection.paid' as const, body: '{}', createdAt });
+
+  it('claims the longest due first, then by message and by endpoint', async () => {
+    const store = make();
+    for (const id of ['whe_b', 'whe_a']) await store.addEndpoint(endpoint(id));
+    for (const id of ['msg_c', 'msg_b']) await store.addMessage(message(id));
+    await store.addMessage(message('msg_d', '2026-11-01T09:59:59.000Z'));
+    const order: string[] = [];
+    for (const limit of [3, 10]) order.push(...(await store.claimDue(limit, now, ladder)).map((c) => `${c.messageId} ${c.endpointId}`));
+    expect(order).toEqual(['msg_d whe_a', 'msg_d whe_b', 'msg_b whe_a', 'msg_b whe_b', 'msg_c whe_a', 'msg_c whe_b']);
+  });
+
+  it('writes one outcome for a claim: a second one changes neither the list nor the delivery', async () => {
+    const store = make();
+    await store.addEndpoint(endpoint('whe_a'));
+    await store.addMessage(message('msg_a'));
+    const [claim] = await store.claimDue(1, now, ladder);
+    const outcome = { attemptId: 'att_other', messageId: 'msg_a', endpointId: 'whe_a', at };
+    expect(await store.recordDelivery(claim!, { ...outcome, status: 'succeeded', responseStatus: 200 })).toMatchObject({ attemptNumber: 1, status: 'succeeded' });
+    expect(await store.recordDelivery(claim!, { ...outcome, status: 'failed', nextRetryAt: at })).toBeUndefined();
+    expect(await store.attempts('msg_a')).toMatchObject([{ attemptNumber: 1, status: 'succeeded', responseStatus: 200 }]);
+    expect(await store.claimDue(1, now, ladder)).toEqual([]);
+  });
+});
 
 describe('PostgresWebhookStore (T-1823)', () => {
   it('a send whose transaction rolls back leaves no message and no delivery', async () => {
