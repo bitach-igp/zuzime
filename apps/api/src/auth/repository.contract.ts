@@ -641,6 +641,52 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       });
     });
 
+    describe('the token of a link flow that ends without a link (T-1918, TST-AUTH-005)', () => {
+      const sec = (s: number): string => new Date(Date.parse(T0) + s * 1000).toISOString();
+      /** A link flow with its code stored at second 5, so the code expires at second 65; Apple holds the token `t`. */
+      const coded = async (repo: IdentityRepository, t: number, provider: 'apple' | 'google' = 'apple', partyId: string = randomUUID()) => {
+        const f = { flowId: randomUUID(), state: `state-${randomUUID()}`, mode: 'link' as const, provider, deviceId: 'd1', challenge: sha256Url('v'.repeat(43)), nonce: 'n', partyId, sessionId: randomUUID() };
+        await repo.saveSocialFlow(f, sec(0));
+        await repo.takeSocialState(f.state, sec(1));
+        const code = `code-${f.flowId}`;
+        await repo.saveSocialCode(f.flowId, { code, subject: 's', refreshTokenSealed: Uint8Array.from([t]) }, sec(5));
+        const take = (now: string) => repo.takeSocialCode({ code, verifier: 'v'.repeat(43), deviceId: 'd1', mode: 'link', partyId, sessionId: f.sessionId }, now);
+        return { partyId, take };
+      };
+      const plain = (tokens: readonly { partyId: string; refreshTokenSealed: Uint8Array }[]) => tokens.map((t) => [t.partyId, ...t.refreshTokenSealed]).sort();
+      const all = async (repo: IdentityRepository, now: string) => plain(await repo.takeStaleFlowTokens(now, 1000));
+
+      it("dropping a member's flows answers their tokens once, and nobody else's", async () => {
+        const repo = await make();
+        const mine = await coded(repo, 1);
+        await coded(repo, 2, 'apple', mine.partyId);
+        await coded(repo, 3, 'google', mine.partyId);
+        const other = await coded(repo, 4);
+        expect(plain(await repo.dropSocialFlows(mine.partyId))).toEqual([[mine.partyId, 1], [mine.partyId, 2]]);
+        expect(await repo.dropSocialFlows(mine.partyId)).toEqual([]);
+        expect(await other.take(sec(6))).toBeDefined();
+      });
+
+      it('a flow whose code expired gives its token to one caller, up to the limit; a live one and one with no token stay', async () => {
+        const repo = await make();
+        await all(repo, sec(1_000_000)); // what other tests left on a shared schema
+        const [a, b, google] = [await coded(repo, 1), await coded(repo, 2), await coded(repo, 3, 'google')];
+        expect(await all(repo, sec(64))).toEqual([]);
+        const first = plain(await repo.takeStaleFlowTokens(sec(65), 1));
+        expect(first).toHaveLength(1);
+        expect([...first, ...(await all(repo, sec(65)))].sort()).toEqual([[a.partyId, 1], [b.partyId, 2]].sort());
+        expect(await all(repo, sec(65))).toEqual([]);
+        expect(await google.take(sec(6))).toBeDefined();
+      });
+
+      it('a new flow removes no old one that holds a token', async () => {
+        const repo = await make();
+        const old = await coded(repo, 9);
+        await repo.saveSocialFlow({ flowId: randomUUID(), state: `state-${randomUUID()}`, mode: 'sign_in', provider: 'apple', deviceId: 'd1', challenge: 'c', nonce: 'n' }, sec(100_000));
+        expect(await all(repo, sec(100_000))).toContainEqual([old.partyId, 9]);
+      });
+    });
+
     // T-1914: reading and ending a member's Apple and Google links.
     describe('the end of a link (TST-AUTH-013)', () => {
       const linked = async (repo: IdentityRepository, provider: 'apple' | 'google', token?: number[]) => {
