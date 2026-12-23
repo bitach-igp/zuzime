@@ -1,7 +1,8 @@
 // How a notice is read from the source (T-1848, T-1849, REQ-NOT-001): each object literal that has `data` beside a `template` or a `locale`, and
 // each message given to `notify.send(` or `noticeGate.send(`. For tests and tools; nothing in the running service imports it.
 // Two readings. `keys` and `problems`: the data of the notice and what `amount-scan.test.ts` refuses in it. `sends`: each template on each channel
-// with the data keys that very call passes, which `copy.test.ts` and `staff-mail-templates.test.ts` hold the copy to.
+// with the data keys that very call passes, which `copy.test.ts` and `staff-mail-templates.test.ts` hold the copy to, and whether the gate sends it, which
+// `gate-scan.test.ts` judges.
 // The data is refused when it holds a `currency` key; an amount key that is not a `noticeAmount(` call in the notice's own `locale`; or, under any other key,
 // a value that names minor units, an amount or a currency, or that calls the money format.
 // A notice for the gate (T-1853) has no `locale`, and its `amount` stands beside its data as `Money`: it is read as a data key, since the gate makes the text of it.
@@ -21,6 +22,8 @@ export interface Send {
   template: string;
   channel: string;
   category: string | undefined;
+  /** Whether it goes through `NoticeGate`: every use of the message is a call of the gate's `send`, and it names no address and no language. */
+  gate: boolean;
   /** Every data key this call passes. */
   keys: string[];
   /** The keys among them that are there only sometimes. */
@@ -54,11 +57,10 @@ const has = (n: ts.Node, kind: ts.SyntaxKind) => ts.canHaveModifiers(n) && (ts.g
 const isFn = (n: ts.Node | undefined): n is Fn => n !== undefined && (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n));
 
 /**
- * Values no literal of the sender's own file holds, by file and expression. `to.channel`: the worker's jobs.ts, which finds the funder's push
- * token and nothing else. `receipt.template`: the per-diem notice whose push failed, one of the two the same file sends first.
+ * Values no literal of the sender's own file holds, by file and expression. `receipt.template`: the per-diem notice whose push failed, one of the two the
+ * same file sends first.
  */
 export const ELSEWHERE: Readonly<Record<string, readonly string[]>> = {
-  'apps/worker/src/billing/dunning.ts to.channel': ['push'],
   'apps/api/src/wallet/per-diem-notices.ts receipt.template': ['wallet.perdiem.debit', 'wallet.perdiem.credit'],
 };
 
@@ -288,6 +290,28 @@ export function notices(file: string, source: string, constants: ReadonlyMap<str
     return ts.isObjectLiteralExpression(v) ? [v, ...v.properties.flatMap((p) => (ts.isSpreadAssignment(p) ? literalsOf(p.expression) : []))] : [];
   };
 
+  /** The gate by its name, or a constant that is the gate. */
+  const isGate = (e: ts.Expression): boolean => {
+    const v = unwrap(e);
+    if ((ts.isIdentifier(v) && v.text === 'noticeGate') || (ts.isPropertyAccessExpression(v) && v.name.text === 'noticeGate')) return true;
+    const init = ts.isIdentifier(v) ? constant(declared(v)) : undefined;
+    return init !== undefined && isGate(init);
+  };
+  const isGateSend = (n: ts.Node): boolean => ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === 'send' && isGate(n.expression.expression);
+  /** Whether each use of a value, through the constants that hold it and the messages it is spread into, is a call of the gate's `send`. */
+  const givenToGate = (n: ts.Node): boolean => {
+    const at = n.parent;
+    if (ts.isCallExpression(at)) return at.expression !== n && isGateSend(at);
+    if (ts.isSpreadAssignment(at)) return givenToGate(at.parent);
+    if (ts.isVariableDeclaration(at) && ts.isIdentifier(at.name) && constant(at)) {
+      const uses = all.filter((u): u is ts.Identifier => ts.isIdentifier(u) && u !== at.name && u.text === (at.name as ts.Identifier).text && declared(u) === at);
+      return uses.length > 0 && uses.every(givenToGate);
+    }
+    return ts.isExpression(at) && unwrap(at) !== at && givenToGate(at);
+  };
+  /** A message is the gate's when every literal it is made of goes there only: a part that is also sent another way is not. */
+  const throughGate = (at: ts.Node, literals: readonly ts.ObjectLiteralExpression[]) => (!ts.isCallExpression(at) || isGateSend(at)) && literals.every(givenToGate) && !literals.some((l) => prop(l, 'to') || prop(l, 'locale'));
+
   /** Whether a message is the gate's and gives it an amount: the notice then has the key `amount`. */
   const gateAmount = (literals: readonly ts.ObjectLiteralExpression[]) => literals.some((l) => prop(l, 'amount')) && !literals.some((l) => prop(l, 'locale'));
 
@@ -309,6 +333,7 @@ export function notices(file: string, source: string, constants: ReadonlyMap<str
     const calls = fn && fn.parameters.length > 0 ? callsOf(fn) : undefined;
     const bounds: Bound[] = calls?.length ? calls.map((c) => new Map(fn!.parameters.map((p, i) => [p, c.arguments[i] ?? p.initializer] as const))) : [UNBOUND];
     const twice = ['template', 'channel', 'category', 'data'].filter((k) => literals.filter((l) => prop(l, k)).length > 1);
+    const gate = throughGate(at, literals);
     const out: Pick<Notice, 'sends' | 'unread'> = { sends: [], unread: twice.map((k) => `a message that names its ${k} twice`) };
     for (const bound of bounds) {
       const templates = template && strings(template, bound);
@@ -324,7 +349,7 @@ export function notices(file: string, source: string, constants: ReadonlyMap<str
       const always = new Set(read.keys.filter((k) => !k.endsWith('?')));
       const keys = [...new Set(read.keys.map(bare))];
       const kind = category && strings(category, bound);
-      for (const t of templates ?? []) for (const c of channels ?? []) out.sends.push({ file, line, template: t, channel: c, category: kind?.length === 1 ? kind[0] : undefined, keys, sometimes: keys.filter((k) => !always.has(k)) });
+      for (const t of templates ?? []) for (const c of channels ?? []) out.sends.push({ file, line, template: t, channel: c, category: kind?.length === 1 ? kind[0] : undefined, gate, keys, sometimes: keys.filter((k) => !always.has(k)) });
     }
     return out;
   };

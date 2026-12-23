@@ -55,7 +55,7 @@ export function EsimInstallView({ model }: { model: EsimModel }) {
           <Card>
             <Txt variant="headline">{t('install.qr.title', locale)}</Txt>
             <Txt tone="secondary">{t('install.qr.hint', locale)}</Txt>
-            <QrCode payload={i.lpa} label={t('install.lpa.label', locale)} />
+            <QrCode payload={i.lpa} label={t('install.qr.label', locale)} />
           </Card>
           <Card>
             <Txt variant="caption" tone="secondary">
