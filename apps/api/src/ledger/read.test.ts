@@ -7,6 +7,7 @@ import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { SYSTEM_OWNER } from './accounts.ts';
 import { dispatch } from '../server.ts';
 import { signedUp } from '../test-accounts.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
@@ -108,6 +109,17 @@ describe('GET /v1/admin/ledger/journals/{id} (T-1808)', () => {
       ],
     });
     for (const c of ['USD', 'ILS']) expect(j.postings.filter((p) => p.currency === c).reduce((sum, p) => sum + BigInt(p.amountMinor), 0n)).toBe(0n);
+  });
+
+  it('TST-LED-001: a posting on an account of the club names the club\'s system party as its owner (T-2003)', async () => {
+    const { ledger, accounts } = app.services;
+    const club = [await accounts.systemAccount('fee_income', 'USD'), await accounts.systemAccount('suspense', 'USD')] as const;
+    const { id } = await ledger.post({ idempotencyKey: 'read-club', kind: 'fee', effectiveAt: NOW, postings: [{ accountId: club[0], currency: 'USD', amountMinor: 100n }, { accountId: club[1], currency: 'USD', amountMinor: -100n }] });
+    before = await snapshot();
+    expect(((await get(`/${id}`)).body as Journal).postings).toEqual([
+      { accountId: club[0], accountType: 'fee_income', ownerPartyId: SYSTEM_OWNER, currency: 'USD', amountMinor: '100' },
+      { accountId: club[1], accountType: 'suspense', ownerPartyId: SYSTEM_OWNER, currency: 'USD', amountMinor: '-100' },
+    ]);
   });
 
   it('a reversed journal and its reversal name each other', async () => {

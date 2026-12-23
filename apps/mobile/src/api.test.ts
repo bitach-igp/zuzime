@@ -96,6 +96,29 @@ describe('sign-in methods binding (T-1920, TST-AUTH-013)', () => {
   });
 });
 
+describe('passkeys and devices binding (T-1746, REQ-AUTH-006, REQ-AUTH-007)', () => {
+  it('the four calls use the contract paths, and only the two removals ask for a step-up', async () => {
+    const seen: { op: string; body: unknown; headers: Headers }[] = [];
+    let stepUps = 0;
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ op: `${init?.method} ${new URL(url).pathname}${new URL(url).search}`, body: init?.body, headers: new Headers(init?.headers) });
+      return init?.method === 'DELETE' ? new Response(null, { status: 204 }) : new Response('{"items":[]}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: () => 'access', getStepUpToken: () => `step-up-${(stepUps += 1)}` });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]).passkeysAndDevices;
+    expect(await api.passkeys()).toEqual({ items: [] });
+    expect(await api.devices()).toEqual({ items: [] });
+    expect(stepUps).toBe(0);
+    expect(await api.removePasskey('-_a1b2')).toBeUndefined();
+    // The list gives a device named by dots as `%2E%2E`; it goes back as given, encoded as one path segment.
+    expect(await api.removeDevice('%2E%2E')).toBeUndefined();
+    expect(await api.removeDevice('a/b?c')).toBeUndefined();
+    expect(seen.map(({ op }) => op)).toEqual(['GET /v1/me/passkeys', 'GET /v1/me/devices', 'DELETE /v1/me/passkeys/-_a1b2', 'DELETE /v1/me/devices/%252E%252E', 'DELETE /v1/me/devices/a%2Fb%3Fc']);
+    expect(seen.map(({ headers }) => headers.get('x-step-up'))).toEqual([null, null, 'step-up-1', 'step-up-2', 'step-up-3']);
+    for (const { headers, body } of seen) expect([headers.get('authorization'), headers.has('idempotency-key'), body]).toEqual(['Bearer access', false, undefined]);
+  });
+});
+
 // T-1136: request links and recipient invites over the SDK. Paths, methods and bodies are exact; the claim token travels in the BODY and
 // never in a URL; FEATURE_OFF and the one dead-link 404 stay two different codes the screens read.
 describe('request links and recipient invites binding (T-1136)', () => {
