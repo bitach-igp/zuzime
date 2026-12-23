@@ -54,6 +54,9 @@ const madeNothing = (e: unknown): boolean => e instanceof InstitutionBankingErro
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,255}$/;
 const MOBILE = /^\+?\d{7,15}$/;
 
+/** The `ops.case` kind for a payment or a payment page that does not match its US fee. */
+export const US_FEE_CASE = 'us_fee_collection';
+
 export interface UsCollectionsDeps {
   db: Database;
   flags: FeatureFlags;
@@ -245,7 +248,7 @@ export class UsCollections {
 
   /** One case per fee and reason, however often the request is repeated. Ids only: the funder's contact is not in it. */
   private async pageCase(item: ItemRow, reason: 'page_unclear' | 'page_not_linked', intentRefs: string[], now: Date): Promise<void> {
-    await openCase(this.d.db, { kind: 'us_fee_collection', dedupeKey: `us-fee-case:page:${item.id}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, reason, intentRefs }, now });
+    await openCase(this.d.db, { kind: US_FEE_CASE, dedupeKey: `us-fee-case:page:${item.id}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, reason, intentRefs }, now });
   }
 
   /** The batch's provider collection: created once (the key is the batch, one request at a time), remembered in ops.external_ref. */
@@ -339,7 +342,7 @@ export class UsCollections {
   }
 
   private async openCaseIn(db: Pick<Database, 'query'>, item: ItemRow, paymentRef: string, reason: string, extra: Record<string, unknown>, now: Date): Promise<number> {
-    const inserted = await openCase(db, { kind: 'us_fee_collection', dedupeKey: `us-fee-case:${paymentRef}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, paymentRef, reason, ...extra }, now });
+    const inserted = await openCase(db, { kind: US_FEE_CASE, dedupeKey: `us-fee-case:${paymentRef}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, paymentRef, reason, ...extra }, now });
     return inserted ? 1 : 0;
   }
 }
