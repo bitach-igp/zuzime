@@ -547,6 +547,10 @@ the API's member payout, which no recording shows.
   journal and returns what was reserved (`:490-497`, `:420-423`). A rail outage keeps the money on the journal for a
   retry with the same key; a payee the rail rejects reverses it and the reserve at once (`:461-472`). A payout whose
   approval is rejected or lapses fails and returns the reserve (`:321-333`).
+- A payout whose run stopped is finished by the worker (T-2005, `PayoutService.resume`): every step has its key, so each journal below posts
+  once. The rail is asked again under the same key only within 12 hours of the `payout` journal and never once it has given a
+  reference; after that a person asks the bank, with the money still on the journal. A payout that still fails with an error a day after
+  its last step is put in front of a person. With `payouts.nium` off the sweep sends no payout that was not sent before.
 
 | Journal kind | Key | Dr | Cr | Currency |
 |---|---|---|---|---|
@@ -569,7 +573,8 @@ it is above 500,000, so a second finance member approves it; the `payout` journa
 
 Tests: TST-PO-001 (`apps/api/src/payouts/service.test.ts:75`; `apps/api/src/payouts/iban.test.ts:9-29`),
 TST-PO-002 (`apps/api/src/payouts/service.test.ts:90`, `:129`, `:150`, `:175`;
-`apps/worker/src/payouts/payout-workflow.test.ts:51`, `:88`), institution payouts
+`apps/worker/src/payouts/payout-workflow.test.ts:51`, `:88`), a payout that stopped
+(`apps/api/src/payouts/stopped.test.ts`, `apps/api/src/payouts/stopped.pg.test.ts`), institution payouts
 (`apps/api/src/payouts/handlers.test.ts:85`, `:99`, `:116`, `:128`, `:146`), and the recording's own asserts
 (`apps/demo/src/record/rec-13-14.spec.ts`).
 

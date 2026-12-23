@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
+import type { AdvanceableClock } from './base.ts';
 import { ibanChecksumOk } from './payout.ts';
 import { payoutContract } from './payout.contract.ts';
 import { PayoutSimulator } from './payout.simulator.ts';
@@ -12,6 +13,7 @@ payoutContract('simulator', () => new PayoutSimulator(), {
   failingPayee: { iban: IL_IBAN, name: 'FAIL' },
   outagePayee: { iban: IL_IBAN, name: 'OUTAGE' },
   nextWebhook: async (port, id) => (port as PayoutSimulator).nextWebhook(id),
+  later: (port, ms) => ((port as PayoutSimulator).clock as AdvanceableClock).advance(ms),
 });
 
 describe('PayoutSimulator', () => {
