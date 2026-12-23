@@ -24,6 +24,7 @@ export const CONSENT_GATED_OPERATIONS: readonly string[] = [
   'claimRecipientInvite',
   'convert',
   'orderPhysicalCard',
+  'replaceVirtualCard',
   'createPayout',
   'approveIntent',
   'createMembership',
