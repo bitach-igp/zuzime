@@ -122,6 +122,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/fx/conversions', operationId: 'convert' },
   { method: 'GET', path: '/cards', operationId: 'listCards' },
   { method: 'POST', path: '/cards/physical', operationId: 'orderPhysicalCard' },
+  { method: 'POST', path: '/cards/virtual', operationId: 'replaceVirtualCard' },
   { method: 'POST', path: '/cards/{id}/activate', operationId: 'activateCard' },
   { method: 'POST', path: '/cards/{id}/status', operationId: 'setCardStatus' },
   { method: 'POST', path: '/cards/{id}/details-token', operationId: 'cardDetailsToken' },
