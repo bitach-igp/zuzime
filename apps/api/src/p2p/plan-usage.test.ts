@@ -4,7 +4,7 @@
 // consumes, cancel gives back once, release consumes nothing); P6 no membership (the phase 1 shape: the risk path, no billing row).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DomainError, money } from '@zuz/domain';
-import { SIM_OTP_CODE, SimPasskeyDevice, type NotifyPort, type NotifySimulator } from '@zuz/ports';
+import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -183,20 +183,9 @@ describe('the plan usage is consumed with the money (TST-PAY-002, TST-PAY-005)',
     const a = await planned('+972502000007', 60_000n, 500_000n);
     const b = await register('+972502000008');
     const key = `p4-${a.partyId}`;
-    const real = host.simulators.notify as NotifySimulator;
-    let fail = true;
-    const notify: NotifyPort = {
-      send: async (n, k) => {
-        if (fail) {
-          fail = false;
-          throw new DomainError('PROVIDER_UNAVAILABLE', 'notify is down');
-        }
-        return real.send(n, k);
-      },
-      getDelivery: (id) => real.getDelivery(id),
-    };
+    const noticeGate = { send: () => Promise.reject(new DomainError('PROVIDER_UNAVAILABLE', 'notify is down')) };
     const s = app.services;
-    const svc = new P2pSendService({ db, ledger: s.ledger, accounts: s.accounts, transfers: s.transfers, limits: s.p2pLimits, holds: new P2pHoldService(db, s.ledger, s.accounts, s.transfers), kyc: s.kyc, identity: s.identity, notify, preferences: s.preferences, rates: s.rates, markups: s.fx });
+    const svc = new P2pSendService({ db, ledger: s.ledger, accounts: s.accounts, transfers: s.transfers, limits: s.p2pLimits, holds: new P2pHoldService(db, s.ledger, s.accounts, s.transfers), kyc: s.kyc, identity: s.identity, noticeGate, preferences: s.preferences, rates: s.rates, markups: s.fx });
     const run = await runSend(svc, input(a, b, 30_000n), key, NOW);
     expect(run).toMatchObject({ notified: false, transfer: { state: 'settled' } });
     const r = await send(a, { toPartyId: b.partyId, amount: ils(30_000n) }, key);

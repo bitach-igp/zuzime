@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { EumSmsNotifyAdapter } from '@zuz/adapters';
 import { money, uuidv7 } from '@zuz/domain';
-import { NotifyError, type Notification, type NotifySimulator } from '@zuz/ports';
+import { NotifyError, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -158,12 +158,32 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       expect(seen).toEqual([[0, 'open'], [0, 'declined'], [0, 'open']]);
     });
 
-    it('goes at once in quiet hours and to a member who turned money messages off, as the text of a received payment does', async () => {
+    it('in quiet hours it waits for their end, and so does the text of a decline; each goes once (T-1853)', async () => {
       const [a, b] = await pair();
-      await new PostgresPreferenceStore(db).set(b.id, { optOut: ['money'] }, T0);
+      const send = vi.spyOn(sim(), 'send');
       now = new Date('2026-11-10T23:30:00Z'); // 01:30 in Jerusalem
-      await ask(a, b);
-      expect(texts(b)).toHaveLength(1);
+      const k = key();
+      const r = await ask(a, b, '5000', k);
+      await ask(a, b, '5000', k);
+      await decline(b, r.id);
+      expect(send).not.toHaveBeenCalled();
+      now = new Date('2026-11-11T05:00:00Z'); // 07:00
+      for (let i = 0; i < 2; i += 1) await app.services.noticeGate.release(now, 50);
+      // Both are due at the same instant, so either may go first.
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls.map(([x, id]) => [x.to, x.template, x.data, id])).toEqual(expect.arrayContaining([
+        [b.phone, REQUEST_RECEIVED_TEMPLATE, { amount: '₪50.00', requestId: r.id }, `request:${r.id}:received`],
+        [a.phone, REQUEST_DECLINED_TEMPLATE, { amount: '₪50.00', requestId: r.id }, `request:${r.id}:declined`],
+      ]));
+    });
+
+    it('a member who turned money messages off gets neither text, and no line is written (T-1853)', async () => {
+      const [a, b] = await pair();
+      const warn = vi.spyOn(console, 'warn');
+      for (const m of [a, b]) await new PostgresPreferenceStore(db).set(m.id, { optOut: ['money'] }, T0);
+      await decline(b, (await ask(a, b)).id);
+      expect([...texts(a), ...texts(b)]).toEqual([]);
+      expect(warn).not.toHaveBeenCalled();
     });
   });
 
@@ -443,9 +463,7 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
     it('the answers stay 201 and 200, the request moves, and each failure is one line without a phone', async () => {
       const [a, b] = await pair();
       const logged = lines();
-      vi.spyOn(sim(), 'send').mockImplementation(async (x: Notification) => {
-        throw new Error(`no route to ${x.to}`);
-      });
+      vi.spyOn(app.services.noticeGate, 'send').mockRejectedValue(new Error(`no route to ${b.phone}`));
       const r = await ask(a, b);
       const no = await decline(b, r.id);
       expect(no).toMatchObject({ status: 200, body: { status: 'declined' } });
@@ -463,12 +481,27 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       expect(logged()).toEqual([JSON.stringify({ level: 'warn', event: 'payment_request.received_text_failed', requestId: r.id })]);
     });
 
+    it('a text the provider did not take goes by a later release, once, and is no line (T-1853)', async () => {
+      const [a, b] = await pair();
+      const logged = lines();
+      const send = vi.spyOn(sim(), 'send').mockRejectedValueOnce(new Error('down'));
+      await ask(a, b);
+      expect(texts(b)).toEqual([]);
+      now = new Date(T0.getTime() + 5 * 60_000);
+      for (let i = 0; i < 2; i += 1) await app.services.noticeGate.release(now, 50);
+      expect(texts(b)).toHaveLength(1);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(logged()).toEqual([]);
+    });
+
     it('one payer of a split that cannot be reached leaves the others told', async () => {
       const [a, down, b] = [await member(), await member('+15550000001'), await member()]; // the simulator's outage number
       const logged = lines();
       expect((await call(a, 'POST', '/v1/splits', { total: ils('9000'), participants: [down.id, b.id] })).status).toBe(201);
       expect(texts(b)).toHaveLength(1);
-      expect(logged()).toHaveLength(1);
+      // Theirs is kept for a later try, and is no line.
+      expect((await db.query('select state, attempts from notify.queued_notice where party_id = $1', [down.id])).rows).toEqual([{ state: 'queued', attempts: 1 }]);
+      expect(logged()).toEqual([]);
     });
 
     it('a count or a lookup that cannot be read sends nothing and changes no answer', async () => {
