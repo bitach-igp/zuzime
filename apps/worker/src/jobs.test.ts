@@ -1,19 +1,24 @@
 // T-0022: the job table runs every periodic job, and the next job cannot be forgotten. The coverage test
 // reads apps/worker/src: a module exporting a class with a run/sweep/poll/sync… method, or a `run` function, must
 // be imported by jobs.ts or named in JOB_EXCLUSIONS with a reason, and every exclusion must still be real.
+import { randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import type { ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { createApp } from '@zuz/api/app';
+import { PostgresIdentityRepository } from '@zuz/api/auth/pg-repository';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { loadRegistry, type FeatureFlags } from '@zuz/api/billing/capabilities';
 import { decideKyb } from '@zuz/api/test-institution';
-import { uuidv7 } from '@zuz/domain';
+import { Secret, uuidv7 } from '@zuz/domain';
+import { createPiiCipher } from '@zuz/api/crypto/pii';
+import { NoticeGate, type GateNotice } from '@zuz/api/notify/gate';
+import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { createRegistry } from '@zuz/api/registry';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
-import { fixedClock, type AdvanceableClock, type InstitutionBankingPort } from '@zuz/ports';
+import { fixedClock, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
 const SRC = new URL('./', import.meta.url);
@@ -88,6 +93,7 @@ describe('buildJobs (T-0022)', () => {
       'auto-reload': 900,
       'agent-expire-intents': 900,
       'agent-notify-intents': 60,
+      'notice-release': 60,
       monitoring: 3600,
       'per-diem-notices': 300,
       'allowance-pending': 300,
@@ -109,7 +115,7 @@ describe('buildJobs (T-0022)', () => {
   it('gives every job a scope: market jobs sweep their own market\'s rows, club jobs run one at a time in the club (T-0028)', () => {
     const byScope = (scope: string) => jobs.filter((j) => j.scope === scope).map((j) => j.name).sort();
     expect(byScope('market')).toEqual(['ach-release-holds', 'allowance-pending', 'auto-reload', 'billing-events', 'card-token-events', 'catalogue-sync', 'deposit-reconcile', 'directory-drift', 'directory-report', 'esim-usage', 'hosted-load-recon', 'kyb-rescreen', 'load-sweep', 'metrics-market', 'p2p-release-holds', 'partner-recon', 'payout-sweep', 'per-diem-moves', 'per-diem-notices', 'projection-backfill', 'projection-recon', 'refund-recon', 'us-banking-recon', 'us-funding-sweep', 'webhook-replay']);
-    expect(byScope('club')).toEqual(['agent-expire-intents', 'agent-notify-intents', 'auth-event-deliver', 'balance-proof', 'card-release-holds', 'closure-mend', 'founding-alert', 'fx-refresh-rates', 'fx-void-stale', 'kyb-refresh', 'metrics-recon', 'monitoring', 'outbox-publish', 'p2p-expire-invites', 'p2p-expire-requests', 'projection-card-sweep', 'send-sweep', 'sso-marker-purge']);
+    expect(byScope('club')).toEqual(['agent-expire-intents', 'agent-notify-intents', 'auth-event-deliver', 'balance-proof', 'card-release-holds', 'closure-mend', 'founding-alert', 'fx-refresh-rates', 'fx-void-stale', 'kyb-refresh', 'metrics-recon', 'monitoring', 'notice-release', 'outbox-publish', 'p2p-expire-invites', 'p2p-expire-requests', 'projection-card-sweep', 'send-sweep', 'sso-marker-purge']);
     expect(jobs.every((j) => j.scope === 'market' || j.scope === 'club')).toBe(true);
   });
 
@@ -146,9 +152,9 @@ describe('buildJobs (T-0022)', () => {
     expect((await db.query(`select 1 from ops.case where kind = 'balance_break'`)).rowCount).toBe(0);
   });
 
-  it('the load sweep answers its own report with the notice counts beside it, and no job was added for the notices (T-1783)', () => {
+  it('the load sweep answers its own report with the notice counts beside it, and the load notices have no job of their own (T-1783)', () => {
     expect(results.get('load-sweep')).toMatchObject({ attempted: 0, errors: [], notices: { scanned: 0, sent: 0 } });
-    expect(jobs.filter((j) => j.name.includes('notice')).map((j) => j.name)).toEqual(['per-diem-notices']);
+    expect(jobs.filter((j) => j.name.includes('notice')).map((j) => j.name)).toEqual(['notice-release', 'per-diem-notices']);
   });
 
   it('the outbox drain answers its own counts beside the webhook deliveries, none of them on the simulator (T-1826)', () => {
@@ -661,5 +667,172 @@ describe('recon-only flag (T-1520, TST-LED-004)', () => {
     flags.set(RECON);
     expect(await same.run()).toMatchObject({ institutions: 1 });
     expect(reads.collectPayments).toHaveBeenCalled();
+  });
+});
+
+// ---- T-1852 (REQ-NOT-001, TST-NOT-001): the queued notices are released every minute --------------------------------------
+// Two workers (two markets) share one database and one queue. A stored notice carries no market, so the job is the club's and any worker releases
+// any notice, through its own market's `notify` binding. The port here keeps no keys, so a second send of one notice always shows.
+describe('notice-release (T-1852)', () => {
+  const NIGHT = new Date('2026-11-01T21:30:00Z'); // 23:30 in Israel
+  const MORNING = new Date('2026-11-02T05:00:00Z'); // 07:00 in Israel
+  const later = (d: Date, ms: number) => new Date(d.getTime() + ms);
+  let ndb: TestDatabase;
+  let identity: PostgresIdentityRepository;
+  let prefs: PostgresPreferenceStore;
+  let now = NIGHT;
+  let sent: (Notification & { by: Market })[] = [];
+  let answer: (n: Notification) => void = () => undefined;
+  const workers = {} as Record<'IL' | 'US', Job>;
+  const lines: string[] = [];
+
+  const portOf = (by: Market): NotifyPort => ({
+    send: async (n) => {
+      answer(n);
+      sent.push({ ...n, by });
+      return { messageId: `m-${sent.length}`, channel: n.channel, status: 'sent' };
+    },
+    getDelivery: () => Promise.reject(new Error('not used')),
+  });
+
+  beforeAll(async () => {
+    ndb = await createTestDatabase();
+    const key = () => new Secret(randomBytes(32).toString('base64'));
+    identity = new PostgresIdentityRepository(ndb, createPiiCipher({ dataKey: key(), indexKey: key() }));
+    prefs = new PostgresPreferenceStore(ndb);
+    for (const market of ['IL', 'US'] as const) {
+      const { registry } = createRegistry('sim');
+      for (const m of ['IL', 'US'] as const) {
+        registry.register('notify', `recorder-${m}`, () => portOf(m));
+        registry.bind({ capability: 'notify', market: m, provider: `recorder-${m}`, mode: 'sim' });
+      }
+      const app = createApp({ db: ndb, registry, market, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', identity, clock: () => now });
+      workers[market] = buildJobs({ app, db: ndb, registry, market, clock: () => now, runs: pgRunLog(ndb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'notice-release')!;
+    }
+  }, 60_000);
+  afterAll(async () => ndb.close());
+  beforeEach(async () => {
+    await ndb.query('truncate notify.queued_notice');
+    now = NIGHT;
+    sent = [];
+    answer = () => undefined;
+    lines.length = 0;
+    vi.spyOn(console, 'log').mockImplementation((line: string) => void lines.push(line));
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  let members = 0;
+  async function member(): Promise<{ partyId: string; phone: string }> {
+    const [partyId, phone] = [uuidv7(), `+97250${String(1_852_000 + ++members)}`];
+    await identity.createUser({ partyId, phone, status: 'active', roles: [], createdAt: NIGHT.toISOString() });
+    return { partyId, phone };
+  }
+  /** Stores a notice as a sender does, at the present time of the test. */
+  async function queue(partyId: string, o: Partial<GateNotice> = {}): Promise<void> {
+    const gate = new NoticeGate({ db: ndb, identity, port: portOf('IL'), clock: () => now });
+    const n: GateNotice = { channel: 'sms', template: 'money.p2p_received', category: 'money', data: { transferId: uuidv7() }, amount: money(5_000n, 'USD'), ...o };
+    expect(await gate.send(partyId, n, `t1852-${uuidv7()}`, now)).toMatchObject({ action: 'queued' });
+  }
+  const NONE = { sent: 0, dropped: 0, moved: 0, failed: 0 };
+
+  it("a text queued at 23:30 goes out at the first run after 07:00 in the member's time zone, once", async () => {
+    const [il, ny] = [await member(), await member()];
+    await prefs.set(ny.partyId, { timeZone: 'America/New_York' }, now);
+    await queue(il.partyId);
+    now = new Date('2026-11-02T04:30:00Z'); // 23:30 in New York
+    await queue(ny.partyId);
+    now = later(MORNING, -1);
+    expect(await workers.IL.run()).toEqual(NONE);
+    now = later(MORNING, 30_000);
+    expect(await workers.IL.run()).toEqual({ ...NONE, sent: 1 });
+    expect(sent).toMatchObject([{ to: il.phone, template: 'money.p2p_received', data: { amount: '$50.00' } }]);
+    now = new Date('2026-11-02T11:59:59Z');
+    expect(await workers.IL.run()).toEqual(NONE);
+    now = new Date('2026-11-02T12:00:30Z'); // 07:00:30 in New York
+    expect(await workers.IL.run()).toEqual({ ...NONE, sent: 1 });
+    now = later(now, 3 * 86_400_000);
+    expect(await workers.IL.run()).toEqual(NONE);
+    expect(sent.map((n) => n.to)).toEqual([il.phone, ny.phone]);
+  });
+
+  it("two markets' workers at once send each notice once, each through its own market's binding", async () => {
+    const all = [await member(), await member(), await member(), await member()];
+    for (const m of all) await queue(m.partyId);
+    now = MORNING;
+    const reports = (await Promise.all([workers.IL.run(), workers.US.run()])) as (typeof NONE)[];
+    expect(reports.map((r) => r.sent).reduce((a, b) => a + b)).toBe(4);
+    expect(sent.map((n) => n.to).sort()).toEqual(all.map((m) => m.phone).sort());
+    for (const [i, by] of (['IL', 'US'] as const).entries()) expect(sent.filter((n) => n.by === by)).toHaveLength(reports[i]!.sent);
+    sent = [];
+    now = NIGHT;
+    await queue(all[0]!.partyId);
+    now = later(MORNING, 60_000);
+    expect(await workers.US.run()).toEqual({ ...NONE, sent: 1 });
+    expect(sent).toMatchObject([{ to: all[0]!.phone, by: 'US' }]);
+  });
+
+  it('a run with nothing due sends nothing', async () => {
+    expect(await workers.IL.run()).toEqual(NONE);
+    await queue((await member()).partyId);
+    expect(await workers.IL.run()).toEqual(NONE);
+    expect(sent).toEqual([]);
+    expect(lines).toEqual([]);
+  });
+
+  it('one notice that fails does not stop the others, and the report counts each outcome', async () => {
+    const [bad, optedOut, moved, good] = [await member(), await member(), await member(), await member()];
+    for (const m of [bad, optedOut, moved, good]) await queue(m.partyId);
+    await prefs.set(optedOut.partyId, { optOut: ['money'] }, now);
+    await prefs.set(moved.partyId, { quietHours: { start: '06:00', end: '09:00' } }, now);
+    answer = (n) => {
+      if (n.to === bad.phone) throw new Error(`refused for ${n.to}`);
+    };
+    now = MORNING;
+    expect(await workers.IL.run()).toEqual({ sent: 1, dropped: 1, moved: 1, failed: 1 });
+    expect(sent.map((n) => n.to)).toEqual([good.phone]);
+  });
+
+  it('the log names no address and no data', async () => {
+    const [good, bad] = [await member(), await member()];
+    const reference = uuidv7();
+    for (const m of [good, bad]) await queue(m.partyId, { data: { reference } });
+    answer = (n) => {
+      if (n.to === bad.phone) throw new Error(`refused for ${n.to}`);
+    };
+    const ids = (await ndb.query<{ id: string; party_id: string }>('select id, party_id from notify.queued_notice')).rows;
+    const idOf = (m: { partyId: string }) => ids.find((r) => r.party_id === m.partyId)!.id;
+    now = MORNING;
+    await workers.IL.run();
+    const line = (m: { partyId: string }, outcome: string) => ({ level: 'info', event: 'notice_released', noticeId: idOf(m), template: 'money.p2p_received', outcome });
+    const byId = (a: { noticeId: string }, b: { noticeId: string }) => a.noticeId.localeCompare(b.noticeId);
+    // The whole line, so nothing else is on it.
+    expect(lines.map((l) => JSON.parse(l) as ReturnType<typeof line>).sort(byId)).toEqual([line(good, 'sent'), line(bad, 'failed')].sort(byId));
+    for (const kept of [good.phone, bad.phone, good.partyId, bad.partyId, reference, '50.00']) expect(lines.join()).not.toContain(kept);
+  });
+
+  it('a run takes at most 200 notices, and the next run takes the rest', async () => {
+    const m = await member();
+    await queue(m.partyId);
+    await ndb.query(
+      `insert into notify.queued_notice (id, party_id, channel, template, category, data, idempotency_key, release_at, give_up_at, created_at)
+       select gen_random_uuid(), party_id, channel, template, category, data, 'more-' || i, release_at, give_up_at, created_at from notify.queued_notice, generate_series(1, 200) i`,
+    );
+    now = MORNING;
+    expect(await workers.IL.run()).toEqual({ ...NONE, sent: 200 });
+    expect(await workers.IL.run()).toEqual({ ...NONE, sent: 1 });
+  }, 60_000);
+
+  it('a run that cannot read the queue is a failed job', async () => {
+    const events: string[] = [];
+    await ndb.query('alter table notify.queued_notice rename to away');
+    try {
+      const scheduler = new Scheduler([workers.IL], noLock, (event) => events.push(event));
+      scheduler.start();
+      await vi.waitFor(() => expect(events).not.toEqual([]), 5_000);
+      await scheduler.stop();
+    } finally {
+      await ndb.query('alter table notify.away rename to queued_notice');
+    }
+    expect(events).toEqual(['job_failed']);
   });
 });
