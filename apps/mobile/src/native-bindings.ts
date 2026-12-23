@@ -11,6 +11,8 @@ import type { SecureKeyStore } from './secure-session.ts';
 
 export interface NativeBindings {
   secureStore: SecureKeyStore;
+  /** The phone's language tag (T-1931, device-language.ts); absent where the platform gives none. */
+  language?: string;
   /** The platform passkey API (T-1252): AuthenticationServices on iOS, Credential Manager on Android. */
   passkey: NativePasskeyModule;
   /** The phone's device facts, location once, clipboard (T-1254), the code scanner (T-1922) and the picker of one contact number (T-1923). */

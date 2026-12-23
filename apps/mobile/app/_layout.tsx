@@ -16,6 +16,7 @@ import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
 import { DeviceProvider, type Device } from '../src/device.ts';
+import { appLocale } from '../src/device-language.ts';
 import { LocaleProvider, t, useLocale, type Locale } from '../src/i18n.ts';
 import { OpenerProvider, type Opener } from '../src/linking.ts';
 import { forgetUnsettledOrder } from './card/card.model.ts';
@@ -438,6 +439,7 @@ export interface Platform {
   storage?: Storage | undefined;
   /** `?persona=` on web: a recording opens the app already signed-in-ready as someone. */
   persona?: string | undefined;
+  /** The browser's language. A phone's comes with its native bindings (T-1931). */
   language?: string | undefined;
   /** The browser's navigator, for the device binding (T-0528). */
   navigator?: BrowserNavigator | undefined;
@@ -496,7 +498,8 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     session,
     authenticator,
     opener,
-    locale: platform.language?.startsWith('he') ? 'he' : 'en',
+    // A phone's own language (T-1931), which holds a choice made for this app in the phone's settings; a browser's on web.
+    locale: appLocale(platform.native ? platform.native.language : platform.language),
     // A phone answers from its own modules (T-1254); web and tests keep the browser's.
     device: platform.native?.device ?? webDevice(platform.navigator),
     ...(platform.native?.scanSheet ? { scanSheet: platform.native.scanSheet } : {}),

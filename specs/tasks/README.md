@@ -1290,3 +1290,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1928](T-1928.md) | INS | A closed Crowded webhook route answers 429 and a failing one 5xx (after T-0649; reviewer-money) | REQ-INS-025 | fix · CODED 2026-12-22 (#1324) |
 | [T-1929](T-1929.md) | MOB | Update the Expo packages within SDK 58 and set the Android minimum to API 28 (not before 2026-12-30) | REQ-AUTH-002 | later · READY 2026-12-22 (build-ready). |
 | [T-1930](T-1930.md) | FIX | The phone build has a source of random ids, and the models beside the screens are not routes (reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |
+| [T-1931](T-1931.md) | FIX | A link reaches the app through its allowlist, and a phone's language chooses the app's (after T-1930, T-1256; reviewer-money) | — | phase 1 · CODED 2026-12-23; not yet merged. |

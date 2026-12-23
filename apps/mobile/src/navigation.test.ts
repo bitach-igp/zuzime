@@ -456,7 +456,7 @@ describe('route targets (T-1713): every navigation literal in apps/mobile resolv
     expect(paths).toEqual(expect.arrayContaining(['/', '/invite', '/join', '/link', '/connect/abc']));
     expect(paths.filter((p) => !resolves(routes, { path: p, dynamic: false }))).toEqual([]);
     expect(read.get('app/+native-intent.tsx')).toContain('systemPathFor');
-    expect(routeFiles).toContain('+native-intent.tsx');
+    expect(read.get('app/+native-intent.tsx')).toMatch(/^export function redirectSystemPath\(/m);
     expect(resolves(routes, { path: '/+native-intent', dynamic: false })).toBe(false);
   });
 
