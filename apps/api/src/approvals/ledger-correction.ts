@@ -17,7 +17,7 @@ import type { AuditService } from '../audit/service.ts';
 import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
-import { reserveKey, reserveOf } from '../fx/service.ts';
+import { inForce, reserveKey, reserveOf } from '../fx/service.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import type { TransferKind } from '../transfers/service.ts';
@@ -31,19 +31,6 @@ const reverseKey = (approvalId: string) => `${approvalId}:reverse`;
 const refuse = (message: string): never => {
   throw new DomainError('IDEMPOTENCY_CONFLICT', message);
 };
-
-/**
- * A journal is in force while no journal in force reverses it. `reverses_id` is unique, so the corrections of a journal form one
- * line, and the journal is in force when that line is of even length.
- */
-async function inForce(db: SqlClient, journalId: string): Promise<boolean> {
-  const r = await db.query<{ in_force: boolean }>(
-    `with recursive line(id, n) as (select $1::uuid, 0 union all select j.id, l.n + 1 from line l join ledger.journal j on j.reverses_id = l.id)
-     select max(n) % 2 = 0 as in_force from line`,
-    [journalId],
-  );
-  return r.rows[0]!.in_force;
-}
 
 interface FirstJournal {
   kind: string;

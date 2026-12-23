@@ -2,8 +2,10 @@
 // (the `fx_conversion_unclear` case of reason `reserve_returned`). One finance person proposes it with what the vendor's statement shows,
 // two OTHER finance people approve it, as for a ledger correction, and the last approval ends it in ONE transaction: the transfer, the case
 // and the audit entry together. It posts nothing: the end state is read from the ledger (settled when the settlement journal is posted,
-// failed when the reserve is returned and there is none). A vendor fill that no journal books opens a follow-up case.
-// Lock order: the transfer's row, then the case's row, then the audit chain.
+// failed when the reserve is returned and no settlement is in force). With a settlement in force AND the reserve returned the member holds
+// both amounts, so nothing is ended until the settlement is corrected. A fill the vendor is known to have given cannot be answered "no
+// fill"; one that no journal books opens a follow-up case. The proposal, each approval, a rejection and the end are audited.
+// Lock order: the transfer's row, then the case's row, then the audit chain. A decision locks its request's row before the audit chain.
 import { DomainError, isUuidShape } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
@@ -13,14 +15,15 @@ import type { Database, SqlClient } from '../db.ts';
 import { iso } from '../dates.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { TransferService } from '../transfers/service.ts';
-import { openFillCase, reserveOf, returnedCaseKey, settleKey } from './service.ts';
+import { inForce, knownFill, openFillCase, reopenReturnedCase, reserveOf, returnedCaseKey, settleKey } from './service.ts';
 
 const KIND = 'fx_conversion_end';
 /** The transfer event of an end this flow made names its request, so a repeat finds its own work. */
 const endedReason = (approvalId: string): string => `ended by finance: approval ${approvalId}`;
-const refuse = (message: string): never => {
-  throw new DomainError('IDEMPOTENCY_CONFLICT', message);
+const refuse = (message: string, reason?: 'settlement_in_force' | 'fill_known'): never => {
+  throw new DomainError('IDEMPOTENCY_CONFLICT', message, reason ? { reason } : {});
 };
+const inTransaction = (tx: SqlClient): Database => ({ query: tx.query, transaction: async (fn) => fn(tx) });
 
 export interface EndActor extends Approver {
   /** The staff id the case is decided under; the party id when there is none. */
@@ -48,7 +51,10 @@ export interface FxConversionEnd extends Asked {
 interface Found {
   state: string;
   key: string;
+  /** The settlement journal, posted or not corrected away. */
   settle: string | undefined;
+  /** The same, only while it is in force. */
+  standing: string | undefined;
   returned: boolean;
 }
 
@@ -57,7 +63,8 @@ async function conversion(db: SqlClient, transferId: string, lock: boolean): Pro
   const t = (await db.query<{ state: string; key: string }>(`select state, idempotency_key as key from ops.transfer where id = $1 and kind = 'fx'${lock ? ' for update' : ''}`, [transferId])).rows[0];
   if (!t) return undefined;
   const settle = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [settleKey(t.key)])).rows[0]?.id;
-  return { state: t.state, key: t.key, settle, returned: (await reserveOf(db, t.key))?.returned === true };
+  const standing = settle && (await inForce(db, settle)) ? settle : undefined;
+  return { state: t.state, key: t.key, settle, standing, returned: (await reserveOf(db, t.key))?.returned === true };
 }
 
 /** Only a `submitted` conversion with its `reserve_returned` case, and a ledger that names an end. */
@@ -66,8 +73,14 @@ async function endable(db: SqlClient, transferId: string, lock: boolean): Promis
   if (!c) throw new DomainError('NOT_FOUND', 'Conversion not found');
   if (c.state !== 'submitted') refuse('This conversion has already ended; nothing was changed');
   if ((await db.query('select 1 from ops.case where dedupe_key = $1', [returnedCaseKey(transferId)])).rows.length === 0) refuse('This conversion has no case for a returned reserve');
-  if (!c.settle && !c.returned) refuse('The amount set aside for this conversion is still held: it ends by the vendor\'s answer');
+  if (!c.standing && !c.returned) refuse('The amount set aside for this conversion is still held: it ends by the vendor\'s answer');
+  if (c.standing && c.returned) refuse('The member holds both amounts: the settlement is posted and the amount set aside was returned. To undo it, correct the settlement journal first (a ledger correction, possible once the sweep has ended the conversion with it); nothing was changed', 'settlement_in_force');
   return c;
+}
+
+/** "No fill" is refused against a fill on record: one kept from the vendor's answer, or a settlement journal, which only a fill makes. */
+async function agreesWithKnownFill(db: SqlClient, transferId: string, c: Found, vendorFilled: boolean): Promise<void> {
+  if (!vendorFilled && (c.settle || (await knownFill(db, transferId)))) refuse('The vendor\'s answer on record is a fill, so this cannot be ended as "no fill"', 'fill_known');
 }
 
 export class FxConversionEnds {
@@ -90,14 +103,24 @@ export class FxConversionEnds {
     if (!reason || !statementReference) throw new DomainError('VALIDATION_FAILED', 'A reason and the vendor statement reference are required');
     if (!isUuidShape(input.transferId)) throw new DomainError('VALIDATION_FAILED', 'transferId must be a transfer id');
     const subject = `fx-conversion-end:${input.idempotencyKey}`;
-    const prior = await this.approvals.find(KIND, subject);
-    if (prior) {
-      if ((prior.payload as unknown as Asked).transferId !== input.transferId) refuse('This Idempotency-Key was used for another conversion');
-      return this.view(prior);
-    }
-    await endable(this.db, input.transferId, false);
-    const payload = { transferId: input.transferId, reason, vendorFilled: input.vendorFilled, statementReference };
-    return this.view(await this.approvals.request({ kind: KIND, subject, scope: 'platform', requestedBy: by, payload }, now));
+    const asked = { transferId: input.transferId, reason, vendorFilled: input.vendorFilled, statementReference };
+    const made = await this.db.transaction(async (tx) => {
+      // One request per key, so its audit entry is written once.
+      await tx.query('select pg_advisory_xact_lock(hashtextextended($1::text, 0))', [subject]);
+      const prior = await this.approvals.find(KIND, subject, tx);
+      if (prior) {
+        const was = prior.payload as unknown as Asked;
+        if (was.transferId !== asked.transferId || was.vendorFilled !== asked.vendorFilled || was.statementReference !== asked.statementReference) refuse('This Idempotency-Key was used for another request');
+        return prior;
+      }
+      const c = await endable(tx, asked.transferId, true);
+      await agreesWithKnownFill(tx, asked.transferId, c, asked.vendorFilled);
+      await reopenReturnedCase(tx, asked.transferId, { actorId: by.partyId, actorRole: by.role }, now);
+      const req = await this.approvals.request({ kind: KIND, subject, scope: 'platform', requestedBy: by, payload: asked }, now, { tx });
+      await this.written('propose', req, by, reason, now, tx);
+      return req;
+    });
+    return this.view(made);
   }
 
   /** A distinct finance approval. The approval that completes the set ends the conversion. */
@@ -109,7 +132,7 @@ export class FxConversionEnds {
       await this.execute(req, by, now);
       return this.view(req);
     }
-    const after = await this.approvals.decide(approvalId, by, 'approve', now, { expectedKind: KIND });
+    const after = await this.decide(req, by, 'approve', undefined, now);
     if (after.status === 'approved') await this.execute(after, by, now);
     return this.view(after);
   }
@@ -118,8 +141,23 @@ export class FxConversionEnds {
   async reject(approvalId: string, by: EndActor, reason: string, now: Date): Promise<FxConversionEnd> {
     if (by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance ends a conversion');
     if (!reason.trim()) throw new DomainError('VALIDATION_FAILED', 'A reason is required');
-    await this.mine(approvalId);
-    return this.view(await this.approvals.decide(approvalId, by, 'reject', now, { expectedKind: KIND, reason: reason.trim() }));
+    return this.view(await this.decide(await this.mine(approvalId), by, 'reject', reason.trim(), now));
+  }
+
+  /** One decision and its audit entry, in one transaction. */
+  private async decide(req: ApprovalRequest, by: EndActor, decision: 'approve' | 'reject', reason: string | undefined, now: Date): Promise<ApprovalRequest> {
+    // An expiry is written on its own, so that the refusal below does not roll it back.
+    if (new Date(req.expiresAt).getTime() <= now.getTime()) await this.approvals.expire(req.id, now);
+    return this.db.transaction(async (tx) => {
+      const after = await this.approvals.decide(req.id, by, decision, now, { expectedKind: KIND, tx, ...(reason ? { reason } : {}) });
+      await this.written(decision, after, by, reason ?? (after.payload as unknown as Asked).reason, now, tx);
+      return after;
+    });
+  }
+
+  private async written(what: 'propose' | 'approve' | 'reject', req: ApprovalRequest, by: EndActor, reason: string, now: Date, tx: SqlClient): Promise<void> {
+    const { transferId, vendorFilled, statementReference } = req.payload as unknown as Asked;
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `fx_conversion.${what}`, subject: `transfer:${transferId}`, reason, payload: { approvalId: req.id, transferId, vendorFilled, statementReference, status: req.status, requestedBy: req.requestedBy } }, now, inTransaction(tx));
   }
 
   /** The newest 50 requests, of one conversion when named. */
@@ -148,12 +186,14 @@ export class FxConversionEnds {
       await conversion(tx, transferId, true);
       if (await this.endedBy(tx, transferId, req.id)) return;
       const c = await endable(tx, transferId, true);
-      const inTx: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+      // Read again here: the fill may have been learnt since the request was made.
+      await agreesWithKnownFill(tx, transferId, c, vendorFilled);
+      const inTx = inTransaction(tx);
       const transfers = new TransferService(inTx, this.market);
-      const t = c.settle
-        ? await transfers.apply(transferId, 'settle', now, { journalId: c.settle, reason: endedReason(req.id) })
+      const t = c.standing
+        ? await transfers.apply(transferId, 'settle', now, { journalId: c.standing, reason: endedReason(req.id) })
         : await transfers.apply(transferId, 'fail', now, { failureCode: 'QUOTE_EXPIRED', reason: endedReason(req.id) });
-      if (vendorFilled && !c.settle) await openFillCase(tx, t, now);
+      if (vendorFilled && !c.standing) await openFillCase(tx, t, now);
       const note = `Ended ${t.state} by finance (approval ${req.id}); vendor ${vendorFilled ? 'filled' : 'did not fill'}, statement ${statementReference}: ${reason}`.slice(0, 500);
       // The assignee stays on the case. One already decided by hand stays as it was decided.
       await tx.query(

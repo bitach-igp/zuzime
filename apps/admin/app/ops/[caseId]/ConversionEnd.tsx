@@ -3,6 +3,8 @@
 // write takes a step-up. What staff typed is shown as text.
 import { randomUUID } from 'node:crypto';
 import type { AdminActor, FxConversionEndRow } from '../../../src/data/types.ts';
+import { money$ } from '../../../src/institutions/view.ts';
+import type { KnownFill } from '../../../src/ops/view.ts';
 import { NOTE_MAX } from '../../../src/ops/view.ts';
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
@@ -13,7 +15,7 @@ const stateWords = (e: FxConversionEndRow, now: Date): string => {
   return e.status === 'expired' || e.expiresAt <= now.toISOString() ? 'expired' : 'waiting';
 };
 
-export function ConversionEnd({ action, transferId, open, ends, actor }: { action: string; transferId: string; open: boolean; ends: FxConversionEndRow[]; actor: AdminActor }) {
+export function ConversionEnd({ action, transferId, open, ends, actor, fill }: { action: string; transferId: string; open: boolean; ends: FxConversionEndRow[]; actor: AdminActor; fill?: KnownFill | undefined }) {
   const now = new Date();
   return (
     <div className="card">
@@ -21,6 +23,11 @@ export function ConversionEnd({ action, transferId, open, ends, actor }: { actio
       <p className="muted">
         Conversion {transferId}. It moves no money: the ledger says whether it ends as converted or not. A fill that nothing books opens a case of its own.
       </p>
+      {fill ? (
+        <p>
+          The vendor’s answer is on record: a fill of {money$(fill.total)} at {fill.rate}. It cannot be ended as “no fill”.
+        </p>
+      ) : null}
       {ends.map((e) => {
         const state = stateWords(e, now);
         const own = same(e.requestedBy, actor.subject);
@@ -64,7 +71,7 @@ export function ConversionEnd({ action, transferId, open, ends, actor }: { actio
               <input type="radio" name="vendorFilled" value="yes" required /> a fill
             </label>{' '}
             <label>
-              <input type="radio" name="vendorFilled" value="no" required /> no fill
+              <input type="radio" name="vendorFilled" value="no" required disabled={fill !== undefined} /> no fill
             </label>
           </fieldset>
           <p>

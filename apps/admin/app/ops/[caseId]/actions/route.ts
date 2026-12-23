@@ -68,7 +68,7 @@ async function post(request: Request, ctx: { params: Promise<{ caseId: string }>
         return to('error=INVALID');
     }
   } catch (e) {
-    if (e instanceof AdminDataError) return to(`error=${action.startsWith('fx_end_') ? `fx_${e.code}` : e.field === 'case_changed' ? e.field : e.code}`);
+    if (e instanceof AdminDataError) return to(`error=${action.startsWith('fx_end_') ? `fx_${e.field === 'fill_known' || e.field === 'settlement_in_force' ? e.field : e.code}` : e.field === 'case_changed' ? e.field : e.code}`);
     throw e;
   }
 }

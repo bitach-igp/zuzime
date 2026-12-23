@@ -93,6 +93,31 @@ describe('T-1970 ending a conversion from its case', () => {
     for (const code of ['fx_CONFLICT', 'fx_INVALID', 'fx_NOT_FOUND', 'fx_missing']) expect(errorWords(code), code).toBeTruthy();
   });
 
+  it('shows the fill the vendor gave, offers no "no fill" against it and words the refusal', async () => {
+    const get = held.data.getOpsCase.bind(held.data);
+    const c = (await get(id))!;
+    vi.spyOn(held.data, 'getOpsCase').mockResolvedValue({ ...c, payload: { ...c.payload, vendorFill: { total: { minor: '3710', currency: 'ILS' }, rate: '3.710000' } } });
+    const html = await page();
+    expect(html).toContain('on record: a fill of');
+    expect(html).toContain('37.10');
+    expect(html).toContain('3.710000');
+    expect(html).toMatch(/<input type="radio"[^>]*disabled=""[^>]*value="no"/);
+    expect(html).not.toMatch(/<input type="radio"[^>]*disabled=""[^>]*value="yes"/);
+    for (const reason of ['fill_known', 'settlement_in_force']) {
+      vi.spyOn(held.data, 'proposeFxConversionEnd').mockRejectedValueOnce(new AdminDataError('CONFLICT', 'refused', reason));
+      expect((await post(FRED, ask)).get('error'), reason).toBe(`fx_${reason}`);
+    }
+    expect(errorWords('fx_fill_known')).toContain('on record is a fill');
+    expect(errorWords('fx_settlement_in_force')).toContain('settlement journal first');
+  });
+
+  it('keeps the form on a case closed by hand, until the conversion has ended', async () => {
+    await held.data.decideOpsCase(id, 'dismissed', 'closed by hand', (await held.data.getOpsCase(id))!.version, FAY, new Date());
+    expect(await page()).toContain('value="fx_end_propose"');
+    expect((await post(FRED, ask)).get('done')).toBe('fx_asked');
+    expect((await held.data.getOpsCase(id))!.status).toBe('open');
+  });
+
   it('says in words why each of these cases is open', () => {
     expect(reasonWords('reserve_returned')).toContain('returned by a ledger correction');
     expect(reasonWords('filled_after_end')).toContain('Nothing is booked');

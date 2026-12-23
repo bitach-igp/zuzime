@@ -1031,7 +1031,7 @@ function memoryFxEnds(
   const requireFinance = (by: AdminActor) => {
     if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only finance ends a conversion');
   };
-  const caseOf = (transferId: string) => cases.find((c) => c.payload['reason'] === 'reserve_returned' && c.payload['transferId'] === transferId && (c.status === 'open' || c.status === 'investigating'));
+  const caseOf = (transferId: string) => cases.find((c) => c.payload['reason'] === 'reserve_returned' && c.payload['transferId'] === transferId);
   const decidable = (id: string, by: AdminActor) => {
     requireFinance(by);
     const x = made.find((m) => m.row.id === id);
@@ -1049,7 +1049,11 @@ function memoryFxEnds(
       requireFinance(by);
       const again = made.find((m) => m.key === key);
       if (again) return structuredClone(again.row);
-      if (!caseOf(input.transferId)) throw new AdminDataError('CONFLICT', 'This conversion has no case for a returned reserve');
+      const c = caseOf(input.transferId);
+      if (!c || made.some((m) => m.row.transferId === input.transferId && m.row.ended)) throw new AdminDataError('CONFLICT', 'This conversion has no case for a returned reserve');
+      if (!input.vendorFilled && c.payload['vendorFill']) throw new AdminDataError('CONFLICT', 'The vendor filled it', 'fill_known');
+      // A case closed by hand is opened again.
+      if (c.status !== 'investigating') c.status = 'open';
       const row: FxConversionEndRow = { ...input, id: `01932e5a-0000-7000-8000-00000000e${String(made.length + 1).padStart(3, '0')}`, status: 'awaiting_second_approval', approvals: 0, required: 2, requestedBy: by.subject, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
       made.push({ row, key, deciders: [] });
       log(by, 'fx_conversion_end.propose', row.transferId, now, row.reason);
@@ -1062,7 +1066,7 @@ function memoryFxEnds(
       x.row.approvals = x.deciders.length;
       if (x.row.approvals >= x.row.required) {
         const c = caseOf(x.row.transferId);
-        if (!c) throw new AdminDataError('CONFLICT', 'This conversion has already ended; nothing was changed');
+        if (!c || made.some((m) => m.row.transferId === x.row.transferId && m.row.ended)) throw new AdminDataError('CONFLICT', 'This conversion has already ended; nothing was changed');
         Object.assign(x.row, { status: 'approved', ended: { state: 'failed', at: now.toISOString() } });
         c.status = 'resolved';
         log(by, 'fx_conversion.end', x.row.transferId, now, x.row.reason);

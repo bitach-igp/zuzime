@@ -1489,6 +1489,10 @@ describe('the ledger corrections (T-1810)', () => {
     ]);
     answer = async () => Response.json({ type: 'about:blank', title: 'Conflict', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'This person already decided' }, { status: 409, headers: { 'content-type': 'application/problem+json' } });
     await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    for (const reason of ['fill_known', 'settlement_in_force']) {
+      answer = async () => Response.json({ type: 'about:blank', title: 'Conflict', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'Refused', reason }, { status: 409, headers: { 'content-type': 'application/problem+json' } });
+      await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: reason });
+    }
     answer = async () => new Response('gateway', { status: 502 });
     await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
   });

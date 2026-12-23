@@ -202,7 +202,6 @@ describe('ending it (T-1970)', () => {
     await quiet(svc.convert(member, { quoteId: q.quoteId }, key, now));
     transfers.apply = apply;
     const id = (await transfers.byKey(key))!.id;
-    await correct(key);
     await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'fx_conversion_unclear', $2, 'high', 'open', '{}', $3)`, [uuidv7(now), `fx_conversion_unclear:${id}:reserve_returned`, now]);
     const before = await journals();
     expect(body(await end(id, { vendorFilled: true }))).toMatchObject({ ended: { state: 'settled' } });
@@ -241,6 +240,191 @@ describe("the vendor's late answer (T-1970)", () => {
     else await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
     expect([await stateOf(c.key), await journalId(settleKey(c.key))]).toEqual(['failed', undefined]);
     expect(await casesOf(c.id)).toMatchObject([{ reason: 'filled_after_end', status: 'open' }, { reason: 'reserve_returned', status: 'resolved' }]);
+  });
+});
+
+const caseRow = async (id: string, reason = 'reserve_returned') =>
+  (await db.query<{ id: string; status: string; decided_by: string | null; payload: Record<string, any> }>(`select id, status, decided_by, payload from ops.case where dedupe_key = $1`, [`fx_conversion_unclear:${id}:${reason}`])).rows[0]!; // eslint-disable-line @typescript-eslint/no-explicit-any
+const FILL = { total: { minor: expect.stringMatching(/^[1-9]\d*$/), currency: 'ILS' }, rate: expect.stringMatching(/^\d+\.\d{6}$/) };
+const fills = async (id: string) =>
+  (await db.query<{ total_minor: string; currency: string; external_id: string }>(
+    `select f.total_minor::text, f.currency, r.external_id from ops.fx_hedge_fill f join ops.fx_hedge_attempt a on a.id = f.attempt_id
+       join ops.external_ref r on r.entity_type = 'fx_hedge_fill' and r.entity_id = a.id where a.transfer_id = $1`, [id])).rows;
+
+describe('a fill the vendor gave is kept (T-1970)', () => {
+  it.each(['the member\'s retry', 'the sweep'])('learnt by %s before the end: kept, shown on the case, "no fill" refused, and the end opens its case', async (who) => {
+    const c = await unanswered();
+    vendor.during = { key: c.key, run: async () => void (await correct(c.key)) };
+    if (who === 'the sweep') await sweep();
+    else expect(await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now))).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    const kept = await fills(c.id);
+    expect(kept).toMatchObject([{ currency: 'ILS', external_id: expect.any(String) }]);
+    const opened = await caseRow(c.id);
+    expect(opened.payload['vendorFill']).toEqual(FILL);
+    expect(opened.payload['vendorFill'].total.minor).toBe(kept[0]!.total_minor);
+    expect(JSON.stringify(opened.payload)).not.toContain(kept[0]!.external_id);
+    const queue = (await call('GET', '/v1/admin/cases?kind=fx_conversion_unclear&status=open', undefined, 'fin-2')).body as { items: { id: string; summary: string }[] };
+    expect(queue.items.find((x) => x.id === opened.id)!.summary).toContain('vendor filled');
+    const refused = await ask(c.id);
+    expect([refused.status, body(refused)['reason']]).toEqual([409, 'fill_known']);
+    expect(body(await end(c.id, { vendorFilled: true }))).toMatchObject({ ended: { state: 'failed' } });
+    expect((await caseRow(c.id, 'filled_after_end')).payload['vendorFill']).toEqual(FILL);
+  });
+
+  it('learnt after the case was opened: added to the case, and a "no fill" request made earlier ends nothing', async () => {
+    const c = await unanswered();
+    let early = '';
+    vendor.during = {
+      key: c.key,
+      run: async () => {
+        await correct(c.key);
+        await other.voidStale(new Date(now.getTime() + STALE_CONVERSION_MS + 1));
+        expect((await caseRow(c.id)).payload).not.toHaveProperty('vendorFill');
+        early = body(await ask(c.id))['id'] as string;
+        expect((await approve(early, 'fin-2')).status).toBe(200);
+      },
+    };
+    await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
+    const opened = await caseRow(c.id);
+    expect(opened.payload).toMatchObject({ vendorFill: FILL, summary: expect.stringContaining('filled it') });
+    const refused = await approve(early, 'fin-3');
+    expect([refused.status, body(refused)['reason']]).toEqual([409, 'fill_known']);
+    expect([await stateOf(c.key), (await caseRow(c.id)).status, await audits(c.id)]).toEqual(['submitted', 'open', 0]);
+  });
+
+  it('learnt after an end with "no fill": kept, and one case carries it', async () => {
+    const c = await unanswered();
+    vendor.during = {
+      key: c.key,
+      run: async () => {
+        await correct(c.key);
+        await other.voidStale(new Date(now.getTime() + STALE_CONVERSION_MS + 1));
+        expect(body(await end(c.id))).toMatchObject({ ended: { state: 'failed' } });
+      },
+    };
+    await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
+    expect(await fills(c.id)).toHaveLength(1);
+    expect(await caseRow(c.id, 'filled_after_end')).toMatchObject({ status: 'open', payload: { vendorFill: FILL } });
+  });
+
+  it('an end between the refused settlement and its answer is answered to the member as a failed conversion', async () => {
+    const c = await unanswered();
+    const { transfers } = app.services;
+    const get = transfers.get.bind(transfers);
+    vendor.during = {
+      key: c.key,
+      run: async () => {
+        await correct(c.key);
+        await other.voidStale(new Date(now.getTime() + STALE_CONVERSION_MS + 1));
+        transfers.get = async (id) => {
+          const seen = await get(id);
+          transfers.get = get;
+          expect(body(await end(c.id, { vendorFilled: true }))).toMatchObject({ ended: { state: 'failed' } });
+          return seen;
+        };
+      },
+    };
+    expect(await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now))).toMatchObject({ name: 'DomainError', code: 'QUOTE_EXPIRED' });
+    transfers.get = get;
+  });
+});
+
+describe('what finance does is written down (T-1970)', () => {
+  const entries = async (id: string) =>
+    (await db.query<{ action: string; actor_id: string }>(`select action, actor_id from audit.entry where subject = $1 order by seq`, [`transfer:${id}`])).rows.map((r) => [r.action, r.actor_id]);
+  const who = (name: string) => staffOf(db, name).staffId;
+
+  it('the proposal, each approval and the end; a replay and a refused approval add nothing', async () => {
+    const c = await returned();
+    const id = body(await ask(c.id, {}, 'fin-1', 'end-key-audit'))['id'] as string;
+    await ask(c.id, {}, 'fin-1', 'end-key-audit');
+    await approve(id, 'fin-1');
+    expect(await entries(c.id)).toEqual([['fx_conversion.propose', who('fin-1')]]);
+    await approve(id, 'fin-2');
+    await approve(id, 'fin-2');
+    expect(await entries(c.id)).toEqual([['fx_conversion.propose', who('fin-1')], ['fx_conversion.approve', who('fin-2')]]);
+    await approve(id, 'fin-3');
+    expect(await entries(c.id)).toEqual([['fx_conversion.propose', who('fin-1')], ['fx_conversion.approve', who('fin-2')], ['fx_conversion.approve', who('fin-3')], ['fx_conversion.end', who('fin-3')]]);
+  });
+
+  it('a rejection, with its reason', async () => {
+    const c = await returned();
+    const id = body(await ask(c.id))['id'] as string;
+    await call('POST', `${PATH}/${id}/reject`, { reason: 'the wrong statement' }, 'fin-2');
+    expect((await entries(c.id)).map((e) => e[0])).toEqual(['fx_conversion.propose', 'fx_conversion.reject']);
+    expect((await db.query(`select 1 from audit.entry where action = 'fx_conversion.reject' and reason = 'the wrong statement'`)).rows).toHaveLength(1);
+  });
+
+  it('a key used again for another answer or statement is refused', async () => {
+    const c = await returned();
+    const first = await ask(c.id, {}, 'fin-1', 'end-key-same');
+    expect(first.status).toBe(201);
+    for (const other of [{ vendorFilled: true }, { statementReference: 'ST-other' }]) expect((await ask(c.id, other, 'fin-1', 'end-key-same')).status, JSON.stringify(other)).toBe(409);
+    expect(body(await ask(c.id, { statementReference: ' ST-2026-11 ' }, 'fin-1', 'end-key-same'))['id']).toBe(body(first)['id']);
+  });
+});
+
+describe('a settlement posted and the reserve returned (T-1970)', () => {
+  /** The settlement is posted and the process stops before the transfer settles; then the reserve is returned and the case stands. */
+  async function bothSides() {
+    const key = `fx-end-${++seq}`;
+    tick();
+    await app.services.rates.publishFromPort('USD/ILS', 3_710_000n, now);
+    const q = await svc.quote(member, { from: { minor: '1000', currency: 'USD' }, to: 'ILS' }, `${key}-q`, now);
+    const { transfers } = app.services;
+    const apply = transfers.apply.bind(transfers);
+    transfers.apply = async (id, event, when, extra) => {
+      if (event === 'settle') throw new Error('the process stopped');
+      return apply(id, event, when, extra);
+    };
+    await quiet(svc.convert(member, { quoteId: q.quoteId }, key, now));
+    transfers.apply = apply;
+    const id = (await transfers.byKey(key))!.id;
+    await correct(key);
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'fx_conversion_unclear', $2, 'high', 'open', $3, $4)`, [uuidv7(now), `fx_conversion_unclear:${id}:reserve_returned`, JSON.stringify({ transferId: id, reason: 'reserve_returned' }), now]);
+    return { key, id, quoteId: q.quoteId };
+  }
+  const reverseSettlement = async (key: string) => app.services.ledger.reverse((await journalId(settleKey(key)))!, `${uuidv7(now)}:reverse`, { effectiveAt: now });
+
+  it('is not ended: the answer says which correction comes first, and the case stays open', async () => {
+    const c = await bothSides();
+    const refused = await ask(c.id, { vendorFilled: true });
+    expect(refused.status).toBe(409);
+    expect(body(refused)).toMatchObject({ reason: 'settlement_in_force', detail: expect.stringContaining('correct the settlement journal first') });
+    expect([await stateOf(c.key), (await caseRow(c.id)).status]).toEqual(['submitted', 'open']);
+  });
+
+  it('with the settlement itself reversed it ends failed, the fill on a case of its own; nothing settles it first', async () => {
+    const c = await bothSides();
+    await reverseSettlement(c.key);
+    await sweep();
+    await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
+    expect(await stateOf(c.key)).toBe('submitted');
+    expect(body(await ask(c.id))['reason']).toBe('fill_known');
+    expect(body(await end(c.id, { vendorFilled: true }))).toMatchObject({ ended: { state: 'failed' } });
+    expect((await caseRow(c.id, 'filled_after_end')).status).toBe('open');
+  });
+});
+
+describe('a case closed by hand while the conversion is open (T-1970)', () => {
+  const close = async (caseId: string) => expect((await call('POST', `/v1/admin/cases/${caseId}/decisions`, { decision: 'resolved', note: 'closed by hand' }, 'fin-2')).status).toBe(200);
+  const reopened = { status: 'open', decided_by: null, payload: { reopened: { was: 'resolved', resolution: 'closed by hand' } } };
+
+  it.each(['the sweep', 'a request to end it'])('is opened again by %s', async (how) => {
+    const c = await returned();
+    await close((await caseRow(c.id)).id);
+    if (how === 'the sweep') await sweep();
+    else expect((await ask(c.id)).status).toBe(201);
+    expect(await caseRow(c.id)).toMatchObject(reopened);
+    expect((await db.query(`select 1 from audit.entry where action = 'case.reopen' and subject = $1`, [(await caseRow(c.id)).id])).rows).toHaveLength(1);
+  });
+
+  it('stays closed once the conversion has ended', async () => {
+    const c = await returned();
+    await end(c.id);
+    await sweep();
+    expect((await ask(c.id)).status).toBe(409);
+    expect((await caseRow(c.id)).status).toBe('resolved');
   });
 });
 

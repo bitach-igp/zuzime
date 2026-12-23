@@ -249,6 +249,98 @@ run('T-1970 finance ending a conversion on real Postgres (two connections as clu
     expect(await facts(r)).toEqual({ ...ended, cases: ['filled_after_end open', 'reserve_returned resolved'] });
   }, 20_000);
 
+  /** The vendor's fill is held until `release`: the member's retry is at the vendor meanwhile. */
+  const atVendor = async (r: Round, body: (release: () => void, late: Promise<unknown>) => Promise<void>) => {
+    const g = gate();
+    const real = host.simulators.fx.convert.bind(host.simulators.fx);
+    await withConvert(
+      async (quoteId, key) => {
+        const filled = await real(quoteId, key);
+        await g.hold();
+        return filled;
+      },
+      async () => {
+        const late = r.convert();
+        await g.entered;
+        await body(g.release, late);
+      },
+    );
+  };
+  const kept = async (r: Round) => ({
+    rows: (await admin.query<{ n: number }>(`select count(*)::int as n from ops.fx_hedge_fill f join ops.fx_hedge_attempt a on a.id = f.attempt_id join ops.external_ref x on x.entity_type = 'fx_hedge_fill' and x.entity_id = a.id where a.transfer_id = $1`, [r.id])).rows[0]!.n,
+    onCases: (await admin.query<{ v: string }>(`select split_part(dedupe_key, ':', 3) as v from ops.case where payload->>'transferId' = $1 and payload ? 'vendorFill' order by 1`, [r.id])).rows.map((x) => x.v),
+  });
+
+  it('a fill before the end is kept on the case, and "no fill" is refused', async () => {
+    const r = await conversion();
+    await atVendor(r, async (release, late) => {
+      await correctAndFlag(r);
+      release();
+      expect(await late).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    });
+    expect(await kept(r)).toEqual({ rows: 1, onCases: ['reserve_returned'] });
+    expect(await quiet(asked(r.b, r))).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'fill_known' } });
+    const id = await asked(r.b, r, true);
+    expect(await r.b.ends.approve(id, finance(), NOW)).toMatchObject({ ended: { state: 'failed' } });
+    expect(await facts(r)).toEqual({ ...ended, cases: ['filled_after_end open', 'reserve_returned resolved'] });
+  }, 20_000);
+
+  it('a fill being kept while finance ends it with "no fill": the end waits and is refused', async () => {
+    const r = await conversion();
+    await atVendor(r, async (release, late) => {
+      await correctAndFlag(r);
+      const id = await asked(r.b, r);
+      const keeping = holdAfter(r.a, 'insert into ops.fx_hedge_fill');
+      release();
+      await keeping.entered;
+      const end = quiet(r.b.ends.approve(id, finance(), NOW));
+      try {
+        await waits(r.b, r.a, 'for update');
+      } finally {
+        keeping.release();
+      }
+      expect(await end).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'fill_known' } });
+      expect(await late).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    });
+    expect(await facts(r)).toMatchObject({ state: 'submitted', ends: 0, cases: ['reserve_returned open'] });
+  }, 20_000);
+
+  it('a fill being kept while the sweep opens the case is on the case', async () => {
+    const r = await conversion();
+    await atVendor(r, async (release, late) => {
+      await r.a.app.services.ledger.reverse((await jid(reserveKey(r.key)))!, `${uuidv7()}:reverse`, { effectiveAt: NOW });
+      const keeping = holdAfter(r.a, 'insert into ops.fx_hedge_fill');
+      release();
+      await keeping.entered;
+      const flagged = (r.b.app.services.fx as unknown as { flagUnclear: (id: string, reason: string, now: Date) => Promise<void> }).flagUnclear(r.id, 'reserve_returned', NOW);
+      try {
+        await waits(r.b, r.a, 'pg_advisory_xact_lock');
+      } finally {
+        keeping.release();
+      }
+      await flagged;
+      await late;
+    });
+    expect(await kept(r)).toEqual({ rows: 1, onCases: ['reserve_returned'] });
+  }, 20_000);
+
+  it('a fill after the end is kept and opens one case', async () => {
+    const r = await conversion();
+    await atVendor(r, async (release, late) => {
+      await correctAndFlag(r);
+      const id = await asked(r.b, r);
+      expect(await r.b.ends.approve(id, finance(), NOW)).toMatchObject({ ended: { state: 'failed' } });
+      release();
+      expect(await late).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    });
+    expect(await kept(r)).toEqual({ rows: 1, onCases: ['filled_after_end'] });
+    expect(await facts(r)).toEqual({ ...ended, cases: ['filled_after_end open', 'reserve_returned resolved'] });
+  }, 20_000);
+
+  it('a kept fill is insert-only for club_app', async () => {
+    for (const sql of ['update ops.fx_hedge_fill set total_minor = 1', 'delete from ops.fx_hedge_fill']) await expect(pool.query(sql), sql).rejects.toMatchObject({ code: '42501' });
+  });
+
   /** A correction that would put the returned reserve back, approved past the proposal's own refusal. */
   const putBack = async (s: Side, reversal: string) => {
     const { approvals, ledger, audit } = s.app.services;

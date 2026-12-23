@@ -252,7 +252,7 @@ export class FxService {
       // The settle journal posted and the process died before the transfer settled: finish it with that journal. Nothing is reserved,
       // asked of the vendor, returned or failed again, whatever the state of the quote by now.
       if (existing.state === 'submitted') {
-        const posted = await this.journalIdOf(settleKey(key));
+        const posted = await standingSettlement(this.d.db, key);
         if (posted) return this.settledView(await this.d.transfers.apply(existing.id, 'settle', now, { journalId: posted }));
       }
     }
@@ -343,9 +343,17 @@ export class FxService {
       // The settle guard refuses a transfer that is not submitted: another request settled it between our journal check and our lock.
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return this.settledView(cur);
-      if (cur?.state === 'failed') await this.filledAfterEnd(cur, now);
-      // The vendor filled and the reserve is gone: the hedge attempt is on record, so this is a case for finance.
-      if (e instanceof NoReserve) await this.withoutReserve(t, now);
+      // The vendor filled and the reserve is gone: the fill is kept, so this is a case for finance.
+      if (e instanceof NoReserve) {
+        // It may have ended since it was read above (T-1970): the member is answered as a replay is.
+        try {
+          await this.withoutReserve(t, now);
+        } catch (refused) {
+          if (!(refused instanceof Resolved)) throw refused;
+          if (refused.transfer.state === 'settled') return this.settledView(refused.transfer);
+          throw await this.failedReplay(refused.transfer);
+        }
+      }
       throw e;
     }
     try {
@@ -381,15 +389,19 @@ export class FxService {
         attempt = await this.record(t, 1, vq, now).catch((e: unknown) => this.withoutReserveOn(e, t, now));
       }
       for (;;) {
+        let conversion: FxConversion | undefined;
         try {
-          const conversion = await this.d.port.convert(attempt.vendorQuoteId, attempt.attempt === 1 ? key : hedgeKey(key));
-          return { conversion, provider: attempt.provider, attempt: attempt.attempt };
+          conversion = await this.d.port.convert(attempt.vendorQuoteId, attempt.attempt === 1 ? key : hedgeKey(key));
         } catch (e) {
           if (attempt.attempt !== 1 || !(e instanceof FxError) || e.code !== 'QUOTE_EXPIRED' || !memberQuoteLive) {
             const out = await this.afterVendorError(t, e, 'convert', attempt.attempt === 1 ? 1 : 2, now);
             if (out === REPLAY) break;
             throw out;
           }
+        }
+        if (conversion) {
+          await this.keepFill(t, attempt, conversion, now);
+          return { conversion, provider: attempt.provider, attempt: attempt.attempt };
         }
         // A definite QUOTE_EXPIRED on attempt 1: nothing filled or is filling under this key. One fresh quote, pinned to the same provider.
         let vq: FxQuote;
@@ -608,7 +620,7 @@ export class FxService {
    */
   private async resolve(t: Transfer, now: Date): Promise<{ done: Transfer; reason?: undefined } | { done?: undefined; reason: UnclearReason }> {
     const key = t.idempotencyKey;
-    const posted = await this.journalIdOf(settleKey(key));
+    const posted = await standingSettlement(this.d.db, key);
     if (posted) return { done: await this.d.transfers.apply(t.id, 'settle', now, { journalId: posted }) };
     const attempt = (await this.attempts(t.id)).at(-1);
     if (!attempt) return { reason: 'vendor_unanswered' };
@@ -627,31 +639,45 @@ export class FxService {
       }
       return { reason: 'vendor_unanswered' };
     }
+    await this.keepFill(t, attempt, conversion, now);
     try {
       const journal = await this.post(t.fromPartyId, held.quote, held, conversion.conversionId, conversion.rateScaled, conversion.total, t.id, key, now, attempt);
       return { done: await this.d.transfers.apply(t.id, 'settle', now, { journalId: journal.id }) };
     } catch (e) {
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return { done: cur }; // another request settled it first
-      if (cur?.state === 'failed') {
-        await this.filledAfterEnd(cur, now);
-        return { done: cur };
-      }
+      if (cur?.state === 'failed') return { done: cur };
       if (e instanceof NoReserve) return { reason: 'reserve_returned' };
       throw e;
     }
   }
 
   /**
-   * T-1970: a fill in hand for a conversion that ended as not converted while the vendor was answering. Nothing is posted; a case says so.
-   * Never throws: the caller's own answer stands.
+   * T-1970: the vendor's fill, kept as soon as it is learnt, whether or not a journal ever books it: the figures in ops.fx_hedge_fill, the
+   * vendor's reference in ops.external_ref. Under the transfer's row lock, which an end by finance takes too, so an end either sees the fill
+   * or has committed, and then the fill opens its case here. An open case of the conversion gets the figures with it.
    */
-  private async filledAfterEnd(t: Transfer, now: Date): Promise<void> {
-    try {
-      await openFillCase(this.d.db, t, now);
-    } catch (e) {
-      console.warn(JSON.stringify({ level: 'warn', event: 'fx_fill_case_failed', transferId: t.id, error: e instanceof Error ? e.name : 'unknown' }));
-    }
+  private async keepFill(t: Transfer, attempt: { id?: string; attempt: number; provider: string }, fill: FxConversion, now: Date): Promise<void> {
+    await this.d.db.transaction(async (tx) => {
+      await lockFill(tx, t.id);
+      const state = (await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [t.id])).rows[0]?.state;
+      const kept = await tx.query<{ attempt_id: string }>(
+        `insert into ops.fx_hedge_fill (attempt_id, rate_scaled, total_minor, currency, learnt_at)
+         select a.id, $3, $4, $5, $6 from ops.fx_hedge_attempt a where a.transfer_id = $1 and a.attempt = $2
+         on conflict (attempt_id) do nothing returning attempt_id`,
+        [t.id, attempt.attempt, fill.rateScaled.toString(), fill.total.minor.toString(), fill.total.currency, now],
+      );
+      const attemptId = kept.rows[0]?.attempt_id;
+      if (!attemptId) return;
+      // A reference already filed (a vendor that reuses its quote's id) stands: keeping the fill never fails a conversion.
+      await tx.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('fx_hedge_fill', $1, $2, $3) on conflict do nothing`, [attemptId, attempt.provider, fill.conversionId]);
+      await tx.query(
+        `update ops.case set payload = payload || $2::jsonb || case when payload->>'reason' = 'reserve_returned' then jsonb_build_object('summary', $3::text) else '{}'::jsonb end
+          where kind = 'fx_conversion_unclear' and payload->>'transferId' = $1 and status in ('open', 'investigating')`,
+        [t.id, JSON.stringify({ vendorFill: await knownFill(tx, t.id) }), FILLED_AND_RETURNED(t.id, attempt.provider)],
+      );
+      if (state === 'failed') await openFillCase(tx, t, now);
+    });
   }
 
   /**
@@ -705,7 +731,13 @@ export class FxService {
       // The earlier case says something else about the same money: it is dismissed with the opening of this one, so one is left to work.
       // T-1970: whoever was working the earlier case keeps the new one, and the audit log names it.
       await this.d.db.transaction(async (tx) => {
+        // T-1970: taken by `keepFill` too, so a fill is either read here or finds this case.
+        await lockFill(tx, transferId);
+        const fill = await knownFill(tx, transferId);
+        if (fill) Object.assign(opened.payload, { vendorFill: fill, summary: FILLED_AND_RETURNED(transferId, last.provider) });
         const fresh = await openCase(tx, opened);
+        // T-1970: a case closed by hand while the conversion is still open is opened again.
+        if (!fresh) await reopenReturnedCase(tx, transferId, SYSTEM_ACTOR, now);
         const old = (
           await tx.query<{ id: string; assigned_to: string | null; assigned_at: string | Date | null }>(
             `update ops.case set status = 'dismissed', decided_by = 'system', decided_at = $2, decision_note = $3, resolved_at = $2, resolution = $3
@@ -733,7 +765,7 @@ export class FxService {
   private async close(t: Transfer, code: string, reason: string, now: Date, refusedAttempt: 0 | 1 | 2): Promise<Transfer | undefined> {
     const key = t.idempotencyKey;
     // A conversion whose settle journal already posted has paid out: it is settled, never failed with its reserve returned.
-    const posted = await this.journalIdOf(settleKey(key));
+    const posted = await standingSettlement(this.d.db, key);
     if (posted) return this.d.transfers.apply(t.id, 'settle', now, { journalId: posted });
     let failed: Transfer;
     try {
@@ -742,14 +774,14 @@ export class FxService {
         reason,
         guard: async (tx, cur) => {
           if (cur.state !== 'submitted') return; // the state machine answers
-          if ((await tx.query('select 1 from ledger.journal where idempotency_key = $1', [settleKey(key)])).rowCount > 0) throw new CloseRefused('settled');
+          if (await standingSettlement(tx, key)) throw new CloseRefused('settled');
           if ((await tx.query('select 1 from ops.fx_hedge_attempt where transfer_id = $1 and attempt > $2', [t.id, refusedAttempt])).rowCount > 0) throw new CloseRefused('attempt');
         },
       });
     } catch (e) {
       if (e instanceof CloseRefused) {
         if (e.why === 'attempt') return undefined;
-        return this.d.transfers.apply(t.id, 'settle', now, { journalId: (await this.journalIdOf(settleKey(key)))! });
+        return this.d.transfers.apply(t.id, 'settle', now, { journalId: (await standingSettlement(this.d.db, key))! });
       }
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return cur;
@@ -1042,6 +1074,65 @@ const warnSweepRow = (transferId: string, e: unknown): void => console.warn(JSON
 export const reserveOf = async (db: Pick<SqlClient, 'query'>, key: string): Promise<{ id: string; returned: boolean } | undefined> =>
   (await db.query<{ id: string; returned: boolean }>('select j.id, exists (select 1 from ledger.journal r where r.reverses_id = j.id) as returned from ledger.journal j where j.idempotency_key = $1', [reserveKey(key)])).rows[0];
 
+/**
+ * A journal is in force while no journal in force reverses it. `reverses_id` is unique, so the corrections of a journal form one
+ * line, and the journal is in force when that line is of even length.
+ */
+export async function inForce(db: Pick<SqlClient, 'query'>, journalId: string): Promise<boolean> {
+  const r = await db.query<{ in_force: boolean }>(
+    `with recursive line(id, n) as (select $1::uuid, 0 union all select j.id, l.n + 1 from line l join ledger.journal j on j.reverses_id = l.id)
+     select max(n) % 2 = 0 as in_force from line`,
+    [journalId],
+  );
+  return r.rows[0]!.in_force;
+}
+
+/** The conversion's settlement journal, unless a correction has it out of force (T-1970): only such a one settles the transfer. */
+const standingSettlement = async (db: Pick<SqlClient, 'query'>, key: string): Promise<string | undefined> => {
+  const id = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [settleKey(key)])).rows[0]?.id;
+  return id && (await inForce(db, id)) ? id : undefined;
+};
+
+/** The vendor's fill of the highest attempt that has one, as finance is shown it (T-1970); the vendor's reference stays in ops.external_ref. */
+export async function knownFill(db: Pick<SqlClient, 'query'>, transferId: string): Promise<{ total: ReturnType<typeof toWire>; rate: string } | undefined> {
+  const r = (
+    await db.query<{ rate_scaled: string; total_minor: string; currency: Currency }>(
+      `select f.rate_scaled, f.total_minor, f.currency from ops.fx_hedge_fill f join ops.fx_hedge_attempt a on a.id = f.attempt_id where a.transfer_id = $1 order by a.attempt desc limit 1`,
+      [transferId],
+    )
+  ).rows[0];
+  return r ? { total: toWire(money(BigInt(r.total_minor), r.currency)), rate: rateString(BigInt(r.rate_scaled)) } : undefined;
+}
+
+/** Orders keeping a fill against opening the case that reports it (T-1970). Held until the transaction ends. */
+const lockFill = async (tx: SqlClient, transferId: string): Promise<void> => {
+  await tx.query(`select pg_advisory_xact_lock(hashtextextended('fx-fill:' || $1::text, 0))`, [transferId]);
+};
+
+const FILLED_AND_RETURNED = (id: string, provider: string): string => `Conversion ${id} asked of ${provider} has its reserve returned by a correction; ${provider} filled it, and nothing is settled`;
+
+/**
+ * T-1970: opens again the `reserve_returned` case of a conversion still `submitted` that was closed by hand, so that finance can end it;
+ * what was decided is kept in the payload. True when it did. In the caller's transaction; the transfer's row first, then the case's.
+ */
+export async function reopenReturnedCase(tx: SqlClient, transferId: string, actor: { actorId: string; actorRole: string }, now: Date): Promise<boolean> {
+  const dedupeKey = returnedCaseKey(transferId);
+  if ((await tx.query(`select 1 from ops.case where dedupe_key = $1 and status in ('resolved', 'dismissed')`, [dedupeKey])).rows.length === 0) return false;
+  if ((await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [transferId])).rows[0]?.state !== 'submitted') return false;
+  const fill = await knownFill(tx, transferId);
+  const r = await tx.query<{ id: string }>(
+    `update ops.case set status = case when assigned_to is null then 'open' else 'investigating' end,
+            payload = payload || $2::jsonb || jsonb_build_object('reopened', jsonb_build_object('at', $3::text, 'was', status, 'resolution', resolution)),
+            resolved_at = null, resolved_by = null, resolution = null, disposition = null, decided_by = null, decided_at = null, decision_note = null
+      where dedupe_key = $1 and status in ('resolved', 'dismissed') returning id`,
+    [dedupeKey, JSON.stringify(fill ? { vendorFill: fill } : {}), now.toISOString()],
+  );
+  if (!r.rows[0]) return false;
+  const inTx: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+  await new AuditService(inTx).record({ ...actor, action: 'case.reopen', subject: r.rows[0].id, reason: 'The conversion has not ended', payload: { kind: 'fx_conversion_unclear', transferId } }, now);
+  return true;
+}
+
 const reserveInForce = async (db: Pick<SqlClient, 'query'>, key: string): Promise<boolean> => (await reserveOf(db, key))?.returned === false;
 
 const SUPERSEDED = 'Superseded by the reserve_returned case of this conversion';
@@ -1053,12 +1144,13 @@ const SUPERSEDED = 'Superseded by the reserve_returned case of this conversion';
 export async function openFillCase(db: SqlClient, t: Transfer, now: Date): Promise<void> {
   const last = (await db.query<{ id: string; provider: string }>('select id, provider from ops.fx_hedge_attempt where transfer_id = $1 order by attempt desc limit 1', [t.id])).rows[0];
   if (!last) return;
+  const fill = await knownFill(db, t.id);
   await openCase(db, {
     kind: 'fx_conversion_unclear',
     dedupeKey: `${unclearKey(t.id)}:filled_after_end`,
     severity: 'high',
     now,
-    payload: { transferId: t.id, ...(t.fromPartyId ? { partyId: t.fromPartyId } : {}), from: toWire(t.amount), reason: 'filled_after_end', provider: last.provider, hedgeAttemptId: last.id, summary: SUMMARY.filled_after_end(t.id, last.provider) },
+    payload: { transferId: t.id, ...(t.fromPartyId ? { partyId: t.fromPartyId } : {}), from: toWire(t.amount), reason: 'filled_after_end', provider: last.provider, hedgeAttemptId: last.id, summary: SUMMARY.filled_after_end(t.id, last.provider), ...(fill ? { vendorFill: fill } : {}) },
   });
 }
 

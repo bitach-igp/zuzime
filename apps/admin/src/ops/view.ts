@@ -86,6 +86,18 @@ const REASON_WORDS: Record<string, string> = {
 };
 export const reasonWords = (reason: unknown): string | undefined => (typeof reason === 'string' ? REASON_WORDS[reason] : undefined);
 
+/** The vendor's fill as a conversion's case carries it (T-1970); anything else is not one. */
+export interface KnownFill {
+  total: Money;
+  rate: string;
+}
+export function knownFill(v: unknown): KnownFill | undefined {
+  const f = v as { total?: { minor?: unknown; currency?: unknown }; rate?: unknown } | null | undefined;
+  const { minor, currency } = f?.total ?? {};
+  if (typeof minor !== 'string' || !/^\d+$/.test(minor) || (currency !== 'ILS' && currency !== 'USD') || typeof f?.rate !== 'string') return undefined;
+  return { total: money(BigInt(minor), currency), rate: f.rate };
+}
+
 const isWorker = (actor: AdminActor): boolean => actor.roles.includes('ops') || actor.roles.includes('finance');
 const isOpen = (c: OpsCase): boolean => c.status === 'open' || c.status === 'investigating';
 
@@ -185,6 +197,10 @@ export function errorWords(code: string | undefined): string | undefined {
       return 'Say what the statement shows, its reference and why. Nothing was sent.';
     case 'fx_CONFLICT':
       return 'Nothing changed: the conversion has ended, its reserve is still held, or this request was already decided. Reload before acting again.';
+    case 'fx_fill_known':
+      return 'Nothing changed: the vendor’s answer on record is a fill, so this cannot be ended as “no fill”.';
+    case 'fx_settlement_in_force':
+      return 'Nothing changed: the member holds both amounts, the settlement and what was set aside. Correct the settlement journal first, with a ledger correction, once the sweep has ended the conversion with it. This case stays open.';
     case 'fx_FORBIDDEN':
       return 'Only finance ends a conversion, and someone other than the person who asked approves it.';
     case 'fx_SAME_APPROVER':

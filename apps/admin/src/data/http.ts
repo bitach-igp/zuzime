@@ -393,6 +393,8 @@ const fxEndWrite = async (write: (signal: AbortSignal) => Promise<Schemas['FxCon
     if (e instanceof StepUpRequiredError) throw e;
     if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new AdminDataError('UNAVAILABLE', e instanceof Error ? e.message : 'No answer');
     if (e.problem.detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+    const reason = (e.problem as { reason?: unknown }).reason;
+    if (reason === 'fill_known' || reason === 'settlement_in_force') throw new AdminDataError('CONFLICT', e.message, reason);
     return mapError(e);
   }
 };
