@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // T-1892: the convert screen says why an amount cannot be used.
+import { ApiError } from '@zuz/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ReactNative from 'react-native';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
@@ -9,7 +10,7 @@ import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
 import { READ_MS, unansweredAsks } from '../../src/unanswered-asks.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
-import { createFxModel } from './fx.model.ts';
+import { createFxModel, fmt } from './fx.model.ts';
 import { ConvertView } from './index.tsx';
 
 beforeEach(() => unansweredAsks.clear());
@@ -212,7 +213,7 @@ describe('M11 a conversion with no answer (T-1962)', () => {
   function rig(locale: Locale = 'en') {
     let at = Date.parse('2026-11-01T09:00:00Z');
     const sent: string[] = [];
-    const state = { close: { closed: true } as Awaited<ReturnType<FxCloseApi['closeKey']>>, hold: undefined as undefined | (() => void), wait: false };
+    const state = { close: { closed: true } as Awaited<ReturnType<FxCloseApi['closeKey']>>, hold: undefined as undefined | (() => void), wait: false, holdClose: false, fails: undefined as unknown };
     const conversion = { conversionId: 'c1', quoteId: 'q', from: { minor: '10000', currency: 'USD' as const }, total: { minor: '37000', currency: 'ILS' as const }, status: 'settled' as const };
     const fx: FxApi & FxCloseApi = {
       quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: new Date(at).toISOString(), expiresAt: new Date(at + 30_000).toISOString() }),
@@ -220,9 +221,13 @@ describe('M11 a conversion with no answer (T-1962)', () => {
         sent.push(key);
         if (!state.wait) throw new TypeError('Network request failed');
         await new Promise<void>((r) => (state.hold = r));
+        if (state.fails) throw state.fails;
         return conversion;
       },
-      closeKey: async () => state.close,
+      closeKey: async () => {
+        if (state.holdClose) await new Promise<void>((r) => (state.hold = r));
+        return state.close;
+      },
     };
     let n = 0;
     const mount = async () => {
@@ -289,8 +294,59 @@ describe('M11 a conversion with no answer (T-1962)', () => {
     await it.tap('fx-confirm');
     await it.mount();
     await act(async () => it.state.hold!());
-    expect([said('fx-landed'), said('fx-unanswered')]).toEqual([COPY[locale]['fx.landed'], undefined]);
+    expect([said('fx-landed'), said('fx-unanswered')]).toEqual([COPY[locale]['fx.landed'].replace('{amount}', fmt({ minor: '10000', currency: 'USD' }, locale)), undefined]);
     await it.mount();
     expect(said('fx-landed')).toBeUndefined();
+  });
+
+  const late = () => screen.queryByTestId('fx-landed')?.textContent ?? '';
+  const nothing = (locale: Locale) => COPY[locale]['fx.late.nothing'].replace('{amount}', '$100.00');
+
+  it.each(['left', 'edited'] as const)('%s while the close answers that nothing was converted: told all the same, once', async (how) => {
+    const it = rig();
+    await it.mount();
+    await it.tap('fx-quote');
+    await it.tap('fx-confirm');
+    it.state.holdClose = true;
+    await it.mount();
+    await it.tap('fx-quote');
+    if (how === 'left') cleanup();
+    else fireEvent.change(screen.getByTestId('fx-amount'), { target: { value: '50' } });
+    await act(async () => it.state.hold!());
+    if (how === 'left') await it.mount();
+    expect(late()).toContain(nothing('en'));
+    await it.mount();
+    expect(late()).toBe('');
+  });
+
+  it('left before a refusal that ends the key: told on return', async () => {
+    const it = rig();
+    it.state.wait = true;
+    it.state.fails = new ApiError(422, { type: 'about:blank', title: 'INSUFFICIENT_FUNDS', status: 422, code: 'INSUFFICIENT_FUNDS' } as never);
+    await it.mount();
+    await it.tap('fx-quote');
+    await it.tap('fx-confirm');
+    await it.mount();
+    await act(async () => it.state.hold!());
+    expect(late()).toContain(nothing('en'));
+  });
+
+  it('a word hidden behind a result is still owed after that screen is left', async () => {
+    const it = rig();
+    it.state.wait = true;
+    await it.mount();
+    await it.tap('fx-quote');
+    await it.tap('fx-confirm');
+    const answerFirst = it.state.hold!;
+    await it.mount();
+    fireEvent.change(screen.getByTestId('fx-amount'), { target: { value: '50' } });
+    await it.tap('fx-quote');
+    await it.tap('fx-quote');
+    await it.tap('fx-confirm');
+    await act(async () => it.state.hold!());
+    expect(screen.getByTestId('flow-done')).toBeTruthy();
+    await act(async () => answerFirst());
+    await it.mount();
+    expect(late()).not.toBe('');
   });
 });

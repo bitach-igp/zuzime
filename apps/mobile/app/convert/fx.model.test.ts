@@ -234,9 +234,14 @@ function server() {
     made.set(key, c);
     return c;
   };
+  let holdQuote = false;
   const api: FxApi & FxCloseApi = {
     async quote(input) {
       const quoteId = `fxq_${++n}`;
+      if (holdQuote) {
+        holdQuote = false;
+        await new Promise<void>((r) => held.push(r));
+      }
       quotes.set(quoteId, input.from);
       return { quoteId, from: input.from, total: { minor: '36822', currency: input.to }, markup: { minor: '278', currency: input.to }, markupBps: 75, rate: '3.710000', quotedAt: new Date(now).toISOString(), expiresAt: new Date(now + 30_000).toISOString() } as FxQuote;
     },
@@ -272,6 +277,7 @@ function server() {
   return {
     api, sent, closes, made, quotes, problem, script, held,
     failClose: (e: unknown) => void (closeFails = e),
+    holdNextQuote: () => void (holdQuote = true),
     pass: (ms: number) => void (now += ms),
     now: () => new Date(now),
   };
@@ -495,7 +501,7 @@ describe('T-1962 one amount keeps one key until its answer is known', () => {
     await out;
     const back = await t.open();
     const leaveBack = back.attach();
-    expect(back.landed()).toBe(true);
+    expect(back.lateWords()).toMatchObject([{ key: 'fx.landed', vars: { amount: '$100.00' } }]);
     await back.getQuote();
     expect(back.store.get().quote).toBeUndefined();
     t.s.pass(READ_MS);
@@ -556,4 +562,214 @@ describe('T-1962 one amount keeps one key until its answer is known', () => {
     await m.getQuote();
     expect(t.s.closes).toEqual([{ key: 'old-1', member: 'me' }]);
   });
+});
+
+describe('T-1962 review: a quote is only for what is typed, and every outcome is told', () => {
+  it('an older quote that answers after the amount was typed back is dropped', async () => {
+    const t = rig();
+    t.s.script.push('lost-before');
+    const m = await t.convert();
+    m.setAmount('50');
+    await m.getQuote();
+    t.s.pass(READ_MS);
+    t.s.holdNextQuote();
+    const quoting = m.getQuote();
+    m.setAmount('100');
+    t.s.held[0]!();
+    await quoting;
+    expect([m.store.get().quote, m.store.get().busy]).toEqual([undefined, false]);
+    await m.confirm();
+    expect(t.s.sent).toHaveLength(1);
+  });
+
+  it('a screen under a newer one is not in front of the member: its answer is left as a word', async () => {
+    const t = rig();
+    t.s.script.push('hold');
+    const first = await t.open();
+    first.attach();
+    await first.getQuote();
+    const out = first.confirm();
+    await Promise.resolve();
+    const newer = await t.open();
+    newer.attach();
+    t.s.held[0]!();
+    await out;
+    expect(newer.lateWords()).toMatchObject([{ key: 'fx.landed' }]);
+  });
+
+  it.each(['amount', 'member'] as const)('a quote that no longer matches the %s is not converted', async (what) => {
+    let who = 'me';
+    const t = rig(server(), createUnansweredAsks(), () => who);
+    const m = await t.open();
+    await m.getQuote();
+    if (what === 'member') who = 'them';
+    else m.store.patch({ amountText: '50' });
+    await m.confirm();
+    expect([t.s.sent.length, m.store.get().quote]).toEqual([0, undefined]);
+  });
+});
+
+/** A small seeded generator, so a failing sequence can be run again by its number. */
+const seeded = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const settled = () => new Promise<void>((r) => setTimeout(r, 0));
+
+describe('T-1962 any order of presses, answers, edits and leavings', () => {
+  it('only the typed amount converts, never one the screen promised to check, and what was answered off the screen is told once', async () => {
+    const counts = { made: 0, words: 0, closes: 0 };
+    for (let seed = 1; seed <= 300; seed += 1) {
+      const random = seeded(seed);
+      const pick = <T>(list: readonly T[]) => list[Math.floor(random() * list.length)]!;
+      const refusal = (status: number, code: string, extra: object = {}) => new ApiError(status, { type: 'about:blank', title: code, status, code, ...extra } as never);
+      const asks = createUnansweredAsks();
+      let at = T0.getTime();
+      let keys = 0;
+      let quoteNo = 0;
+      const quotes = new Map<string, FxQuote['from']>();
+      const made = new Map<string, FxConversion>();
+      const closed = new Set<string>();
+      const sent = new Set<string>();
+      type Call = { key?: string; from: number; answer: (how: 'ok' | 'lost' | 'refused') => void };
+      const calls: Call[] = [];
+      let screens = 0;
+      const owed = new Map<string, number | undefined>();
+      let current: { id: number; model: ReturnType<typeof createFxModel>; leave: () => void } | undefined;
+      /** The amount the last screen said it had no answer about. */
+      let promised: string | undefined;
+      const trail: string[] = [];
+      const why = () => `seed ${seed}: ${trail.join(', ')}`;
+      const render = () => {
+        if (!current) return;
+        const { model, id } = current;
+        promised = model.openLine() === 'this' ? model.store.get().amountText : undefined;
+        if (model.store.get().result) return;
+        for (const w of model.lateWords()) {
+          if (!owed.has(w.id)) continue;
+          expect(owed.get(w.id) ?? id, why()).toBe(id);
+          owed.set(w.id, id);
+        }
+      };
+      const open = async () => {
+        const id = ++screens;
+        const held = <T>(key: string | undefined, answer: (how: 'ok' | 'lost' | 'refused') => T) =>
+          new Promise<T>((resolve, reject) => {
+            calls.push({ ...(key ? { key } : {}), from: id, answer: (how) => { try { resolve(answer(how)); } catch (e) { reject(e); } } });
+          });
+        const lost = () => new TypeError('Network request failed');
+        const fx: FxApi & FxCloseApi = {
+          quote: (input) =>
+            held(undefined, (how) => {
+              if (how === 'lost' && random() < 0.3) throw lost();
+              const quoteId = `q${++quoteNo}`;
+              quotes.set(quoteId, input.from);
+              return { quoteId, from: input.from, total: { minor: '36822', currency: input.to }, markup: { minor: '278', currency: input.to }, markupBps: 75, rate: '3.710000', quotedAt: new Date(at).toISOString(), expiresAt: new Date(at + 30_000).toISOString() } as FxQuote;
+            }),
+          convert: (quoteId, key) => {
+            sent.add(key);
+            return held(key, (how) => {
+              const have = made.get(key);
+              if (!have && closed.has(key)) throw refusal(409, 'IDEMPOTENCY_CONFLICT', { reason: 'start_new_conversion' });
+              if (!have && how === 'refused') throw refusal(422, 'INSUFFICIENT_FUNDS');
+              const c = have ?? { conversionId: `c${made.size + 1}`, quoteId, from: quotes.get(quoteId)!, total: { minor: '36822', currency: 'ILS' as const }, status: 'settled' as const };
+              if (how !== 'lost' || random() < 0.5) made.set(key, c);
+              if (how === 'lost') throw lost();
+              return c;
+            });
+          },
+          closeKey: (key) =>
+            held(key, (how): ClosedFxKey => {
+              if (how !== 'ok') throw lost();
+              const c = made.get(key);
+              if (c) return { closed: false, conversion: c };
+              closed.add(key);
+              return { closed: true };
+            }),
+        };
+        const accounts = async () => ({ items: [{ id: 'u', currency: 'USD', settled: { minor: '50000', currency: 'USD' }, holds: { minor: '0', currency: 'USD' }, available: { minor: '50000', currency: 'USD' } }] as Account[] });
+        const model = createFxModel({ fx, accounts, newKey: () => `key-${++keys}`, now: () => new Date(at), asks });
+        current = { id, model, leave: model.attach() };
+        await model.load();
+        model.setAmount('100');
+        render();
+      };
+      await open();
+      for (let step = 0; step < 60; step += 1) {
+        const action = pick(['press', 'press', 'press', 'press', 'answer', 'answer', 'answer', 'answer', 'edit', 'leave', 'return', 'return', 'wait', 'render', 'signOut'] as const);
+        if (action === 'wait') {
+          at += pick([READ_MS, 30_000]);
+          current?.model.tick();
+        }
+        if (action === 'render') render();
+        if (action === 'return' && !current) await open();
+        if (action === 'leave' && current) {
+          current.leave();
+          current = undefined;
+        }
+        if (action === 'signOut' && random() < 0.2) {
+          asks.clear();
+          owed.clear();
+          promised = undefined;
+          current?.leave();
+          current = undefined;
+          calls.length = 0;
+        }
+        if (action === 'edit' && current && !current.model.store.get().result) {
+          current.model.setAmount(pick(['100', '50']));
+          render();
+        }
+        if (action === 'press' && current && !current.model.store.get().busy && !current.model.store.get().result) {
+          const { model, id } = current;
+          const typed = model.store.get().amountText;
+          const minor = `${typed}00`;
+          const before = new Set(sent);
+          const promise = promised === typed;
+          const owes = asks.words('local', 'convert').find((w) => w.intent[1] === minor);
+          const confirming = model.store.get().quote !== undefined;
+          void (confirming ? model.confirm() : model.getQuote());
+          await settled();
+          const fresh = [...sent].filter((k) => !before.has(k));
+          if (promise || owes) expect(fresh, why()).toEqual([]);
+          if (owes && owed.has(owes.key)) owed.set(owes.key, id);
+          if (confirming && calls.length) {
+            const out = model.store.get().converting ? quotes.get(`q${quoteNo}`) : undefined;
+            if (out && fresh.length) expect(out.minor, why()).toBe(minor);
+          }
+          trail.push(`${confirming ? 'confirm' : 'quote'} ${typed}`);
+          render();
+          continue;
+        }
+        if (action === 'answer' && calls.length) {
+          const [call] = calls.splice(Math.floor(random() * calls.length), 1);
+          const how = pick(['ok', 'ok', 'lost', 'refused'] as const);
+          const isOpen = () => asks.store.get().items.some((x) => x.key === call!.key);
+          const wasOpen = isOpen();
+          call!.answer(how);
+          await settled();
+          trail.push(`answer ${how} ${call!.key ?? 'quote'} from ${call!.from}`);
+          const here = current?.id === call!.from;
+          if (wasOpen && !isOpen() && !here) {
+            owed.set(call!.key!, undefined);
+            counts.words += 1;
+          }
+          if (here) render();
+          continue;
+        }
+        trail.push(action);
+      }
+      current?.leave();
+      current = undefined;
+      await open();
+      current!.leave();
+      expect([...owed].filter(([, by]) => by === undefined), why()).toEqual([]);
+      expect(asks.words('local', 'convert'), why()).toEqual([]);
+      counts.made += made.size;
+      counts.closes += closed.size;
+    }
+    expect(Math.min(counts.made, counts.words)).toBeGreaterThan(40);
+    expect(counts.closes).toBeGreaterThan(5);
+  }, 20_000);
 });

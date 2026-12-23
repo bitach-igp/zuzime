@@ -49,7 +49,7 @@ export function ConvertView({ model }: { model: FxModel }) {
       </Screen>
     );
   }
-  const landed = !s.result && model.landed();
+  const late = s.result ? [] : model.lateWords();
   // While it is still being processed, that is the line to show.
   const open = s.busy || s.result || s.notice?.key === 'fx.processing' ? undefined : model.openLine();
   const footer = s.result ? (
@@ -67,7 +67,9 @@ export function ConvertView({ model }: { model: FxModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('fx.stepUp', locale)} testID="fx-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fx-error" /> : null}
       {s.notice ? <Banner tone={s.result ? 'success' : 'warning'} body={t(s.notice.key, locale, s.notice.vars)} testID="fx-notice" /> : null}
-      {landed ? <Banner tone="warning" body={t('fx.landed', locale)} testID="fx-landed" /> : null}
+      {late.map((w) => (
+        <Banner key={w.id} tone="warning" body={t(w.key, locale, w.vars)} testID="fx-landed" />
+      ))}
       {open ? <Banner tone="warning" body={t(open === 'this' ? 'fx.noAnswer' : 'fx.noAnswer.other', locale)} testID="fx-unanswered" /> : null}
       {s.result ? null : (
         <Card>

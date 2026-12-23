@@ -1,11 +1,13 @@
 // TST-ESIM-001 (REQ-ESIM-001): buy, one-tap install (iOS 17.4+ universal link; Android link or QR) and usage.
 import { beforeEach, describe, expect, it } from 'vitest';
+import { ApiError } from '@zuz/sdk';
 import type { AddonOrder, CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
 import { fakeDevice, supportsOneTapInstall } from '../../src/device.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
-import { createEsimModel, lpaFromInstallUrl, usageView } from './esim.model.ts';
+import { createUnansweredAsks, READ_MS } from '../../src/unanswered-asks.ts';
+import { createEsimModel, forgetEsimPurchase, lpaFromInstallUrl, usageView } from './esim.model.ts';
 
 const INSTALL = 'https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA%3A1%24smdp.example%24ABC-123';
 
@@ -175,4 +177,139 @@ describe('TST-ESIM-001 Installed leaves the purchase behind (T-1958)', () => {
     model.installed();
     expect(router.history).toEqual(['/club']);
   });
+});
+
+/** A small seeded generator, so a failing sequence can be run again by its number. */
+const seeded = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const settled = () => new Promise<void>((r) => setTimeout(r, 0));
+
+describe('T-1962 any order of presses, answers and leavings', () => {
+  it('a press never buys what the screen promised to finish, and what was answered off the screen is told once', async () => {
+    const counts = { bought: 0, held: 0, words: 0 };
+    for (let seed = 1; seed <= 300; seed += 1) {
+      const random = seeded(seed);
+      const pick = <T>(list: readonly T[]) => list[Math.floor(random() * list.length)]!;
+      forgetEsimPurchase();
+      const asks = createUnansweredAsks();
+      let at = 0;
+      let keys = 0;
+      const orders = new Map<string, AddonOrder>();
+      const sent = new Set<string>();
+      type Call = { key: string; from: number; answer: (how: 'ok' | 'refunded' | 'lost' | 'refused') => void };
+      const calls: Call[] = [];
+      let screens = 0;
+      /** Keys answered where no screen showed it, with the screen that then did. */
+      const owed = new Map<string, number | undefined>();
+      let current: { id: number; model: ReturnType<typeof createEsimModel>; leave: () => void } | undefined;
+      let promised = new Set<string>();
+      const trail: string[] = [];
+      const why = () => `seed ${seed}: ${trail.join(', ')}`;
+      const render = () => {
+        if (!current) return;
+        const { model, id } = current;
+        promised = new Set(items.map((i) => i.sku).filter((sku) => asks.keyOf({ member: 'local', kind: 'esim', intent: [sku] }) !== undefined));
+        for (const w of model.lateWords()) {
+          if (!owed.has(w.id)) continue;
+          expect(owed.get(w.id) ?? id, why()).toBe(id);
+          owed.set(w.id, id);
+        }
+      };
+      const open = async () => {
+        const id = ++screens;
+        const club = {
+          listCatalogue: async () => ({ items }),
+          getCapabilities: async () => ({ features: {}, entitlements: {} }),
+          createAddonOrder: ({ sku }: { sku: string }, key: string) =>
+            new Promise<AddonOrder>((resolve, reject) => {
+              sent.add(key);
+              calls.push({
+                key,
+                from: id,
+                answer: (how) => {
+                  const made = orders.get(key);
+                  if (how === 'refused' && !made) return reject(new ApiError(422, { type: 'about:blank', title: 'INSUFFICIENT_FUNDS', status: 422, code: 'INSUFFICIENT_FUNDS' } as never));
+                  const order = made ?? ({ id: `o${orders.size + 1}`, sku, state: how === 'refunded' ? 'refunded' : 'fulfilled', ...(how === 'refunded' ? {} : { fulfilment: { iccid: '899', installUrl: INSTALL } }) } as AddonOrder);
+                  if (how !== 'lost' || random() < 0.5) orders.set(key, order);
+                  if (how === 'lost') return reject(new TypeError('Network request failed'));
+                  resolve(order);
+                },
+              });
+            }),
+        } as unknown as ClubApi;
+        const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(at), newKey: () => `key-${++keys}`, asks });
+        current = { id, model, leave: model.attach() };
+        await model.loadPlans();
+        render();
+      };
+      await open();
+      for (let step = 0; step < 40; step += 1) {
+        const action = pick(['press', 'press', 'press', 'answer', 'answer', 'select', 'leave', 'return', 'wait', 'render', 'signOut'] as const);
+        if (action === 'wait') at += pick([READ_MS, 30_000]);
+        if (action === 'render') render();
+        if (action === 'return' && !current) await open();
+        if (action === 'leave' && current) {
+          current.leave();
+          current = undefined;
+        }
+        if (action === 'signOut' && random() < 0.2) {
+          forgetEsimPurchase();
+          asks.clear();
+          owed.clear();
+          promised.clear();
+          current?.leave();
+          current = undefined;
+          calls.length = 0;
+        }
+        if (action === 'select' && current && !current.model.store.get().busy) {
+          current.model.select(pick(items.slice(0, 2)).sku);
+          render();
+        }
+        if (action === 'press' && current?.model.store.get().checkout && !current.model.store.get().busy) {
+          const sku = current.model.store.get().checkout!.plan.sku;
+          const before = sent.size;
+          const promise = promised.has(sku);
+          const owes = asks.words('local', 'esim').find((w) => w.intent[0] === sku);
+          void current.model.buy().catch(() => undefined);
+          await settled();
+          if (promise || owes) expect(sent.size, why()).toBe(before);
+          if (promise || owes) counts.held += 1;
+          if (owes && owed.has(owes.key)) owed.set(owes.key, current.id);
+          trail.push(`press ${sku}`);
+          render();
+          continue;
+        }
+        if (action === 'answer' && calls.length) {
+          const [call] = calls.splice(Math.floor(random() * calls.length), 1);
+          const how = pick(['ok', 'ok', 'refunded', 'lost', 'refused'] as const);
+          const open_ = () => [...asks.store.get().items].some((x) => x.key === call!.key);
+          const wasOpen = open_();
+          call!.answer(how);
+          await settled();
+          trail.push(`answer ${how} ${call!.key} from ${call!.from}`);
+          if (wasOpen && !open_() && current?.id !== call!.from) {
+            owed.set(call!.key, undefined);
+            counts.words += 1;
+          }
+          // The screen's own answer is in front of the member.
+          if (current?.id === call!.from) render();
+          continue;
+        }
+        trail.push(action);
+      }
+      // Whatever is still owed is shown by the next screen, and by no screen after it.
+      current?.leave();
+      current = undefined;
+      await open();
+      current!.leave();
+      expect([...owed].filter(([, by]) => by === undefined), why()).toEqual([]);
+      expect(asks.words('local', 'esim'), why()).toEqual([]);
+      counts.bought += orders.size;
+    }
+    expect(Math.min(counts.bought, counts.held, counts.words)).toBeGreaterThan(20);
+  }, 20_000);
 });

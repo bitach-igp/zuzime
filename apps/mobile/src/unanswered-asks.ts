@@ -29,10 +29,26 @@ interface OpenAsk extends Words {
   tries: number;
 }
 
+/** An ask answered where no screen could say so. */
+interface Landed extends Words {
+  key: string;
+  /** What the sender left to be said of it, when it names one. */
+  word?: string | undefined;
+}
+
+export interface Untold {
+  key: string;
+  intent: readonly string[];
+  word: string;
+}
+
+/** How a key ended: on an answer, or on a throw. */
+export type Ending<T> = { answer: T } | { error: unknown };
+
 interface Kept {
   items: readonly OpenAsk[];
   /** Asks answered after their screen was left, until a screen has shown it. */
-  landed: readonly Words[];
+  landed: readonly Landed[];
 }
 
 /**
@@ -51,7 +67,7 @@ const MAX_OPEN = 20;
 /** How long what a screen has just said stays unpassable: a fast second tap is not a read one. */
 export const READ_MS = 1000;
 
-export interface SendOptions {
+export interface SendOptions<T = unknown> {
   /** A throw that settles the ask: the key goes, whatever other tries are out. */
   final?: (e: unknown) => boolean;
   /** A throw that says this try made nothing, beyond those `madeNothing` knows (an expired quote answers 409). */
@@ -60,6 +76,8 @@ export interface SendOptions {
   keepOnConflict?: boolean;
   /** Whether the screen that sends has been left by the time the answer comes. */
   gone?: () => boolean;
+  /** What to say later of how the key ended, when the screen was left. */
+  word?: (ending: Ending<T>) => string;
 }
 
 export interface UnansweredAsks {
@@ -76,9 +94,13 @@ export interface UnansweredAsks {
    * on a throw the caller calls final, on `IDEMPOTENCY_CONFLICT` unless the caller keeps it, or on a throw that made nothing when no
    * other try is unknown. Anything else throws and keeps it.
    */
-  send<T>(ask: Ask, newKey: () => string, call: (key: string) => Promise<T>, readable: (answer: T) => boolean, options?: SendOptions): Promise<T>;
-  /** The answer to this key was learned another way. `unseen` leaves word for the next screen. */
-  settle(key: string, unseen?: boolean): void;
+  send<T>(ask: Ask, newKey: () => string, call: (key: string) => Promise<T>, readable: (answer: T) => boolean, options?: SendOptions<T>): Promise<T>;
+  /** The answer to this key was learned another way. `unseen` leaves word for the next screen, if the key was still open. */
+  settle(key: string, unseen?: boolean, word?: string): void;
+  /** The words still owed to this member of asks of this kind. */
+  words(member: string, kind: string): readonly Untold[];
+  /** The word of this key was said. */
+  told(key: string): void;
   /** Word was left that an ask of this kind was answered and nobody has seen it. */
   landed(member: string, kind: string): boolean;
   /** The same, for these very words. */
@@ -120,39 +142,56 @@ export function createUnansweredAsks(): UnansweredAsks {
     return gone;
   };
   /** This try made nothing: the key goes only if no other one may have made something. */
-  const endTry = (key: string) => {
+  const endTry = (key: string): OpenAsk | undefined => {
     const { items, landed } = store.get();
     const held = items.find((x) => x.key === key);
-    if (!held) return;
-    if (held.tries <= 1) return void end(key);
+    if (!held) return undefined;
+    if (held.tries <= 1) return end(key);
     store.set({ items: items.map((x) => (x === held ? { ...x, tries: x.tries - 1 } : x)), landed });
+    return undefined;
   };
-  const settle = (key: string, unseen = false) => {
-    const ended = end(key);
-    if (!ended || !unseen) return;
+  const leave = ({ member, kind, intent, key }: OpenAsk, word?: string) => {
     const { items, landed } = store.get();
-    store.set({ items, landed: [...landed, { member: ended.member, kind: ended.kind, intent: ended.intent }].slice(-MAX_OPEN) });
+    store.set({ items, landed: [...landed, { member, kind, intent, key, word }].slice(-MAX_OPEN) });
+  };
+  const told = (key: string) => {
+    const { items, landed } = store.get();
+    const left = landed.filter((x) => x.key !== key);
+    if (left.length !== landed.length) store.set({ items, landed: left });
+  };
+  const settle = (key: string, unseen = false, word?: string) => {
+    const ended = end(key);
+    if (ended && unseen) leave(ended, word);
   };
   const landedFor = (member: string, kind: string) => (x: Words) => x.member === member && x.kind === kind;
   return {
     store,
     full,
     settle,
+    told,
+    words: (member, kind) => store.get().landed.flatMap((x) => (landedFor(member, kind)(x) && x.word !== undefined ? [{ key: x.key, intent: JSON.parse(x.intent) as string[], word: x.word }] : [])),
     keyOf: (ask) => find(ask)?.key,
     open: (member, kind) => store.get().items.some((x) => x.member === member && x.kind === kind),
     async send(ask, newKey, call, readable, options = {}) {
       const key = hold(ask, newKey);
+      /** The key ended: a screen that was left is owed the word of it. */
+      const over = (ended: OpenAsk | undefined, ending: Ending<Awaited<ReturnType<typeof call>>>) => {
+        // Without words of its own a caller is told only of answers: a key ended by a refusal made nothing to check.
+        if (ended && options.gone?.() && (options.word || 'answer' in ending)) leave(ended, options.word?.(ending));
+      };
       try {
         const answer = await call(key);
         if (!readable(answer)) throw new Error('The answer could not be read');
-        settle(key, options.gone?.() === true);
+        over(end(key), { answer });
+        // This screen has the answer now, also one that another try under the key had left word of.
+        if (!options.gone?.()) told(key);
         return answer;
       } catch (e) {
-        if (options.final?.(e)) end(key);
+        if (options.final?.(e)) over(end(key), { error: e });
         else if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) && definiteRefusal(e)) {
           // By default the key names something else, so nothing of this ask is under it, whatever the other tries did.
-          if (!options.keepOnConflict) end(key);
-        } else if (madeNothing(e) || options.refused?.(e)) endTry(key);
+          if (!options.keepOnConflict) over(end(key), { error: e });
+        } else if (madeNothing(e) || options.refused?.(e)) over(endTry(key), { error: e });
         throw e;
       }
     },

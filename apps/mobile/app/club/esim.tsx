@@ -36,7 +36,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => void model.loadPlans(), [model]);
-  useEffect(() => () => model.close(), [model]);
+  useEffect(() => model.attach(), [model]);
   // While the purchase is out, back waits for its answer (T-1958).
   useFlowEnd(s.busy ? { href: '/club', blocked: true } : {});
   const held = useStore(heldPurchases);
@@ -48,10 +48,16 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
     const same = held.orders.filter((o) => o.order.plan === plan);
     return same.length > 1 ? t('esim.late.nth', locale, { plan, n: same.length - same.indexOf(h) }) : plan;
   };
+  const late = model.lateWords();
   const bought = (
     <>
       {held.orders.some((h) => h.unseen) ? <Banner tone="success" body={t('esim.late.bought', locale)} testID="esim-late" /> : null}
-      {held.failed ? <Banner tone="warning" body={t(held.failed, locale)} testID="esim-unconfirmed" /> : null}
+      {late
+        .filter((w) => w.word !== 'esim.was.bought')
+        .map((w) => {
+          const title = s.plans.find((p) => p.sku === w.sku)?.title;
+          return <Banner key={w.id} tone="warning" {...(title ? { title } : {})} body={t(w.word, locale)} testID="esim-unconfirmed" />;
+        })}
       {open ? <Banner tone="warning" body={t(open === 'this' ? 'esim.noAnswer' : 'esim.noAnswer.other', locale)} testID="esim-unanswered" /> : null}
       {installable.length ? (
         <Card>
