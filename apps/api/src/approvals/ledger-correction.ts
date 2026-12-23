@@ -3,6 +3,8 @@
 // the key `{approvalId}:reverse`. The ledger stays insert-only: the reversal is a new journal linked by reverses_id.
 // On a card hold (T-1899) a correction never leaves the pending account below what is held: the hold is corrected while its clearing
 // or release is out of force, that correction is final, and a clearing or release stays out of force once its hold is corrected.
+// On a conversion's reserve (T-1968) a correction is refused while the conversion is open and while its settlement is in force, and that
+// correction is final.
 // Finance lists every correction with its state (T-1808).
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
@@ -10,6 +12,7 @@ import type { AuditService } from '../audit/service.ts';
 import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
+import { reserveKey, settleKey } from '../fx/service.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { iso } from '../dates.ts';
 import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from './service.ts';
@@ -47,19 +50,42 @@ async function standsOn(db: SqlClient, journalId: string): Promise<{ kind: strin
   return r.rows[0];
 }
 
-/** What a correction on a card hold must find true: read on `require`'s client, under the lock of the hold named. */
-interface HoldRule {
-  holdJournalKey: string;
+/** What a correction must find true: read on `require`'s client, under what `lock` takes. */
+interface CorrectionRule {
+  lock: (db: SqlClient) => Promise<void>;
   require: (db: SqlClient) => Promise<void>;
 }
 
-/** The rule for correcting `journalId`: undefined when no hold's rule applies, null when there is no such journal. */
-async function holdRule(db: SqlClient, journalId: string): Promise<HoldRule | null | undefined> {
+/** The rule of a conversion's reserve, and of every correction on it (T-1968); undefined for any other journal. */
+async function conversionRule(db: SqlClient, root: { kind: string; key: string; depth: number }): Promise<CorrectionRule | undefined> {
+  const suffix = reserveKey('');
+  if (!root.key.endsWith(suffix)) return undefined;
+  const key = root.key.slice(0, -suffix.length);
+  const id = (await db.query<{ id: string }>(`select id from ops.transfer where idempotency_key = $1 and kind = 'fx'`, [key])).rows[0]?.id;
+  if (!id) return undefined;
+  // The row lock under which the conversion settles and returns its reserve.
+  const lock = async (at: SqlClient): Promise<void> => void (await at.query('select 1 from ops.transfer where id = $1 for update', [id]));
+  return {
+    lock,
+    require: async (at) => {
+      if (root.depth > 0) refuse('The correction of a conversion reserve is final');
+      const state = (await at.query<{ state: string }>('select state from ops.transfer where id = $1', [id])).rows[0]!.state;
+      if (state === 'created' || state === 'submitted') refuse('This conversion has not ended: its reserve is not corrected while it is open');
+      const settled = (await at.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [settleKey(key)])).rows[0];
+      if (settled && (await inForce(at, settled.id))) refuse('This conversion was paid out of its reserve: correct its settlement first, then the reserve');
+    },
+  };
+}
+
+/** The rule for correcting `journalId`: undefined when none applies, null when there is no such journal. */
+async function correctionRule(db: SqlClient, journalId: string): Promise<CorrectionRule | null | undefined> {
   const root = await standsOn(db, journalId);
   if (!root) return null;
+  const conversion = await conversionRule(db, root);
+  if (conversion) return conversion;
   if (root.kind === 'auth_hold') {
     return {
-      holdJournalKey: root.key,
+      lock: (at) => lockHold(at, root.key),
       require: async (at) => {
         if (root.depth > 0) refuse('The correction of a card hold is final: a first claim after it is charged in full, and a clearing already corrected is not charged again');
         const end = await at.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${root.key}:end`]);
@@ -74,7 +100,7 @@ async function holdRule(db: SqlClient, journalId: string): Promise<HoldRule | nu
   const holdId = hold.rows[0]?.id;
   if (!holdId) return undefined;
   return {
-    holdJournalKey,
+    lock: (at) => lockHold(at, holdJournalKey),
     require: async (at) => {
       const corrected = await at.query('select 1 from ledger.journal where reverses_id = $1', [holdId]);
       if (corrected.rows.length === 0) return;
@@ -156,7 +182,7 @@ export class LedgerCorrections {
       if ((prior.payload as { journalId?: string }).journalId !== input.journalId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for another correction');
       return this.view(prior);
     }
-    const rule = await holdRule(this.db, input.journalId);
+    const rule = await correctionRule(this.db, input.journalId);
     if (rule === null) throw new DomainError('NOT_FOUND', 'Journal not found');
     const reversed = await this.db.query<{ id: string }>('select id from ledger.journal where reverses_id = $1', [input.journalId]);
     if (reversed.rowCount && reversed.rowCount > 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Journal already reversed');
@@ -222,12 +248,12 @@ export class LedgerCorrections {
     const key = reverseKey(req.id);
     const existing = await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key]);
     if (existing.rowCount && existing.rowCount > 0) return;
-    // A hold's rule is read and the reversal posted in one transaction, under the hold's lock. A refusal posts nothing and leaves the
+    // A rule is read and the reversal posted in one transaction, under the rule's lock. A refusal posts nothing and leaves the
     // request approved with no reversal. The rule reads nothing this key writes, so a second execution waiting for the lock finds the
     // first reversal.
-    const rule = await holdRule(this.db, journalId);
+    const rule = await correctionRule(this.db, journalId);
     const guard = async (tx: SqlClient): Promise<void> => {
-      await lockHold(tx, rule!.holdJournalKey);
+      await rule!.lock(tx);
       await rule!.require(tx);
     };
     const reversal = await this.ledger.reverse(journalId, key, { effectiveAt: now, ...(rule ? { guard } : {}) });
