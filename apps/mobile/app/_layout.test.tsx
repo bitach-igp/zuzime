@@ -2,7 +2,11 @@
 // T-0033: the root layout routes on the session, and the authenticator is chosen by the build alone: a
 // development build signs as a picked demo persona, every other build uses the platform's WebAuthn even
 // when the API sends the simulator's options. The config refuses plain http anywhere but localhost.
-import { useEffect } from 'react';
+import { useEffect, type ComponentType } from 'react';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthSimulator, type PasskeyAuthenticationOptions, type PasskeyRegistrationOptions } from '@zuz/ports';
@@ -10,7 +14,7 @@ import type * as ReactNative from 'react-native';
 import type * as SessionRefresh from '../src/session-refresh.ts';
 import { COPY } from '../src/i18n.ts';
 import { fakeDevice } from '../src/device.ts';
-import { memoryRouter } from '../src/navigation.ts';
+import { memoryRouter, TABS } from '../src/navigation.ts';
 import { memorySession } from '../src/session.ts';
 import type { NativeBindings } from '../src/native-bindings.ts';
 import type { PushRegistrar, PushSource } from '../src/push.ts';
@@ -48,6 +52,9 @@ vi.mock('../src/session-refresh.ts', async (orig) => {
   return { ...real, createSessionRefresher: (o: Parameters<typeof real.createSessionRefresher>[0]) => (nav.rejectRestore ? { restore: () => Promise.reject(new Error('boom')), accessToken: async () => undefined } : real.createSessionRefresher(o)) };
 });
 vi.mock('../src/native-bindings', () => ({ nativeBindings: () => nav.native }));
+/** The phone's safe areas (T-1943): zeros, as on web, unless a test gives a notch and a home bar. */
+const safe = vi.hoisted(() => ({ top: 0, bottom: 0 }));
+vi.mock('../src/insets', () => ({ useInsets: () => ({ ...safe }) }));
 vi.mock('expo-router', () => ({ Slot: () => {
     if (nav.useApi) nav.api = nav.useApi() as never;
     return null;
@@ -140,9 +147,10 @@ describe('after a flow (T-1957)', () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
     const { deps } = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok' });
     deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    // The bar is on the first screen of a tab only (T-1943), so the screens behind are in the history alone.
     const router = memoryRouter('/pay/amount');
-    router.push('/pay/confirm');
-    render(<RootLayoutView deps={deps} router={router} segments={['pay', 'confirm']} />);
+    router.push('/pay');
+    render(<RootLayoutView deps={deps} router={router} segments={['pay']} />);
     await act(async () => undefined);
     fireEvent.click(screen.getByRole('tab', { name: new RegExp(COPY_EN['tabs.card']) }));
     expect(router.history).toEqual(['/card']);
@@ -1967,5 +1975,384 @@ describe('the push token follows the session on a phone (T-1255)', () => {
       expect(router.current()).toBe('/(auth)/sign-in');
       unmount();
     }
+  });
+});
+
+// T-1943 (TST-UX-001): no screen is left without a way out. Every route under app/ is named here with its way, so a new screen
+// fails until someone decides it: `tab` is the first screen of a tab (the tab bar), `back` is the header's button, and `own` is a
+// screen with no header back and no tab bar, on purpose, which the member leaves by the buttons it draws itself.
+type WayOut = 'tab' | 'back' | 'own';
+const WAYS: Record<string, WayOut> = {
+  '(tabs)/home': 'tab', 'card/index': 'tab', 'club/index': 'tab', 'pay/index': 'tab', 'help/index': 'tab',
+  '(auth)/kyc': 'back',
+  'card/activate': 'back', 'card/controls': 'back', 'card/lost': 'back', 'card/physical': 'back',
+  'club/esim': 'back', 'club/esim/install': 'back', 'club/esim/usage': 'back',
+  'connect/[id]': 'back', 'convert/index': 'back', 'fund/add-money': 'back', 'fund/auto-reload': 'back',
+  'funder/billing': 'back', 'funder/controls': 'back', 'funder/family': 'back', 'funder/invite': 'back', 'funder/link-invite': 'back', 'funder/member': 'back', 'funder/plans': 'back',
+  'help/case': 'back', 'help/cases': 'back', 'help/emergency': 'back',
+  'pay/amount': 'back', 'pay/confirm': 'back', 'pay/inbox': 'back', 'pay/qr': 'back', 'pay/recipient': 'back', 'pay/request': 'back', 'pay/request-link': 'back', 'pay/split': 'back', 'pay/who': 'back',
+  'payout/[id]': 'back', 'payout/index': 'back', 'payout/new': 'back',
+  'per-diem/fee-authorization': 'back', 'per-diem/index': 'back',
+  'settings/appearance': 'back', 'settings/assistants/index': 'back', 'settings/assistants/proposal': 'back', 'settings/close': 'back', 'settings/currency': 'back',
+  'settings/funding-links': 'back', 'settings/legal': 'back', 'settings/name': 'back', 'settings/notifications': 'back', 'settings/profile': 'back', 'settings/qualification': 'back', 'settings/referral': 'back',
+  'wallet/index': 'back', 'wallet/transaction': 'back',
+  // Signing in, what is owed before the app, links from outside and the first-time choice: the card keeps these without a header back.
+  '(auth)/sign-in': 'own', '(auth)/consent': 'own', '(auth)/profile': 'own', '(auth)/invite': 'own', '(auth)/join': 'own', '(auth)/link': 'own', intent: 'own',
+  // Draws nothing: the guard sends the member on.
+  index: 'own',
+};
+
+const APP = dirname(fileURLToPath(import.meta.url));
+const walk = (dir: string): string[] => readdirSync(join(APP, dir), { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name).replace(/\\/g, '/')]));
+const ROUTES = walk('.')
+  .filter((f) => f.endsWith('.tsx') && !f.endsWith('.test.tsx') && !/(^|\/)[_+]/.test(f) && /export default/.test(readFileSync(join(APP, f), 'utf8')))
+  .map((f) => f.slice(0, -'.tsx'.length));
+/** What expo-router's `useSegments` answers for a route file. */
+const segmentsOf = (route: string) => route.split('/').filter((x) => x !== 'index');
+const parentOf = (route: string) => TABS.find((x) => x.root === route.split('/')[0])?.href ?? '/(tabs)/home';
+
+const session = { accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' };
+
+/** An API where every call of a screen is loading, fails or is refused; the layout's own reads answer. */
+type Reads = 'loading' | 'error' | 'refused';
+async function apiFor(state: Reads) {
+  const { ApiError } = await import('@zuz/sdk');
+  const problem = (status: number, code: string) => new ApiError(status, { type: 'about:blank', title: code, status, code } as never);
+  const answer = () =>
+    state === 'loading' ? new Promise(() => undefined) : state === 'error' ? Promise.reject(problem(500, 'INTERNAL')) : Promise.reject(problem(422, 'LIMIT_EXCEEDED'));
+  const group = (): unknown => new Proxy(answer, { get: (_t, k) => (k === 'then' ? undefined : group()) });
+  const fixed: Record<string, unknown> = {
+    status: { get: async () => ({ capabilities: { card: 'ok', fx: 'ok', p2p: 'ok', payouts: 'ok', wallet: 'ok' }, features: {} }) },
+    preferences: { get: async () => ({ receiveCurrency: 'as_sent', theme: 'system' }) },
+  };
+  return new Proxy({}, { get: (_t, k: string) => (k === 'then' ? undefined : (fixed[k] ?? group())) });
+}
+
+async function mountRoute(route: string, state: Reads, opts: { signedIn?: boolean; params?: Record<string, string> } = {}) {
+  const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+  const deps = createRootDeps(config);
+  deps.api = (await apiFor(state)) as typeof deps.api;
+  if (opts.signedIn !== false) deps.session.signIn(session);
+  const segments = segmentsOf(route);
+  const Page = ((await import(/* @vite-ignore */ join(APP, `${route}.tsx`))) as { default: ComponentType }).default;
+  const router = memoryRouter(`/${segments.join('/')}`);
+  const view = render(
+    <RootLayoutView deps={deps} router={router} segments={segments} params={opts.params ?? {}}>
+      <Page />
+    </RootLayoutView>,
+  );
+  await act(async () => undefined);
+  await act(async () => undefined);
+  return { router, view, deps };
+}
+
+describe('every screen has a way out (T-1943)', () => {
+  it('the table names every route, and only routes', () => {
+    expect(Object.keys(WAYS).sort()).toEqual([...ROUTES].sort());
+  });
+
+  describe.each(['loading', 'error', 'refused'] as const)('with its reads %s', (state) => {
+    it.each(Object.entries(WAYS).filter(([, way]) => way === 'back'))('%s has the header back, which leads to its tab or Home with nothing behind', async (route) => {
+      const { router } = await mountRoute(route, state);
+      const back = screen.getByTestId('screen-back');
+      expect(back.getAttribute('aria-label')).toBe(COPY_EN['common.back']);
+      expect(back.getAttribute('aria-disabled')).not.toBe('true');
+      expect(screen.queryByTestId('tab-bar')).toBeNull();
+      // Some screens went on by themselves once their reads answered.
+      const before = router.current();
+      fireEvent.click(back);
+      // A confirm sheet with nothing to send has said it leads Home (T-1957).
+      expect(router.history, before).toEqual([route === 'pay/confirm' ? '/(tabs)/home' : parentOf(route)]);
+    });
+
+    it.each(Object.entries(WAYS).filter(([, way]) => way === 'tab'))('%s has the tab bar and no header back', async (route) => {
+      await mountRoute(route, state);
+      expect(screen.getByTestId('tab-bar')).toBeTruthy();
+      expect(screen.queryByTestId('screen-back')).toBeNull();
+    });
+
+    it.each(Object.entries(WAYS).filter(([, way]) => way === 'own'))('%s has neither', async (route) => {
+      await mountRoute(route, state, { signedIn: route !== '(auth)/sign-in' });
+      expect(screen.queryByTestId('tab-bar')).toBeNull();
+      expect(screen.queryByTestId('screen-back')).toBeNull();
+    });
+  });
+
+  // The header is drawn by `Screen`, so a view that returns it in every branch has its way out in every state, the ready ones too.
+  it('every branch of every screen view returns a Screen', () => {
+    const others: string[] = [];
+    for (const route of ROUTES.filter((r) => r !== 'index')) {
+      const source = ts.createSourceFile(route, readFileSync(join(APP, `${route}.tsx`), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+      let views = 0;
+      const returned = (e: ts.Expression | undefined): void => {
+        if (!e) return void others.push(`${route}: nothing`);
+        if (ts.isParenthesizedExpression(e)) return returned(e.expression);
+        if (ts.isConditionalExpression(e)) return (returned(e.whenTrue), returned(e.whenFalse));
+        const tag = ts.isJsxElement(e) ? e.openingElement.tagName.getText() : ts.isJsxSelfClosingElement(e) ? e.tagName.getText() : undefined;
+        // `WithdrawOnly` is the fee authorization's other view; it returns a Screen whenever its mode is chosen.
+        if (tag !== 'Screen' && tag !== 'WithdrawOnly' && !tag?.endsWith('View')) others.push(`${route}: ${e.getText().slice(0, 60)}`);
+      };
+      const returns = (node: ts.Node): void => {
+        if (ts.isReturnStatement(node)) return returned(node.expression);
+        if (!ts.isFunctionLike(node)) ts.forEachChild(node, returns);
+      };
+      for (const s of source.statements) {
+        if (ts.isFunctionDeclaration(s) && s.body && /(View|Screen)$/.test(s.name?.text ?? '') && s.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+          views += 1;
+          ts.forEachChild(s.body, returns);
+        }
+      }
+      expect(views, route).toBeGreaterThan(0);
+    }
+    expect(others).toEqual([]);
+  });
+
+  it('the screens without a header back keep their own buttons', async () => {
+    await mountRoute('intent', 'loading');
+    expect(screen.getByTestId('intent-skip')).toBeTruthy();
+    cleanup();
+    await mountRoute('(auth)/consent', 'error');
+    expect(screen.getByTestId('consent-sign-out')).toBeTruthy();
+    cleanup();
+    await mountRoute('(auth)/sign-in', 'loading', { signedIn: false });
+    expect(screen.getByTestId('signin-passkey')).toBeTruthy();
+  });
+
+  it('signed out, the identity check has no header back', async () => {
+    await mountRoute('(auth)/kyc', 'error', { signedIn: false });
+    expect(screen.queryByTestId('screen-back')).toBeNull();
+  });
+});
+
+/** A screen stack over the memory router: the top address decides what is drawn, as expo-router's Slot does. */
+async function stack(history: string[], build: () => Promise<Record<string, ComponentType>>) {
+  const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+  const { createStore, useStore } = await import('../src/model.ts');
+  const screens = await build();
+  const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok', features: { 'esim.airalo': true } }).deps;
+  deps.session.signIn(session);
+  const router = memoryRouter(history[0]);
+  for (const h of history.slice(1)) router.push(h);
+  const moved = createStore(0);
+  const step =
+    <A extends unknown[]>(go: (...a: A) => void) =>
+    (...a: A) => {
+      go(...a);
+      moved.set((n) => n + 1);
+    };
+  const live = { ...router, push: step(router.push), replace: step(router.replace), back: step(router.back), finish: step(router.finish) };
+  const segments = () => router.current().split('?')[0]!.split('/').filter(Boolean);
+  function App() {
+    useStore(moved);
+    const Page = screens[router.current().split('?')[0]!];
+    return (
+      <RootLayoutView deps={deps} router={live} segments={segments()}>
+        {Page ? <Page /> : null}
+      </RootLayoutView>
+    );
+  }
+  render(<App />);
+  await act(async () => undefined);
+  return { router };
+}
+
+/** A model that holds one state and ignores what it is asked to do. */
+async function still(state: object, extra: object = {}) {
+  const { createStore } = await import('../src/model.ts');
+  const own: Record<string, unknown> = { store: createStore(state), ...extra };
+  return new Proxy(own, { get: (t, k: string) => (k in t ? t[k] : k === 'then' ? undefined : () => undefined) }) as never;
+}
+
+const money = (minor: bigint, currency: 'ILS' | 'USD' = 'ILS') => ({ minor, currency });
+const wire = (minor: string, currency = 'ILS') => ({ minor, currency });
+const sheet = (over: object) => ({
+  amountText: '50', currency: 'ILS', recipient: 'r', note: '', busy: false, needsStepUp: false,
+  who: { enabled: false, collected: false, name: '', organizations: { status: 'idle', items: [] } },
+  context: { enabled: false, israelConnection: '' }, ...over,
+});
+
+describe('a finished flow has one way out: Done and the header back are the same (T-1943)', () => {
+  const HOME = '/(tabs)/home';
+  const FLOWS: [name: string, history: string[], done: string | undefined, to: string, page: () => Promise<ComponentType>][] = [
+    ['send, answered', [HOME, '/pay', '/pay/amount', '/pay/confirm'], 'flow-done', HOME, async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({ result: { id: 't', state: 'settled', amount: wire('5000'), received: wire('5000') } }), { loadContext: async () => undefined });
+      return () => <ConfirmView model={model} />;
+    }],
+    ['send, held', [HOME, '/pay/confirm'], 'flow-done', HOME, async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({ result: { id: 't', state: 'pending_hold', amount: wire('5000') } }), { loadContext: async () => undefined });
+      return () => <ConfirmView model={model} />;
+    }],
+    ['send, nothing to send', [HOME, '/pay/confirm'], 'flow-done', HOME, async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({ amountText: '' }), { loadContext: async () => undefined });
+      return () => <ConfirmView model={model} />;
+    }],
+    ['request, sent', [HOME, '/pay', '/pay/request'], 'flow-done', HOME, async () => {
+      const { RequestView } = await import('./pay/request.tsx');
+      const model = await still({ recipient: 'r', amountText: '50', note: '', busy: false, sent: true });
+      return () => <RequestView model={model} />;
+    }],
+    ['split, made', [HOME, '/pay', '/pay/split'], 'flow-done', HOME, async () => {
+      const { SplitView } = await import('./pay/split.tsx');
+      const model = await still({ currency: 'ILS', busy: false, split: { totalText: '', participants: [], created: [] } });
+      return () => <SplitView model={model} />;
+    }],
+    ['add money, receipt', [HOME, '/fund/add-money'], 'flow-done', HOME, async () => {
+      const { AddMoneyView } = await import('./fund/add-money.tsx');
+      const model = await still({ mode: 'ready', currency: 'USD', purse: 'USD', amountText: '', members: [], busy: false, method: 'card', methods: ['card'], receipt: { paid: money(100n, 'USD'), credited: money(100n, 'USD'), state: 'settled' } });
+      return () => <AddMoneyView model={model} />;
+    }],
+    ['convert, done', [HOME, '/convert'], 'flow-done', HOME, async () => {
+      const { ConvertView } = await import('./convert/index.tsx');
+      const model = await still({ mode: 'ready', from: 'USD', amountText: '', accounts: [], busy: false, result: {} });
+      return () => <ConvertView model={model} />;
+    }],
+    ['card activated', [HOME, '/card', '/card/activate'], 'flow-done', '/card', async () => {
+      const { ActivateCardView } = await import('./card/activate.tsx');
+      const model = await still({ mode: 'ready', busy: false, last4: '', notice: 'card.activate.done' }, { selected: () => undefined });
+      return () => <ActivateCardView model={model} />;
+    }],
+    ['card reported', [HOME, '/card', '/card/lost'], 'flow-done', '/card', async () => {
+      const { LostCardView } = await import('./card/lost.tsx');
+      const model = await still({ mode: 'ready', busy: false, notice: 'card.lost.done' }, { selected: () => undefined });
+      return () => <LostCardView model={model} />;
+    }],
+    ['physical card ordered', [HOME, '/card', '/card/physical'], 'physical-back', '/card', async () => {
+      const { PhysicalCardView } = await import('./card/physical.tsx');
+      const model = await still({ mode: 'ready', busy: false, notice: 'card.physical.ordered', cards: [], address: { country: 'IL' }, physicalOn: true });
+      return () => <PhysicalCardView model={model} />;
+    }],
+    ['account closed', [HOME, '/settings/close'], 'flow-done', HOME, async () => {
+      const { CloseView } = await import('./settings/close.tsx');
+      const model = await still({ closure: { state: 'closed', balances: [], refunds: [] } });
+      return () => <CloseView model={model} />;
+    }],
+    ['eSIM being prepared', [HOME, '/club', '/club/esim/install'], 'flow-done', '/club', async () => {
+      const { EsimInstallView } = await import('./club/esim/install.tsx');
+      const model = await still({ copied: false });
+      return () => <EsimInstallView model={model} />;
+    }],
+    ['eSIM ready to install', [HOME, '/club', '/club/esim/install'], undefined, '/club', async () => {
+      const { EsimInstallView } = await import('./club/esim/install.tsx');
+      const model = await still({ copied: false, install: { lpa: 'LPA:1$a$b', oneTap: false, steps: 'install.lpa.label' } });
+      return () => <EsimInstallView model={model} />;
+    }],
+    ['funder invite, sent', [HOME, '/funder/family', '/funder/invite'], 'flow-done', '/funder/family', async () => {
+      const { FunderInviteView } = await import('./funder/invite.tsx');
+      const model = await still({ mode: 'ready', busy: false, notice: 'funder.invite.sent', problems: [], sent: [], form: { memberName: '', kind: 'phone', contact: '' } });
+      return () => <FunderInviteView model={model} />;
+    }],
+    ['identity check', [HOME, '/(auth)/kyc'], 'kyc-leave', HOME, async () => {
+      const { KycView } = await import('./(auth)/kyc.tsx');
+      const model = await still({ mode: 'error', busy: false, reasons: [] });
+      return () => <KycView model={model} />;
+    }],
+    ['pay-out just asked for', [HOME, '/payout', '/payout/p1?from=new'], 'flow-done', HOME, async () => {
+      const { ParamsProvider } = await import('../src/navigation.ts');
+      const { default: Detail } = await import('./payout/[id].tsx');
+      return () => (
+        <ParamsProvider value={{ id: 'p1', from: 'new' }}>
+          <Detail />
+        </ParamsProvider>
+      );
+    }],
+  ];
+
+  it.each(FLOWS)('%s', async (_name, history, done, to, page) => {
+    const at = history[history.length - 1]!.split('?')[0]!;
+    for (const way of done ? [done, 'screen-back'] : ['screen-back']) {
+      const { router } = await stack(history, async () => ({ [at]: await page() }));
+      expect(screen.queryByTestId('tab-bar')).toBeNull();
+      await act(async () => void fireEvent.click(screen.getByTestId(way)));
+      // Nothing of the flow is behind.
+      expect(router.history, way).toEqual([to]);
+      cleanup();
+    }
+  });
+
+  it('a send on its way turns the header back off', async () => {
+    const { router } = await stack(['/pay', '/pay/amount', '/pay/confirm'], async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({ busy: true }), { loadContext: async () => undefined });
+      return { '/pay/confirm': () => <ConfirmView model={model} /> };
+    });
+    const back = screen.getByTestId('screen-back');
+    expect(back.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.click(back);
+    expect(router.history).toEqual(['/pay', '/pay/amount', '/pay/confirm']);
+  });
+
+  it('leaving the confirm sheet with the header back goes one step back and closes the sheet, as the phone\'s back does', async () => {
+    const closeConfirm = vi.fn();
+    const { router } = await stack(['/pay', '/pay/amount', '/pay/confirm'], async () => {
+      const { ConfirmView } = await import('./pay/confirm.tsx');
+      const model = await still(sheet({}), { loadContext: async () => undefined, closeConfirm });
+      return { '/pay/confirm': () => <ConfirmView model={model} /> };
+    });
+    expect(closeConfirm).not.toHaveBeenCalled();
+    await act(async () => void fireEvent.click(screen.getByTestId('screen-back')));
+    expect(router.history).toEqual(['/pay', '/pay/amount']);
+    expect(closeConfirm).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the back button and the phone (T-1943)', () => {
+  afterEach(() => Object.assign(safe, { top: 0, bottom: 0 }));
+
+  it('the app asks expo-router whether anything is behind', async () => {
+    const { bindRouter } = await layoutFor('preview');
+    for (const behind of [true, false]) expect(bindRouter({ canGoBack: () => behind } as never).canGoBack()).toBe(behind);
+  });
+
+  it('the tab bar is on a tab\'s first screen only', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok', features: { 'esim.airalo': true } }).deps;
+    deps.session.signIn(session);
+    for (const [segments, shown] of [[['(tabs)', 'home'], true], [['card'], true], [['club'], true], [['pay'], true], [['help'], true], [['card', 'controls'], false], [['pay', 'amount'], false], [['help', 'cases'], false]] as const) {
+      render(<RootLayoutView deps={deps} router={memoryRouter('/')} segments={segments} />);
+      await act(async () => undefined);
+      expect(screen.queryByTestId('tab-bar') !== null, segments.join('/')).toBe(shown);
+      cleanup();
+    }
+  });
+
+  it('the screen above the tab bar is told so: the home bar is padded once, by the bar', async () => {
+    Object.assign(safe, { top: 47, bottom: 34 });
+    await mountRoute('help/index', 'loading');
+    expect(getComputedStyle(screen.getByTestId('tab-bar')).paddingBottom).toBe('34px');
+    expect(Array.from(document.body.querySelectorAll('div')).filter((el) => parseFloat(getComputedStyle(el).paddingBottom) >= 34)).toEqual([screen.getByTestId('tab-bar')]);
+  });
+
+  it('the link notice and the held frame sit under the top inset, and the screen under a notice does not add it again', async () => {
+    Object.assign(safe, { top: 47, bottom: 34 });
+    const tops = () => Array.from(document.body.querySelectorAll('div')).map((el) => parseFloat(getComputedStyle(el).paddingTop) || 0).filter((v) => v >= 47);
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { Screen } = await import('../src/components/Screen.tsx');
+    const deps = withStoredAppearance(createRootDeps(config));
+    let answer: (v: unknown) => void = () => undefined;
+    deps.api = { ...deps.api, preferences: { ...deps.api.preferences, get: () => new Promise((r) => (answer = r as (v: unknown) => void)) } } as typeof deps.api;
+    let receive: (url: string) => void = () => undefined;
+    deps.linkBase = 'https://links.example';
+    deps.urls = { initial: async () => undefined, subscribe: (l) => ((receive = l), () => undefined) };
+    deps.scrubUrl = () => undefined;
+    // An identity check that is not approved: the tapped link waits, and says so.
+    deps.api = { ...deps.api, kyc: { ...deps.api.kyc, status: async () => ({ tier: 'T1', status: 'pending' }) } } as typeof deps.api;
+    deps.session.signIn(session);
+    const view = () => (
+      <RootLayoutView deps={deps} router={memoryRouter('/')} segments={['help', 'cases']}>
+        <Screen title="t">x</Screen>
+      </RootLayoutView>
+    );
+    render(view());
+    await act(async () => undefined);
+    expect(getComputedStyle(screen.getByTestId('appearance-held')).paddingTop).toBe('47px');
+    await act(async () => answer({ theme: 'system' }));
+    // With no notice the screen takes the top itself (its 20 and the 47).
+    expect(tops()).toEqual([67]);
+    await act(async () => receive(`https://links.example/r#${'a'.repeat(43)}`));
+    expect(screen.getByTestId('link-notice')).toBeTruthy();
+    expect(tops()).toEqual([47]);
   });
 });

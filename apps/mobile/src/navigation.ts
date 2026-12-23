@@ -15,6 +15,8 @@ export interface Router {
   push(href: Href): void;
   replace(href: Href): void;
   back(): void;
+  /** Whether `back` leads anywhere (T-1943). The app and `memoryRouter` have it. */
+  canGoBack?(): boolean;
   /** Goes to a screen and leaves nothing of the flow behind it (T-1957). The app and `memoryRouter` always have it; call `finish()`. */
   finish?(href: Href): void;
 }
@@ -48,6 +50,7 @@ export function memoryRouter(initial: Href = '/'): Required<Router> & { history:
     push: (href) => void history.push(href),
     replace: (href) => void history.splice(history.length - 1, 1, href),
     back: () => void (history.length > 1 && history.pop()),
+    canGoBack: () => history.length > 1,
     finish: (href) => void history.splice(0, history.length, href),
   };
 }
@@ -102,3 +105,30 @@ export function visibleTabs(input: { status: ServiceStatus | undefined; features
   return TABS.filter((t) => on[t.key]);
 }
 
+
+/** True on the first screen of a tab, where the tab bar is the way around (T-1943). */
+export const isTabRoot = (segments: readonly string[]): boolean => TABS.some((t) => t.root === segments[0] && segments.length === (t.key === 'home' ? 2 : 1));
+
+/**
+ * Whether a route has a back button (T-1943), and where it leads when nothing is behind (a link, a notice, a reload): the first screen
+ * of the route's tab, or Home. Undefined, for no button: signed out, a tab's first screen, the first-time choice and the `(auth)`
+ * screens, all but the identity check, which is opened from Home.
+ */
+export function backParent(segments: readonly string[], signedIn: boolean): Href | undefined {
+  const [first] = segments;
+  if (!signedIn || first === undefined || first.startsWith('+') || `/${first}` === INTENT_HREF || isTabRoot(segments)) return undefined;
+  if (first === '(auth)' && segments[1] !== 'kyc') return undefined;
+  return (TABS.find((t) => t.root === first) ?? TABS[0]!).href;
+}
+
+/** The header's back button: the root layout decides it, `Screen` draws it. */
+export interface Back {
+  /** A call the screen must not be left during: the button is there and does nothing. */
+  off: boolean;
+  /** The screen has said where it leads (T-1957), so a busy button of its own does not turn this one off. */
+  ended: boolean;
+  press(): void;
+}
+
+export const BackContext = createContext<Back | undefined>(undefined);
+export const useBack = (): Back | undefined => useContext(BackContext);

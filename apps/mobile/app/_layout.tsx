@@ -6,27 +6,30 @@
 // Which authenticator is decided by the build alone: `process.env.EXPO_PUBLIC_APP_ENV` is spelled out,
 // so the bundler inlines it and drops the development branch, the demo personas and their seeded
 // passkeys from every other bundle. Nothing the API answers can switch it.
-import { useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { Linking, Pressable, StyleSheet, View } from 'react-native';
 import { Slot, useGlobalSearchParams, useRootNavigationState, useRouter as useExpoRouter, useSegments, type Href as ExpoHref } from 'expo-router';
 import { uuidv7 } from '@zuz/domain';
 import { createClient } from '@zuz/sdk';
 import { ApiProvider, SEND_CALL_TIMEOUT_MS, sdkApi, subjectOf, surfaceOn, type Api, type Capabilities, type SavedPaymentMethod, type ServiceStatus } from '../src/api.ts';
 import { Banner, Skeleton, TabBar, Txt } from '../src/components/index.ts';
+import { BottomTakenContext, TopTakenContext } from '../src/components/Screen.tsx';
+import { FlowEndContext } from '../src/flow-end.ts';
 import { BrowserSignInProvider, type BrowserSignIn } from '../src/browser-sign-in.ts';
 import { type Now } from '../src/clock.ts';
 import { buildEnv, parseMobileConfig, type AppEnv, type MobileConfig } from '../src/config.ts';
 import { DeviceProvider, type Device } from '../src/device.ts';
 import { appLocale } from '../src/device-language.ts';
 import { LocaleProvider, t, useLocale, type Locale } from '../src/i18n.ts';
+import { useInsets } from '../src/insets';
 import { OpenerProvider, type Opener } from '../src/linking.ts';
 import { forgetUnsettledOrder } from './card/card.model.ts';
 import { forgetUnanswered } from './payout/payout.model.ts';
 import { forgetNotificationSaves } from './settings/notifications.model.ts';
 import { CONSENT_HREF, ConsentGateProvider, createConsentGate, legalBuild, type ConsentGate } from '../src/consent.ts';
-import { useStore } from '../src/model.ts';
+import { createStore, useStore } from '../src/model.ts';
 import { NO_SUPPORT, SupportProvider, type SupportContacts } from '../src/support.ts';
-import { activeTab, finish, ParamsProvider, RouterProvider, visibleTabs, type Router, type TabDef } from '../src/navigation.ts';
+import { activeTab, BackContext, backParent, finish, isTabRoot, ParamsProvider, RouterProvider, visibleTabs, type Href, type Router, type TabDef } from '../src/navigation.ts';
 import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type Authenticator, type SeededDevice } from '../src/passkeys.ts';
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
@@ -44,7 +47,7 @@ import { installId, memorySession, SessionProvider, type Session } from '../src/
 import { ThemeOverrideProvider, useTheme } from '../src/theme.ts';
 import { asTheme, createSharedAppearance, overrideOf, resetSharedAppearance, SharedAppearanceProvider, type SharedAppearance } from './settings/appearance.model.ts';
 import { webDevice, type BrowserNavigator } from '../src/web-device.ts';
-import { createLinkEntry, createRequestLinkModel, type LinkEntry } from './pay/request-link.model.ts';
+import { createLinkEntry, createRequestLinkModel, type LinkEntry, type LinkEntryState } from './pay/request-link.model.ts';
 
 export const SIGN_IN_HREF = '/(auth)/sign-in';
 export const HOME_HREF = '/(tabs)/home';
@@ -221,6 +224,8 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   useEffect(() => {
     if (ready && !restoring && hiddenHere) router.replace(HOME_HREF);
   }, [ready, restoring, hiddenHere, router]);
+  // The header's back button (T-1943), for the route it is on.
+  const back = useHeaderBack(router, backParent(segments, signedIn));
   // expo-router refuses to navigate before its root navigator has mounted.
   useEffect(() => {
     if (!ready || restoring || !target) return;
@@ -251,11 +256,13 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                             pointerEvents={held ? 'none' : 'auto'}
                             {...(held ? { 'aria-hidden': true, accessibilityElementsHidden: true, importantForAccessibility: 'no-hide-descendants' as const } : {})}
                           >
-                            {entry ? <LinkNotice entry={entry} /> : null}
-                            {deps.personas && segments[0] === '(auth)' ? <PersonaBar picker={deps.personas} /> : null}
-                            <Chrome signedIn={signedIn} segments={segments} router={router} tabs={tabs.shown}>
-                              {children}
-                            </Chrome>
+                            <TopOfScreen entry={entry} personas={segments[0] === '(auth)' ? deps.personas : undefined}>
+                              <BackContext.Provider value={back}>
+                                <Chrome signedIn={signedIn} segments={segments} router={router} tabs={tabs.shown}>
+                                  {children}
+                                </Chrome>
+                              </BackContext.Provider>
+                            </TopOfScreen>
                           </View>
                           {held ? <HeldFrame /> : null}
                           {/* Mounted for a signed-in member only (T-1922): signing out takes it from the tree, which ends an open scan. */}
@@ -316,6 +323,53 @@ function useTabs(api: Api, account: string | undefined): { shown: readonly TabDe
   return { shown: read ? state.shown : visibleTabs({ status: undefined, features: undefined, requestLinkOn: false, inviteOn: false }), read };
 }
 
+/**
+ * What the header's back button does on this route (T-1943). Where the screen has said where it leads (a finished flow, T-1957), it goes
+ * there as "Done" does, leaving nothing of the flow behind, and does nothing while a send is on its way. Otherwise it goes one step back,
+ * and with nothing behind (a link, a notice, a reload) to the first screen of the route's tab, or Home.
+ */
+function useHeaderBack(router: Router, parent: Href | undefined) {
+  const flow = useContext(FlowEndContext);
+  const end = useStore(flow);
+  if (parent === undefined) return undefined;
+  return {
+    off: end?.blocked === true,
+    ended: end !== undefined,
+    press: () => {
+      const now = flow.get();
+      if (now) {
+        if (!now.blocked) finish(router, now.href);
+      } else if (router.canGoBack?.() ?? true) router.back();
+      else finish(router, parent);
+    },
+  };
+}
+
+/** Stands in for the request-link entry's store where the build takes no link. */
+const NO_ENTRY = createStore<LinkEntryState>({ waiting: false });
+
+/**
+ * What sits above every screen: a tapped link's notice and the development persona bar. With either there, it takes the top safe area
+ * and the screen under it does not. The tree keeps one shape, so a notice that comes or goes never remounts the screen.
+ */
+function TopOfScreen({ entry, personas, children }: { entry: LinkEntry | undefined; personas: PersonaPicker | undefined; children: ReactNode }) {
+  const locale = useLocale();
+  const insets = useInsets();
+  const s = useStore(entry?.store ?? NO_ENTRY);
+  const text = s.waiting ? t('pay.link.waitingVerify', locale) : s.message ? t(s.message.key, locale, s.message.vars) : undefined;
+  const taken = !!text || personas !== undefined;
+  const tone = s.waiting ? 'info' : s.message?.key === 'pay.link.claimed' ? 'success' : 'warning';
+  return (
+    <>
+      <View style={{ paddingTop: taken ? insets.top : 0 }}>
+        {entry && text ? <Banner tone={tone} body={text} action={{ label: t('pay.link.dismiss', locale), onPress: entry.dismiss }} testID="link-notice" /> : null}
+        {personas ? <PersonaBar picker={personas} /> : null}
+      </View>
+      <TopTakenContext.Provider value={taken}>{children}</TopTakenContext.Provider>
+    </>
+  );
+}
+
 /** The request-link entry for this app instance: it listens for URLs and holds the one request link until it can be claimed. */
 function useLinkEntry(deps: RootDeps, router: Router, account: { current: string | undefined }, onReceive: () => void): LinkEntry | undefined {
   const latest = useRef(router);
@@ -348,43 +402,41 @@ function useLinkEntry(deps: RootDeps, router: Router, account: { current: string
   return entry;
 }
 
-/** What a tapped request link did: waiting for verification, or its one plain result. Never the link or the token. */
-function LinkNotice({ entry }: { entry: LinkEntry }) {
-  const locale = useLocale();
-  const s = useStore(entry.store);
-  const text = s.waiting ? t('pay.link.waitingVerify', locale) : s.message ? t(s.message.key, locale, s.message.vars) : undefined;
-  if (!text) return null;
-  const tone = s.waiting ? 'info' : s.message?.key === 'pay.link.claimed' ? 'success' : 'warning';
-  return <Banner tone={tone} body={text} action={{ label: t('pay.link.dismiss', locale), onPress: entry.dismiss }} testID="link-notice" />;
-}
-
 /** Shown while a signed-in launch waits for the stored appearance: the loading skeleton on the system canvas, no content. */
 function HeldFrame() {
   const th = useTheme();
+  const insets = useInsets();
   return (
-    <View testID="appearance-held" style={{ ...StyleSheet.absoluteFill, padding: th.space[4], backgroundColor: th.color.bg.canvas }}>
+    <View testID="appearance-held" style={{ ...StyleSheet.absoluteFill, padding: th.space[4], paddingTop: insets.top || th.space[4], backgroundColor: th.color.bg.canvas }}>
       <Skeleton />
     </View>
   );
 }
 
-/** The screen, with the five-tab bar under it for a signed-in member on a tab screen (T-0673); anywhere else the screen alone. */
+/**
+ * The screen, with the five-tab bar under it for a signed-in member on a tab's first screen (T-0673, T-1943); a deeper screen has the
+ * back button instead. The tree keeps one shape either way, so going deeper does not remount the router's `Slot`.
+ */
 function Chrome({ signedIn, segments, router, tabs, children }: { signedIn: boolean; segments: readonly string[]; router: Router; tabs: readonly TabDef[]; children?: ReactNode }) {
   const locale = useLocale();
-  const active = activeTab(segments);
-  if (!signedIn || !active) return <>{children}</>;
+  const active = isTabRoot(segments) ? activeTab(segments) : undefined;
+  const bar = signedIn && active !== undefined;
   return (
     <View style={{ flex: 1 }}>
-      <View style={{ flex: 1 }}>{children}</View>
-      <TabBar
-        testID="tab-bar"
-        active={active}
-        items={tabs.map((x) => ({ key: x.key, label: t(x.label, locale), icon: x.icon }))}
-        onSelect={(key) => {
-          const tab = tabs.find((x) => x.key === key);
-          if (tab) finish(router, tab.href);
-        }}
-      />
+      <BottomTakenContext.Provider value={bar}>
+        <View style={{ flex: 1 }}>{children}</View>
+      </BottomTakenContext.Provider>
+      {bar ? (
+        <TabBar
+          testID="tab-bar"
+          active={active}
+          items={tabs.map((x) => ({ key: x.key, label: t(x.label, locale), icon: x.icon }))}
+          onSelect={(key) => {
+            const tab = tabs.find((x) => x.key === key);
+            if (tab) finish(router, tab.href);
+          }}
+        />
+      ) : null}
     </View>
   );
 }
@@ -577,6 +629,7 @@ export function bindRouter(expo: ReturnType<typeof useExpoRouter>): Required<Rou
     push: (h) => expo.push(h as ExpoHref),
     replace: (h) => expo.replace(h as ExpoHref),
     back: () => expo.back(),
+    canGoBack: () => expo.canGoBack(),
     finish: (h) => {
       if (expo.canDismiss()) expo.dismissAll();
       expo.replace(h as ExpoHref);
