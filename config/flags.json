@@ -53,14 +53,14 @@
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "eSIM purchase",
-    "turnOnTrigger": "Airalo agreement + sandbox certification; T-1962 is merged"
+    "turnOnTrigger": "Airalo agreement + sandbox certification; T-1962 is merged; T-2023 is merged"
   },
   {
     "key": "esim.holafly",
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "Unlimited eSIM SKU",
-    "turnOnTrigger": "Holafly agreement; T-1962 is merged"
+    "turnOnTrigger": "Holafly agreement; T-1962 is merged; T-2023 is merged"
   },
   {
     "key": "insurance.coverGenius",
