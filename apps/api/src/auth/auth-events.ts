@@ -13,6 +13,7 @@ import { uuidv7, type Metrics } from '@zuz/domain';
 import { NotifyError, type NotifyPort } from '@zuz/ports';
 import { sha256Url } from '../crypto/hash.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { memberLanguageWithin } from '../notify/language.ts';
 import type { FederatedLinkProvider, IdentityRepository } from './repository.ts';
 
 /** `changeId` is the id of the flow that added the link, or of the removal; `deviceId` the device that made the change. */
@@ -223,12 +224,13 @@ export class AuthEventDelivery {
     const port = this.d.notify();
     const method = e.type === 'sign_in_method_added' || e.type === 'sign_in_method_removed';
     const targets = (await this.d.identity.listDevices(e.partyId)).filter((d) => (method || d.deviceId !== e.deviceId) && d.pushToken);
+    const locale = targets.length ? await memberLanguageWithin(this.d.db, e.partyId) : 'en';
     let sent = 0;
     let transient = false;
     for (const t of targets) {
       // The adapter answers a repeated key from its store, and that answer belongs to one token.
       const base = `auth-event:${eventId}:${sha256Url(t.deviceId).slice(0, 22)}${method ? `:${sha256Url(t.pushToken!).slice(0, 16)}` : ''}`;
-      const message = { channel: 'push' as const, to: t.pushToken!, template: AUTH_EVENT_TEMPLATES[e.type], locale: 'en' as const, data: method ? { provider: e.provider, at: e.at } : { at: e.at }, category: 'security' as const };
+      const message = { channel: 'push' as const, to: t.pushToken!, template: AUTH_EVENT_TEMPLATES[e.type], locale, data: method ? { provider: e.provider, at: e.at } : { at: e.at }, category: 'security' as const };
       try {
         let outcome: 'sent' | 'final' | 'transient' = 'transient';
         for (let suffix = 0; suffix <= priorAttempts && outcome === 'transient'; suffix += 1) {
