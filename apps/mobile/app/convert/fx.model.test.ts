@@ -1008,6 +1008,63 @@ describe('M11 dead ends: fx.enabled off and on (T-1279)', () => {
     expect(t.m.store.get().notice).toBeUndefined();
   });
 
+  it('"here is a fresh one" goes with the fresh quote once the flag reads off', async () => {
+    let on = true;
+    const t = await screenOf({ capabilities: () => caps(on)() });
+    t.m.setAmount('100');
+    await t.m.getQuote();
+    t.pass();
+    await t.m.confirm();
+    expect(t.m.store.get()).toMatchObject({ notice: { key: 'fx.expired' }, quote: expect.anything() });
+    on = false;
+    await t.m.load();
+    await flush();
+    expect(t.m.store.get()).toMatchObject({ quote: undefined, notice: undefined });
+  });
+
+  /** A conversion that went through with its answer lost, then a new screen whose balance reads the test scripts. */
+  async function landed(reads: ('ok' | 'fail')[]) {
+    const asks = createUnansweredAsks();
+    const lost = await screenOf({ asks, api: { convert: async () => Promise.reject(new TypeError('Network request failed')) } });
+    lost.m.setAmount('100');
+    await lost.m.getQuote();
+    await lost.m.confirm();
+
+    const f = fakeFx();
+    const done: FxConversion = { conversionId: 'fxc_1', quoteId: 'fxq_1', from: { minor: '10000', currency: 'USD' }, total: { minor: '36822', currency: 'ILS' }, status: 'settled' };
+    const m = createFxModel({
+      fx: { ...f.api, closeKey: async () => ({ closed: false, conversion: done }) },
+      accounts: async () => {
+        if (reads.shift() === 'fail') throw new TypeError('Network request failed');
+        return f.accounts();
+      },
+      asks,
+      newKey: () => 'key-00000009',
+      now: f.nowRef,
+    });
+    await m.load();
+    m.setAmount('100');
+    await m.getQuote();
+    expect(m.store.get().notice?.key).toBe('fx.wasConverted');
+    return { m, f };
+  }
+
+  it('balances that cannot be read after a landed conversion say so, and refuse no new amount against the old figure', async () => {
+    const t = await landed(['ok', 'fail']);
+    expect(t.m.store.get().mode).toBe('error');
+    t.f.setNow(new Date(t.f.nowRef().getTime() + READ_MS));
+    // More than the balance read before the conversion was found.
+    t.m.setAmount('900');
+    await t.m.getQuote();
+    expect(t.m.store.get().error).toBeUndefined();
+    expect(t.f.quotes.map((q) => q.from)).toEqual(['90000']);
+  });
+
+  it('balances read after a landed conversion end an earlier failed read', async () => {
+    const t = await landed(['fail', 'ok']);
+    expect(t.m.store.get()).toMatchObject({ mode: 'ready', accounts: [{ currency: 'USD' }, { currency: 'ILS' }] });
+  });
+
   it('a conversion refused FEATURE_OFF drops the quote and closes the screen', async () => {
     const t = await screenOf({ api: { convert: async () => Promise.reject(featureOff()) } });
     t.m.setAmount('100');
@@ -1048,10 +1105,11 @@ describe('M11 dead ends: fx.enabled off and on (T-1279)', () => {
     await t.m.getQuote();
     await t.m.confirm();
     expect(t.m.store.get().needsStepUp).toBe(true);
-    // A step-up leaves its key open, which keeps the form up; the passkey line goes with the flag either way.
+    // The only try was refused for the step-up, so no key stays open: the screen closes, and the passkey line with it.
     on = false;
     await t.m.load();
     await flush();
+    expect(t.m.closed()).toBe(true);
     expect(t.m.store.get().needsStepUp).toBe(false);
   });
 

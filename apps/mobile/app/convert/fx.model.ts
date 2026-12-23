@@ -164,7 +164,8 @@ export function createFxModel(deps: FxDeps): FxModel {
   const goOff = () => {
     clearQuote();
     const { notice } = store.get();
-    store.patch({ off: true, needsStepUp: false, notice: notice?.key === 'fx.ranOut' ? undefined : notice });
+    const aboutTheQuote = notice?.key === 'fx.ranOut' || notice?.key === 'fx.expired';
+    store.patch({ off: true, needsStepUp: false, notice: aboutTheQuote ? undefined : notice });
   };
   const readFlag = () =>
     void deps.capabilities?.().then(
@@ -186,8 +187,9 @@ export function createFxModel(deps: FxDeps): FxModel {
   };
   const refreshAccounts = () =>
     deps.accounts().then(
-      ({ items }) => store.patch({ accounts: [...items] }),
-      () => undefined,
+      ({ items }) => store.patch({ mode: 'ready', accounts: [...items] }),
+      // The figure held is from before: the screen says so, offers a new read and refuses no amount against it.
+      () => store.patch({ mode: 'error' }),
     );
   /** Closes the key of a conversion with no answer. True when nothing was converted and the screen still wants a quote for it. */
   const close = async (ask: Ask, key: string): Promise<boolean> => {
