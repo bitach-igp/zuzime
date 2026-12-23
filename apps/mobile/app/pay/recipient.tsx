@@ -5,7 +5,7 @@ import { useEffect } from 'react';
 import { Banner, Button, Screen, TextField } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { PayErrorBanner, usePayModel } from './index.tsx';
+import { PayErrorBanner, PerDiemNotice, usePayModel } from './index.tsx';
 import type { PayModel } from './pay.model.ts';
 
 export default function RecipientScreen() {
@@ -21,6 +21,7 @@ export function RecipientView({ model }: { model: PayModel }) {
   }, [model]);
   return (
     <Screen writing={s.busy} title={t('pay.recipient.title', locale)} testID="screen-pay-recipient" footer={<Button label={t('common.continue', locale)} onPress={model.goAmount} disabled={!s.recipient.trim()} testID="recipient-continue" />}>
+      <PerDiemNotice model={model} />
       {s.error ? <PayErrorBanner error={s.error} testID="recipient-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="recipient-notice" /> : null}
       <TextField label={t('pay.recipient.label', locale)} helper={t('pay.recipient.helper', locale)} value={s.recipient} onChangeText={model.setRecipient} autoCapitalize="none" autoCorrect={false} testID="recipient-input" />
