@@ -4,6 +4,7 @@
 // in a closure and never appears in errors or logs.
 
 import { isRecord, str } from '../json.ts';
+import { MONEY_TIMEOUT_MS, withinLimit } from '../time-limit.ts';
 
 export type FormValue = string | bigint | boolean | undefined | FormValue[] | { [k: string]: FormValue };
 
@@ -12,6 +13,8 @@ export interface StripeClientOptions {
   baseUrl?: string;
   apiVersion?: string;
   fetch?: typeof fetch;
+  /** How long one request may take, its answer read (T-2027). Default `MONEY_TIMEOUT_MS`. */
+  timeoutMs?: number;
 }
 
 /** A non-2xx reply from Stripe, with the fields of its `error` object (never the request). */
@@ -45,7 +48,7 @@ export class StripeApiError extends Error {
   }
 }
 
-/** Network failure or a reply that is not Stripe JSON. */
+/** Network failure, a request that ended at its time limit, or a reply that is not Stripe JSON. */
 export class StripeTransportError extends Error {
   constructor(message: string) {
     super(message);
@@ -70,6 +73,7 @@ export class StripeClient {
   private readonly baseUrl: string;
   private readonly apiVersion: string | undefined;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
   private readonly authorization: string;
 
   constructor(opts: StripeClientOptions) {
@@ -77,6 +81,7 @@ export class StripeClient {
     this.baseUrl = (opts.baseUrl ?? 'https://api.stripe.com').replace(/\/$/, '');
     this.apiVersion = opts.apiVersion;
     this.fetchImpl = opts.fetch ?? globalThis.fetch;
+    this.timeoutMs = opts.timeoutMs ?? MONEY_TIMEOUT_MS;
     this.authorization = `Bearer ${opts.secretKey}`;
   }
 
@@ -96,31 +101,35 @@ export class StripeClient {
     if (body !== undefined) headers['content-type'] = 'application/x-www-form-urlencoded';
     if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
     if (this.apiVersion) headers['stripe-version'] = this.apiVersion;
-    let res: Response;
-    try {
-      res = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, ...(body !== undefined ? { body } : {}) });
-    } catch {
-      throw new StripeTransportError(`Stripe unreachable (${method} ${path.split('?')[0]})`);
-    }
-    let json: unknown;
-    try {
-      json = await res.json();
-    } catch {
-      throw new StripeTransportError(`Stripe returned non-JSON (${res.status})`);
-    }
-    if (!res.ok) {
-      const err = isRecord(json) && isRecord(json['error']) ? json['error'] : {};
-      throw new StripeApiError(
-        res.status,
-        str(err['type']) ?? 'unknown',
-        str(err['code']),
-        str(err['decline_code']),
-        str(err['param']),
-        str(err['message']) ?? `Stripe error ${res.status}`,
-      );
-    }
-    if (!isRecord(json)) throw new StripeTransportError('Stripe returned a non-object body');
-    return json;
+    return withinLimit(this.timeoutMs, async (signal) => {
+      let res: Response;
+      try {
+        res = await this.fetchImpl(`${this.baseUrl}${path}`, { method, headers, signal, ...(body !== undefined ? { body } : {}) });
+      } catch {
+        throw new StripeTransportError(`Stripe unreachable (${method} ${path.split('?')[0]})`);
+      }
+      let json: unknown;
+      try {
+        json = await res.json();
+      } catch {
+        throw new StripeTransportError(`Stripe returned non-JSON (${res.status})`);
+      }
+      if (!res.ok) {
+        const err = isRecord(json) && isRecord(json['error']) ? json['error'] : {};
+        throw new StripeApiError(
+          res.status,
+          str(err['type']) ?? 'unknown',
+          str(err['code']),
+          str(err['decline_code']),
+          str(err['param']),
+          str(err['message']) ?? `Stripe error ${res.status}`,
+        );
+      }
+      if (!isRecord(json)) throw new StripeTransportError('Stripe returned a non-object body');
+      return json;
+    }, () => {
+      throw new StripeTransportError(`Stripe timeout (${method} ${path.split('?')[0]})`);
+    });
   }
 }
 

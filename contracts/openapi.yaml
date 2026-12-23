@@ -8177,6 +8177,28 @@ components:
         - `status`: a value of `InstitutionPayout.state`: `awaiting_second_approval` (sent when the payout is created), `cooling_off`, `processing`, `settled`, `rejected`, `reversed` or `failed`.
 
         The status is the one at the time of the change, which may be earlier than the current state; read the payout for that. Deliveries can be retried out of order. A payout that moves to `processing` after a cooling-off without a new transition sends no `processing` event, and one that returns to `awaiting_second_approval` after it sends no second event; the read shows both.
+
+        `member.onboarded` is sent when a roster member becomes active: they accepted their invite and their identity is approved (REQ-INS-002). Its payload:
+        - `institutionId` (uuid): the institution whose roster it is.
+        - `memberId` and `aggregateId` (uuid): the roster member's id at that institution.
+        - `status`: `active`.
+
+        It is sent once per roster member; a person on the rosters of two institutions gives each institution its own event.
+
+        `roster.import.completed` is sent when a roster import commits (REQ-INS-001). Its payload:
+        - `institutionId` (uuid): the institution whose roster it is.
+        - `importId` and `aggregateId` (uuid): the import's id.
+        - `status`: `committed`.
+        - `count`: the number of members the import added, as a string (for example `"120"`).
+
+        It is sent once per import. An import that only validates the file, and a rejected one, send no event.
+
+        `collection.paid` is sent when a fee item becomes paid, from the member's purse or from a US payment (REQ-INS-006). Its payload:
+        - `institutionId` (uuid): the institution the fee is owed to.
+        - `feeItemId` and `aggregateId` (uuid): the fee item's id.
+        - `status`: `paid`.
+
+        It is sent once per fee item. A further payment of the fee, a refund or a returned payment sends no event.
       enum: [member.onboarded, membership.status_changed, allowance.run.completed, collection.paid, payout.status_changed, roster.import.completed]
     WebhookEndpoint:
       type: object
