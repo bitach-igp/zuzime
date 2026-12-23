@@ -408,6 +408,14 @@ describe('card status step-up (T-1771)', () => {
     expect(stepUps()).toBe(1);
   });
 
+  // TST-CRD-005
+  it('the funder’s card read is a plain GET of the controls, with no key and no step-up (T-1973)', async () => {
+    const { api, seen, stepUps } = wire();
+    await api.cards.funderControls('c1');
+    expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key'), seen[0]!.headers.get('x-step-up')]).toEqual(['/v1/cards/c1/controls', undefined, null, null]);
+    expect(stepUps()).toBe(0);
+  });
+
   // TST-CRD-001
   it('a new virtual card sends the key and one step-up, and no body (T-1778)', async () => {
     const { api, seen, stepUps } = wire();

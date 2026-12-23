@@ -1,7 +1,7 @@
 // P09 a member's card in funder mode (T-0412): online and ATM, where the card works, the categories it refuses, and
 // freeze. Each control the funder set says so and offers Hand back. Unfreezing asks for the passkey first.
 import { useEffect, useMemo } from 'react';
-import { useApi, type Card as CardData } from '../../src/api.ts';
+import { useApi, type FunderCard } from '../../src/api.ts';
 import { Banner, Button, Card, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
@@ -17,7 +17,7 @@ export default function FunderControlsScreen() {
 }
 
 /** "You set this" and Hand back, for a key the funder holds. */
-function HandBack({ card, k, model, busy, locale }: { card: CardData; k: FunderKey; model: ControlsModel; busy: boolean; locale: Locale }) {
+function HandBack({ card, k, model, busy, locale }: { card: FunderCard; k: FunderKey; model: ControlsModel; busy: boolean; locale: Locale }) {
   if (!card.lockedByFunder.includes(k)) return null;
   return <ListRow title={t('controls.locked', locale)} trailing={t('controls.handBack', locale)} onPress={() => void (busy ? undefined : model.release(k))} last testID={`controls-release-${k}`} />;
 }

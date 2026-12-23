@@ -1,6 +1,6 @@
 // /cards/* (T-0402, T-0404, T-0405, T-0407, T-1777) and the processor's JIT call (T-0403). A member reads their own card:
-// status, controls and wallet tokens only, never PAN, CVV or expiry. Controls are patched by the
-// member or the funder; a funder-set key is locked for the member (REQ-CRD-005). The authorisation path is public to the
+// status, controls and wallet tokens only, never PAN, CVV or expiry. A funder has a narrower read
+// of their own (T-1973). Controls are patched by the member or the funder; a funder-set key is locked for the member (REQ-CRD-005). The authorisation path is public to the
 // bearer middleware and authenticated by the processor's signature inside the port.
 import { DomainError } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
@@ -10,10 +10,14 @@ import type { ControlsPatch } from './controls.ts';
 import { parseShipTo, type CloseReason, type PhysicalCardService } from './physical.ts';
 import type { ProvisioningService, Wallet } from './provisioning.ts';
 import type { JitService } from './jit.ts';
-import type { CardService } from './service.ts';
+import type { CardService, CardView } from './service.ts';
 
 export function cardHandlers(cards: CardService, jit: JitService, provisioning: ProvisioningService, stepUp: StepUpService, physical: PhysicalCardService): Record<string, Handler> {
-  const viewFor = (card: { id: string; type: string }, partyId: string) => (card.type === 'physical' ? physical.view(card.id, partyId) : Promise.resolve(card));
+  // A change's answer: wallet tokens and shipping go to the owner only, so a funder's answer has an empty list and no shipment (T-1973).
+  const viewFor = async (card: CardView, partyId: string) => {
+    if (!(await cards.getCard(partyId, card.id))) return { ...card, tokens: [] };
+    return card.type === 'physical' ? physical.view(card.id, partyId) : card;
+  };
   return {
     cardAuthorization: route(async (req: HttpRequest) => {
       const rawBody = req.rawBody ?? (typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? null));
@@ -25,6 +29,12 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const card = await cards.getCard(p.partyId, req.params['id'] ?? '');
       if (!card) throw new DomainError('NOT_FOUND', 'Card not found');
       return ok(card.type === 'physical' ? await physical.view(card.id, p.partyId) : card);
+    }),
+    getFunderCardControls: route(async (req) => {
+      const p = requirePrincipal(req);
+      const card = await cards.getFunderCard(p.partyId, req.params['id'] ?? '');
+      if (!card) throw new DomainError('NOT_FOUND', 'Card not found');
+      return ok(card);
     }),
     listCards: route(async (req) => {
       const p = requirePrincipal(req);
@@ -87,7 +97,7 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const p = requirePrincipal(req);
       const key = requireIdempotencyKey(req);
       if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) throw new DomainError('VALIDATION_FAILED', 'A controls patch is required');
-      return ok(await cards.updateControls(p.partyId, req.params['id'] ?? '', req.body as ControlsPatch, key, req.now));
+      return ok(await viewFor(await cards.updateControls(p.partyId, req.params['id'] ?? '', req.body as ControlsPatch, key, req.now), p.partyId));
     }),
   };
 }
