@@ -31,7 +31,7 @@ interface World {
   reach: Record<string, 'yes' | 'no' | 'down'>;
   send: PerDiemSend | ApiError | Error;
   close: { closed: true } | { closed: false; send: PerDiemSend } | ApiError;
-  cancel: PerDiemSend | ApiError;
+  cancel: PerDiemSend | ApiError | Error;
   get: PerDiemSend | ApiError;
   under: PerDiemSend[];
 }
@@ -73,14 +73,17 @@ function setup(over: Partial<World> = {}, initial: Parameters<typeof createPayMo
   const session = memorySession('d');
   session.signIn({ accessToken: jwt(ME), refreshToken: 'r', accessExpiresAt: '2099-01-01T00:00:00Z' });
   let keys = 0;
-  const sends = createPerDiemSends({ api: perDiemApi, openSends: createOpenSends({ getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v) }), session, locks: 'one_screen', newKey: () => `diem-key-${++keys}` });
+  /** The service of one run of the app, over the same device. */
+  const run = () => createPerDiemSends({ api: perDiemApi, openSends: createOpenSends({ getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v) }), session, locks: 'one_screen', newKey: () => `diem-key-${++keys}` });
+  let sends = run();
   const make = (from: Parameters<typeof createPayModel>[1] = initial) => {
     const m = createPayModel({ pay, router: memoryRouter('/pay'), newKey: () => `k-${++keys}`, now: () => new Date(), me: ME, perDiem: { api: perDiemApi, sends }, names: new Map(), ...extra }, { recipient: BOB, ...from });
     m.diemOpen();
     return m;
   };
+  const restart = () => void (sends = run());
   const named = (name: string) => calls.filter((c) => c.name === name);
-  return { world, make, m: make(), sends, session, named, calls, perDiemApi, pay, items };
+  return { world, make, restart, m: make(), sends, session, named, calls, perDiemApi, pay, items };
 }
 
 /** The amount step as a screen opens it. */
@@ -686,5 +689,109 @@ describe('after a key is settled (review 4)', () => {
       expect(said[0]).toBe((COPY[locale] as Record<string, string>)[key]);
       expect(said.join(' ')).not.toMatch(/purse|request|ארנק|הבקשה/i);
     }
+  });
+});
+
+describe('a pass of an earlier run (review 5)', () => {
+  it('is marked answered and never released, whichever key a check settles', async () => {
+    const saved = new Map<string, string>();
+    const spent = createSpentFlows({ getItem: (k) => saved.get(k) ?? null, setItem: (k, v) => void saved.set(k, v) });
+    const [first, second] = [uuidv7(), uuidv7()];
+    spent.issue(ME, first);
+    spent.issue(ME, second);
+    const bob = { amountText: '50', source: E1, flow: first };
+    const w = setup({ send: lost() }, bob, { spent });
+    await open(w.m);
+    await w.m.send();
+    w.restart();
+    const home = w.make({});
+    w.world.close = { closed: false, send: sendOf('settled') };
+    await home.diemCheck();
+    await home.diemDismiss(keptId(home.store.get())!);
+    const cal = w.make({ recipient: CAL, amountText: '50', source: E1, flow: second });
+    await open(cal);
+    await cal.send();
+    // Back in the browser to Bob's sheet: the check is of Cal's key.
+    const back = w.make(bob);
+    await open(back);
+    w.world.close = { closed: true };
+    await back.diemCheck();
+    expect([spent.check(ME, first), spent.check(ME, second)]).toEqual(['answered', 'free']);
+    expect(w.make(bob).store.get().amountText).toBe('');
+  });
+});
+
+describe('a figure typed while the account is checked (review 5)', () => {
+  /** The amount step with the reach still unanswered; `usd`: the shekel purse is empty, so the figure has a dollar sign. */
+  async function typing(usd_: boolean, reach: 'yes' | 'no' = 'yes', readBalances = true) {
+    const w = setup({ reach: { [E1]: reach } }, {});
+    if (usd_) (w.pay as { listAccounts: unknown }).listAccounts = async () => ({ items: [account('ILS', '0'), account('USD', '10000')] });
+    let come!: () => void;
+    const gate = new Promise<void>((r) => (come = r));
+    const resolve = w.perDiemApi.resolveRecipient;
+    w.perDiemApi.resolveRecipient = async (...args) => (await gate, resolve(...args));
+    if (readBalances) await w.m.load();
+    const checking = w.m.loadPerDiems();
+    await tick();
+    w.m.setAmount('5');
+    w.m.goConfirm();
+    const before = [w.m.store.get().source, w.m.store.get().error?.key];
+    return { w, before, done: async () => (come(), await checking) };
+  }
+
+  it('fixes no source while the check is out', async () => {
+    const { before } = await typing(true);
+    expect(before).toEqual([undefined, 'pay.perDiem.choose']);
+  });
+
+  it('typed as dollars: the per-diem that reaches is preselected', async () => {
+    const t = await typing(true);
+    await t.done();
+    expect([t.w.m.store.get().source, t.w.m.store.get().currency, t.w.m.store.get().amountText]).toEqual([E1, 'USD', '5']);
+  });
+
+  it('typed under the shekel sign: it stays, and nothing is selected until a tap', async () => {
+    const t = await typing(false);
+    await t.done();
+    expect([t.w.m.store.get().source, t.w.m.store.get().currency, t.w.m.store.get().amountText]).toEqual([undefined, 'ILS', '5']);
+  });
+
+  it('with a per-diem that cannot reach the person, nothing is selected', async () => {
+    const t = await typing(true, 'no');
+    await t.done();
+    expect(t.w.m.store.get().source).toBeUndefined();
+  });
+
+  it('keeps its currency when the balances come after it', async () => {
+    const t = await typing(true, 'yes', false);
+    await t.w.m.load();
+    expect(t.w.m.store.get().currency).toBe('ILS');
+  });
+
+  it('Continue also waits while the list itself is being read', async () => {
+    const w = setup({}, {});
+    w.perDiemApi.list = () => new Promise(() => undefined);
+    void w.m.loadPerDiems();
+    w.m.setAmount('5');
+    w.m.goConfirm();
+    expect(w.m.store.get().error?.key).toBe('pay.perDiem.choose');
+  });
+});
+
+describe('words (review 5)', () => {
+  it.each([
+    ['unavailable', refusal('PROVIDER_UNAVAILABLE', 503)],
+    ['gone', refusal('NOT_FOUND', 404)],
+    ['network', lost()],
+  ])('a cancel that fails (%s) has its own words', async (_n, cancel) => {
+    const w = await sheet({ send: sendOf('held'), cancel });
+    await w.m.send();
+    await w.m.diemCancel('s1');
+    expect(w.m.store.get().diemSaid?.key).toBe('pay.perDiem.cancelFailed');
+    for (const locale of ['en', 'he'] as const) expect((COPY[locale] as Record<string, string>)['pay.perDiem.cancelFailed']).toBeTruthy();
+  });
+
+  it('Hebrew has one word for per-diem', () => {
+    expect(Object.entries(COPY.he).filter(([, v]) => /אש[״"]ל|דמי היום|דמי יום|דמי ה?כלכלה/.test(v)).map(([k]) => k)).toEqual([]);
   });
 });

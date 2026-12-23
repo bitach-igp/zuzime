@@ -57,6 +57,8 @@ export function AmountView({ model }: { model: PayModel }) {
   const listed = account || accounts.length > 0;
   const unusable = account && chosen?.reach !== 'yes';
   const unchosen = listed && s.source === undefined;
+  // While the list is being read nothing is known to choose from yet.
+  const unread = s.perDiemList === 'loading' && s.source === undefined;
   const amountError = s.error && isAmountProblem(s.error.key) ? s.error : undefined;
   const otherError = amountError ? person : (s.error ?? person);
   const empty = !s.amountText.trim();
@@ -95,7 +97,7 @@ export function AmountView({ model }: { model: PayModel }) {
             <Txt variant="caption" tone="secondary">
               {t('pay.amount.purse', locale)}
             </Txt>
-            {account && (!chosen || chosen.reach === 'failed') ? (
+            {(account && !chosen) || accounts.some((a) => a.reach === 'failed') ? (
               <View style={{ gap: th.space[2], paddingVertical: th.space[2] }}>
                 {account && !chosen ? (
                   s.perDiemList === 'failed' ? (
@@ -106,7 +108,7 @@ export function AmountView({ model }: { model: PayModel }) {
                     <Txt tone="secondary">{t('pay.perDiem.asking', locale)}</Txt>
                   )
                 ) : null}
-                {account && (s.perDiemList === 'failed' || chosen?.reach === 'failed') ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.loadPerDiems()} testID="amount-source-retry" /> : null}
+                {s.perDiemList === 'failed' || accounts.some((a) => a.reach === 'failed') ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.loadPerDiems()} testID="amount-source-retry" /> : null}
               </View>
             ) : null}
             {accounts.map((a) => {
@@ -122,7 +124,7 @@ export function AmountView({ model }: { model: PayModel }) {
       </View>
       <NoteField value={s.note} onChangeText={unlessOut(model.setNote)} editable={!s.busy} testID="amount-note" />
       <View style={{ gap: th.space[3] }}>
-        <Button label={t('common.continue', locale)} onPress={model.goConfirm} disabled={empty || unchosen || unusable} testID="amount-continue" />
+        <Button label={t('common.continue', locale)} onPress={model.goConfirm} disabled={empty || unchosen || unread || unusable} testID="amount-continue" />
         <Button label={t('pay.amount.requestInstead', locale)} variant="secondary" onPress={requestInstead} disabled={empty} testID="amount-request" />
       </View>
     </Screen>

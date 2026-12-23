@@ -11,10 +11,10 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useOpener } from '../../src/linking.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
-import { usePerDiemSends, type FinalOutcome, type Kept } from '../../src/per-diem-send.ts';
+import { usePerDiemSends } from '../../src/per-diem-send.ts';
 import { useSession } from '../../src/session.ts';
 import { spentFlows } from '../../src/spent-flows.ts';
-import { available, createPayModel, diemLines, formatMoney, fromPerDiem, inboxView, partyIdOf, seedFromAddress, type PayModel, type Problem } from './pay.model.ts';
+import { amountOf, available, createPayModel, diemLines, formatMoney, fromPerDiem, inboxView, oneStop, partyIdOf, seedFromAddress, type PayModel, type Problem } from './pay.model.ts';
 
 /** How long a passkey sheet may be out before the screen says what else can be done. */
 export const PASSKEY_WAIT_MS = 8000;
@@ -58,9 +58,9 @@ function AccessOffBanner({ body, testID }: { body: string; testID: string }) {
 
 /**
  * T-1933: what the per-diem service holds, on every pay screen: an outcome nobody has dismissed, the lock and its ways out, and after a
- * press what else it led to. `onDismissed` hears that the kept outcome was closed.
+ * press what else it led to. "Got it" closes an older outcome; the sheet that sent closes its own with "Done".
  */
-export function PerDiemNotice({ model, onDismissed }: { model: PayModel; onDismissed?: (outcome: FinalOutcome) => void }) {
+export function PerDiemNotice({ model }: { model: PayModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => model.diemOpen(), [model]);
@@ -78,25 +78,31 @@ export function PerDiemNotice({ model, onDismissed }: { model: PayModel; onDismi
   const send = kept?.outcome.kind === 'sent' ? (s.diemNow?.[kept.outcome.send.id] ?? kept.outcome.send) : undefined;
   // A record that cannot be used holds up only a per-diem: it is said where one can be chosen.
   const offered = fromPerDiem(s) || !!s.perDiems?.length;
-  const dismiss = async ({ id, outcome }: Kept) => {
-    if (await model.diemDismiss(id)) onDismissed?.(outcome);
-  };
+  const own = kept !== undefined && kept.outcome === s.diemMine;
   // An outcome that is not this screen's own send says so first, with what is known of it.
-  const whose = ((): Problem | undefined => {
-    if (!kept || kept.outcome === s.diemMine) return undefined;
-    if (!send) return kept.outcome.kind === 'look' && !s.diemOut ? { key: 'pay.perDiem.earlierUnknown' } : undefined;
-    const amount = `\u2068${formatMoney(send.amount, locale)}\u2069`;
-    // With this sheet's own send still unknown, it cannot be called earlier.
-    if (s.diemOut) return { key: 'pay.perDiem.aPayment', vars: { amount } };
-    return send.recipientName ? { key: 'pay.perDiem.earlierTo', vars: { amount, name: `\u2068${send.recipientName}\u2069` } } : { key: 'pay.perDiem.earlier', vars: { amount } };
+  const lines = ((): Problem[] => {
+    if (!kept) return [];
+    const said = diemLines(kept.outcome, send, locale);
+    if (own) return said;
+    const money = send?.amount ?? amountOf(kept.outcome);
+    if (!money) return s.diemOut ? said : [{ key: 'pay.perDiem.earlierUnknown' }, ...said];
+    const amount = `\u2068${formatMoney(money, locale)}\u2069`;
+    const name = send?.recipientName ? `\u2068${send.recipientName}\u2069` : undefined;
+    // A settled one is one sentence. With this sheet's own send still unknown, none can be called earlier.
+    if (send?.state === 'settled') {
+      const key = s.diemOut ? (name ? 'pay.perDiem.aPaymentSent' : 'pay.perDiem.aPaymentSentNoName') : name ? 'pay.perDiem.earlierSent' : 'pay.perDiem.earlierSentNoName';
+      return [{ key, vars: { amount, ...(name ? { name } : {}) } }, ...said.slice(1)];
+    }
+    if (s.diemOut) return [{ key: 'pay.perDiem.aPayment', vars: { amount } }, ...said];
+    return [name ? { key: 'pay.perDiem.earlierTo', vars: { amount, name } } : { key: 'pay.perDiem.earlier', vars: { amount } }, ...said];
   })();
   return (
     <>
       {kept ? (
         <>
-          <Banner tone={send?.state === 'settled' ? 'success' : 'warning'} body={[...(whose ? [whose] : []), ...diemLines(kept.outcome, send, locale)].map((l) => t(l.key, locale, l.vars)).join(' ')} testID="diem-kept" />
+          <Banner tone={send?.state === 'settled' ? 'success' : 'warning'} body={oneStop(lines.map((l) => t(l.key, locale, l.vars)).join(' '))} testID="diem-kept" />
           {send?.state === 'held' ? <Button label={t('pay.perDiem.cancel', locale)} variant="destructive" onPress={() => void model.diemCancel(send.id)} loading={s.busy} testID="diem-cancel" /> : null}
-          <Button label={t('pay.perDiem.dismiss', locale)} variant="secondary" onPress={() => void dismiss(kept)} testID="diem-dismiss" />
+          {own ? null : <Button label={t('pay.perDiem.dismiss', locale)} variant="secondary" onPress={() => void model.diemDismiss(kept.id)} testID="diem-dismiss" />}
         </>
       ) : null}
       {lock.state === 'locked' ? (

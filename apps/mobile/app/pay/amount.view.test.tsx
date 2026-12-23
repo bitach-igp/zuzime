@@ -373,7 +373,7 @@ describe('M14 the layout (T-1948)', () => {
 const DIEM = '44444444-4444-7444-8444-444444444444';
 const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub }))}.s`;
 
-function diemWorld(over: { list?: 'ok' | 'none' | 'off' | 'fails'; send?: object | 'lost' | 'waits'; get?: object; reach?: 'no' } = {}) {
+function diemWorld(over: { list?: 'ok' | 'none' | 'off' | 'fails'; send?: object | 'lost' | 'waits'; get?: object; reach?: 'no' | 'down' } = {}) {
   const world = { list: 'ok', send: { id: 's1', state: 'settled', amount: { minor: '5000', currency: 'USD' }, createdAt: '2026-12-23T00:00:00Z' } as object | string, get: {} as object, ...over };
   const calls: string[] = [];
   const api = {
@@ -383,7 +383,8 @@ function diemWorld(over: { list?: 'ok' | 'none' | 'off' | 'fails'; send?: object
       return { items: world.list === 'none' ? [] : [{ enrolmentId: DIEM, institutionId: 'i', institutionName: 'The School', hasCard: false }] };
     },
     resolveRecipient: async () => {
-      if (over.reach === 'no') throw new ApiError(404, { type: 'about:blank', title: 'NOT_FOUND', status: 404, code: 'NOT_FOUND' });
+      if (world.reach === 'down') throw new Error('down');
+      if (world.reach === 'no') throw new ApiError(404, { type: 'about:blank', title: 'NOT_FOUND', status: 404, code: 'NOT_FOUND' });
       return { partyId: BOB };
     },
     sends: async () => ({ items: [] }),
@@ -450,6 +451,33 @@ describe.each(['en', 'he'] as const)('M14 pay from a per-diem (T-1933, %s)', (lo
     expect(disabled('amount-continue')).toBe(true);
     await press('amount-purse-ILS');
     expect(disabled('amount-continue')).toBe(false);
+  });
+
+  it('a check that fails is said on the account, with Try again', async () => {
+    const t = await diemMount({ reach: 'down' });
+    expect(screen.getByTestId(`amount-source-${DIEM}`).textContent).toContain(COPY[locale]['pay.perDiem.notChecked']);
+    delete t.world.reach;
+    await press('amount-source-retry');
+    expect(screen.queryByTestId('amount-source-retry')).toBeNull();
+    expect(t.model.store.get().source).toBe(DIEM);
+  });
+
+  it('Continue is off until the list is read and a source is chosen', async () => {
+    const d = diemWorld();
+    d.api.list = () => new Promise(() => undefined);
+    const pay = { listAccounts: async () => ({ items: TWO }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, canReceive: true }) } as unknown as PayApi;
+    const router = memoryRouter('/pay/amount');
+    const model = createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, perDiem: { api: d.api, sends: d.run() }, names: new Map() }, { recipient: BOB });
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>
+          <AmountView model={model} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    fireEvent.change(screen.getByTestId('amount-input'), { target: { value: '5' } });
+    expect(disabled('amount-continue')).toBe(true);
   });
 
   it.each(['none', 'off', 'fails'] as const)('with the list %s, the step has the control and no list', async (list) => {

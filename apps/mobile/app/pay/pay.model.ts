@@ -246,16 +246,25 @@ const sharedNames = new Map<string, string>();
 
 /**
  * T-1933: for each run's send service and member, the passes whose per-diem send has no answer, so that the screen that settles the
- * key can say so for them. `unsure`: a check settled one of several keys, and which one is not known.
+ * key can say so for them. `unsure`: a check settled one of several keys, and which one is not known. `amount`: of the send without
+ * an answer.
  */
-const passesOut = new WeakMap<PerDiemSends, Map<string, { flows: Set<string>; unsure: boolean }>>();
-function passesOf(sends: PerDiemSends, me: string): { flows: Set<string>; unsure: boolean } {
+type PassesOut = { flows: Set<string>; unsure: boolean; amount?: MoneyWire | undefined };
+const passesOut = new WeakMap<PerDiemSends, Map<string, PassesOut>>();
+function passesOf(sends: PerDiemSends, me: string): PassesOut {
   let members = passesOut.get(sends);
   if (!members) passesOut.set(sends, (members = new Map()));
   let out = members.get(me);
   if (!out) members.set(me, (out = { flows: new Set(), unsure: false }));
   return out;
 }
+
+/** The amount of the payment a kept outcome is about, where this run knows which it was; a sent one carries its own. */
+const amounts = new WeakMap<FinalOutcome, MoneyWire>();
+export const amountOf = (outcome: FinalOutcome): MoneyWire | undefined => amounts.get(outcome);
+
+/** A name that ends in a full stop ("Avi E."), with or without its isolate, gets no second one from the sentence around it. */
+export const oneStop = (words: string): string => words.replace(/\.(\u2069?)\./g, '.$1');
 
 /** The server did nothing: api.ts's definite refusal, where of the conflicts only `start_new_send` counts (any other may still be running). */
 function refused(e: unknown): boolean {
@@ -850,6 +859,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   };
   // A currency fixed by a code, the member's tap or an amount typed for it is kept; otherwise M14 picks a purse with money.
   let pinned = initial.currency !== undefined || initial.source !== undefined;
+  /** The member typed the figure here: by itself it fixes no source, and its currency never changes under it. */
+  let figureTyped = false;
   /** A purse send or a paid request: not made while a per-diem key of this member is open. */
   const guarded = <T>(call: () => Promise<T>): Promise<T> => (deps.perDiem ? deps.perDiem.sends.pass(call) : call());
   const blocked: Problem = { key: 'pay.perDiem.blocked' };
@@ -936,18 +947,25 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       out.unsure = true;
       return mine;
     }
-    // After a restart only the address of a per-diem sheet still says which pass it was.
-    const flows = new Set(out.flows);
-    if (openedAs === 'unanswered' && fromPerDiem(s)) flows.add(s.flow);
-    for (const f of flows) (o.kind === 'nothing_sent' && !out.unsure ? release : answered)(f);
-    if (flows.has(s.flow)) store.patch({ unanswered: false });
+    for (const f of out.flows) (o.kind === 'nothing_sent' && !out.unsure ? release : answered)(f);
+    // A pass of an earlier run: only the address of a per-diem sheet still names it, and which key was its own is not known, so it
+    // is never released.
+    const earlier = openedAs === 'unanswered' && fromPerDiem(s) && !out.flows.has(s.flow);
+    if (earlier) answered(s.flow);
+    if (earlier || out.flows.has(s.flow)) store.patch({ unanswered: false });
     out.flows.clear();
     out.unsure = false;
     return mine;
   };
 
-  /** `flow`: the pass a press of send marked; the other presses have none. */
-  const heard = (o: SendOutcome, how: Press, sends: PerDiemSends, flow?: string) => {
+  /** `flow` and `amount`: the pass a press of send marked, and what it sends; the other presses have neither. */
+  const heard = (o: SendOutcome, how: Press, sends: PerDiemSends, flow?: string, amount?: MoneyWire) => {
+    if (o.kind === 'sent' || o.kind === 'nothing_sent' || o.kind === 'one_settled' || o.kind === 'look') {
+      // Noted before anything is redrawn. A check that leaves a key open does not say which payment it settled.
+      const out = passesOf(sends, deps.me);
+      const of = how === 'send' ? amount : how === 'retry' || (sends.refresh().state !== 'locked' && !out.unsure) ? out.amount : undefined;
+      if (of) amounts.set(o, of);
+    }
     /** Nothing of this press left the device. */
     const free = () => void (flow !== undefined && release(flow));
     const said = (key: CopyKey) => (free(), store.patch({ busy: false, diemSaid: { key } }));
@@ -980,7 +998,9 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       case 'refused': {
         const words = o.kind === 'refused' ? { diemSaid: diemProblem(o.problem, locale) } : {};
         if (how !== 'send' || flow === undefined) return store.patch({ busy: false, ...words });
-        passesOf(sends, deps.me).flows.add(flow);
+        const out = passesOf(sends, deps.me);
+        out.flows.add(flow);
+        out.amount = amount;
         return store.patch({ busy: false, diemOver: true, diemOut: true, ...words });
       }
       case 'confirm':
@@ -1005,12 +1025,12 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     }
   };
 
-  const diemPress = async (how: Press, call: (sends: PerDiemSends) => Promise<SendOutcome>, flow?: string): Promise<void> => {
+  const diemPress = async (how: Press, call: (sends: PerDiemSends) => Promise<SendOutcome>, flow?: string, amount?: MoneyWire): Promise<void> => {
     if (!deps.perDiem) return;
     const { sends } = deps.perDiem;
     store.patch({ busy: true, error: undefined, notice: undefined, diemSaid: undefined, diemOthers: undefined });
     try {
-      heard(await call(sends), how, sends, flow);
+      heard(await call(sends), how, sends, flow, amount);
     } catch (e) {
       fail(e);
     }
@@ -1023,7 +1043,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         const o = await sends.send({ enrolmentId, body }, confirmed);
         if (o.kind === 'sent') sentFrom.set(o.send.id, enrolmentId);
         return o;
-      }, flow);
+      }, flow, body.amount as MoneyWire);
     };
     return goOn(seen);
   };
@@ -1090,10 +1110,12 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       );
       const s = store.get();
       if (!current() || s.source !== undefined) return;
-      // A currency a code, a tap or a typed amount has fixed is kept.
-      if (pinned || s.amountText.trim()) return store.patch({ source: 'purse' });
+      const figure = s.amountText.trim() !== '';
+      // A currency a code or a tap has fixed is kept, and so is that of an amount the address came with.
+      if (pinned || (figure && !figureTyped)) return store.patch({ source: 'purse' });
       const first = s.perDiems?.find((r) => r.reach === 'yes');
-      if (first) model.setSource(first.enrolmentId);
+      // A figure typed under another currency's sign waits for the member's tap.
+      if (first && (!figure || s.currency === 'USD')) model.setSource(first.enrolmentId);
     },
     setSource(enrolmentId) {
       const s = store.get();
@@ -1116,7 +1138,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     async diemDismiss(id) {
       const taken = (await deps.perDiem?.sends.acknowledge(id)) ?? false;
-      if (taken) store.patch({ diemSaid: undefined });
+      store.patch({ diemSaid: taken ? undefined : { key: 'pay.perDiem.dismissBusy' } });
       return taken;
     },
     async diemCancel(sendId) {
@@ -1126,7 +1148,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       let enrolmentId: string | undefined;
       try {
         enrolmentId = await enrolmentOf(sendId);
-        if (!enrolmentId) return store.patch({ busy: false, diemSaid: { key: 'common.error.generic' } });
+        if (!enrolmentId) return store.patch({ busy: false, diemSaid: { key: 'pay.perDiem.cancelFailed' } });
         const key = cancelKeys.get(sendId) ?? deps.newKey();
         cancelKeys.set(sendId, key);
         sendNow(await api.cancelSend(enrolmentId, sendId, key));
@@ -1135,7 +1157,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         const asked = ++sendRead;
         const now = errorIs(e, { status: 409 }) && enrolmentId ? await api.getSend(enrolmentId, sendId).catch(() => undefined) : undefined;
         if (now) return sendNow(now, asked);
-        store.patch({ busy: false, diemSaid: e instanceof ApiError ? diemProblem(e.problem, locale) : { key: 'common.error.generic' } });
+        store.patch({ busy: false, diemSaid: { key: 'pay.perDiem.cancelFailed' } });
       }
     },
     async diemAsk(sendId) {
@@ -1164,7 +1186,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (mine !== accountsRead || !stillMe()) return;
         const s = store.get();
         const typed = parseAmount(s.amountText, s.currency);
-        const currency = pinned ? s.currency : defaultPurse(accounts.items, s.currency, 'amount' in typed ? typed.amount.minor : 1n);
+        const currency = pinned || (figureTyped && s.amountText.trim()) ? s.currency : defaultPurse(accounts.items, s.currency, 'amount' in typed ? typed.amount.minor : 1n);
         // A preview asked for the other purse is asked again for this one.
         const again = currency !== s.currency && previewAsked && s.result === undefined;
         store.patch({ mode: 'ready', accounts: [...accounts.items], ...(mineRequests === requestsRead ? { requests: [...requests.items] } : {}), currency, ...(again && previewError !== undefined && s.error === previewError ? { error: undefined } : {}) });
@@ -1190,6 +1212,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     setAmount(v) {
       amountFromCode = false;
+      figureTyped = true;
       renew();
       store.patch({ amountText: v, sent: false, heldBack: false, unanswered: false, unchecked: false, error: undefined });
     },
@@ -1404,7 +1427,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     goConfirm() {
       clear();
       const s = store.get();
-      if (s.perDiems?.length && s.source === undefined) return store.patch({ error: { key: 'pay.perDiem.choose' } });
+      if (s.source === undefined && (s.perDiems?.length || s.perDiemList === 'loading')) return store.patch({ error: { key: 'pay.perDiem.choose' } });
       if (recipientOk() && amountOrProblem()) deps.router.push(href('/pay/confirm', flowParams()));
     },
     openConfirm() {
