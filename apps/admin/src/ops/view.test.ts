@@ -246,7 +246,7 @@ describe('T-0931 ops queue model', () => {
     expect(fee).toContain('the money is still owed: keep this case open and assigned');
     expect(fee).toContain('agree with the member how it is paid');
     expect(fee).toContain('Do not bill it again from the console, which bills every active member');
-    expect(fee).toContain("A later payment on the fee's own page counts for the fee and opens no case");
+    expect(fee).toContain("A later payment on the fee's own page counts for the fee and opens no fee case");
     expect(fee).toContain('paid_after_return: the provider lists a returned or refunded payment as paid again');
     expect(fee).not.toMatch(/still reads paid|bill the member again/);
     expect(fee).toContain('Compare the fee with the payment and the payment pages at the provider');
