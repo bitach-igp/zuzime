@@ -21,6 +21,7 @@ import type { KycService } from '../kyc/service.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import type { FeatureFlags } from './capabilities.ts';
 import { FUNDER_LINK_FLAG, type FundingLinks } from './funding-links.ts';
+import { contactLanguage } from '../notify/language.ts';
 
 export const LINK_INVITE_TTL_MS = 7 * 86_400_000;
 /** Beside `JOIN_BASE_URL`: the member app reads the token from the query. */
@@ -291,7 +292,7 @@ export class FundingLinkInvites {
   private async send(row: Row, sender: string, token: string): Promise<void> {
     const funder = await this.d.displayNames.get(sender);
     await this.d.notify.send(
-      { channel: row.contact_kind === 'phone' ? 'sms' : 'email', to: row.contact, template: 'funder.link_invite', locale: 'en', data: { funderName: funder.displayName ?? 'Someone', inviteUrl: `${LINK_BASE_URL}${token}` }, category: 'service' },
+      { channel: row.contact_kind === 'phone' ? 'sms' : 'email', to: row.contact, template: 'funder.link_invite', locale: contactLanguage(row.contact), data: { funderName: funder.displayName ?? 'Someone', inviteUrl: `${LINK_BASE_URL}${token}` }, category: 'service' },
       `funding-link-invite:${row.id}:1`,
     );
   }
