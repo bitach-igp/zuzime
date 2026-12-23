@@ -51,7 +51,7 @@ async function waitFor(url, timeoutMs, label, alive) {
 }
 
 /** Starts the four servers, waits for each, and returns `stop()`. Ports 3000, 3100, 3200, 4010, 4099 and 8081 must be free. */
-export async function startStack({ logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz-screenshots-')) } = {}) {
+export async function startStack({ logDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zuz-screenshots-')), onStop } = {}) {
   const staff = staffKeys();
   const children = [];
   const start = (name, command, args, cwd, env) => {
@@ -78,6 +78,8 @@ export async function startStack({ logDir = fs.mkdtempSync(path.join(os.tmpdir()
   };
   // One stop however many callers (a child's error, the failed start, the caller): they share the same run.
   const stop = () => (stopping ??= stopAll());
+  // For a caller that may be told to stop before every server has answered (look.mjs, T-1940).
+  onStop?.({ stop, logDir });
   try {
     const demo = path.join(ROOT, 'apps/demo');
     const api = start('stack', process.execPath, ['--experimental-strip-types', '--disable-warning=ExperimentalWarning', 'src/record/stack.ts'], demo, {

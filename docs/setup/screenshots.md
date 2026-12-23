@@ -101,3 +101,47 @@ STORE_PHONE=<phone> STORE_OTP_CODE=<code> node tools/screenshots/store.mjs --bas
 
 The Hebrew device-matrix pass on real devices (T-0013, T-0058), changing any UI, and screens that need a vendor
 sandbox.
+
+## Checking a screen against the design
+
+`look.mjs` (T-1940) takes any screen of the member app in any mix of mode, language, width and text size, to hold
+beside the design: `tools/screenshots/design/approved.png` (Home light, Settings, Send and Home dark, with invented
+people and amounts). Run `pnpm --filter @zuz/tokens build` once first; without it a console answers 500 and the stack
+does not start.
+
+```
+node tools/screenshots/look.mjs --screens home --out /tmp/look
+node tools/screenshots/look.mjs --screens home,settings --modes light,dark --locales en,he --widths 390,320 --text 1,2 --out <dir>
+```
+
+| Option | Default | |
+|---|---|---|
+| `--out <dir>` | required | outside every checkout of the repository: these pictures are not committed and are not in the manifest |
+| `--screens` | every screen | keys from `look-screens.json` |
+| `--modes`, `--locales` | `light,dark`, `en,he` | |
+| `--widths`, `--text` | `390,320`, `1,2` | a picture is 844 high at 2x; `--full` makes it as high as the screen scrolls |
+| `--attach` | off | use the stack that `node tools/screenshots/stack.mjs` left up, so that several runs share one start. Only your own checkout's: it serves that checkout's code |
+
+A file is `<screen>-<locale>-<mode>-<width>-<text>.png`. `NODE_PATH` is not needed: Playwright is `apps/demo`'s.
+
+Without `--attach` the run stops when one of the stack's ports is already answering: it would picture that stack's code.
+Two `look.mjs` runs started together are told apart by a lock on the port below the ready port (4098). `stack.mjs` and
+`record.mjs` take no lock and do not look at the ports, so do not start one of them while a run is starting.
+
+Ctrl-C, SIGTERM or a closed terminal stops the stack at any moment of the run, also while it is starting.
+
+The run exits 1, after taking the rest, when a screen scrolls sideways (the picture is still written), shows something like
+a token or a card number, does not show its test id, sends the member on to another screen, or shows an error or off
+state (a test id ending `-error`, `-unavailable`, `-gone`, `-not-found` or `-problem`, or `screen-*-off`) that its entry
+does not ask for. A screen with no picture leaves none: one of the same name from an earlier run is removed. An error
+banner with no test id is not seen, so look at the pictures.
+
+`look-screens.json` lists each screen: `key`, `persona`, `route`, `wait` (the test id to wait for; a `*` at the end
+matches the start), and where needed `steps` (`{"fill": id, "value": text}` or `{"click": id}`), `opens` (the route a
+step leads to), `shows` (error or off test ids the seeded data gives this screen), `"signedIn": false`, `"skip"` (why the
+seeded data cannot show it) and `"from": "T-NNNN"` (skipped while the app has no file for the route; from then on it fails
+like any other).
+
+Large text is an imitation: react-native-web has a fixed font scale, so the tool doubles the computed size and line
+height of the text once. It shows how a layout wraps; a phone's own setting is checked on a phone (T-1956). The same
+holds for Hebrew fonts: the pictures use the machine's.
