@@ -275,12 +275,12 @@ export function createCardModel(deps: CardDeps): CardModel {
 
   /** The order landed: the card is on its way and the address is no longer needed. */
   const ordered = () => store.patch({ busy: false, error: undefined, notice: 'card.physical.ordered', address: EMPTY_ADDRESS, orderKey: undefined });
-  /** Reads the cards again in place; undefined when the read failed, which changes nothing. */
-  const reread = async (asked: number) => {
+  /** Reads the cards again in place, with `keep` still the card shown if it is there; undefined when the read failed, which changes nothing. */
+  const reread = async (asked: number, keep?: string) => {
     try {
       const { items } = await deps.cards.listCards();
       if (asked !== screen) return undefined;
-      store.patch({ cards: [...items], mode: items.some((c) => c.status !== 'closed') ? 'ready' : 'none', selectedId: primaryCard(items)?.id });
+      store.patch({ cards: [...items], mode: items.some((c) => c.status !== 'closed') ? 'ready' : 'none', selectedId: (items.find((c) => c.id === keep) ?? primaryCard(items))?.id });
       if (holdsPhysical(items)) clearKey();
       return items;
     } catch {
@@ -292,9 +292,9 @@ export function createCardModel(deps: CardDeps): CardModel {
     const items = await reread(asked);
     return items && holdsPhysical(items);
   };
-  /** Reads the cards again and shows the virtual card that is there; `none` is said when there is none. */
+  /** Reads the cards again and shows the virtual card that is there. When there is none, `none` is said and the card shown stays: the lost screen must not turn to another one. */
   const showVirtual = async (asked: number, none: CopyKey) => {
-    const items = await reread(asked);
+    const items = await reread(asked, selected()?.id);
     if (asked !== screen) return;
     const card = items && liveVirtual(items);
     if (card) return store.patch({ busy: false, closed: undefined, selectedId: card.id, notice: 'card.new.exists' });

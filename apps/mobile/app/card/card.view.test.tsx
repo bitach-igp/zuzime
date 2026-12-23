@@ -858,6 +858,20 @@ describe('TST-CRD-001 get a new card (T-1778)', () => {
     expect(screen.queryAllByRole('button')).toEqual([screen.getByTestId('flow-done')]);
   });
 
+  it.each([
+    ['a conflict with no new card in the list', async () => Promise.reject(refusal(409, 'IDEMPOTENCY_CONFLICT')), 'card.physical.settling'],
+    ['a card closed since', async () => ({ ...fresh, status: 'closed' as const }), 'card.physical.closed'],
+  ] as [string, () => Promise<Card>, 'card.physical.settling' | 'card.physical.closed'][])('the lost screen of a closed card stays on that card after %s, and never turns to the physical one', async (_name, answer, word) => {
+    const it = server([{ ...physical, status: 'active' }, closedCard], answer);
+    mount(LostCardScreen, { card: virtual.id }, it.list, it.opts);
+    await settle();
+    await tap('card-new');
+    expect(shown()).toContain(t(word, 'en'));
+    expect(shown()).toContain(t('card.ending', 'en', { last4: virtual.last4 }));
+    expect(shown()).not.toContain(physical.last4);
+    expect(screen.getAllByRole('button').map((b) => b.getAttribute('data-testid')).sort()).toEqual(['card-new', 'flow-done']);
+  });
+
   it('a new card not confirmed keeps the closed notice, says so and leaves the button', async () => {
     const it = server([virtual], async () => Promise.reject(refusal(503, 'PROVIDER_UNAVAILABLE')));
     mount(LostCardScreen, { card: virtual.id }, it.list, it.opts);
