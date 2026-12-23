@@ -359,7 +359,7 @@ describe('card status step-up (T-1771)', () => {
     const seen: { url: string; body: unknown; headers: Headers }[] = [];
     let stepUps = 0;
     const fetch = (async (url: URL, init?: RequestInit) => {
-      seen.push({ url: new URL(url).pathname, body: JSON.parse(String(init?.body)), headers: new Headers(init?.headers) });
+      seen.push({ url: new URL(url).pathname, body: init?.body === undefined ? undefined : JSON.parse(String(init.body)), headers: new Headers(init?.headers) });
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
@@ -381,6 +381,15 @@ describe('card status step-up (T-1771)', () => {
     const { api, seen, stepUps } = wire();
     await api.cards.setStatus('c1', status, 'k-87654321', reason);
     expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key')]).toEqual(['/v1/cards/c1/status', { status, ...(reason ? { reason } : {}) }, 'k-87654321']);
+    expect(seen[0]!.headers.get('x-step-up')).toBe('STEP-UP');
+    expect(stepUps()).toBe(1);
+  });
+
+  // TST-CRD-001
+  it('a new virtual card sends the key and one step-up, and no body (T-1778)', async () => {
+    const { api, seen, stepUps } = wire();
+    await api.cards.replaceVirtual('k-24682468');
+    expect([seen[0]!.url, seen[0]!.body, seen[0]!.headers.get('idempotency-key')]).toEqual(['/v1/cards/virtual', undefined, 'k-24682468']);
     expect(seen[0]!.headers.get('x-step-up')).toBe('STEP-UP');
     expect(stepUps()).toBe(1);
   });
@@ -613,6 +622,83 @@ describe('member payout binding (T-1776)', () => {
       { ...read, path: '/v1/payouts/p1' },
       { method: 'POST', path: '/v1/payouts/p1/cancel', key: 'key-00000001', stepUp: null, body: undefined },
     ]);
+  });
+});
+
+// T-1962 (REQ-FX-001): settling the key of a conversion that got no answer, as the per-diem close is made.
+describe('the conversion close binding (T-1962)', () => {
+  const ME = 'member-a';
+  const token = (sub: string) => `h.${btoa(JSON.stringify({ sub }))}.s`;
+  const pair = (accessToken: string) => ({ accessToken, refreshToken: 'rt', accessExpiresAt: '2099-01-01T00:00:00Z' });
+  const money = { minor: '100', currency: 'USD' };
+  const CONVERSION = { conversionId: 'c1', quoteId: 'q1', from: money, total: { minor: '370', currency: 'ILS' }, status: 'settled' };
+  const json = (status: number, body: unknown) => () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  function wire(respond: () => Response | Promise<Response> = json(200, { closed: true }), signedIn: string | null = ME) {
+    const calls: { path: string; headers: Record<string, string>; body: unknown; signal: AbortSignal | null | undefined }[] = [];
+    const fetch = (async (url: URL, init: RequestInit) => {
+      calls.push({ path: url.pathname, headers: init.headers as Record<string, string>, body: init.body, signal: init.signal });
+      return respond();
+    }) as unknown as typeof globalThis.fetch;
+    const make = (getAccessToken: () => string) => createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken, newIdempotencyKey: () => 'minted-key-1' });
+    const session = memorySession('device-7');
+    if (signedIn !== null) session.signIn(pair(token(signedIn)));
+    const api = sdkApi(make(() => session.accessToken() ?? ''), session, { esim: { getUsage: unused }, clientFor: (t) => make(() => t) });
+    return { api, calls, session };
+  }
+
+  it('posts once under exactly the key given and the member\'s own token, with no body and no step-up', async () => {
+    const w = wire();
+    expect(await w.api.fx.closeKey('stored-key-1', ME)).toEqual({ closed: true });
+    expect(w.calls).toEqual([{ path: '/v1/fx/conversions/close', headers: expect.objectContaining({ 'idempotency-key': 'stored-key-1', authorization: `Bearer ${token(ME)}` }) as never, body: undefined, signal: expect.anything() as never }]);
+    expect(w.calls[0]!.headers['x-step-up']).toBeUndefined();
+  });
+
+  it('under another member, or signed out, nothing is sent', async () => {
+    for (const who of ['member-b', null]) {
+      const w = wire(json(200, { closed: true }), who);
+      await expect(w.api.fx.closeKey('stored-key-1', ME)).rejects.toThrow('Not signed in as this member');
+      expect(w.calls).toEqual([]);
+    }
+  });
+
+  it('an answer after the session changed is not trusted', async () => {
+    const w = wire(() => {
+      w.session.signIn(pair(token('member-b')));
+      return new Response('{"closed":true}', { status: 200 });
+    });
+    await expect(w.api.fx.closeKey('stored-key-1', ME)).rejects.toThrow('Not signed in as this member');
+  });
+
+  it.each([{ closed: true }, { closed: false }, { closed: false, conversion: CONVERSION }])('takes the contract\'s shape %o', async (body) => {
+    expect(await wire(json(200, body)).api.fx.closeKey('stored-key-1', ME)).toEqual(body);
+  });
+
+  it.each([
+    ['nothing', ''],
+    ['null', 'null'],
+    ['no verdict', {}],
+    ['a word for true', { closed: 'true' }],
+    ['closed with a conversion', { closed: true, conversion: CONVERSION }],
+    ['a conversion with no id', { closed: false, conversion: { ...CONVERSION, conversionId: '' } }],
+    ['a conversion with no total', { closed: false, conversion: { ...CONVERSION, total: undefined } }],
+    ['a total that is not an amount', { closed: false, conversion: { ...CONVERSION, total: { minor: 'x', currency: 'ILS' } } }],
+    ['a null conversion', { closed: false, conversion: null }],
+  ])('%s is no answer', async (_n, body) => {
+    await expect(wire(json(200, body)).api.fx.closeKey('stored-key-1', ME)).rejects.toThrow('could not be read');
+  });
+
+  it('a call over the time limit is aborted and thrown', async () => {
+    vi.useFakeTimers();
+    try {
+      const w = wire(() => new Promise<Response>(() => undefined));
+      const closing = w.api.fx.closeKey('stored-key-1', ME).then(() => 'answered', (e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS);
+      expect(await closing).toBe('The call took too long');
+      expect(w.calls[0]!.signal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

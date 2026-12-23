@@ -199,6 +199,8 @@ export interface CardsApi {
   setStatus(id: string, status: 'frozen' | 'active' | 'closed', idempotencyKey: string, reason?: 'lost' | 'stolen' | 'damaged' | 'other'): Promise<Card>;
   updateControls(id: string, patch: CardControlsPatch, idempotencyKey: string): Promise<Card>;
   orderPhysical(shipTo: ShipTo, idempotencyKey: string): Promise<Card>;
+  /** T-1777: a new virtual card in place of the one closed last. The same key answers the same card. */
+  replaceVirtual(idempotencyKey: string): Promise<Card>;
   activate(id: string, last4: string, idempotencyKey: string): Promise<Card>;
   detailsToken(id: string): Promise<{ token: string; expiresAt: string }>;
   startProvisioning(id: string, wallet: 'apple' | 'google', deviceId: string, clientData: Record<string, string>, idempotencyKey: string): Promise<ProvisioningPayload>;
@@ -255,6 +257,25 @@ export interface NotificationPreferencesApi {
 export interface WalletApi {
   listAccounts(): Promise<{ items: readonly Account[] }>;
   listTransactions(accountId: string, cursor?: string): Promise<TransactionPage>;
+}
+
+/** What `closeKey` learned: the conversion under the key, one still being processed, or none now or ever. */
+export type ClosedFxKey = { closed: true } | { closed: false; conversion?: FxConversion };
+
+/** T-1962 (REQ-FX-001): settling the key of a conversion that got no answer. */
+export interface FxCloseApi {
+  /**
+   * One POST under exactly this key, no body, no step-up, with a token of `partyId` and no other. It resolves only with a well-formed
+   * answer while that member stayed signed in; anything else throws, and the key stays open.
+   */
+  closeKey(key: string, partyId: string): Promise<ClosedFxKey>;
+}
+
+/** A conversion with what a screen says of it: an id, a status and both amounts. */
+export function isConversion(v: unknown): v is FxConversion {
+  const c = v as { conversionId?: unknown; status?: unknown; from?: { minor?: unknown; currency?: unknown }; total?: { minor?: unknown; currency?: unknown } } | null | undefined;
+  const amount = (m: { minor?: unknown; currency?: unknown } | undefined) => typeof m?.minor === 'string' && /^\d+$/.test(m.minor) && typeof m.currency === 'string';
+  return typeof c?.conversionId === 'string' && c.conversionId !== '' && typeof c.status === 'string' && c.status !== '' && amount(c.from) && amount(c.total);
 }
 
 /** M11 convert (T-0509): a 30 s quote and the conversion at it. */
@@ -558,6 +579,21 @@ function closeSendKey(session: Session, extras: PinnedExtras, key: string, party
   });
 }
 
+/** As `closeSendKey`, for a conversion's key: the member's token is pinned for the same reason. */
+function closeFxKey(session: Session, extras: PinnedExtras, key: string, partyId: string): Promise<ClosedFxKey> {
+  return within(async (signal) => {
+    await extras.renew?.();
+    if (signal.aborted) throw new Error(NOT_THE_MEMBER);
+    const client = extras.clientFor(tokenOf(session, partyId));
+    const answer: unknown = await unchanged(session, () => client.post('/fx/conversions/close', { idempotencyKey: key, signal }));
+    const a = answer as { closed?: unknown; conversion?: unknown } | null | undefined;
+    if (a?.closed === true && a.conversion === undefined) return { closed: true };
+    if (a?.closed === false && a.conversion === undefined) return { closed: false };
+    if (a?.closed === false && isConversion(a.conversion)) return { closed: false, conversion: a.conversion };
+    throw new Error('The answer could not be read');
+  });
+}
+
 /** The time limit starts when the request leaves: the passkey sheet is the member's own time. */
 async function startSend(session: Session, extras: PinnedExtras, enrolmentId: string, input: Schemas['TransferRequest'], key: string, partyId: string): Promise<PerDiemSend> {
   let client: Client;
@@ -618,7 +654,7 @@ export interface Api {
   displayName: DisplayNameApi;
   status: StatusApi;
   wallet: WalletApi;
-  fx: FxApi;
+  fx: FxApi & FxCloseApi;
   fund: FundApi;
   payouts: PayoutsApi;
   reload: AutoReloadApi;
@@ -707,6 +743,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey, ...(status === 'frozen' ? {} : { stepUp: true as const }) }),
       updateControls: (id, patch, idempotencyKey) => client.patch('/cards/{id}/controls', { path: { id }, body: patch, idempotencyKey }),
       orderPhysical: (shipTo, idempotencyKey) => client.post('/cards/physical', { body: { shipTo }, idempotencyKey }),
+      replaceVirtual: (idempotencyKey) => client.post('/cards/virtual', { idempotencyKey, stepUp: true as const }),
       activate: (id, last4, idempotencyKey) => client.post('/cards/{id}/activate', { path: { id }, body: { last4 }, idempotencyKey }),
       detailsToken: (id) => client.post('/cards/{id}/details-token', { path: { id } }),
       startProvisioning: (id, wallet, deviceId, clientData, idempotencyKey) => client.post('/cards/{id}/provisioning/{wallet}', { path: { id, wallet }, body: { deviceId, clientData }, idempotencyKey }),
@@ -751,6 +788,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     fx: {
       quote: (input, idempotencyKey) => client.post('/fx/quotes', { body: input, idempotencyKey }),
       convert: (quoteId, idempotencyKey) => client.post('/fx/conversions', { body: { quoteId }, idempotencyKey }),
+      closeKey: (key, partyId) => closeFxKey(session, extras, key, partyId),
     },
     payouts: {
       create: (input, idempotencyKey) => client.post('/payouts', { body: input, idempotencyKey, stepUp: true as const }),

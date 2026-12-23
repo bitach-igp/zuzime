@@ -8,8 +8,9 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import type { NotificationPreferences, NotificationPreferencesPatch } from '../../src/api.ts';
 import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
-import { createHomeModel } from '../(tabs)/home.model.ts';
-import { HomeView } from '../(tabs)/home.tsx';
+import { createSharedAppearance, SharedAppearanceProvider } from './appearance.model.ts';
+import { SettingsView } from './index.tsx';
+import { createSettingsModel } from './settings.model.ts';
 import { createNotificationsModel } from './notifications.model.ts';
 import { NotificationsView } from './notifications.tsx';
 
@@ -242,20 +243,17 @@ describe("NotificationsView, the phone's time zone (T-1844)", () => {
   });
 });
 
-describe('the Settings row on Home (T-1844)', () => {
+describe('the row on the Settings page (T-1844, T-1946)', () => {
   it('is there and opens the screen', async () => {
-    const router = memoryRouter('/(tabs)/home');
-    const model = createHomeModel({
-      wallet: { listAccounts: async () => ({ items: [] }), listTransactions: async () => ({ items: [] }) } as never,
-      kyc: { status: async () => ({ status: 'approved', approvedTier: 'T2' }) } as never,
-      cards: { listCards: async () => ({ items: [] }) } as never,
-      router,
-      now: () => new Date('2026-11-10T09:00:00Z'),
-    });
+    const router = memoryRouter('/settings');
+    const none = async () => Promise.reject(new Error('not read'));
+    const model = createSettingsModel({ preferences: { get: none }, displayName: { get: none }, recipientProfile: { get: none }, qualification: { mine: none }, referral: { mine: none }, signInMethods: { list: none }, capabilities: none });
     render(
-      <RouterProvider value={router}>
-        <HomeView model={model} />
-      </RouterProvider>,
+      <SharedAppearanceProvider value={createSharedAppearance()}>
+        <RouterProvider value={router}>
+          <SettingsView model={model} />
+        </RouterProvider>
+      </SharedAppearanceProvider>,
     );
     await act(async () => undefined);
     expect(screen.getByTestId('home-notifications').textContent).toContain(COPY.en['notifications.title']);
