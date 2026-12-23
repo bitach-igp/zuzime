@@ -42,7 +42,7 @@ export function Txt({ variant = 'body', tone = 'primary', tabular = false, style
     color,
     writingDirection: locale === 'he' ? 'rtl' : 'ltr',
     textAlign: 'auto',
-    ...(variant === 'micro' ? { letterSpacing: th.typography.micro.letterSpacing, textTransform: 'uppercase' } : {}),
+    ...('letterSpacing' in type ? { letterSpacing: type.letterSpacing } : {}),
     ...(tabular ? { fontVariant: ['tabular-nums'] } : {}),
   };
   return <Text allowFontScaling maxFontSizeMultiplier={MAX_FONT_SCALE} style={[base, style]} {...rest} />;
