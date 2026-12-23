@@ -45,7 +45,8 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
   let names = 0;
 
   const side = async (role: string): Promise<Side> => {
-    const s: Side = { name: roundNames('t1965', role + String(++names))[role + String(names)]!, after: async () => undefined } as Side;
+    const id = `${role}${String(++names)}`;
+    const s: Side = { app: undefined as unknown as App, name: roundNames('t1965', id)[id]!, after: async () => undefined };
     const db: Database = {
       query: (t, p) => pool.query(t, p),
       transaction: (fn) =>
