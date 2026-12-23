@@ -706,8 +706,23 @@ A member closes their account. Whatever remains is refunded to where it came fro
   refunds the same load under the key with a number, `closure:{partyId}:{loadTransferId}:2`.
 - The `refund` journal posts only when the provider confirms, from the amount set aside. When the provider refuses
   or fails the refund, the amount goes back to the wallet once and the refund is `failed`, final for that load. While
-  the answer is not known the amount stays aside, and the next Close asks again with the same key. A refund that was
-  submitted before T-2011 has no set-aside: it is paid from the `wallet`.
+  the answer is not known the amount stays aside, and the next Close or the worker asks again with the same key. A
+  refund that was submitted before T-2011 has no set-aside: it is paid from the `wallet`.
+- The worker brings a refund that stopped part way to its end (T-2014, `load-sweep`, `followRefunds` in
+  `apps/api/src/wallet/refund-follow.ts`): first 10 minutes after its last step, every 10 minutes in its first hour,
+  then hourly. It takes the steps of a Close from the one the refund stopped at (`ClosureService.follow`), under the
+  same keys, and begins no refund. A refund is asked for only at the provider that holds its load. When the last purse
+  then reads zero, the same run closes the account. It never goes on with a Close from before the member's latest
+  account recovery, which it tells by when the refund was made: one that was not sent waits during the hold and then ends `cancelled`, the amount back in
+  the wallet; one that was sent is followed to its end, and the account stays open until the member's next Close. The member's
+  read of the closure (`GET /me/closure`) keeps the same rule.
+- A refund that is still under way opens one case for finance (`recon_break`): 24 hours after it was made
+  (`refund_not_sent`) or submitted (`refund_unlinked`), or 10 days after it was made for one that the provider knows (`refund_stuck`). The worker goes
+  on asking.
+- The refund of a closed member's load (`closed-load:{loadTransferId}`) is followed too, also when the load ended before
+  the answer to its refund was known (`followClosedRefund`, `apps/api/src/wallet/load-closed.ts`). It is asked for
+  again under its key: a refund that was made settles from `suspense` to `partner_settlement`; one that is refused ends
+  `failed` with a case, and the amount stays in `suspense`.
 - The account closes when every purse reads zero, the amounts set aside included, and the audit chain records it
   (`ClosureService.settle`).
 - Money with no load behind it (received by transfer) cannot be refunded here; the closure reports
@@ -726,7 +741,8 @@ Source: `apps/api/src/wallet/closure.ts`, `setAside`, `applyRefund`, `giveBack` 
 Tests: TST-WAL-005 (`apps/api/src/wallet/closure.test.ts:60`, `:96`, `:104`, `:121`, `:140`, `:158`).
 Example: closing with $30.00 refunds it to the load's source and closes once the refund posts
 (`apps/api/src/wallet/closure.test.ts:60`). The set-aside: the block "a refund's amount is set aside first" in the same
-file, and on real Postgres `apps/api/src/wallet/closure-refund.pg.test.ts`.
+file, and on real Postgres `apps/api/src/wallet/closure-refund.pg.test.ts`. The worker's part:
+`apps/api/src/wallet/refund-follow.test.ts` and `refund-follow.pg.test.ts` beside it.
 
 Gap found: refundable loads were matched by the load's own currency, so a load that converted into the
 other purse (flow 3) left its credited balance with `NO_REFUND_SOURCE`.

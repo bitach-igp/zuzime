@@ -230,10 +230,11 @@ export const noLock: JobLock = { withLock: async (_job, fn) => ({ ran: true, val
 
 /**
  * A sweep that reports `vendorReads` (how often it asked a vendor) has it on its log line, so what a sweep costs shows in the logs (T-0681);
- * the outbox drain's `published` and `failed` (T-0687) and its webhook delivery counts (T-1826) ride the same way, and so do a `skipped` reason word
- * (T-1483) and the class of a `deliveryError`, as `error`. Only those keys are copied, never anything else a result carries.
+ * the outbox drain's `published` and `failed` (T-0687) and its webhook delivery counts (T-1826) ride the same way, as does the number of errors of the
+ * refunds the load sweep follows (`followErrors`, T-2014), and so do a `skipped` reason word (T-1483) and the class of a `deliveryError`, as `error`.
+ * Only those keys are copied, never anything else a result carries.
  */
-const COUNTS = ['vendorReads', 'published', 'failed', 'delivered', 'retried', 'exhausted', 'unrecorded', 'deferred'] as const;
+const COUNTS = ['vendorReads', 'published', 'failed', 'delivered', 'retried', 'exhausted', 'unrecorded', 'deferred', 'followErrors'] as const;
 
 function countsOf(value: unknown): Record<string, number | string> {
   const v = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
