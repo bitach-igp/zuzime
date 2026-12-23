@@ -3595,7 +3595,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Load a member's purse by card, Apple Pay, Google Pay, ACH or a payment page
-         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending.
+         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createLoad"];
         readonly delete?: never;
@@ -6649,6 +6649,11 @@ export interface components {
             readonly amount: components["schemas"]["Money"];
             /** @description Required and true when method is hosted: the payer agrees to pay on the payment page. The payer's network address is read from the connection, never from the body. */
             readonly consent?: boolean;
+            /**
+             * Format: uuid
+             * @description Only with method hosted: the caller's own enrolment the load is paid through. Needed when the caller is enrolled at more than one institution.
+             */
+            readonly enrolmentId?: string;
             /** Format: uuid */
             readonly memberPartyId: string;
             /** @enum {string} */

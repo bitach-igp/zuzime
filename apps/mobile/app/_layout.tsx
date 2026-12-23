@@ -46,6 +46,7 @@ import type { IntentSeenStore } from './intent.model.ts';
 import { withPush, type PushRegistrar } from '../src/push.ts';
 import { createSessionRefresher, sdkRefresh } from '../src/session-refresh.ts';
 import { installId, memorySession, SessionProvider, type Session } from '../src/session.ts';
+import { createSignOut, SignOutProvider } from '../src/sign-out.ts';
 import { ThemeOverrideProvider, useTheme } from '../src/theme.ts';
 import { asTheme, createSharedAppearance, overrideOf, resetSharedAppearance, SharedAppearanceProvider, type SharedAppearance } from './settings/appearance.model.ts';
 import { webDevice, type BrowserNavigator } from '../src/web-device.ts';
@@ -70,6 +71,8 @@ export interface PersonaPicker {
 export interface RootDeps {
   api: Api;
   session: Session;
+  /** The member's own sign-out (T-1743): clears the phone at once and ends the server session. */
+  signOut: () => void;
   /** The key of a per-diem send that got no answer, for each member (T-1900). Kept through sign-out. */
   openSends: OpenSends;
   /** The one service for per-diem sends and the lock while one is unanswered (T-1937). */
@@ -99,7 +102,7 @@ export interface RootDeps {
   scrubUrl?: (() => void) | undefined;
   /** The launch's restore of the stored session (T-1251): settles once the member is signed in or known to be signed out. Absent on web: nothing to restore. */
   restore?: Promise<void> | undefined;
-  /** Calls the listener when a refused refresh signs the member out (T-1251), so the layout re-reads the session. Returns its remover. */
+  /** Calls the listener when a refused refresh (T-1251) or the member (T-1743) signs out, so the layout re-reads the session. Returns its remover. */
   watchSignOut?: ((listener: () => void) => () => void) | undefined;
 }
 
@@ -243,6 +246,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
           <SharedAppearanceProvider value={shared}>
             <ConsentGateProvider value={deps.consent}>
               <SessionProvider value={deps.session}>
+               <SignOutProvider value={deps.signOut}>
                <OpenSendsProvider value={deps.openSends}>
                <PerDiemSendsProvider value={deps.perDiemSends}>
                <SeenStoreProvider value={deps.seenStore}>
@@ -282,6 +286,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
                </SeenStoreProvider>
                </PerDiemSendsProvider>
                </OpenSendsProvider>
+               </SignOutProvider>
               </SessionProvider>
             </ConsentGateProvider>
           </SharedAppearanceProvider>
@@ -547,12 +552,13 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   const session = platform.native ? withPush(stored, platform.pushRegistrar ?? { register: (t) => api.push.register(t), remove: (a) => api.push.remove(a) }, platform.native.push) : stored;
   // On a phone the stored session is restored at launch and refreshed before it expires (T-1251); on web nothing is restored (refresh on web is out of scope).
   const signOutListeners = new Set<() => void>();
+  const signedOut = () => signOutListeners.forEach((l) => l());
   const refresher = secure
     ? createSessionRefresher({
         session,
         now: platform.now ?? (() => new Date()),
         refresh: sdkRefresh({ baseUrl: config.apiUrl, fetch: platform.fetch }),
-        onSignedOut: () => signOutListeners.forEach((l) => l()),
+        onSignedOut: signedOut,
       })
     : undefined;
   const restore = refresher?.restore();
@@ -588,12 +594,24 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}), ...(platform.fetch ? { fetch: platform.fetch } : {}) });
   // A per-diem send takes its step-up before it pins the token (T-1738), and a step-up that never answers must not hold the send for ever.
   const api = sdkApi(client, session, { esim: { usage: unbound }, clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
+  const consent = createConsentGate();
+  // The listeners re-render the layout, which drops what the session held and sends the member to sign-in, as when a refresh is refused.
+  const signOut = createSignOut({
+    session,
+    client: api.session.signOut,
+    afterClear: () => {
+      consent.set({ pending: false });
+      signedOut();
+    },
+    recheck: refresher?.check,
+  });
   const opener: Opener = { openURL: (url) => Linking.openURL(url).then(() => undefined), openSettings: () => Linking.openSettings() };
   // This device only, as the install id; the browser's storage on web (T-1900).
   const openSends = createOpenSends(secure ? secureInstallIdStore(secure) : platform.storage);
   return {
     api,
     session,
+    signOut,
     openSends,
     perDiemSends: createPerDiemSends({ api: api.perDiem, openSends, session, locks: secure ? 'one_screen' : platform.locks }),
     authenticator,
@@ -605,7 +623,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     ...(platform.native?.scanSheet ? { scanSheet: platform.native.scanSheet } : {}),
     ...(platform.native?.browserSignIn ? { browserSignIn: platform.native.browserSignIn } : {}),
     seenStore: createSeenStore({ secure, storage: platform.storage }),
-    consent: createConsentGate(),
+    consent,
     appearance: createSharedAppearance(),
     ...(restore ? { restore } : {}),
     watchSignOut: (listener) => {
