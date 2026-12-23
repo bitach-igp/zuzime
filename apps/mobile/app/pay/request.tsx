@@ -37,7 +37,10 @@ export function RequestView({ model }: { model: PayModel }) {
   useEffect(() => model.attach('request'), [model]);
   const api = useApi();
   const [accounts, setAccounts] = useState<readonly Account[]>([]);
-  const [person, setPerson] = useState<{ name?: string | undefined; problem?: CopyKey | undefined }>({});
+  // What was read is kept with the id it was read for: another member never shows the last one's name, not even for a frame.
+  const to = useMemo(() => model.store.get().recipient.trim(), [model]);
+  const [read, setPerson] = useState<{ to?: string; name?: string | undefined; problem?: CopyKey | undefined }>({});
+  const person = read.to === to ? read : {};
   useEffect(() => {
     let left = false;
     setAccounts([]);
@@ -54,9 +57,9 @@ export function RequestView({ model }: { model: PayModel }) {
         .then((r) => {
           if (left) return;
           if (r.displayName) model.knowName(memberId, r.displayName);
-          setPerson({ name: r.displayName, problem: r.canReceive ? undefined : 'pay.confirm.unverified' });
+          setPerson({ to: memberId, name: r.displayName, problem: r.canReceive ? undefined : 'pay.confirm.unverified' });
         })
-        .catch((e: unknown) => !left && errorIs(e, { code: 'NOT_FOUND' }) && setPerson({ problem: 'pay.request.recipientGone' }));
+        .catch((e: unknown) => !left && errorIs(e, { code: 'NOT_FOUND' }) && setPerson({ to: memberId, problem: 'pay.request.recipientGone' }));
     }
     return () => void (left = true);
   }, [model, api, given]);

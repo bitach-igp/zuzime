@@ -1,9 +1,11 @@
 // M18 request inbox: what the member owes (pay or decline) and what they asked for, then history.
 // Names and notes are other members' text: shown as written.
 import { useEffect } from 'react';
-import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { View } from 'react-native';
+import { Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useTheme } from '../../src/theme.ts';
 import { useSession } from '../../src/session.ts';
 import { PerDiemNotice, usePayModel } from './index.tsx';
 import { askedByLine, askLine, formatMoney, inboxView, partyIdOf, type PayModel } from './pay.model.ts';
@@ -16,6 +18,7 @@ export default function InboxScreen() {
 export function InboxView({ model, me }: { model: PayModel; me: string }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const th = useTheme();
   useEffect(() => void model.load(), [model]);
   if (s.mode === 'loading') {
     return (
@@ -27,6 +30,8 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
   }
   const v = inboxView(s.requests, me);
   const date = (iso: string) => new Date(iso).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US');
+  // To a screen reader each button says who asks and how much, after the words that are seen.
+  const named = (action: string, r: (typeof v.owed)[number]) => `${action}. ${askLine(r, locale)}`;
   return (
     <Screen writing={s.busy} title={t('pay.inbox.title', locale)} testID="screen-pay-inbox">
       <PerDiemNotice model={model} />
@@ -35,8 +40,8 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="inbox-notice" /> : null}
       {s.requests.length === 0 ? <EmptyState title={t('pay.inbox.empty.title', locale)} body={t('pay.inbox.empty.body', locale)} /> : null}
       {v.owed.length ? (
-        <Card testID="inbox-owed">
-          <Txt variant="headline">{t('pay.inbox.owed', locale)}</Txt>
+        <View testID="inbox-owed" style={{ gap: th.space[3] }}>
+          <SectionTitle title={t('pay.inbox.owed', locale)} />
           {v.owed.map((r) => (
             <Card key={r.id} testID={`inbox-owed-${r.id}`}>
               <Txt variant="title2">{askLine(r, locale)}</Txt>
@@ -44,15 +49,15 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
               <Txt variant="caption" tone="secondary">
                 {t('pay.inbox.expires', locale, { date: date(r.expiresAt) })}
               </Txt>
-              <Button label={t('pay.inbox.pay', locale, { amount: formatMoney(r.amount, locale) })} onPress={() => void model.payRequest(r.id)} loading={s.busy} testID={`inbox-pay-${r.id}`} />
-              <Button label={t('pay.inbox.decline', locale)} variant="tertiary" onPress={() => void model.declineRequest(r.id)} disabled={s.busy} testID={`inbox-decline-${r.id}`} />
+              <Button label={t('pay.inbox.pay', locale, { amount: formatMoney(r.amount, locale) })} onPress={() => void model.payRequest(r.id)} accessibilityLabel={named(t('pay.inbox.pay', locale, { amount: formatMoney(r.amount, locale) }), r)} loading={s.busy} testID={`inbox-pay-${r.id}`} />
+              <Button label={t('pay.inbox.decline', locale)} variant="tertiary" accessibilityLabel={named(t('pay.inbox.decline', locale), r)} onPress={() => void model.declineRequest(r.id)} disabled={s.busy} testID={`inbox-decline-${r.id}`} />
             </Card>
           ))}
-        </Card>
+        </View>
       ) : null}
       {v.asked.length ? (
-        <Card testID="inbox-asked">
-          <Txt variant="headline">{t('pay.inbox.asked', locale)}</Txt>
+        <View testID="inbox-asked" style={{ gap: th.space[3] }}>
+          <SectionTitle title={t('pay.inbox.asked', locale)} />
           {v.asked.map((r) => (
             <Card key={r.id} testID={`inbox-asked-${r.id}`}>
               <ListRow title={formatMoney(r.amount, locale)} {...(r.note ? { subtitle: r.note } : {})} trailing={t('pay.inbox.expires', locale, { date: date(r.expiresAt) })} last />
@@ -67,7 +72,7 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
               )}
             </Card>
           ))}
-        </Card>
+        </View>
       ) : null}
       {v.history.length ? (
         <Card testID="inbox-history">
