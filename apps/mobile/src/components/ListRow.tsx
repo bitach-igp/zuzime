@@ -43,15 +43,18 @@ const drawn = (text: string): number => text.replace(/[\s\u2066-\u2069]/g, '').l
 /** A browser may break a line after a sign and before a currency; a phone has a size that fits instead. A plain object wins over the text's own class. */
 const ONE_LINE = Platform.OS === 'web' ? ({ whiteSpace: 'nowrap' } as object) : null;
 
-/** The row's words. With large text one too long for the line gets a smaller size, never below the usual size on the screen. */
-function Words({ text, room, whole = false, variant = 'body', style, ...rest }: Omit<TxtProps, 'children'> & { text: string; room: number; whole?: boolean }) {
+/**
+ * The row's words, and other large figures (T-1951). With large text one too long for the line gets a smaller size, never below the
+ * usual size on the screen.
+ */
+export function Words({ text, room, whole = false, variant = 'body', style, ...rest }: Omit<TxtProps, 'children'> & { text: string; room: number; whole?: boolean }) {
   const th = useTheme();
   const { fontScale } = useWindowDimensions();
   const ref = useWholeWords();
   const type = th.typography[variant];
   const scale = Math.min(Math.max(fontScale, 1), MAX_FONT_SCALE);
   // `whole`: the text is one word, spaces and all.
-  const longest = whole ? drawn(text) : Math.max(...text.split(/\s+/).map((word) => word.length));
+  const longest = whole ? drawn(text) : Math.max(...text.split(/\s+/).map(drawn));
   const size = scale > 1.3 ? Math.max(Math.ceil(type.fontSize / scale), Math.floor(room / (longest * LETTER * scale))) : type.fontSize;
   const smaller = size < type.fontSize ? { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale) } : null;
   return (
