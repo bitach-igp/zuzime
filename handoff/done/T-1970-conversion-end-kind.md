@@ -15,3 +15,12 @@ Steps (from repo root, PowerShell on Windows unless stated):
 11. docker rm -f t1970-pg
 Expected: Step 6: `ok` for every schema, ledger through 0064, and Atlas accepts atlas.sum (if it refuses the hash, report that and stop). Step 7: no pending migrations. Step 8: the list ends with `'fx_conversion_end'::text` and the definition says NOT VALID. Step 9: INSERT 0 1. Step 10: refused by `approval_request_kind_check`.
 Report back: the console output of steps 6 to 10, and the date.
+
+## Result
+Ran 2026-12-23 (Asia/Jerusalem ~20:10) on the desktop runner at f2f03143e, fresh postgres:16 (docker 29.10.1), container removed after.
+- Step 6: `ok` for ledger, identity, org, billing, legal, addons, notify, audit, agent; Atlas accepted atlas.sum.
+- Step 7: "No migration files to execute"; every schema `ok`.
+- Step 8: `CHECK ((kind = ANY (ARRAY['allowance_run'::text, ... 'risk_tier_change'::text, 'fx_conversion_end'::text]))) NOT VALID`
+- Step 9: `INSERT 0 1`
+- Step 10: `ERROR: new row for relation "approval_request" violates check constraint "approval_request_kind_check"` (captured on a repeat run of steps 3-6 + 10, since the first run swallowed the stderr).
+All expectations met.
