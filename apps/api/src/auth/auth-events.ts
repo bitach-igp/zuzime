@@ -6,8 +6,8 @@
 // records an ops.auth_event_attempt row with exponential backoff (1 minute doubling to 1 hour); the batch takes only due events, ordered by
 // when they are due, so events that keep failing never hold back a newer one. After AUTH_EVENT_MAX_ATTEMPTS tries, or when an undelivered
 // event leaves the 7-day window, a terminal attempt row stops it and `auth.alert_undelivered` is emitted (a ticket alarm).
-// The event body holds no IdP claim: type, party, device id and time only (and, in the key, an added passkey's credential id, or a changed
-// sign-in method's provider and the id of the change, T-1917).
+// The event body holds no IdP claim: type, party, device id and time only (and, in the key, an added passkey's credential id, a changed
+// sign-in method's provider and the id of the change, T-1917, or the id of a passkey's removal, T-2008).
 // The alert's copy and channel are a messaging card; this slice pushes the security template to the devices that have a push token.
 import { uuidv7, type Metrics } from '@zuz/domain';
 import { NotifyError, type NotifyPort } from '@zuz/ports';
@@ -19,20 +19,25 @@ import type { FederatedLinkProvider, IdentityRepository } from './repository.ts'
 /** `changeId` is the id of the flow that added the link, or of the removal; `deviceId` the device that made the change. */
 export type SignInMethodEvent = { type: 'sign_in_method_added' | 'sign_in_method_removed'; partyId: string; deviceId: string; at: string; provider: FederatedLinkProvider; changeId: string };
 
-export type AuthEvent = { type: 'new_device_sign_in'; partyId: string; deviceId: string; at: string } | { type: 'passkey_added'; partyId: string; deviceId: string; at: string; credentialId: string } | SignInMethodEvent;
+/** `changeId` is the id of the removal; `deviceId` the device that asked for it. It names neither the passkey nor the device that lost it. */
+export type PasskeyRemovedEvent = { type: 'passkey_removed'; partyId: string; deviceId: string; at: string; changeId: string };
+
+export type AuthEvent = { type: 'new_device_sign_in'; partyId: string; deviceId: string; at: string } | { type: 'passkey_added'; partyId: string; deviceId: string; at: string; credentialId: string } | PasskeyRemovedEvent | SignInMethodEvent;
 
 /** Where a sign-in puts its event. `emit` resolves only once the event is durable; a replay of the same event is a no-op. */
 export interface AuthEventSink {
   emit(event: AuthEvent): Promise<void>;
 }
 
-/** A new device alerts once per party and device; an added passkey once per credential; a changed sign-in method once per change. */
+/** A new device alerts once per party and device; an added passkey once per credential; a removed passkey and a changed sign-in method once per change. */
 export function authEventKey(e: AuthEvent): string {
   switch (e.type) {
     case 'new_device_sign_in':
       return `${e.type}:${e.partyId}:${e.deviceId}`;
     case 'passkey_added':
       return `${e.type}:${e.partyId}:${e.credentialId}`;
+    case 'passkey_removed':
+      return `${e.type}:${e.partyId}:${e.changeId}`;
     default:
       return `${e.type}:${e.partyId}:${e.provider}:${e.changeId}`;
   }
@@ -41,9 +46,12 @@ export function authEventKey(e: AuthEvent): string {
 export const AUTH_EVENT_TEMPLATES: Readonly<Record<AuthEvent['type'], string>> = {
   new_device_sign_in: 'security.new_device_sign_in',
   passkey_added: 'security.passkey_added',
+  passkey_removed: 'security.passkey_removed',
   sign_in_method_added: 'security.sign_in_method_added',
   sign_in_method_removed: 'security.sign_in_method_removed',
 };
+/** The kinds this release delivers; the events of any other are left for a worker that knows them (T-2008). */
+const KNOWN_KINDS = Object.keys(AUTH_EVENT_TEMPLATES);
 /** The consumer's cycle; a security alert goes out within a minute. */
 export const AUTH_EVENT_CYCLE_MS = 30_000;
 /** An event older than this is not sent any more: a week-old "new device" alert tells the member nothing they can still act on. */
@@ -69,6 +77,7 @@ const toEvent = (r: EventRow): AuthEvent => {
   if (r.type === 'new_device_sign_in') return { type: r.type, ...base };
   const rest = r.key.split(':').slice(2);
   if (r.type === 'passkey_added') return { type: r.type, ...base, credentialId: rest.join(':') };
+  if (r.type === 'passkey_removed') return { type: r.type, ...base, changeId: rest.join(':') };
   return { type: r.type, ...base, provider: rest[0] as FederatedLinkProvider, changeId: rest.slice(1).join(':') };
 };
 
@@ -118,6 +127,8 @@ export interface AuthEventDeliveryResult {
   /** Events stopped for good in this run: the last try failed, or the event left the window undelivered. */
   gaveUp: number;
   expired: number;
+  /** Events in the window of a kind this release does not know: neither sent nor marked, and still due. */
+  unknown: number;
   /** Error class names only, never a message (it may carry a recipient). */
   errorClasses: string[];
 }
@@ -145,23 +156,30 @@ export class AuthEventDelivery {
   /**
    * Stops the events that left the window undelivered, then delivers up to `limit` due events, the longest-due first (at least once; the
    * notify key makes a resend to a device a no-op). An event is due when it has no attempt yet (due at occurred_at) or its last attempt's
-   * next_at has passed; a terminal attempt (next_at null) is never due.
+   * next_at has passed; a terminal attempt (next_at null) is never due. An event of a kind this release does not know is counted and left as it
+   * is, outside the limit, so a newer worker delivers it.
    */
   async run(limit = 100): Promise<AuthEventDeliveryResult> {
     const now = this.d.clock.now();
     const windowStart = new Date(now.getTime() - AUTH_EVENT_WINDOW_MS);
-    const out: AuthEventDeliveryResult = { delivered: 0, failed: 0, gaveUp: 0, expired: 0, errorClasses: [] };
+    const out: AuthEventDeliveryResult = { delivered: 0, failed: 0, gaveUp: 0, expired: 0, unknown: 0, errorClasses: [] };
     out.expired = await this.expire(windowStart, now);
+    const unknown = await this.d.db.query<{ n: number }>(
+      `select count(*)::int as n from ops.auth_event e where e.occurred_at > $1 and e.type <> all($2::text[])
+         and not exists (select 1 from ops.auth_event_delivery d where d.event_id = e.id)`,
+      [windowStart.toISOString(), KNOWN_KINDS],
+    );
+    out.unknown = unknown.rows[0]!.n;
     const rows = await this.d.db.query<EventRow & { attempts: number }>(
       `select e.id, e.key, e.type, e.party_id, e.device_id, e.occurred_at, coalesce(a.attempt, 0) as attempts
        from ops.auth_event e
        left join lateral (select t.attempt, t.next_at from ops.auth_event_attempt t where t.event_id = e.id order by t.attempt desc limit 1) a on true
-       where e.occurred_at > $1
+       where e.occurred_at > $1 and e.type = any($4::text[])
          and not exists (select 1 from ops.auth_event_delivery d where d.event_id = e.id)
          and (a.attempt is null or a.next_at is not null)
          and coalesce(a.next_at, e.occurred_at) <= $2
        order by coalesce(a.next_at, e.occurred_at), e.id limit $3`,
-      [windowStart.toISOString(), now.toISOString(), limit],
+      [windowStart.toISOString(), now.toISOString(), limit, KNOWN_KINDS],
     );
     for (const row of rows.rows) {
       try {
@@ -209,7 +227,7 @@ export class AuthEventDelivery {
 
   /**
    * Sends the alert to every other device of the member with a push token; the device that signed in is never told about itself. A changed
-   * sign-in method (T-1917) goes to every device with a push token, and its key also names the token (a hash).
+   * sign-in method (T-1917) and a removed passkey (T-2008) go to every device with a push token, and their key also names the token (a hash).
    * Returns the number of devices the provider accepted.
    * - A thrown error (the provider unreachable) fails the whole event, which is retried with backoff.
    * - A `failed` result with RATE_LIMITED or PROVIDER_UNAVAILABLE is transient: the other devices are still tried, then the event fails
@@ -223,13 +241,14 @@ export class AuthEventDelivery {
   private async deliver(eventId: string, e: AuthEvent, priorAttempts: number): Promise<number> {
     const port = this.d.notify();
     const method = e.type === 'sign_in_method_added' || e.type === 'sign_in_method_removed';
-    const targets = (await this.d.identity.listDevices(e.partyId)).filter((d) => (method || d.deviceId !== e.deviceId) && d.pushToken);
+    const everyDevice = method || e.type === 'passkey_removed';
+    const targets = (await this.d.identity.listDevices(e.partyId)).filter((d) => (everyDevice || d.deviceId !== e.deviceId) && d.pushToken);
     const locale = targets.length ? await memberLanguageWithin(this.d.db, e.partyId) : 'en';
     let sent = 0;
     let transient = false;
     for (const t of targets) {
       // The adapter answers a repeated key from its store, and that answer belongs to one token.
-      const base = `auth-event:${eventId}:${sha256Url(t.deviceId).slice(0, 22)}${method ? `:${sha256Url(t.pushToken!).slice(0, 16)}` : ''}`;
+      const base = `auth-event:${eventId}:${sha256Url(t.deviceId).slice(0, 22)}${everyDevice ? `:${sha256Url(t.pushToken!).slice(0, 16)}` : ''}`;
       const message = { channel: 'push' as const, to: t.pushToken!, template: AUTH_EVENT_TEMPLATES[e.type], locale, data: method ? { provider: e.provider, at: e.at } : { at: e.at }, category: 'security' as const };
       try {
         let outcome: 'sent' | 'final' | 'transient' = 'transient';

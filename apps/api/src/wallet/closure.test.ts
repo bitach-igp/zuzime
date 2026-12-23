@@ -1563,7 +1563,7 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers closing an account (T-1
     refund.mockRestore();
   });
 
-  it('a closure started before the hold finishes through GET /me/closure', async () => {
+  it('a closure started before the hold: its refund settles through GET /me/closure, and closing waits for the Close after the hold (T-2014)', async () => {
     const signedUp = await register('+12125550602');
     await load(signedUp, 4_500n, 'pm_slowrefund');
     expect((await close(signedUp, 'held-closure-2')).body).toMatchObject({ state: 'refunding' });
@@ -1571,6 +1571,8 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers closing an account (T-1
     expect(await close(m, 'held-closure-2')).toMatchObject(refusal);
     const refundId = (await db.query<{ external_id: string }>(`select x.external_id from ops.external_ref x join ops.transfer t on t.id = x.entity_id where x.entity_type = 'refund' and t.from_party_id = $1`, [m.partyId])).rows[0]!.external_id;
     host.simulators.funding.settleRefund(refundId);
-    expect(await status(m)).toMatchObject({ status: 200, body: { state: 'closed' } });
+    expect(await status(m)).toMatchObject({ status: 200, body: { state: 'open', refunds: [{ state: 'settled' }] } });
+    expect((await app.services.identity.findUser(m.partyId))!.status).toBe('active');
+    expect(await close(m, 'held-closure-3', until)).toMatchObject({ status: 200, body: { state: 'closed' } });
   });
 });
