@@ -1,7 +1,8 @@
 // List row (T-1942): an optional icon tile, title and subtitle, then a value, an amount or a mark, and a chevron or a
 // check at the end. At least 56 high, 62 with a subtitle, with no line between rows. The chevron is an icon that points
 // onward in reading order. With large text or on a narrow phone the value and the amount move under the title instead
-// of squeezing it. A long word of a title or subtitle gets smaller and is never broken inside itself (T-1946).
+// of squeezing it. A long word of a title or subtitle gets smaller and is never broken inside itself (T-1946), and so does
+// an amount under the title. An amount is one line, and a long one is under the title at any size: a number never breaks (T-1947).
 import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { useLocale } from '../i18n.ts';
 import { useTheme } from '../theme.ts';
@@ -35,18 +36,26 @@ export interface ListRowProps {
 /** A glyph of the longest word, as a share of the font size: a little over the usual lowercase and Hebrew letter. */
 const LETTER = 0.58;
 
+/** An amount of more characters than this ("−₪99,999.99" fits) takes the line under the title. */
+const LONG_AMOUNT = 11;
+/** The figures and signs of an amount: not its direction isolates or the space before a symbol. */
+const drawn = (text: string): number => text.replace(/[\s\u2066-\u2069]/g, '').length;
+/** A browser may break a line after a sign and before a currency; a phone has a size that fits instead. A plain object wins over the text's own class. */
+const ONE_LINE = Platform.OS === 'web' ? ({ whiteSpace: 'nowrap' } as object) : null;
+
 /** The row's words. With large text one too long for the line gets a smaller size, never below the usual size on the screen. */
-function Words({ text, room, variant = 'body', style, ...rest }: Omit<TxtProps, 'children'> & { text: string; room: number }) {
+function Words({ text, room, whole = false, variant = 'body', style, ...rest }: Omit<TxtProps, 'children'> & { text: string; room: number; whole?: boolean }) {
   const th = useTheme();
   const { fontScale } = useWindowDimensions();
   const ref = useWholeWords();
   const type = th.typography[variant];
   const scale = Math.min(Math.max(fontScale, 1), MAX_FONT_SCALE);
-  const longest = Math.max(...text.split(/\s+/).map((word) => word.length));
+  // `whole`: the text is one word, spaces and all.
+  const longest = whole ? drawn(text) : Math.max(...text.split(/\s+/).map((word) => word.length));
   const size = scale > 1.3 ? Math.max(Math.ceil(type.fontSize / scale), Math.floor(room / (longest * LETTER * scale))) : type.fontSize;
   const smaller = size < type.fontSize ? { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale) } : null;
   return (
-    <Txt ref={ref} variant={variant} style={[style, smaller, WHOLE_WORDS]} {...rest}>
+    <Txt ref={ref} variant={variant} style={[style, smaller, WHOLE_WORDS, whole ? ONE_LINE : null]} {...rest}>
       {text}
     </Txt>
   );
@@ -72,14 +81,17 @@ export function ListRow({ title, subtitle, trailing, value, icon, selected, amou
       {value}
     </Txt>
   ) : null;
+  // A one-character mark takes no room from the title, so it stays at the end.
+  const trailingUnder = trailing !== undefined && ((stacked && trailing.length > 1) || (amount && drawn(trailing) > LONG_AMOUNT));
+  const trailingStyle = amountTone === 'in' ? { color: th.color.money.in } : null;
   const trailingText =
-    trailing !== undefined ? (
-      <Txt variant={amount ? 'rowTitle' : 'body'} tabular style={amountTone === 'in' ? { color: th.color.money.in } : null}>
+    trailing === undefined ? null : amount && trailingUnder ? (
+      <Words text={trailing} room={room} whole variant="rowTitle" tabular style={trailingStyle} />
+    ) : (
+      <Txt variant={amount ? 'rowTitle' : 'body'} tabular style={[trailingStyle, amount ? ONE_LINE : null]}>
         {trailing}
       </Txt>
-    ) : null;
-  // A one-character mark takes no room from the title, so it stays at the end.
-  const trailingUnder = stacked && trailing !== undefined && trailing.length > 1;
+    );
   const body = (
     <View style={[styles.row, { minHeight: subtitle ? th.size.rowTwoLine : th.size.row, paddingVertical: th.space[2], gap: th.space[3] }, webDirection]}>
       {icon ? <IconTile name={icon.name} tint={icon.tint} {...(icon.small ? { small: true } : {})} /> : null}

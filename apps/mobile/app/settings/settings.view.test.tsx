@@ -15,9 +15,10 @@ vi.mock('react-native', async (original) => ({
 
 // react-native-web draws no accessibility hint, so the hints are read from what the row and the button are given.
 const hints = vi.hoisted(() => new Map<string, string | undefined>());
+const icons = vi.hoisted(() => new Map<string, unknown>());
 vi.mock('../../src/components/ListRow.tsx', async (original) => {
   const real = await original<typeof Row>();
-  return { ...real, ListRow: (p: Row.ListRowProps) => (hints.set(p.testID!, p.accessibilityHint), (<real.ListRow {...p} />)) };
+  return { ...real, ListRow: (p: Row.ListRowProps) => (hints.set(p.testID!, p.accessibilityHint), icons.set(p.testID!, p.icon), (<real.ListRow {...p} />)) };
 });
 vi.mock('../../src/components/Button.tsx', async (original) => {
   const real = await original<typeof Btn>();
@@ -30,6 +31,7 @@ import { ApiProvider, type Api } from '../../src/api.ts';
 import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { memorySession, SessionProvider, type Session } from '../../src/session.ts';
+import { SignOutProvider } from '../../src/sign-out.ts';
 import { createSharedAppearance, SharedAppearanceProvider } from './appearance.model.ts';
 import SettingsScreen from './index.tsx';
 
@@ -38,6 +40,7 @@ afterEach(() => {
   phone.width = 390;
   phone.fontScale = 1;
   hints.clear();
+  icons.clear();
 });
 
 const never = <T,>() => new Promise<T>(() => undefined);
@@ -58,8 +61,9 @@ function api(mode: 'on' | 'down' | 'waits' = 'on', name: string | null = 'Dana E
 /** A token whose subject is a member id. */
 const token = (n: number) => `h.${btoa(JSON.stringify({ sub: `00000000-0000-7000-8000-00000000000${n}` }))}.s`;
 
-async function mount(opts: { locale?: Locale; api?: Api; theme?: 'light' | 'dark' | 'system'; session?: Session } = {}) {
-  const router = memoryRouter('/settings');
+async function mount(opts: { locale?: Locale; api?: Api; theme?: 'light' | 'dark' | 'system'; session?: Session; behind?: string } = {}) {
+  const router = memoryRouter(opts.behind ?? '/settings');
+  if (opts.behind) router.push('/settings');
   const shared = createSharedAppearance();
   shared.store.patch({ theme: opts.theme ?? 'light' });
   const session = opts.session ?? memorySession('device');
@@ -68,9 +72,11 @@ async function mount(opts: { locale?: Locale; api?: Api; theme?: 'light' | 'dark
       <SessionProvider value={session}>
         <SharedAppearanceProvider value={shared}>
           <LocaleProvider value={opts.locale ?? 'en'}>
-            <RouterProvider value={router}>
-              <SettingsScreen />
-            </RouterProvider>
+            <SignOutProvider value={() => session.signOut()}>
+              <RouterProvider value={router}>
+                <SettingsScreen />
+              </RouterProvider>
+            </SignOutProvider>
           </LocaleProvider>
         </SharedAppearanceProvider>
       </SessionProvider>
@@ -163,7 +169,7 @@ describe('TST-UX-001 the Settings page (T-1945)', () => {
       const box = el.getAttribute('data-testid') === 'home-close' || el.getAttribute('data-testid') === 'home-your-name' ? el : el.firstElementChild!;
       expect(parseFloat(getComputedStyle(box).minHeight), el.getAttribute('data-testid')!).toBeGreaterThanOrEqual(mobileTheme.light.size.touch);
     }
-    expect(controls().length).toBe(13);
+    expect(controls().length).toBe(14);
   });
 
   it('a change of appearance shows without reading again, and a row opens its screen', async () => {
@@ -188,6 +194,58 @@ describe('TST-UX-001 the Settings page (T-1945)', () => {
     expect(page().textContent).not.toContain('Dana E.');
     expect(page().textContent).not.toContain(t('settings.value.USD', 'en'));
     expect(screen.queryByTestId('home-profile')).toBeNull();
+  });
+
+  describe('Sign out (T-1743, REQ-AUTH-007)', () => {
+    const signedIn = (n = 1) => {
+      const session = memorySession('device');
+      session.signIn({ accessToken: token(n), refreshToken: 'r' } as never);
+      return session;
+    };
+
+    for (const locale of ['en', 'he'] as const) {
+      it(`${locale}: the last row of App, with its icon, whether the reads answer, fail or wait`, async () => {
+        for (const mode of ['on', 'down', 'waits'] as const) {
+          await mount({ locale, api: api(mode), session: signedIn() });
+          const row = screen.getByTestId('home-sign-out');
+          expect(label('home-sign-out'), mode).toBe(t('signOut.entry', locale));
+          const card = row.parentElement!;
+          expect(Array.from(card.children, (e) => e.getAttribute('data-testid')), mode).toEqual(['home-appearance', 'home-notifications', ...(mode === 'on' ? ['home-sign-in-methods'] : []), 'home-sign-out']);
+          expect(card.parentElement!.textContent, mode).toContain(t('settings.group.app', locale));
+          expect(icons.get('home-sign-out'), mode).toEqual({ name: 'smartphone', tint: 'orange', small: true });
+          expect(controls().at(-1)?.getAttribute('data-testid'), mode).toBe('home-close');
+          cleanup();
+        }
+      });
+
+      it(`${locale}: the first tap asks in place, cancel keeps the session, confirm leaves only sign-in on the stack`, async () => {
+        const { router, session } = await mount({ locale, session: signedIn(), behind: '/(tabs)/home' });
+        await press('home-sign-out');
+        expect(screen.getByText(t('signOut.ask', locale)).getAttribute('aria-live')).toBe('polite');
+        expect(screen.queryByTestId('home-sign-out')).toBeNull();
+        expect(controls().at(-1)?.getAttribute('data-testid')).toBe('home-close');
+        await press('home-sign-out-cancel');
+        expect(screen.queryByTestId('home-sign-out-ask')).toBeNull();
+        expect(session.current()).toBeDefined();
+        expect(router.history).toEqual(['/(tabs)/home', '/settings']);
+        await press('home-sign-out');
+        await press('home-sign-out-confirm');
+        expect(session.current()).toBeUndefined();
+        expect(router.history).toEqual(['/(auth)/sign-in']);
+      });
+    }
+
+    it('another member who signs in sees no open question', async () => {
+      const session = signedIn(1);
+      const { rerender } = await mount({ session });
+      await press('home-sign-out');
+      expect(screen.getByTestId('home-sign-out-ask')).toBeTruthy();
+      session.signOut();
+      session.signIn({ accessToken: token(2), refreshToken: 'r' } as never);
+      await act(async () => rerender());
+      expect(screen.queryByTestId('home-sign-out-ask')).toBeNull();
+      expect(screen.getByTestId('home-sign-out')).toBeTruthy();
+    });
   });
 
   for (const [width, fontScale] of [[320, 1], [390, 2]] as const) {
