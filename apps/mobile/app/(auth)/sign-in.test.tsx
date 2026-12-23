@@ -69,6 +69,41 @@ describe('M03 screen', () => {
   });
 });
 
+describe('the first field of a step has focus (TST-APP-1935)', () => {
+  const create = () => createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter(), now: () => new Date(), locale: 'en' });
+
+  it('the phone number on recovery and on sign-up', async () => {
+    for (const open of ['cantUsePasskey', 'startSignUp'] as const) {
+      const model = create();
+      const view = render(<SignInView model={model} />);
+      await act(async () => model[open]());
+      expect(document.activeElement).toBe(within(view.container).getByTestId('signin-phone'));
+      view.unmount();
+    }
+  });
+
+  it('the code field when the code screen opens, after a wrong code and after a resend', async () => {
+    const model = create();
+    const view = render(<SignInView model={model} />);
+    const otp = () => within(view.container).getByTestId('otp') as HTMLInputElement;
+    await act(async () => model.startSignUp());
+    await act(async () => model.setPhone('+972501234567'));
+    await act(async () => model.sendCode());
+    expect(document.activeElement).toBe(otp());
+
+    await act(async () => model.setCode('111111'));
+    await act(async () => otp().blur());
+    await act(async () => model.submitCode());
+    expect(otp().value).toBe('');
+    expect(document.activeElement).toBe(otp());
+
+    await act(async () => otp().blur());
+    await act(async () => model.resendCode());
+    expect(document.activeElement).toBe(otp());
+    view.unmount();
+  });
+});
+
 describe('the device name on the sign-in model (T-1254)', () => {
   function mount(device: ReturnType<typeof fakeDevice>, status: { get: () => Promise<unknown> } = { get: async () => ({}) }) {
     vi.mocked(createSignInModel).mockClear();
