@@ -471,7 +471,7 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
         expect((await send(me, held, 60_000n, 'ILS', k)).transfer.state).toBe('settled');
       });
       expect(ended).toEqual(all);
-    });
+    }, 20_000); // about 60 sends, loads and card holds, then four walks: under a second alone, longer beside other suites
 
     it('the names of a page are one query whatever it holds, and none without a P2P row; the rows a funder or an assistant reads open no name', async () => {
       const [me] = await pair();
