@@ -80,14 +80,14 @@ export function RequestView({ model }: { model: PayModel }) {
       : s.notice && t(s.notice.key, locale, s.notice.vars);
   const amountError = s.error && isAmountProblem(s.error.key) ? s.error : undefined;
   const error = s.error && !amountError ? (s.error.key === 'pay.confirm.recipientGone' ? { key: 'pay.request.recipientGone' as const } : s.error) : undefined;
-  const landed = !s.sent && model.landed('request');
+  const late = s.sent ? [] : model.lateWords('request');
   const unanswered = !s.busy && !s.sent && model.unanswered('request');
   const toInbox = { label: t('pay.ask.check', locale), onPress: () => router.push('/pay/inbox') };
   return (
     <Screen fill writing={s.busy} title={t('pay.request.title', locale)} testID="screen-pay-request" footer={s.sent ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.request.action', locale)} onPress={send} loading={s.busy} disabled={!s.recipient.trim() || !s.amountText.trim()} testID="request-send" />}>
       {error ? <Banner tone="danger" body={problemWords(error, locale)} {...(error.key.startsWith('pay.ask.') ? { action: toInbox } : {})} testID="request-error" /> : null}
       {!s.error && !s.sent && person.problem ? <Banner tone="danger" body={t(person.problem, locale)} testID="request-person-problem" /> : null}
-      {landed ? <Banner tone="warning" body={t('pay.ask.landed.request', locale)} action={toInbox} testID="request-landed" /> : null}
+      {late.map((w) => <Banner key={w.id} tone="warning" body={t(w.key, locale, w.vars)} action={toInbox} testID={w.word === 'made' ? 'request-landed' : 'request-refused'} />)}
       {unanswered ? <Banner tone={s.heldBack ? 'warning' : 'info'} body={t(model.sameAsk('request') ? 'pay.ask.unanswered' : 'pay.ask.unanswered.other', locale)} action={toInbox} testID="request-unanswered" /> : null}
       {notice ? <Banner tone="success" body={notice} testID="request-notice" /> : null}
       {given ? (
