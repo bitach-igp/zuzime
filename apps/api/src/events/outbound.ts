@@ -1,7 +1,7 @@
 // Outbound webhooks (T-0803, REQ-NOT-002): institution-facing outbox messages become Standard
 // Webhooks deliveries through the EventsPort (Svix or in-house), with the port's retry ladder
 // (5 s … 24 h, 72 h) and a replay tool for ops. Payloads are thin: ids and a type.
-import { DomainError, uuidv7 } from '@zuz/domain';
+import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import { EventsError, type DeliveryAttempt, type Endpoint, type EventsErrorCode, type EventsPort, type OutboundEventType } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -45,6 +45,68 @@ export interface EndpointView {
   createdAt: string;
   rotatedAt?: string;
 }
+
+/** One attempt as staff see it: these fields, whatever more a port answers. */
+export type AttemptView = Pick<DeliveryAttempt, 'attemptId' | 'messageId' | 'endpointId' | 'attemptNumber' | 'status' | 'responseStatus' | 'at' | 'nextRetryAt'>;
+
+export interface AdminDeliveryView {
+  messageId: string;
+  institutionId: string;
+  institutionName: string;
+  eventType: string;
+  sentAt: string;
+  /** The endpoints tried, in the order of their first attempt. `active` is what `replay` asks: a live endpoint of the message's institution. */
+  endpoints: { endpointId: string; url?: string; active: boolean; attempts: AttemptView[] }[];
+}
+
+export interface AdminDeliveryFilter {
+  institutionId?: string;
+  eventType?: OutboundEventType;
+}
+
+/** Bounds the fan-out of `listAttempts` too. */
+const ADMIN_PAGE = 25;
+
+/** The page's position: the last row's time and message id, so rows of one moment never repeat or drop. */
+interface DeliveryCursor {
+  at: string;
+  id: string;
+}
+const encodeCursor = (c: DeliveryCursor): string => Buffer.from(JSON.stringify(c)).toString('base64url');
+function decodeCursor(raw: string | undefined): DeliveryCursor | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    const c = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as { at?: unknown; id?: unknown };
+    // Only what `encodeCursor` writes: a full UTC time in a year the database takes, and an id with no blank or control character.
+    if (typeof c.at === 'string' && /^[1-9]\d{3}-/.test(c.at) && new Date(c.at).toISOString() === c.at && typeof c.id === 'string' && /^[\x21-\x7e]{1,128}$/.test(c.id)) return { at: c.at, id: c.id };
+  } catch {
+    // falls through to the refusal below
+  }
+  throw new DomainError('VALIDATION_FAILED', 'cursor is not one this API gave out');
+}
+
+function deliveryFilter(q: Record<string, string | undefined>): AdminDeliveryFilter {
+  const institutionId = q['institutionId'];
+  if (institutionId !== undefined && !isUuidShape(institutionId)) throw new DomainError('VALIDATION_FAILED', 'institutionId must be an id');
+  const types = Object.values(INSTITUTION_EVENTS);
+  const eventType = types.find((t) => t === q['eventType']);
+  if (q['eventType'] !== undefined && !eventType) throw new DomainError('VALIDATION_FAILED', `eventType must be one of ${types.join(', ')}`);
+  return { ...(institutionId ? { institutionId } : {}), ...(eventType ? { eventType } : {}) };
+}
+
+/** Origin and path only: a query string or fragment may carry the receiver's own token. */
+const addressOf = (url: string): string => url.replace(/[?#].*$/s, '');
+
+const attemptView = (a: DeliveryAttempt): AttemptView => ({
+  attemptId: a.attemptId,
+  messageId: a.messageId,
+  endpointId: a.endpointId,
+  attemptNumber: a.attemptNumber,
+  status: a.status,
+  at: a.at,
+  ...(a.responseStatus === undefined ? {} : { responseStatus: a.responseStatus }),
+  ...(a.nextRetryAt === undefined ? {} : { nextRetryAt: a.nextRetryAt }),
+});
 
 /** Outbox types that institutions may subscribe to, mapped to the public event names (Tab 3 §5). */
 export const INSTITUTION_EVENTS: Readonly<Record<string, OutboundEventType>> = {
@@ -176,15 +238,55 @@ export class OutboundEventsService implements OutboxSink {
   /** Replay UI: messages for an institution with their attempts. */
   async messages(institutionId: string, limit = 50): Promise<{ messageId: string; eventType: string; sentAt: string; attempts: readonly DeliveryAttempt[] }[]> {
     const r = await this.db.query<{ message_id: string; event_type: string; sent_at: string | Date }>('select message_id, event_type, sent_at from notify.outbound_message where institution_id = $1 order by sent_at desc limit $2', [institutionId, limit]);
+    const attempts = await this.attemptsOf(r.rows.map((m) => m.message_id));
+    return r.rows.map((m, i) => ({ messageId: m.message_id, eventType: m.event_type, sentAt: new Date(m.sent_at).toISOString(), attempts: attempts[i]! }));
+  }
+
+  /** The attempts of each message, in the order asked. */
+  private async attemptsOf(messageIds: readonly string[]): Promise<(readonly DeliveryAttempt[])[]> {
     // The reads are side-effect free and start together (the events port is the in-house one today; bound the fan-out if it becomes a rate-limited vendor).
     // allSettled, not all: when several reads fail, the first in list order surfaces, as the one-by-one loop did, whatever the timing.
-    const reads = await Promise.allSettled(r.rows.map(async (m) => this.port.listAttempts(m.message_id)));
-    return r.rows.map((m, i) => {
-      const read = reads[i]!;
+    const reads = await Promise.allSettled(messageIds.map(async (id) => this.port.listAttempts(id)));
+    return reads.map((read) => {
       // A message the bound port does not know (listed while another adapter was bound) has no attempts to show.
       if (read.status === 'rejected' && !isEvents(read.reason, 'UNKNOWN_MESSAGE')) throw toDomain(read.reason);
-      return { messageId: m.message_id, eventType: m.event_type, sentAt: new Date(m.sent_at).toISOString(), attempts: read.status === 'fulfilled' ? read.value : [] };
+      return read.status === 'fulfilled' ? read.value : [];
     });
+  }
+
+  /** Ops: every institution's messages, newest first, with the attempts per endpoint. No payload and no secret is read. */
+  async adminDeliveries(filter: AdminDeliveryFilter, cursor?: string): Promise<{ items: AdminDeliveryView[]; nextCursor?: string }> {
+    const after = decodeCursor(cursor);
+    const r = await this.db.query<{ message_id: string; institution_id: string; name: string; event_type: string; sent_at: string | Date }>(
+      `select m.message_id, m.institution_id, i.name, m.event_type, m.sent_at
+         from notify.outbound_message m join org.institution i on i.id = m.institution_id
+        where ($1::uuid is null or m.institution_id = $1) and ($2::text is null or m.event_type = $2)
+          and ($3::timestamptz is null or (m.sent_at, m.message_id) < ($3::timestamptz, $4::text))
+        order by m.sent_at desc, m.message_id desc limit ${ADMIN_PAGE + 1}`,
+      [filter.institutionId ?? null, filter.eventType ?? null, after?.at ?? null, after?.id ?? null],
+    );
+    const page = r.rows.slice(0, ADMIN_PAGE);
+    const attempts = await this.attemptsOf(page.map((m) => m.message_id));
+    const tried = [...new Set(attempts.flat().map((a) => a.endpointId))];
+    const known = tried.length ? (await this.db.query<{ endpoint_id: string; institution_id: string; url: string; active: boolean }>('select endpoint_id, institution_id, url, active from notify.outbound_endpoint where endpoint_id = any($1::text[])', [tried])).rows : [];
+    const endpoints = new Map(known.map((e) => [e.endpoint_id, e]));
+    const items = page.map((m, i): AdminDeliveryView => {
+      const byEndpoint = new Map<string, AttemptView[]>();
+      for (const a of attempts[i]!) byEndpoint.set(a.endpointId, [...(byEndpoint.get(a.endpointId) ?? []), attemptView(a)]);
+      return {
+        messageId: m.message_id,
+        institutionId: m.institution_id,
+        institutionName: m.name,
+        eventType: m.event_type,
+        sentAt: new Date(m.sent_at).toISOString(),
+        endpoints: [...byEndpoint].map(([endpointId, made]) => {
+          const e = endpoints.get(endpointId);
+          return { endpointId, ...(e?.institution_id === m.institution_id ? { url: addressOf(e.url), active: e.active } : { active: false }), attempts: made };
+        }),
+      };
+    });
+    const last = r.rows.length > ADMIN_PAGE ? items.at(-1) : undefined;
+    return { items, ...(last ? { nextCursor: encodeCursor({ at: last.sentAt, id: last.messageId }) } : {}) };
   }
 
   /** Ops replay: the same Idempotency-Key replays once; without one every call is a new attempt. */
@@ -278,6 +380,11 @@ export function webhookHandlers(d: WebhookHandlerDeps): Record<string, Handler> 
     listWebhookDeliveries: route(async (req) => {
       const { institutionId } = await own(req, false);
       return ok({ items: await d.svc.messages(institutionId) });
+    }),
+    listAdminWebhookDeliveries: route(async (req) => {
+      requireStaff(req, 'admin');
+      await flagOn();
+      return ok(await d.svc.adminDeliveries(deliveryFilter(req.query), req.query['cursor']));
     }),
     replayAdminWebhookDelivery: route(async (req) => {
       const p = requireStaff(req, 'admin');

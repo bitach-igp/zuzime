@@ -1,12 +1,12 @@
 // TST-NOT-002: outbound webhooks use Standard Webhooks signing with retries (exponential backoff,
 // 72 h) and a replay UI. Given a 500 from the receiver, retries at 5 s, 5 m, 30 m, 2 h, 8 h, 24 h.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { EventsError, EventsSimulator, RETRY_SCHEDULE_MS, fixedClock, type AdvanceableClock, type DeliveryAttempt, type EventsPort } from '@zuz/ports';
 import { exportJWK, generateKeyPair } from 'jose';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
-import { generateSigningKey } from '../auth/tokens.ts';
+import { TokenService, generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { FlagService } from '../flags/service.ts';
 import { dispatch } from '../server.ts';
@@ -839,5 +839,258 @@ describe('the events port\'s errors at the service (T-1825, REQ-NOT-002)', () =>
   it('publish passes the port\'s own error to the publisher', async () => {
     const m: OutboxMessage = { id: '920001', aggregate: 'collection', aggregateId: uuidv7(), type: 'collection.paid', payload: { institutionId }, createdAt: clock.now().toISOString() };
     await expect(failing('PROVIDER_UNAVAILABLE').publish(m)).rejects.toBeInstanceOf(EventsError);
+  });
+});
+
+describe('admin deliveries (T-1828, REQ-NOT-002)', () => {
+  const NOW = new Date('2026-11-20T09:00:00Z');
+  const URL_PATH = '/admin/webhook-deliveries';
+  interface Item {
+    messageId: string;
+    institutionId: string;
+    institutionName: string;
+    eventType: string;
+    sentAt: string;
+    endpoints: { endpointId: string; url?: string; active: boolean; attempts: DeliveryAttempt[] }[];
+  }
+  interface Answer {
+    items: Item[];
+    nextCursor?: string;
+  }
+  let adb: TestDatabase;
+  let host: SimulatorHost;
+  let on: App;
+  let off: App;
+  let admin: string;
+  const otherRoles: Record<string, string> = {};
+  let member: string;
+  let assistant: string;
+  let outbox = 1_800_000;
+  const ohr = uuidv7(NOW);
+  const sem = uuidv7(NOW);
+
+  const get = async (query = '', token: string | undefined = admin, app: App = on) =>
+    dispatch(app, { method: 'GET', url: `/v1${URL_PATH}${query}`, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: '', now: NOW });
+  const list = async (query = ''): Promise<Answer> => {
+    const r = await get(query);
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    return r.body as Answer;
+  };
+  /** Every page from the first, following the cursor; stops on a run that does not end. */
+  const pages = async (query: string): Promise<Item[][]> => {
+    const out: Item[][] = [];
+    let cursor: string | undefined;
+    do {
+      const r = await list(`${query}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      out.push(r.items);
+      cursor = r.nextCursor;
+    } while (cursor && out.length < 10);
+    return out;
+  };
+  const institution = async (name: string): Promise<string> => {
+    const id = uuidv7();
+    await adb.query(`insert into org.institution (id, name, market) values ($1, $2, 'IL')`, [id, name]);
+    return id;
+  };
+  const message = async (messageId: string, inst: string, sentAt: Date, type = 'collection.paid') =>
+    adb.query('insert into notify.outbound_message (message_id, outbox_id, institution_id, event_type, sent_at) values ($1, $2, $3, $4, $5)', [messageId, outbox++, inst, type, sentAt]);
+  /** One event written, sent and delivered; answers its message id. */
+  const send = async (inst: string, type: string, at: string, payload: Record<string, unknown> = {}): Promise<string> => {
+    const before = new Set((await adb.query<{ message_id: string }>('select message_id from notify.outbound_message')).rows.map((r) => r.message_id));
+    await on.services.outbound.publish({ id: String(outbox++), aggregate: 'collection', aggregateId: uuidv7(), type, payload: { institutionId: inst, ...payload }, createdAt: at });
+    return (await adb.query<{ message_id: string }>('select message_id from notify.outbound_message')).rows.map((r) => r.message_id).find((id) => !before.has(id))!;
+  };
+  const endpoint = async (inst: string, url: string) => on.services.outbound.createEndpoint({ institutionId: inst, url, eventTypes: ['collection.paid', 'member.onboarded'], createdBy: staff }, NOW);
+
+  beforeAll(async () => {
+    adb = await createTestDatabase();
+    host = new SimulatorHost();
+    const pair = await generateKeyPair('ES256');
+    const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
+    const base = { db: adb, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW, staffJwks: [jwk] };
+    const key = await generateSigningKey();
+    on = createApp({ ...base, registry: host.registry, signingKey: key, flags: ON });
+    off = createApp({ ...base, registry: new SimulatorHost().registry, signingKey: await generateSigningKey(), flags: new StaticFlags() });
+    const tokenFor = async (role: string) => (await staffFor(adb, `deliveries-${role}`, [role as 'admin'], { key: pair.privateKey, now: NOW })).token(NOW);
+    admin = await tokenFor('admin');
+    for (const role of ['finance', 'compliance', 'ops', 'support']) otherRoles[role] = await tokenFor(role);
+    const partyId = await signedUp(on.services.identity, uuidv7(NOW), ['member', 'org_admin']);
+    member = (await on.services.tokens.issue({ partyId, deviceId: 'web', roles: ['member', 'org_admin'] })).accessToken;
+    // Signed with the API's own key: only the audience says it was minted for the assistant's resource.
+    const forAssistants = new TokenService(on.services.identity, key, { issuer: base.issuer, audience: `${base.issuer}/mcp`, clock: { now: () => NOW } });
+    assistant = (await forAssistants.issue({ partyId, deviceId: 'agent-1', roles: ['member', 'org_admin'] })).accessToken;
+    await adb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL'), ($2, 'Seminary', 'IL')`, [ohr, sem]);
+  }, 60_000);
+  afterAll(async () => adb.close());
+
+  it('lists two institutions\' messages newest first, with the attempts per endpoint, and each filter narrows it', async () => {
+    const a = await endpoint(ohr, 'https://hooks.ohr.example/a');
+    const b = await endpoint(ohr, 'https://hooks.ohr.example/fail');
+    const c = await endpoint(sem, 'https://hooks.sem.example/c');
+    const first = await send(ohr, 'collection.paid', '2026-11-19T10:00:00.000Z');
+    const second = await send(sem, 'collection.paid', '2026-11-19T11:00:00.000Z');
+    const third = await send(ohr, 'member.onboarded', '2026-11-19T12:00:00.000Z');
+    await on.services.outbound.replay(first, a.endpointId, staff, NOW, 'replay-list-0001');
+
+    const all = await list();
+    expect(all.nextCursor).toBeUndefined();
+    expect(all.items.map((m) => [m.messageId, m.institutionId, m.institutionName, m.eventType, m.sentAt])).toEqual([
+      [third, ohr, 'Yeshivat Ohr', 'member.onboarded', '2026-11-19T12:00:00.000Z'],
+      [second, sem, 'Seminary', 'collection.paid', '2026-11-19T11:00:00.000Z'],
+      [first, ohr, 'Yeshivat Ohr', 'collection.paid', '2026-11-19T10:00:00.000Z'],
+    ]);
+    expect(all.items[1]!.endpoints).toMatchObject([{ endpointId: c.endpointId, url: 'https://hooks.sem.example/c', active: true, attempts: [{ attemptNumber: 1, status: 'succeeded' }] }]);
+    const byId = new Map(all.items[2]!.endpoints.map((e) => [e.endpointId, e]));
+    expect([...byId.keys()].sort()).toEqual([a.endpointId, b.endpointId].sort());
+    expect(byId.get(a.endpointId)!.attempts).toMatchObject([{ attemptNumber: 1, status: 'succeeded', responseStatus: 200 }, { attemptNumber: 2, status: 'succeeded' }]);
+    const failed = byId.get(b.endpointId)!.attempts;
+    expect(failed).toMatchObject([{ messageId: first, endpointId: b.endpointId, attemptNumber: 1, status: 'failed', responseStatus: 500 }]);
+    expect(Date.parse(failed[0]!.nextRetryAt!)).toBeGreaterThan(Date.parse(failed[0]!.at));
+
+    expect((await list(`?institutionId=${ohr}`)).items.map((m) => m.messageId)).toEqual([third, first]);
+    expect((await list('?eventType=collection.paid')).items.map((m) => m.messageId)).toEqual([second, first]);
+    expect((await list(`?institutionId=${ohr}&eventType=collection.paid`)).items.map((m) => m.messageId)).toEqual([first]);
+    expect((await list(`?institutionId=${uuidv7()}`)).items).toEqual([]);
+  });
+
+  it('60 messages come in pages of 25 with no gap and no repeat, also where many share one time', async () => {
+    const inst = await institution('Paged');
+    // 40 at one moment (both page ends fall inside it), 10 newer and 10 older, each a second apart.
+    const at = (i: number) => new Date(NOW.getTime() - (i < 10 ? i : i < 50 ? 10 : i) * 1000);
+    const ids = Array.from({ length: 60 }, (_, i) => `msg_page_${String((i * 37) % 60).padStart(2, '0')}`);
+    for (const [i, id] of ids.entries()) await message(id, inst, at(i));
+    const got = await pages(`?institutionId=${inst}`);
+    expect(got.map((p) => p.length)).toEqual([25, 25, 10]);
+    const flat = got.flat();
+    expect(new Set(flat.map((m) => m.messageId))).toEqual(new Set(ids));
+    expect(flat.map((m) => m.sentAt)).toEqual([...flat.map((m) => m.sentAt)].sort().reverse());
+    const tied = flat.filter((m) => m.sentAt === at(10).toISOString()).map((m) => m.messageId);
+    expect(tied).toHaveLength(40);
+    expect(tied).toEqual([...tied].sort().reverse());
+  });
+
+  it('a message written after the first page moves no later page', async () => {
+    const inst = await institution('Moving');
+    for (let i = 0; i < 26; i++) await message(`msg_move_${String(i).padStart(2, '0')}`, inst, new Date(NOW.getTime() - i * 1000));
+    const one = await list(`?institutionId=${inst}`);
+    await message('msg_move_new', inst, new Date(NOW.getTime() + 1000));
+    const two = await list(`?institutionId=${inst}&cursor=${one.nextCursor!}`);
+    expect(two.items.map((m) => m.messageId)).toEqual(['msg_move_25']);
+    expect(two.nextCursor).toBeUndefined();
+  });
+
+  it('exactly 25 messages are one page with no cursor', async () => {
+    const inst = await institution('Full page');
+    for (let i = 0; i < 25; i++) await message(`msg_full_${i}`, inst, NOW);
+    const r = await list(`?institutionId=${inst}`);
+    expect(r.items).toHaveLength(25);
+    expect(r).not.toHaveProperty('nextCursor');
+  });
+
+  it('a deleted endpoint shows as not active, and the other one stays active', async () => {
+    const inst = await institution('Deleted');
+    const gone = await endpoint(inst, 'https://gone.example/h');
+    const kept = await endpoint(inst, 'https://kept.example/h');
+    await send(inst, 'collection.paid', NOW.toISOString());
+    expect(await on.services.outbound.deleteEndpoint(inst, gone.endpointId)).toBe(true);
+    const [m] = (await list(`?institutionId=${inst}`)).items;
+    expect(new Map(m!.endpoints.map((e) => [e.url, e.active]))).toEqual(new Map([[gone.url, false], [kept.url, true]]));
+  });
+
+  it('an endpoint that is not one of the message\'s institution is not active and has no address', async () => {
+    const inst = await institution('Own endpoints');
+    const foreign = await endpoint(await institution('Elsewhere'), 'https://elsewhere.example/h');
+    await message('msg_own_1', inst, NOW);
+    const tried = (endpointId: string): DeliveryAttempt => ({ attemptId: `att_${endpointId}`, messageId: 'msg_own_1', endpointId, attemptNumber: 1, status: 'succeeded', at: NOW.toISOString() });
+    const port = { listAttempts: async () => [tried(foreign.endpointId), tried('ep_unrecorded')] } as unknown as EventsPort;
+    const r = await new OutboundEventsService(adb, port, ON).adminDeliveries({ institutionId: inst });
+    expect(r.items[0]!.endpoints).toEqual([foreign.endpointId, 'ep_unrecorded'].map((endpointId) => ({ endpointId, active: false, attempts: [tried(endpointId)] })));
+    await expect(on.services.outbound.replay('msg_own_1', foreign.endpointId, staff, NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('a payload\'s text, an endpoint\'s secrets and anything more the port says appear nowhere in the answer', async () => {
+    const inst = await institution('Markers');
+    const ep = await endpoint(inst, 'https://markers.example/h');
+    const rotated = await on.services.outbound.rotateSecret(ep.endpointId, NOW, 'rotate-marker-01');
+    const id = await send(inst, 'collection.paid', NOW.toISOString(), { feeItemId: 'marker-in-the-payload' });
+    expect(host.simulators.events.delivered.some((d) => d.body.includes('marker-in-the-payload'))).toBe(true);
+    const text = JSON.stringify((await get(`?institutionId=${inst}`)).body);
+    expect(text).toContain(id);
+    for (const hidden of ['marker-in-the-payload', 'whsec_', ep.secret.slice(6), rotated.secret.slice(6)]) expect(text).not.toContain(hidden);
+
+    const port = { listAttempts: async (messageId: string) => [{ attemptId: 'att_1', messageId, endpointId: ep.endpointId, attemptNumber: 1, status: 'failed', responseStatus: 500, at: NOW.toISOString(), responseBody: 'marker-of-the-receiver', body: 'marker-in-the-payload' }] } as unknown as EventsPort;
+    const more = await new OutboundEventsService(adb, port, ON).adminDeliveries({ institutionId: inst });
+    expect(more.items[0]!.endpoints[0]!.attempts).toEqual([{ attemptId: 'att_1', messageId: id, endpointId: ep.endpointId, attemptNumber: 1, status: 'failed', responseStatus: 500, at: NOW.toISOString() }]);
+  });
+
+  it('an endpoint\'s address is its origin and path: a query string or a fragment appears nowhere in the answer', async () => {
+    const inst = await institution('Addresses');
+    await endpoint(inst, 'https://address.example/h/1?token=marker-in-the-query&next=/x?y#marker-in-the-fragment');
+    await endpoint(inst, 'https://fragment.example/h#marker-in-the-fragment');
+    await send(inst, 'collection.paid', NOW.toISOString());
+    const { body } = await get(`?institutionId=${inst}`);
+    expect((body as Answer).items[0]!.endpoints.map((e) => e.url).sort()).toEqual(['https://address.example/h/1', 'https://fragment.example/h']);
+    expect(JSON.stringify(body)).not.toContain('marker-in-the');
+  });
+
+  it('a page reads the attempts of its own 25 messages together, and one unavailable read makes it PROVIDER_UNAVAILABLE', async () => {
+    const inst = await institution('Reads');
+    for (let i = 0; i < 30; i++) await message(`msg_read_${String(i).padStart(2, '0')}`, inst, new Date(NOW.getTime() - i * 1000));
+    const asked: string[] = [];
+    let open = (): void => undefined;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const waiting = { listAttempts: async (id: string) => (asked.push(id), await gate, []) } as unknown as EventsPort;
+    const pending = new OutboundEventsService(adb, waiting, ON).adminDeliveries({ institutionId: inst });
+    await vi.waitFor(() => expect(asked).toHaveLength(25)); // none has answered yet
+    open();
+    expect((await pending).items.map((m) => m.messageId)).toEqual(asked);
+    expect(asked).toHaveLength(25);
+
+    const one = { listAttempts: async (id: string) => { if (id === 'msg_read_07') throw new EventsError('PROVIDER_UNAVAILABLE', 'port-text-not-for-callers'); return []; } } as unknown as EventsPort;
+    const e = await new OutboundEventsService(adb, one, ON).adminDeliveries({ institutionId: inst }).then(() => undefined, (x: unknown) => x);
+    expect(e).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((e as Error).message).not.toContain('port-text-not-for-callers');
+  });
+
+  it('only the admin role reads it: another staff role and a member are 403, and no token is 401', async () => {
+    for (const [role, token] of Object.entries(otherRoles)) expect((await get('', token)).status, role).toBe(403);
+    expect((await get('', member)).status).toBe(403);
+    expect((await dispatch(on, { method: 'GET', url: `/v1${URL_PATH}`, headers: {}, rawBody: '', now: NOW })).status).toBe(401);
+  });
+
+  it('an assistant\'s token is refused', async () => {
+    expect((await get('', assistant)).status).toBe(401);
+  });
+
+  it('with the flag off an admin gets FEATURE_OFF, and another role still 403', async () => {
+    expect(await get('', admin, off)).toMatchObject({ status: 404, body: { code: 'FEATURE_OFF' } });
+    expect((await get('', otherRoles['ops'], off)).status).toBe(403);
+  });
+
+  const cursorOf = (v: unknown): string => Buffer.from(JSON.stringify(v)).toString('base64url');
+  it.each([
+    ['an institution that is not an id', 'institutionId=ohr'],
+    ['an empty institution', 'institutionId='],
+    ['an unknown event type', 'eventType=made.up'],
+    ['an inherited property name as event type', 'eventType=constructor'],
+    ['an empty cursor', 'cursor='],
+    ['a cursor that is not JSON', 'cursor=not-a-cursor'],
+    ['a cursor of null', `cursor=${cursorOf(null)}`],
+    ['a cursor without a message', `cursor=${cursorOf({ at: '2026-11-19T12:00:00.000Z' })}`],
+    ['a cursor with a loose time', `cursor=${cursorOf({ at: '2026-11', id: 'msg_1' })}`],
+    ['a cursor with a year the database does not take', `cursor=${cursorOf({ at: '+275760-09-13T00:00:00.000Z', id: 'msg_1' })}`],
+    ['a cursor with year zero', `cursor=${cursorOf({ at: '0000-01-01T00:00:00.000Z', id: 'msg_1' })}`],
+    ['a cursor with a control character', `cursor=${cursorOf({ at: '2026-11-19T12:00:00.000Z', id: 'msg_\u0000' })}`],
+  ])('%s is 422', async (_name, query) => {
+    expect(await get(`?${query}`)).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+  });
+
+  it('the read writes nothing: no audit row, no message, no delivery', async () => {
+    const counts = async () => (await adb.query('select (select count(*) from audit.entry)::int as audit, (select count(*) from notify.outbound_message)::int as messages')).rows[0];
+    const before = await counts();
+    const delivered = host.simulators.events.delivered.length;
+    await list();
+    expect(await counts()).toEqual(before);
+    expect(host.simulators.events.delivered.length).toBe(delivered);
   });
 });

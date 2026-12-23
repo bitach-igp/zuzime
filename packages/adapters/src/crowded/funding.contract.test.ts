@@ -9,7 +9,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { money, type Money } from '@zuz/domain';
-import { addBusinessDays, FundingError, FundingSimulator, isFundingCreditPort, type FundingCreditPort, type FundingPort, type Load } from '@zuz/ports';
+import { addBusinessDays, FundingError, FundingSimulator, InstitutionBankingError, isFundingCreditPort, type FundingCreditPort, type FundingPort, type Load } from '@zuz/ports';
 import { fundingContract, type UnrefundableControls } from '@zuz/ports/contracts';
 import { bookWireKey } from './book.ts';
 import { CrowdedClient } from './client.ts';
@@ -872,6 +872,22 @@ describe('hardening follow-ups (T-0735, TST-INS-006)', () => {
 });
 
 // ---- the wallet credit (T-0741, TST-WAL-003): FUNDING CREDIT against the fake. Fake-only: fund holding is off in the sandbox (README q29). ----
+/** A key ledger with the Postgres store's rule (T-2006): a written key is never changed, another body under it is a conflict. Values are copies. */
+class FirstWriteLedger implements KeyLedger {
+  private readonly m = new Map<string, { body: string; result: unknown }>();
+  async get(key: string) {
+    return structuredClone(this.m.get(key));
+  }
+  async putIfAbsent(key: string, entry: { body: string; result: unknown }) {
+    if (this.m.has(key)) return false;
+    this.m.set(key, structuredClone(entry));
+    return true;
+  }
+  async put(key: string, entry: { body: string; result: unknown }) {
+    if (!(await this.putIfAbsent(key, entry)) && this.m.get(key)!.body !== entry.body) throw new InstitutionBankingError('IDEMPOTENCY_CONFLICT', 'Idempotency key reused with a different body');
+  }
+}
+
 function creditHarness(fundHolding: boolean, over: { creditOpts?: Partial<NonNullable<CrowdedFundingOptions['credit']>>; wrap?: (f: typeof globalThis.fetch) => typeof globalThis.fetch } = {}) {
   const clock = { t: new Date('2026-11-03T09:00:00Z') };
   const fake = new FakeCrowded({ token: TOKEN, pageSize: 2, now: () => clock.t });
@@ -881,7 +897,7 @@ function creditHarness(fundHolding: boolean, over: { creditOpts?: Partial<NonNul
   fake.fundHolding = fundHolding;
   // With holding off the collected money is expected in the chapter's account already (README q35): the test puts it there.
   if (!fundHolding) fake.setChecking(chapterId, 1_000_000n);
-  const h = harness({ fake, chapterId, clock, ...(over.wrap ? { wrap: over.wrap } : {}), opts: { credit: { mirror, fundHolding, ...over.creditOpts } } });
+  const h = harness({ fake, chapterId, clock, ledger: new FirstWriteLedger(), ...(over.wrap ? { wrap: over.wrap } : {}), opts: { credit: { mirror, fundHolding, ...over.creditOpts } } });
   const members = new CrowdedMemberAccounts({ client, chapterId, hmacKey: MAC_KEY, ledger: new InMemoryKeyLedger(), now: () => clock.t });
   let seq = 0;
   const member = async () => {

@@ -5,7 +5,7 @@ import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useSession } from '../../src/session.ts';
-import { usePayModel } from './index.tsx';
+import { PerDiemNotice, usePayModel } from './index.tsx';
 import { askedByLine, askLine, formatMoney, inboxView, partyIdOf, type PayModel } from './pay.model.ts';
 
 export default function InboxScreen() {
@@ -20,6 +20,7 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
   if (s.mode === 'loading') {
     return (
       <Screen title={t('pay.inbox.title', locale)} testID="screen-pay-inbox">
+        <PerDiemNotice model={model} />
         <Skeleton />
       </Screen>
     );
@@ -28,6 +29,7 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
   const date = (iso: string) => new Date(iso).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US');
   return (
     <Screen writing={s.busy} title={t('pay.inbox.title', locale)} testID="screen-pay-inbox">
+      <PerDiemNotice model={model} />
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="inbox-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="inbox-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="inbox-notice" /> : null}

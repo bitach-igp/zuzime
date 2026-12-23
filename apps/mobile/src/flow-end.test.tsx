@@ -17,6 +17,8 @@ import { ApiProvider, type Api } from './api.ts';
 import { DeviceProvider, fakeDevice } from './device.ts';
 import { COPY, LocaleProvider, type Locale } from './i18n.ts';
 import { OpenerProvider } from './linking.ts';
+import { createOpenSends } from './open-send.ts';
+import { createPerDiemSends, PerDiemSendsProvider } from './per-diem-send.ts';
 import { memoryRouter, ParamsProvider, RouterProvider, type Router } from './navigation.ts';
 import { FlowEndContext, useFlowEnd } from './flow-end.ts';
 import { createStore } from './model.ts';
@@ -74,6 +76,7 @@ function fakeApi(opts: { answer?: Answer; scanOn?: boolean } = {}) {
       createSplit: async (_: unknown, key: string) => (splits.push(key), { requests: [{}] }),
     },
     club: { getCapabilities: async () => ({ features: opts.scanOn ? { 'p2p.scanCode': true } : {}, entitlements: {} }) },
+    perDiem: { list: async () => ({ items: [] }) },
     requestLinks: { list: async () => Promise.reject(new Error('off')) },
     recipientInvites: { list: async () => Promise.reject(new Error('off')) },
   } as unknown as Api;
@@ -97,6 +100,8 @@ function app(api: Api, opts: { start?: string; locale?: Locale; scan?: string; c
   const device = fakeDevice({}, undefined, opts.scan ? { scan: { status: 'granted', payload: opts.scan } } : {});
   const opener = { openURL: async () => undefined, openSettings: async () => undefined };
   const pages: Record<string, () => ReactElement> = { '/pay': PayHomeScreen, '/pay/recipient': RecipientScreen, '/pay/amount': AmountScreen, '/pay/confirm': ConfirmScreen, '/pay/request': RequestScreen, '/pay/split': SplitScreen };
+  // T-1933: the screens need the per-diem service. A member with no per-diem: nothing of it shows, and no send is held up.
+  const perDiemSends = createPerDiemSends({ api: { list: async () => ({ items: [] }) } as unknown as Parameters<typeof createPerDiemSends>[0]['api'], openSends: createOpenSends(memoryStorage()), session, locks: 'one_screen' });
   function App() {
     redraw = useReducer((n: number) => n + 1, 0)[1];
     const [path, query] = memory.current().split('?') as [string, string | undefined];
@@ -104,6 +109,7 @@ function app(api: Api, opts: { start?: string; locale?: Locale; scan?: string; c
     return (
       <LocaleProvider value={opts.locale ?? 'en'}>
         <ApiProvider value={api}>
+         <PerDiemSendsProvider value={perDiemSends}>
           <SessionProvider value={session}>
             <DeviceProvider value={device}>
               <OpenerProvider value={opener}>
@@ -115,6 +121,7 @@ function app(api: Api, opts: { start?: string; locale?: Locale; scan?: string; c
               </OpenerProvider>
             </DeviceProvider>
           </SessionProvider>
+         </PerDiemSendsProvider>
         </ApiProvider>
       </LocaleProvider>
     );

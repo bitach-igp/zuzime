@@ -3,7 +3,7 @@
 import { useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { uuidv7, type Currency } from '@zuz/domain';
-import { subjectOf, useApi } from '../../src/api.ts';
+import { subjectOf, useApi, type Load } from '../../src/api.ts';
 import { onAppActive } from '../../src/app-active.ts';
 import { pendingLoad } from '../../src/pending-load.ts';
 import { useSession } from '../../src/session.ts';
@@ -14,16 +14,27 @@ import { Banner, Button, Card, ListRow, Screen, SegmentedControl, Skeleton, Text
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useOpener } from '../../src/linking.ts';
-import { createAddMoneyModel, crossCurrency, fmt, offeredMethods, parseAmount, type AddMoneyModel } from './add-money.model.ts';
+import { markupPercent } from '../convert/fx.model.ts';
+import { isolate, oneLine } from '../(tabs)/home.model.ts';
+import { createAddMoneyModel, crossCurrency, fmt, institutionNeeded, offeredMethods, parseAmount, type AddMoneyModel } from './add-money.model.ts';
 
 const CURRENCIES: readonly Currency[] = ['USD', 'ILS'];
+
+/** Only a settled load says the money was added, and only settled or held says it was paid; any other state reads as being confirmed. */
+const BEING_CONFIRMED = { title: 'fund.receipt.processingTitle', paid: 'fund.receipt.asked', credited: 'fund.receipt.toCredit' } as const;
+const receiptWords = (state: Load['state']) =>
+  state === 'settled'
+    ? ({ title: 'fund.receipt.title', paid: 'fund.receipt.paid', credited: 'fund.receipt.credited' } as const)
+    : state === 'on_hold'
+      ? ({ title: 'fund.receipt.heldTitle', paid: 'fund.receipt.paid', credited: 'fund.receipt.heldCredit' } as const)
+      : BEING_CONFIRMED;
 
 export function useAddMoneyModel(): AddMoneyModel {
   const api = useApi();
   const now = useNow();
   const opener = useOpener();
   const session = useSession();
-  return useMemo(() => createAddMoneyModel({ fund: api.fund, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()), onActive: (listener) => onAppActive(listener) }), [api, now, opener, session]);
+  return useMemo(() => createAddMoneyModel({ fund: api.fund, perDiem: api.perDiem, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()), onActive: (listener) => onAppActive(listener) }), [api, now, opener, session]);
 }
 
 export default function AddMoneyScreen() {
@@ -55,6 +66,30 @@ function Choice<T extends string>({ name, options, value, label, onChoose, testI
         <ListRow key={o} title={label(o)} selected={o === value} onPress={() => onChoose(o)} testID={`${testID}-${o}`} />
       ))}
     </View>
+  );
+}
+
+/** T-1781: which institution the payment is for, once the server has asked. A name is the institution's own text: drawn as text, in its own direction. */
+function Institutions({ model }: { model: AddMoneyModel }) {
+  const s = useStore(model.store);
+  const locale = useLocale();
+  const choice = s.institutions;
+  if (!choice) return null;
+  if (choice.status === 'support') return <Banner tone="warning" body={t(choice.line ?? 'fund.hosted.enrolment.support', locale)} testID="fund-institutions-support" />;
+  return (
+    <Card testID="fund-institutions">
+      <Txt variant="caption" tone="secondary">{t('fund.hosted.enrolment.label', locale)}</Txt>
+      {choice.status === 'loading' ? <Skeleton lines={2} /> : null}
+      {choice.status === 'failed' ? (
+        <>
+          <Banner tone="warning" body={t('fund.hosted.enrolment.failed', locale)} testID="fund-institutions-failed" />
+          <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.retryInstitutions()} testID="fund-institutions-retry" />
+        </>
+      ) : null}
+      {choice.items.map((i) => (
+        <ListRow key={i.enrolmentId} title={isolate(oneLine(i.name))} selected={i.enrolmentId === s.enrolmentId} accessibilityState={{ disabled: s.busy }} onPress={() => model.chooseInstitution(i.enrolmentId)} testID={`fund-institution-${i.enrolmentId}`} />
+      ))}
+    </Card>
   );
 }
 
@@ -100,7 +135,7 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   ) : !s.method ? undefined : needsQuote ? (
     <Button label={t('fund.quote.get', locale)} onPress={() => void model.requote()} loading={s.busy} disabled={!s.amountText.trim()} testID="fund-quote" />
   ) : (
-    <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent)} wholeNumbers testID="fund-confirm" />
+    <Button label={t('fund.confirm', locale, { amount })} onPress={() => void model.confirm()} loading={s.busy} disabled={!amount || !s.memberPartyId || (s.method === 'hosted' && !s.consent) || institutionNeeded(s)} wholeNumbers testID="fund-confirm" />
   );
 
   return (
@@ -124,12 +159,12 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
         </Card>
       ) : s.receipt ? (
         <Card testID="fund-receipt">
-          <Txt variant="title2">{t(s.receipt.state === 'processing' ? 'fund.receipt.processingTitle' : 'fund.receipt.title', locale)}</Txt>
-          <Txt testID="fund-receipt-paid">{t('fund.receipt.paid', locale, { paid: fmt(s.receipt.paid, locale) })}</Txt>
-          <Txt testID="fund-receipt-credited">{t(s.receipt.state === 'processing' ? 'fund.receipt.toCredit' : 'fund.receipt.credited', locale, { credited: fmt(s.receipt.credited, locale) })}</Txt>
+          <Txt variant="title2">{t(receiptWords(s.receipt.state).title, locale)}</Txt>
+          <Txt testID="fund-receipt-paid">{t(receiptWords(s.receipt.state).paid, locale, { paid: fmt(s.receipt.paid, locale) })}</Txt>
+          <Txt testID="fund-receipt-credited">{t(receiptWords(s.receipt.state).credited, locale, { credited: fmt(s.receipt.credited, locale) })}</Txt>
           {s.receipt.rateVersion !== undefined ? <Txt tone="secondary">{t('fund.receipt.rate', locale, { version: s.receipt.rateVersion })}</Txt> : null}
           {s.receipt.state === 'on_hold' && s.receipt.holdUntil ? <Banner tone="warning" body={t('fund.receipt.held', locale, { date: dateText(s.receipt.holdUntil, locale) })} testID="fund-receipt-hold" /> : null}
-          {s.receipt.state === 'processing' ? <Banner tone="info" body={t('fund.receipt.processing', locale)} testID="fund-receipt-processing" /> : null}
+          {receiptWords(s.receipt.state) === BEING_CONFIRMED ? <Banner tone="info" body={t('fund.receipt.processing', locale)} testID="fund-receipt-processing" /> : null}
         </Card>
       ) : s.held ? null : (
         <>
@@ -160,9 +195,11 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
                 <Card testID="fund-quote-card">
                   <Txt variant="title2">{t('fund.quote.lands', locale, { credited: fmt({ minor: BigInt(s.quote.total.minor), currency: s.quote.total.currency }, locale) })}</Txt>
                   <Txt tone="secondary">{t('fund.quote.rate', locale, { rate: s.quote.rate, version: s.quote.rateVersion ?? '—' })}</Txt>
+                  <Txt tone="secondary">{t('fx.markup', locale, { percent: markupPercent(s.quote.markupBps), markup: fmt({ minor: BigInt(s.quote.markup.minor), currency: s.quote.markup.currency }, locale) })}</Txt>
                   <Txt variant="caption" tone="secondary" testID="fund-countdown">{t('fund.quote.countdown', locale, { s: s.secondsLeft })}</Txt>
                 </Card>
               ) : null}
+              {s.method === 'hosted' ? <Institutions model={model} /> : null}
               <Card>
                 <Txt variant="caption" tone="secondary">{t('fund.method.label', locale)}</Txt>
                 {offered.length === 1 ? (

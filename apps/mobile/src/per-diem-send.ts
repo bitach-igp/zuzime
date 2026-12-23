@@ -42,7 +42,11 @@ export interface Kept {
 /** What one press led to. */
 export type SendOutcome =
   | { kind: 'sent'; send: PerDiemSend; lookFirst?: true }
-  /** Said only when no key is open. `lookFirst`: the record had moved on, or on web may have, so look at the activity list first. */
+  /**
+   * Said only when no key is open. `lookFirst`: another payment may have been made, so look at the activity list first. On web it is
+   * on every answer with no money sent, this one and a `sent` whose send ended unpaid; on a phone, where the record had moved on or
+   * the key was found on it.
+   */
   | { kind: 'nothing_sent'; problem?: ApiProblem; lookFirst?: true }
   /** One key is settled with nothing sent under it, and another is still unanswered. */
   | { kind: 'one_settled' }
@@ -97,6 +101,11 @@ export interface PerDiemSends {
   /** The screen showed `kept` and the member dismissed it. False when it could not be done now, or nothing has that id. */
   acknowledge(id: number): Promise<boolean>;
   /**
+   * Nothing here can tell that no other payment was made in this outcome's place: on web, or its key was found on the record. A screen
+   * that shows its send in a later state with no money sent asks the member to look first, whatever the outcome said when it came.
+   */
+  doubts(outcome: FinalOutcome): boolean;
+  /**
    * A purse send or paying a request: made only with no key of this member open, no outcome unseen and, on web, no press under way in
    * another tab, else it rejects with `SendBlocked`. It holds the send's browser lock while the call is out.
    */
@@ -121,6 +130,8 @@ interface Held {
   unanswered: boolean;
   /** A retry found the record no longer holding this key and wrote it back. */
   moved?: true;
+  /** Read off the record, not made by this run: it may have been answered for, and paid around, without being written off. */
+  found?: true;
 }
 interface Member {
   open: Map<string, Held>;
@@ -135,6 +146,8 @@ interface Member {
 
 /** A send in one of these states is over. Any other, an unknown one included, is under way. */
 const ENDED: ReadonlySet<string> = new Set(['settled', 'returned', 'failed', 'cancelled']);
+/** A send in one of these states took no money. */
+const UNPAID: ReadonlySet<string> = new Set(['returned', 'failed', 'cancelled']);
 
 const sameIntent = (a: SendIntent, b: SendIntent): boolean =>
   a.enrolmentId.toLowerCase() === b.enrolmentId.toLowerCase() &&
@@ -162,6 +175,8 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
   const members = new Map<string, Member>();
   const store = createStore<SendLock>({ state: 'signed_out' });
   let outcomes = 0;
+  /** The outcomes of keys found on the record. */
+  const found = new WeakSet<SendOutcome>();
   /** Counts `dropIntents`: a press made before a sign-out starts nothing after it. */
   let signOuts = 0;
   const who = (): string | undefined => subjectOf(session.accessToken());
@@ -181,7 +196,7 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
     if (record.state !== 'open') return record;
     const { key } = record;
     if (!m.done.has(key)) {
-      if (!m.open.has(key)) m.open.set(key, { key, unanswered: true });
+      if (!m.open.has(key)) m.open.set(key, { key, unanswered: true, found: true });
     } else if (locked && !m.kept.some((k) => k.key === key)) {
       openSends.settle(partyId, key);
       record = openSends.open(partyId);
@@ -266,6 +281,9 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
   const final = (partyId: string, outcome: FinalOutcome, key?: string): FinalOutcome => {
     const m = member(partyId);
     let said = outcome;
+    // Tabs share only the record, and a purse request with no answer can land at any time: on web no tab can tell that nothing was
+    // paid in this send's place.
+    if (locks !== 'one_screen' && (said.kind === 'nothing_sent' || (said.kind === 'sent' && UNPAID.has(said.send.state)))) said = { ...said, lookFirst: true };
     if (m.open.size === 0) {
       if (m.moved && (said.kind === 'sent' || said.kind === 'nothing_sent')) said = { ...said, lookFirst: true };
       m.moved = false;
@@ -377,12 +395,14 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
         try {
           const answer = await api.closeSendKey(held.key, partyId);
           if (answer.closed) {
-            // On web another tab may have stopped this key already. Where it could not write the record, nothing here says so, and
-            // the member may have paid from the purse since: a plain "nothing was sent" is for a phone, which has no other tab.
-            if (locks !== 'one_screen') m.moved = true;
+            // A run before this one may have stopped it and failed to write it off.
+            if (held.found) m.moved = true;
             return nothing(partyId, held.key);
           }
-          return answered(partyId, held.key, { kind: 'sent', send: answer.send });
+          const doubt = held.found === true && UNPAID.has(answer.send.state);
+          const said = answered(partyId, held.key, { kind: 'sent', send: answer.send, ...(doubt ? { lookFirst: true as const } : {}) });
+          if (held.found) found.add(said);
+          return said;
         } catch (e) {
           const problem = definiteRefusal(e);
           if (problem && otherOperation(problem)) return answered(partyId, held.key, { kind: 'look' });
@@ -426,11 +446,16 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
       return taken;
     },
 
+    doubts: (outcome) => locks !== 'one_screen' || found.has(outcome),
+
     async pass(run) {
       const partyId = who();
       if (!partyId) throw new SendBlocked('signed_out');
       const m = member(partyId);
+      const before = signOuts;
       const open = () => {
+        // As in `send`: a press made before a sign-out, or for another member, starts nothing.
+        if (signOuts !== before || who() !== partyId) throw new SendBlocked('signed_out');
         sync(partyId);
         refresh();
         if (m.open.size > 0) throw new SendBlocked('locked');
@@ -453,6 +478,7 @@ export function createPerDiemSends({ api, openSends, session, locks, newKey = ()
         if (granted) throw e;
       }
       // No lock to be had, so no tab can send from a per-diem either.
+      open();
       return run();
     },
 
