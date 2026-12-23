@@ -189,6 +189,11 @@ describe('T-0931 ops queue model', () => {
     expect(actionsFor(suspense({ id: 'f', kind: k, payload: {} }), SUPPORT)).toEqual({ assign: false, resolve: false, dismiss: false, record: false });
   });
 
+  it('T-1968: the unclear conversion hint covers a returned reserve as well as a held one', () => {
+    expect(KIND_WORDS.fx_conversion_unclear.hint).toContain('held or was returned by a ledger correction');
+    expect(KIND_WORDS.fx_conversion_unclear.hint).toContain('RUN-03');
+  });
+
   it('T-1765: the ten load kinds follow the payouts, each with a label and a hint that say what to check and what a decision does, and name no provider', () => {
     const ten = ['load_credit_refused', 'load_unknown', 'load_returned_after_release', 'load_paid_twice', 'load_paid_after_expiry', 'load_paid_after_failure', 'load_member_closed', 'load_member_closed_refund_failed', 'load_member_closed_returned', 'load_account_conflict'] as const;
     expect(KINDS.slice(KINDS.indexOf('payout_webhook_unmatched') + 1, KINDS.indexOf('balance_break'))).toEqual(ten);

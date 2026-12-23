@@ -179,14 +179,16 @@ export async function runSteps(page, steps = []) {
 /**
  * Multiplies the font size and line height of every element that holds text (react-native-web has a fixed font scale).
  * Every size is read before any is written, so a child does not take its parent's enlarged size a second time.
+ * A text with its own cap on the phone (`maxFontSizeMultiplier`, which the app writes as `data-font-cap`) stops at it (T-1951).
  */
 export const enlargeText = (page, factor) =>
   page.evaluate((by) => {
     const holders = [...document.body.querySelectorAll('*')].filter((el) => el.matches('input, textarea') || [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim()));
-    const sizes = holders.map((el) => [el, el.getAttribute('style'), parseFloat(getComputedStyle(el).fontSize), parseFloat(getComputedStyle(el).lineHeight)]);
-    for (const [el, , size, line] of sizes) {
-      el.style.fontSize = `${size * by}px`;
-      if (line) el.style.lineHeight = `${line * by}px`; // `normal` parses as NaN and follows the size by itself
+    const factorOf = (el) => Math.min(by, Number(el.closest('[data-font-cap]')?.getAttribute('data-font-cap')) || by);
+    const sizes = holders.map((el) => [el, el.getAttribute('style'), parseFloat(getComputedStyle(el).fontSize), parseFloat(getComputedStyle(el).lineHeight), factorOf(el)]);
+    for (const [el, , size, line, factor] of sizes) {
+      el.style.fontSize = `${size * factor}px`;
+      if (line) el.style.lineHeight = `${line * factor}px`; // `normal` parses as NaN and follows the size by itself
     }
     window.lookRestore = () => sizes.forEach(([el, style]) => (style === null ? el.removeAttribute('style') : el.setAttribute('style', style)));
   }, factor);
