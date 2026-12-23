@@ -5,6 +5,7 @@ import { useEffect, useMemo, type ReactElement } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
@@ -23,15 +24,46 @@ export default function KycScreen() {
 export function KycView({ model }: { model: KycModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
-  useEffect(() => void model.load(), [model]);
+  useEffect(() => {
+    void model.load();
+    return () => model.leave();
+  }, [model]);
+  // T-1957: this screen has no header or tab bar, so every state has its own way out to Home.
+  const leave = useFlowEnd({ href: FLOW_HOME });
   const retry = { label: t('common.retry', locale), onPress: () => void model.load() };
 
-  const footerFor = (mode: typeof s.mode): { footer?: ReactElement } => {
-    if (mode === 'none') return { footer: <Button label={t('kyc.start', locale)} onPress={() => void model.start()} loading={s.busy} testID="kyc-start" /> };
-    if (mode === 'rejected') return { footer: <Button label={t('kyc.retry', locale)} onPress={() => void model.retry()} loading={s.busy} testID="kyc-retry" /> };
-    if (mode === 'approved') return { footer: <Button label={t('kyc.continue', locale)} onPress={model.continueToCard} testID="kyc-continue" /> };
-    if (mode === 'pending' || mode === 'review') return { footer: <Button label={t('kyc.refresh', locale)} variant="tertiary" onPress={() => void model.refresh()} testID="kyc-refresh" /> };
-    return {};
+  const notNow = <Button label={t('common.notNow', locale)} variant="tertiary" onPress={leave} testID="kyc-leave" />;
+  const done = <Button label={t('common.done', locale)} variant="secondary" onPress={leave} testID="flow-done" />;
+  const footerFor = (mode: typeof s.mode): ReactElement => {
+    if (mode === 'none')
+      return (
+        <>
+          <Button label={t('kyc.start', locale)} onPress={() => void model.start()} loading={s.busy} testID="kyc-start" />
+          {notNow}
+        </>
+      );
+    if (mode === 'rejected')
+      return (
+        <>
+          <Button label={t('kyc.retry', locale)} onPress={() => void model.retry()} loading={s.busy} testID="kyc-retry" />
+          {notNow}
+        </>
+      );
+    if (mode === 'approved')
+      return (
+        <>
+          <Button label={t('kyc.continue', locale)} onPress={model.continueToCard} testID="kyc-continue" />
+          {done}
+        </>
+      );
+    if (mode === 'pending' || mode === 'review')
+      return (
+        <>
+          <Button label={t('kyc.refresh', locale)} variant="tertiary" onPress={() => void model.refresh()} testID="kyc-refresh" />
+          {done}
+        </>
+      );
+    return notNow;
   };
 
   return (
@@ -39,7 +71,7 @@ export function KycView({ model }: { model: KycModel }) {
       title={t('kyc.title', locale)}
       {...(s.mode === 'none' ? { subtitle: t('kyc.subtitle', locale) } : {})}
       testID="screen-kyc"
-      {...footerFor(s.mode)}
+      footer={footerFor(s.mode)}
     >
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
       {s.mode === 'loading' ? <Skeleton /> : null}
