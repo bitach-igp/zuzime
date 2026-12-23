@@ -40,7 +40,8 @@ import type { KycService } from '../kyc/service.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import type { PhoneOptOutService } from './opt-out.ts';
 import { normalisePhone } from './recipients.ts';
-import { contactLanguage, memberLanguage } from '../notify/language.ts';
+import type { NoticeGate } from '../notify/gate.ts';
+import { contactLanguage } from '../notify/language.ts';
 
 export const INVITE_FLAG = 'phase1.recipientInvite';
 export const INVITE_TTL_MS = 14 * 24 * 60 * 60_000;
@@ -100,7 +101,10 @@ interface Deps {
   identity: Pick<IdentityRepository, 'findUser' | 'findUserByPhone'>;
   kyc: Pick<KycService, 'isApproved' | 'requireApproved'>;
   names: Pick<DisplayNameService, 'get'>;
+  /** For the text to the invitee, who has no account and so no preferences to read: it goes at once. */
   notify: NotifyPort;
+  /** For the notice to the sender, a member. */
+  noticeGate: Pick<NoticeGate, 'send'>;
   optOuts: Pick<PhoneOptOutService, 'isOptedOut'>;
   /** Distinct senders one phone may be texted for in a rolling week. Defaults to INVITES_PER_PHONE; the config validates it at boot. */
   invitesPerPhone?: number;
@@ -303,12 +307,17 @@ export class RecipientInviteService {
     }
   }
 
-  /** Tells the sender their invitee has joined. Keyed by the invite: told once however often this runs. */
+  /**
+   * Tells the sender their invitee has joined. Keyed by the invite: told once however often this runs. The sender counts as told once the
+   * gate has accepted the text, sent or queued for the end of quiet hours; until then the next list or claim asks again.
+   */
   private async tellSender(inviteId: string, senderPartyId: string, now: Date): Promise<void> {
     const sender = await this.d.identity.findUser(senderPartyId);
     if (!sender) return;
-    const locale = await memberLanguage(this.d.db, senderPartyId);
-    await this.d.notify.send({ channel: 'sms', to: sender.phone, template: CLAIMABLE_TEMPLATE, locale, data: { inviteId }, category: 'service' }, `invite:${inviteId}:claimable`);
+    const told = await this.d.noticeGate.send(senderPartyId, { channel: 'sms', template: CLAIMABLE_TEMPLATE, data: { inviteId }, category: 'service' }, `invite:${inviteId}:claimable`, now);
+    // A dropped text is final for its key: one line, so an unbound template is noticed.
+    if (told.action === 'dropped') warn('recipient_invite.claimable_text_dropped', inviteId);
+    if (told.action !== 'sent' && told.action !== 'queued') return;
     await this.d.db.query('update ops.recipient_invite set sender_told_at = $2 where id = $1 and sender_told_at is null', [inviteId, now]);
   }
 }
