@@ -107,6 +107,12 @@ describe.each(['android', 'ios'] as const)('expo-router on %s opens what the app
     expect(await later(url)).toBe(path);
   });
 
+  it('opens nothing for the return address of a browser sign-in, and starts at home when it launched the app (T-1919)', async () => {
+    os = name;
+    expect(await later(`zuz://auth/social?code=${TOKEN}`)).toBeUndefined();
+    expect(await atLaunch(`zuz://auth/social?code=${TOKEN}`)).toBe('/');
+  });
+
   it('is home when nothing but the icon launched the app', async () => {
     os = name;
     expect(await atLaunch(null)).toBe('/');
