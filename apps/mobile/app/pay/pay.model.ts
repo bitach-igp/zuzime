@@ -1104,7 +1104,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     landed: (kind) => owed(kind, 'made'),
     unmade: (kind) => (owed(kind, 'unmade') ? `pay.ask.refused.${kind}` : owed(kind, 'conflict') ? 'pay.ask.conflict' : undefined),
-    attach(kind) {
+    attach(_kind) {
       gone = false;
       return () => {
         gone = true;
