@@ -2789,7 +2789,10 @@ describe('TST-PAY-004, TST-PAY-005 one key until the answer is known (T-1959)', 
     leave();
     s.held[0]!();
     await out;
-    screenOn(s, asks).attach(kind)();
+    const shows = screenOn(s, asks);
+    const away = shows.attach(kind);
+    expect(shows.landed(kind)).toBe(true);
+    away();
     expect(screenOn(s, asks).landed(kind)).toBe(false);
   });
 
