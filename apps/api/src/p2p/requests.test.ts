@@ -9,6 +9,7 @@ import { money, Secret, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -17,12 +18,14 @@ import { ERASURE_FLAG } from '../identity/erasure.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
+import { PaymentRequestNotices, REQUEST_RECEIVED_TEMPLATE } from './request-notices.ts';
 import { payKey, REQUEST_TTL_MS, splitShares, type PaymentRequestView, type SplitView } from './requests.ts';
 import { runSend, settleKey } from './send.ts';
 
 let db: TestDatabase;
 let app: App;
 let host: SimulatorHost;
+const directory = new InMemoryIdentityRepository();
 const NOW = new Date('2026-11-10T09:00:00Z');
 let now = NOW;
 
@@ -59,7 +62,7 @@ const inbox = async (m: Member) => ((await call(m, 'GET', '/v1/requests')).body 
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost();
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) });
+  app = createApp({ db, identity: directory, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }) });
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -459,5 +462,202 @@ describe('who is asking (T-1751, REQ-PAY-008)', () => {
     expect((await s.closure.close(gone, now)).state).toBe('closed');
     expect((await db.query<{ n: number }>('select count(*)::int as n from identity.member_display_name where party_id = $1', [gone])).rows[0]).toEqual({ n: rows });
     expect([await nameOf(one.id), await nameOf(two.id)]).toEqual([undefined, 'Tal']);
+  });
+});
+
+// T-1961: a split is made whole or not at all, once per key.
+describe('T-1961 TST-PAY-004 one split per key', () => {
+  let n = 0;
+  const person = () => register(`+97250461${String(++n).padStart(4, '0')}`);
+  const post = (m: Member, key: string, participants: Member[], total: string, note?: string) =>
+    call(m, 'POST', '/v1/splits', { total: ils(total), participants: participants.map((p) => p.partyId), ...(note ? { note } : {}) }, { 'idempotency-key': key });
+  const rows = async (key: string) =>
+    (await db.query<{ id: string; idempotency_key: string; split_id: string | null; payer_party_id: string; amount_minor: string; note: string | null }>(
+      `select id, idempotency_key, split_id, payer_party_id, amount_minor::text as amount_minor, note from ops.payment_request where idempotency_key like $1 order by idempotency_key`, [`${key}:%`])).rows;
+  const moved = async () => (await db.query<{ t: number; j: number }>(`select (select count(*)::int from ops.transfer) as t, (select count(*)::int from ledger.journal) as j`)).rows[0]!;
+  /** A request row written directly: what an earlier, unfinished run left behind. */
+  const left = (key: string, requester: Member, payer: Member, splitId: string | null) =>
+    db.query(
+      `insert into ops.payment_request (id, idempotency_key, requester_party_id, payer_party_id, amount_minor, currency, note, split_id, status, created_at, expires_at, updated_at)
+       values ($1, $2, $3, $4, 2500, 'ILS', 'gift', $5, 'open', $6, $7, $6)`,
+      [uuidv7(now), key, requester.partyId, payer.partyId, splitId, now, new Date(now.getTime() + REQUEST_TTL_MS)],
+    );
+
+  it('an insert that fails part way leaves no request, and the same call again makes the whole split', async () => {
+    const [a, b, c, d] = [await person(), await person(), await person(), await person()];
+    const before = await moved();
+    await db.query(`create function ops.t1961_refuse() returns trigger language plpgsql as $f$ begin raise exception 't1961'; end $f$`);
+    await db.query(`create trigger t1961_refuse before insert on ops.payment_request for each row when (new.payer_party_id = '${c.partyId}') execute function ops.t1961_refuse()`);
+    try {
+      expect((await post(a, 't1961-atomic', [b, c, d], '10000')).status).toBe(500);
+      expect(await rows('t1961-atomic')).toEqual([]);
+    } finally {
+      await db.query('drop trigger t1961_refuse on ops.payment_request');
+      await db.query('drop function ops.t1961_refuse()');
+    }
+    const r = await post(a, 't1961-atomic', [b, c, d], '10000');
+    expect(r.status).toBe(201);
+    const split = r.body as SplitView;
+    expect(split.requests.map((x) => x.payerPartyId)).toEqual([b.partyId, c.partyId, d.partyId]);
+    expect((await rows('t1961-atomic')).map((x) => x.split_id)).toEqual([split.id, split.id, split.id]);
+    expect(await moved()).toEqual(before);
+  });
+
+  it('a repeat answers the same split, its requests in the order first answered, past ten participants too', async () => {
+    const a = await person();
+    const others: Member[] = [];
+    for (let i = 0; i < 11; i += 1) others.push(await person());
+    const first = (await post(a, 't1961-eleven', others, '12000')).body as SplitView;
+    // An updated row moves in the table: the order comes from the keys, not from where the rows lie.
+    expect((await call(a, 'POST', `/v1/requests/${first.requests[0]!.id}/cancel`, undefined, { 'idempotency-key': 't1961-cancel' })).status).toBe(200);
+    const again = (await post(a, 't1961-eleven', others, '12000')).body as SplitView;
+    expect(again.id).toBe(first.id);
+    expect(again.requests.map((x) => x.id)).toEqual(first.requests.map((x) => x.id));
+    expect(again.requests[0]).toMatchObject({ status: 'cancelled' });
+  });
+
+  it('a repeat with a changed body adds no payer and changes no share', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    const first = (await post(a, 't1961-changed', [b], '10000')).body as SplitView;
+    // The same share from a bigger total with one payer more, then a different share.
+    for (const total of ['15000', '30000']) {
+      const again = await post(a, 't1961-changed', [b, c], total, 'other');
+      expect(again.status).toBe(201);
+      expect(again.body).toMatchObject({ id: first.id, total: ils('10000'), share: ils('5000'), requests: first.requests });
+    }
+    expect((await rows('t1961-changed')).map((x) => [x.payer_party_id, x.amount_minor, x.note])).toEqual([[b.partyId, '5000', null]]);
+  });
+
+  it('a split left partial before this change is answered as stored: nothing is added', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    const splitId = uuidv7(now);
+    await left('t1961-partial:0', a, b, splitId);
+    const again = await post(a, 't1961-partial', [b, c], '7500', 'gift');
+    expect(again.status).toBe(201);
+    expect(again.body).toMatchObject({ id: splitId, total: ils('5000'), share: ils('2500'), requests: [{ payerPartyId: b.partyId, amount: ils('2500') }] });
+    expect(await rows('t1961-partial')).toHaveLength(1);
+  });
+
+  it('a repeat answers the total the stored rows give: one share for each request and one for the requester, without the remainder', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    expect((await post(a, 't1961-remainder', [b, c], '10000')).body).toMatchObject({ total: ils('10000'), share: ils('3333') });
+    expect((await post(a, 't1961-remainder', [b, c], '10000')).body).toMatchObject({ total: ils('9999'), share: ils('3333') });
+  });
+
+  it('a repeat after a participant closed their account answers the stored split, and nobody is asked twice', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    const first = (await post(a, 't1961-closed', [b, c], '9000')).body as SplitView;
+    await directory.setUserStatus(c.partyId, 'closed');
+    const again = await post(a, 't1961-closed', [b, c], '9000');
+    expect(again.status).toBe(201);
+    expect(again.body).toEqual(first);
+    expect(await rows('t1961-closed')).toHaveLength(2);
+    // A new key is still refused for the closed account.
+    expect((await post(a, 't1961-closed-new', [b, c], '9000')).body).toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it('a repeated POST /requests after the payer closed their account answers the stored request', async () => {
+    const [a, b] = [await person(), await person()];
+    const ask = () => call(a, 'POST', '/v1/requests', { payerPartyId: b.partyId, amount: ils('700') }, { 'idempotency-key': 't1961-ask-closed' });
+    const first = (await ask()).body;
+    await directory.setUserStatus(b.partyId, 'closed');
+    const again = await ask();
+    expect(again.status).toBe(201);
+    expect(again.body).toEqual(first);
+  });
+
+  it('another member\'s POST /requests key is IDEMPOTENCY_CONFLICT and never their request', async () => {
+    const [a, b, d] = [await person(), await person(), await person()];
+    const ask = (m: Member) => call(m, 'POST', '/v1/requests', { payerPartyId: b.partyId, amount: ils('700') }, { 'idempotency-key': 't1961-ask-owned' });
+    await ask(a);
+    const r = await ask(d);
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(r.body).not.toHaveProperty('requesterPartyId');
+  });
+
+  const told = (m: Member) => notifySim().sent.filter((x) => x.to === m.phone && x.template === REQUEST_RECEIVED_TEMPLATE).length;
+
+  it('a retry after a lost answer tells the open payers who were never told, once, and a payer who has since closed gets no text', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    vi.spyOn(PaymentRequestNotices.prototype, 'received').mockRejectedValueOnce(new Error('stopped'));
+    expect((await post(a, 't1961-lost', [b, c], '9000')).status).toBe(500);
+    expect([told(b), told(c)]).toEqual([0, 0]);
+    await directory.setUserStatus(c.partyId, 'closed');
+    for (let i = 0; i < 2; i += 1) expect((await post(a, 't1961-lost', [b, c], '9000')).status).toBe(201);
+    expect([told(b), told(c)]).toEqual([1, 0]);
+    vi.restoreAllMocks();
+  });
+
+  it('a split and its replay send each text outside any transaction, and no transaction takes both the key lock and the text lock', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    let open = 0;
+    const locks: string[][] = [];
+    const transaction = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementation(async (fn) => {
+      const mine: string[] = [];
+      locks.push(mine);
+      open += 1;
+      try {
+        return await transaction((tx) => fn({ query: (sql, params) => (mine.push(...(/hashtextextended\('([a-z-]+):'/.exec(sql)?.slice(1) ?? [])), tx.query(sql, params)) }));
+      } finally {
+        open -= 1;
+      }
+    });
+    const depth: number[] = [];
+    const send = notifySim().send.bind(notifySim());
+    vi.spyOn(notifySim(), 'send').mockImplementation((x, k) => (depth.push(open), send(x, k)));
+    for (let i = 0; i < 2; i += 1) expect((await post(a, 't1961-locks', [b, c], '9000')).status).toBe(201);
+    expect(depth).toEqual([0, 0]);
+    expect(new Set(locks.filter((l) => l.length > 0).map((l) => l.join('>')))).toEqual(new Set(['split-key', 'request-text']));
+    vi.restoreAllMocks();
+  });
+
+  it('of two splits at once under one key, the one that finds the other\'s rows still tells the payers when the first stopped before the texts', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    const received = vi.spyOn(PaymentRequestNotices.prototype, 'received').mockRejectedValueOnce(new Error('stopped'));
+    // Both calls are held at their first member check, so both have looked for a stored split before either writes one.
+    let waiting = 0;
+    let release!: () => void;
+    const bothIn = new Promise<void>((r) => (release = r));
+    const findUser = directory.findUser.bind(directory);
+    vi.spyOn(directory, 'findUser').mockImplementation(async (id) => {
+      if (id === b.partyId) {
+        if ((waiting += 1) === 2) release();
+        await bothIn;
+      }
+      return findUser(id);
+    });
+    const both = await Promise.all([post(a, 't1961-loser', [b, c], '9000'), post(a, 't1961-loser', [b, c], '9000')]);
+    expect(both.map((r) => r.status).sort()).toEqual([201, 500]);
+    expect(received).toHaveBeenCalledTimes(2);
+    expect([told(b), told(c)]).toEqual([1, 1]);
+    vi.restoreAllMocks();
+  });
+
+  it('a split under a longer key that starts with this key is not this split', async () => {
+    const [a, b, c] = [await person(), await person(), await person()];
+    const longer = (await post(a, 't1961-prefix:more', [b], '10000')).body as SplitView;
+    const shorter = (await post(a, 't1961-prefix', [c], '10000')).body as SplitView;
+    expect(shorter.id).not.toBe(longer.id);
+    expect(shorter.requests.map((x) => x.payerPartyId)).toEqual([c.partyId]);
+    expect((await post(a, 't1961-prefix', [c], '10000')).body).toEqual(shorter);
+    // A numeric ending is the nearest to a split's own row keys (`{key}:{index}`).
+    const numbered = (await post(a, 't1961-digits:1', [b], '10000')).body as SplitView;
+    const plain = (await post(a, 't1961-digits', [c], '10000')).body as SplitView;
+    expect(plain.id).not.toBe(numbered.id);
+    expect(plain.requests.map((x) => x.payerPartyId)).toEqual([c.partyId]);
+    expect((await post(a, 't1961-digits', [c], '10000')).body).toEqual(plain);
+  });
+
+  it('another member\'s key is IDEMPOTENCY_CONFLICT, whether it names a split or a request under one of its keys, and nothing is written', async () => {
+    const [a, b, c, d] = [await person(), await person(), await person(), await person()];
+    await post(a, 't1961-owned', [b], '10000');
+    expect((await post(d, 't1961-owned', [c], '10000')).body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await call(a, 'POST', '/v1/requests', { payerPartyId: b.partyId, amount: ils('100') }, { 'idempotency-key': 't1961-taken:1' });
+    const r = await post(d, 't1961-taken', [b, c], '10000');
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await rows('t1961-taken')).map((x) => x.idempotency_key)).toEqual(['t1961-taken:1']);
   });
 });
