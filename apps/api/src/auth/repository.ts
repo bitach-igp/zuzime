@@ -2,6 +2,7 @@
 // identity.device). The interface is what the Postgres implementation must satisfy; the in-memory
 // implementation backs unit tests and the preview simulators. PII fields are kept to what REQ-AUTH
 // needs (constitution art. 9); the phone is stored once, as E.164.
+import { DomainError } from '@zuz/domain';
 import { credentialIdHint } from '../admin/staff-passkeys.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import type { SqlClient } from '../db.ts';
@@ -26,6 +27,12 @@ export interface StoredPasskey {
   createdAt: string;
   lastUsedAt?: string;
 }
+
+/**
+ * The one refusal of a credential id that is stored already (T-2017), from both repositories, and the answer of a sign-up, a recovery and a
+ * further passkey alike. The words are the staff route's (T-1501), whoever has the credential: they say nothing about whose it is.
+ */
+export const passkeyStored = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'That passkey is already on your account');
 
 /** What `removePasskey` did (T-1744). Only `removed` wrote anything. */
 export type PasskeyRemoval = { outcome: 'removed'; passkey: StoredPasskey } | { outcome: 'not_found' | 'ambiguous' | 'last' };
@@ -213,6 +220,10 @@ export interface IdentityRepository {
   findOtpSession(token: string): Promise<OtpSession | undefined>;
   takeOtpSession(token: string): Promise<OtpSession | undefined>;
 
+  /**
+   * Inserts; a credential id that is stored, for whichever account, is refused with `passkeyStored` and its row stays as it is (T-2017). The
+   * refusal leaves the surrounding transaction usable. Behind an uncommitted insert of the same id it waits for the outcome.
+   */
   addPasskey(p: StoredPasskey): Promise<void>;
   listPasskeys(partyId: string): Promise<readonly StoredPasskey[]>;
   findPasskey(credentialId: string): Promise<StoredPasskey | undefined>;
@@ -457,6 +468,7 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   }
 
   async addPasskey(p: StoredPasskey) {
+    if (this.passkeys.has(p.credentialId)) throw passkeyStored();
     this.put(this.passkeys, p.credentialId, p);
   }
   async listPasskeys(partyId: string) {

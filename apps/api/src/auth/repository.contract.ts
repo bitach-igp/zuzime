@@ -207,6 +207,56 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect(await repo.findPasskey(key(2).credentialId)).toBeUndefined();
     });
 
+    describe('addPasskey inserts (T-2017, TST-AUTH-006)', () => {
+      const taken = { name: 'DomainError', code: 'IDEMPOTENCY_CONFLICT', message: 'That passkey is already on your account' };
+      const key = (partyId: string, n: number, credentialId = `cred-${randomUUID()}`) => ({ credentialId, partyId, publicKey: `pk-${n}`, counter: n, deviceId: `dev-${n}`, deviceName: `Phone ${n}`, createdAt: at(n) });
+
+      it('refuses a credential id that is stored, for the same account and for another, and the first row reads as before', async () => {
+        const repo = await make();
+        const [partyId, other] = [randomUUID(), randomUUID()];
+        const first = key(partyId, 1);
+        await repo.addPasskey(first);
+        await repo.updatePasskeyCounter(first.credentialId, 7, at(5));
+        const stored = { ...first, counter: 7, lastUsedAt: at(5) };
+        for (const owner of [partyId, other]) await expect(repo.addPasskey(key(owner, 2, first.credentialId))).rejects.toMatchObject(taken);
+        expect(await repo.findPasskey(first.credentialId)).toEqual(stored);
+        expect(await repo.listPasskeys(partyId)).toEqual([stored]);
+        expect(await repo.listPasskeys(other)).toEqual([]);
+      });
+
+      it('a transaction that catches the refusal goes on and commits', async () => {
+        const repo = await make();
+        const partyId = randomUUID();
+        const [first, second] = [key(partyId, 1), key(partyId, 2)];
+        await repo.addPasskey(first);
+        await repo.withTransaction(async (tx) => {
+          await expect(tx.addPasskey(key(partyId, 3, first.credentialId))).rejects.toMatchObject(taken);
+          await tx.addPasskey(second);
+        });
+        expect(await repo.listPasskeys(partyId)).toEqual([first, second]);
+      });
+
+      it('of two at the same moment one is stored and the other is refused', async () => {
+        const repo = await make();
+        const [a, b] = [key(randomUUID(), 1), key(randomUUID(), 2)];
+        const pair = [a, { ...b, credentialId: a.credentialId }];
+        const outs = await Promise.allSettled(pair.map((k) => repo.withTransaction((tx) => tx.addPasskey(k))));
+        const lost = outs.filter((o): o is PromiseRejectedResult => o.status === 'rejected');
+        expect(lost.map((o) => o.reason)).toEqual([expect.objectContaining({ code: taken.code, message: taken.message })]);
+        expect(await repo.findPasskey(a.credentialId)).toEqual(pair[outs.findIndex((o) => o.status === 'fulfilled')]);
+      });
+
+      it('a removed one can be stored again', async () => {
+        const repo = await make();
+        const first = key(randomUUID(), 1);
+        await repo.addPasskey(first);
+        await repo.removePasskeys(first.partyId);
+        const again = key(randomUUID(), 2, first.credentialId);
+        await repo.addPasskey(again);
+        expect(await repo.findPasskey(first.credentialId)).toEqual(again);
+      });
+    });
+
     describe('removePasskey (T-1744, TST-AUTH-006)', () => {
       /** Passkeys of one member, each named by its last 6 characters. */
       const seedKeys = async (repo: IdentityRepository, ...ends: string[]) => {
