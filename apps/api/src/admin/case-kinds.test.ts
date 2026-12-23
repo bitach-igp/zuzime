@@ -1,10 +1,10 @@
 // TST-ADM-005 (T-2003): every kind of ops.case the source opens is in one queue: the ops queue (OPS_CASE_KINDS) or the compliance alerts (ALERT_KINDS).
 // How the scan reads the source: it starts at each `insert into ops.case` and reads the value of its kind column. A literal is a kind; a constant is
-// followed through its import to where it is declared, so two constants of one name are two kinds; a parameter, or a field of one, is read at every call of
+// followed through its import to where it is declared, so two constants of one name are two kinds; a field of a constant object is read there. A parameter, or a field of one, is read at every call of
 // the function around it, so the openers of ops/cases.ts and wallet/load-cases.ts and every wrapper of them are followed by themselves. What it cannot read
 // that way is told, and fails the test unless ELSEWHERE names it: an opener that is renamed, passed on as a value or reached through a type this tree does
 // not hold, an insert that is not written in its query, a kind that is computed.
-// What it cannot see: a table name put together from parts, and a parameter that is written to before it is used.
+// What it cannot see: a table name put together from parts, and a parameter, or a field of a constant, that is written to before it is used.
 import { readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -123,9 +123,10 @@ function scan(sources: ReadonlyMap<string, string>): Scan {
     const of = field === undefined && ts.isPropertyAccessExpression(v) ? unwrap(v.expression) : v;
     const d = ts.isIdentifier(of) ? symbolOf(of)?.valueDeclaration : undefined;
     if (d && ts.isParameter(d) && ts.isIdentifier(d.name)) return passed(d, of === v ? field : (v as ts.PropertyAccessExpression).name.text);
-    const constant = d && of === v && field === undefined && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && d.initializer ? unwrap(d.initializer) : undefined;
+    const constant = d && of === v && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && d.parent.flags & ts.NodeFlags.Const && d.initializer ? unwrap(d.initializer) : undefined;
     // The kind is told at the file that opens the case, not at the one that declares the constant.
-    if (constant && ts.isStringLiteralLike(constant)) return void out.opened.push({ file: fileOf(v), kind: constant.text });
+    if (field === undefined && constant && ts.isStringLiteralLike(constant)) return void out.opened.push({ file: fileOf(v), kind: constant.text });
+    if (field !== undefined && constant && ts.isObjectLiteralExpression(constant)) return read(constant, field);
     unread(v, field);
   };
 
@@ -205,6 +206,7 @@ describe('TST-ADM-005 every case kind the source opens is in one queue (T-2003)'
     ['an unlisted literal in the worker', { 'apps/worker/src/fixture.ts': `import { openCase } from '@zuz/api/ops/cases';\nexport async function f(db, now) { ${call("kind: 'made_up'")} }` }, ['apps/worker/src/fixture.ts: made_up is in no queue']],
     ['one side of a condition', { [FIXTURE]: `${OPEN}export async function f(db, now, late) { ${call("kind: late ? 'made_up' : 'suspense'")} }` }, [`${FIXTURE}: made_up is in no queue`]],
     ['an unlisted constant', { [FIXTURE]: `${OPEN}export const MADE_UP_CASE = 'made_up';\nexport async function f(db, now) { ${call('kind: MADE_UP_CASE')} }` }, [`${FIXTURE}: made_up is in no queue`]],
+    ['an unlisted kind in a constant case', { [FIXTURE]: `${OPEN}export async function f(db, now) { const opened: NewCase = { kind: 'made_up', dedupeKey: 'k', severity: 'high', payload: {}, now }; await openCase(db, opened); }` }, [`${FIXTURE}: made_up is in no queue`]],
     ['two constants of one name in two modules', {
       'apps/api/src/a.ts': "export const STUCK_CASE = 'suspense';", 'apps/api/src/b.ts': "export const STUCK_CASE = 'made_up';",
       'apps/api/src/uses-a.ts': `import { openCase } from './ops/cases.ts';\nimport { STUCK_CASE } from './a.ts';\nexport async function f(db, now) { ${call('kind: STUCK_CASE')} }`,
@@ -217,7 +219,7 @@ describe('TST-ADM-005 every case kind the source opens is in one queue (T-2003)'
       'apps/api/src/caller.ts': "import { wrap } from './billing/fixture.ts';\nexport const f = (db, now) => wrap(db, now, 'made_up');",
     }, ['apps/api/src/caller.ts: made_up is in no queue']],
     ['a kind it cannot read', { [FIXTURE]: `${OPEN}export async function f(db, now, x) { ${call('kind: `made_${x}`')} ${call('kind: pick(x)')} }` }, [`${FIXTURE}: cannot read \`made_\${x}\``, `${FIXTURE}: cannot read pick(x)`]],
-    ['a case that is not written in the call', { [FIXTURE]: `${OPEN}export async function f(db, c) { const made = { ...c }; await openCase(db, made); await openCase(db, { kind: 'suspense', ...c }); }` }, [`${FIXTURE}: cannot read made.kind`, `${FIXTURE}: cannot read { kind: 'suspense', ...c }`]],
+    ['a case that is not written in the call', { [FIXTURE]: `${OPEN}export async function f(db, c) { const made = { ...c }; await openCase(db, made); await openCase(db, { kind: 'suspense', ...c }); }` }, [`${FIXTURE}: cannot read { ...c }`, `${FIXTURE}: cannot read { kind: 'suspense', ...c }`]],
     ['an insert whose values are not in the call', { [FIXTURE]: "const SQL = 'insert into ops.case (id, kind) values ($1, $2)';\nexport const f = (db) => db.query(SQL, [1, 'made_up']);" }, [`${FIXTURE}: cannot read 'insert into ops.case (id, kind) values ($1, $2)'`]],
     ['a second row of values', { [FIXTURE]: "export const f = (db) => db.query(\"insert into ops.case (kind) values ('suspense'), ('made_up')\");" }, [`${FIXTURE}: cannot read "insert into ops.case (kind) values ('suspense'), ('made_up')"`]],
     ['an opener that is renamed or passed on', { [FIXTURE]: "import { openCase as open } from '../ops/cases.ts';\nexport const f = open;", 'apps/api/src/passes.ts': "import { openCase } from './ops/cases.ts';\nexport const deps = { openCase };" }, [`${FIXTURE}: cannot read openCase`, 'apps/api/src/passes.ts: cannot read openCase']],

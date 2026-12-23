@@ -815,3 +815,40 @@ export class RiskTierBlockedError extends AdminDataError {
     this.blockedBy = blockedBy;
   }
 }
+
+// A04 Ledger explorer (T-1809): the finance reads of T-1808.
+export interface LedgerPosting {
+  accountId: string;
+  accountType: string;
+  /** As the API sends it: a member, an institution or the club's own id; it may be absent. */
+  ownerPartyId?: string | undefined;
+  /** Signed minor units: a debit is positive, a credit negative. */
+  amount: Money;
+}
+export interface LedgerJournal {
+  id: string;
+  kind: string;
+  effectiveAt: string;
+  createdAt: string;
+  transferId?: string | undefined;
+  reversesId?: string | undefined;
+  reversedById?: string | undefined;
+  /** In the order they were written. */
+  postings: LedgerPosting[];
+}
+export interface LedgerFilter {
+  by: 'transferId' | 'partyId' | 'accountId';
+  id: string;
+}
+export interface LedgerPage {
+  /** Newest posting first, 50 a page. */
+  items: LedgerJournal[];
+  nextCursor?: string | undefined;
+}
+/** Zuz finance only; anyone else is FORBIDDEN. A read that gets no answer it can use is UNAVAILABLE. */
+export interface AdminData {
+  /** An id that names nothing is NOT_FOUND. */
+  getLedgerJournal(id: string, by: AdminActor): Promise<LedgerJournal>;
+  /** An id that names nothing lists nothing; a cursor of another filter is INVALID. */
+  listLedgerJournals(filter: LedgerFilter, cursor: string | undefined, by: AdminActor): Promise<LedgerPage>;
+}

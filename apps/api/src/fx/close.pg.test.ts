@@ -1,5 +1,5 @@
 // T-1965: the races between closing a conversion key and the conversion itself, on two connections (PGlite has one);
-// T-1966: and between a close and the sweep's reserve repair.
+// T-1966: and between a close and the sweep's reserve repair; T-1968: and a ledger correction of the reserve against each.
 // Runs only when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres 16 (CI's `postgres` job).
 // Each round forces the order: the holder stops inside its transaction, the other side is seen waiting on its lock.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -7,6 +7,7 @@ import { uuidv7 } from '@zuz/domain';
 import { fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
+import { LedgerCorrections } from '../approvals/ledger-correction.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
@@ -33,6 +34,7 @@ const quiet = <T,>(p: Promise<T>) => p.then((v): unknown => v, (e: unknown): unk
 
 interface Side {
   app: App;
+  db: Database;
   name: string;
   /** Run after each statement of this side's transactions. */
   after: (sql: string) => Promise<void>;
@@ -47,7 +49,7 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
 
   const side = async (role: string): Promise<Side> => {
     const id = `${role}${String(++names)}`;
-    const s: Side = { app: undefined as unknown as App, name: roundNames('t1965', id)[id]!, after: async () => undefined };
+    const s: Side = { app: undefined as unknown as App, db: undefined as unknown as Database, name: roundNames('t1965', id)[id]!, after: async () => undefined };
     const db: Database = {
       query: (t, p) => pool.query(t, p),
       transaction: (fn) =>
@@ -63,6 +65,7 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
           return fn(tx);
         }),
     };
+    s.db = db;
     s.app = createApp({ db, registry: host.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true }) });
     return s;
   };
@@ -303,6 +306,140 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
     expect(await closing).toEqual({ closed: true });
     expect(await sweep).toEqual([]);
     expect([await journals(unreserveKey(r.key)), await r.usd()]).toEqual([1, 5_000n]);
+  }, 20_000);
+
+  // T-1968: a ledger correction of the reserve against the settle, the close and the repair, each on its own connection.
+  /** A correction of the key's reserve that is one approval short, made as before the rule that refuses it when it is asked. */
+  const correction = async (key: string) => {
+    const finance = await side('finance');
+    const s = finance.app.services;
+    const id = (await admin.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [reserveKey(key)])).rows[0]!.id;
+    const by = () => ({ partyId: uuidv7(), role: 'finance' });
+    const request = await s.approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:${key}`, scope: 'platform', requestedBy: by(), payload: { journalId: id, reason: 'race' } }, NOW);
+    const svc = new LedgerCorrections(finance.db, s.approvals, s.ledger, s.audit);
+    await svc.approve(request.id, by(), NOW);
+    return { finance, id, approve: () => quiet(svc.approve(request.id, by(), NOW)), ledger: s.ledger };
+  };
+  const reversals = async (id: string) => (await admin.query<{ n: number }>('select count(*)::int as n from ledger.journal where reverses_id = $1', [id])).rows[0]!.n;
+  const ruleLock = 'select 1 from ops.transfer where id';
+
+  it('the settle holds the reserve: the correction waits, is refused, and it settles once', async () => {
+    const r = await round();
+    const g = gate();
+    let posted = 0;
+    r.converter.after = async (sql) => {
+      if (sql.includes('insert into ledger.journal') && ++posted === 2) await g.hold();
+    };
+    const first = r.convert();
+    await g.entered;
+    const c = await correction(r.key);
+    const approving = c.approve();
+    try {
+      await waits(c.finance, r.converter, 'for update');
+    } finally {
+      g.release();
+    }
+    expect(await approving).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await first).toMatchObject({ status: 'settled' });
+    expect([await reversals(c.id), await journals(settleKey(r.key)), await r.usd()]).toEqual([0, 1, 4_000n]);
+  }, 20_000);
+
+  it('a reversal of the reserve gets there before the settle: the settle waits for it and posts nothing', async () => {
+    const r = await round();
+    const g = gate();
+    const fx = r.converter.app.services.fx as unknown as { hedge: (...args: unknown[]) => Promise<unknown> };
+    const hedge = fx.hedge.bind(fx);
+    fx.hedge = async (...args) => {
+      const leg = await hedge(...args);
+      await g.hold();
+      return leg;
+    };
+    const first = r.convert();
+    await g.entered;
+    const c = await correction(r.key);
+    const reversing = holdAfter(c.finance, 'insert into ledger.journal');
+    const rowLock = async (tx: SqlClient): Promise<void> => void (await tx.query('select 1 from ops.transfer where idempotency_key = $1 for update', [r.key]));
+    const reversal = quiet(c.ledger.reverse(c.id, `${uuidv7()}:reverse`, { guard: rowLock }));
+    try {
+      await reversing.entered;
+      g.release();
+      await waits(r.converter, c.finance, 'for update');
+    } finally {
+      g.release();
+      reversing.release();
+    }
+    await reversal;
+    expect(await first).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect([await reversals(c.id), await journals(settleKey(r.key)), await states(r.key), await r.usd()]).toEqual([1, 0, ['submitted'], 5_000n]);
+  }, 20_000);
+
+  it.each(['close', 'repair'] as const)('the correction holds the reserve first: the %s waits, finds it returned and ends as usual', async (who) => {
+    const r = await stranded();
+    const c = await correction(r.key);
+    const correcting = holdAfter(c.finance, ruleLock);
+    const approving = c.approve();
+    await correcting.entered;
+    const other = who === 'close' ? r.close() : r.repair();
+    try {
+      await waits(who === 'close' ? r.closer : r.converter, c.finance, 'for update');
+    } finally {
+      correcting.release();
+    }
+    expect(await other).toEqual(who === 'close' ? { closed: true } : []);
+    expect(await approving).toMatchObject({ status: 'approved' });
+    expect([await reversals(c.id), await journals(unreserveKey(r.key)), await r.usd()]).toEqual([1, 0, 5_000n]);
+  }, 20_000);
+
+  it.each(['close', 'repair'] as const)('the %s holds the reserve first: the correction waits and is refused, and the amount comes back once', async (who) => {
+    const r = await stranded();
+    const c = await correction(r.key);
+    const returning = holdAfter(who === 'close' ? r.closer : r.converter, returnGuard);
+    const other = who === 'close' ? r.close() : r.repair();
+    await returning.entered;
+    const approving = c.approve();
+    try {
+      await waits(c.finance, who === 'close' ? r.closer : r.converter, 'for update');
+    } finally {
+      returning.release();
+    }
+    expect(await other).toEqual(who === 'close' ? { closed: true } : []);
+    expect(await approving).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect([await reversals(c.id), await journals(unreserveKey(r.key)), await r.usd()]).toEqual([1, 1, 5_000n]);
+  }, 20_000);
+
+  it.each(['reserve', 'settlement'] as const)('the correction of the %s holds the row first: the other waits and is refused', async (firstIs) => {
+    const r = await round();
+    expect(await r.convert()).toMatchObject({ status: 'settled' });
+    const finance = await side('finance');
+    const s = finance.app.services;
+    const second = await side('finance');
+    const id = async (key: string) => (await admin.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key])).rows[0]!.id;
+    const by = () => ({ partyId: uuidv7(), role: 'finance' });
+    const svc = (of: Side) => new LedgerCorrections(of.db, of.app.services.approvals, of.app.services.ledger, of.app.services.audit);
+    /** A correction of `journalId` that is one approval short. */
+    const pending = async (of: Side, journalId: string) => {
+      const request = await s.approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:${r.key}:${journalId}`, scope: 'platform', requestedBy: by(), payload: { journalId, reason: 'race' } }, NOW);
+      await svc(of).approve(request.id, by(), NOW);
+      return () => quiet(svc(of).approve(request.id, by(), NOW));
+    };
+    const settle = await id(settleKey(r.key));
+    await (await pending(finance, settle))();
+    const back = (await admin.query<{ id: string }>('select id from ledger.journal where reverses_id = $1', [settle])).rows[0]!.id;
+    const reserve = await id(reserveKey(r.key));
+    const [holder, waiter] = firstIs === 'reserve' ? [finance, second] : [second, finance];
+    const approve = { reserve: await pending(finance, reserve), settlement: await pending(second, back) };
+    const held = holdAfter(holder, ruleLock);
+    const first = approve[firstIs]();
+    await held.entered;
+    const other = approve[firstIs === 'reserve' ? 'settlement' : 'reserve']();
+    try {
+      await waits(waiter, holder, 'for update');
+    } finally {
+      held.release();
+    }
+    expect(await first).toMatchObject({ status: 'approved' });
+    expect(await other).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect([await reversals(reserve), await reversals(back)]).toEqual(firstIs === 'reserve' ? [1, 0] : [0, 1]);
   }, 20_000);
 
   it('money conserved over the rounds: no conversion has both a settle and a returned reserve', async () => {

@@ -146,3 +146,45 @@ describe('help case screens (T-1859)', () => {
     });
   }
 });
+
+describe('the case screens in the app\'s look (T-1951)', () => {
+  const icons = (el: Element) => Array.from(el.querySelectorAll('img')).map((i) => /([a-z0-9-]+)\.png$/.exec(i.getAttribute('src') ?? '')?.[1]);
+
+  it('a case row has its kind\'s icon', async () => {
+    await mount(<CasesScreen />, 'en');
+    expect(icons(await waitFor(() => screen.getByTestId(`case-${ID}`)))[0]).toBe('credit-card');
+  });
+
+  it.each(['en', 'he'] as const)('the chosen kind is spoken as selected, with an icon and no written mark (%s)', async (locale) => {
+    const { container } = await mount(<CasesScreen />, locale);
+    fireEvent.click(await waitFor(() => screen.getByTestId('cases-new')));
+    fireEvent.click(screen.getByTestId('cases-kind-travel'));
+    expect(['help', 'lost_card', 'travel'].map((k) => screen.getByTestId(`cases-kind-${k}`).getAttribute('aria-pressed'))).toEqual(['false', 'false', 'true']);
+    expect(icons(screen.getByTestId('cases-kind-travel'))).toEqual(['check']);
+    expect(container.textContent).not.toContain('✓');
+  });
+
+  it.each([['en', 'ltr'], ['he', 'rtl']] as const)('messages take their sides from the language (%s)', async (locale, direction) => {
+    await mount(<CaseScreen />, locale);
+    const mine = await waitFor(() => screen.getByTestId('case-message-0'));
+    expect(getComputedStyle(mine.parentElement!).direction).toBe(direction);
+    expect([getComputedStyle(mine).alignSelf, getComputedStyle(screen.getByTestId('case-message-1')).alignSelf]).toEqual(['flex-end', 'flex-start']);
+  });
+
+  it('a message is read in its own direction, and in a Hebrew one a phone number stays left to right', async () => {
+    const messages = thread.messages as HelpCaseThread['messages'][number][];
+    messages.push({ from: 'support', text: 'התקשרו +972 50 123 4567 או 03-123-4567', at: AT });
+    try {
+      await mount(<CaseScreen />, 'he');
+      const message = await waitFor(() => screen.getByTestId('case-message-2'));
+      expect(message.textContent).toContain('התקשרו \u2066+972 50 123 4567\u2069 או \u206603-123-4567\u2069');
+      expect(message.getAttribute('aria-label')).toContain('התקשרו +972 50 123 4567 או 03-123-4567');
+      const body = message.querySelector('[data-detector="none"]')!;
+      expect(getComputedStyle(body).unicodeBidi).toBe('plaintext');
+      // An English message is written as it came.
+      expect(screen.getByTestId('case-message-1').textContent).toContain(LINK);
+    } finally {
+      messages.pop();
+    }
+  });
+});
