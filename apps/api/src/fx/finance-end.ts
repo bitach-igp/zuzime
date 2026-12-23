@@ -15,7 +15,7 @@ import type { Database, SqlClient } from '../db.ts';
 import { iso } from '../dates.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { TransferService } from '../transfers/service.ts';
-import { inForce, knownFill, openFillCase, reopenReturnedCase, reserveOf, returnedCaseKey, settleKey } from './service.ts';
+import { inForce, knownFill, openFillCase, reopenCase, reserveOf, returnedCaseKey, settleKey } from './service.ts';
 
 const KIND = 'fx_conversion_end';
 /** The transfer event of an end this flow made names its request, so a repeat finds its own work. */
@@ -115,7 +115,7 @@ export class FxConversionEnds {
       }
       const c = await endable(tx, asked.transferId, true);
       await agreesWithKnownFill(tx, asked.transferId, c, asked.vendorFilled);
-      await reopenReturnedCase(tx, asked.transferId, { actorId: by.partyId, actorRole: by.role }, now);
+      await reopenCase(tx, asked.transferId, returnedCaseKey(asked.transferId), { actorId: by.partyId, actorRole: by.role }, now);
       const req = await this.approvals.request({ kind: KIND, subject, scope: 'platform', requestedBy: by, payload: asked }, now, { tx });
       await this.written('propose', req, by, reason, now, tx);
       return req;

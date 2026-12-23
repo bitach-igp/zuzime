@@ -21,6 +21,8 @@ let host: SimulatorHost;
 let svc: FxService;
 /** A second instance, as a second worker: its sweep has a cursor of its own. */
 let other: FxService;
+/** Another instance: its sweep starts from the first conversion. */
+let fresh: () => FxService;
 let privateKey: CryptoKey;
 let now = new Date('2026-11-10T09:00:00Z');
 let member = '';
@@ -30,14 +32,20 @@ let seq = 0;
 const vendor = {
   mode: 'ok' as 'ok' | 'outage',
   during: undefined as undefined | { key: string; run: () => Promise<void> },
+  /** Keys the vendor refuses, and every key it was asked to fill. */
+  refused: new Set<string>(),
+  asked: [] as string[],
   quote: (input: Parameters<FxPort['quote']>[0]) => host.simulators.fx.quote(input),
   convert: async (quoteId: string, key: string) => {
+    vendor.asked.push(key);
+    if (vendor.refused.has(key)) throw new FxError('VALIDATION_FAILED', 'scripted refusal');
     if (vendor.mode === 'outage') throw new FxError('PROVIDER_UNAVAILABLE', 'scripted outage');
     const filled = await host.simulators.fx.convert(quoteId, key);
     if (vendor.during?.key === key) {
       const { run } = vendor.during;
       vendor.during = undefined;
       await run();
+      if (vendor.refused.has(key)) throw new FxError('VALIDATION_FAILED', 'scripted refusal');
     }
     return filled;
   },
@@ -61,6 +69,7 @@ beforeAll(async () => {
   const deps = { db, port: vendor, rates: s.rates, ledger: s.ledger, accounts: s.accounts, transfers: s.transfers, memberships: s.memberships, plans: s.plans, flags: s.flags };
   svc = new FxService(deps);
   other = new FxService(deps);
+  fresh = () => new FxService(deps);
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -468,5 +477,117 @@ describe('after a settlement is corrected (T-1970)', () => {
     const reserve = await correction(settle.reserveToCorrect as string);
     expect(reserve).not.toHaveProperty('reserveToCorrect');
     expect(body(await call('GET', '/v1/admin/ledger-corrections', undefined, 'fin-1'))['items'].find((x: { id: string }) => x.id === settle.id)).not.toHaveProperty('reserveToCorrect');
+  });
+});
+
+describe('a settlement reversed while the amount is still set aside (T-1970)', () => {
+  const sweepAll = () => fresh().voidStale(new Date(now.getTime() + STALE_CONVERSION_MS + 1), STALE_CONVERSION_MS, 100, 1000);
+  const ils = async () => (await app.services.accounts.purses(member)).find((p) => p.currency === 'ILS')!.available.minor;
+  const reverse = async (journalKey: string) => app.services.ledger.reverse((await journalId(journalKey))!, `${uuidv7(now)}:reverse`, { effectiveAt: now });
+  /** Runs `body` while no transfer can be settled: the process stops between the journal and the transfer. */
+  const stoppingAtSettle = async (body: () => Promise<unknown>) => {
+    const { transfers } = app.services;
+    const apply = transfers.apply.bind(transfers);
+    transfers.apply = async (id, event, when, extra) => {
+      if (event === 'settle') throw new Error('the process stopped');
+      return apply(id, event, when, extra);
+    };
+    try {
+      await body();
+    } finally {
+      transfers.apply = apply;
+    }
+  };
+  async function posted() {
+    const key = `fx-end-${++seq}`;
+    tick();
+    await app.services.rates.publishFromPort('USD/ILS', 3_710_000n, now);
+    const q = await svc.quote(member, { from: { minor: '1000', currency: 'USD' }, to: 'ILS' }, `${key}-q`, now);
+    const before = { usd: await usd(), ils: await ils() };
+    await stoppingAtSettle(() => quiet(svc.convert(member, { quoteId: q.quoteId }, key, now)));
+    return { key, id: (await app.services.transfers.byKey(key))!.id, quoteId: q.quoteId, before };
+  }
+  async function reversed() {
+    const c = await posted();
+    await reverse(settleKey(c.key));
+    return c;
+  }
+  const untouched = async (c: { key: string; id: string; before: { usd: bigint; ils: bigint } }) => {
+    expect([await stateOf(c.key), await journalId(`${c.key}:unreserve`), await usd(), await ils()]).toEqual(['submitted', undefined, c.before.usd - 1000n, c.before.ils]);
+    expect(await caseRow(c.id, 'settlement_reversed')).toMatchObject({ status: 'open', payload: { reason: 'settlement_reversed', reserveJournalId: await journalId(reserveKey(c.key)) } });
+  };
+
+  describe.each(['would fill', 'would refuse'])('a vendor that %s', (vendorWould) => {
+    const script = (key: string) => void (vendorWould === 'would refuse' && vendor.refused.add(key));
+
+    it('the sweep asks it nothing, moves nothing and opens a case for finance', async () => {
+      const c = await reversed();
+      script(c.key);
+      const asked = vendor.asked.filter((k) => k === c.key).length;
+      await sweepAll();
+      await sweepAll();
+      expect(vendor.asked.filter((k) => k === c.key)).toHaveLength(asked);
+      await untouched(c);
+    });
+
+    it("the member's retry is refused with the same outcome", async () => {
+      const c = await reversed();
+      script(c.key);
+      expect(await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now))).toMatchObject({ name: 'DomainError', code: 'IDEMPOTENCY_CONFLICT' });
+      await untouched(c);
+    });
+  });
+
+  describe.each(['the member\'s retry', 'the sweep'])('posted and reversed while %s was at the vendor', (who) => {
+    const run = async (then: 'fills' | 'refuses') => {
+      const c = await unanswered();
+      const before = { usd: (await usd()) + 1000n, ils: await ils() };
+      vendor.during = {
+        key: c.key,
+        run: async () => {
+          await stoppingAtSettle(() => quiet(sweepAll()));
+          await reverse(settleKey(c.key));
+          if (then === 'refuses') vendor.refused.add(c.key);
+        },
+      };
+      if (who === 'the sweep') await quiet(sweepAll());
+      else expect(await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now))).toMatchObject({ name: 'DomainError' });
+      expect(vendor.during).toBeUndefined();
+      await untouched({ ...c, before });
+    };
+
+    it('a fill does not settle it with the reversed journal', () => run('fills'));
+    it('a refusal does not fail it and strand the amount', () => run('refuses'));
+  });
+
+  it('finance then returns the amount by a correction and ends it: the member has what they had, once', async () => {
+    const c = await reversed();
+    await sweepAll();
+    const proposed = await call('POST', '/v1/admin/ledger-corrections', { journalId: await journalId(reserveKey(c.key)), reason: 'the settlement was reversed' }, 'fin-1', ['finance'], { 'idempotency-key': `corr-key-${++seq}` });
+    expect(proposed.status).toBe(201);
+    for (const who of ['fin-2', 'fin-3']) expect((await call('POST', `/v1/admin/ledger-corrections/${body(proposed)['id']}/approve`, undefined, who)).status).toBe(200);
+    expect([await usd(), await ils(), await stateOf(c.key)]).toEqual([c.before.usd, c.before.ils, 'submitted']);
+    await sweepAll();
+    expect([(await caseRow(c.id, 'settlement_reversed')).status, (await caseRow(c.id)).status]).toEqual(['dismissed', 'open']);
+    expect(body(await end(c.id, { vendorFilled: true }))).toMatchObject({ ended: { state: 'failed' } });
+    await sweepAll();
+    await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
+    expect([await usd(), await ils(), await stateOf(c.key)]).toEqual([c.before.usd, c.before.ils, 'failed']);
+    expect((await caseRow(c.id, 'filled_after_end')).status).toBe('open');
+  });
+
+  it('with the settlement in force the amount of an open conversion cannot be corrected', async () => {
+    const c = await posted();
+    const refused = await call('POST', '/v1/admin/ledger-corrections', { journalId: await journalId(reserveKey(c.key)), reason: 'too soon' }, 'fin-1', ['finance'], { 'idempotency-key': `corr-key-${++seq}` });
+    expect([refused.status, body(refused)['detail']]).toEqual([409, expect.stringContaining('has not ended')]);
+  });
+
+  it('a case for it that was closed by hand is opened again', async () => {
+    const c = await reversed();
+    await sweepAll();
+    const first = await caseRow(c.id, 'settlement_reversed');
+    expect((await call('POST', `/v1/admin/cases/${first.id}/decisions`, { decision: 'dismissed', note: 'closed by hand' }, 'fin-2')).status).toBe(200);
+    await sweepAll();
+    expect((await caseRow(c.id, 'settlement_reversed')).status).toBe('open');
   });
 });

@@ -82,6 +82,7 @@ const REASON_WORDS: Record<string, string> = {
   amount_differs: 'A deposit recorded by hand for this line has a different amount.',
   kyb_blocked: "The institution's KYB does not allow deposits yet.",
   reserve_returned: 'The amount set aside for this conversion was returned by a ledger correction, and the conversion has not ended. Finance ends it below with what the vendor\'s statement shows.',
+  settlement_reversed: 'The settlement of this conversion was reversed and its amount is still set aside, so nothing moves by itself. With a ledger correction, correct the reserve journal named below; the conversion then comes back as a returned reserve, which finance ends.',
   filled_after_end: 'This conversion ended as not converted and the vendor filled it. Nothing is booked for the fill: settle the position with the vendor.',
 };
 export const reasonWords = (reason: unknown): string | undefined => (typeof reason === 'string' ? REASON_WORDS[reason] : undefined);

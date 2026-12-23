@@ -118,8 +118,17 @@ describe('T-1970 ending a conversion from its case', () => {
     expect((await held.data.getOpsCase(id))!.status).toBe('open');
   });
 
+  it('says plainly that an approved request that did not end cannot be withdrawn', async () => {
+    await post(FRED, ask);
+    const made = await only();
+    vi.spyOn(held.data, 'listFxConversionEnds').mockResolvedValue([{ ...made, status: 'approved', approvals: 2 }]);
+    expect(await page()).toContain('cannot be withdrawn');
+    expect(await page()).toContain('value="fx_end_propose"');
+  });
+
   it('says in words why each of these cases is open', () => {
     expect(reasonWords('reserve_returned')).toContain('returned by a ledger correction');
     expect(reasonWords('filled_after_end')).toContain('Nothing is booked');
+    expect(reasonWords('settlement_reversed')).toContain('correct the reserve journal');
   });
 });

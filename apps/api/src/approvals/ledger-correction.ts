@@ -9,7 +9,8 @@
 // from, and put back in force after it. A conversion's reserve is stricter (T-1968): once any journal has reversed it, it stays returned, so
 // a correction of that reversal is refused, and so is one that would put the settlement back in force. Lock order: the transfer's row, then
 // the hold's lock when the journal is also a card hold's (the card steps post no transfer id today; both rules apply to one that has both),
-// then the balance rows.
+// then the balance rows. One open transfer is the exception (T-1970): the reserve of a `submitted` conversion whose settlement was reversed
+// is corrected, because no step of the conversion settles, returns or fails it any more.
 // The journals of a load (T-2013) are not corrected while a refund of that load is under way or once it was made (wallet/load-refunds.ts). The
 // load's row is the turn: a correction holds it and only reads the refund, never waiting for the refund's row; the create of a closure's refund
 // takes the load's row, and its submit the refund's row, then the load's. Each looks there at what the other committed.
@@ -20,7 +21,7 @@ import type { AuditService } from '../audit/service.ts';
 import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
-import { inForce, reserveKey, reserveOf } from '../fx/service.ts';
+import { inForce, reserveKey, reserveOf, settlementOf } from '../fx/service.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import type { TransferKind } from '../transfers/service.ts';
@@ -106,7 +107,9 @@ const transferRule = (root: FirstJournal, transferId: string): Rule => ({
     const aside = stepOf(ASIDE, t.key, root.key);
     const over = stepOf(OVER, t.key, root.key);
     if (conversion && aside && root.depth > 0) refuse('The correction of a conversion reserve is final');
-    if (!TERMINAL_STATES.has(t.state)) refuse(`The transfer of this journal is ${t.state} and has not ended: wait for its end, then correct the journal`);
+    // T-1970: an open conversion whose settlement was reversed has no step left that would return its reserve: that correction is its way out.
+    const onHold = conversion && aside !== undefined && !putsBack && t.state === 'submitted' && (await settlementOf(at, t.key))?.standing === false;
+    if (!TERMINAL_STATES.has(t.state) && !onHold) refuse(`The transfer of this journal is ${t.state} and has not ended: wait for its end, then correct the journal`);
     const refund = t.kind === 'load' ? await refundOfLoad(at, { id: transferId, partyId: t.member }) : undefined;
     if (refund && TERMINAL_STATES.has(refund.state)) refuse(`A refund of this load was made (${refund.id}): its journals stay as they are`);
     if (refund) refuse(`A refund of this load is under way (${refund.id}): wait for its end`);
