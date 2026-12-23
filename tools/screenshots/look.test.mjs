@@ -2,11 +2,12 @@
 // a run, and the list of screens. No browser and no stack, so this runs wherever `pnpm test` does.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ROOT } from './lib.mjs';
-import { fileName, leaks, loadScreens, parseArgs, personaKeys, routeFiles, screenProblems, scrollsSideways, selectorOf } from './look-lib.mjs';
+import { busyPorts, fileName, leaks, loadScreens, parseArgs, personaKeys, routeFiles, screenProblems, scrollsSideways, selectorOf } from './look-lib.mjs';
 
 const KEYS = ['home', 'settings', 'amount'];
 const OUT = path.join(os.tmpdir(), 'look-out');
@@ -105,4 +106,14 @@ test('a broken entry is reported', () => {
   assert.deepEqual(found({ steps: [{ fill: 'x', value: '1' }, { click: 'y' }] }), []);
   assert.deepEqual(found({ skip: 'every seeded persona has answered it' }), []);
   assert.deepEqual(found({ skip: true }), ['b: "skip" says why the seeded data cannot show the screen']);
+});
+
+test('a port that something answers on is busy, so a second stack is not pictured by mistake', async (t) => {
+  const server = net.createServer();
+  t.after(() => server.close()); // or a failed assert leaves it listening and the run never ends
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  const { port } = server.address();
+  assert.deepEqual(await busyPorts([port]), [port]);
+  await new Promise((done) => server.close(done));
+  assert.deepEqual(await busyPorts([port]), []);
 });

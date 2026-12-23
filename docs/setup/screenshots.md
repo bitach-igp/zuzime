@@ -120,9 +120,11 @@ node tools/screenshots/look.mjs --screens home,settings --modes light,dark --loc
 | `--screens` | every screen | keys from `look-screens.json` |
 | `--modes`, `--locales` | `light,dark`, `en,he` | |
 | `--widths`, `--text` | `390,320`, `1,2` | a picture is 844 high at 2x; `--full` makes it as high as the screen scrolls |
-| `--attach` | off | use the stack that `node tools/screenshots/stack.mjs` left up, so that several runs share one start |
+| `--attach` | off | use the stack that `node tools/screenshots/stack.mjs` left up, so that several runs share one start. Only your own checkout's: it serves that checkout's code |
 
 A file is `<screen>-<locale>-<mode>-<width>-<text>.png`. `NODE_PATH` is not needed: Playwright is `apps/demo`'s.
+
+Without `--attach` the run stops when one of the stack's ports is already answering: it would picture that stack's code.
 
 The run fails, after taking the rest, when a screen scrolls sideways (the picture is still written), shows something like
 a token or a card number (no picture), does not show its test id, or sends the member on to another screen.

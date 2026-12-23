@@ -3,6 +3,7 @@
 // written again here). No Playwright import: the tests run without a browser.
 /* global document, window, history, dispatchEvent, PopStateEvent, getComputedStyle, Node -- used inside the browser page (page.evaluate) */
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -58,6 +59,21 @@ export const scrollsSideways = ({ scrollWidth, clientWidth }) => scrollWidth > c
 
 /** record.mjs's assertClean rule: a bearer or step-up token, or a card number. */
 export const leaks = (text) => /eyJ[\w-]{10,}\.[\w-]{10,}\./.test(text) || /\b(?:\d[ -]?){13,19}\b/.test(text);
+
+/**
+ * The ports something already answers on. stack.mjs waits for an answer, not for its own server, so beside another
+ * stack it would seem to start and the pictures would be of that one's code.
+ */
+export async function busyPorts(ports) {
+  const answers = (port) =>
+    new Promise((done) => {
+      const socket = net.connect({ port, host: 'localhost' });
+      socket.once('connect', () => (socket.destroy(), done(true)));
+      socket.once('error', () => done(false));
+    });
+  const busy = await Promise.all(ports.map(answers));
+  return ports.filter((_, i) => busy[i]);
+}
 
 // ---------------------------------------------------------------- the list of screens
 

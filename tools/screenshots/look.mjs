@@ -9,8 +9,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { demoRequire, ROOT } from './lib.mjs';
-import { enlargeText, fileName, leaks, loadScreens, openRoute, parseArgs, restoreText, runSteps, scrollBoxes, scrollsSideways, selectorOf, signIn } from './look-lib.mjs';
-import { startStack, URLS } from './stack.mjs';
+import { busyPorts, enlargeText, fileName, leaks, loadScreens, openRoute, parseArgs, restoreText, runSteps, scrollBoxes, scrollsSideways, selectorOf, signIn } from './look-lib.mjs';
+import { PORTS, startStack, URLS } from './stack.mjs';
 
 const all = loadScreens();
 const opts = parseArgs(process.argv.slice(2), { keys: all.map((s) => s.key), root: ROOT });
@@ -99,6 +99,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => void stop()
 try {
   fs.mkdirSync(opts.out, { recursive: true });
   if (!opts.attach) {
+    const busy = await busyPorts(Object.values(PORTS));
+    if (busy.length) throw new Error(`Port ${busy.join(', ')} is in use: another stack is up. Wait for it, or --attach if it is yours.`);
     log('Starting the stack...');
     stack = await startStack();
   }
