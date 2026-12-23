@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, Secret } from '@zuz/domain';
 import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { LedgerCorrections } from '../approvals/ledger-correction.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -18,7 +19,7 @@ import { TransferService } from '../transfers/service.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { settleKey, type LoadInput, type LoadService } from './loads.ts';
-import { applyClosedRefund, closedRefundKey, markRefundRead, openUnconfirmedRefundCase, pendingClosedRefunds, REFUND_UNCONFIRMED_AFTER_MS } from './load-closed.ts';
+import { applyClosedRefund, closedKey, closedRefundKey, markRefundRead, openUnconfirmedRefundCase, pendingClosedRefunds, REFUND_UNCONFIRMED_AFTER_MS } from './load-closed.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
 
 let db: TestDatabase;
@@ -235,6 +236,34 @@ describe('TST-WAL-005: a pending refund of a closed member\'s load is followed t
     const cs = await refundCases(m.transfer.id);
     expect(cs).toHaveLength(1);
     expect(cs[0]).toMatchObject({ status: 'open', payload: { loadTransferId: m.transfer.id, refundTransferId: m.rt.id, failureCode: 'REFUND_REFUSED', was: 'REFUND_UNCONFIRMED' } });
+  });
+
+  // T-2013 (REQ-LED-001): the money of a refused load leaves suspense by its refund or by a correction of its booking, never by both.
+  it.each(['under way', 'made', 'refused'] as const)('a correction of the suspense booking when the refund is %s: only a refund that was refused leaves it to finance, and the money leaves suspense once', async (how) => {
+    const m = await pendingRefund({ 'under way': '+12125550821', made: '+12125550822', refused: '+12125550823' }[how]);
+    const booking = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [closedKey(m.key)])).rows[0]!.id;
+    const corrections = new LedgerCorrections(db, app.services.approvals, app.services.ledger, app.services.audit);
+    const finance = () => ({ partyId: uuidv7(), role: 'finance' });
+    const propose = (n: number) => corrections.propose({ journalId: booking, reason: 'returned by hand', idempotencyKey: `t2013-${how}-${n}` }, finance(), NOW);
+    const refusal = (words: string) => ({ code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining(`A refund of this load ${words} (${m.rt.id})`) as unknown });
+    await expect(propose(1)).rejects.toMatchObject(refusal('is under way'));
+    const end = async (status: 'succeeded' | 'failed') => {
+      host.simulators.funding.settleRefund(m.refundId, status);
+      return (await applyClosedRefund(m.deps, m.rt, await host.simulators.funding.getRefund(m.refundId), later(12 * 60_000))).state;
+    };
+    if (how === 'refused') {
+      expect(await end('failed')).toBe('failed');
+      const { id } = await propose(2);
+      await corrections.approve(id, finance(), NOW);
+      expect((await corrections.approve(id, finance(), NOW)).reversal).toBeDefined();
+    } else {
+      expect(await suspenseNet(m.transfer.id, m.rt.id)).toBe(-5_000n);
+      expect(await end('succeeded')).toBe('settled');
+      if (how === 'made') await expect(propose(2)).rejects.toMatchObject(refusal('was made'));
+    }
+    expect(await count('select count(*)::int as n from ledger.journal where reverses_id = $1', [booking])).toBe(how === 'refused' ? 1 : 0);
+    expect(await suspenseNet(m.transfer.id, m.rt.id)).toBe(0n);
+    expect(await partnerNet(m.transfer.id, m.rt.id)).toBe(0n);
   });
 
   it('U1 stale settled: the sweep read `submitted` and still holds it; the refund settles meanwhile; the 24-hour case is then not opened (decided under the lock), suspense nets zero', async () => {

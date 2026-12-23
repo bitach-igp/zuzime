@@ -1,11 +1,13 @@
 // GET and PATCH /me/notification-preferences (T-1843, REQ-NOT-001). The signed-in member's own row only:
 // the party id comes from the principal. `channels` is stored but not part of this API.
 import { DomainError } from '@zuz/domain';
-import { DEFAULT_PREFERENCES, type Preferences } from '@zuz/ports';
+import type { Preferences } from '@zuz/ports';
+import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler } from '../http.ts';
 import { asLanguage, memberLanguage } from './language.ts';
 import type { PostgresPreferenceStore } from './preferences.ts';
+import { MemberPreferences } from './zone.ts';
 
 const OPT_OUT = ['money', 'service', 'marketing'] as const;
 const ALWAYS_ON = ['security', 'emergency'] as const;
@@ -43,7 +45,8 @@ function parsePatch(body: unknown): Partial<Preferences> {
   return patch;
 }
 
-export function notificationPreferenceHandlers(d: { store: PostgresPreferenceStore; db: Database }): Record<string, Handler> {
+export function notificationPreferenceHandlers(d: { store: PostgresPreferenceStore; identity: Pick<IdentityRepository, 'findUser'>; db: Database }): Record<string, Handler> {
+  const preferences = new MemberPreferences(d.store, d.identity);
   const view = async (partyId: string, p: Preferences) => ({
     language: p.language ?? null,
     effectiveLanguage: await memberLanguage(d.db, partyId),
@@ -55,11 +58,11 @@ export function notificationPreferenceHandlers(d: { store: PostgresPreferenceSto
   return {
     getNotificationPreferences: route(async (req) => {
       const { partyId } = requirePrincipal(req);
-      return ok(await view(partyId, (await d.store.get(partyId)) ?? DEFAULT_PREFERENCES));
+      return ok(await view(partyId, await preferences.get(partyId)));
     }),
     updateNotificationPreferences: route(async (req) => {
       const { partyId } = requirePrincipal(req);
-      return ok(await view(partyId, await d.store.set(partyId, parsePatch(req.body), req.now)));
+      return ok(await view(partyId, await preferences.inForce(partyId, await d.store.set(partyId, parsePatch(req.body), req.now))));
     }),
   };
 }

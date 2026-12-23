@@ -2037,7 +2037,7 @@ export interface paths {
         };
         /**
          * The funder's read of a paid-for member's card, for the controls screen
-         * @description REQ-CRD-005 (T-1973). The funder of the owner's membership only, while it is active, past_due or paused. Anyone else, the owner (who reads getCard) and a former funder included, answers 404 NOT_FOUND alike. No card type, limits, agent setting, wallet token, shipping, spend or balance.
+         * @description REQ-CRD-005 (T-1973). The funder of the owner's membership only, while it is active, past_due or paused. Anyone else, the owner (who reads getCard, a member who funds themselves included) and a former funder included, answers 404 NOT_FOUND alike. No card type, limits, agent setting, wallet token, shipping, spend or balance.
          */
         readonly get: operations["getFunderCardControls"];
         readonly put?: never;
@@ -2047,7 +2047,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Change card controls; funder-set controls are locked for members
-         * @description REQ-CRD-004/005. Idempotent. The answer to the funder carries an empty `tokens`.
+         * @description REQ-CRD-004/005. Idempotent. The owner of the card, or the funder of the owner's membership while it is active, past_due or paused (404 otherwise); a member who funds themselves is the owner. The owner is answered Card, the funder FunderCard. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`.
          */
         readonly patch: operations["updateCardControls"];
         readonly trace?: never;
@@ -2103,7 +2103,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Freeze, unfreeze or close (lost or stolen) a card
-         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder may freeze and unfreeze the member's card; the answer to the funder carries an empty `tokens` and no `shipping`. Idempotent.
+         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent.
          */
         readonly post: operations["setCardStatus"];
         readonly delete?: never;
@@ -3923,7 +3923,7 @@ export interface paths {
         };
         /**
          * The member's notification preferences
-         * @description REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency message and a sign-in code are sent whatever is chosen here. `quietHours` is the member's local time in `timeZone`: quiet hours hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of their latest agreement, else `en`. Today only the per diem notices and the notices of money added to the wallet read `optOut`, `timeZone` and `quietHours`; other messages are sent without reading them. A notice that follows the member's language is sent in `effectiveLanguage`, and any other notice in English; a help case is opened in `effectiveLanguage`.
+         * @description REQ-NOT-001. The stored choices, or the defaults for a member who has stored none. A security alert, an emergency message and a sign-in code are sent whatever is chosen here. `timeZone` is the zone in force: a member who chose none has the zone of their phone's country. `quietHours` is the member's local time in `timeZone`: quiet hours hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. null means no quiet hours. `effectiveLanguage` is the member's notice language: `language`, else the language of their latest agreement, else `en`. Apart from security alerts, emergency messages and sign-in codes, every notice to the member reads `optOut`, `timeZone` and `quietHours`: payments and payment requests between members, an invited person who joined, payouts, money added to the wallet, per diem, an assistant's proposals, eSIM plans, and the membership payments of the person who makes them. An invitation goes to the contact it names and reads none of these choices. A notice to the member is sent in `effectiveLanguage`, or in English when that cannot be read; a sign-in code is sent in the language its request names, and an invitation in one chosen from the contact. A help case is opened in `effectiveLanguage`.
          */
         readonly get: operations["getNotificationPreferences"];
         readonly put?: never;
@@ -3933,7 +3933,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Change the member's notification preferences
-         * @description REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice. `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset. `quietHours` hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
+         * @description REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice. `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset; a member who chose none has the zone of their phone's country, and the answer names it. `quietHours` hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
          */
         readonly patch: operations["updateNotificationPreferences"];
         readonly trace?: never;
@@ -5889,7 +5889,7 @@ export interface components {
             readonly last4: string;
             /** @description Control keys the funder set; disabled for the member with a reason (REQ-CRD-005) */
             readonly lockedByFunder: readonly string[];
-            /** @description Physical cards only; read from the processor, never stored here */
+            /** @description Physical cards only; read from the processor, never stored here. Absent from a change's answer when the processor could not be read after the change. */
             readonly shipping?: {
                 /** Format: date-time */
                 readonly activatedAt?: string;
@@ -11698,13 +11698,13 @@ export interface operations {
             };
         };
         readonly responses: {
-            /** @description Card */
+            /** @description The card after the change; Card for the owner, FunderCard for the funder */
             readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
                 };
                 content: {
-                    readonly "application/json": components["schemas"]["Card"];
+                    readonly "application/json": components["schemas"]["Card"] | components["schemas"]["FunderCard"];
                 };
             };
             readonly default: components["responses"]["Problem"];
@@ -11806,13 +11806,13 @@ export interface operations {
             };
         };
         readonly responses: {
-            /** @description The card after the change */
+            /** @description The card after the change; Card for the owner, FunderCard for the funder */
             readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
                 };
                 content: {
-                    readonly "application/json": components["schemas"]["Card"];
+                    readonly "application/json": components["schemas"]["Card"] | components["schemas"]["FunderCard"];
                 };
             };
             readonly default: components["responses"]["Problem"];
