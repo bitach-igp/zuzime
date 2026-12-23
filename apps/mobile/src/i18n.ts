@@ -325,6 +325,8 @@ const en = {
   'card.tokens.suspended': 'Paused',
   'card.tokens.deleted': 'Removed',
   'card.stepUp': 'Confirm with your passkey to continue.',
+  'card.controls.closed.title': 'Your card is closed',
+  'card.controls.closed.body': 'A closed card has no controls to change.',
   'card.controls.title': 'Card controls',
   'card.controls.atm': 'ATM withdrawals',
   'card.controls.online': 'Online purchases',
@@ -1728,6 +1730,10 @@ const he: Record<CopyKey, string> = {
   'card.tokens.suspended': 'מושהה',
   'card.tokens.deleted': 'הוסר',
   'card.stepUp': 'אשרו עם מפתח הגישה כדי להמשיך.',
+  // DRAFT, unreviewed (T-1950): joins the open Hebrew copy review.
+  'card.controls.closed.title': 'הכרטיס שלך סגור',
+  // DRAFT, unreviewed (T-1950): joins the open Hebrew copy review.
+  'card.controls.closed.body': 'לכרטיס סגור אין הגדרות שאפשר לשנות.',
   'card.controls.title': 'הגדרות כרטיס',
   'card.controls.atm': 'משיכות מכספומט',
   'card.controls.online': 'קניות אונליין',

@@ -14,15 +14,18 @@ import { READ_MS, unansweredAsks } from '../../src/unanswered-asks.ts';
 import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { EsimInstallView } from './esim/install.tsx';
 import { createEsimModel, forgetEsimPurchase, heldPurchases } from './esim.model.ts';
+import { createHubModel } from './hub.model.ts';
+import { ClubHubView } from './index.tsx';
 import { EsimPlansView } from './esim.tsx';
 
 // The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
-const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[] }));
+const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[], width: 390, fontScale: 1 }));
 vi.mock('react-native', async (orig) => {
   const real = await orig<typeof ReactNative>();
   return {
     ...real,
     useColorScheme: () => 'light',
+    useWindowDimensions: () => ({ width: phone.width, height: 844, scale: 1, fontScale: phone.fontScale }),
     Platform: {
       ...real.Platform,
       get OS() {
@@ -47,6 +50,8 @@ afterEach(() => {
   cleanup();
   phone.os = 'web';
   phone.listeners.length = 0;
+  phone.width = 390;
+  phone.fontScale = 1;
 });
 
 const plan: CatalogueItem = { sku: 'esim-il-5gb-30d', kind: 'esim', title: 'Israel 5 GB / 30 days', price: { minor: '1500', currency: 'USD' } };
@@ -1013,5 +1018,36 @@ describe('an eSIM answer that lands between the line and the press (T-1962)', ()
     await r.release(0);
     await r.release(1);
     expect(heldIds()).toEqual(['o1']);
+  });
+});
+
+describe('M25 the add-on tiles (T-1950, TST-UX-001)', () => {
+  async function tiles(locale: Locale = 'en') {
+    const club = { getCapabilities: async () => ({ features: { 'esim.airalo': true, 'insurance.coverGenius': true }, entitlements: {} }) } as unknown as ClubApi;
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={memoryRouter('/club')}>
+          <ClubHubView model={createHubModel({ club, router: memoryRouter('/club') })} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    return [screen.getByTestId('addon-esim'), screen.getByTestId('addon-insurance')];
+  }
+  const basis = (els: HTMLElement[]) => els.map((el) => getComputedStyle(el).flexBasis);
+
+  it('stand two to a row, mirrored in Hebrew', async () => {
+    const got = await tiles('he');
+    expect(basis(got)).toEqual(['47%', '47%']);
+    expect(got.map((el) => getComputedStyle(el).direction)).toEqual(['rtl', 'rtl']);
+  });
+
+  it.each([
+    ['on a narrow phone', 320, 1],
+    ['with large text', 390, 2],
+  ])('stand one to a row %s, so that no word is broken', async (_name, width, fontScale) => {
+    phone.width = width;
+    phone.fontScale = fontScale;
+    expect(basis(await tiles())).toEqual(['100%', '100%']);
   });
 });

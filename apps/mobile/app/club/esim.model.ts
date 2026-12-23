@@ -187,6 +187,8 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
   let mine: number | undefined;
   /** The keys whose words this screen has shown. */
   const shownWords = new Set<string>();
+  /** Moves with each usage read: only the newest one is shown (T-1950). */
+  let usageRead = 0;
 
   const failure = (e: unknown): CopyKey =>
     errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : errorIs(e, { code: 'NOT_FOUND' }) ? 'checkout.notFound' : 'common.error.generic';
@@ -393,11 +395,14 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     },
 
     async loadUsage(iccid) {
+      const read = ++usageRead;
       store.patch({ status: 'loading', error: undefined });
       try {
         const u = await deps.esim.getUsage(iccid);
+        if (read !== usageRead) return;
         store.patch({ status: 'ready', usage: usageView(u, deps.now()) });
       } catch (e) {
+        if (read !== usageRead) return;
         store.patch({ status: 'error', error: failure(e) });
       }
     },
