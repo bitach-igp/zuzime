@@ -1100,6 +1100,65 @@ describe('money calls carry a fresh passkey step-up (T-0524)', () => {
   });
 });
 
+describe('the built app adds a passkey (T-1747, REQ-AUTH-006)', () => {
+  const MEMBER = '01890000-0000-7000-8000-00000000000a';
+  const accessToken = `h.${btoa(JSON.stringify({ sub: MEMBER }))}.s`;
+
+  it('one attempt asks for one step-up, and both requests carry it with the access token; a second asks again; sign-up and recovery send none', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const sent: { path: string; auth: string | null; stepUp: string | null }[] = [];
+    let taps = 0;
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      const headers = new Headers(init?.headers);
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      sent.push({ path, auth: headers.get('authorization'), stepUp: headers.get('x-step-up') });
+      const stepUp = path === '/v1/auth/step-up';
+      const reply = body['response'] ? (stepUp ? { stepUpToken: `su_${++taps}` } : { credentialId: 'x' }) : { options: { challenge: 'c1' } };
+      return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const get = vi.fn(async () => ({ toJSON: () => ({ signed: 'c1' }) }));
+    vi.stubGlobal('PublicKeyCredential', { parseRequestOptionsFromJSON: (o: unknown) => o });
+    const deps = createRootDeps({ apiUrl: 'http://localhost:3000/v1', appEnv: 'preview' }, { fetch, credentials: { get, create: vi.fn() } as unknown as CredentialsContainer });
+    deps.session.signIn({ accessToken, refreshToken: 'r', accessExpiresAt: '2099-01-01T00:00:00Z' });
+    const auth = `Bearer ${accessToken}`;
+    for (const stepUp of ['su_1', 'su_2']) {
+      sent.length = 0;
+      const { store } = await deps.api.passkeysAndDevices.startPasskey(MEMBER);
+      await store({ id: 'r' });
+      expect(sent).toEqual([
+        ...[0, 1].map(() => ({ path: '/v1/auth/step-up', auth, stepUp: null })),
+        ...[0, 1].map(() => ({ path: '/v1/auth/passkeys/register', auth, stepUp })),
+      ]);
+    }
+    expect(get).toHaveBeenCalledTimes(2);
+    deps.session.signOut();
+    deps.session.setOtpSession('otps_1');
+    sent.length = 0;
+    for (const purpose of ['register', 'recovery'] as const) await deps.api.auth.registerPasskey({ purpose });
+    expect(sent).toEqual([0, 1].map(() => ({ path: '/v1/auth/passkeys/register', auth: 'Bearer otps_1', stepUp: null })));
+  });
+
+  it('a platform says whether it can make a passkey: the phone from its module, the browser from what it has', async () => {
+    const { chooseAuthenticator } = await layoutFor('preview');
+    const phone = (supported: boolean) => ({ ...fakeNativeStore(), passkey: { ...fakePasskey().passkey, isSupported: () => supported } }) as Parameters<typeof chooseAuthenticator>[2];
+    expect([true, false].map((on) => chooseAuthenticator(() => undefined, undefined, phone(on), 'preview').supported?.())).toEqual([true, false]);
+    const credentials = { get: vi.fn(), create: vi.fn() } as unknown as CredentialsContainer;
+    expect(chooseAuthenticator(() => undefined, credentials).supported?.()).toBe(false);
+    vi.stubGlobal('PublicKeyCredential', {});
+    expect(chooseAuthenticator(() => undefined, credentials).supported?.()).toBe(true);
+  });
+
+  it('a browser that already has this passkey says so when one is being made, and only then', async () => {
+    const { chooseAuthenticator } = await layoutFor('preview');
+    vi.stubGlobal('PublicKeyCredential', { parseCreationOptionsFromJSON: (o: unknown) => o, parseRequestOptionsFromJSON: (o: unknown) => o });
+    const refuse = () => Promise.reject(new DOMException('', 'InvalidStateError'));
+    const browser = chooseAuthenticator(() => undefined, { create: refuse, get: refuse } as unknown as CredentialsContainer);
+    await expect(browser.create({})).rejects.toMatchObject({ code: 'PASSKEY_EXISTS' });
+    await expect(browser.get({})).rejects.toMatchObject({ name: 'InvalidStateError' });
+  });
+});
+
 describe('build config', () => {
   it('refuses plain http unless the host is localhost, and names the key, never the value', async () => {
     const { parseMobileConfig } = await import('../src/config.ts');
@@ -2253,7 +2312,7 @@ const WAYS: Record<string, WayOut> = {
   'payout/[id]': 'back', 'payout/index': 'back', 'payout/new': 'back',
   'per-diem/fee-authorization': 'back', 'per-diem/index': 'back',
   'settings/appearance': 'back', 'settings/assistants/index': 'back', 'settings/assistants/proposal': 'back', 'settings/close': 'back', 'settings/currency': 'back',
-  'settings/funding-links': 'back', 'settings/index': 'back', 'settings/legal': 'back', 'settings/name': 'back', 'settings/notifications': 'back', 'settings/profile': 'back', 'settings/qualification': 'back', 'settings/referral': 'back', 'settings/sign-in-methods': 'back',
+  'settings/funding-links': 'back', 'settings/index': 'back', 'settings/legal': 'back', 'settings/name': 'back', 'settings/notifications': 'back', 'settings/passkeys': 'back', 'settings/profile': 'back', 'settings/qualification': 'back', 'settings/referral': 'back', 'settings/sign-in-methods': 'back',
   'wallet/index': 'back', 'wallet/transaction': 'back',
   // Signing in, what is owed before the app, links from outside and the first-time choice: the card keeps these without a header back.
   '(auth)/sign-in': 'own', '(auth)/consent': 'own', '(auth)/profile': 'own', '(auth)/invite': 'own', '(auth)/join': 'own', '(auth)/link': 'own', intent: 'own',
@@ -2628,6 +2687,7 @@ const HELD: [route: string, at: string, screen: Held][] = [
   ['settings/close', '/settings/close', { view: view(() => import('./settings/close.tsx'), 'CloseView'), ready: { mode: 'ready', busy: false, needsStepUp: false, closure: { state: 'open', balances: [], refunds: [] } }, writes: { 'closing the account': { busy: true } } }],
   ['settings/funding-links', '/settings/funding-links', { view: view(() => import('./settings/funding-links.tsx'), 'FundingLinksView'), ready: { mode: 'ready', funders: [], funded: [] }, writes: { 'ending a link': { busy: 'l' } } }],
   ['settings/sign-in-methods', '/settings/sign-in-methods', { view: view(() => import('./settings/sign-in-methods.tsx'), 'SignInMethodsView'), ready: { mode: 'ready', methods: [], busy: false, hasBrowser: true }, writes: { 'adding or removing a method': { busy: true } }, reads: { 'the provider\'s page open, which leaving ends': { adding: 'google', methods: [{ provider: 'google', linked: false }] } } }],
+  ['settings/passkeys', '/settings/passkeys', { view: view(() => import('./settings/passkeys.tsx'), 'PasskeysView'), ready: { passkeys: { mode: 'ready', items: [] }, devices: { mode: 'ready', items: [] }, canAdd: true, adding: false, busy: false, reading: false }, writes: { 'removing a passkey or signing a device out': { busy: true }, 'adding a passkey': { adding: true } }, reads: { 'the lists read again': { reading: true } } }],
   ['settings/assistants/index', '/settings/assistants', { view: view(() => import('./settings/assistants/index.tsx'), 'AssistantsView'), ready: { status: 'ready', grants: [] }, writes: { 'revoking a grant': { grants: [{ id: 'g', clientName: 'c', clientId: 'x', scopes: [], createdAt: '2026-11-01T00:00:00Z', revoking: true }] } } }],
   ['settings/assistants/proposal', '/settings/assistants/proposal', { view: view(() => import('./settings/assistants/proposal.tsx'), 'ProposalView'), ready: { mode: 'ready', items: [], busy: false, needsStepUp: false }, extra: () => ({ load: async () => undefined }), writes: { 'approving or declining': { busy: true } } }],
   ['connect/[id]', '/connect/x', { view: view(() => import('./connect/[id].tsx'), 'ConnectView'), ready: { mode: 'ready', busy: false, needsStepUp: false, kept: [], request: { client: { name: 'n' }, scopes: [] } }, writes: { 'connecting or declining': { busy: true } } }],
