@@ -341,6 +341,38 @@ that build is in the stores.
 A permission string and the privacy manifest are part of the native build: a change to either reaches members with a new native build and
 its store submission, not with an over-the-air update.
 
+### The sign-in browser (T-1919)
+
+"Continue with Apple" and "Continue with Google" open the phone's own sign-in browser. Two native modules serve it, both pinned exactly
+and loaded only by `apps/mobile/src/native-bindings.native.ts`:
+
+- `expo-web-browser` 58.0.8 opens `ASWebAuthenticationSession` on iOS and a custom tab on Android, and answers the address it ends on.
+- `expo-crypto` 58.0.9 gives the 32 random bytes of the verifier and its SHA-256.
+
+Neither has a permission, a permission string or a privacy manifest of its own, and neither needs an entry under `plugins` in `app.json`.
+The required-reason check above applies to both: confirm it against the build's own generated report. A development client made before
+these modules were added does not hold them: make a new one before running this code on a phone.
+
+The return address is `zuz://auth/social`, the fixed address the API sends the browser to (`SOCIAL_APP_ADDRESS` in
+`apps/api/src/auth/social-flow.ts`). It uses the `zuz` scheme already in `app.json`. It is not a page: as a link it moves nothing in an
+open app, and an app launched by it starts at home. What is registered at Apple and Google is the API's own callback, never this address.
+
+The buttons show only while the API lists both providers (`auth.social.enabled`) and never on the web build.
+
+**Phone checks (H)**, on one iPhone and one Android phone with a build that holds the modules, in an environment where the flag is on and
+the test member has linked both accounts:
+
+1. Each provider signs the linked member in, and the app goes on as after a passkey.
+2. Cancel on the provider's page, and closing the browser, each return to the sign-in screen with no message and the passkey button ready.
+3. The browser closes by itself after the sign-in; on Android also look at the list of recent apps.
+4. An Apple or Google account linked to nobody gets the line that says to sign in with the passkey first.
+5. Stop the app while the browser is open, then finish on the provider's page: the app starts on the sign-in screen, signed out, with the
+   passkey button ready.
+6. On Android, leave the provider's page for another app (a code from an authenticator) and come back to the page through the recent apps.
+7. The two buttons in light and dark, in English and Hebrew, and at the largest text size. A designer compares both marks, the outlines
+   and the text size with Apple's and Google's current button rules; the marks in the app are drawn from their outlines, not taken from
+   the brands' kits.
+
 ## 8. How an Apple or Google reviewer sees the app (decision D4, taken 2026-12-03)
 
 **Approach:** submit the **`review`** build, which is a store-distribution build **pointed at staging, with the simulators on**,

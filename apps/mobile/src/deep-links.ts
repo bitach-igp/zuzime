@@ -5,6 +5,9 @@
 /** The one host in `applinks` and the Android intent filter. The same for every build. */
 export const LINK_HOST = 'zuzime.com';
 
+/** Where the sign-in browser ends (T-1919). `BrowserSignIn` reads it from the browser itself; as a link it opens nothing. */
+export const SOCIAL_RETURN_ADDRESS = 'zuz://auth/social';
+
 export interface AppLinkPath {
   readonly kind: 'exact' | 'prefix';
   readonly path: string;
@@ -54,7 +57,8 @@ function routeFor(segments: readonly string[], search: URLSearchParams): string 
 }
 
 /**
- * The expo-router path for a system URL. Request links (`https://<host>/r#<token>`) answer `/`: the token lives in the fragment,
+ * The expo-router path for a system URL, or `''` for the return address of a browser sign-in: Android hands it to the app as a link too, and
+ * it moves nothing, whether or not a flow is open. Request links (`https://<host>/r#<token>`) answer `/`: the token lives in the fragment,
  * the request-link holder (T-1136) reads the full URL from `Linking`, and no route or query string ever carries it.
  */
 export function systemPathFor(url: string, { linkHost }: LinkOptions): string {
@@ -65,6 +69,7 @@ export function systemPathFor(url: string, { linkHost }: LinkOptions): string {
     if (u.protocol === 'zuz:') {
       // zuz://invite?token=… : the first piece is parsed as the host, the rest as the path.
       if (u.hostname === '') return HOME;
+      if (`${u.protocol}//${u.hostname}${u.pathname}` === SOCIAL_RETURN_ADDRESS) return '';
       const rest = u.pathname === '' ? [] : u.pathname.split('/').slice(1);
       return routeFor([u.hostname, ...rest], u.searchParams);
     }

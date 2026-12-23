@@ -2,16 +2,22 @@
 // Screen smoke test through react-native-web: the passkey button is the primary action and no OTP
 // field is on the first screen (REQ-AUTH-002). Behaviour lives in signin.model.test.ts.
 import { describe, expect, it, vi } from 'vitest';
-import { act, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import type * as ReactNative from 'react-native';
 import { AuthenticatorProvider, fakeAuthenticator } from '../../src/passkeys.ts';
 import { RouterProvider, memoryRouter } from '../../src/navigation.ts';
 import { SessionProvider, memorySession } from '../../src/session.ts';
-import { ApiProvider, type Api, type AuthApi } from '../../src/api.ts';
+import { ApiProvider, type Api, type AuthApi, type SocialApi } from '../../src/api.ts';
+import { BrowserSignInProvider, type BrowserSignIn } from '../../src/browser-sign-in.ts';
+import { LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { ConsentGateProvider, createConsentGate } from '../../src/consent.ts';
 import { DeviceProvider, fakeDevice } from '../../src/device.ts';
 import type * as signinModel from './signin.model.ts';
 import { createSignInModel } from './signin.model.ts';
 import { SignInView, useSignInModel } from './sign-in.tsx';
+
+const phone = vi.hoisted(() => ({ scheme: 'light' as 'light' | 'dark' }));
+vi.mock('react-native', async (orig) => ({ ...(await orig<typeof ReactNative>()), useColorScheme: () => phone.scheme }));
 
 // Spy on the factory (the real one still runs) to see what the screen's hook hands the model.
 vi.mock('./signin.model.ts', async (orig) => {
@@ -105,12 +111,13 @@ describe('the first field of a step has focus (TST-APP-1935)', () => {
 });
 
 describe('the device name on the sign-in model (T-1254)', () => {
-  function mount(device: ReturnType<typeof fakeDevice>, status: { get: () => Promise<unknown> } = { get: async () => ({}) }) {
+  function mount(device: ReturnType<typeof fakeDevice>, status: { get: () => Promise<unknown> } = { get: async () => ({}) }, browser?: BrowserSignIn, social?: SocialApi) {
     vi.mocked(createSignInModel).mockClear();
     const Probe = () => (useSignInModel(), null);
     render(
       <DeviceProvider value={device}>
-        <ApiProvider value={{ auth: api, legal: {}, recipientProfile: {}, status } as unknown as Api}>
+        <ApiProvider value={{ auth: api, legal: {}, recipientProfile: {}, status, social } as unknown as Api}>
+         <BrowserSignInProvider value={browser}>
           <AuthenticatorProvider value={fakeAuthenticator()}>
             <SessionProvider value={memorySession('test-install')}>
               <RouterProvider value={memoryRouter()}>
@@ -120,6 +127,7 @@ describe('the device name on the sign-in model (T-1254)', () => {
               </RouterProvider>
             </SessionProvider>
           </AuthenticatorProvider>
+         </BrowserSignInProvider>
         </ApiProvider>
       </DeviceProvider>,
     );
@@ -140,8 +148,99 @@ describe('the device name on the sign-in model (T-1254)', () => {
     expect(await deps.referralFlag!()).toBe(false);
   });
 
+  it('the model receives the phone\'s browser and the social calls, and no browser key where there is none (T-1919)', () => {
+    const browser: BrowserSignIn = { run: async () => ({ status: 'cancelled' }), end: () => undefined };
+    const social = { providers: async () => ({ providers: [] }) } as unknown as SocialApi;
+    const deps = mount(fakeDevice({ platform: 'ios' }), undefined, browser, social);
+    expect(deps.browser).toBe(browser);
+    expect(deps.social).toBe(social);
+    expect('browser' in mount(fakeDevice({ platform: 'web' }), undefined, undefined, social)).toBe(false);
+  });
+
   it('on web there is no model name, so the model gets no deviceName key at all', () => {
     const deps = mount(fakeDevice({ platform: 'web', osVersion: '0', esimCapable: false }));
     expect('deviceName' in deps).toBe(false);
+  });
+});
+
+describe('the Apple and Google buttons (T-1919, TST-AUTH-004)', () => {
+  const run = vi.fn<BrowserSignIn['run']>(async () => ({ status: 'cancelled' }));
+  const PAIR = { accessToken: 'a', refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z', restrictedUntil: '2030-01-01T00:00:00Z' };
+  async function show(locale: Locale = 'en', providers: string[] = ['apple', 'google']) {
+    const social = { providers: async () => ({ providers }), start: async () => ({ url: 'https://p.example', expiresAt: '' }), exchange: async () => ({ tokens: PAIR }) } as unknown as SocialApi;
+    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router: memoryRouter(), now: () => new Date(), locale, social, browser: { run, end: () => undefined } });
+    cleanup();
+    render(<LocaleProvider value={locale}><SignInView model={model} /></LocaleProvider>);
+    await act(async () => {});
+    return model;
+  }
+  const button = (name: string) => screen.getByTestId(`signin-${name}`);
+  const look = (name: string) => {
+    const s = getComputedStyle(button(name));
+    return { fill: s.backgroundColor, minHeight: s.minHeight, paddingInline: s.paddingInlineStart || s.paddingLeft, radius: s.borderTopLeftRadius, border: s.borderTopWidth, align: s.alignSelf };
+  };
+
+  it.each([
+    ['en', 'Continue with Apple', 'Continue with Google'],
+    ['he', 'המשך עם Apple', 'המשך עם Google'],
+  ] as const)('in %s: the passkey comes first, then the two, each a button named for a screen reader', async (locale, apple, google) => {
+    await show(locale);
+    const order = screen.getAllByRole('button').map((b) => b.getAttribute('data-testid'));
+    const at = order.indexOf('signin-passkey');
+    expect(order.slice(at, at + 4)).toEqual(['signin-passkey', 'signin-apple', 'signin-google', 'signin-cant-use-passkey']);
+    expect(button('apple').getAttribute('aria-label')).toBe(apple);
+    expect(button('google').getAttribute('aria-label')).toBe(google);
+    expect(button('apple').textContent).toBe(apple);
+    expect(button('google').textContent).toBe(google);
+  });
+
+  it('they are alike in size and shape, dark text on white in light and in dark, and the row follows the reading direction', async () => {
+    try {
+      for (const scheme of ['light', 'dark'] as const) {
+        phone.scheme = scheme;
+        for (const locale of ['en', 'he'] as const) {
+          await show(locale);
+          expect(look('apple')).toEqual(look('google'));
+          expect(look('apple').fill).toBe('rgb(255, 255, 255)');
+          for (const [name, ink] of [['apple', 'rgb(0, 0, 0)'], ['google', 'rgb(31, 31, 31)']] as const) {
+            expect(getComputedStyle(within(button(name)).getByText(/Apple|Google/)).color, `${scheme} ${name}`).toBe(ink);
+            const row = getComputedStyle(within(button(name)).getByTestId(`signin-${name}-row`));
+            expect([row.flexDirection, row.direction]).toEqual(['row', locale === 'he' ? 'rtl' : 'ltr']);
+          }
+        }
+      }
+    } finally {
+      phone.scheme = 'light';
+    }
+  });
+
+  it('neither is there when the list is not both', async () => {
+    for (const list of [[], ['apple'], ['google']]) {
+      await show('en', list);
+      expect(screen.queryByTestId('signin-apple')).toBeNull();
+      expect(screen.queryByTestId('signin-google')).toBeNull();
+      expect(button('passkey')).toBeTruthy();
+    }
+  });
+
+  it('a press starts its flow, marks that button busy and leaves the passkey button ready', async () => {
+    let answer!: (a: { status: 'refused' }) => void;
+    run.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    await show();
+    await act(async () => void fireEvent.click(button('google')));
+    expect(button('google').getAttribute('aria-busy')).toBe('true');
+    expect(button('apple').getAttribute('aria-busy')).not.toBe('true');
+    expect(button('passkey').getAttribute('aria-disabled')).not.toBe('true');
+    await act(async () => answer({ status: 'refused' }));
+    expect(screen.getByTestId('signin-error').textContent).toContain('passkey');
+    expect(button('google').getAttribute('aria-busy')).not.toBe('true');
+  });
+
+  it('a held account sees the hold banner', async () => {
+    run.mockImplementationOnce(async () => ({ status: 'code', code: 'c', verifier: 'v' }));
+    await show();
+    expect(screen.queryByTestId('recovery-hold')).toBeNull();
+    await act(async () => void fireEvent.click(button('apple')));
+    expect(screen.getByTestId('recovery-hold')).toBeTruthy();
   });
 });
