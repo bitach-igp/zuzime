@@ -968,6 +968,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/institutions/{id}/staff/{partyId}/sso-unlink": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * End a staff member's single sign-on link and all their sessions
+         * @description REQ-AUTH-008, REQ-ADM-004 (T-1816). Admin staff only; audited. Ends the member's live link to the institution's identity provider, then every session they have, on every device. Their staff role is unchanged and they can still sign in with their passkey; removing them is removeAdminInstitutionStaff. Safe to repeat: when the link was ended before, the sessions are ended again and `unlinked` is false. A member who never had a link at this institution answers 404. It works whether `auth.orgSso` is on or off.
+         */
+        readonly post: operations["unlinkAdminInstitutionStaffSso"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/kyb/checks/{id}/dispose": {
         readonly parameters: {
             readonly query?: never;
@@ -6547,6 +6567,8 @@ export interface components {
             readonly phoneMasked?: string;
             /** @enum {string} */
             readonly role: "staff" | "finance" | "admin";
+            /** @description Whether they have a live single sign-on link at this institution. In the staff list only */
+            readonly ssoLinked?: boolean;
         };
         readonly InstitutionStatement: {
             readonly closing: components["schemas"]["Money"];
@@ -8002,6 +8024,12 @@ export interface components {
         readonly StaffSsoStartRequest: {
             readonly challenge: components["schemas"]["StaffSsoChallenge"];
             readonly deviceId: components["schemas"]["DeviceId"];
+        };
+        readonly StaffSsoUnlinked: {
+            /** @description The sessions this call ended */
+            readonly sessionsRevoked: number;
+            /** @description true: this call ended the link; false: it was ended before */
+            readonly unlinked: boolean;
         };
         readonly StaffStepUpRequest: {
             /** @description The authenticator's assertion; omit to receive options */
@@ -9947,6 +9975,40 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["InstitutionStaffMember"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly unlinkAdminInstitutionStaffSso: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+                readonly partyId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The link is ended, now or before, and the sessions with it */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffSsoUnlinked"];
                 };
             };
             readonly 401: components["responses"]["Problem"];

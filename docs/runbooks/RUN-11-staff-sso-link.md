@@ -8,7 +8,7 @@ RUN-10 is reserved for the staff removal path (T-1117). This alert is a page by 
 ## First five minutes
 1. Read the log line beside the metric: `staff.sso_link_written` or `staff.sso_invite_accepted`, with the institution id and nothing else. Find the audit row `institution.staff.idp_link` at that time for the institution: it names the party and the link id, never the IdP subject.
 2. Ask the institution's admin (not the linked person, and by a channel already on file) whether someone was expected to link their account or accept an invite at that time.
-3. Expected: note it in `#incidents`, close the page, done. Not expected or no answer within 30 minutes: unlink the identity (`StaffIdpLinks.unlink`, which writes `institution.staff.idp_unlink`) and revoke every session of the party, then continue below.
+3. Expected: note it in `#incidents`, close the page, done. Not expected or no answer within 30 minutes: a Zuz admin ends the link and every session of the party in one call, `unlinkAdminInstitutionStaffSso` (`POST /admin/institutions/{id}/staff/{partyId}/sso-unlink` with a reason and a staff step-up; it writes `institution.staff.idp_unlink`). It works with `auth.orgSso` on or off; if it fails, send it again: the answer `unlinked: false` with a session count means the link was already ended and the sessions are ended now. Then continue below.
 4. An accepted invite carries the invite's role. If the role is `admin`, check that the second-admin grant did not happen; admin roles still need it.
 
 ## Resolution path

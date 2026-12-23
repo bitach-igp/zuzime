@@ -6,12 +6,14 @@ import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
+import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { staffNames } from '../institutions/staff-names.ts';
+import { StaffIdpLinks } from '../institutions/staff-idp-link.ts';
 import { followStaffRole, InstitutionAdmin } from './institutions.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
@@ -174,7 +176,7 @@ describe('the staff list and staff labels read users in one query (T-0775)', () 
 
   it('lists every staff row in its order, with the masked phone of each one that still has an account', async () => {
     const r = await listed();
-    expect(r.items).toEqual(expected.map((s) => ({ partyId: s.partyId, institutionId: inst, role: s.role, active: s.active, createdAt: s.createdAt.toISOString(), ...(s.hasUser ? { phoneMasked: `•••• ${s.phone.slice(-4)}` } : {}) })));
+    expect(r.items).toEqual(expected.map((s) => ({ partyId: s.partyId, institutionId: inst, role: s.role, active: s.active, createdAt: s.createdAt.toISOString(), ssoLinked: false, ...(s.hasUser ? { phoneMasked: `•••• ${s.phone.slice(-4)}` } : {}) })));
     expect(r.items).toHaveLength(25);
     expect(r.pendingGrants).toEqual([]);
     expect(JSON.stringify(r)).not.toContain('+97250200');
@@ -418,6 +420,119 @@ describe('admin console: removing and changing a role are whole (T-1932, TST-ADM
     const before = await decisions(open);
     expect(await approve(open)).toMatchObject({ status: 409 });
     expect([await decisions(open), await status(open), (await row(party))!.active]).toEqual([before, 'awaiting_second_approval', false]);
+  });
+});
+
+describe('sso unlink: an admin ends a staff member\'s IdP link and sessions (T-1816, TST-AUTH-008)', () => {
+  const inst = uuidv7(NOW);
+  const other = uuidv7(NOW);
+  const SUBJECT = 'directory_user_t1816_secret';
+  let a: string;
+  let n = 0;
+  const links = () => new StaffIdpLinks({ db, audit: app.services.audit });
+  const unlink = (partyId: string, opts: { institution?: string; reason?: unknown; token?: string } = {}) =>
+    call('POST', `/v1/admin/institutions/${opts.institution ?? inst}/staff/${partyId}/sso-unlink`, { body: { reason: 'reason' in opts ? opts.reason : 'The link was not expected' }, token: opts.token ?? a });
+  const refresh = (refreshToken: string, deviceId: string) => call('POST', '/v1/auth/token/refresh', { body: { refreshToken, deviceId } });
+  const session = (partyId: string, deviceId = 'web') => app.services.tokens.issue({ partyId, deviceId });
+  const live = async (partyId: string) => (await app.services.identity.listSessions(partyId)).filter((s) => !s.revokedAt).length;
+  const audits = async (partyId: string) => (await db.query<{ actor_id: string; reason: string; payload: Record<string, unknown> }>(`select actor_id, reason, payload from audit.entry where subject = $1 and action = 'institution.staff.idp_unlink' order by seq`, [partyId])).rows;
+  const listed = async (partyId: string) => ((await call('GET', `/v1/admin/institutions/${inst}/staff`, { token: a })).body as { items: { partyId: string; ssoLinked?: boolean }[] }).items.find((i) => i.partyId === partyId);
+  /** An active staff member of `inst`, with an account and, unless `subject` is null, a live link. */
+  async function member(subject: string | null = `${SUBJECT}_${n}`): Promise<string> {
+    const partyId = uuidv7(NOW);
+    await app.services.identity.createUser({ partyId, phone: `+97250222${3000 + n++}`, status: 'active', roles: ['member', 'org_staff'], createdAt: NOW.toISOString() });
+    await db.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', true)`, [partyId, inst]);
+    if (subject) await links().link(inst, subject, partyId, { actorId: partyId, actorRole: 'org_staff' }, NOW);
+    return partyId;
+  }
+
+  beforeAll(async () => {
+    a = await staffToken('admin-a');
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Linked Yeshiva', 'IL'), ($2, 'Other Yeshiva', 'IL')`, [inst, other]);
+  });
+
+  it('with auth.orgSso off: 200 with the session count; the refresh token answers 401, and the passkey sign-in and the role still work', async () => {
+    expect(await app.services.flags.isOn('auth.orgSso')).toBe(false);
+    const s = app.services;
+    const started = await s.otp.start({ phone: '+972502224999', locale: 'he' });
+    const { otpSessionToken } = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
+    const device = new SimPasskeyDevice();
+    const input = { otpSessionToken: otpSessionToken!, deviceId: 'phone', deviceName: 'Phone' };
+    const first = (await s.passkeys.register({ ...input, response: await device.register((await s.passkeys.register(input)).options!) })).tokens!;
+    const { partyId } = await s.tokens.verifyAccess(first.accessToken);
+    await s.identity.setUserRoles(partyId, ['member', 'org_staff']);
+    await db.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', true)`, [partyId, inst]);
+    await links().link(inst, SUBJECT, partyId, { actorId: partyId, actorRole: 'org_staff' }, NOW);
+    const second = await session(partyId);
+    expect(await listed(partyId)).toMatchObject({ ssoLinked: true });
+
+    const r = await unlink(partyId);
+    expect([r.status, r.body]).toEqual([200, { unlinked: true, sessionsRevoked: 2 }]);
+    expect(await refresh(first.refreshToken, 'phone')).toMatchObject({ status: 401 });
+    expect(await refresh(second.refreshToken, 'web')).toMatchObject({ status: 401 });
+    expect((await s.identity.listSessions(partyId)).map((x) => x.revokedReason)).toEqual(['idp_unlink', 'idp_unlink']);
+    expect(await listed(partyId)).toMatchObject({ ssoLinked: false, role: 'staff', active: true });
+
+    const { options } = await s.passkeys.authenticate({ deviceId: 'phone' });
+    const again = await s.passkeys.authenticate({ deviceId: 'phone', response: await device.authenticate(options!) });
+    expect((await s.tokens.verifyAccess(again.tokens!.accessToken)).roles).toEqual(['member', 'org_staff']);
+  });
+
+  it('a failed revoke is finished by calling again, with one audit row in all', async () => {
+    const party = await member();
+    await session(party);
+    vi.spyOn(app.services.tokens, 'revokeAll').mockRejectedValueOnce(new Error('session store down'));
+    expect((await unlink(party)).status).toBe(500);
+    expect([(await listed(party))!.ssoLinked, await live(party)]).toEqual([false, 1]);
+    expect(await unlink(party)).toMatchObject({ status: 200, body: { unlinked: false, sessionsRevoked: 1 } });
+    expect(await live(party)).toBe(0);
+    expect(await unlink(party)).toMatchObject({ status: 200, body: { unlinked: false, sessionsRevoked: 0 } });
+    expect(await audits(party)).toHaveLength(1);
+  });
+
+  it('another role 403, no step-up 401, no staff token 401, a member token 403, a bad reason 422: the link and the session stay', async () => {
+    const party = await member();
+    await session(party);
+    for (const role of ['finance', 'compliance', 'ops', 'support']) {
+      const token = await (await staffFor(db, `t1816-${role}`, [role], { key: privateKey, now: NOW })).token(NOW);
+      expect((await unlink(party, { token })).status, role).toBe(403);
+    }
+    const url = `/v1/admin/institutions/${inst}/staff/${party}/sso-unlink`;
+    const bare = (headers: Record<string, string>) => dispatch(app, { method: 'POST', url, headers, rawBody: JSON.stringify({ reason: 'x' }), now: NOW });
+    expect(await bare({ authorization: `Bearer ${a}` })).toMatchObject({ status: 401, body: { code: 'STEP_UP_REQUIRED' } });
+    expect((await bare({})).status).toBe(401);
+    expect((await unlink(party, { token: await signIn(MIRIAM) })).status).toBe(403);
+    for (const reason of ['', '   ', undefined, 7, 'x'.repeat(501)]) expect((await unlink(party, { reason })).status, String(reason)).toBe(422);
+    expect([(await listed(party))!.ssoLinked, await live(party), await audits(party)]).toEqual([true, 1, []]);
+    expect((await unlink(party, { reason: 'x'.repeat(500) })).status).toBe(200);
+  });
+
+  it('a party of another institution, one never linked and an unknown one are the same 404, and no session ends', async () => {
+    const party = await member();
+    const never = await member(null);
+    await session(party);
+    await session(never);
+    for (const r of [await unlink(party, { institution: other }), await unlink(never), await unlink(uuidv7(NOW)), await unlink(party, { institution: uuidv7(NOW) }), await unlink('nope')]) {
+      expect(r).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
+    }
+    expect([await live(party), await live(never), (await listed(party))!.ssoLinked, (await listed(never))!.ssoLinked]).toEqual([1, 1, true, false]);
+    // A live link at another institution is not one of this list's.
+    const elsewhere = await member(null);
+    await db.query(`insert into org.staff_idp_link (id, institution_id, idp_subject, party_id, linked_at) values ($1, $2, $3, $4, $5)`, [uuidv7(NOW), other, `${SUBJECT}_elsewhere`, elsewhere, NOW]);
+    expect((await listed(elsewhere))!.ssoLinked).toBe(false);
+  });
+
+  it('no answer, audit row or log line contains the IdP subject; the audit row names the admin and the reason', async () => {
+    const party = await member();
+    const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((k) => vi.spyOn(console, k).mockImplementation(() => undefined));
+    const answers = [await call('GET', `/v1/admin/institutions/${inst}/staff`, { token: a }), await unlink(party), await unlink(party), await call('GET', `/v1/admin/institutions/${inst}/staff`, { token: a })];
+    const printed = logs.map((l) => l.mock.calls);
+    logs.forEach((l) => l.mockRestore());
+    expect(answers.map((r) => r.status)).toEqual([200, 200, 200, 200]);
+    const rows = await audits(party);
+    expect(rows).toMatchObject([{ actor_id: staffOf(db, 'admin-a').staffId, reason: 'The link was not expected', payload: { institutionId: inst } }]);
+    const chain = (await db.query('select * from audit.entry')).rows;
+    expect(JSON.stringify([answers, printed, chain])).not.toContain(SUBJECT);
   });
 });
 
