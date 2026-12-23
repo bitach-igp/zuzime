@@ -131,6 +131,54 @@ describe('staff IdP link (TST-AUTH-008, T-0789)', () => {
   });
 });
 
+describe('unlinkParty: the live link of one party in one institution (T-1816)', () => {
+  const ADMIN = { actorId: uuidv7(NOW), actorRole: 'admin' };
+  const SHIRA = uuidv7(NOW);
+  const DOV = uuidv7(NOW);
+  const SUBJECT = 'directory_user_t1816';
+  const unlinks = async (party: string) => (await db.query<{ actor_id: string; reason: string; payload: Record<string, unknown> }>(`select actor_id, reason, payload from audit.entry where action = 'institution.staff.idp_unlink' and subject = $1 order by seq`, [party])).rows;
+  const linksOf = async (party: string) => (await db.query<{ id: string; institution_id: string; unlinked_at: Date | null }>('select id, institution_id, unlinked_at from org.staff_idp_link where party_id = $1 order by linked_at, id', [party])).rows;
+
+  beforeAll(async () => {
+    await db.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $3, 'staff', true), ($2, $3, 'staff', true)`, [SHIRA, DOV, OHR]);
+  });
+
+  it('ends only the link of the named institution, with one audit row in the same transaction', async () => {
+    const link = await links.link(OHR, SUBJECT, SHIRA, SYSTEM, NOW);
+    await expect(links.unlinkParty(NER, SHIRA, ADMIN, LATER, 'Not expected')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(links.unlinkParty(OHR, DOV, ADMIN, LATER, 'Not expected')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    for (const [inst, party] of [['nope', SHIRA], [OHR, 'nope']] as const) await expect(links.unlinkParty(inst, party, ADMIN, LATER, 'Not expected')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await links.find(OHR, SUBJECT)).toBe(SHIRA);
+    const failing = { record: async () => Promise.reject(new Error('audit store down')) } as unknown as AuditService;
+    await expect(new StaffIdpLinks({ db, audit: failing }).unlinkParty(OHR, SHIRA, ADMIN, LATER, 'Not expected')).rejects.toThrow('audit store down');
+    expect(await links.find(OHR, SUBJECT)).toBe(SHIRA);
+    expect(await unlinks(SHIRA)).toEqual([]);
+
+    expect(await links.unlinkParty(OHR.toUpperCase(), SHIRA.toUpperCase(), ADMIN, LATER, 'Not expected')).toBe(true);
+    expect(await links.find(OHR, SUBJECT)).toBeUndefined();
+    expect((await linksOf(SHIRA)).map((r) => [r.id, r.unlinked_at?.toISOString()])).toEqual([[link.id, LATER.toISOString()]]);
+    expect(await unlinks(SHIRA)).toEqual([{ actor_id: ADMIN.actorId, reason: 'Not expected', payload: { institutionId: OHR, linkId: link.id } }]);
+  });
+
+  it('a repeat changes no row and writes no audit row', async () => {
+    const before = await linksOf(SHIRA);
+    expect(await links.unlinkParty(OHR, SHIRA, ADMIN, new Date('2026-11-24T11:00:00Z'), 'Again')).toBe(false);
+    expect(await linksOf(SHIRA)).toEqual(before);
+    expect(await unlinks(SHIRA)).toHaveLength(1);
+  });
+
+  it('the same subject can then be linked to another party, and that link stays when the first party is unlinked again', async () => {
+    await links.link(OHR, SUBJECT, DOV, SYSTEM, LATER);
+    expect(await links.unlinkParty(OHR, SHIRA, ADMIN, LATER, 'Again')).toBe(false);
+    expect(await links.find(OHR, SUBJECT)).toBe(DOV);
+  });
+
+  it('a clock behind the link\'s own ends the link at the time it began', async () => {
+    expect(await links.unlinkParty(OHR, DOV, ADMIN, NOW, 'Clock behind')).toBe(true);
+    expect((await linksOf(DOV))[0]!.unlinked_at!.toISOString()).toBe(LATER.toISOString());
+  });
+});
+
 describe('the shared subject rule (T-1122)', () => {
   it('1 to 255 characters, not blank, no control character; the same rule link() applies', () => {
     for (const ok of ['a', ' a ', 'x'.repeat(255), 'ünï-コード', 'a b']) expect(isValidSubject(ok), ok).toBe(true);

@@ -531,6 +531,9 @@ export class ClosureService {
    *    rows, the step-up rows of the member's other sessions, the one device row, and the audit chain last.
    *  - signing one device out (`auth/member-devices.ts`, T-1745): `identity.user_account` `for update`, the session rows of the device, its
    *    device row, and the audit chain last.
+   *  - ending the sessions of an unlinked staff member (`admin/institutions.ts` `unlinkStaffSso`, T-1816): `identity.user_account` `for update`,
+   *    the member's session rows, and the audit chain last. The link itself ends before, in a transaction of its own: its `org.staff_idp_link`
+   *    row, then the audit chain. A sign-in through the link only reads that row, behind the user row it shares.
    *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
    *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
    *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.
