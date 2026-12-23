@@ -1192,7 +1192,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1808](T-1808.md) | API | Finance reads ledger journals by id, transfer, party or account, and lists the ledger corrections (after T-0685; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1408). |
 | [T-1809](T-1809.md) | FEAT | Admin console: the ledger explorer finds a journal and shows its postings (after T-1808, T-0926; reviewer-money) | REQ-LED-001 | later · BUILT 2026-12-23 (#1418). |
 | [T-1810](T-1810.md) | FEAT | Admin console: a ledger correction is proposed, approved by two others and followed to its reversal (after T-1809, T-1495; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1433). |
-| [T-1811](T-1811.md) | API | Finance stops an allowance schedule (after T-0627; reviewer-money) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
+| [T-1811](T-1811.md) | API | Finance stops an allowance schedule (after T-0627; reviewer-money) | REQ-INS-003 | later · BUILT 2026-12-23 (#1437). |
 | [T-1812](T-1812.md) | FEAT | Institution console: finance stops an allowance schedule from its page (after T-1811, T-0610; reviewer) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
 | [T-1813](T-1813.md) | FEAT | Institution console: "Collect in the US" for a USD fee batch, with one payment page for each funder (after T-0652, T-0629; reviewer-money) | REQ-INS-023, REQ-INS-006 | later · BUILT 2026-12-23 (#1407). |
 | [T-1814](T-1814.md) | FEAT | Institution console: staff sign in through their institution's IdP, with the console relaying the browser binding (after T-0792, T-1123, T-1803; reviewer-money) | REQ-AUTH-008 | later · READY 2026-12-22 (build-ready). |
