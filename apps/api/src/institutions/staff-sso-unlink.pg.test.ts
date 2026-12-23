@@ -96,7 +96,7 @@ run('an unlink and a sign-in through the link take turns (T-1816, TST-AUTH-008)'
     const code = (await sso.callback({ code: 'c', state: s.body.state }, s.setCookie.split(';')[0], now)).location.split('#code=')[1]!;
 
     const signIn = () => sso.exchange({ code, verifier }, now);
-    const unlink = () => unlinkStaffSso(unlinker, { institutionId: inst, partyId: party, reason: 'Not expected' }, ADMIN, now);
+    const unlink = (audit: Pick<AuditService, 'record'> = unlinker.audit) => unlinkStaffSso({ ...unlinker, audit }, { institutionId: inst, partyId: party, reason: 'Not expected' }, ADMIN, now);
     /** Starts `x`, waits until it is behind the marker, starts `y`, waits until it queues behind `x` in `like`; then both run out. */
     async function race<X, Y>(x: () => Promise<X>, y: () => Promise<Y>, like: string): Promise<[PromiseSettledResult<X>, PromiseSettledResult<Y>]> {
       armed = true;
@@ -113,13 +113,16 @@ run('an unlink and a sign-in through the link take turns (T-1816, TST-AUTH-008)'
       }
       return Promise.allSettled([a, b!]);
     }
-    const reasons = async () => (await signer.identity.listSessions(party)).map((x) => x.revokedReason ?? 'live');
-    return { signIn, unlink, race, reasons, issuing };
+    // Sorted: the sessions share one clock time, so the list's own order falls to their random ids.
+    const reasons = async () => (await signer.identity.listSessions(party)).map((x) => x.revokedReason ?? 'live').sort();
+    const audited = async () => (await admin.query<{ payload: unknown }>(`select payload from audit.entry where action = 'institution.staff.sessions_ended' and subject = $1`, [party])).rows.map((r) => r.payload);
+    const issueAgain = () => signer.tokens.issue({ partyId: party, deviceId: 'phone' });
+    return { signIn, unlink, race, reasons, issuing, audited, issueAgain, inst, audit: unlinker.audit };
   }
 
   it('the sign-in first, its session written and not committed: the unlink waits for it and ends that session too', async () => {
     const w = await world('sign-in', 'insert into identity.session ');
-    const [signIn, unlink] = await w.race(w.signIn, w.unlink, 'identity.user_account%for update');
+    const [signIn, unlink] = await w.race(w.signIn, () => w.unlink(), 'identity.user_account%for update');
     expect(signIn.status).toBe('fulfilled');
     expect(unlink).toMatchObject({ status: 'fulfilled', value: { unlinked: true, sessionsRevoked: 2 } });
     expect(await w.reasons()).toEqual(['idp_unlink', 'idp_unlink']);
@@ -132,9 +135,20 @@ run('an unlink and a sign-in through the link take turns (T-1816, TST-AUTH-008)'
     started.catch(() => undefined);
     await Promise.race([w.issuing.at.p, started]);
     const goOn = () => (w.issuing.go.release(), started);
-    const [unlink, signIn] = await w.race(w.unlink, goOn, 'identity.user_account%for share');
+    const [unlink, signIn] = await w.race(() => w.unlink(), goOn, 'identity.user_account%for share');
     expect(unlink).toMatchObject({ status: 'fulfilled', value: { unlinked: true, sessionsRevoked: 1 } });
     expect(signIn).toMatchObject({ status: 'rejected', reason: { code: 'UNAUTHENTICATED' } });
     expect(await w.reasons()).toEqual(['idp_unlink']);
+  });
+
+  it('a repeat that ends sessions commits its audit row with them: a failure behind the row leaves neither', async () => {
+    const w = await world('unlink', 'no statement');
+    await w.unlink();
+    await w.issueAgain();
+    const failsBehind: Pick<AuditService, 'record'> = { record: async (...a) => (await w.audit.record(...a), Promise.reject(new Error('behind the row'))) };
+    await expect(w.unlink(failsBehind)).rejects.toThrow('behind the row');
+    expect([await w.reasons(), await w.audited()]).toEqual([['idp_unlink', 'live'], []]);
+    expect(await w.unlink()).toEqual({ unlinked: false, sessionsRevoked: 1 });
+    expect([await w.reasons(), await w.audited()]).toEqual([['idp_unlink', 'idp_unlink'], [{ institutionId: w.inst, sessions: 1 }]]);
   });
 });

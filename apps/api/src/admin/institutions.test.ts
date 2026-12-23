@@ -435,7 +435,7 @@ describe('sso unlink: an admin ends a staff member\'s IdP link and sessions (T-1
   const refresh = (refreshToken: string, deviceId: string) => call('POST', '/v1/auth/token/refresh', { body: { refreshToken, deviceId } });
   const session = (partyId: string, deviceId = 'web') => app.services.tokens.issue({ partyId, deviceId });
   const live = async (partyId: string) => (await app.services.identity.listSessions(partyId)).filter((s) => !s.revokedAt).length;
-  const audits = async (partyId: string) => (await db.query<{ actor_id: string; reason: string; payload: Record<string, unknown> }>(`select actor_id, reason, payload from audit.entry where subject = $1 and action = 'institution.staff.idp_unlink' order by seq`, [partyId])).rows;
+  const audits = async (partyId: string, action = 'idp_unlink') => (await db.query<{ actor_id: string; reason: string; payload: Record<string, unknown> }>(`select actor_id, reason, payload from audit.entry where subject = $1 and action = $2 order by seq`, [partyId, `institution.staff.${action}`])).rows;
   const listed = async (partyId: string) => ((await call('GET', `/v1/admin/institutions/${inst}/staff`, { token: a })).body as { items: { partyId: string; ssoLinked?: boolean }[] }).items.find((i) => i.partyId === partyId);
   /** An active staff member of `inst`, with an account and, unless `subject` is null, a live link. */
   async function member(subject: string | null = `${SUBJECT}_${n}`): Promise<string> {
@@ -478,16 +478,33 @@ describe('sso unlink: an admin ends a staff member\'s IdP link and sessions (T-1
     expect((await s.tokens.verifyAccess(again.tokens!.accessToken)).roles).toEqual(['member', 'org_staff']);
   });
 
-  it('a failed revoke is finished by calling again, with one audit row in all', async () => {
+  it('a failed revoke is finished by calling again: a repeat that ends sessions is audited with its own actor and reason, one that ends none writes nothing', async () => {
     const party = await member();
     await session(party);
     vi.spyOn(app.services.tokens, 'revokeAll').mockRejectedValueOnce(new Error('session store down'));
-    expect((await unlink(party)).status).toBe(500);
+    expect((await unlink(party, { reason: 'First call' })).status).toBe(500);
     expect([(await listed(party))!.ssoLinked, await live(party)]).toEqual([false, 1]);
-    expect(await unlink(party)).toMatchObject({ status: 200, body: { unlinked: false, sessionsRevoked: 1 } });
+    const b = await staffToken('admin-b');
+    expect(await unlink(party, { token: b, reason: 'Second call' })).toMatchObject({ status: 200, body: { unlinked: false, sessionsRevoked: 1 } });
     expect(await live(party)).toBe(0);
-    expect(await unlink(party)).toMatchObject({ status: 200, body: { unlinked: false, sessionsRevoked: 0 } });
-    expect(await audits(party)).toHaveLength(1);
+    const ended = [{ actor_id: staffOf(db, 'admin-b').staffId, reason: 'Second call', payload: { institutionId: inst, sessions: 1 } }];
+    expect(await audits(party, 'sessions_ended')).toEqual(ended);
+    expect(await unlink(party, { reason: 'Third call' })).toMatchObject({ status: 200, body: { unlinked: false, sessionsRevoked: 0 } });
+    expect(await audits(party, 'sessions_ended')).toEqual(ended);
+    expect(await audits(party)).toMatchObject([{ actor_id: staffOf(db, 'admin-a').staffId, reason: 'First call' }]);
+  });
+
+  it('the call that ends the link writes its one audit row; a repeat whose audit write fails ends no session', async () => {
+    const party = await member();
+    await session(party);
+    expect(await unlink(party)).toMatchObject({ status: 200, body: { unlinked: true, sessionsRevoked: 1 } });
+    expect([(await audits(party)).length, await audits(party, 'sessions_ended')]).toEqual([1, []]);
+    await session(party);
+    vi.spyOn(app.services.audit, 'record').mockRejectedValueOnce(new Error('audit store down'));
+    expect((await unlink(party)).status).toBe(500);
+    expect([await live(party), await audits(party, 'sessions_ended')]).toEqual([1, []]);
+    expect(await unlink(party)).toMatchObject({ status: 200, body: { unlinked: false, sessionsRevoked: 1 } });
+    expect(await audits(party, 'sessions_ended')).toHaveLength(1);
   });
 
   it('another role 403, no step-up 401, no staff token 401, a member token 403, a bad reason 422: the link and the session stay', async () => {
@@ -525,7 +542,7 @@ describe('sso unlink: an admin ends a staff member\'s IdP link and sessions (T-1
   it('no answer, audit row or log line contains the IdP subject; the audit row names the admin and the reason', async () => {
     const party = await member();
     const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((k) => vi.spyOn(console, k).mockImplementation(() => undefined));
-    const answers = [await call('GET', `/v1/admin/institutions/${inst}/staff`, { token: a }), await unlink(party), await unlink(party), await call('GET', `/v1/admin/institutions/${inst}/staff`, { token: a })];
+    const answers = [await call('GET', `/v1/admin/institutions/${inst}/staff`, { token: a }), await unlink(party), (await session(party), await unlink(party)), await call('GET', `/v1/admin/institutions/${inst}/staff`, { token: a })];
     const printed = logs.map((l) => l.mock.calls);
     logs.forEach((l) => l.mockRestore());
     expect(answers.map((r) => r.status)).toEqual([200, 200, 200, 200]);

@@ -979,7 +979,7 @@ export interface paths {
         readonly put?: never;
         /**
          * End a staff member's single sign-on link and all their sessions
-         * @description REQ-AUTH-008, REQ-ADM-004 (T-1816). Admin staff only; audited. Ends the member's live link to the institution's identity provider, then every session they have, on every device. Their staff role is unchanged and they can still sign in with their passkey; removing them is removeAdminInstitutionStaff. Safe to repeat: when the link was ended before, the sessions are ended again and `unlinked` is false. A member who never had a link at this institution answers 404. It works whether `auth.orgSso` is on or off.
+         * @description REQ-AUTH-008, REQ-ADM-004 (T-1816). Admin staff only; audited. Ends the member's live link to the institution's identity provider, then every session they have, on every device. Their staff role is unchanged and they can still sign in with their passkey; removing them is removeAdminInstitutionStaff. Safe to repeat: when the link was ended before, the sessions are ended again and `unlinked` is false, and a repeat that ends sessions is audited too, with its own reason. A member who never had a link at this institution answers 404. It works whether `auth.orgSso` is on or off.
          */
         readonly post: operations["unlinkAdminInstitutionStaffSso"];
         readonly delete?: never;
