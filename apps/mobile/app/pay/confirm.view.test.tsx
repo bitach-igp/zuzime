@@ -412,6 +412,14 @@ describe.each(['en', 'he'] as const)('M15 from a per-diem (T-1933, %s)', (locale
     expect(screen.queryByTestId('diem-kept')).toBeNull();
   });
 
+  it('has one primary button while an answer is missing: Done, with both ways out beside it (T-1952)', async () => {
+    await diemSheet(locale, { send: 'lost' });
+    await press('confirm-send');
+    const hex = mobileTheme.light.color.action.primary;
+    const primary = `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+    expect(['diem-retry', 'diem-check', 'flow-done'].map((id) => getComputedStyle(screen.getByTestId(id)).backgroundColor === primary)).toEqual([false, false, true]);
+  });
+
   it('a kept outcome is shown when the sheet opens, holds the button, and is closed only by the member', async () => {
     const d = diemWorld();
     const sends = d.run();
@@ -706,12 +714,15 @@ describe.each(['en', 'he'] as const)('the confirm sheet in the new look (%s, TST
     const real = vi.mocked(ReactNative.useWindowDimensions).getMockImplementation()!;
     vi.mocked(ReactNative.useWindowDimensions).mockImplementation(() => ({ width: 320, height: 640, scale: 2, fontScale: 2 }));
     try {
-      await sheet({}, { recipient: BOB, amountText: '1234567.89', currency: 'ILS' });
+      await sheet({}, { recipient: BOB, amountText: '123456789.50', currency: 'ILS' });
       const sum = screen.getByTestId('confirm-amount');
       const size = parseFloat(getComputedStyle(sum).fontSize);
       expect(size).toBe(amountSize(sum.textContent!, mobileTheme.light.typography.moneyHero.fontSize, 280, 2));
       expect(size).toBeLessThan(mobileTheme.light.typography.moneyHero.fontSize);
       expect(getComputedStyle(sum).whiteSpace).toBe('nowrap');
+      // The button names the same amount: with large text its number is not broken either.
+      const label = Array.from(screen.getByTestId('confirm-send').querySelectorAll('*')).find((e) => !e.children.length && e.textContent!.includes(sum.textContent!))!;
+      expect(parseFloat(getComputedStyle(label).fontSize)).toBeLessThan(mobileTheme.light.typography.button.fontSize);
     } finally {
       vi.mocked(ReactNative.useWindowDimensions).mockImplementation(real);
     }
@@ -759,6 +770,6 @@ describe.each(['en', 'he'] as const)('the summary of the steps is a line of labe
     await act(async () => undefined);
     const summary = screen.getByTestId('confirm-summary');
     expect(summary.textContent).not.toContain('·');
-    expect([...summary.children].map((e) => e.textContent)).toEqual(['Avi', COPY[locale]['profile.category.camper'], COPY[locale]['pay.basis.volunteering'], 'Org A', formatMoney({ minor: '5000', currency: 'ILS' }, locale)]);
+    expect(Array.from(summary.children).map((e) => e.textContent)).toEqual(['Avi', COPY[locale]['profile.category.camper'], COPY[locale]['pay.basis.volunteering'], 'Org A', formatMoney({ minor: '5000', currency: 'ILS' }, locale)]);
   });
 });

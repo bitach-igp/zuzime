@@ -116,7 +116,7 @@ export function PerDiemNotice({ model }: { model: PayModel }) {
       {lock.state === 'locked' ? (
         <>
           <Banner tone="warning" body={t('pay.perDiem.locked', locale)} testID="diem-locked" />
-          {lock.retry ? <Button label={t('pay.perDiem.retry', locale)} onPress={() => void model.diemRetry()} loading={s.busy} testID="diem-retry" /> : null}
+          {lock.retry ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.diemRetry()} loading={s.busy} testID="diem-retry" /> : null}
           <Button label={t('pay.perDiem.check', locale)} variant="secondary" onPress={() => void model.diemCheck()} loading={s.busy} testID="diem-check" />
         </>
       ) : null}
@@ -138,7 +138,7 @@ export function PerDiemNotice({ model }: { model: PayModel }) {
               {o.recipientName ? t('pay.perDiem.other', locale, { amount: `\u2068${formatMoney(o.amount, locale)}\u2069`, name: `\u2068${o.recipientName}\u2069` }) : formatMoney(o.amount, locale)}
             </Txt>
           ))}
-          <Button label={t('pay.perDiem.confirm', locale)} onPress={() => void model.diemConfirm()} loading={s.busy} testID="diem-confirm" />
+          <Button label={t('pay.perDiem.confirm', locale)} variant="secondary" onPress={() => void model.diemConfirm()} loading={s.busy} testID="diem-confirm" />
         </Card>
       ) : null}
     </>

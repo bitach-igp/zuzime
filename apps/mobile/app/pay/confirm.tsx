@@ -101,7 +101,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
         ) : done || over || ended || nothing ? (
           doneButton
         ) : (
-          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void send()} loading={s.busy} disabled={account && ((kept !== undefined && !fixable) || s.perDiemList !== 'ready' || row?.reach !== 'yes')} testID="confirm-send" />
+          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void send()} loading={s.busy} disabled={account && ((kept !== undefined && !fixable) || s.perDiemList !== 'ready' || row?.reach !== 'yes')} wholeNumbers testID="confirm-send" />
         )
       }
     >
