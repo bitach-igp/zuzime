@@ -2,7 +2,7 @@
 // declined. A paid request is told by the send's own `money.p2p_received`, so nothing here speaks of a payment.
 //
 // Each goes out after the change it tells of is committed and outside any transaction, and nothing here throws: a text that fails is one
-// line with the event and the request id, and is not sent again. As with `money.p2p_received` it goes at once, at any hour, without
+// line with the event and the request id, and is not sent again once its marker is taken. As with `money.p2p_received` it goes at once, at any hour, without
 // reading the member's quiet hours or categories (T-1853 moves these senders behind the gate that does). A closed account gets none.
 //
 // The payer is a person another member chose, so the arrival text has two more rules. A number on the opt-out list (opt-out.ts) gets
