@@ -708,6 +708,9 @@ describe('an eSIM purchase with no answer (T-1962)', () => {
     await t_.press();
     expect(t_.sent).toEqual(['key-1', 'key-1']);
     expect([t_.orders.size, t_.router.current(), unansweredAsks.open('me', 'esim')]).toEqual([1, '/club/esim/install', false]);
+    // Back on the same checkout, another press is answered with that order, not a second one.
+    await t_.press();
+    expect([t_.sent[2], t_.orders.size]).toEqual(['key-1', 1]);
   });
 
   it.each(['en', 'he'] as const)('another plan is bought only after the line about the first was shown and read (%s)', async (locale) => {
