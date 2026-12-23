@@ -2,6 +2,7 @@
 import type { Config, DesignTokens, PreprocessedTokens } from 'style-dictionary/types';
 
 export declare const TOKENS_FILE: string;
+export declare const MOBILE_TOKENS_FILE: string;
 export declare const MODES: readonly ['light', 'dark'];
 export type Mode = (typeof MODES)[number];
 
@@ -28,13 +29,20 @@ export interface BuildOptions {
   outDir?: string;
   /** Where to copy the native theme for committing; `null` skips the copy. */
   generatedFile?: string | null;
+  /** The app's override file (default tokens.mobile.json); `null` builds no app theme. */
+  mobileTokensFile?: string | null;
+  /** Where to copy the app theme (default: beside `generatedFile`); `null` skips the copy. */
+  mobileGeneratedFile?: string | null;
   silent?: boolean;
 }
 export interface BuildResult {
   outDir: string;
   files: { css: string; tailwind: string; native: string; json: string };
   generatedFile: string | null;
+  mobileFile: string | null;
+  mobileGeneratedFile: string | null;
 }
+export declare function mergeTokens(base: Record<string, unknown>, over: Record<string, unknown>): Record<string, unknown>;
 export declare function makeConfig(options?: Pick<BuildOptions, 'outDir' | 'silent'>): Config;
 export declare function buildTokens(options?: BuildOptions): Promise<BuildResult>;
 
