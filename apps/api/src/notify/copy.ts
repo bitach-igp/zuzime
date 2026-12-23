@@ -1,10 +1,16 @@
-// The words of every SMS and push notice, in English and Hebrew (T-1849, REQ-NOT-001): `config/notify-copy.json`, typed and loaded for tests and
+// The words of every SMS, push notice and email, in English and Hebrew (T-1849, T-1850, REQ-NOT-001): `config/notify-copy.json`, typed and loaded for tests and
 // tools. The file is a draft for review, and nothing in the running service reads it: a process takes its templates from its own bindings.
 //
 // `{{key}}` is a data key of the sender, the syntax the SMS and push adapters fill in (EUM, Twilio, Expo). They fill it with the value as it is,
 // and with nothing when the key is not passed. The shapes are the ones the bindings take, one channel at a time: EUM_SMS_TEMPLATES and
 // TWILIO_TEMPLATES are `{ template: { en, he } }`, the `sms` part, and EXPO_TEMPLATES is `{ template: { title: { en, he }, body: { en, he } } }`,
-// the `push` part. A binding holds one channel, so the channel names of this file and `review` are in none of them.
+// the `push` part. SES_TEMPLATES is `{ template: { en: { subject, html }, he: { subject, html } } }`, the `email` part. A binding holds one channel, so
+// the channel names of this file, `review` and `staffMails` are in none of them. `tools/notify-copy.mjs` prints the map of a binding.
+//
+// An email's `html` is a fragment. The SES adapter puts it in a document and escapes each value for HTML, so a value may stand in text or as the
+// whole of a quoted `href`, and nowhere else; an `href` takes only `inviteUrl`, which the service builds. `<bdi>`, `dir="auto"` and `dir="ltr"` keep a
+// name, a member's own words and an id in their own direction. `staffMails` names the mails to the staff mailbox: their words are in
+// docs/setup/notify-aws.md ("Zuz staff mails").
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { NoticeLanguage } from '@zuz/ports';
@@ -14,21 +20,28 @@ export const REVIEW_MARK = 'DRAFT, unreviewed (T-1849): joins the open Hebrew co
 
 type InBoth = Record<NoticeLanguage, string>;
 
+export interface MailCopy {
+  subject: string;
+  html: string;
+}
+
 export interface TemplateCopy {
+  email?: Record<NoticeLanguage, MailCopy>;
   sms?: InBoth;
   push?: { title: InBoth; body: InBoth };
 }
 
 export interface NoticeCopy {
   review: string;
+  staffMails: string[];
   templates: Record<string, TemplateCopy>;
 }
 
-/** One text of the file; an SMS is a body alone. */
+/** One text of the file; an SMS is a body alone, an email a subject and an HTML body. */
 export interface NoticeText {
   template: string;
-  channel: 'sms' | 'push';
-  part: 'title' | 'body';
+  channel: 'sms' | 'push' | 'email';
+  part: 'title' | 'body' | 'subject' | 'html';
   locale: NoticeLanguage;
   text: string;
 }
@@ -49,31 +62,46 @@ function inBoth(v: unknown, where: string): InBoth {
   return { en, he };
 }
 
+function mailInBoth(v: unknown, where: string): Record<NoticeLanguage, MailCopy> {
+  const both = only(v, ['en', 'he'], where);
+  const mail = (locale: NoticeLanguage): MailCopy => {
+    const { subject, html } = only(both[locale], ['subject', 'html'], `${where} ${locale}`);
+    if (typeof subject !== 'string' || subject === '' || typeof html !== 'string' || html === '') throw new Error(`${where} ${locale} needs a subject and an html`);
+    return { subject, html };
+  };
+  return { en: mail('en'), he: mail('he') };
+}
+
 /** The file's content, checked for shape: every text in both languages, and no key a reader would not see. */
 export function parseNoticeCopy(json: string): NoticeCopy {
-  const file = only(JSON.parse(json), ['review', 'templates'], 'the copy file');
+  const file = only(JSON.parse(json), ['review', 'staffMails', 'templates'], 'the copy file');
   if (typeof file['review'] !== 'string') throw new Error('the copy file has no review state');
+  const staffMails = file['staffMails'];
+  if (!Array.isArray(staffMails) || !staffMails.every((n) => typeof n === 'string')) throw new Error('staffMails is not a list of template names');
   if (!isPlain(file['templates'])) throw new Error('templates is not an object');
   const templates: Record<string, TemplateCopy> = {};
   for (const [name, value] of Object.entries(file['templates'])) {
-    const { sms, push } = only(value, ['sms', 'push'], name);
-    if (sms === undefined && push === undefined) throw new Error(`${name} has no channel`);
+    if (staffMails.includes(name)) throw new Error(`${name} is a staff mail, whose words are in docs/setup/notify-aws.md`);
+    const { email, sms, push } = only(value, ['email', 'sms', 'push'], name);
+    if (email === undefined && sms === undefined && push === undefined) throw new Error(`${name} has no channel`);
     const parts = push === undefined ? undefined : only(push, ['title', 'body'], `${name} push`);
     templates[name] = {
+      ...(email === undefined ? {} : { email: mailInBoth(email, `${name} email`) }),
       ...(sms === undefined ? {} : { sms: inBoth(sms, `${name} sms`) }),
       ...(parts ? { push: { title: inBoth(parts['title'], `${name} push title`), body: inBoth(parts['body'], `${name} push body`) } } : {}),
     };
   }
-  return { review: file['review'], templates };
+  return { review: file['review'], staffMails, templates };
 }
 
 export const loadNoticeCopy = (): NoticeCopy => parseNoticeCopy(readFileSync(fileURLToPath(new URL('../../../../config/notify-copy.json', import.meta.url)), 'utf8'));
 
 /** Every text of the file, one by one. */
 export function textsOf(copy: NoticeCopy): NoticeText[] {
-  return Object.entries(copy.templates).flatMap(([template, { sms, push }]) => {
+  return Object.entries(copy.templates).flatMap(([template, { email, sms, push }]) => {
     const both = (channel: NoticeText['channel'], part: NoticeText['part'], t: InBoth): NoticeText[] => (['en', 'he'] as const).map((locale) => ({ template, channel, part, locale, text: t[locale] }));
-    return [...(push ? [...both('push', 'title', push.title), ...both('push', 'body', push.body)] : []), ...(sms ? both('sms', 'body', sms) : [])];
+    const mail = (part: 'subject' | 'html') => (email ? both('email', part, { en: email.en[part], he: email.he[part] }) : []);
+    return [...mail('subject'), ...mail('html'), ...(push ? [...both('push', 'title', push.title), ...both('push', 'body', push.body)] : []), ...(sms ? both('sms', 'body', sms) : [])];
   });
 }
 

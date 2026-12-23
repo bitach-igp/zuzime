@@ -1,41 +1,48 @@
-// TST-NOT-001 (T-1849, REQ-NOT-001): the words of every SMS and push notice, in English and Hebrew, held to the senders in the source.
+// TST-NOT-001 (T-1849, T-1850, REQ-NOT-001): the words of every SMS, push notice and email, in English and Hebrew, held to the senders in the source.
 // A sender with no copy, copy with no sender, a placeholder its sender does not always give, and a text over its channel's length fail here.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { OTP_TTL_MS, smsSegments } from '@zuz/adapters';
+import { OTP_TTL_MS, SesNotifyAdapter, smsSegments, type SesSendInput } from '@zuz/adapters';
 import { money } from '@zuz/domain';
 import { describe, expect, it } from 'vitest';
+import { STAFF_MAIL_TEMPLATES } from '../config.ts';
 import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
+import { webLinks } from '../web-links.ts';
 import { noticeAmount } from './amount.ts';
 import { loadNoticeCopy, parseNoticeCopy, placeholders, REVIEW_MARK, textsOf, type NoticeCopy, type NoticeText } from './copy.ts';
-import { ELSEWHERE, ROOT, sends, sendsOf, SENDER_SOURCES, sourceFiles, type Send } from './copy-scan.ts';
+import { ELSEWHERE, ROOT, sends, sendsOf, type Send } from './copy-scan.ts';
 
 const copy = loadNoticeCopy();
 const texts = textsOf(copy);
 const { sent, unread } = sends();
-const COPIED = ['sms', 'push'] as const;
-const copied = (all: readonly Send[]) => all.filter((s) => (COPIED as readonly string[]).includes(s.channel));
+const PARTS: Record<string, readonly string[]> = { sms: ['body'], push: ['title', 'body'], email: ['subject', 'html'] };
+/** The sends whose words are in the file: all but the staff mails, which keep theirs in docs/setup/notify-aws.md. */
+const copied = (all: readonly Send[]) => all.filter((s) => PARTS[s.channel] && !s.template.startsWith('zuz_staff.'));
+/** What a reader sees of a text: an HTML body without its tags. */
+const shown = (t: NoticeText): string => (t.part === 'html' ? t.text.replace(/<[^>]*>/g, ' ').trim() : t.text);
 const at = (t: Pick<Send, 'template' | 'channel'>) => `${t.template} ${t.channel}`;
 const unique = (all: string[]) => [...new Set(all)].sort();
 
 /** What a sender names and the file lacks. */
 const missing = (all: readonly Send[], file: NoticeCopy) => {
   const held = new Set(textsOf(file).map((t) => `${at(t)} ${t.locale} ${t.part}`));
-  return unique(copied(all).flatMap((s) => (['en', 'he'] as const).flatMap((locale) => (s.channel === 'push' ? ['title', 'body'] : ['body']).map((part) => `${at(s)} ${locale} ${part}`))).filter((k) => !held.has(k)));
+  return unique(copied(all).flatMap((s) => (['en', 'he'] as const).flatMap((locale) => PARTS[s.channel]!.map((part) => `${at(s)} ${locale} ${part}`))).filter((k) => !held.has(k)));
 };
 
 /** The templates whose data holds a link. */
-const LINKED = ['funder.invite', 'funder.link_invite', 'institution.invite', 'institution.invite_reminder', 'institution.staff_invite'];
+const LINKED = ['funder.invite', 'funder.link_invite', 'funder.link_signup', 'institution.invite', 'institution.invite_reminder', 'institution.staff_invite'];
 
-/** The longest link the source can build: 24 random bytes in base64url after the longest address that ends in `?token=`. */
+/** The longest link the builder makes on the hosts it has by default: the token is 24 random bytes in base64url. */
 const longestLink = () => {
-  const bases = sourceFiles(SENDER_SOURCES).flatMap((f) => [...readFileSync(join(ROOT, f), 'utf8').matchAll(/'(https:\/\/[^'\s]+\?token=)'/g)].map((m) => m[1]!));
-  return bases.sort((a, b) => b.length - a.length)[0]! + 'w'.repeat(32);
+  const { studentInvite, funderJoin, funderLink, staffInvite } = webLinks({ production: false });
+  return [studentInvite, funderJoin, funderLink, staffInvite].map((link) => link('w'.repeat(32))).sort((a, b) => b.length - a.length)[0]!;
 };
 /** The longest value of each data key a text shows. A key that is not here has no length to check, so a text may not show it. */
 const LONGEST: Record<string, (locale: 'en' | 'he') => string[]> = {
   // The largest amount a row can hold, in each currency: a shekel sign or an isolate makes the whole SMS UCS-2.
   amount: (locale) => (['USD', 'ILS'] as const).map((currency) => noticeAmount(money(2n ** 63n - 1n, currency), locale)),
+  // `case_` and 12 characters of a hash (the concierge email bridge).
+  caseId: () => ['case_wwwwwwwwwwww'],
   code: () => ['000000'],
   days: () => ['3'],
   inviteUrl: () => [longestLink()],
@@ -47,16 +54,18 @@ const filled = (t: NoticeText): string[] =>
     if (!longest) throw new Error(`${at(t)} shows {{${key}}}, which has no longest value`);
     return all.flatMap((text) => longest(t.locale).map((value) => text.replaceAll(`{{${key}}}`, value)));
   }, [t.text]);
-/** Each text that is over its limit. */
+const LIMITS = { title: 50, body: 178, subject: 70 };
+/** Each text that is over its limit. An HTML body has none of its own: the whole map has one, which tools/notify-copy.mjs keeps. */
 const tooLong = (all: readonly NoticeText[]): string[] =>
   all.flatMap((t) => {
-    const over = filled(t).some((text) => (t.channel === 'sms' ? smsSegments(text).segments > 2 : [...text].length > (t.part === 'title' ? 50 : 178)));
+    const { channel, part } = t;
+    const over = part !== 'html' && filled(t).some((text) => (channel === 'sms' ? smsSegments(text).segments > 2 : [...text].length > LIMITS[part]));
     return over ? [`${at(t)} ${t.locale} ${t.part}`] : [];
   });
 
 const LINK = /https?:|www\.|\b[\w-]+\.(com|org|net|io|me|app|link|example|co\.il)\b/i;
 
-describe('TST-NOT-001 the words of the SMS and push notices', () => {
+describe('TST-NOT-001 the words of the SMS, push notices and emails', () => {
   it('the scan reads the template, the channel and the data of every sender', () => {
     expect(unread).toEqual([]);
     const seen = unique(sent.map((s) => s.file));
@@ -83,9 +92,9 @@ describe('TST-NOT-001 the words of the SMS and push notices', () => {
   });
 
   it('a new sender without copy fails', () => {
-    const planted = sendsOf('x.ts', "const NEW = 'a.new';\nclass S { run(to) { return this.d.notify.send({ channel: to.phone ? 'sms' : 'push', to, template: NEW, locale, data: { id }, category: 'money' }, key); } }");
+    const planted = sendsOf('x.ts', "const NEW = 'a.new';\nnotify.send({ channel: 'email', to, template: NEW, locale, data: { id } }, key);\nclass S { run(to) { return this.d.notify.send({ channel: to.phone ? 'sms' : 'push', to, template: NEW, locale, data: { id }, category: 'money' }, key); } }");
     expect(planted.unread).toEqual([]);
-    expect(missing(planted.sent, copy)).toEqual(['a.new push en body', 'a.new push en title', 'a.new push he body', 'a.new push he title', 'a.new sms en body', 'a.new sms he body']);
+    expect(missing(planted.sent, copy)).toEqual(['a.new email en html', 'a.new email en subject', 'a.new email he html', 'a.new email he subject', 'a.new push en body', 'a.new push en title', 'a.new push he body', 'a.new push he title', 'a.new sms en body', 'a.new sms he body']);
   });
 
   it('a sender whose template or channel the scan cannot read fails', () => {
@@ -124,15 +133,17 @@ describe('TST-NOT-001 the words of the SMS and push notices', () => {
   });
 
   it('a text missing in one language, an empty one and an unknown key are refused', () => {
-    const file = (value: unknown) => () => parseNoticeCopy(JSON.stringify({ review: 'x', templates: { 'a.b': value } }));
+    const file = (value: unknown) => () => parseNoticeCopy(JSON.stringify({ review: 'x', staffMails: ['a.c'], templates: { 'a.b': value } }));
     const t = { en: 'a', he: 'b' };
-    expect(file({ sms: t, push: { title: t, body: t } })).not.toThrow();
-    for (const bad of [{}, { sms: { en: 'a' } }, { sms: { en: 'a', he: '' } }, { sms: { en: '', he: 'b' } }, { sms: { ...t, fr: 'c' } }, { sms: t, whatsapp: t }, { push: { title: t } }, { push: { title: t, body: t, subtitle: t } }]) expect(file(bad), JSON.stringify(bad)).toThrow();
+    const mail = { subject: 's', html: 'h' };
+    expect(file({ sms: t, push: { title: t, body: t }, email: { en: mail, he: mail } })).not.toThrow();
+    for (const bad of [{}, { sms: { en: 'a' } }, { sms: { en: 'a', he: '' } }, { sms: { en: '', he: 'b' } }, { sms: { ...t, fr: 'c' } }, { sms: t, whatsapp: t }, { email: t }, { email: { en: mail } }, { email: { en: mail, he: { subject: 's' } } }, { email: { en: mail, he: { subject: 's', html: '' } } }, { email: { en: mail, he: { subject: '', html: 'h' } } }, { email: { en: mail, he: { ...mail, cc: 'x' } } }, { push: { title: t } }, { push: { title: t, body: t, subtitle: t } }]) expect(file(bad), JSON.stringify(bad)).toThrow();
+    for (const staffMails of [undefined, 'a.c', [1], ['a.b']]) expect(() => parseNoticeCopy(JSON.stringify({ review: 'x', staffMails, templates: { 'a.b': { sms: t } } })), JSON.stringify(staffMails)).toThrow();
   });
 
   it('no text is empty and no Hebrew text is the English one', () => {
     for (const t of texts) {
-      const words = t.text.replace(/\{\{\w+\}\}/g, '');
+      const words = shown(t).replace(/\{\{\w+\}\}/g, '');
       // The first letter decides the direction of the whole message, so a Hebrew text starts with a Hebrew one.
       expect(/\p{L}/u.exec(words)?.[0] ?? '', `${at(t)} ${t.locale}: ${t.text}`).toMatch(t.locale === 'he' ? /[א-ת]/ : /[A-Z]/);
       expect(t.text, at(t)).toBe(t.text.trim());
@@ -149,7 +160,7 @@ describe('TST-NOT-001 the words of the SMS and push notices', () => {
     expect(tooLong([sms('a'.repeat(200))])).toEqual([]);
     expect(tooLong([sms(`${'a'.repeat(200)}{{amount}}`)])).toHaveLength(1);
     expect(tooLong([sms('€'.repeat(154))])).toHaveLength(1);
-    expect(tooLong([{ ...sms('a'.repeat(51)), channel: 'push', part: 'title' }, { ...sms('a'.repeat(179)), channel: 'push' }])).toHaveLength(2);
+    expect(tooLong([{ ...sms('a'.repeat(51)), channel: 'push', part: 'title' }, { ...sms('a'.repeat(179)), channel: 'push' }, { ...sms('a'.repeat(71)), channel: 'email', part: 'subject' }])).toHaveLength(3);
   });
 
   it('the review mark is there', () => {
@@ -161,9 +172,9 @@ describe('TST-NOT-001 the words of the SMS and push notices', () => {
     expect(unique(copied(sent).filter((s) => s.keys.some((k) => /url|link/i.test(k))).map((s) => s.template))).toEqual(LINKED);
     for (const t of texts) {
       expect(t.text, at(t)).not.toMatch(LINK);
-      expect(placeholders(t.text).includes('inviteUrl'), at(t)).toBe(LINKED.includes(t.template));
+      expect(placeholders(t.text).includes('inviteUrl'), `${at(t)} ${t.part}`).toBe(LINKED.includes(t.template) && t.part !== 'subject');
       // Last, so nothing after it can be read as part of the address.
-      if (LINKED.includes(t.template)) expect(t.text.endsWith(': {{inviteUrl}}'), at(t)).toBe(true);
+      if (LINKED.includes(t.template) && t.channel === 'sms') expect(t.text.endsWith(': {{inviteUrl}}'), at(t)).toBe(true);
     }
   });
 
@@ -179,6 +190,8 @@ describe('TST-NOT-001 the words of the SMS and push notices', () => {
     for (const text of body('security.account_recovered')) expect(text).toMatch(new RegExp(`\\b${RECOVERY_HOLD_MS / 3_600_000}\\b`));
     // No other text states a number of its own.
     for (const t of texts) if (!['auth.otp', 'security.account_recovered'].includes(t.template)) expect(t.text, at(t)).not.toMatch(/\d/);
+    // Nor one in words.
+    for (const t of texts) if (t.channel === 'email') expect(shown(t), at(t)).not.toMatch(/\b(minutes?|hours?|days?|weeks?|months?)\b|דקות|שעות|ימים|שבוע|חודש/i);
   });
 
   it('the house rules hold: the spelling of Zuz, no phone number, no vendor, no request to reply', () => {
@@ -187,5 +200,108 @@ describe('TST-NOT-001 the words of the SMS and push notices', () => {
       expect(t.text, at(t)).not.toMatch(/\+?\d[\d -]{4,}/);
       expect(t.text, at(t)).not.toMatch(/crowded|stripe|airalo|twilio|expo\b|partner|שותף|\breply\b|השיבו/i);
     }
+  });
+});
+
+// T-1850: the emails. The SES adapter escapes each value in an HTML body and wraps the body in a document with the locale's `lang` and `dir`.
+describe('TST-NOT-001 the emails', () => {
+  const mails = texts.filter((t) => t.channel === 'email');
+  const bodies = mails.filter((t) => t.part === 'html');
+  const tags = (html: string): string[] => html.match(/<[^>]*>/g) ?? [];
+  const LINK_TAG = '<a href="{{inviteUrl}}">';
+  /** Every tag a body may have, as written: no other attribute, so no style, handler, image or address. */
+  const ALLOWED = ['<div dir="rtl">', '</div>', '<p>', '<p dir="auto">', '</p>', '<br>', '<bdi>', '</bdi>', '<span dir="ltr">', '</span>', LINK_TAG, '</a>'];
+  /** What people write: names, and the text of a case. Each sits alone in an element that keeps its direction to itself. */
+  const NAMES = ['memberName', 'institutionName'];
+  const NOTES = ['summary', 'text'];
+  const MADE = ['caseId', 'kind', 'memberRef', 'phone', 'institutionId'];
+
+  it('the staff mails are named in the file and have no copy in it', () => {
+    expect(copy.staffMails).toEqual([...STAFF_MAIL_TEMPLATES].sort());
+    expect(unique(sent.filter((s) => s.template.startsWith('zuz_staff.')).map((s) => s.template))).toEqual(copy.staffMails);
+    expect(Object.keys(copy.templates).filter((name) => name.startsWith('zuz_staff.'))).toEqual([]);
+  });
+
+  it('Hebrew mail is right to left', () => {
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const t of bodies) {
+      expect(t.text.startsWith('<div dir="rtl">') && t.text.endsWith('</div>'), `${at(t)} ${t.locale}`).toBe(t.locale === 'he');
+      expect(t.text.split('dir="rtl"').length - 1, at(t)).toBe(t.locale === 'he' ? 1 : 0);
+    }
+  });
+
+  it('an HTML body has no script, style tag, remote image or tracking link', () => {
+    for (const t of bodies) {
+      expect(unique(tags(t.text)).filter((tag) => !ALLOWED.includes(tag)), at(t)).toEqual([]);
+      expect(t.text.replace(/<[^>]*>/g, ''), at(t)).not.toMatch(/[<>&]/);
+      // Each element is closed, in order.
+      const open: string[] = [];
+      for (const tag of tags(t.text)) {
+        const name = /\w+/.exec(tag)![0];
+        if (tag.startsWith('</')) expect(open.pop(), `${at(t)} ${tag}`).toBe(name);
+        else if (name !== 'br') open.push(name);
+      }
+      expect(open, at(t)).toEqual([]);
+    }
+  });
+
+  it('every link placeholder sits in a quoted href', () => {
+    for (const t of bodies) {
+      expect(t.text.split('{{inviteUrl}}').length, `${at(t)} ${t.locale}`).toBe(LINKED.includes(t.template) ? 2 : 1);
+      expect(t.text.split(LINK_TAG).length, `${at(t)} ${t.locale}`).toBe(LINKED.includes(t.template) ? 2 : 1);
+      // And no other value sits inside a tag.
+      for (const tag of tags(t.text)) if (tag !== LINK_TAG) expect(tag, at(t)).not.toContain('{{');
+    }
+  });
+
+  it('a link a sender gives is one the link builder makes', () => {
+    const files = unique(sent.filter((s) => s.keys.includes('inviteUrl')).map((s) => s.file));
+    expect(files).toHaveLength(5);
+    for (const f of files) {
+      const source = readFileSync(join(ROOT, f), 'utf8');
+      const given = [...source.matchAll(/\binviteUrl\b(.{0,60})/g)].map((m) => m[1]!);
+      expect(given.length, f).toBeGreaterThan(0);
+      for (const value of given) expect(value, f).toMatch(/^: this\.(d\.)?webLinks\.(studentInvite|funderJoin|funderLink|staffInvite)\(token\) \}/);
+      expect(source, f).toContain("const token = randomBytes(24).toString('base64url');");
+    }
+    // So it is an https address, with nothing in it that an attribute would have to escape.
+    const links = webLinks({ memberApp: 'https://app.example.com', console: 'https://console.example.com', production: true });
+    for (const link of [links.studentInvite, links.funderJoin, links.funderLink, links.staffInvite]) expect(link(`"'<>& `)).toMatch(/^https:\/\/[a-z.]+\/[a-z-]+\?token=[\w%']+$/);
+  });
+
+  it('a subject shows no data but the case id the service makes', () => {
+    for (const t of mails) if (t.part === 'subject') expect(placeholders(t.text), `${at(t)} ${t.locale}`).toEqual(t.template.startsWith('concierge.') ? ['caseId'] : []);
+  });
+
+  it('a value keeps its own direction', () => {
+    for (const t of mails) for (const key of placeholders(t.text)) {
+      const where = `${at(t)} ${t.locale} ${t.part} {{${key}}}`;
+      const around = (before: string, after: string) => expect(t.text.replaceAll(`${before}{{${key}}}${after}`, ''), where).not.toContain(`{{${key}}}`);
+      if (t.part === 'subject') around(t.locale === 'he' ? '\u2066' : '', t.locale === 'he' ? '\u2069' : '');
+      else if (NAMES.includes(key)) around('<bdi>', '</bdi>');
+      else if (NOTES.includes(key)) around('<p dir="auto">', '</p>');
+      else if (key !== 'inviteUrl') {
+        expect(MADE, where).toContain(key);
+        around('<span dir="ltr">', '</span>');
+      }
+    }
+  });
+
+  it('a value is shown as text: the mail has the tags of its copy and no other', async () => {
+    const hostile = `"'><img src=x onerror=a()><script>a()</script></p><a href="https://evil.example">&lt;b&gt;{{memberName}}`;
+    const sentMails: SesSendInput[] = [];
+    const templates = Object.fromEntries(Object.entries(copy.templates).flatMap(([name, { email }]) => (email ? [[name, email]] : [])));
+    const ses = new SesNotifyAdapter({ client: { sendEmail: async (m) => ({ messageId: `m${sentMails.push(m)}` }) }, from: 'club@zuz.example', templates });
+    for (const t of bodies) {
+      const data = Object.fromEntries(placeholders(t.text).map((key) => [key, hostile]));
+      await ses.send({ channel: 'email', to: 'noa@example.com', template: t.template, locale: t.locale, data, category: 'service' }, `${t.template}:${t.locale}`);
+      const html = sentMails.at(-1)!.Content.Simple.Body.Html.Data;
+      const escaped = hostile.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+      const body = /^<!doctype html><html lang="(en|he)" dir="(ltr|rtl)"><head><meta charset="utf-8"><\/head><body>(.*)<\/body><\/html>$/s.exec(html)!;
+      expect(body.slice(1, 3), at(t)).toEqual(t.locale === 'he' ? ['he', 'rtl'] : ['en', 'ltr']);
+      expect(tags(body[3]!), at(t)).toEqual(tags(t.text).map((tag) => tag.replace('{{inviteUrl}}', escaped)));
+      expect(body[3]!.split(escaped).length - 1, at(t)).toBe(placeholders(t.text).length);
+    }
+    expect(sentMails).toHaveLength(bodies.length);
   });
 });
