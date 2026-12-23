@@ -1,7 +1,7 @@
 // Recovery (T-0114, REQ-AUTH-003): OTP recovery re-keys the account with a new passkey, signs out
 // every bound device, notifies them, and holds the account for 24 h: no money out, no new payees,
 // no agent grants. THR-01 (SIM swap) is the threat this answers.
-// T-1917 (REQ-AUTH-013): it also ends the Apple and Google links, so the new passkey is the only way in.
+// T-1917 (REQ-AUTH-013): it also ends the Apple and Google links, so the new passkey is the only way in; the hold also stops linking one (T-1918).
 import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
@@ -15,11 +15,11 @@ import type { TokenPair, TokenService } from './tokens.ts';
 
 export const RECOVERY_HOLD_MS = 24 * 3_600_000;
 
-/** Actions blocked during the hold. Everything else (loads in, freezing a card, viewing) stays open. */
-export type RestrictedAction = 'p2p_send' | 'payout' | 'fx_convert' | 'new_payee' | 'agent_grant' | 'card_push_provisioning' | 'addon_purchase_over_limit';
+/** Actions blocked during the hold. Everything else (loads in, freezing a card, viewing, removing a sign-in method) stays open. */
+export type RestrictedAction = 'p2p_send' | 'payout' | 'fx_convert' | 'new_payee' | 'agent_grant' | 'card_push_provisioning' | 'addon_purchase_over_limit' | 'sign_in_method';
 export type OpenAction = 'load' | 'card_freeze' | 'view' | 'addon_purchase';
 
-const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit']);
+const RESTRICTED = new Set<string>(['p2p_send', 'payout', 'fx_convert', 'new_payee', 'agent_grant', 'card_push_provisioning', 'addon_purchase_over_limit', 'sign_in_method']);
 
 export function assertNotRestricted(principal: Pick<Principal, 'restrictedUntil'>, action: RestrictedAction | OpenAction, now: Date): void {
   if (!RESTRICTED.has(action)) return;
@@ -28,7 +28,7 @@ export function assertNotRestricted(principal: Pick<Principal, 'restrictedUntil'
   }
 }
 
-export type RecoveryRevoker = Pick<SocialTokenRevoker, 'openEndedCase' | 'revokeEnded'>;
+export type RecoveryRevoker = Pick<SocialTokenRevoker, 'openEndedCase' | 'revokeEnded' | 'revokeFlow'>;
 
 export interface RecoverInput {
   otpSessionToken: string;
@@ -79,7 +79,7 @@ export class RecoveryService {
    *
    * Lock order (closure.ts holds the whole list): the `identity.otp_session` row, the `identity.user_account` row `for update`, then that
    * member's session and passkey rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
-   * their `identity.social_flow` rows, the new `ops.case` row of the revoke (a key of this link only), and the device row.
+   * their `identity.social_flow` rows, the new `ops.case` row of each revoke (a key of its own token only), and the device row.
    */
   async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
     const now = this.clock.now();
@@ -92,7 +92,7 @@ export class RecoveryService {
     const { cred, partyId } = await this.passkeys.verifyRecovery({ otpSessionToken, deviceId, response });
 
     const at = now.toISOString();
-    const { devices, appleToken } = await this.repo.withTransaction(async (tx, sql) => {
+    const { devices, appleToken, flowTokens } = await this.repo.withTransaction(async (tx, sql) => {
       // Taking the session first settles concurrent completions: exactly one gets it.
       const { phone } = await this.otp.consumeSession(otpSessionToken, 'recovery', tx);
       const account = await tx.lockUserByPhone(phone);
@@ -110,13 +110,14 @@ export class RecoveryService {
       const sealed = await tx.findFederatedToken(partyId, 'apple');
       const appleToken = (await tx.endSocialLink(partyId, 'apple')) ? sealed : undefined;
       await tx.endSocialLink(partyId, 'google');
-      await tx.dropSocialFlows(partyId);
-      // In memory there is no SQL to join: `revokeEnded` opens the case after the commit.
-      if (appleToken && sql) await this.revoker?.().openEndedCase(sql, partyId, appleToken, now);
+      // T-1918: a link flow past its callback holds a token of its own.
+      const flowTokens = await tx.dropSocialFlows(partyId);
+      // In memory there is no SQL to join: `revokeEnded` and `revokeFlow` open the case after the commit.
+      if (sql) for (const token of [...(appleToken ? [appleToken] : []), ...flowTokens.map((f) => f.refreshTokenSealed)]) await this.revoker?.().openEndedCase(sql, partyId, token, now);
 
       await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
       await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
-      return { devices, appleToken };
+      return { devices, appleToken, flowTokens };
     });
     const others = devices.filter((d) => d.deviceId !== deviceId && d.pushToken);
     // After the commit, so no lock is held, and within a bound, so it never holds up the alert for long.
@@ -128,7 +129,8 @@ export class RecoveryService {
       ).catch(() => undefined); // best effort: a dead push token never blocks recovery
     }
     // A vendor call: after the commit, holding no lock. A failure leaves the case open and never undoes the recovery.
-    if (appleToken) await this.revoker?.().revokeEnded(partyId, appleToken, now);
+    const revoker = this.revoker?.();
+    if (revoker) await Promise.all([...(appleToken ? [revoker.revokeEnded(partyId, appleToken, now)] : []), ...flowTokens.map((token) => revoker.revokeFlow(token, now))]);
     // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.
     const tokens = await this.tokens.issue({ partyId, deviceId }, (tx) => requirePasskey(tx, cred.credentialId));
     return { tokens };

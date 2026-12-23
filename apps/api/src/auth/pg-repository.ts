@@ -10,7 +10,7 @@ import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
 import { SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
-import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, IdentityRepository, OtpRecord, OtpSession, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
+import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, FlowToken, IdentityRepository, OtpRecord, OtpSession, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
 
 /** Column names double as the cipher's context, so a sealed value only opens where it was written. */
 const COL = {
@@ -372,7 +372,7 @@ export class PostgresIdentityRepository implements IdentityRepository {
   async saveSocialFlow(flow: SocialFlowInput, now: string): Promise<string> {
     const at = Date.parse(now);
     const expiresAt = new Date(at + SOCIAL_STATE_TTL_MS).toISOString();
-    await this.db.query(`delete from identity.social_flow where expires_at < $1`, [new Date(at - SOCIAL_FLOW_KEEP_MS).toISOString()]);
+    await this.db.query(`delete from identity.social_flow where expires_at < $1 and refresh_token_sealed is null`, [new Date(at - SOCIAL_FLOW_KEEP_MS).toISOString()]);
     await this.db.query(
       `insert into identity.social_flow (id, state_hash, mode, provider, device_id, challenge, nonce, party_id, session_id, expires_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [flow.flowId, sha256Url(flow.state), flow.mode, flow.provider, flow.deviceId, flow.challenge, flow.nonce, flow.partyId ?? null, flow.sessionId ?? null, expiresAt],
@@ -432,8 +432,19 @@ export class PostgresIdentityRepository implements IdentityRepository {
     await this.db.query(`delete from identity.social_flow where id = $1`, [flowId]);
   }
 
-  async dropSocialFlows(partyId: string): Promise<void> {
-    await this.db.query(`delete from identity.social_flow where party_id = $1`, [partyId]);
+  async dropSocialFlows(partyId: string): Promise<readonly FlowToken[]> {
+    const r = await this.db.query<FlowTokenRow>(`delete from identity.social_flow where party_id = $1 returning party_id, refresh_token_sealed`, [partyId]);
+    return r.rows.flatMap(flowToken);
+  }
+
+  async takeStaleFlowTokens(now: string, limit: number): Promise<readonly FlowToken[]> {
+    // `skip locked`: a flow another caller is taking or completing is left to that caller.
+    const r = await this.db.query<FlowTokenRow>(
+      `with stale as materialized (select id from identity.social_flow where refresh_token_sealed is not null and code_expires_at <= $1 order by code_expires_at limit $2 for update skip locked)
+       delete from identity.social_flow f using stale where f.id = stale.id returning f.party_id, f.refresh_token_sealed`,
+      [now, limit],
+    );
+    return r.rows.flatMap(flowToken);
   }
 
   async findSocialLink(provider: FederatedLinkProvider, subject: string): Promise<string | undefined> {
@@ -499,6 +510,9 @@ function nested(tx: SqlClient): Database {
     },
   };
 }
+
+interface FlowTokenRow { party_id: string; refresh_token_sealed: Uint8Array | null }
+const flowToken = (row: FlowTokenRow): FlowToken[] => (row.refresh_token_sealed ? [{ partyId: row.party_id, refreshTokenSealed: row.refresh_token_sealed }] : []);
 
 function session(row: SessionRow): SessionFamily {
   return {
