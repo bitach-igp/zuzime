@@ -10,8 +10,14 @@
 // the lock of the payout's `ops.transfer` row, after reading there its state and the journals already posted (`PayoutJournals`). So a payout is
 // sent only while it is live and its reserve, when it has one, stands; it is recorded settled only over a standing payout journal, and failed or
 // cancelled only once nothing posted for it stands. A reversed journal means an ending began: a run that stopped there is finished by the next.
-// Lock order: the advisory `wallet:{id}` lock (`postNoOverdraft`), the payout's row, the balance rows in account-id order. No guard here takes the
-// member's user row, and none asks the rail.
+// Lock order: the advisory `wallet:{id}` lock of the account a journal debits (`postNoOverdraft`: the member's wallet, the institution's master, or
+// the reserve), the payout's row, the balance rows in account-id order. A transfer, a card hold and an allowance payment take the same `wallet:{id}`
+// lock first; a credit check takes no lock of an account. No guard here takes the member's user row, and none asks the rail.
+//
+// A payout takes money only while it is there (T-2000): the reserve, and the journal of a payout that has none, read the balance under that lock, in
+// the posting transaction. Short of it, nothing is posted, the rail is not asked and the payout fails with INSUFFICIENT_FUNDS, but only when, under
+// its row's lock, it is live and has neither journal: an end recorded before stands, a payout already posted is answered with its journal, and
+// one reserved meanwhile is sent from its reserve.
 //
 // `runPayout` is the deterministic body over `PayoutActivities`, so the scheduler (ADR-002) runs it
 // and tests drive it without a vendor; `PayoutService` is both the activities and the HTTP-facing entry.
@@ -253,6 +259,7 @@ const lockedPayout = async (tx: SqlClient, payout: Transfer): Promise<{ state: T
 };
 const conflict = (detail: string) => new DomainError('IDEMPOTENCY_CONFLICT', detail);
 const isConflict = (e: unknown): boolean => e instanceof DomainError && e.code === 'IDEMPOTENCY_CONFLICT';
+const isShort = (e: unknown): boolean => e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS';
 /** Thrown by a guard when a journal was posted or reversed after the caller read them: the caller reads again and decides again. */
 class JournalsMoved extends DomainError {
   constructor() {
@@ -276,6 +283,15 @@ const sendGuard = (payout: Transfer, reserved: boolean) => async (tx: SqlClient)
   if (state === 'missing' || state === 'pending_hold' || TERMINAL_STATES.has(state)) throw conflict(`Cannot send a payout that is ${state}`);
   if (posted.reserve?.reversed) throw conflict('The reserve of this payout was returned');
   if ((posted.reserve !== undefined) !== reserved) throw new JournalsMoved();
+};
+/**
+ * The guard of a journal that debits an institution's master (the ledger's own balance check is of wallets): the caller's `guard`, then the balance,
+ * under the master's lock. The master is credit-normal: its ledger balance is negative while it holds money, and the debit must not take it past zero.
+ */
+const masterGuard = (master: string, amount: Money, guard: (tx: SqlClient) => Promise<void>) => async (tx: SqlClient): Promise<void> => {
+  await guard(tx);
+  const b = await tx.query<{ balance: string }>('select coalesce(balance_minor, 0)::text as balance from ops.account_balance where account_id = $1', [master]);
+  if (BigInt(b.rows[0]?.balance ?? '0') + amount.minor > 0n) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the institution account for this payout');
 };
 /** When an ending may be recorded, read under the row's lock. Every ending is of a live payout. */
 type MayEnd = (state: TransferState, posted: PayoutJournals) => boolean;
@@ -609,15 +625,15 @@ export class PayoutService implements PayoutActivities {
 
   /** After a reserve that was not posted: the money has gone, or the payout ended or was sent meanwhile and needs none. */
   private async notReserved(e: unknown, transfer: Transfer, now: Date): Promise<Transfer | undefined> {
-    if (e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS') return this.unfunded(transfer, now);
+    if (isShort(e)) return this.unfunded(transfer, now);
     if (isConflict(e)) return undefined;
     throw e;
   }
 
-  /** Fails a payout whose money was spent before it was reserved. Undefined when another run has reserved or sent it: then its money is there. */
+  /** Fails a payout whose money was spent before it was reserved or sent. Undefined when another run has reserved or sent it: then its money is there. */
   private async unfunded(transfer: Transfer, now: Date): Promise<Transfer | undefined> {
     try {
-      return await this.failWhen(UNFUNDED, transfer, 'INSUFFICIENT_FUNDS', now, 'the funds were spent before they were reserved');
+      return await this.failWhen(UNFUNDED, transfer, 'INSUFFICIENT_FUNDS', now, 'the funds were spent before the payout took them');
     } catch (e) {
       if (isConflict(e)) return undefined;
       throw e;
@@ -648,12 +664,7 @@ export class PayoutService implements PayoutActivities {
           // No institutionId: moving money between the institution's own accounts is not a statement or export row.
           metadata: { workflowId: transfer.idempotencyKey, reason: 'institution payout waiting (T-0550)' },
         },
-        async (tx) => {
-          await reserveGuard(transfer)(tx);
-          const b = await tx.query<{ balance: string }>('select coalesce(balance_minor, 0)::text as balance from ops.account_balance where account_id = $1', [master]);
-          // The master is credit-normal: its ledger balance is negative while it holds money; debiting the amount must not take it past zero.
-          if (BigInt(b.rows[0]?.balance ?? '0') + input.amount.minor > 0n) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the institution account for this payout');
-        },
+        masterGuard(master, input.amount, reserveGuard(transfer)),
       );
     } catch (e) {
       return this.notReserved(e, transfer, now);
@@ -725,8 +736,8 @@ export class PayoutService implements PayoutActivities {
 
   /**
    * The payout journal, from the reserve when there is one: a member's that waited posts from `pending`, an institution's from its payout reserve
-   * (T-0550); one that did not wait posts from the wallet or the master. `askedBefore`: it was there already, so an earlier attempt may have
-   * reached the rail. Undefined when the payout may not be sent.
+   * (T-0550); one that did not wait posts from the wallet or the master, while it holds the amount (T-2000), and else fails here. `askedBefore`: it
+   * was there already, so an earlier attempt may have reached the rail. Undefined when the payout may not be sent.
    */
   private async postPayout(transfer: Transfer, input: PayoutInput, now: Date): Promise<{ journal: PostedJournal; askedBefore: boolean } | undefined> {
     const institution = input.source.kind === 'institution';
@@ -741,7 +752,8 @@ export class PayoutService implements PayoutActivities {
           : await this.d.accounts.institutionAccount(input.partyId, 'ILS')
         : await this.d.accounts.memberAccount(input.partyId, reserved ? 'pending' : 'wallet', 'ILS');
       try {
-        const journal = await this.d.ledger.post({
+        const guard = sendGuard(transfer, reserved);
+        const journal = await this.d.ledger.postNoOverdraft({
           idempotencyKey: settleKey(workflowId),
           kind: PAYOUT_JOURNAL_KIND,
           transferId: transfer.id,
@@ -752,10 +764,13 @@ export class PayoutService implements PayoutActivities {
           ],
           // An institution's payout carries its id, so the monthly export reads it (T-0527), and the payee's name for that row.
           metadata: { workflowId, payeeId: input.payeeId, payeeLast4: input.payee.iban.slice(-4), reference: input.reference, provider: this.d.provider, ...(institution ? { institutionId: input.partyId, payeeName: input.payee.name } : {}) },
-        }, sendGuard(transfer, reserved));
+        }, institution && !reserved ? masterGuard(from, input.amount, guard) : guard);
         return { journal, askedBefore: posted.settle !== undefined };
       } catch (e) {
-        if (e instanceof JournalsMoved && read < REREADS) continue;
+        const short = isShort(e);
+        if (short && (await this.unfunded(transfer, now))) return undefined;
+        // Not failed for funds: another run has reserved or sent it, which the next read finds.
+        if ((short || e instanceof JournalsMoved) && read < REREADS) continue;
         if (isConflict(e)) return undefined;
         throw e;
       }
