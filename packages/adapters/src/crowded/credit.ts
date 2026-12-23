@@ -11,8 +11,12 @@
 //
 // How the port's promises are kept on an API that gives less:
 // - A refusal is final per key, a key is bound to its FIRST call (a replay answers the first answer, whatever the new input), and a
-//   validation error is not cached (a bad call stores nothing). The record of a key (its load, account, amount, memo and how far it got)
+//   validation error is not cached (a bad call stores nothing). The record of a key (its load, account, amount and how far it got)
 //   lives in the `KeyLedger`; a `pending` answer resumes from it, never from the new input.
+// - The `KeyLedger` may keep the first write of a key for good, so nothing here is ever rewritten (T-2006). Each step is a key of its own,
+//   written once, and whoever writes it first decides for every process: `credit:key:<key>` (what the key is bound to),
+//   `credit:slot:<g>:<load>` (attempt `g` of a load: its key and memo), `credit:released:<key>`, `credit:book:<key>` (either "the book
+//   payment may be sent" or the refusal that forbids it), `credit:final:<key>` (the answer) and `credit:credited:<load>`.
 // - The wire keys are ours and derived (UUID v4, `bookWireKey`): `credit:release:` + key for the release, and for the book payment the
 //   leg key is `bookWireKey('credit:', key)`, to which the mirror adds its own `mirror:` namespace, so a mirror leg and a credit of one
 //   workflow id never share a wire key. (The release replay is an ASSUMPTION: Crowded may not replay a reused `release-funds` key, and
@@ -21,9 +25,11 @@
 //   at most 80 ASCII characters, unique per load AND attempt, no member text; `n` is the suffix of `{wf}:credit:{n}` when the key has one
 //   and is unused for the load, else the next free number. An unknown outcome (`pending`, a lost answer) is resolved by `readBack` on that
 //   memo before anything is resent, and the same leg key is the only one ever resent. A key of another attempt on a load whose earlier
-//   attempt is still open never books: it reads the earlier one back and answers `pending` unless it settled.
-// - The credit is per load: a load already credited answers `credited` for any key and moves nothing more. Calls on one key, and on one
-//   load, run one at a time in this process (the ledger has no compare-and-swap beyond insert-if-absent).
+//   attempt is still open never books: it reads the earlier one back and answers `pending` unless it settled. A load takes attempt `g`
+//   only when every attempt before it was refused, and claims it (`putIfAbsent`) before any money call.
+// - The credit is per load: a load already credited answers `credited` for any key without a final answer and moves nothing more. Calls
+//   on one key, and on one load, run one at a time in this process; across processes the write-once keys above decide. A ledger with no
+//   `putIfAbsent` gets a read then a write, which holds in one process only.
 // - The member's account is checked BEFORE any money moves (stored account refs skip the T-0740 gate after the first load): the account
 //   must read `open` at the vendor, else the credit is refused ACCOUNT_UNAVAILABLE and nothing moves (a ref the vendor does not know is
 //   refused NOT_FOUND). It is checked again on a resumed call that has not booked yet; once the book payment has been sent it is not.
@@ -63,27 +69,27 @@ export interface CreditDeps {
   locks: Map<string, Promise<unknown>>;
 }
 
-/** Where a key got to. Plain JSON, so a ledger that persists can store it. */
-interface Attempt {
+/** What a key is bound to by its first call. Plain JSON, so a ledger that persists can store it. */
+interface Binding {
   loadId: string;
   loadRef: string;
   accountRef: string;
   /** Cents, as a decimal string. */
   amount: string;
-  memo: string;
-  legKey: string;
-  /** The release is done (it reported Sent, or the payment reads `isReleased`). */
-  released?: boolean;
-  /** The book payment has been, or may have been, sent. */
-  booking?: boolean;
-  final?: CreditResult;
 }
 
-interface LoadState {
-  credited?: boolean;
-  /** The key of the attempt that may still move money. */
-  open?: string;
-  memos: string[];
+/** One attempt at a load, claimed by one key. */
+interface Slot {
+  key: string;
+  memo: string;
+}
+
+/** Written once per key, before the book payment: it may be sent, or the refusal that means it never is. */
+type Gate = { send: true } | { refused: CreditResult };
+
+interface Attempt extends Binding {
+  memo: string;
+  legKey: string;
 }
 
 const SAFE = BigInt(Number.MAX_SAFE_INTEGER);
@@ -122,10 +128,11 @@ export async function creditWallet(deps: CreditDeps, input: { loadId: string; ac
 }
 
 async function withKey(deps: CreditDeps, input: { loadId: string; accountRef: string; amount: Money }, key: string): Promise<CreditResult> {
-  const stored = (await deps.ledger.get(`credit:key:${key}`))?.result as Attempt | undefined;
   // A key is bound to its first call: its answer, if it has a final one, whatever this call asks.
-  if (stored?.final) return stored.final;
-  if (stored) return locked(deps.locks, `credit:load:${stored.loadRef}`, () => proceed(deps, key, stored, undefined));
+  const final = await read<CreditResult>(deps, finalKey(key));
+  if (final) return final;
+  const bound = await read<Binding>(deps, bindingKey(key));
+  if (bound) return locked(deps.locks, `credit:load:${bound.loadRef}`, () => proceed(deps, key, bound, undefined));
 
   // A new key: validate before anything is stored or sent (a bad call is not cached).
   if (!isRecord(input) || typeof input.loadId !== 'string' || input.loadId === '') return fail('VALIDATION_FAILED', 'loadId is required');
@@ -138,15 +145,43 @@ async function withKey(deps: CreditDeps, input: { loadId: string; accountRef: st
   const minor = a['minor'];
   const view = await deps.loadPayment(input.loadId);
   if (view.amount.currency !== 'USD' || view.amount.minor !== minor) return fail('VALIDATION_FAILED', 'The amount is not the load amount');
-  return locked(deps.locks, `credit:load:${view.loadRef}`, () => start(deps, key, { loadId: input.loadId, accountRef: input.accountRef, amount: minor }, view));
+  return locked(deps.locks, `credit:load:${view.loadRef}`, () => start(deps, key, { loadId: input.loadId, loadRef: view.loadRef, accountRef: input.accountRef, amount: minor.toString() }, view));
 }
 
-async function loadState(deps: CreditDeps, loadRef: string): Promise<LoadState> {
-  const s = (await deps.ledger.get(`credit:load:${loadRef}`))?.result as LoadState | undefined;
-  return s ?? { memos: [] };
+const bindingKey = (key: string): string => `credit:key:${key}`;
+const releasedKey = (key: string): string => `credit:released:${key}`;
+const gateKey = (key: string): string => `credit:book:${key}`;
+const finalKey = (key: string): string => `credit:final:${key}`;
+const slotKey = (loadRef: string, g: number): string => `credit:slot:${g}:${loadRef}`;
+const creditedKey = (loadRef: string): string => `credit:credited:${loadRef}`;
+
+async function read<T>(deps: CreditDeps, name: string): Promise<T | undefined> {
+  return (await deps.ledger.get(name))?.result as T | undefined;
 }
-const saveLoad = (deps: CreditDeps, loadRef: string, s: LoadState): Promise<void> => deps.ledger.put(`credit:load:${loadRef}`, { body: '', result: s });
-const saveKey = (deps: CreditDeps, key: string, a: Attempt): Promise<void> => deps.ledger.put(`credit:key:${key}`, { body: '', result: a });
+
+/** Writes `value` under `name` unless something is there: `value` is what stands after, `mine` whether this call wrote it. */
+async function once<T>(deps: CreditDeps, name: string, value: T): Promise<{ value: T; mine: boolean }> {
+  const entry = { body: '', result: value };
+  if (deps.ledger.putIfAbsent) {
+    if (await deps.ledger.putIfAbsent(name, entry)) return { value, mine: true };
+  } else if (!(await deps.ledger.get(name))) {
+    await deps.ledger.put(name, entry);
+    return { value, mine: true };
+  }
+  return { value: (await read<T>(deps, name))!, mine: false };
+}
+
+/** The final answer of a key: the first one written stands. The load is marked credited before the answer says so. */
+async function finish(deps: CreditDeps, key: string, loadRef: string, result: CreditResult): Promise<CreditResult> {
+  if (result.status === 'credited') await once(deps, creditedKey(loadRef), true);
+  return (await once(deps, finalKey(key), result)).value;
+}
+
+/** Refuses a key before its book payment: undefined when the payment may already have been sent, so no refusal can be given. */
+async function refuse(deps: CreditDeps, key: string, loadRef: string, result: CreditResult): Promise<CreditResult | undefined> {
+  const gate = (await once<Gate>(deps, gateKey(key), { refused: result })).value;
+  return 'refused' in gate ? finish(deps, key, loadRef, gate.refused) : undefined;
+}
 
 /** The memo: `load-credit:<intent id>:a<n>`; the intent id is `[A-Za-z0-9_-]`, so it is ASCII, and a long one is replaced by a hash. */
 function memoFor(loadRef: string, n: number): string {
@@ -155,51 +190,56 @@ function memoFor(loadRef: string, n: number): string {
   return m.length <= MEMO_MAX ? m : `load-credit:${uuidFromKey(loadRef).replaceAll('-', '')}:a${n}`;
 }
 
-async function start(deps: CreditDeps, key: string, input: { loadId: string; accountRef: string; amount: bigint }, view: CreditLoadView): Promise<CreditResult> {
-  const state = await loadState(deps, view.loadRef);
-  const base = { loadId: input.loadId, loadRef: view.loadRef, accountRef: input.accountRef, amount: input.amount.toString(), memo: '', legKey: bookWireKey('credit:', key) };
-  const close = async (result: CreditResult): Promise<CreditResult> => {
-    await saveKey(deps, key, { ...base, final: result });
-    return result;
-  };
-  if (state.credited) return close({ status: 'credited' });
-  if (view.status !== 'succeeded') return close(refused('NOT_SUCCEEDED'));
-
-  // Another attempt may still be moving money: never book beside it. Read it back; settled or refused ends the doubt, anything else waits.
-  if (state.open !== undefined && state.open !== key) {
-    const prior = (await deps.ledger.get(`credit:key:${state.open}`))?.result as Attempt | undefined;
-    const r = prior ? await resolveAttempt(deps, prior) : undefined;
-    if (r?.status === 'credited') {
-      await saveLoad(deps, view.loadRef, { ...state, credited: true });
-      return close({ status: 'credited' });
-    }
-    if (r?.status !== 'refused') return pending;
-    delete state.open;
+async function start(deps: CreditDeps, key: string, input: Binding, view: CreditLoadView): Promise<CreditResult> {
+  const bound = await once(deps, bindingKey(key), input);
+  // A load that is not succeeded is refused on its first call, whatever else is open on it.
+  if (bound.mine && view.status !== 'succeeded' && !(await read(deps, creditedKey(input.loadRef)))) {
+    const r = await refuse(deps, key, input.loadRef, refused('NOT_SUCCEEDED'));
+    if (r) return r;
   }
-
-  // The attempt number: the key's own `:credit:<n>` when the load has not used that memo, else the next free one.
-  const suffix = /:credit:(\d{1,6})$/.exec(key);
-  let n = suffix ? Number(suffix[1]) : state.memos.length + 1;
-  while (state.memos.includes(memoFor(view.loadRef, n))) n++;
-  const attempt: Attempt = { ...base, memo: memoFor(view.loadRef, n) };
-  state.memos.push(attempt.memo);
-  state.open = key;
-  // The load's record and the key's record before any money call, so a call that dies finds its own work.
-  await saveLoad(deps, view.loadRef, state);
-  await saveKey(deps, key, attempt);
-  return proceed(deps, key, attempt, view);
+  // The binding that stands may be another process's: its load, not this call's.
+  return proceed(deps, key, bound.value, bound.value.loadRef === view.loadRef ? view : undefined);
 }
 
-/** Reads an earlier attempt's payment back by its memo: what it became, or undefined when it cannot be told. */
-async function resolveAttempt(deps: CreditDeps, a: Attempt): Promise<CreditResult | undefined> {
-  if (a.final) return a.final;
-  if (!a.booking) return undefined;
-  try {
-    const rb = await deps.mirror.readBack({ chapterRef: deps.chapterId, memo: a.memo, accountRef: a.accountRef, direction: 'from_checking', amount: money(BigInt(a.amount), 'USD') });
-    return rb.status === 'found' ? fromLeg(rb.result, a) : undefined;
-  } catch {
-    return undefined;
+/**
+ * The key's attempt on its load: the one it holds, or the next one once every attempt before it was refused. Otherwise the credit's
+ * answer: the load is credited, another attempt may still move money (`pending`), or the load no longer reads succeeded.
+ */
+async function claimAttempt(deps: CreditDeps, key: string, b: Binding, known: CreditLoadView | undefined): Promise<Slot | { answer: CreditResult }> {
+  const memos: string[] = [];
+  let view = known;
+  for (let g = 0; ; g++) {
+    let slot = await read<Slot>(deps, slotKey(b.loadRef, g));
+    if (!slot) {
+      view ??= await deps.loadPayment(b.loadId);
+      if (view.status !== 'succeeded') return { answer: refused('NOT_SUCCEEDED') };
+      // The attempt number: the key's own `:credit:<n>` when the load has not used that memo, else the next free one.
+      const suffix = /:credit:(\d{1,6})$/.exec(key);
+      let n = suffix ? Number(suffix[1]) : g + 1;
+      while (memos.includes(memoFor(b.loadRef, n))) n++;
+      // Claimed before any money call; a key that loses reads the winner's.
+      slot = (await once(deps, slotKey(b.loadRef, g), { key, memo: memoFor(b.loadRef, n) })).value;
+    }
+    if (slot.key === key) return slot;
+    // Another attempt may still be moving money: never book beside it.
+    const prior = await settlePrior(deps, b.loadRef, slot);
+    if (prior?.status === 'credited') return { answer: prior };
+    if (prior?.status !== 'refused') return { answer: pending };
+    memos.push(slot.memo);
   }
+}
+
+/** What an earlier attempt became, its answer recorded once known: undefined when it cannot be told. */
+async function settlePrior(deps: CreditDeps, loadRef: string, slot: Slot): Promise<CreditResult | undefined> {
+  const final = await read<CreditResult>(deps, finalKey(slot.key));
+  if (final) return final;
+  const gate = await read<Gate>(deps, gateKey(slot.key));
+  if (!gate) return undefined;
+  if ('refused' in gate) return finish(deps, slot.key, loadRef, gate.refused);
+  const b = await read<Binding>(deps, bindingKey(slot.key));
+  if (!b) return undefined;
+  const r = await readBack(deps, { ...b, memo: slot.memo, legKey: bookWireKey('credit:', slot.key) }).catch(() => undefined);
+  return r && r.status !== 'pending' ? finish(deps, slot.key, loadRef, r) : undefined;
 }
 
 /** The book result as a credit result; a leg that is not the one we sent is never called credited. */
@@ -211,34 +251,41 @@ function fromLeg(r: MirrorLegResult, a: Attempt): CreditResult {
   return { status: 'credited' };
 }
 
-async function finish(deps: CreditDeps, key: string, a: Attempt, result: CreditResult): Promise<CreditResult> {
-  await saveKey(deps, key, { ...a, final: result });
-  const state = await loadState(deps, a.loadRef);
-  if (state.open === key) delete state.open;
-  if (result.status === 'credited') state.credited = true;
-  await saveLoad(deps, a.loadRef, state);
-  return result;
-}
+async function proceed(deps: CreditDeps, key: string, b: Binding, known: CreditLoadView | undefined): Promise<CreditResult> {
+  const final = await read<CreditResult>(deps, finalKey(key));
+  if (final) return final;
+  const done = (r: CreditResult) => finish(deps, key, b.loadRef, r);
+  const stop = async (r: CreditResult) => (await refuse(deps, key, b.loadRef, r)) ?? pending;
+  // A refusal recorded before the answer was written is that answer.
+  const gate = await read<Gate>(deps, gateKey(key));
+  if (gate && 'refused' in gate) return done(gate.refused);
+  if (await read(deps, creditedKey(b.loadRef))) return done({ status: 'credited' });
 
-async function proceed(deps: CreditDeps, key: string, a: Attempt, known: CreditLoadView | undefined): Promise<CreditResult> {
-  const done = (r: CreditResult) => finish(deps, key, a, r);
-  const state = await loadState(deps, a.loadRef);
-  if (state.credited) return done({ status: 'credited' });
+  const turn = await claimAttempt(deps, key, b, known);
+  if ('answer' in turn) {
+    if (turn.answer.status === 'credited') return done(turn.answer);
+    return turn.answer.status === 'refused' ? stop(turn.answer) : turn.answer;
+  }
+  const a: Attempt = { ...b, memo: turn.memo, legKey: bookWireKey('credit:', key) };
 
-  if (!a.booking) {
+  if (!gate) {
     // Before any money moves: the member's account must be open at the vendor, now.
     const status = await accountStatus(deps, a.accountRef);
-    if (status !== 'open') return done(refused(status));
+    if (status !== 'open') return stop(refused(status));
 
-    if (deps.fundHolding && !a.released) {
+    if (deps.fundHolding && !(await read(deps, releasedKey(key)))) {
       const view = known ?? (await deps.loadPayment(a.loadId));
       const out = await release(deps, key, a, view);
-      if (out !== 'released') return out.status === 'refused' ? done(out) : out;
-      a.released = true;
-      await saveKey(deps, key, a);
+      if (out !== 'released') return out.status === 'refused' ? stop(out) : out;
+      await once(deps, releasedKey(key), true);
     }
-    a.booking = true;
-    await saveKey(deps, key, a);
+    const sending = await once<Gate>(deps, gateKey(key), { send: true });
+    if ('refused' in sending.value) return done(sending.value.refused);
+    if (!sending.mine) {
+      // Another process of this key recorded the send just now: read it, and leave the sending to it.
+      const found = await readBack(deps, a);
+      return found && found.status !== 'pending' ? done(found) : pending;
+    }
   } else {
     // The book payment may have been sent: read it back by its memo before anything is resent.
     const found = await readBack(deps, a);
