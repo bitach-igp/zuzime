@@ -16,3 +16,11 @@ Steps (from repo root, PowerShell on Windows unless stated):
 12. docker rm -f t1966-pg
 Expected: Step 6: `ok` for every schema, ledger through 0063, and Atlas accepts atlas.sum (if it refuses the hash, report that and stop). Step 7: no pending migrations. Step 8: one valid (indisvalid = t) partial btree index on (updated_at) with the predicate `WHERE ((kind = 'fx'::text) AND (state = 'created'::text))`. Step 9: INSERT 0 50000. Step 11: names `transfer_fx_created_idx` (an Index Scan or a Bitmap Index Scan on it) and shows no `Seq Scan on transfer`.
 Report back: the console output of steps 6 to 11, and the date.
+
+## Result
+Done 2026-12-23 (Asia/Jerusalem, desktop checker), runner worktree at main 3d8c4c1e (includes migration ledger/0063), fresh postgres:16 container t1966-pg (removed afterwards).
+- Step 6: `ok` for ledger (2 migrations, 16 sql statements), identity, org, billing, legal, addons, notify, audit, agent.
+- Step 7: "No migration files to execute" for every schema (nothing pending).
+- Step 8: `ops.transfer_fx_created_idx | indisvalid = t | CREATE INDEX transfer_fx_created_idx ON ops.transfer USING btree (updated_at) WHERE ((kind = 'fx'::text) AND (state = 'created'::text))`.
+- Step 9: INSERT 0 50000. Step 10: ANALYZE.
+- Step 11: `Limit -> Index Scan using transfer_fx_created_idx on transfer t (cost=0.14..8.25 rows=6) Index Cond: (updated_at <= (now() - '00:05:30'::interval))`; no Seq Scan.
