@@ -18,7 +18,7 @@ import { SOCIAL_PROVIDERS, type SocialTokenRevoker } from './social.ts';
 import { requireStepUp, type StepUpService } from './step-up.ts';
 
 const UNLINK_BUCKET = 'identity.auth_rate_bucket.social_unlink';
-/** Removals a member may ask for in a minute; each may ask the provider for one revoke. */
+/** Removals a member may ask for in a minute; each asks the provider for one revoke, or up to `UNLINK_TRIES`. */
 const UNLINKS_PER_MINUTE = 5;
 /** How often one removal starts over because the link it read was replaced. */
 const UNLINK_TRIES = 3;
