@@ -40,7 +40,7 @@ vi.mock('next/navigation', () => ({
 }));
 
 import { Accept } from '../app/staff-invite/Accept.tsx';
-import { acceptStaffInvite as acceptShown, forgetStaffInvite, viewStaffInvite } from '../app/staff-invite/actions.ts';
+import { acceptStaffInvite as acceptShown, endStaffInvite, forgetStaffInvite, viewStaffInvite } from '../app/staff-invite/actions.ts';
 import StaffInvitePage from '../app/staff-invite/page.tsx';
 import proxy from '../proxy.ts';
 import { COPY, type Locale } from './i18n.ts';
@@ -227,6 +227,8 @@ const refusals = [
   ['409 with a reason this console does not know', problem(409, 'IDEMPOTENCY_CONFLICT', 'Other', 'constructor'), 'refused'],
   ['422', problem(422, 'VALIDATION_FAILED'), 'refused'],
 ] as const;
+/** The same answers to the view, but for the 404: an unknown token ends the kept invite only when an accept is told so. */
+const viewRefusals = refusals.filter(([, , kind]) => kind !== 'gone') as Exclude<(typeof refusals)[number], { 2: 'gone' }>[];
 /** What the view handed the page to send back with the press, for the invite kept now. */
 async function shownNow(): Promise<string> {
   const before = answers;
@@ -384,7 +386,8 @@ describe('the button (T-1802)', () => {
     expect(canAccept(open, { kind: 'joined', role: 'waiting' })).toBe(false);
     for (const outcome of [undefined, { kind: 'unknown' }] as const) {
       expect(canAccept(undefined, outcome)).toBe(false);
-      for (const kind of ['gone', 'expired', 'used', 'elsewhere', 'refused', 'signed_out', 'none', 'unavailable'] as const) expect(canAccept({ kind }, outcome), kind).toBe(false);
+      for (const kind of ['expired', 'used', 'elsewhere', 'refused'] as const) expect(canAccept({ kind, shown: 'x' }, outcome), kind).toBe(false);
+      for (const kind of ['not_found', 'signed_out', 'none', 'unavailable'] as const) expect(canAccept({ kind }, outcome), kind).toBe(false);
     }
   });
 });
@@ -408,12 +411,41 @@ describe('the view (T-1896)', () => {
     for (const never of [TOKEN, TOKEN.slice(0, 12), 'person-token', kept.toString('base64url').slice(0, 12), kept.toString('hex').slice(0, 12)]) expect(said).not.toContain(never);
   });
 
-  it.each(refusals)('%s: the kept invite ends, as an accept refused so ends it, and the session stays', async (_name, answer, kind) => {
+  it.each(viewRefusals)('%s: the view names the invite it asked about, and the page ends that one; the session stays', async (_name, answer, kind) => {
     signedIn('staff');
+    const shown = await shownNow();
     answers = { [VIEW]: answer };
-    expect(await viewStaffInvite()).toEqual({ kind });
+    const v = await viewStaffInvite();
+    expect(v).toEqual({ kind, shown });
+    expect(state.sets).toEqual([]);
+    expect(await openInvite(async () => v, endStaffInvite)).toEqual(v);
     expect(cleared()).toEqual(['zuz_console_invite']);
     expect(state.sets).toHaveLength(1);
+  });
+
+  it('a refusal that comes after another link was opened leaves the newer invite kept', async () => {
+    signedIn();
+    answers = { [VIEW]: refusals[1][1] };
+    const slow = async () => {
+      const v = await viewStaffInvite();
+      state.jar.set('zuz_console_invite', 'another-invites-token');
+      return v;
+    };
+    expect(await openInvite(slow, endStaffInvite)).toMatchObject({ kind: 'expired' });
+    // A value that names no invite ends none either.
+    for (const other of [undefined, null, '', 'another-invites-token', {}]) await endStaffInvite(other as never);
+    state.jar.delete('zuz_console_invite');
+    await endStaffInvite('x');
+    expect(state.sets).toEqual([]);
+  });
+
+  it('404: not found, and the invite is kept', async () => {
+    signedIn();
+    answers = { [VIEW]: refusals[0][1] };
+    const v = await openInvite(viewStaffInvite, endStaffInvite);
+    expect(v).toEqual({ kind: 'not_found' });
+    expect(messageKeyOf(v as { kind: 'not_found' })).toBe('invite.gone');
+    expect(state.sets).toEqual([]);
   });
 
   it('no answer, a passing refusal, or an answer that names no institution, role or end: unavailable, everything is kept and nothing is logged', async () => {
@@ -448,7 +480,12 @@ describe('the view (T-1896)', () => {
     answers = { [VIEW]: problem(401, 'UNAUTHENTICATED') };
     expect(await viewStaffInvite()).toEqual({ kind: 'signed_out' });
     expect(state.sets).toEqual([]);
-    expect(await openInvite(async () => Promise.reject(new Error(`no answer ${TOKEN}`)))).toEqual({ kind: 'unavailable' });
+    const end = vi.fn(async () => Promise.reject(new Error('no answer')));
+    expect(await openInvite(async () => Promise.reject(new Error(`no answer ${TOKEN}`)), end)).toEqual({ kind: 'unavailable' });
+    expect(end).not.toHaveBeenCalled();
+    // The refusal is still said when ending the invite had no answer.
+    expect(await openInvite(async () => ({ kind: 'used', shown: 'x' }), end)).toEqual({ kind: 'used', shown: 'x' });
+    expect(end.mock.calls).toEqual([['x']]);
   });
 });
 
@@ -525,7 +562,7 @@ describe('the invite page', () => {
     expect(document.querySelector('img')).toBeNull();
   });
 
-  it.each(refusals)('%s: the page says so in its own words, with no button and nothing to try again', async (_name, answer, kind) => {
+  it.each(viewRefusals)('%s: the page says so in its own words, with no button and nothing to try again', async (_name, answer, kind) => {
     for (const locale of ['en', 'he'] as const) {
       signedIn();
       answers = { [VIEW]: answer };
@@ -537,11 +574,11 @@ describe('the invite page', () => {
     }
   });
 
-  it('with no answer it says so, keeps the invite and tries again on request', async () => {
+  it.each([['no answer', 'down', 'invite.unavailable'], ['404', refusals[0][1], 'invite.gone']] as const)('%s: it says so, keeps the invite and tries again on request', async (_name, answer, key) => {
     signedIn();
-    answers = { [VIEW]: 'down' };
+    answers = { [VIEW]: answer };
     await open();
-    expect(message()).toBe(COPY.en['invite.unavailable']);
+    expect(message()).toBe(COPY.en[key]);
     expect(['invite-accept', 'invite-again', 'invite-forget', 'invite-home'].map(there)).toEqual([false, true, true, false]);
     expect(state.sets).toEqual([]);
     answers = { [VIEW]: { status: 200, body: preview } };
@@ -549,6 +586,53 @@ describe('the invite page', () => {
     expect(there('invite-message')).toBe(false);
     expect(screen.getByTestId('invite-institution').textContent).toBe(preview.institutionName);
     expect(there('invite-accept')).toBe(true);
+  });
+
+  it('an invite that stays not found can be set aside, and then the console opens', async () => {
+    answers = { [ME]: { status: 200, body: mine }, [VIEW]: refusals[0][1] };
+    const home = (invite: Record<string, string>) => proxy(request('/', { zuz_console_access: 'at', ...invite }));
+    expect(location(await home({ zuz_console_invite: TOKEN }))).toBe(`${ORIGIN}/staff-invite`);
+    signedIn('staff');
+    await open();
+    await press('invite-again');
+    expect(message()).toBe(COPY.en['invite.gone']);
+    expect(there('invite-forget')).toBe(true);
+    await expect(forgetStaffInvite()).rejects.toThrow(/^redirect:\/$/);
+    expect(cleared()).toEqual(['zuz_console_invite']);
+    expect(passedOn(await home({ zuz_console_invite: state.jar.get('zuz_console_invite')! }))).toBe(true);
+  });
+
+  it('one status region holds what is said, from the first question to the last answer, and no button', async () => {
+    signedIn();
+    let answer!: (r: Response) => void;
+    vi.stubGlobal('fetch', () => new Promise<Response>((ok) => (answer = ok)));
+    await open();
+    const region = screen.getByRole('status');
+    expect(region.textContent).toBe(COPY.en['invite.loading']);
+    await act(async () => answer(new Response(JSON.stringify(preview))));
+    expect(screen.getByRole('status')).toBe(region);
+    for (const said of [preview.institutionName, 'Role: Finance', 'Valid until']) expect(region.textContent).toContain(said);
+    expect(region.querySelector('button, a')).toBeNull();
+    vi.stubGlobal('fetch', fakeFetch);
+    answers = { [ACCEPT]: refusals[1][1] };
+    await press('invite-accept');
+    expect(screen.getByRole('status')).toBe(region);
+    expect(region.textContent).toBe(COPY.en['invite.expired']);
+  });
+
+  it('after "Try again", and after a press on the accept button, the focus is on that region', async () => {
+    signedIn();
+    answers = { [VIEW]: 'down' };
+    await open();
+    // Opening the page moves nothing.
+    expect(document.activeElement).toBe(document.body);
+    answers = { [VIEW]: { status: 200, body: preview }, [ACCEPT]: 'down' };
+    for (const id of ['invite-again', 'invite-accept']) {
+      screen.getByTestId(id).focus();
+      await press(id);
+      expect(document.activeElement, id).toBe(screen.getByRole('status'));
+    }
+    expect(screen.getByRole('status').tabIndex).toBe(-1);
   });
 
   it('a session that ended leads to sign-in and keeps the invite', async () => {

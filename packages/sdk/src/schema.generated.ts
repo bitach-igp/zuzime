@@ -7983,7 +7983,7 @@ export interface components {
                 readonly "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by this person before they were removed) or `other_institution` (they are staff of another one). A 409 for the person's membership changing during the accept carries no `reason`. */
+        /** @description IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by this person before they were removed) or `other_institution` (they are staff of another one). A 409 of an accept may carry no `reason` when the person's membership changed while it was under way. */
         readonly StaffInviteRefused: {
             headers: {
                 readonly [name: string]: unknown;

@@ -28,18 +28,23 @@ export type Outcome =
   | { kind: 'joined'; role: JoinedRole }
   | { kind: Refusal | 'not_now' | 'unknown' | 'signed_out' | 'none' | 'changed' };
 
-type Refusal = 'gone' | 'expired' | 'used' | 'elsewhere' | 'refused';
+type Settled = 'expired' | 'used' | 'elsewhere' | 'refused';
+type Refusal = 'gone' | Settled;
 
-/** What the page knows of the kept invite before a press. `shown` names the invite these words belong to, and goes back with the press. */
+/**
+ * What the page knows of the kept invite before a press. `shown` names the invite these words belong to: it goes back with the press, or
+ * with the end of an invite that is refused. A view that was not found settles nothing: only an accept that is told so ends the invite.
+ */
 export type View =
   | (Schemas['StaffInvitePreview'] & { kind: 'open'; shown: string })
-  | { kind: Refusal | 'unavailable' | 'signed_out' | 'none' };
+  | { kind: Settled; shown: string }
+  | { kind: 'not_found' | 'unavailable' | 'signed_out' | 'none' };
 
 /** The answers that settle this invite for this person: its cookie goes. */
-export const endsInvite = (o: Outcome | View): boolean => ['joined', 'gone', 'expired', 'used', 'elsewhere', 'refused'].includes(o.kind);
+export const endsInvite = (o: Outcome): boolean => ['joined', 'gone', 'expired', 'used', 'elsewhere', 'refused'].includes(o.kind);
 
 /** The API names all three conflicts with one code; the `reason` beside it tells them apart. */
-function conflictOf(reason: unknown): Refusal {
+function conflictOf(reason: unknown): Settled {
   if (reason === 'expired') return 'expired';
   if (reason === 'accepted') return 'used';
   return reason === 'other_institution' ? 'elsewhere' : 'refused';
@@ -81,12 +86,21 @@ export async function readInvite(call: () => Promise<Schemas['StaffInvitePreview
     return { kind: 'open', institutionName, role, expiresAt, shown };
   } catch (e) {
     const kind = failureOf(e);
-    return { kind: kind === 'unknown' || kind === 'not_now' ? 'unavailable' : kind };
+    if (kind === 'unknown' || kind === 'not_now') return { kind: 'unavailable' };
+    if (kind === 'signed_out') return { kind };
+    return kind === 'gone' ? { kind: 'not_found' } : { kind, shown };
   }
 }
 
-/** The page's question on opening. An action that never answers is unavailable. */
-export const openInvite = (action: () => Promise<View>): Promise<View> => action().catch((): View => ({ kind: 'unavailable' }));
+/**
+ * The page's question on opening. An action that never answers is unavailable. A refusal then ends the invite it is about, in a call of
+ * its own: the cookie is read again there, so an invite opened while the answer was on its way stays kept.
+ */
+export async function openInvite(ask: () => Promise<View>, end: (shown: string) => Promise<void>): Promise<View> {
+  const view = await ask().catch((): View => ({ kind: 'unavailable' }));
+  if (view.kind !== 'open' && 'shown' in view) await end(view.shown).catch(() => undefined);
+  return view;
+}
 
 /** One press: with nothing left to confirm the person goes on to sign-in; anything else is shown. An action that never answers is unknown. */
 export async function pressAccept(action: () => Promise<Outcome>): Promise<{ go: '/sign-in' } | { show: Outcome }> {
@@ -98,11 +112,11 @@ export async function pressAccept(action: () => Promise<Outcome>): Promise<{ go:
 export const canAccept = (view: View | undefined, o: Outcome | undefined): view is View & { kind: 'open' } => view?.kind === 'open' && (!o || o.kind === 'unknown' || o.kind === 'not_now');
 
 /** The answers after which the page can ask for the kept invite again. */
-export const canLookAgain = (o: Outcome | View): boolean => o.kind === 'unavailable' || o.kind === 'changed';
+export const canLookAgain = (o: Outcome | View): boolean => o.kind === 'unavailable' || o.kind === 'not_found' || o.kind === 'changed';
 
 const JOINED_KEY: Record<JoinedRole, CopyKey> = { plain: 'invite.joined', waiting: 'invite.joined.pending', confirmed: 'invite.joined.confirmed', ask: 'invite.joined.ask' };
 
 export function messageKeyOf(o: Outcome | Exclude<View, { kind: 'open' }>): CopyKey {
   if (o.kind === 'joined') return JOINED_KEY[o.role];
-  return `invite.${o.kind}`;
+  return o.kind === 'not_found' ? 'invite.gone' : `invite.${o.kind}`;
 }

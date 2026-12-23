@@ -17,20 +17,23 @@ const shownOf = (token: string): string => createHash('sha256').update(`console-
 /** The answer is this person's and this moment's: no cache keeps it. */
 const uncached: typeof fetch = (input, init) => fetch(input, { ...init, cache: 'no-store' });
 
-/** What the kept invite is for. A refusal that settles the invite ends its cookie, as the same refusal of an accept does. */
+/** What the kept invite is for. It ends nothing: the page ends a refused invite with `endStaffInvite`. */
 export async function viewStaffInvite(): Promise<View> {
-  const jar = await cookies();
-  const token = jar.get(INVITE_COOKIE)?.value;
+  const token = (await cookies()).get(INVITE_COOKIE)?.value;
   if (!isInviteToken(token)) return { kind: 'none' };
   const { landing, access } = await requestContext();
   if (landing.kind === 'signed_out' || !access) return { kind: 'signed_out' };
   const cfg = getConfig();
-  const view = await readInvite(() => memberApi(cfg.CONSOLE_API_URL, access, { fetch: uncached }).staffInvite(token, AbortSignal.timeout(VIEW_TIMEOUT_MS)), shownOf(token));
-  if (endsInvite(view)) {
-    const c = inviteCookie('clear', cfg.CONSOLE_ENVIRONMENT);
-    jar.set(c.name, c.value, c.options);
-  }
-  return view;
+  return readInvite(() => memberApi(cfg.CONSOLE_API_URL, access, { fetch: uncached }).staffInvite(token, AbortSignal.timeout(VIEW_TIMEOUT_MS)), shownOf(token));
+}
+
+/** Ends the kept invite when it is the one that was `shown` refused; another one, opened since, stays. */
+export async function endStaffInvite(shown: string): Promise<void> {
+  const jar = await cookies();
+  const token = jar.get(INVITE_COOKIE)?.value;
+  if (!isInviteToken(token) || shown !== shownOf(token)) return;
+  const c = inviteCookie('clear', getConfig().CONSOLE_ENVIRONMENT);
+  jar.set(c.name, c.value, c.options);
 }
 
 /** Accepts the kept invite when it is the one that was `shown`; when another link was opened since, nothing is called. */
