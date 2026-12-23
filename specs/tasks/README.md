@@ -1323,3 +1323,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1959](T-1959.md) | PAY | A request or a split repeats under the same key until its answer is known (after T-1957, T-1961; reviewer-money) | REQ-PAY-004, REQ-PAY-005 | phase 1 · READY 2026-12-23 (build-ready). |
 | [T-1960](T-1960.md) | APP | A send to the same person for the same amount as a recent one is shown first and confirmed (after T-1933, T-1937; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · READY 2026-12-23 (build-ready). |
 | [T-1961](T-1961.md) | PAY | A split is made whole or not at all, once per key (after T-0507; reviewer-money) | REQ-PAY-004, REQ-PAY-005 | phase 1 · CODED 2026-12-23 (#1371); the review is owed. Was: READY 2026-12-23 (build-ready). |
+| [T-1997](T-1997.md) | PO | A payout ends once, and its reserve ends with it (reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-LED-001 | fix · READY 2026-12-23 (build-ready). |
