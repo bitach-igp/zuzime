@@ -6,6 +6,8 @@ import { MemberCardSimulator, NotifyError, NotifySimulator, type Delivery, type 
 import { AuditService } from '../audit/service.ts';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import type { Database } from '../db.ts';
+import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PERDIEM_CARD_REF, PerDiemCardService, perDiemCardReader, portKeyOf } from './per-diem-card.ts';
@@ -73,13 +75,13 @@ async function world(o: { status?: string; card?: boolean; cardStatus?: MemberCa
   return { party, enrolment, ref };
 }
 
-function build(o: { flag?: boolean; port?: unknown } = {}) {
+function build(o: { flag?: boolean; port?: unknown; db?: Database } = {}) {
   sim.calls = [];
   const notify = new SpyNotify();
   const failures: string[] = [];
   const metrics = { providerError: (p: string) => failures.push(p) } as unknown as Metrics;
   const service = new PerDiemCardService({
-    db,
+    db: o.db ?? db,
     flags: new StaticFlags(undefined, { 'wallet.perDiem': o.flag ?? true }),
     port: ('port' in o ? o.port : sim) as MemberCardPort | undefined,
     provider: PROVIDER,
@@ -270,5 +272,35 @@ describe('PerDiemCardService (T-1221)', () => {
     const names = Object.getOwnPropertyNames(PerDiemCardService.prototype).filter((n) => n !== 'constructor');
     expect([...names].sort()).toEqual(['card', 'freeze', 'unfreeze']);
     expect(names.some((n) => /limit|merchant|categor|block/i.test(n))).toBe(false);
+  });
+});
+
+describe('T-1846: the card notices are in the member\'s language (REQ-NOT-001)', () => {
+  const chose = (partyId: string) => new PostgresPreferenceStore(db).set(partyId, { language: 'he' }, NOW);
+  const languageRead = (answer: () => Promise<never>): Database => ({
+    transaction: (fn) => db.transaction(fn),
+    query: <R>(text: string, params?: readonly unknown[]) => (text.includes('legal.consent') ? answer() : db.query<R>(text, params)),
+  });
+
+  it('Hebrew for a member who chose it', async () => {
+    const w = await world();
+    await chose(w.party);
+    const { service, notify } = build();
+    await service.freeze(w.party, w.enrolment, KEY, NOW);
+    await service.unfreeze(w.party, w.enrolment, 'client-key-0002', NOW);
+    expect(notify.sent.map((n) => [n.template, n.locale])).toEqual([['card.perdiem.frozen', 'he'], ['card.perdiem.unfrozen', 'he']]);
+  });
+
+  it.each([
+    ['fails', () => Promise.reject(new Error('connection lost'))],
+    ['does not answer', () => new Promise<never>(() => undefined)],
+  ] as const)('English when the read fails, and the alert still goes out in the same run (the read %s)', async (_name, answer) => {
+    const w = await world();
+    await chose(w.party);
+    const { service, notify, failures } = build({ db: languageRead(answer) });
+    expect(await service.freeze(w.party, w.enrolment, KEY, NOW)).toEqual({ status: 'frozen' });
+    expect(notify.sent.map((n) => [n.template, n.locale])).toEqual([['card.perdiem.frozen', 'en']]);
+    expect(notify.attempts.map((a) => a.key)).toEqual([`${portKeyOf(w.enrolment, KEY)}:notify`]);
+    expect(failures).toEqual([]);
   });
 });
