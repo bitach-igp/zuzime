@@ -60,6 +60,7 @@ import { P2pHoldService } from './p2p/holds.ts';
 import { P2pLimitService } from './p2p/limits.ts';
 import { payoutHandlers } from './payouts/handlers.ts';
 import { PAYOUT_PROVIDER, PayoutService } from './payouts/service.ts';
+import { PaymentRequestNotices } from './p2p/request-notices.ts';
 import { PaymentRequestService } from './p2p/requests.ts';
 import { P2pSendService } from './p2p/send.ts';
 import { KycService, kycAvailable } from './kyc/service.ts';
@@ -491,7 +492,7 @@ function buildServices(o: AppOptions) {
   // An approved agent intent runs the member's own send or load (T-1008, T-1009), so the intents come after them, and the JIT after the intents.
   const intents = new IntentService(o.db, transfers, stepUp, { p2p, loads, cards }, flags, undefined, identity);
   const jit = new JitService({ db: o.db, port: cardIssuing, ledger, accounts, memberships, entitlements, plans, flags, intents, fx: { rates, markups: fx } });
-  const requests = new PaymentRequestService(o.db, p2p, identity);
+  const requests = new PaymentRequestService(o.db, p2p, identity, displayNames, new PaymentRequestNotices({ db: o.db, notify: notifyPort, identity, optOuts: phoneOptOuts }));
   // A request link (T-1109) asks for money before the payer has joined; claiming it makes an ordinary request.
   const requestLinks = new RequestLinkService({ db: o.db, requests, identity, kyc, names: displayNames });
   // Payouts (REQ-PO-001/002): the rail's status webhooks land on /hooks/payout; settled and failed are applied once (SEQ-09).
