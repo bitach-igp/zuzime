@@ -3742,6 +3742,46 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/me/devices": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * My signed-in devices
+         * @description REQ-AUTH-007 (T-1745). Access token only, no step-up. The caller's devices with a live session, the last seen first: the id that `removeMyDevice` takes, the name typed with the newest passkey registered on the device (none when it has no passkey), when it was first and last seen, and whether it is the device that asks. Never the push token. An assistant the member connected is not a device and is not listed.
+         */
+        readonly get: operations["listMyDevices"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/me/devices/{deviceId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        readonly post?: never;
+        /**
+         * Sign one of my other devices out
+         * @description REQ-AUTH-007, REQ-AUTH-002 (T-1745). Access token and a step-up of this session younger than 5 minutes. Every session of the caller on that device ends, with its access tokens, refresh tokens and step-ups, and the device's push token is cleared; another member signed in on the same device is not touched. The passkeys registered on the device are not touched either and sign in again: `removeMyPasskey` removes one. No Idempotency-Key: a repeat finds nothing and is 404. Errors: 401 STEP_UP_REQUIRED; 409 IDEMPOTENCY_CONFLICT for the device that asks, which uses `signOut`; 404 NOT_FOUND, one answer for a device of another member, an unknown one and one with no live session.
+         */
+        readonly delete: operations["removeMyDevice"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/me/display-name": {
         readonly parameters: {
             readonly query?: never;
@@ -6819,6 +6859,25 @@ export interface components {
         readonly Localised: {
             readonly en: string;
             readonly he: string;
+        };
+        readonly MemberDevice: {
+            /** @description Whether it is the device that asks */
+            readonly current: boolean;
+            /** @description Chosen by the device: untrusted text, sent back to `removeMyDevice` as it is given here. The ids `.` and `..`, which a URL path drops, are given as `%2E` and `%2E%2E` */
+            readonly deviceId: string;
+            /** Format: date-time */
+            readonly firstSeenAt: string;
+            /**
+             * Format: date-time
+             * @description The last sign-in on the device or the last passkey registered there; a refresh does not change it
+             */
+            readonly lastSeenAt: string;
+            /** @description Typed by the member; untrusted text, shown as text */
+            readonly name?: string;
+        };
+        readonly MemberDeviceList: {
+            /** @description Last seen first */
+            readonly items: readonly components["schemas"]["MemberDevice"][];
         };
         readonly MemberIntent: {
             readonly amount?: components["schemas"]["Money"];
@@ -14249,6 +14308,52 @@ export interface operations {
                 content: {
                     readonly "application/json": components["schemas"]["RecordedConsents"];
                 };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listMyDevices: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The caller's signed-in devices */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MemberDeviceList"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly removeMyDevice: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                /** @description The `deviceId` of the list, percent-encoded as one path segment */
+                readonly deviceId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Signed out */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
             readonly default: components["responses"]["Problem"];
         };
