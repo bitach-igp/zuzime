@@ -1,13 +1,15 @@
 // M26 eSIM plans + checkout confirm. Edge: device not eSIM-capable; empty; feature off.
 import { useEffect, useMemo } from 'react';
 import { format } from '@zuz/domain';
-import { useApi } from '../../src/api.ts';
+import { subjectOf, useApi } from '../../src/api.ts';
+import { useSession } from '../../src/session.ts';
 import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { useNow } from '../../src/clock.ts';
 import { useDevice } from '../../src/device.ts';
 import { intlLocale, t, useLocale } from '../../src/i18n.ts';
 import { useOpener } from '../../src/linking.ts';
 import { useStore } from '../../src/model.ts';
+import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { useFlowEnd } from '../../src/flow-end.ts';
 import { createEsimModel, heldPurchases, type EsimModel, type HeldOrder } from './esim.model.ts';
@@ -19,7 +21,11 @@ export function useEsimModel(): EsimModel {
   const opener = useOpener();
   const router = useRouter();
   const now = useNow();
-  return useMemo(() => createEsimModel({ club: api.club, esim: api.esim, device, opener, router, now, newKey: uuidv7 }), [api, device, opener, router, now]);
+  const session = useSession();
+  return useMemo(
+    () => createEsimModel({ club: api.club, esim: api.esim, device, opener, router, now, newKey: uuidv7, member: () => subjectOf(session.accessToken()) ?? '' }),
+    [api, device, opener, router, now, session],
+  );
 }
 
 export default function EsimPlansScreen() {
@@ -30,20 +36,29 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => void model.loadPlans(), [model]);
-  useEffect(() => () => model.close(), [model]);
+  useEffect(() => model.attach(), [model]);
   // While the purchase is out, back waits for its answer (T-1958).
   useFlowEnd(s.busy ? { href: '/club', blocked: true } : {});
   const held = useStore(heldPurchases);
+  useStore(unansweredAsks.store);
+  const open = s.busy ? undefined : model.openLine();
   const installable = s.busy ? [] : held.orders.filter((h) => h.order.installUrl);
   /** The plan, and which purchase of it when more than one is held, the first one asked for being 1. */
   const heldName = (h: HeldOrder, plan: string): string => {
     const same = held.orders.filter((o) => o.order.plan === plan);
     return same.length > 1 ? t('esim.late.nth', locale, { plan, n: same.length - same.indexOf(h) }) : plan;
   };
+  const late = model.lateWords();
   const bought = (
     <>
       {held.orders.some((h) => h.unseen) ? <Banner tone="success" body={t('esim.late.bought', locale)} testID="esim-late" /> : null}
-      {held.failed ? <Banner tone="warning" body={t('esim.late.unconfirmed', locale)} testID="esim-unconfirmed" /> : null}
+      {late
+        .filter((w) => w.word !== 'esim.was.bought')
+        .map((w) => {
+          const title = s.plans.find((p) => p.sku === w.sku)?.title;
+          return <Banner key={w.id} tone="warning" {...(title ? { title } : {})} body={t(w.word, locale)} testID="esim-unconfirmed" />;
+        })}
+      {open ? <Banner tone="warning" body={t(open === 'this' ? 'esim.noAnswer' : 'esim.noAnswer.other', locale)} testID="esim-unanswered" /> : null}
       {installable.length ? (
         <Card>
           {installable.map((h, i) => (
