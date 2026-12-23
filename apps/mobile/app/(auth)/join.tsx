@@ -1,7 +1,7 @@
 // M04 for a funder's invite (T-0309): who pays, the plan and its price, Accept. Read signed in; a signed-out member
 // signs in or up first and comes back here. Extra states: expired (or cancelled) and already accepted.
 import { format } from '@zuz/domain';
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { useHeld } from '../../src/components/Screen.tsx';
@@ -30,10 +30,8 @@ export function JoinView({ model }: { model: JoinModel }) {
   // T-1949: this screen has no header back or tab bar, so a state with no control that leads away offers "Not now". It writes
   // nothing, and waits while an acceptance is out.
   const decline = useDeclineLink();
-  // Gone by any route, a late answer moves nobody.
-  const shown = useRef(model);
-  shown.current = model;
-  useEffect(() => () => shown.current.leave(), []);
+  // Gone by any route, or replaced by another link in place, a late answer moves nobody.
+  useEffect(() => () => model.leave(), [model]);
   const stays = s.mode !== 'expired' && s.mode !== 'accepted';
   const leave = useFlowEnd({
     ...(stays ? { href: FLOW_HOME } : {}),

@@ -1,7 +1,7 @@
 // The `link?token=` screen (T-1373): who the link is from, in one sentence that also says accepting shows no money, and Accept.
 // Read signed in; a signed-out person signs in or up first and comes back here. No amount, account or card is ever shown.
 import { uuidv7 } from '@zuz/domain';
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { useHeld } from '../../src/components/Screen.tsx';
@@ -31,10 +31,8 @@ export function LinkView({ model }: { model: LinkModel }) {
   // T-1949: this screen has no header back or tab bar, so a state with no control that leads away offers "Not now". It writes
   // nothing, and waits while an acceptance is out.
   const decline = useDeclineLink();
-  // Gone by any route, a late answer moves nobody.
-  const shown = useRef(model);
-  shown.current = model;
-  useEffect(() => () => shown.current.leave(), []);
+  // Gone by any route, or replaced by another link in place, a late answer moves nobody.
+  useEffect(() => () => model.leave(), [model]);
   const stays = s.mode === 'loading' || s.mode === 'signin' || s.mode === 'verify' || s.mode === 'error' || s.mode === 'open';
   const leave = useFlowEnd({
     ...(stays ? { href: FLOW_HOME } : {}),

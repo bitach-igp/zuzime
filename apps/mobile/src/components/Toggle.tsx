@@ -33,8 +33,8 @@ export function Toggle({ label, hint, value, onChange, disabled = false, testID 
           </Txt>
         ) : null}
       </View>
-      {/* Track and knob from the tokens in every state: react-native-web's own knob is green when on (T-1949). `thumbColor` is both states' on a phone, and the off one on the web. */}
-      <Switch value={value} disabled={disabled} onValueChange={onChange} trackColor={{ true: th.color.action.primary, false: th.color.border.strong }} thumbColor={value ? th.color.text.onAction : th.color.bg.surface} {...(Platform.OS === 'web' ? { activeThumbColor: th.color.text.onAction } : {})} {...webMirrored} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" />
+      {/* Track and knob from the tokens in every state: react-native-web's own knob is green when on (T-1949). `thumbColor` is both states' on a phone, and the off one on the web. An iPhone paints the off track from `ios_backgroundColor` alone. */}
+      <Switch value={value} disabled={disabled} onValueChange={onChange} trackColor={{ true: th.color.action.primary, false: th.color.border.strong }} ios_backgroundColor={th.color.border.strong} thumbColor={value ? th.color.text.onAction : th.color.bg.surface} {...(Platform.OS === 'web' ? { activeThumbColor: th.color.text.onAction } : {})} {...webMirrored} accessibilityElementsHidden importantForAccessibility="no-hide-descendants" />
     </Pressable>
   );
 }

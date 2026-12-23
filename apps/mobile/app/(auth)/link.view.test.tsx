@@ -179,7 +179,7 @@ describe.each(['en', 'he'] as const)('invitations have a way out that changes no
 
 describe('an answer that comes after "Not now" (T-1949)', () => {
   const token = 'tok-1234567890abcdef';
-  it.each((['invite', 'join', 'link'] as const).flatMap((name) => [{ name, by: 'Not now' }, { name, by: 'the screen going away' }]))('$name, left by $by: moves nobody', async ({ name, by }) => {
+  it.each((['invite', 'join', 'link'] as const).flatMap((name) => [{ name, by: 'Not now' }, { name, by: 'the screen going away' }, { name, by: 'another link opened in its place' }]))('$name, left by $by: moves nobody', async ({ name, by }) => {
     vi.useFakeTimers();
     try {
       let answer!: () => void;
@@ -187,7 +187,7 @@ describe('an answer that comes after "Not now" (T-1949)', () => {
       const router = memoryRouter('/(tabs)/home');
       router.push(`/(auth)/${name}`);
       const signedIn = () => true;
-      const view =
+      const view = () =>
         name === 'invite' ? (
           <InviteView model={createInviteModel({ api: { preview: async () => ({ status: 'open', institutionName: 'Y', memberName: 'D' }), accept } as unknown as InvitesApi, router, token, signedIn })} />
         ) : name === 'join' ? (
@@ -195,16 +195,18 @@ describe('an answer that comes after "Not now" (T-1949)', () => {
         ) : (
           <LinkView model={createLinkModel({ api: { preview: async () => from({ funderName: 'Ben' }), accept } as unknown as FundingLinkApi, router, token, signedIn, newKey: () => 'key-0123456789' })} />
         );
-      const page = render(
+      const tree = () => (
         <LocaleProvider value="en">
-          <RouterProvider value={router}>{view}</RouterProvider>
-        </LocaleProvider>,
+          <RouterProvider value={router}>{view()}</RouterProvider>
+        </LocaleProvider>
       );
+      const page = render(tree());
       await act(async () => undefined);
       await act(async () => void fireEvent.click(screen.getByTestId(`${name}-accept`)));
       await act(async () => void vi.advanceTimersByTime(30_000));
       if (by === 'Not now') await act(async () => void fireEvent.click(screen.getByTestId(`${name}-leave`)));
-      else page.unmount();
+      else if (by === 'the screen going away') page.unmount();
+      else page.rerender(tree());
       const before = [...router.history];
       await act(async () => answer());
       expect(router.history).toEqual(before);
