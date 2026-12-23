@@ -6,7 +6,7 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
 import { useHomeModel } from '../(tabs)/home.tsx';
-import { declinedCopy, FILTERS, fmt, purseRows, signedAmount, type HomeModel } from '../(tabs)/home.model.ts';
+import { FILTERS, fmt, purseRows, rowText, signedAmount, type HomeModel } from '../(tabs)/home.model.ts';
 
 export default function WalletScreen() {
   const params = useParams();
@@ -55,12 +55,12 @@ export function WalletView({ model, accountId }: { model: HomeModel; accountId: 
         <Card key={g.day} testID={`wallet-day-${g.day}`}>
           <Txt variant="headline">{'key' in g.label ? t(g.label.key, locale) : g.label.date}</Txt>
           {g.items.map((tx, i) => {
-            const declined = declinedCopy(tx);
+            const { title, subtitle } = rowText(tx, locale);
             return (
               <ListRow
                 key={tx.id}
-                title={tx.counterparty ?? t(`tx.kind.${tx.kind}`, locale)}
-                subtitle={declined ? t('tx.declined.title', locale) : t(`tx.state.${tx.state}`, locale)}
+                title={title}
+                subtitle={subtitle}
                 trailing={fmt(signedAmount(tx), locale)}
                 onPress={() => router.push(`/wallet/transaction?id=${encodeURIComponent(tx.id)}&account=${encodeURIComponent(accountId ?? '')}`)}
                 last={i === g.items.length - 1}

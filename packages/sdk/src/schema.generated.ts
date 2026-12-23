@@ -2403,9 +2403,29 @@ export interface paths {
         readonly put?: never;
         /**
          * Convert at a locked quote
-         * @description REQ-FX-001. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). QUOTE_EXPIRED after 30 s.
+         * @description REQ-FX-001. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). QUOTE_EXPIRED after 30 s. A key its owner closed (closeFxConversionKey) answers 409 IDEMPOTENCY_CONFLICT with `reason: start_new_conversion`.
          */
         readonly post: operations["convert"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/fx/conversions/close": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Settle a conversion whose answer was lost
+         * @description REQ-FX-001 (T-1965). The Idempotency-Key header IS the key to settle; there is no body. `closed: true`: nothing was converted under this key and nothing ever will be. `closed: false` with `conversion`: it was converted. `closed: false` alone: a conversion under the key is still being worked on and is not changed. Needs only the bearer: no step-up, recovery hold, flag or legal acceptance, because nothing moves. Closing a new key is limited to 10 a minute per member (RATE_LIMITED, nothing written); a found conversion or an already closed key never counts. The key never expires (the 24 hours in the Idempotency-Key text do not apply).
+         */
+        readonly post: operations["closeFxConversionKey"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4930,6 +4950,26 @@ export interface paths {
          * @description REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public; called by the console page the callback redirected to. Needs the `verifier` whose SHA-256 (base64url) was the `challenge` at start: it is compared with the stored challenge in constant time, and without the verifier of the tab that began the flow the exchange cannot succeed, so a code planted in a victim's browser (login CSRF) or stolen from the fragment is worthless. The code is single use and valid for 60 seconds; a replayed, expired, unknown or wrong code, and a wrong verifier, answer the same 401 UNAUTHENTICATED; the rule is that a schema-invalid body (a missing or short `code` or `verifier`, a verifier outside base64url) is 422 and a well-formed but unknown or wrong value is the uniform 401. A wrong verifier does NOT consume the code (the legitimate tab can still redeem it) but counts toward a cap of 5 attempts per code, after which the code is dead (so whoever holds a leaked code can burn the 5 attempts within its 60 seconds: a denial of that one login only, which then signs in again); a concurrent double redemption has exactly one winner. A success is the same token pair as any staff sign-in: no longer-lived token and no role from an IdP group. 404 FEATURE_OFF while `auth.orgSso` is off; 422 VALIDATION_FAILED for a body that is not `{code, verifier}`; 429 RATE_LIMITED per code. No Idempotency-Key: the code is single use by design.
          */
         readonly post: operations["exchangeStaffSso"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/staff-invites/{token}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * What a staff invite is for, before it is accepted
+         * @description REQ-INS-020 (T-1896). Any signed-in person holding the link: the institution, the role offered and the invite's end, and never an address, a person's id or who sent it. Writes nothing. It answers as accepting would: an unknown token 404; expired, taken by someone else, or staff of another institution 409 with a `reason`. The person who accepted the invite still sees it.
+         */
+        readonly get: operations["getStaffInvite"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -7599,6 +7639,14 @@ export interface components {
             /** Format: date-time */
             readonly sentAt: string;
         };
+        readonly StaffInvitePreview: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** @description The institution's name: data, shown as plain text, never as markup */
+            readonly institutionName: string;
+            /** @enum {string} */
+            readonly role: "staff" | "finance" | "admin";
+        };
         readonly StaffInviteRequest: {
             readonly displayName: string;
             /** Format: email */
@@ -7963,6 +8011,18 @@ export interface components {
             };
             content: {
                 readonly "application/problem+json": components["schemas"]["Problem"];
+            };
+        };
+        /** @description IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by this person before they were removed) or `other_institution` (they are staff of another one). A 409 of an accept may carry no `reason` when the person's membership changed while it was under way. */
+        readonly StaffInviteRefused: {
+            headers: {
+                readonly [name: string]: unknown;
+            };
+            content: {
+                readonly "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @enum {string} */
+                    readonly reason?: "expired" | "accepted" | "other_institution";
+                };
             };
         };
     };
@@ -11818,6 +11878,46 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["FxConversion"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly closeFxConversionKey: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description What the key means now */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly closed: boolean;
+                        /** @description Only when closed is false and the conversion was made */
+                        readonly conversion?: components["schemas"]["FxConversion"];
+                    };
+                };
+            };
+            /** @description IDEMPOTENCY_CONFLICT with `reason: other_operation`: another kind of operation of the caller holds this key; nothing is written. */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/problem+json": components["schemas"]["Problem"] & {
+                        /** @enum {string} */
+                        readonly reason?: "other_operation";
+                    };
                 };
             };
             readonly default: components["responses"]["Problem"];
@@ -15954,6 +16054,30 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly getStaffInvite: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly token: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The invite */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["StaffInvitePreview"];
+                };
+            };
+            readonly 409: components["responses"]["StaffInviteRefused"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly acceptStaffInvite: {
         readonly parameters: {
             readonly query?: never;
@@ -15974,6 +16098,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["StaffChange"];
                 };
             };
+            readonly 409: components["responses"]["StaffInviteRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };

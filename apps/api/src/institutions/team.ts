@@ -49,6 +49,13 @@ export interface StaffInvite {
   acceptedAt?: string;
 }
 
+/** What a person holding an invite's link sees before accepting (T-1896): no address, no id of a person, no inviter. */
+export interface StaffInvitePreview {
+  institutionName: string;
+  role: StaffRole;
+  expiresAt: string;
+}
+
 export interface Team {
   staff: TeamMember[];
   invites: StaffInvite[];
@@ -74,6 +81,24 @@ export interface TeamDeps {
 
 const notStaff = (): DomainError => new DomainError('NOT_FOUND', 'Not active staff of this institution');
 const removedMember = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This member was removed');
+
+/** Why an invite is refused: the `reason` of the 409, beside its words. */
+const INVITE_REFUSALS = {
+  expired: 'This invite has expired; ask for a new one',
+  accepted: 'This invite was already accepted',
+  other_institution: 'Already staff of another institution',
+} as const;
+const refusedInvite = (reason: keyof typeof INVITE_REFUSALS): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', INVITE_REFUSALS[reason], { reason });
+
+interface OpenInvite {
+  id: string;
+  institution_id: string;
+  role: StaffRole;
+  invited_by: string;
+  expires_at: string | Date;
+  /** Who accepted it: the person asking, or nobody yet. */
+  party_id: string | null;
+}
 
 const asRole = (v: unknown): StaffRole => {
   if (typeof v !== 'string' || !(STAFF_ROLES as readonly string[]).includes(v)) throw new DomainError('VALIDATION_FAILED', 'role must be staff, finance or admin');
@@ -132,6 +157,13 @@ export class InstitutionTeam {
     return this.inviteView(id);
   }
 
+  /** What accepting this token would join: the same answers as `accept`, and it writes nothing (T-1896). */
+  async preview(token: string, partyId: string, now: Date): Promise<StaffInvitePreview> {
+    const { invite } = await this.openInvite('i.token_hash = $1', sha256(token), partyId, now, this.d.db);
+    const name = (await this.d.db.query<{ name: string }>('select name from org.institution where id = $1', [invite.institution_id])).rows[0]!.name;
+    return { institutionName: name, role: invite.role, expiresAt: iso(invite.expires_at) };
+  }
+
   /** The invitee, signed in, joins as staff; a finance or admin invite also opens the grant its inviter proposed. */
   async accept(token: string, partyId: string, now: Date): Promise<{ staff: TeamMember; grant?: ApprovalRequest }> {
     return this.acceptWhere('i.token_hash = $1', sha256(token), partyId, now);
@@ -150,32 +182,38 @@ export class InstitutionTeam {
     return this.acceptWhere('i.id = $1', inviteId, partyId, now, tx);
   }
 
-  private async acceptWhere(where: 'i.token_hash = $1' | 'i.id = $1', key: string, partyId: string, now: Date, tx?: Database): Promise<{ staff: TeamMember; grant?: ApprovalRequest; settle?: () => Promise<ApprovalRequest | undefined> }> {
-    const db = tx ?? this.d.db;
-    const r = await db.query<{ id: string; institution_id: string; role: StaffRole; invited_by: string; expires_at: string | Date; party_id: string | null }>(
+  /** The invite this person may accept, or have accepted, and whether they are active staff of its institution. Reads only: `preview` and `accept` answer with these same checks. */
+  private async openInvite(where: 'i.token_hash = $1' | 'i.id = $1', key: string, partyId: string, now: Date, db: Database): Promise<{ invite: OpenInvite; staffHere: boolean }> {
+    const r = await db.query<OpenInvite>(
       `select i.id, i.institution_id, i.role, i.invited_by, i.expires_at, a.party_id from org.staff_invite i left join org.staff_invite_acceptance a on a.invite_id = i.id where ${where}`,
       [key],
     );
     const inv = r.rows[0];
     if (!inv) throw new DomainError('NOT_FOUND', 'Invite not found');
-    if (inv.party_id && inv.party_id !== partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This invite was already accepted');
-    if (!inv.party_id && new Date(inv.expires_at).getTime() <= now.getTime()) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This invite has expired; ask for a new one');
-    const elsewhere = await db.query<{ institution_id: string }>('select institution_id from org.staff where party_id = $1 and active', [partyId]);
-    if (elsewhere.rows[0] && elsewhere.rows[0].institution_id !== inv.institution_id) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Already staff of another institution');
+    if (inv.party_id && inv.party_id !== partyId) throw refusedInvite('accepted');
+    if (!inv.party_id && new Date(inv.expires_at).getTime() <= now.getTime()) throw refusedInvite('expired');
+    const at = (await db.query<{ institution_id: string }>('select institution_id from org.staff where party_id = $1 and active', [partyId])).rows[0];
+    if (at && at.institution_id !== inv.institution_id) throw refusedInvite('other_institution');
     // A replay by the party this invite was accepted by heals a member; it never revives one who was removed since (their row is inactive).
     if (inv.party_id) {
       const removed = await db.query('select 1 from org.staff where party_id = $1 and institution_id = $2 and not active', [partyId, inv.institution_id]);
-      if (removed.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This invite was already accepted');
+      if (removed.rowCount) throw refusedInvite('accepted');
     }
+    return { invite: inv, staffHere: !!at };
+  }
+
+  private async acceptWhere(where: 'i.token_hash = $1' | 'i.id = $1', key: string, partyId: string, now: Date, tx?: Database): Promise<{ staff: TeamMember; grant?: ApprovalRequest; settle?: () => Promise<ApprovalRequest | undefined> }> {
+    const db = tx ?? this.d.db;
+    const { invite: inv, staffHere } = await this.openInvite(where, key, partyId, now, db);
     if (!inv.party_id) {
       const claimed = await db.query('insert into org.staff_invite_acceptance (invite_id, party_id, accepted_at) values ($1, $2, $3) on conflict do nothing', [inv.id, partyId, now]);
       // A concurrent acceptance committed between the read and the insert: it wins, and only its own party may carry on.
       if (!claimed.rowCount) {
         const won = await db.query<{ party_id: string }>('select party_id from org.staff_invite_acceptance where invite_id = $1', [inv.id]);
-        if (won.rows[0]?.party_id !== partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This invite was already accepted');
+        if (won.rows[0]?.party_id !== partyId) throw refusedInvite('accepted');
       }
     }
-    const current = elsewhere.rows[0] ? await this.member(inv.institution_id, partyId, tx) : undefined;
+    const current = staffHere ? await this.member(inv.institution_id, partyId, tx) : undefined;
     const staff = current ?? (await this.apply(inv.institution_id, partyId, 'staff', { partyId, role: 'org_staff' }, 'Accepted a staff invite', now, undefined, tx));
     const grant = () => this.propose(inv.institution_id, partyId, inv.role, { partyId: inv.invited_by, role: 'org_admin' }, `invite:${inv.id}`, 'Invited with this role', now);
     if (tx) {
@@ -299,10 +337,10 @@ export class InstitutionTeam {
        returning party_id`,
       [partyId, institutionId, role, now],
     );
-    if (!r.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Already staff of another institution');
+    if (!r.rowCount) throw refusedInvite('other_institution');
     // Outside a transaction the role is written and looked at again (T-1199): a removal that landed since the upsert is honoured, and no grant audit line is written.
     // Inside a transaction the caller settles the role after the commit (`acceptById`, `change`, `approve`).
-    if (!tx) await this.healOrRefuse(partyId, 'This member was removed');
+    if (!tx) await this.healOrRefuse(partyId, removedMember);
     await this.d.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.grant', subject: partyId, reason, after: { institutionId, role, active: true }, payload: { institutionId, role, ...(grantId ? { grantId } : {}) } }, now, tx);
     return (await this.member(institutionId, partyId, tx))!;
   }
@@ -325,8 +363,8 @@ export class InstitutionTeam {
   }
 
   /** The heal of the accept and of `apply`: a removal that landed since the reads above is honoured (the role is taken back out) and the write is refused. */
-  private async healOrRefuse(partyId: string, message = 'This invite was already accepted'): Promise<void> {
-    if (!(await this.healRole(partyId))) throw new DomainError('IDEMPOTENCY_CONFLICT', message);
+  private async healOrRefuse(partyId: string, refusal = () => refusedInvite('accepted')): Promise<void> {
+    if (!(await this.healRole(partyId))) throw refusal();
   }
 
   private async member(institutionId: string, partyId: string, tx?: Database): Promise<TeamMember | undefined> {
@@ -366,6 +404,7 @@ export function teamHandlers(team: InstitutionTeam, stepUp: StepUpService, staff
       assertNotRestricted(requirePrincipal(req), 'new_payee', req.now);
       return created(await team.invite(institutionId, partyId, req.body, requireIdempotencyKey(req), req.now));
     }),
+    getStaffInvite: route(async (req) => ok(await team.preview(req.params['token'] ?? '', requirePrincipal(req).partyId, req.now))),
     acceptStaffInvite: route(async (req) => {
       const p = requirePrincipal(req);
       const r = await team.accept(req.params['token'] ?? '', p.partyId, req.now);
