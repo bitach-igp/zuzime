@@ -11,7 +11,7 @@ import { useStore } from '../../src/model.ts';
 import { useAuthenticator } from '../../src/passkeys.ts';
 import { useSession } from '../../src/session.ts';
 import { useTheme } from '../../src/theme.ts';
-import { memberName } from '../(tabs)/home.model.ts';
+import { isolate, memberName } from '../(tabs)/home.model.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { canRemovePasskey, createPasskeysModel, passkeyKey, type PasskeysModel, type Section, type Target } from './passkeys.model.ts';
 
@@ -31,7 +31,10 @@ const day = (iso: string, locale: Locale): string => new Date(iso).toLocaleDateS
 /** What the server stores for a registration that sends no `deviceName`, as a browser's: on a list of devices it names none of them. */
 const STORED_WITHOUT_A_NAME = 'This device';
 /** The name a member gave, drawn as every member's name is; undefined when there is none. */
-const givenName = (name: string | undefined): string | undefined => (name === undefined || name === STORED_WITHOUT_A_NAME ? undefined : memberName({ counterparty: name }));
+const givenName = (name: string | undefined): string | undefined => {
+  const cleaned = name === undefined ? undefined : memberName({ counterparty: name });
+  return cleaned === isolate(STORED_WITHOUT_A_NAME) ? undefined : cleaned;
+};
 const passkeyName = (p: MemberPasskey, locale: Locale): string => givenName(p.deviceName) ?? t('passkeys.unnamed', locale, { hint: `\u2066${p.credentialIdHint}\u2069` });
 const deviceName = (d: MemberDevice, locale: Locale): string => givenName(d.name) ?? t(d.current ? 'passkeys.thisDevice' : 'devices.unnamed', locale);
 
