@@ -245,6 +245,10 @@ describe('T-0931 ops queue model', () => {
     for (const reason of ['send_unknown', 'rejected', 'returned', '_after_posting']) expect(funding).toContain(reason);
     expect(funding).toMatch(/Read the payment at the bank before anything is sent again: a new request needs a new quote and a second approver/);
     expect(funding).toContain('The same request with the same reason is not reopened');
+    // A deposit can have posted whatever the reason says, and a page named in a case can be the fee's own.
+    expect(funding).toContain('Whatever the reason, first look for a deposit of this amount');
+    expect(funding).toContain('needs a ledger correction');
+    expect(fee).toContain("a page named here can be the fee's own");
   });
 });
 
