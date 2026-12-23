@@ -11,7 +11,7 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { href, useRouter } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
-import { cardArt, createCardModel, orderRowShown, shippingView, statusBanner, type CardModel } from './card.model.ts';
+import { cardArt, createCardModel, holdsPhysical, lateReport, orderRowShown, shippingView, statusBanner, type CardModel } from './card.model.ts';
 
 export function useCardModel(): CardModel {
   const api = useApi();
@@ -36,7 +36,25 @@ export function CardHomeView({ model }: { model: CardModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const router = useRouter();
-  useEffect(() => void model.load(), [model]);
+  // A report answered after its screen closed (T-1958): the cards are read again, and it is said here once.
+  const late = useStore(lateReport).answer;
+  useEffect(() => void model.load(), [model, late]);
+  useEffect(
+    () => () => {
+      if (lateReport.get().answer) lateReport.set({});
+    },
+    [],
+  );
+  const closed = late !== undefined && (!late.failed || s.cards.some((c) => c.id === late.cardId && c.status === 'closed'));
+  const replacing = closed && late.physical && s.physicalOn && !holdsPhysical(s.cards);
+  const lateBanner = late ? (
+    <Banner
+      tone={closed ? 'success' : 'danger'}
+      body={t(closed ? 'card.lost.done' : 'card.lost.unconfirmed', locale)}
+      {...(replacing ? { action: { label: t('card.lost.replace', locale), onPress: () => router.push('/card/physical') } } : {})}
+      testID="card-late-report"
+    />
+  ) : null;
   const card = model.selected();
   const banner = card ? statusBanner(card) : undefined;
   const shipping = card ? shippingView(card) : undefined;
@@ -52,6 +70,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
     return (
       <Screen title={t('card.title', locale)} testID="screen-card-none" footer={<Button label={t('card.none.action', locale)} onPress={model.goVerify} testID="card-verify" />}>
         {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
+        {lateBanner}
         <EmptyState title={t('card.none.title', locale)} body={t('card.none.body', locale)} />
       </Screen>
     );
@@ -73,6 +92,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="card-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
+      {lateBanner}
       {banner ? <Banner tone={banner.tone} body={t(banner.key, locale)} testID={`card-banner-${card.status}`} /> : null}
       <CardArtView card={card} />
       <Card>

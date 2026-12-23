@@ -31,7 +31,8 @@ export function ConvertView({ model }: { model: FxModel }) {
     return () => clearInterval(id);
   }, [model, s.quote]);
   // A result ends the flow (T-1958). The balances are read again behind it, which never takes the way out away.
-  const leave = useFlowEnd(s.result ? { href: FLOW_HOME } : {});
+  // While the conversion is out, back waits for its answer.
+  const leave = useFlowEnd(s.converting ? { href: FLOW_HOME, blocked: true } : s.result ? { href: FLOW_HOME } : {});
   if (s.mode === 'loading' && !s.result) {
     return (
       <Screen title={t('fx.title', locale)} testID="screen-convert">

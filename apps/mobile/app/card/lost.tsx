@@ -25,7 +25,8 @@ export function LostCardView({ model }: { model: CardModel }) {
   const card = model.selected();
   // Reported, now or before this screen was opened again: there is nothing left to report here (T-1958).
   const done = s.notice === 'card.lost.done' || card?.status === 'closed';
-  const leave = useFlowEnd(done ? { href: '/card' } : {});
+  // Back waits for the answer to what was asked (T-1958), so that it is read here.
+  const leave = useFlowEnd(s.busy ? { href: '/card', blocked: true } : done ? { href: '/card' } : {});
   return (
     <Screen title={t('card.lost.title', locale)} {...(card ? { subtitle: `${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}` } : {})} testID="screen-card-lost" {...(done ? { footer: <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> } : {})}>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="lost-stepup" /> : null}

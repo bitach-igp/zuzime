@@ -113,6 +113,18 @@ export function usageView(u: EsimUsage, now: Date): UsageView {
   return { iccid: u.iccid, remainingGb: round1(remainingMb / 1024), totalGb: round1(u.totalMb / 1024), pctLeft, daysLeft, low: !expired && pctLeft < 20, expiring: !expired && daysLeft <= 3, expired };
 }
 
+/**
+ * The answer to a purchase that came after its screen had closed (T-1958): the plans say it, and the install screen can read the
+ * order. Held in memory only; a new purchase, "Installed" and a sign-out drop it.
+ */
+export const latePurchase = createStore<{ order?: OrderView | undefined; failed?: boolean | undefined }>({});
+let signOuts = 0;
+/** For a sign-out: an answer that arrives after it is not kept. */
+export const forgetEsimPurchase = (): void => {
+  signOuts += 1;
+  latePurchase.set({});
+};
+
 export interface EsimModel {
   store: Store<EsimState>;
   loadPlans(): Promise<void>;
@@ -123,6 +135,10 @@ export interface EsimModel {
   copyActivationCode(): Promise<void>;
   installFailed(): void;
   installed(): void;
+  /** The plans screen closed: no answer still on its way moves the member. */
+  close(): void;
+  /** Opens the install screen for the order of a late answer. */
+  installLate(): void;
   loadUsage(iccid: string): Promise<void>;
   topUp(): void;
 }
@@ -130,6 +146,8 @@ export interface EsimModel {
 export function createEsimModel(deps: EsimDeps): EsimModel {
   const store = createStore<EsimState>({ status: 'idle', plans: [], busy: false, copied: false });
   let checkoutKey: string | undefined;
+  /** Moves on each close. */
+  let screen = 0;
 
   const failure = (e: unknown): CopyKey =>
     errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : errorIs(e, { code: 'NOT_FOUND' }) ? 'checkout.notFound' : 'common.error.generic';
@@ -140,8 +158,20 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     return { oneTap: supportsOneTapInstall(deps.device.info), installUrl: order.installUrl, lpa, steps: deps.device.info.platform === 'ios' ? 'install.steps.ios' : 'install.steps.android' };
   };
 
+  const late = latePurchase.get().order;
+  const lateInstall = late ? installFor(late) : undefined;
+  if (late) store.patch({ order: late, ...(lateInstall ? { install: lateInstall } : {}) });
+
   return {
     store,
+
+    close() {
+      screen += 1;
+    },
+
+    installLate() {
+      deps.router.push('/club/esim/install');
+    },
 
     async loadPlans() {
       store.patch({ status: 'loading', error: undefined, notCapable: !deps.device.info.esimCapable });
@@ -173,15 +203,23 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       const s = store.get();
       if (!s.checkout || !checkoutKey || s.busy) return;
       store.patch({ busy: true, error: undefined });
+      const asked = screen;
+      const signedIn = signOuts;
+      latePurchase.set({});
+      const keepLate = (answer: { order?: OrderView; failed?: boolean }) => {
+        if (signedIn === signOuts) latePurchase.set(answer);
+      };
       try {
         const o = await deps.club.createAddonOrder({ sku: s.checkout.plan.sku }, checkoutKey);
         const order: OrderView = { id: o.id, state: o.state, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}) };
         const install = installFor(order);
         store.patch({ busy: false, order, ...(install ? { install } : { install: undefined }), copied: false });
+        if (asked !== screen) return keepLate(o.state === 'failed' ? { failed: true } : { order });
         if (o.state === 'failed') return store.patch({ error: 'common.error.generic' });
         deps.router.push('/club/esim/install');
       } catch (e) {
         store.patch({ busy: false, error: failure(e) });
+        if (asked !== screen) keepLate({ failed: true });
       }
     },
 
@@ -206,6 +244,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       const iccid = store.get().order?.iccid;
       // Where the member lands: the usage screen, or the club. Nothing of the purchase stays behind it (T-1958).
       const to = iccid ? href('/club/esim/usage', { iccid }) : '/club';
+      latePurchase.set({});
       finish(deps.router, '/club');
       if (to !== '/club') deps.router.push(to);
     },

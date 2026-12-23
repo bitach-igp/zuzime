@@ -136,3 +136,65 @@ describe('M11 the end of a conversion (T-1958)', () => {
     expect(converts).toHaveLength(1);
   });
 });
+
+describe('M11 the way back while a conversion is out (T-1958)', () => {
+  const now = new Date('2026-11-01T09:00:00Z');
+  const usd = { minor: '100000', currency: 'USD' };
+
+  it('does nothing until the answer, or the time limit; a quote on its way does not hold it', async () => {
+    vi.useFakeTimers();
+    try {
+      phone.os = 'android';
+      let quoted!: () => void;
+      const fx: FxApi = {
+        quote: (i) => new Promise((resolve) => (quoted = () => resolve({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 300_000).toISOString() }))),
+        convert: () => new Promise(() => undefined),
+      };
+      const router = memoryRouter('/(tabs)/home');
+      router.push('/convert');
+      const end = createStore<FlowEnd | undefined>(undefined);
+      const model = createFxModel({ fx, accounts: async () => ({ items: [{ id: 'a', currency: 'USD', settled: usd, holds: { minor: '0', currency: 'USD' }, available: usd }] as never }), newKey: () => 'key-00000001', now: () => now });
+      render(
+        <RouterProvider value={router}>
+          <FlowEndContext.Provider value={end}>
+            <ConvertView model={model} />
+          </FlowEndContext.Provider>
+        </RouterProvider>,
+      );
+      await act(async () => undefined);
+      fireEvent.change(screen.getByTestId('fx-amount'), { target: { value: '100' } });
+      await act(async () => void fireEvent.click(screen.getByTestId('fx-quote')));
+      expect(end.get()).toBeUndefined();
+      await act(async () => quoted());
+      await act(async () => void fireEvent.click(screen.getByTestId('fx-confirm')));
+      expect(end.get()).toEqual({ href: '/(tabs)/home', blocked: true });
+      expect(await pressPhoneBack()).toBe(true);
+      expect(router.history).toEqual(['/(tabs)/home', '/convert']);
+      await act(async () => void vi.advanceTimersByTime(30_000));
+      expect(end.get()).toEqual({ href: '/(tabs)/home', blocked: false });
+      await pressPhoneBack();
+      expect(router.history).toEqual(['/(tabs)/home']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([{ status: 500 }, { code: 'STEP_UP_REQUIRED', status: 401 }, { code: 'QUOTE_EXPIRED', status: 409 }])('lets go after a refusal (%o)', async (refusal) => {
+    const fx: FxApi = {
+      quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 30_000).toISOString() }),
+      convert: async () => Promise.reject(Object.assign(new Error('no'), refusal)),
+    };
+    const end = createStore<FlowEnd | undefined>(undefined);
+    const model = createFxModel({ fx, accounts: async () => ({ items: [{ id: 'a', currency: 'USD', settled: usd, holds: { minor: '0', currency: 'USD' }, available: usd }] as never }), newKey: () => 'key-00000001', now: () => now });
+    render(
+      <FlowEndContext.Provider value={end}>
+        <ConvertView model={model} />
+      </FlowEndContext.Provider>,
+    );
+    await act(async () => undefined);
+    fireEvent.change(screen.getByTestId('fx-amount'), { target: { value: '100' } });
+    await act(async () => void fireEvent.click(screen.getByTestId('fx-quote')));
+    await act(async () => void fireEvent.click(screen.getByTestId('fx-confirm')));
+    expect(end.get()).toBeUndefined();
+  });
+});
