@@ -2,8 +2,8 @@
 // dark. That is the outlined white button of Apple's guidelines (white with no outline on a dark screen) and Google's light button. The mark
 // comes first in the reading direction, is not mirrored and grows with the text.
 //
-// The two marks are drawn from their outlines into 96-pixel images: Apple's in black, Google's in its four colours. They are not files from
-// the brands' own kits. A designer compares both, and the size of the text beside them, with the current rules before the buttons are switched on.
+// The two marks are drawn from their outlines into 96-pixel images: Apple's in black, Google's in its four colours.
+// A designer compares both, and the size of the text beside them, with the brands' current rules before the buttons are switched on.
 import { ActivityIndicator, Image, Platform, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
 import type { SocialProvider } from '../api.ts';
 import { useLocale } from '../i18n.ts';

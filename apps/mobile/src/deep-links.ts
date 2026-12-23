@@ -5,7 +5,7 @@
 /** The one host in `applinks` and the Android intent filter. The same for every build. */
 export const LINK_HOST = 'zuzime.com';
 
-/** Where the sign-in browser ends (T-1919). `BrowserSignIn` reads it from the browser itself; as a link it opens nothing. */
+/** Where the sign-in browser ends (T-1919). `BrowserSignIn` gets it from the browser module; as a link to the app it opens nothing. */
 export const SOCIAL_RETURN_ADDRESS = 'zuz://auth/social';
 
 export interface AppLinkPath {
