@@ -8,11 +8,16 @@ import { Banner, Button, Card, Screen, Skeleton, Txt } from '../../src/component
 import { intlLocale, t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
+import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { createPayoutDetailModel, headingKey, outcomeKeys, whenText } from './payout.model.ts';
 
 export default function PayoutDetailScreen() {
   const api = useApi();
-  const id = useParams()['id'] ?? '';
+  const params = useParams();
+  const id = params['id'] ?? '';
+  // Just asked for on the form (T-1958): "Done", in every state. The value chooses the button and nothing else.
+  const fromForm = params['from'] === 'new';
+  const leave = useFlowEnd(fromForm ? { href: FLOW_HOME } : {});
   const model = useMemo(() => createPayoutDetailModel({ payouts: api.payouts, id, newKey: uuidv7 }), [api, id]);
   const s = useStore(model.store);
   const locale = useLocale();
@@ -28,7 +33,7 @@ export default function PayoutDetailScreen() {
     </View>
   );
 
-  const footer = !p?.cancellable ? undefined : s.asking ? (
+  const cancel = !p?.cancellable ? undefined : s.asking ? (
     <>
       <Txt>{say('payout.cancel.ask')}</Txt>
       <Button label={say('payout.cancel.yes')} variant="destructive" onPress={() => void model.cancel()} testID="payout-cancel-yes" />
@@ -36,6 +41,14 @@ export default function PayoutDetailScreen() {
     </>
   ) : (
     <Button label={say('payout.cancel')} variant="secondary" onPress={model.ask} loading={s.busy} testID="payout-cancel" />
+  );
+  const footer = fromForm ? (
+    <>
+      <Button label={say('common.done')} onPress={leave} testID="flow-done" />
+      {cancel}
+    </>
+  ) : (
+    cancel
   );
 
   return (
