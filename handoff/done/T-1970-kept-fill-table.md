@@ -13,3 +13,9 @@ Steps (from repo root, PowerShell on Windows unless stated):
 9. docker rm -f t1970-pg
 Expected: Step 6: `ok` for every schema, ledger through 0065, and Atlas accepts atlas.sum (if it refuses the hash, report that and stop). Step 7: no pending migrations. Step 8: exactly INSERT and SELECT.
 Report back: the console output of steps 6 to 8, and the date.
+
+## Result
+Done 2026-12-23 (Asia/Jerusalem), docker 29.10.1, branch head 1c46f9195, fresh postgres:16 (t1970-pg, removed after).
+- Step 6: `ok` for ledger, identity, org, billing, legal, addons, notify, audit, agent (ledger applied 2 migrations, 16 sql statements; Atlas accepted atlas.sum).
+- Step 7: "No migration files to execute" for every schema, all `ok`.
+- Step 8: privilege_type = INSERT, SELECT (2 rows), as expected.
