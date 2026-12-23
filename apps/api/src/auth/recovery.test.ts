@@ -15,6 +15,7 @@ import { codeHash } from '../oauth/consent.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { socialBrowser, SOCIAL_TEST } from '../test-social.ts';
+import { AuthEventDelivery, AuthEventOutbox } from './auth-events.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { InMemoryIdentityRepository } from './repository.ts';
 import { OtpService } from './otp.ts';
@@ -377,6 +378,94 @@ describe('RecoveryService completes on any instance, all or nothing (T-1884, REQ
       });
     });
   }
+
+  // T-2008: from the commit on, a sender that reads the member's devices finds only tokens registered since.
+  describe('a recovery leaves no push token behind (T-2008, TST-AUTH-003)', () => {
+    const token = (name: string) => `ExponentPushToken[${name}]`;
+    const row = (partyId: string, deviceId: string, name: string) => ({ partyId, deviceId, firstSeenAt: '2026-12-01T09:00:00.000Z', lastSeenAt: '2026-12-01T09:00:00.000Z', pushToken: token(name) });
+    const tokens = async (repo: Pick<Repo, 'listDevices'>, partyId: string) => Object.fromEntries((await repo.listDevices(partyId)).map((d) => [d.deviceId, d.pushToken]));
+    const told = (s: Awaited<ReturnType<typeof stackOn>>) => s.notify.sent.filter((n) => n.channel === 'push').map((n) => [n.to, n.template]).sort();
+
+    /** A member with a phone, a tablet and a row for the device that will recover, each with a push token. */
+    async function three(make: () => () => Repo) {
+      const open = make();
+      const s = await stackOn(open);
+      await s.a.repo.upsertDevice(row(s.partyId, 'ipad-1', 'ipad'));
+      await s.a.repo.upsertDevice(row(s.partyId, 'iphone-new', 'prior'));
+      return { ...s, open };
+    }
+
+    for (const [name, make] of kinds) {
+      it(`${name}: every device row of the account is without a push token after a recovery, the recovering device's own too, and each other device was told once`, async () => {
+        const s = await three(make);
+        await s.a.recovery.recover(await s.begin(s.a, await s.session()));
+        expect(await tokens(s.a.repo, s.partyId)).toEqual({ 'iphone-1': undefined, 'ipad-1': undefined, 'iphone-new': undefined });
+        expect(told(s)).toEqual([[token('ipad'), 'security.account_recovered'], [token('old'), 'security.account_recovered']]);
+      });
+
+      it(`${name}: a recovery that rolls back leaves the push tokens and tells nobody`, async () => {
+        const s = await three(make);
+        const seen: unknown[] = [];
+        const flaky = s.instance(
+          Object.assign(Object.create(s.open()) as Repo, {
+            // `this` is the repository of the recovery's own transaction.
+            async upsertDevice(this: Repo) {
+              seen.push(await tokens(this, s.partyId));
+              throw new Error('injected');
+            },
+          }),
+        );
+        await expect(flaky.recovery.recover(await s.begin(flaky, await s.session()))).rejects.toThrow('injected');
+        expect(seen).toEqual([{ 'iphone-1': undefined, 'ipad-1': undefined, 'iphone-new': undefined }]);
+        expect(await tokens(s.a.repo, s.partyId)).toEqual({ 'iphone-1': token('old'), 'ipad-1': token('ipad'), 'iphone-new': token('prior') });
+        expect(told(s)).toEqual([]);
+      });
+
+      it(`${name}: another member's push token on the same install stays`, async () => {
+        const s = await three(make);
+        const other = randomUUID();
+        await s.a.repo.upsertDevice(row(other, 'ipad-1', 'theirs'));
+        await s.a.recovery.recover(await s.begin(s.a, await s.session()));
+        expect(await tokens(s.a.repo, other)).toEqual({ 'ipad-1': token('theirs') });
+      });
+
+      it(`${name}: a device whose push token moved to another member of its install before the clear is not told, and the others are`, async () => {
+        const s = await three(make);
+        const other = randomUUID();
+        await s.a.repo.upsertDevice(row(other, 'ipad-1', 'prior'));
+        const plain = s.open();
+        const moving = s.instance(
+          Object.assign(Object.create(plain) as Repo, {
+            // `this` is the repository of the recovery's own transaction, which has read the devices by now.
+            async clearPushTokenIf(this: Repo, partyId: string, deviceId: string, pushToken: string) {
+              if (deviceId === 'ipad-1') await this.setPushToken(other, deviceId, token('theirs'));
+              return plain.clearPushTokenIf.call(this, partyId, deviceId, pushToken);
+            },
+          }),
+        );
+        await moving.recovery.recover(await s.begin(moving, await s.session()));
+        expect(told(s)).toEqual([[token('old'), 'security.account_recovered']]);
+        expect([await tokens(s.a.repo, s.partyId), await tokens(s.a.repo, other)]).toEqual([{ 'iphone-1': undefined, 'ipad-1': undefined, 'iphone-new': undefined }, { 'ipad-1': token('theirs') }]);
+      });
+    }
+
+    it('an auth event that was waiting at the recovery, and one after it, reach only the device that registered since', async () => {
+      const s = await three(kinds[1]![1]);
+      const events = new AuthEventOutbox(db);
+      const at = s.clock.now().toISOString();
+      await events.emit({ type: 'passkey_added', partyId: s.partyId, deviceId: 'elsewhere', at, credentialId: 'waiting' });
+      await s.a.recovery.recover(await s.begin(s.a, await s.session()));
+      expect(await s.a.repo.setPushToken(s.partyId, 'iphone-new', token('since'))).toBe(true);
+      await events.emit({ type: 'passkey_removed', partyId: s.partyId, deviceId: 'elsewhere', at, changeId: 'after' });
+      await new AuthEventDelivery({ db, identity: s.a.repo, notify: () => s.notify, clock: s.clock, metrics: { put: () => undefined } }).run();
+      expect(told(s)).toEqual([
+        [token('ipad'), 'security.account_recovered'],
+        [token('old'), 'security.account_recovered'],
+        [token('since'), 'security.passkey_added'],
+        [token('since'), 'security.passkey_removed'],
+      ]);
+    });
+  });
 });
 
 // T-1917: a recovery leaves the new passkey as the only way in.
