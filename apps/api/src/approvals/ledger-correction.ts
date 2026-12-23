@@ -3,8 +3,9 @@
 // the key `{approvalId}:reverse`. The ledger stays insert-only: the reversal is a new journal linked by reverses_id.
 // On a card hold (T-1899) a correction never leaves the pending account below what is held: the hold is corrected while its clearing
 // or release is out of force, that correction is final, and a clearing or release stays out of force once its hold is corrected.
-// On a conversion's reserve (T-1968) a correction is refused while the conversion is open and while its settlement is in force, and that
-// correction is final; a corrected settlement is not put back in force once the reserve is corrected.
+// A journal of a transfer is corrected only once the transfer has ended (T-1969): until then its workflow is what moves that money.
+// On a transfer's reserve or hold (T-1968, T-1969) a correction is also refused while what was paid out of it is in force, and that
+// correction is final; a corrected payment is not put back in force once the reserve or hold is corrected.
 // Finance lists every correction with its state (T-1808).
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
@@ -12,8 +13,10 @@ import type { AuditService } from '../audit/service.ts';
 import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
-import { reserveKey, settleKey } from '../fx/service.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
+import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
+import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
+import { reserveKey } from '../fx/service.ts';
 import { iso } from '../dates.ts';
 import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from './service.ts';
 
@@ -56,32 +59,48 @@ interface CorrectionRule {
   require: (db: SqlClient) => Promise<void>;
 }
 
-/** The rule of a conversion's reserve and of its settlement, and of every correction on them (T-1968); undefined for any other journal. */
-async function conversionRule(db: SqlClient, root: { kind: string; key: string; depth: number }): Promise<CorrectionRule | undefined> {
-  const suffix = [reserveKey(''), settleKey('')].find((s) => root.key.endsWith(s));
-  if (!suffix) return undefined;
-  const settlement = suffix === settleKey('');
-  // Only a correction at an odd depth puts the settlement back in force; any other takes it out, which is always taken.
-  if (settlement && root.depth % 2 === 0) return undefined;
-  const key = root.key.slice(0, -suffix.length);
-  const id = (await db.query<{ id: string }>(`select id from ops.transfer where idempotency_key = $1 and kind = 'fx'`, [key])).rows[0]?.id;
+/** What sets a transfer's money aside, and the journal that pays it out of that: a reserve and its settlement, a hold and its release. */
+const SET_ASIDE: readonly { setAside: string; spend: string }[] = [
+  { setAside: reserveKey(''), spend: settleKey('') },
+  { setAside: holdKey(''), spend: releaseKey('') },
+];
+
+/** The rule of a transfer's reserve or hold and of what was paid out of it, and of every correction on them (T-1968, T-1969); undefined for any other journal. */
+async function setAsideRule(db: SqlClient, root: { kind: string; key: string; depth: number }): Promise<CorrectionRule | undefined> {
+  const pair = SET_ASIDE.find((p) => root.key.endsWith(p.setAside) || root.key.endsWith(p.spend));
+  if (!pair) return undefined;
+  const spending = root.key.endsWith(pair.spend);
+  // Only a correction at an odd depth puts the payment back in force; any other takes it out, which is always taken.
+  if (spending && root.depth % 2 === 0) return undefined;
+  const key = root.key.slice(0, -(spending ? pair.spend : pair.setAside).length);
+  const id = (await db.query<{ id: string }>('select id from ops.transfer where idempotency_key = $1', [key])).rows[0]?.id;
   if (!id) return undefined;
-  // The row lock under which the conversion settles and returns its reserve.
-  const lock = async (at: SqlClient): Promise<void> => void (await at.query('select 1 from ops.transfer where id = $1 for update', [id]));
   return {
-    lock,
+    // The row lock under which the transfer's workflow posts and returns these.
+    lock: async (at) => void (await at.query('select 1 from ops.transfer where id = $1 for update', [id])),
     require: async (at) => {
-      if (settlement) {
-        const returned = await at.query('select 1 from ledger.journal h join ledger.journal r on r.reverses_id = h.id where h.idempotency_key = $1', [reserveKey(key)]);
-        if (returned.rows.length > 0) refuse('The amount set aside for this conversion was returned, so its settlement stays corrected');
+      if (spending) {
+        const returned = await at.query('select 1 from ledger.journal h join ledger.journal r on r.reverses_id = h.id where h.idempotency_key = $1', [`${key}${pair.setAside}`]);
+        if (returned.rows.length > 0) refuse('The amount set aside for this was returned, so its settlement stays corrected');
         return;
       }
-      if (root.depth > 0) refuse('The correction of a conversion reserve is final');
-      const state = (await at.query<{ state: string }>('select state from ops.transfer where id = $1', [id])).rows[0]!.state;
-      if (state === 'created' || state === 'submitted') refuse('This conversion has not ended: its reserve is not corrected while it is open');
-      const settled = (await at.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [settleKey(key)])).rows[0];
-      if (settled && (await inForce(at, settled.id))) refuse('This conversion was paid out of its reserve: correct its settlement first, then the reserve');
+      if (root.depth > 0) refuse('The correction of a reserve or hold is final');
+      const spent = (await at.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${key}${pair.spend}`])).rows[0];
+      if (spent && (await inForce(at, spent.id))) refuse('This was paid out of its reserve or hold: correct that payment first, then the reserve or hold');
     },
+  };
+}
+
+/**
+ * The rule of every journal of a transfer, a correction included (T-1969): none is corrected while the transfer is open. It takes
+ * no lock: a transfer that has ended is never open again.
+ */
+async function openTransferRule(db: SqlClient, journalId: string): Promise<CorrectionRule['require'] | undefined> {
+  const id = (await db.query<{ transfer_id: string | null }>('select transfer_id from ledger.journal where id = $1', [journalId])).rows[0]?.transfer_id;
+  if (!id) return undefined;
+  return async (at) => {
+    const state = (await at.query<{ state: TransferState }>('select state from ops.transfer where id = $1', [id])).rows[0]!.state;
+    if (!TERMINAL_STATES.has(state)) refuse('This transfer has not ended: its journals are not corrected while it is open');
   };
 }
 
@@ -89,8 +108,20 @@ async function conversionRule(db: SqlClient, root: { kind: string; key: string; 
 async function correctionRule(db: SqlClient, journalId: string): Promise<CorrectionRule | null | undefined> {
   const root = await standsOn(db, journalId);
   if (!root) return null;
-  const conversion = await conversionRule(db, root);
-  if (conversion) return conversion;
+  const own = await journalRule(db, root);
+  const open = await openTransferRule(db, journalId);
+  if (!open) return own;
+  return {
+    lock: async (at) => own?.lock(at),
+    require: async (at) => {
+      await open(at);
+      await own?.require(at);
+    },
+  };
+}
+
+/** The rule of what `root` is: a card hold and what ends it, or a transfer's reserve or hold and what was paid out of it. */
+async function journalRule(db: SqlClient, root: { kind: string; key: string; depth: number }): Promise<CorrectionRule | undefined> {
   if (root.kind === 'auth_hold') {
     return {
       lock: (at) => lockHold(at, root.key),
@@ -101,8 +132,9 @@ async function correctionRule(db: SqlClient, journalId: string): Promise<Correct
       },
     };
   }
+  if (!root.key.endsWith(':end')) return setAsideRule(db, root);
   // A clearing or release, or a correction of one. Only a correction at an odd depth puts it back in force.
-  if (root.depth % 2 === 0 || !root.key.endsWith(':end')) return undefined;
+  if (root.depth % 2 === 0) return undefined;
   const holdJournalKey = root.key.slice(0, -':end'.length);
   const hold = await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1 and kind = 'auth_hold'`, [holdJournalKey]);
   const holdId = hold.rows[0]?.id;
