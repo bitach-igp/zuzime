@@ -233,6 +233,14 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
   /** Any input change is a new attempt: a new key, and no quote or receipt from before. */
   const changed = (patch: Partial<AddMoneyState>) => store.get().held || store.patch({ ...patch, attemptKey: undefined, quote: undefined, secondsLeft: 0, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false, consent: false });
 
+  /** Counts the quote requests, so that only the latest one's answer is read. */
+  let quoteSeq = 0;
+  /** What a quote is for: whose purse, how much in what currency, into which purse. */
+  const askFor = (s: AddMoneyState, amount: Money) => `${s.memberPartyId} ${amount.minor} ${amount.currency} ${s.purse}`;
+  const typedAsk = (s: AddMoneyState) => {
+    const parsed = parseAmount(s.amountText, s.currency);
+    return 'problem' in parsed ? undefined : askFor(s, parsed.amount);
+  };
   const requote = async (): Promise<boolean> => {
     const s = store.get();
     if (!crossCurrency(s)) return true;
@@ -242,13 +250,21 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       store.patch({ error: { key: parsed.problem } });
       return false;
     }
+    const seq = ++quoteSeq;
+    const ask = askFor(s, parsed.amount);
     store.patch({ busy: true, error: undefined });
     try {
       const quote = await deps.fx.quote({ from: toWire(parsed.amount), to: s.purse }, deps.newKey());
+      if (seq !== quoteSeq) return false; // a newer request is under way, and the wait is its own
+      // An answer for what is no longer on the screen is dropped.
+      if (typedAsk(store.get()) !== ask) return store.patch({ busy: false }), false;
       const held = hold(quote, deps.now());
-      store.patch({ busy: false, quote: held, secondsLeft: secondsLeft(held, deps.now()) });
+      const { notice } = store.get();
+      store.patch({ busy: false, quote: held, secondsLeft: secondsLeft(held, deps.now()), ...(notice?.key === 'fund.quote.ranOut' ? { notice: undefined } : {}) });
       return true;
     } catch (e) {
+      if (seq !== quoteSeq) return false;
+      if (typedAsk(store.get()) !== ask) return store.patch({ busy: false }), false;
       const p = problemFor(e);
       store.patch({ busy: false, error: typeof p === 'string' ? { key: 'common.error.generic' } : p });
       return false;
@@ -279,6 +295,12 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     } catch {
       store.patch({ notice: { key: 'fund.hosted.pageUnavailable' } });
     }
+  };
+
+  /** The quote ran out: it goes, the words say so, and "here is a fresh one" is said only once a fresh one stands there. */
+  const quoteAgain = async (): Promise<void> => {
+    store.patch({ quote: undefined, secondsLeft: 0, notice: { key: 'fund.quote.ranOut' } });
+    if ((await requote()) && store.get().quote) store.patch({ notice: { key: 'fund.quote.expired' } });
   };
 
   const settle = async (load: Load, paid: Money, method: Method, checking: boolean, byMember: boolean): Promise<void> => {
@@ -381,8 +403,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       if (p === 'expired') {
         // A payment still held shows no form and a closed screen none either, so no fresh quote is made or spoken of.
         const again = !store.get().held && !closed;
-        store.patch({ busy: false, sending: false, ...(again ? { notice: { key: 'fund.quote.expired' } } : {}) });
-        if (again) await requote();
+        store.patch({ busy: false, sending: false });
+        if (again) await quoteAgain();
         return;
       }
       // The key stays: retrying this attempt after a network error replays it rather than paying twice.
@@ -479,7 +501,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       const s = store.get();
       if (!s.quote) return;
       const left = secondsLeft(s.quote, deps.now());
-      if (left === 0) store.patch({ quote: undefined, secondsLeft: 0, notice: { key: 'fund.quote.expired' } });
+      if (left === 0) store.patch({ quote: undefined, secondsLeft: 0, notice: { key: 'fund.quote.ranOut' } });
       else if (left !== s.secondsLeft) store.patch({ secondsLeft: left });
     },
 
@@ -496,7 +518,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       const parsed = parseAmount(s.amountText, s.currency);
       if ('problem' in parsed) return store.patch({ error: { key: parsed.problem } });
       if (crossCurrency(s) && secondsLeft(s.quote, deps.now()) === 0) {
-        store.patch({ notice: s.quote ? { key: 'fund.quote.expired' } : undefined });
+        if (s.quote) return quoteAgain();
+        store.patch({ notice: undefined });
         await requote();
         return;
       }

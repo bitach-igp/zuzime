@@ -587,3 +587,43 @@ describe('P07 the look of adding money (T-1953, TST-UX-001)', () => {
     expect([row('p1'), row('p2')]).toEqual(['false', 'true']);
   });
 });
+
+describe('P07 the receipt says only what the load says (T-2024, TST-WAL-006)', () => {
+  const usd = { minor: '2500', currency: 'USD' as const };
+
+  async function receipt(state: string, locale: Locale) {
+    const model = mount({ id: 'l1', amount: usd, state: state as Load['state'], ...(state === 'on_hold' ? { holdUntil: '2026-11-04' } : {}) }, { locale });
+    await screen.findByTestId('fund-amount');
+    await act(async () => model.setAmount('25'));
+    await act(async () => model.confirm());
+    return screen.getByTestId('fund-receipt').textContent!;
+  }
+  const words = (locale: Locale, key: keyof (typeof COPY)['en']) => COPY[locale][key].replace(/\{(paid|credited)\}/, fmt({ minor: 2500n, currency: 'USD' }, locale));
+
+  it.each(['en', 'he'] as const)('a state that is not settled or held reads as being confirmed, with no "You paid" (%s)', async (locale) => {
+    for (const state of ['processing', 'created', 'a_state_of_later']) {
+      const card = await receipt(state, locale);
+      for (const key of ['fund.receipt.processingTitle', 'fund.receipt.asked', 'fund.receipt.toCredit', 'fund.receipt.processing'] as const) expect(card, `${state} ${key}`).toContain(words(locale, key));
+      for (const key of ['fund.receipt.title', 'fund.receipt.paid', 'fund.receipt.credited'] as const) expect(card, `${state} ${key}`).not.toContain(words(locale, key));
+      cleanup();
+    }
+  });
+
+  it.each(['en', 'he'] as const)('only a settled load says the money was added and is in the purse (%s)', async (locale) => {
+    const settled = await receipt('settled', locale);
+    for (const key of ['fund.receipt.title', 'fund.receipt.paid', 'fund.receipt.credited'] as const) expect(settled).toContain(words(locale, key));
+    cleanup();
+    const held = await receipt('on_hold', locale);
+    for (const key of ['fund.receipt.heldTitle', 'fund.receipt.paid', 'fund.receipt.heldCredit'] as const) expect(held).toContain(words(locale, key));
+    for (const key of ['fund.receipt.title', 'fund.receipt.credited'] as const) expect(held).not.toContain(words(locale, key));
+  });
+
+  it.each(['en', 'he'] as const)('the quote shows the markup it carries, as Convert does (%s)', async (locale) => {
+    const model = mount({ id: 'l1', amount: usd, state: 'settled' }, { locale });
+    await screen.findByTestId('fund-amount');
+    await act(async () => model.setAmount('100'));
+    await act(async () => model.setPurse('ILS'));
+    const line = COPY[locale]['fx.markup'].replace('{percent}', '0.75%').replace('{markup}', fmt({ minor: 278n, currency: 'ILS' }, locale));
+    expect(screen.getByTestId('fund-quote-card').textContent).toContain(line);
+  });
+});

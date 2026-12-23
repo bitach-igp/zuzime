@@ -116,7 +116,7 @@ describe('TST-FX-001/002 at the screen', () => {
     expect(m.store.get().secondsLeft).toBe(30);
     f.setNow(new Date(T0.getTime() + 31_000));
     m.tick();
-    expect(m.store.get()).toMatchObject({ quote: undefined, secondsLeft: 0, notice: { key: 'fx.expired' } });
+    expect(m.store.get()).toMatchObject({ quote: undefined, secondsLeft: 0, notice: { key: 'fx.ranOut' } });
   });
 
   it('the countdown reaching zero drops the quote; confirming at zero, or getting QUOTE_EXPIRED, fetches a fresh quote with a fresh key', async () => {
@@ -134,7 +134,7 @@ describe('TST-FX-001/002 at the screen', () => {
     // The clock runs out locally: the quote is dropped with the notice, and a confirm at zero refreshes instead of calling the server.
     f.setNow(new Date(f.nowRef().getTime() + 31_000));
     m.tick();
-    expect(m.store.get()).toMatchObject({ quote: undefined, secondsLeft: 0, notice: { key: 'fx.expired' } });
+    expect(m.store.get()).toMatchObject({ quote: undefined, secondsLeft: 0, notice: { key: 'fx.ranOut' } });
     await m.getQuote();
     expect(m.store.get().quote?.quoteId).toBe('fxq_3');
     f.setNow(new Date(f.nowRef().getTime() + 31_000));
@@ -853,5 +853,35 @@ describe('T-1966 the list of conversions', () => {
     await back.getQuote();
     await settled();
     expect(t.list.reads).toBeGreaterThan(before);
+  });
+});
+
+describe('M11 the words of a rate that ran out (T-2024)', () => {
+  async function quoted(opts: Parameters<typeof fakeFx>[0] = {}) {
+    const f = fakeFx(opts);
+    let k = 0;
+    let fail = false;
+    const api = { ...f.api, quote: (...a: Parameters<typeof f.api.quote>) => (fail ? Promise.reject(problem('PROVIDER_UNAVAILABLE', 503)) : f.api.quote(...a)) };
+    const m = createFxModel({ fx: api, accounts: f.accounts, newKey: () => `k${++k}`, now: f.nowRef });
+    await m.load();
+    m.setAmount('100');
+    await m.getQuote();
+    return { m, f, noMoreQuotes: () => void (fail = true), pass: () => f.setNow(new Date(f.nowRef().getTime() + 31_000)) };
+  }
+
+  it('a confirm at zero that gets no new quote claims none', async () => {
+    const t = await quoted();
+    t.noMoreQuotes();
+    t.pass();
+    await t.m.confirm();
+    expect(t.m.store.get()).toMatchObject({ quote: undefined, convertKey: undefined, secondsLeft: 0, notice: { key: 'fx.ranOut' } });
+    expect(t.f.converts).toEqual([]);
+  });
+
+  it('a conversion refused as expired with no new quote to be had claims none', async () => {
+    const t = await quoted({ expiredOnce: true });
+    t.noMoreQuotes();
+    await t.m.confirm();
+    expect(t.m.store.get()).toMatchObject({ quote: undefined, notice: { key: 'fx.ranOut' } });
   });
 });
