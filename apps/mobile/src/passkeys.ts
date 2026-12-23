@@ -46,14 +46,14 @@ export class PasskeyExists extends Error {
  */
 export function webAuthnAuthenticator(credentials: CredentialsContainer | undefined = globalThis.navigator?.credentials): Authenticator {
   const supported = () => credentials !== undefined && typeof PublicKeyCredential !== 'undefined';
-  const ceremony = async (run: (c: CredentialsContainer) => Promise<Credential | null>): Promise<unknown> => {
+  const ceremony = async (kind: 'create' | 'get', run: (c: CredentialsContainer) => Promise<Credential | null>): Promise<unknown> => {
     if (!credentials || typeof PublicKeyCredential === 'undefined') throw new NoPasskey();
     let credential: Credential | null;
     try {
       credential = await run(credentials);
     } catch (e) {
       if (e instanceof DOMException && (e.name === 'NotAllowedError' || e.name === 'AbortError')) throw new PasskeyCancelled();
-      if (e instanceof DOMException && e.name === 'InvalidStateError') throw new PasskeyExists();
+      if (kind === 'create' && e instanceof DOMException && e.name === 'InvalidStateError') throw new PasskeyExists();
       throw e;
     }
     if (!credential) throw new PasskeyCancelled();
@@ -61,8 +61,8 @@ export function webAuthnAuthenticator(credentials: CredentialsContainer | undefi
   };
   return {
     supported,
-    create: (options) => ceremony((c) => c.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options as PublicKeyCredentialCreationOptionsJSON) })),
-    get: (options) => ceremony((c) => c.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options as PublicKeyCredentialRequestOptionsJSON) })),
+    create: (options) => ceremony('create', (c) => c.create({ publicKey: PublicKeyCredential.parseCreationOptionsFromJSON(options as PublicKeyCredentialCreationOptionsJSON) })),
+    get: (options) => ceremony('get', (c) => c.get({ publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options as PublicKeyCredentialRequestOptionsJSON) })),
   };
 }
 

@@ -30,7 +30,7 @@ const offline: Reply = () => {
   throw new TypeError('Failed to fetch');
 };
 
-function setup(o: { passkeys?: MemberPasskey[]; devices?: MemberDevice[]; stepUp?: () => Promise<string>; create?: Authenticator['create']; supported?: boolean; deviceName?: string } = {}) {
+function setup(o: { passkeys?: MemberPasskey[]; devices?: MemberDevice[]; stepUp?: () => Promise<string>; create?: Authenticator['create']; supported?: boolean; deviceName?: string; signedOut?: boolean } = {}) {
   const server = { passkeys: o.passkeys ?? [phone, laptop], devices: o.devices ?? [here, there] };
   const calls: string[] = [];
   const registrations: { auth: string | null; body: Record<string, unknown> }[] = [];
@@ -63,7 +63,7 @@ function setup(o: { passkeys?: MemberPasskey[]; devices?: MemberDevice[]; stepUp
     return o.stepUp ? o.stepUp() : 'tap';
   };
   const session = memorySession('install-1');
-  session.signIn(pair(token(1)));
+  if (!o.signedOut) session.signIn(pair(token(1)));
   const baseUrl = 'http://localhost:3000/v1';
   const clientFor = (accessToken: string, stepUpToken?: string) => createClient({ baseUrl, fetch, getAccessToken: () => accessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}) });
   const api = sdkApi(createClient({ baseUrl, fetch, getAccessToken: () => session.accessToken(), getStepUpToken }), session, { clientFor, stepUp: getStepUpToken } as unknown as Parameters<typeof sdkApi>[2]);
@@ -402,6 +402,23 @@ describe('add a passkey (T-1747, REQ-AUTH-006)', () => {
     await s.model.add();
     expect(s.state().line?.key).toBe('passkeys.add.done');
     expect([s.session.current(), s.session.generation()]).toEqual(before);
+  });
+
+  it('a screen opened before anyone was signed in adds for the member who is when the button is pressed', async () => {
+    const s = setup({ signedOut: true });
+    s.session.signIn(pair(token(1)));
+    await s.model.add();
+    expect(s.calls.slice(0, 4)).toEqual(STEPS);
+    expect(s.registrations.map((c) => c.auth)).toEqual([`Bearer ${token(1)}`, `Bearer ${token(1)}`]);
+    expect(s.state()).toMatchObject({ ...idle, line: { kind: 'passkey', key: 'passkeys.add.done', tone: 'success' } });
+    expect(s.hints()).toContain('ccc333');
+  });
+
+  it('with no one signed in it says that the session has ended, and asks for nothing', async () => {
+    const s = setup({ signedOut: true });
+    await s.model.add();
+    expect(s.calls).toEqual([]);
+    expect(s.state()).toMatchObject({ ...idle, line: { kind: 'passkey', key: 'consent.error.session', tone: 'danger' } });
   });
 
   it('a second passkey takes a confirmation of its own', async () => {

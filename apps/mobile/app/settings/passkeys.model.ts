@@ -152,8 +152,7 @@ function addFailure(step: Step, e: unknown): End {
 export function createPasskeysModel(api: PasskeysAndDevicesApi, { session, authenticator, deviceName }: PasskeysDeps): PasskeysModel {
   const canAdd = authenticator.supported?.() ?? true;
   const store = createStore<PasskeysState>({ passkeys: { mode: 'loading', items: [] }, devices: { mode: 'loading', items: [] }, canAdd, adding: false, busy: false, reading: false });
-  const signedIn = () => subjectOf(session.accessToken()) ?? '';
-  const member = signedIn();
+  const signedIn = () => subjectOf(session.accessToken());
   const read = {
     passkeys: reader(() => api.passkeys(), () => store.get().passkeys, (passkeys) => store.patch({ passkeys })),
     devices: reader(() => api.devices(), () => store.get().devices, (devices) => store.patch({ devices })),
@@ -169,7 +168,7 @@ export function createPasskeysModel(api: PasskeysAndDevicesApi, { session, authe
     store.patch({ reading: false });
   };
 
-  const addOne = async (): Promise<End> => {
+  const addOne = async (member: string): Promise<End> => {
     let step: Step = 'start';
     try {
       const enrolment = await api.startPasskey(member, deviceName);
@@ -233,8 +232,11 @@ export function createPasskeysModel(api: PasskeysAndDevicesApi, { session, authe
     },
     async add() {
       if (!canAdd || waiting()) return;
+      // Read at the tap: the screen may have been opened before anyone was signed in.
+      const member = signedIn();
+      if (member === undefined) return store.patch({ line: { kind: 'passkey', key: 'consent.error.session', tone: 'danger' } });
       store.patch({ adding: true, confirming: undefined, line: undefined });
-      const end = await addOne();
+      const end = await addOne(member);
       // Whoever is signed in now did not ask for this: nothing is said, and their lists are not read here.
       await finish(signedIn() === member ? end : { settled: false }, { adding: false });
     },

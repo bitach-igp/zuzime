@@ -1149,11 +1149,13 @@ describe('the built app adds a passkey (T-1747, REQ-AUTH-006)', () => {
     expect(chooseAuthenticator(() => undefined, credentials).supported?.()).toBe(true);
   });
 
-  it('a browser that already has this passkey says so', async () => {
+  it('a browser that already has this passkey says so when one is being made, and only then', async () => {
     const { chooseAuthenticator } = await layoutFor('preview');
-    vi.stubGlobal('PublicKeyCredential', { parseCreationOptionsFromJSON: (o: unknown) => o });
-    const create = () => Promise.reject(new DOMException('', 'InvalidStateError'));
-    await expect(chooseAuthenticator(() => undefined, { create } as unknown as CredentialsContainer).create({})).rejects.toMatchObject({ code: 'PASSKEY_EXISTS' });
+    vi.stubGlobal('PublicKeyCredential', { parseCreationOptionsFromJSON: (o: unknown) => o, parseRequestOptionsFromJSON: (o: unknown) => o });
+    const refuse = () => Promise.reject(new DOMException('', 'InvalidStateError'));
+    const browser = chooseAuthenticator(() => undefined, { create: refuse, get: refuse } as unknown as CredentialsContainer);
+    await expect(browser.create({})).rejects.toMatchObject({ code: 'PASSKEY_EXISTS' });
+    await expect(browser.get({})).rejects.toMatchObject({ name: 'InvalidStateError' });
   });
 });
 
