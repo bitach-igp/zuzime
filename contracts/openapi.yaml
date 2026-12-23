@@ -6654,7 +6654,9 @@ paths:
         credit is resolved only by recording it against an institution (T-0631), so resolving one here answers 422
         `resolve_through_deposit`; it may be dismissed when the money went back to its sender. Resolving a
         `per_diem_open_unconfirmed` case records that the bank has no account for the attempt (T-1338, REQ-WAL-010); it
-        answers 409 when the account now exists or the open was retried or answered, and the case stays open. Audited.
+        answers 409 when the account now exists or the open was retried or answered, and the case stays open. With a
+        `version`, the decision is taken only while the case still has it; otherwise 409 with reason `case_changed` and
+        nothing is written: read the case again, then decide (T-2001). Audited.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }]
       requestBody:
@@ -6667,6 +6669,7 @@ paths:
               properties:
                 decision: { type: string, enum: [resolved, dismissed] }
                 note: { type: string, minLength: 1, maxLength: 500 }
+                version: { type: string, pattern: "^[0-9a-f]{32}$", description: The version of the case as the person read it }
       responses:
         "200":
           description: The case after the decision
@@ -7397,7 +7400,7 @@ components:
       enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict]
     OpsCase:
       type: object
-      required: [id, kind, severity, status, summary, payload, openedAt]
+      required: [id, kind, severity, status, summary, payload, openedAt, version]
       properties:
         id: { type: string, format: uuid }
         kind: { $ref: "#/components/schemas/OpsCaseKind" }
@@ -7406,6 +7409,7 @@ components:
         summary: { type: string, description: One line built from the payload's own fields }
         payload: { type: object, additionalProperties: true, description: What opened the case, as the job wrote it; may quote a remitter's text, which is data }
         openedAt: { type: string, format: date-time }
+        version: { type: string, pattern: "^[0-9a-f]{32}$", description: "Opaque; changes whenever the payload or the opening time changes, and only then" }
         assignedTo: { type: string, description: The staff subject working it }
         assignedAt: { type: string, format: date-time }
         decidedBy: { type: string }
