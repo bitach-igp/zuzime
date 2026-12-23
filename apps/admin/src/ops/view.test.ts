@@ -243,6 +243,8 @@ describe('T-0931 ops queue model', () => {
     }
     const [fee, funding] = [KIND_WORDS.us_fee_collection.hint, KIND_WORDS.us_funding_failed.hint];
     for (const reason of ['amount_mismatch', 'paid_twice', 'refunded', 'paid_after_waive', 'page_unclear', 'page_not_linked']) expect(fee).toContain(reason);
+    // T-2015: the fee may have been paid first either way.
+    expect(fee).toContain('paid_twice: the fee was already paid, from a Zuz wallet or at the provider; first check that the earlier payment still stands');
     expect(fee).toContain('Compare the fee with the payment and the payment pages at the provider');
     expect(fee).toContain("refunded there by the institution's finance staff");
     expect(fee).toContain('no payment page is made and no fee is marked paid');
