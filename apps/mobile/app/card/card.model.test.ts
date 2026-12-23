@@ -1102,3 +1102,16 @@ describe('TST-CRD-001 get a new card (T-1778)', () => {
     expect(model.newCardLanded()).toBe(false);
   });
 });
+
+describe('a change answered without the shipment (T-1976)', () => {
+  it('keeps the shipment the screen already had', async () => {
+    const f = make([physical({ status: 'active' })]);
+    f.api.setStatus = async () => {
+      const { shipping: _absent, ...card } = physical({ status: 'frozen' });
+      return card;
+    };
+    await f.model.load();
+    await f.model.freeze();
+    expect(f.model.selected()).toMatchObject({ status: 'frozen', shipping: { trackingUrl: 'https://track.example/p1', pinSet: false } });
+  });
+});
