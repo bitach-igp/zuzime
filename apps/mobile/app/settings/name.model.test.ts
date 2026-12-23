@@ -35,13 +35,31 @@ describe('Your name (T-0532)', () => {
     expect(preview(m.store.get().firstName, m.store.get().lastName)).toBe('Avi E.');
     await m.save();
     expect(calls).toEqual([{ firstName: 'Avi', lastName: 'Example' }]);
-    expect(m.store.get()).toMatchObject({ current: 'Avi E.', notice: 'name.saved', lastName: '', saving: false });
+    expect(m.store.get()).toMatchObject({ current: 'Avi E.', notice: 'name.saved', lastName: 'E', saving: false });
   });
 
-  it('reopens with the first name only: the last name was never kept', async () => {
-    const m = createNameModel({ displayName: fake({ displayName: 'Avi E.', firstName: 'Avi', lastInitial: 'E' }).api });
+  it('reopens with the first name and the letter that is kept; saving again, or a new first name, keeps the letter (T-1936)', async () => {
+    const { api, calls } = fake({ displayName: 'Avi E.', firstName: 'Avi', lastInitial: 'E' });
+    const m = createNameModel({ displayName: api });
     await m.load();
-    expect(m.store.get()).toMatchObject({ current: 'Avi E.', firstName: 'Avi', lastName: '' });
+    expect(m.store.get()).toMatchObject({ current: 'Avi E.', firstName: 'Avi', lastName: 'E' });
+    expect(preview(m.store.get().firstName, m.store.get().lastName)).toBe('Avi E.');
+    await m.save();
+    m.setFirstName('Avraham');
+    await m.save();
+    expect(calls).toEqual([{ firstName: 'Avi', lastName: 'E' }, { firstName: 'Avraham', lastName: 'E' }]);
+    expect(m.store.get()).toMatchObject({ current: 'Avraham E.', lastName: 'E' });
+  });
+
+  it('a Hebrew letter comes back as it is; clearing the last name shows the first name alone (T-1936)', async () => {
+    const { api, calls } = fake({ displayName: 'נועה כ.', firstName: 'נועה', lastInitial: 'כ' });
+    const m = createNameModel({ displayName: api });
+    await m.load();
+    expect(m.store.get().lastName).toBe('כ');
+    m.setLastName('');
+    await m.save();
+    expect(calls).toEqual([{ firstName: 'נועה', lastName: undefined }]);
+    expect(m.store.get()).toMatchObject({ current: 'נועה', lastName: '' });
   });
 
   it('a name with digits, a URL or an emoji is refused before the call', async () => {

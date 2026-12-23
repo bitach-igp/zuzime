@@ -61,8 +61,8 @@ export function createNameModel(deps: { displayName: DisplayNameApi }): NameMode
       store.patch({ status: 'loading', error: undefined });
       try {
         const d = await deps.displayName.get();
-        // The last name was never kept, so only the first name comes back to edit.
-        store.patch({ status: 'ready', current: shown(d), firstName: d.firstName ?? '' });
+        // Only the first letter of the last name is kept, so that letter comes back to edit: saving again without a change keeps it (T-1936).
+        store.patch({ status: 'ready', current: shown(d), firstName: d.firstName ?? '', lastName: d.lastInitial ?? '' });
       } catch {
         store.patch({ status: 'error', error: 'common.error.generic' });
       }
@@ -81,7 +81,7 @@ export function createNameModel(deps: { displayName: DisplayNameApi }): NameMode
       store.patch({ saving: true, error: undefined, notice: undefined });
       try {
         const d = await deps.displayName.set(tidy(s.firstName), tidy(s.lastName) || undefined);
-        store.patch({ saving: false, current: shown(d), lastName: '', notice: 'name.saved' });
+        store.patch({ saving: false, current: shown(d), firstName: d.firstName ?? '', lastName: d.lastInitial ?? '', notice: 'name.saved' });
       } catch (e) {
         if (errorIs(e, { code: 'VALIDATION_FAILED' })) return store.patch({ saving: false, problems: [problemOf(e)?.['field'] === 'lastName' ? 'lastName' : 'firstName'] });
         store.patch({ saving: false, error: 'name.saveFailed' });
