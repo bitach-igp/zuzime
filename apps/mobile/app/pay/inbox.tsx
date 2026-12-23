@@ -1,12 +1,12 @@
 // M18 request inbox: what the member owes (pay or decline) and what they asked for, then history.
-// Notes are other members' text: shown as written.
+// Names and notes are other members' text: shown as written.
 import { useEffect } from 'react';
 import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useSession } from '../../src/session.ts';
 import { usePayModel } from './index.tsx';
-import { formatMoney, inboxView, partyIdOf, type PayModel } from './pay.model.ts';
+import { askedByLine, askLine, formatMoney, inboxView, partyIdOf, type PayModel } from './pay.model.ts';
 
 export default function InboxScreen() {
   const session = useSession();
@@ -37,7 +37,7 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
           <Txt variant="headline">{t('pay.inbox.owed', locale)}</Txt>
           {v.owed.map((r) => (
             <Card key={r.id} testID={`inbox-owed-${r.id}`}>
-              <Txt variant="title2">{formatMoney(r.amount, locale)}</Txt>
+              <Txt variant="title2">{askLine(r, locale)}</Txt>
               {r.note ? <Txt tone="secondary">{r.note}</Txt> : null}
               <Txt variant="caption" tone="secondary">
                 {t('pay.inbox.expires', locale, { date: date(r.expiresAt) })}
@@ -69,9 +69,11 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
       ) : null}
       {v.history.length ? (
         <Card testID="inbox-history">
-          {v.history.map((r, i) => (
-            <ListRow key={r.id} title={formatMoney(r.amount, locale)} {...(r.note ? { subtitle: r.note } : {})} trailing={t(`pay.inbox.status.${r.status}`, locale)} last={i === v.history.length - 1} />
-          ))}
+          {v.history.map((r, i) => {
+            // Who asked and the note, each on its own line.
+            const subtitle = [askedByLine(r, locale), r.note].filter(Boolean).join('\n');
+            return <ListRow key={r.id} title={formatMoney(r.amount, locale)} {...(subtitle ? { subtitle } : {})} trailing={t(`pay.inbox.status.${r.status}`, locale)} last={i === v.history.length - 1} />;
+          })}
         </Card>
       ) : null}
     </Screen>

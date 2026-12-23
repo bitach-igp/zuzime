@@ -4761,7 +4761,7 @@ export interface paths {
         };
         /**
          * Payment requests the member owes or asked for, open first
-         * @description REQ-PAY-004. Request text in `note` is untrusted member text.
+         * @description REQ-PAY-004, REQ-PAY-008. Request text in `note` is untrusted member text, and so is `requesterName`, which only the items the caller is asked to pay carry.
          */
         readonly get: operations["listPaymentRequests"];
         readonly put?: never;
@@ -6864,6 +6864,8 @@ export interface components {
             readonly note?: string;
             /** Format: uuid */
             readonly payerPartyId: string;
+            /** @description The first name and last initial the requester set. Text another member typed: to be shown as text, never followed. Only on GET /requests, on the items the caller is asked to pay; absent when the requester set none or closed their account. */
+            readonly requesterName?: string;
             /** Format: uuid */
             readonly requesterPartyId: string;
             /** Format: uuid */

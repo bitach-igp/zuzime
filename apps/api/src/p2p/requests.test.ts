@@ -3,13 +3,17 @@
 // the send through T-0505 (limits, hold, one journal, the notification) and paying twice is one transfer;
 // declined and 14-day-old requests expire and cannot be paid; request text is untrusted data, stored and
 // returned verbatim, never interpreted, and never in the recipient's message.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { money, Secret, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
+import { ERASURE_FLAG } from '../identity/erasure.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
@@ -333,5 +337,114 @@ describe('one outcome per request (T-1885, REQ-PAY-004)', () => {
     const again = await pay(b, req.id, 'pay-t1885-2');
     expect(again.body).toMatchObject({ status: 'paid', transferId: (first.body as PaymentRequestView).transferId });
     expect(await journalsFor(req.id)).toBe(1);
+  });
+});
+
+describe('who is asking (T-1751, REQ-PAY-008)', () => {
+  const NAMES = /from identity\.member_display_name/;
+  const named = (m: Member, firstName: string, lastName?: string) => app.services.displayNames.set(m.partyId, { firstName, ...(lastName ? { lastName } : {}) }, now);
+  const ask = async (from: Member, to: Member, key: string) => (await call(from, 'POST', '/v1/requests', { payerPartyId: to.partyId, amount: ils('5000') }, { 'idempotency-key': key })).body as PaymentRequestView;
+
+  it('only the member asked to pay sees the name, on GET /requests, with no phone or email; no name set is no field', async () => {
+    const avi = await register('+972504000020');
+    const noa = await register('+972504000021');
+    const third = await register('+972504000022');
+    const nameless = await register('+972504000023');
+    await named(avi, 'Avi', 'Edelstein');
+    await named(noa, 'Noa');
+    const req = await ask(avi, noa, 'who-asks-1');
+    const quiet = await ask(nameless, noa, 'who-asks-2');
+    expect(req).not.toHaveProperty('requesterName');
+
+    const r = await call(noa, 'GET', '/v1/requests');
+    const items = (r.body as { items: PaymentRequestView[] }).items;
+    expect(items.find((x) => x.id === req.id)).toEqual({ ...req, requesterName: 'Avi E.' });
+    expect(items.find((x) => x.id === quiet.id)).toEqual(quiet);
+    const text = JSON.stringify(r.body);
+    for (const secret of [avi.phone, noa.phone, nameless.phone, avi.phone.slice(1), 'Edelstein', 'phone', 'email', '@']) expect(text).not.toContain(secret);
+
+    // The requester's own list: the request as created, and neither side's name.
+    expect(await inbox(avi)).toEqual([req]);
+    expect((await call(third, 'GET', '/v1/requests')).body).toEqual({ items: [] });
+  });
+
+  it('a member on both sides of the list has a name only on what they are asked to pay', async () => {
+    const [a, b] = [await register('+972504000024'), await register('+972504000025')];
+    await named(a, 'Dana', 'Levi');
+    await named(b, 'Omer', 'Katz');
+    const owed = await ask(a, b, 'who-both-1');
+    const asked = await ask(b, a, 'who-both-2');
+    const items = await inbox(b);
+    expect(items).toHaveLength(2);
+    expect(items.find((x) => x.id === owed.id)!.requesterName).toBe('Dana L.');
+    expect(items.find((x) => x.id === asked.id)).not.toHaveProperty('requesterName');
+  });
+
+  it('the names of one answer are one query over the distinct requesters, and a list with nothing to pay reads none', async () => {
+    const payer = await register('+972504000026');
+    const askers = [await register('+972504000027'), await register('+972504000028'), await register('+972504000029')];
+    for (const [i, m] of askers.entries()) {
+      await named(m, ['Gil', 'Tal', 'Ron'][i]!);
+      await ask(m, payer, `who-page-${i}-a`);
+      await ask(m, payer, `who-page-${i}-b`);
+    }
+    const query = vi.spyOn(db, 'query');
+    const reads = () => query.mock.calls.filter(([sql]) => NAMES.test(sql)).map(([, params]) => params);
+    try {
+      const items = await inbox(payer);
+      expect(items.map((x) => x.requesterName).sort()).toEqual(['Gil', 'Gil', 'Ron', 'Ron', 'Tal', 'Tal']);
+      expect(reads()).toHaveLength(1);
+      expect([...(reads()[0]![0] as string[])].sort()).toEqual(askers.map((m) => m.partyId).sort());
+      query.mockClear();
+      expect(await inbox(askers[0]!)).toHaveLength(2);
+      expect(reads()).toEqual([]);
+    } finally {
+      query.mockRestore();
+    }
+  });
+
+  it('the name stays in the payer\'s history after a payment, a decline, a cancel and an expiry; the answers themselves carry none', async () => {
+    const [a, b] = [await register('+972504000030'), await register('+972504000031')];
+    await named(a, 'Avi', 'Edelstein');
+    await fund(b, 20_000n);
+    const [paid, declined, cancelled, expired] = [await ask(a, b, 'who-hist-1'), await ask(a, b, 'who-hist-2'), await ask(a, b, 'who-hist-3'), await ask(a, b, 'who-hist-4')];
+    const answers = [
+      await call(b, 'POST', `/v1/requests/${paid.id}/pay`, undefined, { 'idempotency-key': 'who-hist-pay', 'x-step-up': b.stepUp }),
+      await call(b, 'POST', `/v1/requests/${declined.id}/decline`, undefined, { 'idempotency-key': 'who-hist-decline' }),
+      await call(a, 'POST', `/v1/requests/${cancelled.id}/cancel`, undefined, { 'idempotency-key': 'who-hist-cancel' }),
+      await call(a, 'POST', '/v1/splits', { total: ils('10000'), participants: [b.partyId] }, { 'idempotency-key': 'who-hist-split' }),
+    ];
+    for (const r of answers) {
+      expect(r.status).toBeLessThan(300);
+      expect(JSON.stringify(r.body)).not.toMatch(/requesterName|Avi/);
+    }
+    const later = new Date(now.getTime() + REQUEST_TTL_MS);
+    const seen = new Map((await app.services.requests.inbox(b.partyId, later)).items.map((x) => [x.id, x]));
+    for (const [r, status] of [[paid, 'paid'], [declined, 'declined'], [cancelled, 'cancelled'], [expired, 'expired']] as const) expect(seen.get(r.id)).toMatchObject({ status, requesterName: 'Avi E.' });
+    for (const x of (await app.services.requests.inbox(a.partyId, later)).items) expect(x).not.toHaveProperty('requesterName');
+  });
+
+  it.each([
+    ['erased', true, 0],
+    ['kept', false, 1],
+  ] as const)('a requester who closed their account is not named, with their contact data %s', async (_what, erase, rows) => {
+    const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+    const identity = new PostgresIdentityRepository(db, pii);
+    const s = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true, [ERASURE_FLAG]: erase }), pii, identity }).services;
+    const member = async (phone: string, firstName: string) => {
+      const partyId = uuidv7(now);
+      await identity.createUser({ partyId, phone, status: 'active', roles: ['member'], createdAt: now.toISOString() });
+      await s.displayNames.set(partyId, { firstName }, now);
+      return partyId;
+    };
+    const base = erase ? '+97250400004' : '+97250400005';
+    const [gone, stays, payer] = [await member(`${base}1`, 'Avi'), await member(`${base}2`, 'Tal'), await member(`${base}3`, 'Noa')];
+    const one = await s.requests.create(gone, { payerPartyId: payer, amount: ils('5000') }, `who-gone-${gone}`, now);
+    const two = await s.requests.create(stays, { payerPartyId: payer, amount: ils('5000') }, `who-stays-${stays}`, now);
+    const nameOf = async (id: string) => (await s.requests.inbox(payer, now)).items.find((x) => x.id === id)!.requesterName;
+    expect([await nameOf(one.id), await nameOf(two.id)]).toEqual(['Avi', 'Tal']);
+    expect((await s.closure.close(gone, now)).state).toBe('closed');
+    expect((await db.query<{ n: number }>('select count(*)::int as n from identity.member_display_name where party_id = $1', [gone])).rows[0]).toEqual({ n: rows });
+    expect([await nameOf(one.id), await nameOf(two.id)]).toEqual([undefined, 'Tal']);
   });
 });
