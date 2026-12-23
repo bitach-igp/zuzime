@@ -1,4 +1,4 @@
-// "Your name" (T-0532): the name others see when they pay the member. See name.model.ts.
+// "Your name" (T-0532): the name others see when they pay the member or are paid by them. See name.model.ts.
 import { useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
