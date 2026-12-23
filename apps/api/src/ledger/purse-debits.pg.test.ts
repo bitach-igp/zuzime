@@ -89,7 +89,7 @@ run('a conversion, an order and a fee take only money that is there, on real Pos
     expect((await appDb.query<{ u: string }>('select current_user as u')).rows[0]!.u).toBe('club_app');
     host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
     freshSimulatorIds([host]);
-    const common = { registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, pii, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true, 'p2p.enabled': true, 'card.virtual': true, 'institutions.money': true }) };
+    const common = { registry: host.registry, market: 'IL' as const, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, pii, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true, 'p2p.enabled': true, 'card.virtual': true, 'institutions.money': true, 'esim.airalo': true }) };
     appOn = (db) => {
       const app = createApp({ ...common, db, identity: new PostgresIdentityRepository(db, pii) });
       // A card's answer waits here for a parked lock, longer than its decision budget.

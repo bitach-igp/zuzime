@@ -1,0 +1,31 @@
+// /catalogue and /addon-orders (T-0542, REQ-MKT-001, REQ-ESIM-001, REQ-INSR-001). An order needs a fresh step-up, then the
+// Idempotency-Key that names it. The catalogue lists what a new order may buy: an active item whose flag is on (T-1830).
+import { toWire } from '@zuz/domain';
+import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
+import type { FeatureFlags } from '../billing/capabilities.ts';
+import type { MembershipService } from '../billing/memberships.ts';
+import type { Database } from '../db.ts';
+import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
+import type { AddonOrderService } from './orders.ts';
+import { addonOnSale } from './provider-flag.ts';
+
+export function addonHandlers({ db, orders, memberships, stepUp, flags }: { db: Database; orders: AddonOrderService; memberships: MembershipService; stepUp: StepUpService; flags: Pick<FeatureFlags, 'isOn'> }): Record<string, Handler> {
+  return {
+    listCatalogue: route(async (req) => {
+      requirePrincipal(req);
+      // Asked per kind and provider before the page is cut, so an item that is off takes no place on it.
+      const sold: { kind: string; provider: string }[] = [];
+      for (const x of (await db.query<{ kind: string; provider: string }>('select distinct kind, provider from addons.catalogue_item where active')).rows) if (await addonOnSale(flags, x)) sold.push(x);
+      const r = await db.query<{ sku: string; kind: string; title: string; price_minor: string; currency: 'USD' | 'ILS'; attributes: Record<string, unknown> }>(`select sku, kind, title, price_minor::text as price_minor, currency, attributes from addons.catalogue_item where active and (kind, provider) in (select * from unnest($1::text[], $2::text[])) order by kind, sku limit 100`, [sold.map((x) => x.kind), sold.map((x) => x.provider)]);
+      return ok({ items: r.rows.map((x) => ({ sku: x.sku, kind: x.kind, title: x.title, price: { minor: x.price_minor, currency: x.currency }, ...(x.attributes['disclosures'] ? { disclosures: x.attributes['disclosures'] } : {}) })) });
+    }),
+    createAddonOrder: route(async (req) => {
+      const p = requirePrincipal(req);
+      await requireStepUp(stepUp, req);
+      const b = req.body as { sku: string; quantity?: number; disclosuresAcknowledged?: boolean };
+      const membership = await memberships.forMember(p.partyId);
+      const order = await orders.create({ idempotencyKey: requireIdempotencyKey(req), memberPartyId: p.partyId, membership, sku: b.sku, ...(b.quantity !== undefined ? { quantity: b.quantity } : {}), ...(b.disclosuresAcknowledged !== undefined ? { disclosuresAcknowledged: b.disclosuresAcknowledged } : {}) }, req.now);
+      return { status: 201, body: { id: order.id, sku: order.sku, state: order.state, price: toWire(order.price), creditApplied: toWire(order.credit), ...(order.fulfilment ? { fulfilment: order.fulfilment } : {}) } };
+    }),
+  };
+}

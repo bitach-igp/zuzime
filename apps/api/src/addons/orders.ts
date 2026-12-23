@@ -10,14 +10,18 @@
 // the advisory `wallet:{id}` locks of the accounts it debits, in id order (the member's wallet, and fee_income when the credit is larger than
 // the margin), the order's row, the balance rows in account-id order. `transition` takes the order's row alone, so nothing waits for a wallet's
 // lock while it holds a row.
+// Selling follows the flag of the item's provider (T-1830): a new order, and the charge of one still `created`. An order that is paid is answered,
+// finished and refunded whatever the flag.
 import { DomainError, money, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
+import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipRef } from '../billing/entitlements.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { enqueue } from '../transfers/outbox.ts';
 import type { CreditService } from './credit.ts';
+import { addonOnSale } from './provider-flag.ts';
 
 /** An order is for 1 to 10 of one item; anything else (a fraction, zero, negative, a string) is a 422, never a 500 or a silent 1. */
 export const MAX_ADDON_QUANTITY = 10;
@@ -102,6 +106,7 @@ export class AddonOrderService {
   private readonly ledger: PostgresLedger;
   private readonly accounts: AccountService;
   private readonly credit: CreditService;
+  private readonly flags: Pick<FeatureFlags, 'isOn'>;
   /** The market whose API this is: every row written carries it (T-0027). createApp always passes it. */
   private readonly market: Market;
   constructor(
@@ -109,12 +114,14 @@ export class AddonOrderService {
     ledger: PostgresLedger,
     accounts: AccountService,
     credit: CreditService,
+    flags: Pick<FeatureFlags, 'isOn'>,
     market: Market = 'IL',
   ) {
     this.db = db;
     this.ledger = ledger;
     this.accounts = accounts;
     this.credit = credit;
+    this.flags = flags;
     this.market = market;
   }
 
@@ -132,6 +139,8 @@ export class AddonOrderService {
     if (existing) return this.answer(this.sameRequest(existing, input.memberPartyId, input.sku, quantity), now);
     const item = await this.catalogueItem(input.sku);
     if (!item || !item.active) throw new DomainError('NOT_FOUND', 'Add-on not available');
+    if (!(await addonOnSale(this.flags, item))) throw new DomainError('FEATURE_OFF', 'This add-on is not enabled');
+    if (item.kind === 'esim' && quantity > 1) throw new DomainError('VALIDATION_FAILED', 'One eSIM per order');
     if (item.kind === 'insurance' && !input.disclosuresAcknowledged) throw new DomainError('VALIDATION_FAILED', 'Insurance disclosures must be acknowledged before payment (REQ-INSR-001)');
     // Funds are checked on what the member would pay after credit, before the credit is spent and before an order row exists:
     // a refusal leaves nothing behind and a retry with the same key starts clean.
@@ -178,11 +187,12 @@ export class AddonOrderService {
   }
 
   /**
-   * The answer of a key that has its order: one still `created` is charged, one the wallet did not hold the price of (T-2012) is refused again,
+   * The answer of a key that has its order: one still `created` is charged when its charge is already posted (only the state moves) or its item is
+   * on sale, and is otherwise answered as `created` (T-1830); one the wallet did not hold the price of (T-2012) is refused again,
    * after a step a stop left undone, and any other is answered as it stands.
    */
   private async answer(order: AddonOrder, now: Date, refusal = notEnough()): Promise<AddonOrder> {
-    if (order.state === 'created') return this.charge(order.id, now);
+    if (order.state === 'created') return (await this.postedCharge(order.id)) || (await addonOnSale(this.flags, order)) ? this.charge(order.id, now) : order;
     if (order.failureCode !== 'INSUFFICIENT_FUNDS' || order.chargeJournalId) return order;
     if (order.state === 'failed') {
       try {
@@ -231,8 +241,8 @@ export class AddonOrderService {
     if (o.state !== 'created') return this.answer(o, now);
     // A charge already posted (a crash between the journal and the state) is not paid for twice, and the member is not refused for the
     // money that has already left their wallet: only the state moves.
-    const posted = (await this.db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [chargeKey(o.id)])).rows[0];
-    let journalId: string | undefined = posted?.id;
+    const posted = await this.postedCharge(o.id);
+    let journalId = posted;
     if (!posted) {
       const wallet = await this.accounts.memberAccount(o.memberPartyId, 'wallet', o.price.currency);
       const payable = await this.accounts.systemAccount('addon_payable', o.price.currency);
@@ -269,6 +279,11 @@ export class AddonOrderService {
       if (e instanceof DomainError && e.code === 'IDEMPOTENCY_CONFLICT' && now2.state !== 'created') return now2;
       throw e;
     }
+  }
+
+  /** The order's charge journal, when it is posted. */
+  private async postedCharge(orderId: string): Promise<string | undefined> {
+    return (await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [chargeKey(orderId)])).rows[0]?.id;
   }
 
   /** One step of the state machine, under the lock of the order's row; `guard` reads there before anything is written, and a throw writes nothing. */

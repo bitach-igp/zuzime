@@ -99,7 +99,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Buy an add-on; entitlement credits apply automatically
-         * @description REQ-MKT-001, REQ-ESIM-001/002, REQ-INSR-001 (T-0542). Needs a fresh step-up (STEP_UP_REQUIRED, 401). Idempotent; starts the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole number from 1 to 10, otherwise VALIDATION_FAILED (422).
+         * @description REQ-MKT-001, REQ-ESIM-001/002, REQ-INSR-001 (T-0542). Needs a fresh step-up (STEP_UP_REQUIRED, 401). Idempotent; starts the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it charges nothing, so an order not yet charged is answered as created.
          */
         readonly post: operations["createAddonOrder"];
         readonly delete?: never;
@@ -2181,7 +2181,7 @@ export interface paths {
         };
         /**
          * Add-ons the member can buy (eSIM, insurance, …) with prices from price rules
-         * @description REQ-MKT-002.
+         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty.
          */
         readonly get: operations["listCatalogue"];
         readonly put?: never;
