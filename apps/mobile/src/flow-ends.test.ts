@@ -25,7 +25,7 @@ const ORDINARY_BACK = [
   'settings/appearance', 'per-diem/fee-authorization', 'settings/assistants/proposal', 'connect/[id]', '(auth)/invite', '(auth)/join', '(auth)/link',
   // Switches, buttons in place and lists.
   'card/index', 'card/controls', 'funder/controls', 'funder/billing', 'funder/family', 'per-diem/index', 'settings/assistants/index',
-  'settings/funding-links', 'settings/qualification', 'settings/referral', 'settings/profile', 'help/cases', 'funder/plans',
+  'settings/funding-links', 'settings/sign-in-methods', 'settings/qualification', 'settings/referral', 'settings/profile', 'help/cases', 'funder/plans',
   // Signing in and what is owed before the app: the guard moves the member on.
   '(auth)/sign-in', '(auth)/consent', '(auth)/profile',
 ];
