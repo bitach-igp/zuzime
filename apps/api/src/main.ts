@@ -13,7 +13,7 @@ import type { JWK } from 'jose';
 import { createApp } from './app.ts';
 import { PostgresIdentityRepository } from './auth/pg-repository.ts';
 import { importSigningKey } from './auth/tokens.ts';
-import { assertDocumentKek, loadApiConfig, QUALIFICATION_EVIDENCE_FLAG, wireOrgSso, type ApiConfig } from './config.ts';
+import { assertDocumentKek, loadApiConfig, QUALIFICATION_EVIDENCE_FLAG, socialConfigured, wireOrgSso, type ApiConfig } from './config.ts';
 import { createPiiCipher } from './crypto/pii.ts';
 import { createPgDatabase, servicePoolOptions } from './pg.ts';
 import { assertStaffAuthNotSimulated, createRegistry, crowdedWebhookSecrets, overridesFromConfig } from './registry.ts';
@@ -85,6 +85,8 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
       ...(config.SES_EVENTS_TOPIC_ARN ? { sesEvents: { topicArn: config.SES_EVENTS_TOPIC_ARN } } : {}),
       ...(config.EUM_EVENTS_TOPIC_ARN ? { eumSmsEvents: { topicArn: config.EUM_EVENTS_TOPIC_ARN } } : {}),
       authCeremonyRatePerMinute: config.AUTH_CEREMONY_RATE_PER_MINUTE,
+      // T-1916: only the simulator of development and test runs without SOCIAL_CALLBACK_URL (`socialConfigured`); it gets this API's own address.
+      ...(socialConfigured(config) ? { social: { callbackUrl: config.SOCIAL_CALLBACK_URL ?? new URL('/auth/social/callback', config.TOKEN_ISSUER).href } } : {}),
       ...(config.REQUEST_LINK_WEB_ORIGIN ? { requestLinkWebOrigin: config.REQUEST_LINK_WEB_ORIGIN } : {}),
       ...(config.PERDIEM_TEST_ENROLMENTS ? { perDiemTest: { enrolments: config.PERDIEM_TEST_ENROLMENTS, crowdedBinding: config.CROWDED_BINDING } } : {}),
       ...(config.IMAGE_TAG ? { imageTag: config.IMAGE_TAG } : {}),

@@ -597,6 +597,66 @@ describe('the record of an unanswered per-diem send outlives the session (T-1900
     ]);
   });
 
+  describe('the built app and a per-diem send (T-1738)', () => {
+    const jwt = (n: number) => `h.${btoa(JSON.stringify({ sub: MEMBER, n }))}.s`;
+    const INPUT = { toPartyId: OTHER, amount: { minor: '2500', currency: 'USD' as const } };
+    const sent: { path: string; auth: string | null; stepUp: string | null; body: Record<string, unknown> }[] = [];
+    let silent: AbortSignal | undefined;
+    /** `hang`: the step-up request with this many earlier ones never answers, until it is aborted. */
+    async function built(hang?: number) {
+      const { createRootDeps } = await layoutFor('preview');
+      sent.length = 0;
+      silent = undefined;
+      let stepUps = 0;
+      const fetch = (async (url: URL, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        sent.push({ path, auth: headers.get('authorization'), stepUp: headers.get('x-step-up'), body });
+        if (path === '/auth/step-up' && stepUps++ === hang) {
+          silent = init!.signal!;
+          return new Promise<Response>((_, reject) => silent!.addEventListener('abort', () => reject(new Error('aborted'))));
+        }
+        const reply =
+          path === '/auth/step-up'
+            ? body['response'] ? { stepUpToken: 'su_1' } : { options: stagingChallenge }
+            : path.endsWith('/refresh') ? { accessToken: jwt(2), refreshToken: 'rt2', accessExpiresAt: '2099-01-01T00:00:00Z' } : { id: 's1', state: 'pending' };
+        return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } });
+      }) as typeof globalThis.fetch;
+      const deps = createRootDeps(config, { native: { ...fakeNativeStore(), passkey: fakePasskey().passkey }, fetch });
+      deps.session.signIn({ ...tokens, accessToken: jwt(1) });
+      return deps;
+    }
+    const stagingChallenge = { challenge: 'c1', rpId: 'staging.zuzime.com' };
+
+    it('takes the passkey step-up and sends the send with its token', async () => {
+      const deps = await built();
+      expect(await deps.api.perDiem.send('e1', INPUT, KEY, MEMBER)).toEqual({ id: 's1', state: 'pending' });
+      expect(sent.map((s) => [s.path, s.stepUp])).toEqual([
+        ['/auth/step-up', null],
+        ['/auth/step-up', null],
+        ['/per-diem/e1/sends', 'su_1'],
+      ]);
+      expect(sent[2]!.auth).toBe(`Bearer ${jwt(1)}`);
+    });
+
+    it.each([0, 1])('a step-up request (%i) that never answers is cut off, and nothing is sent', async (which) => {
+      const deps = await built(which);
+      const { SendNotStarted, SEND_CALL_TIMEOUT_MS } = await import('../src/api.ts');
+      vi.useFakeTimers();
+      try {
+        let outcome: unknown = 'waiting';
+        void deps.api.perDiem.send('e1', INPUT, KEY, MEMBER).then(() => (outcome = 'sent'), (e: unknown) => (outcome = e));
+        await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS);
+        expect(outcome).toBeInstanceOf(SendNotStarted);
+        expect(silent?.aborted).toBe(true);
+        expect(sent.every((s) => s.path === '/auth/step-up')).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it('it survives a session that ended by itself', async () => {
     const native = { ...fakeNativeStore(), passkey: fakePasskey().passkey };
     native.secureStore.setItem('zuz.session', JSON.stringify({ ...tokens, accessExpiresAt: '2020-01-01T00:00:00Z' }));
