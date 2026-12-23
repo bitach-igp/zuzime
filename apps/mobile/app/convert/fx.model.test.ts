@@ -856,7 +856,7 @@ describe('T-1966 the list of conversions', () => {
   });
 });
 
-describe('M11 the words of a rate that ran out (T-2024)', () => {
+describe('M11 the words of a rate that ran out (T-2032)', () => {
   async function quoted(opts: Parameters<typeof fakeFx>[0] = {}) {
     const f = fakeFx(opts);
     let k = 0;

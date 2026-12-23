@@ -483,7 +483,7 @@ describe('a text with its own cap on the text size (T-1951)', () => {
   });
 });
 
-describe('the shared wholeNumbers option of Button and Banner (T-1954, T-2024)', () => {
+describe('the shared wholeNumbers option of Button and Banner (T-1954, T-2032)', () => {
   const AMOUNT = '$99,999,999,999,999.99';
   const both = (on: boolean) => (
     <>

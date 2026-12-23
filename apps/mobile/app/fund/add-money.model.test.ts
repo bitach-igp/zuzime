@@ -1481,7 +1481,7 @@ function later() {
 }
 const ANOTHER_MEMBER = '0190aaaa-0000-7000-8000-0000000000ff';
 
-describe('P07 a quote stands only beside what it was asked for (T-2024, TST-WAL-006)', () => {
+describe('P07 a quote stands only beside what it was asked for (T-2032, TST-WAL-006)', () => {
   const CHANGES = {
     amount: (m: AddMoneyModel) => m.setAmount('200'),
     currency: (m: AddMoneyModel) => void m.setCurrency('ILS'),
@@ -1528,7 +1528,7 @@ describe('P07 a quote stands only beside what it was asked for (T-2024, TST-WAL-
   });
 });
 
-describe('P07 the words of a rate that ran out (T-2024, TST-WAL-006)', () => {
+describe('P07 the words of a rate that ran out (T-2032, TST-WAL-006)', () => {
   async function quoted(opts: Parameters<typeof setup>[0] = {}) {
     let now = NOW;
     const t = setup({ now: () => now, ...opts });

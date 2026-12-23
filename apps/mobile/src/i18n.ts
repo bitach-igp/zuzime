@@ -2074,7 +2074,7 @@ const he: Record<CopyKey, string> = {
   'fund.quote.rate': 'שער המועדון {rate}, גרסה {version}',
   'fund.quote.countdown': 'השער שמור ל־{s} שניות',
   'fund.quote.expired': 'השער פג. הנה שער חדש.',
-  // DRAFT, unreviewed (T-2024): joins the open Hebrew copy review.
+  // DRAFT, unreviewed (T-2032): joins the open Hebrew copy review.
   'fund.quote.ranOut': 'השער פג. בקשו שער חדש.',
   'fund.method.label': 'אמצעי תשלום',
   'fund.method.card': 'כרטיס',
@@ -2249,11 +2249,11 @@ const he: Record<CopyKey, string> = {
   'fund.receipt.title': 'הכסף נוסף',
   'fund.receipt.processingTitle': 'התשלום ממתין לאישור',
   'fund.receipt.paid': 'שילמתם {paid}',
-  // DRAFT, unreviewed (T-2024): joins the open Hebrew copy review.
+  // DRAFT, unreviewed (T-2032): joins the open Hebrew copy review.
   'fund.receipt.asked': 'ביקשתם להוסיף {paid}',
-  // DRAFT, unreviewed (T-2024): joins the open Hebrew copy review.
+  // DRAFT, unreviewed (T-2032): joins the open Hebrew copy review.
   'fund.receipt.heldTitle': 'התשלום בהמתנה',
-  // DRAFT, unreviewed (T-2024): joins the open Hebrew copy review.
+  // DRAFT, unreviewed (T-2032): joins the open Hebrew copy review.
   'fund.receipt.heldCredit': '{credited} בהמתנה לארנק',
   'fund.receipt.credited': '{credited} בארנק',
   // DRAFT, unreviewed (T-1953): joins the open Hebrew copy review.
@@ -2376,7 +2376,7 @@ const he: Record<CopyKey, string> = {
   'fx.total': 'תקבלו {total}',
   'fx.countdown': 'השער נעול ל-{s} שניות',
   'fx.expired': 'השער הזה פג. הנה שער חדש.',
-  // DRAFT, unreviewed (T-2024): joins the open Hebrew copy review.
+  // DRAFT, unreviewed (T-2032): joins the open Hebrew copy review.
   'fx.ranOut': 'השער הזה פג. בקשו שער חדש.',
   'fx.confirm': 'המרה עכשיו',
   'fx.stepUp': 'אשרו עם מפתח הגישה כדי להמיר.',

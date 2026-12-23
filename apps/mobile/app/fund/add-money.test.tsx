@@ -588,7 +588,7 @@ describe('P07 the look of adding money (T-1953, TST-UX-001)', () => {
   });
 });
 
-describe('P07 the receipt says only what the load says (T-2024, TST-WAL-006)', () => {
+describe('P07 the receipt says only what the load says (T-2032, TST-WAL-006)', () => {
   const usd = { minor: '2500', currency: 'USD' as const };
 
   async function receipt(state: string, locale: Locale) {

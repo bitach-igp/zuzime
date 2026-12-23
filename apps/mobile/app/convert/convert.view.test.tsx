@@ -485,7 +485,7 @@ describe('M11 the look of converting (T-1953, TST-UX-001)', () => {
   });
 });
 
-describe('M11 an amount still set aside is unfinished (T-2024)', () => {
+describe('M11 an amount still set aside is unfinished (T-2032)', () => {
   const usd = { minor: '100000', currency: 'USD' };
   const row = (id: string, state: FxListItem['state'], setAside: boolean): FxListItem => ({ id, createdAt: '2026-11-01T09:00:00Z', from: { minor: '10000', currency: 'USD' }, state, setAside });
 
