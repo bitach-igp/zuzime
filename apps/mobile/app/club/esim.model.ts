@@ -4,7 +4,7 @@ import { fromWire, zero, type Money } from '@zuz/domain';
 import type { EsimUsage } from '@zuz/ports';
 import { definiteRefusal, errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
-import type { CopyKey } from '../../src/i18n.ts';
+import { unitName, type CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { finish, href, type Router } from '../../src/navigation.ts';
@@ -187,6 +187,8 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
   let mine: number | undefined;
   /** The keys whose words this screen has shown. */
   const shownWords = new Set<string>();
+  /** Moves with each usage read: only the newest one is shown (T-1950). */
+  let usageRead = 0;
 
   const failure = (e: unknown): CopyKey =>
     errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : errorIs(e, { code: 'NOT_FOUND' }) ? 'checkout.notFound' : 'common.error.generic';
@@ -258,7 +260,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         const [page, caps] = await Promise.all([deps.club.listCatalogue(), deps.club.getCapabilities().catch(() => undefined)]);
         const plans = page.items.filter((i) => i.kind === 'esim').map(planRow);
         const ent = caps?.entitlements['esim.data'];
-        const credit = ent ? { remaining: Number(ent.remaining), unit: ent.unit ?? 'GB' } : undefined;
+        const credit = ent ? { remaining: Number(ent.remaining), unit: unitName(ent.unit ?? 'GB') } : undefined;
         store.patch({ status: plans.length ? 'ready' : 'empty', plans, ...(credit ? { credit } : {}) });
       } catch (e) {
         store.patch({ status: 'error', error: failure(e) });
@@ -393,11 +395,14 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     },
 
     async loadUsage(iccid) {
+      const read = ++usageRead;
       store.patch({ status: 'loading', error: undefined });
       try {
         const u = await deps.esim.getUsage(iccid);
+        if (read !== usageRead) return;
         store.patch({ status: 'ready', usage: usageView(u, deps.now()) });
       } catch (e) {
+        if (read !== usageRead) return;
         store.patch({ status: 'error', error: failure(e) });
       }
     },

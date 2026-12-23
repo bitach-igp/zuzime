@@ -60,7 +60,7 @@ export function ConsentView({ model }: { model: ConsentModel }) {
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="consent-error" /> : null}
       {s.items.map((i) => (
         <Card key={i.docKey} testID={`consent-doc-${i.docKey}`}>
-          <Txt variant="headline">{i.title}</Txt>
+          <Txt variant="section">{i.title}</Txt>
           <Txt variant="caption" tone="secondary">
             {t(`consent.reason.${i.reason}`, locale)}
           </Txt>
