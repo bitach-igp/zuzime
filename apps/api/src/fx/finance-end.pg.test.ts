@@ -52,7 +52,7 @@ run('T-1970 finance ending a conversion on real Postgres (two connections as clu
 
   const side = async (role: string): Promise<Side> => {
     const id = `${role}${String(++names)}`;
-    const s = { name: roundNames('t1970', id)[id]!, after: async () => undefined } as Side;
+    const s = { name: roundNames('t1970', id)[id]!, after: async () => undefined } as Partial<Side> as Side;
     const db: Database = {
       query: (t, p) => pool.query(t, p),
       transaction: (fn) =>
