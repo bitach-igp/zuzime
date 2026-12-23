@@ -4,7 +4,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventsError, RETRY_SCHEDULE_MS, signStandardWebhook, type Clock, type DeliveryAttempt, type Endpoint, type EventsPort, type EventsTx, type OutboundEvent, type OutboundEventType, type RotatedEndpoint } from '@zuz/ports';
 import type { pinnedHttps } from '../https/pinned.ts';
-import type { ClaimedDelivery, StoredEndpoint, WebhookSecretStore, WebhookStore } from './types.ts';
+import type { ClaimedDelivery, StoredEndpoint, WebhookSecret, WebhookSecretStore, WebhookStore } from './types.ts';
 
 export type WebhookTransport = ReturnType<typeof pinnedHttps>;
 
@@ -25,6 +25,14 @@ export interface DeliveryCounts {
   exhausted: number;
   /** Claimed, with no outcome written: the claim's own place on the ladder stands. */
   unrecorded: number;
+  /** Handed back with no request made, because the signing secret could not be read: due again after one lease, in the same place. */
+  deferred: number;
+}
+
+interface Answer {
+  ok: boolean;
+  /** Absent when no answer came. */
+  responseStatus?: number;
 }
 
 const hash = (text: string): string => createHash('sha256').update(text).digest('hex');
@@ -100,8 +108,9 @@ export class InHouseEvents implements EventsPort {
     const message = await this.d.store.message(messageId);
     if (!message) throw new EventsError('UNKNOWN_MESSAGE', 'No such webhook message');
     await this.activeEndpoint(endpointId);
-    const answer = await this.post(endpointId, messageId, message.body);
-    if (!answer) throw unknownEndpoint();
+    const answer = await this.post(endpointId, messageId, message.body, this.d.secrets.get(endpointId));
+    if (answer === 'deleted') throw unknownEndpoint();
+    if (answer === 'unreadable') throw new EventsError('PROVIDER_UNAVAILABLE', 'The webhook secret store is unavailable');
     return this.d.store.recordReplay(key, { ...this.newAttempt(messageId, endpointId, answer), status: answer.ok ? 'succeeded' : 'exhausted' });
   }
 
@@ -112,14 +121,25 @@ export class InHouseEvents implements EventsPort {
 
   /**
    * Claims up to `limit` due deliveries (MAX_BATCH at most), posts them ten at a time and counts them. A claim is an
-   * attempt: with no outcome written, the delivery comes back on the ladder and is posted seven times at most.
+   * attempt: with no outcome written, the delivery comes back on the ladder and is posted seven times at most. Only a claim
+   * whose secret cannot be read is handed back. A read that is under way or failed serves every delivery of its endpoint in the batch.
    */
   async deliverDue(limit: number, now: Date): Promise<DeliveryCounts> {
     const queue = await this.d.store.claimDue(Math.min(limit, MAX_BATCH), now, { leaseMs: LEASE_MS, retryAfterMs: RETRY_SCHEDULE_MS, giveUpAfterMs: GIVE_UP_AFTER_MS });
-    const counts: DeliveryCounts = { succeeded: 0, failed: 0, exhausted: 0, unrecorded: 0 };
+    const counts: DeliveryCounts = { succeeded: 0, failed: 0, exhausted: 0, unrecorded: 0, deferred: 0 };
+    const reads = new Map<string, Promise<WebhookSecret | undefined>>();
+    const secretOf = (endpointId: string) => {
+      let read = reads.get(endpointId);
+      if (!read) {
+        read = this.d.secrets.get(endpointId);
+        reads.set(endpointId, read);
+        read.then(() => reads.delete(endpointId), () => undefined);
+      }
+      return read;
+    };
     const work = async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
-        const outcome = await this.deliver(next).catch(() => 'unrecorded' as const);
+        const outcome = await this.deliver(next, secretOf(next.endpointId)).catch(() => 'unrecorded' as const);
         if (outcome) counts[outcome] += 1;
       }
     };
@@ -128,10 +148,11 @@ export class InHouseEvents implements EventsPort {
   }
 
   /** Undefined when nothing was to be sent. */
-  private async deliver(claim: ClaimedDelivery): Promise<keyof DeliveryCounts | undefined> {
-    const answer = await this.post(claim.endpointId, claim.messageId, claim.body);
-    if (!answer) return undefined;
+  private async deliver(claim: ClaimedDelivery, secret: Promise<WebhookSecret | undefined>): Promise<keyof DeliveryCounts | undefined> {
+    const answer = await this.post(claim.endpointId, claim.messageId, claim.body, secret);
+    if (answer === 'deleted') return undefined;
     const at = this.d.clock.now().getTime();
+    if (answer === 'unreadable') return (await this.d.store.giveBack(claim, new Date(at + LEASE_MS))) ? 'deferred' : 'unrecorded';
     const wait = RETRY_SCHEDULE_MS[claim.position - 1];
     const retry = !answer.ok && wait !== undefined && at + wait < Date.parse(claim.giveUpAt);
     const status = answer.ok ? 'succeeded' : retry ? 'failed' : 'exhausted';
@@ -143,12 +164,13 @@ export class InHouseEvents implements EventsPort {
     return kept ? status : 'unrecorded';
   }
 
-  /** Undefined when the endpoint was deleted: nothing is sent. A request that got no answer has no status. */
-  private async post(endpointId: string, messageId: string, body: string): Promise<{ ok: boolean; responseStatus?: number } | undefined> {
-    const secret = await this.d.secrets.get(endpointId).catch(() => undefined);
+  /** With the endpoint `deleted`, or its secret `unreadable`, nothing is sent. Without a secret nothing is sent either, and that is a failed attempt. */
+  private async post(endpointId: string, messageId: string, body: string, reading: Promise<WebhookSecret | undefined>): Promise<Answer | 'deleted' | 'unreadable'> {
+    const secret = await reading.catch(() => 'unreadable' as const);
     // Read after the secret, so a delete made while it was being fetched stops the request.
     const endpoint = await this.d.store.endpoint(endpointId);
-    if (!endpoint?.active) return undefined;
+    if (!endpoint?.active) return 'deleted';
+    if (secret === 'unreadable') return secret;
     if (!secret) return { ok: false };
     const now = this.d.clock.now();
     const timestamp = Math.floor(now.getTime() / 1000);
