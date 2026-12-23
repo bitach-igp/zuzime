@@ -4,7 +4,9 @@
 // T-1917 (REQ-AUTH-013): it also ends the Apple and Google links, so the new passkey is the only way in.
 import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
+import type { SqlClient } from '../db.ts';
 import type { Principal } from '../http.ts';
+import { memberLanguageWithin } from '../notify/language.ts';
 import type { OtpService } from './otp.ts';
 import { requirePasskey, type PasskeyService } from './passkeys.ts';
 import type { IdentityRepository } from './repository.ts';
@@ -46,6 +48,7 @@ export class RecoveryService {
   private readonly notify: NotifyPort;
   private readonly clock: Clock;
   private readonly revoker: (() => RecoveryRevoker) | undefined;
+  private readonly db: SqlClient | undefined;
   constructor(
     repo: IdentityRepository,
     otp: OtpService,
@@ -55,7 +58,10 @@ export class RecoveryService {
     clock: Clock,
     /** Read at the time of use: the app builds the revoker after this service. The links end with or without it. */
     revoker?: () => RecoveryRevoker,
+    /** Where the alert's language is read; without it the alert is in English. */
+    db?: SqlClient,
   ) {
+    this.db = db;
     this.revoker = revoker;
     this.repo = repo;
     this.otp = otp;
@@ -112,10 +118,12 @@ export class RecoveryService {
       await tx.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at });
       return { devices, appleToken };
     });
-    for (const d of devices) {
-      if (d.deviceId === deviceId || !d.pushToken) continue;
+    const others = devices.filter((d) => d.deviceId !== deviceId && d.pushToken);
+    // After the commit, so no lock is held, and within a bound, so it never holds up the alert for long.
+    const locale = others.length && this.db ? await memberLanguageWithin(this.db, partyId) : 'en';
+    for (const d of others) {
       await this.notify.send(
-        { channel: 'push', to: d.pushToken, template: 'security.account_recovered', locale: 'en', data: { device: deviceName }, category: 'security' },
+        { channel: 'push', to: d.pushToken!, template: 'security.account_recovered', locale, data: { device: deviceName }, category: 'security' },
         `recovery:${partyId}:${d.deviceId}:${now.getTime()}`,
       ).catch(() => undefined); // best effort: a dead push token never blocks recovery
     }
