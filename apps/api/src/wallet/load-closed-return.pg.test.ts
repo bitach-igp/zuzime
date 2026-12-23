@@ -88,8 +88,10 @@ describe('T-1410 S0 source pin: the SQL and the order the barriers and waits dep
     expect(body(closed, 'async function refundClosed(')).toMatch(/apply\(t\.id, 'submit', now, \{[^}]*guard: sendGate\(load\)/);
     expect(closed).toContain("const COUNTED_REFUND = `idempotency_key = $1 and state <> 'cancelled'`;");
     expect(closed).toContain("takes the REFUND transfer's row first");
-    // loads.ts: `fail`'s apply has no guard for the refusal's own `MEMBER_CLOSED`, so A's closing `fail` rejects inside `apply`.
-    expect(body(loads, 'async fail(')).toMatch(/\.\.\.\(live && code !== MEMBER_CLOSED \? \{ guard: failGuard\(current, sawRefund\) \} : \{\}\)/);
+    // loads.ts: `failGuard` is not run for the refusal's own `MEMBER_CLOSED`, and `nothingStandsGuard` looks at a live load only, so A's closing `fail`
+    // of a load that has ended rejects inside `apply`.
+    expect(body(loads, 'async fail(')).toContain('if (live && code !== MEMBER_CLOSED) await failGuard(current, sawRefund)(tx);');
+    expect(body(loads, 'const nothingStandsGuard = ')).toContain('if (LIVE.has(current.state) && ');
     // The waits: every piece of each pattern is in the refund-row lock SQL and in none of `lockLoad`'s.
     for (const like of WAIT_LIKES) {
       for (const piece of like.split('%').filter(Boolean)) {
