@@ -676,6 +676,27 @@ describe('T-2007: a payout is held before its payer is told, and the payer is to
     expect(told(read!.id, FAILED_TEMPLATE)).toBe(status === 'failed' ? 1 : 0);
   });
 
+  it('a payout that cooled off, whose hold stopped after the marker, is told once by the sweep', async () => {
+    const key = fresh();
+    expect((await ask(a, key, 300_000n)).state).toBe('cooling_off');
+    advance(COOL_OFF_MS);
+    railDown();
+    await expect(resume(key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    advance(STRANDED_AFTER_MS);
+    const restart = stopsAfter(marker('payout_unconfirmed'));
+    await resume(key).catch(() => undefined);
+    restart();
+    const t = await transfer(key);
+    expect(t.state).toBe('pending');
+    const asked = vi.spyOn(notify(), 'send');
+    const rail = vi.spyOn(sim(), 'createPayout');
+    rail.mockClear();
+    for (let i = 0; i < 2; i += 1) await sweep(key);
+    expect(asked).toHaveBeenCalledTimes(1);
+    expect(rail).not.toHaveBeenCalled();
+    expect(await due(t.id)).toBe(false);
+  });
+
   it('a payout of another market is left to its own sweep', async () => {
     const key = await stranded();
     const restart = stopsAfter(marker('payout_unconfirmed'));

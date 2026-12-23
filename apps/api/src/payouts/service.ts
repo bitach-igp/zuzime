@@ -57,7 +57,7 @@ export const FAILED_TEMPLATE = 'money.payout_failed';
 export const CHECKING_TEMPLATE = 'money.payout_checking';
 /** A reason a notice may carry: short, letters and underscores, so the gate reads neither an address nor a price in it. */
 const REASON_CODE = /^[A-Za-z_]{1,31}$/;
-/** `ops.workflow_marker` kind: this payout (the transfer) is held for a person (T-1907). Written once; from it on no run asks the rail again. */
+/** `ops.workflow_marker` kind: this payout (the transfer) is held for a person (T-1907). Written once; no run that finds it asks the rail. */
 const HELD_KIND = 'payout_unconfirmed';
 /** The marker's value: the payer is to be told, under `TOLD_KIND` (T-2007). An older hold has the value `held`: its payer was told before it was written. */
 const NOTICE_DUE = 'notice_due';

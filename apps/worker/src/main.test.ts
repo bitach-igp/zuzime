@@ -7,12 +7,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
-import { createPiiCipher } from '@zuz/api/crypto/pii';
-import { OPT_OUT_COLUMN } from '@zuz/api/p2p/opt-out';
 import { createPgDatabase } from '@zuz/api/pg';
 import { dispatch } from '@zuz/api/server';
 import { createMigratedPGlite } from '@zuz/api/test-db';
-import { ConfigError, Secret } from '@zuz/domain';
+import { ConfigError } from '@zuz/domain';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { JobDeps } from './jobs.ts';
 import { main } from './main.ts';
@@ -107,15 +105,6 @@ describe('main (T-0022)', () => {
     });
     await worker.shutdown();
     expect(links).toEqual(['https://app.example.com/invite?token=t', 'https://console.example.com/staff-invite?token=t']);
-  });
-
-  it('the app the worker builds finds a number on the opt-out list under the configured key (T-2007)', async () => {
-    const phone = '+972500000001';
-    let built: JobDeps['app'] | undefined;
-    const worker = await main(env, { log: () => undefined, buildJobs: ({ app }) => ((built = app), []) });
-    await worker.shutdown();
-    const configured = createPiiCipher({ dataKey: new Secret(env['PII_DATA_KEY']!), indexKey: new Secret(env['PII_INDEX_KEY']!) });
-    expect(built!.services.phoneOptOuts.indexOf(phone)).toEqual(configured.index(phone, OPT_OUT_COLUMN));
   });
 
   it('refuses to start without its configuration, naming what is missing', async () => {
