@@ -4,6 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { passkeyCredentialId, type AuthPort, type Clock, type PasskeyCredential, type PasskeyAuthenticationOptions, type PasskeyAuthenticationResponse, type PasskeyRegistrationOptions, type PasskeyRegistrationResponse } from '@zuz/ports';
+import type { AddPasskeyOptions } from '../admin/staff-passkeys.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { isPgError, PG, type SqlClient } from '../db.ts';
 import { MemoryAuthEvents, type AuthEventSink } from './auth-events.ts';
@@ -13,6 +14,8 @@ import type { IdentityRepository, StoredPasskey } from './repository.ts';
 import type { TokenPair, TokenService } from './tokens.ts';
 
 const CEREMONY_TTL_MS = 60_000;
+/** The user name in every member's registration options (T-2016): the phone shows it beside the passkey, so it carries nothing about the member. */
+const PASSKEY_USER_NAME = 'Zuz member';
 
 export interface RegisterInput {
   deviceId: string;
@@ -40,6 +43,11 @@ const PHONE_UNIQUE = 'user_account_phone_index_key';
 /** The one answer to "this phone already has an account", from the check and from the race alike (T-1238). */
 const phoneTaken = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'An account with this phone already exists; sign in or recover');
 
+/** The staff route's answer (T-1501), whoever has the credential: it says nothing about whose it is. */
+async function refuseStoredPasskey(repo: Pick<IdentityRepository, 'findPasskey'>, credentialId: string): Promise<void> {
+  if (await repo.findPasskey(credentialId)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'That passkey is already on your account');
+}
+
 /** What authenticated a registration ceremony. It is part of the ceremony's key, so one kind never answers for another (T-1884). */
 type CeremonyVia = 'otp' | 'access' | 'recovery';
 
@@ -50,7 +58,8 @@ export interface RecoveryCeremony {
 }
 
 export interface RegisterResult {
-  options?: PasskeyRegistrationOptions;
+  /** For a signed-in member they carry `excludeCredentials`, the account's live passkeys (T-2016). */
+  options?: PasskeyRegistrationOptions | AddPasskeyOptions;
   credentialId?: string;
   tokens?: TokenPair;
 }
@@ -107,7 +116,7 @@ export class PasskeyService {
     const secret = input.principal?.partyId ?? input.otpSessionToken ?? '';
     if (!input.response) {
       const partyId = input.principal?.partyId ?? `pending:${randomUUID()}`;
-      return { options: await this.startCeremony(via, secret, input.deviceId, partyId, input.principal ? partyId : 'new member', now) };
+      return { options: await this.startCeremony(via, secret, input.deviceId, partyId, now, input.principal && (await this.repo.listPasskeys(partyId))) };
     }
     const { cred, partyId } = await this.finishCeremony(via, secret, input.deviceId, input.response, now);
 
@@ -115,6 +124,8 @@ export class PasskeyService {
 
     // Add-device (a signed-in member): no OTP here.
     const stored: StoredPasskey = { credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId: input.deviceId, deviceName: input.deviceName, createdAt: now.toISOString() };
+    // Before the event, so that a refused credential raises no alert; again beside the write, for one stored in between (T-2016).
+    await refuseStoredPasskey(this.repo, cred.credentialId);
     // The event before the writes (T-1127), keyed on the credential id: a failure after it can only repeat the insert, which the key makes a
     // no-op. Emitting after the passkey row would lose the alert when the emit fails (the ceremony is spent, nothing retries it), and the
     // sink is outside the identity transaction; the residual cost is an alert for a verified passkey whose rows were then not written.
@@ -125,6 +136,7 @@ export class PasskeyService {
       const user = await tx.shareUser(partyId);
       const session = await tx.findSession(sessionId);
       if (!user || user.status === 'closed' || !session || session.revokedAt) throw new DomainError('UNAUTHENTICATED', 'Session ended');
+      await refuseStoredPasskey(tx, cred.credentialId);
       await tx.addPasskey(stored);
       await tx.upsertDevice({ partyId, deviceId: input.deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString() });
     });
@@ -133,7 +145,7 @@ export class PasskeyService {
 
   /** Recovery, first step (T-0114): the options for the account `partyId`. Writes only the ceremony. */
   async recoveryOptions(input: RecoveryCeremony & { partyId: string }): Promise<PasskeyRegistrationOptions> {
-    return this.startCeremony('recovery', input.otpSessionToken, input.deviceId, input.partyId, 'new member', this.clock.now());
+    return this.startCeremony('recovery', input.otpSessionToken, input.deviceId, input.partyId, this.clock.now());
   }
 
   /** Recovery, second step: takes the ceremony and verifies the new credential. Writes nothing to the account; RecoveryService does. */
@@ -146,8 +158,10 @@ export class PasskeyService {
     return sha256Url(`${via}|${secret}|${deviceId}`);
   }
 
-  private async startCeremony(via: CeremonyVia, secret: string, deviceId: string, partyId: string, name: string, now: Date): Promise<PasskeyRegistrationOptions> {
-    const options = await this.port.registrationOptions({ id: partyId, name });
+  /** `own`: the account's live passkeys, listed so that a phone that holds one makes no second in its place. A sign-up and a recovery give none. */
+  private async startCeremony(via: CeremonyVia, secret: string, deviceId: string, partyId: string, now: Date, own?: readonly StoredPasskey[]): Promise<PasskeyRegistrationOptions | AddPasskeyOptions> {
+    const base = await this.port.registrationOptions({ id: partyId, name: PASSKEY_USER_NAME });
+    const options = own ? { ...base, excludeCredentials: own.map((k) => ({ type: 'public-key' as const, id: k.credentialId })) } : base;
     await this.repo.saveCeremony({ ceremonyId: uuidv7(), kind: 'registration', key: this.ceremonyKey(via, secret, deviceId), partyId, options, issuedAt: now.toISOString() }, this.staleBefore(now));
     return options;
   }
