@@ -4,7 +4,7 @@ import { View } from 'react-native';
 import { Banner, Button, Card, Screen, Skeleton, Txt } from '../../../src/components/index.ts';
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
-import { useParams, useRouter } from '../../../src/navigation.ts';
+import { finish, useParams, useRouter } from '../../../src/navigation.ts';
 import { useTheme } from '../../../src/theme.ts';
 import { useEsimModel } from '../esim.tsx';
 import type { EsimModel } from '../esim.model.ts';
@@ -25,7 +25,7 @@ export function EsimUsageView({ model, iccid }: { model: EsimModel; iccid: strin
   const footer = u ? (
     <Button label={t(u.expired ? 'usage.buyNew' : 'usage.topUp', locale)} onPress={model.topUp} testID="usage-top-up" />
   ) : s.status === 'error' ? (
-    <Button label={t('common.back', locale)} variant="secondary" onPress={() => router.replace('/club')} testID="usage-back" />
+    <Button label={t('common.back', locale)} variant="secondary" onPress={() => finish(router, '/club')} testID="usage-back" />
   ) : undefined;
   return (
     <Screen title={t('usage.title', locale)} testID="screen-esim-usage" footer={footer}>
