@@ -82,19 +82,23 @@ export function FunderPlansView({ model }: { model: PlansModel }) {
       </Screen>
     );
   }
+  // No plan of the market chosen: it is being read, or the read failed.
+  const none = s.plans.length === 0;
   return (
     <Screen
       writing={s.savingCard === true}
       title={t('funder.plans.title', locale)}
       subtitle={t('funder.plans.subtitle', locale)}
       testID="screen-funder-plans"
-      footer={<Button label={t(s.verified ? 'funder.next' : 'funder.verify.action', locale)} onPress={model.next} disabled={s.busy} testID="funder-next" />}
+      footer={<Button label={t(s.verified ? 'funder.next' : 'funder.verify.action', locale)} onPress={model.next} disabled={s.busy || (s.verified && !s.chosen)} testID="funder-next" />}
     >
       {!s.verified ? <Banner tone="info" body={t('funder.verify.needed', locale)} testID="funder-verify" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="funder-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice, locale)} testID="funder-notice" /> : null}
-      <SegmentedControl label={t('funder.plans.title', locale)} plainNames value={s.market} onChange={(m) => void model.setMarket(m)} options={MARKETS.map((m) => ({ value: m, label: t(`funder.market.${m}`, locale), testID: `funder-market-${m}` }))} />
-      {s.plans.length === 0 ? <EmptyState title={t('funder.plans.none', locale)} body="" /> : null}
+      <SegmentedControl label={t('funder.market.label', locale)} plainNames value={s.market} onChange={(m) => void model.setMarket(m)} options={MARKETS.map((m) => ({ value: m, label: t(`funder.market.${m}`, locale), testID: `funder-market-${m}` }))} />
+      {none && s.busy ? <Skeleton /> : null}
+      {none && !s.busy && s.error ? <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.load()} testID="funder-plans-retry" /> : null}
+      {none && !s.busy && !s.error ? <EmptyState title={t('funder.plans.none', locale)} body="" /> : null}
       {s.plans.map((p) => (
         // The chosen plan's card is outlined; the others keep the same room, so nothing moves on a tap.
         <View key={p.planCode} style={{ borderWidth: th.borderWidth.focus, borderRadius: th.radius.lg, borderColor: p.planCode === s.chosen ? th.color.action.primary : 'transparent' }}>

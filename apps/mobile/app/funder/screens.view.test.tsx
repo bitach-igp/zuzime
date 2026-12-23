@@ -5,12 +5,17 @@ import type * as ReactNative from 'react-native';
 import { mobileTheme } from '@zuz/tokens';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
+import { ApiProvider, type Api } from '../../src/api.ts';
+import { Person } from '../../src/components/Person.tsx';
+import { fitFontSize } from '../../src/fit-text.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
-import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { memoryRouter, ParamsProvider, RouterProvider } from '../../src/navigation.ts';
+import { createFunderInviteModel } from './invite.model.ts';
+import { FunderInviteView } from './invite.tsx';
 import { createBillingModel } from './billing.model.ts';
 import { BillingView } from './billing.tsx';
 import { createControlsModel } from './controls.model.ts';
-import { FunderControlsView } from './controls.tsx';
+import FunderControlsScreen, { FunderControlsView } from './controls.tsx';
 import { createFamilyModel } from './family.model.ts';
 import { FamilyView } from './family.tsx';
 import { createMemberModel } from './member.model.ts';
@@ -40,11 +45,14 @@ async function mount(view: ReactNode, locale: Locale = 'en', router = memoryRout
   return router;
 }
 
-const card = { id: 'c1', type: 'virtual', status: 'active', last4: '4242', controls: { atm: true, online: true, blockedMccs: [], agentPurchases: { mode: 'off' } }, lockedByFunder: [], tokens: [] };
+// The funder's read of a card as the server answers it (T-1973): these fields and no other, or a problem.
+const card = { id: 'c1', status: 'active', last4: '4242', controls: { atm: true, online: true, blockedMccs: [] }, lockedByFunder: [] };
 const problem = (code: string) => Object.assign(new Error(code), { code, status: code === 'NOT_FOUND' ? 404 : 500 });
 function controls(answers: (() => unknown)[]) {
   let reads = 0;
-  const cards = { getCard: async () => answers[Math.min(reads++, answers.length - 1)]!(), updateControls: async () => card, setStatus: async () => card };
+  const read = async () => answers[Math.min(reads++, answers.length - 1)]!();
+  // One read, the funder's, under each name a screen may ask for it by.
+  const cards = { funderControls: read, getCard: read, updateControls: async () => card, setStatus: async () => card };
   const model = createControlsModel({ cards, newKey: () => 'key-1' } as unknown as Deps<typeof createControlsModel>, 'c1');
   return { model, reads: () => reads };
 }
@@ -90,6 +98,96 @@ describe.each(['en', 'he'] as const)('card controls that did not load (%s)', (lo
     expect(screen.queryByTestId('controls-retry')).toBeNull();
     await press('controls-leave');
     expect(router.history).toEqual(['/funder/family']);
+  });
+});
+
+describe('a card that did not load is not called unfunded unless the server said so (T-1955)', () => {
+  it.each(['FORBIDDEN', 'PROVIDER_UNAVAILABLE', 'FEATURE_OFF', 'VALIDATION_FAILED', 'RATE_LIMITED'])('%s has Try again and a way out, and no empty state', async (code) => {
+    const t = controls([
+      () => {
+        throw problem(code);
+      },
+    ]);
+    await mount(<FunderControlsView model={t.model} />);
+    expect(screen.queryByTestId('controls-empty')).toBeNull();
+    expect(id('controls-retry')).toBeTruthy();
+    expect(id('controls-leave')).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('opened with no card, the server’s "no such route" says nothing about who pays (%s)', async (locale) => {
+    const read = async () => {
+      throw problem('NOT_FOUND');
+    };
+    const api = { cards: { funderControls: read, getCard: read } } as unknown as Api;
+    await mount(
+      <ApiProvider value={api}>
+        <ParamsProvider value={{}}>
+          <FunderControlsScreen />
+        </ParamsProvider>
+      </ApiProvider>,
+      locale,
+    );
+    expect(screen.queryByTestId('controls-empty')).toBeNull();
+    expect(document.body.textContent).not.toContain(COPY[locale]['controls.error.notFound']);
+    expect(id('controls-error').textContent).toContain(COPY[locale]['common.error.generic']);
+    expect(id('controls-retry')).toBeTruthy();
+    expect(id('controls-leave')).toBeTruthy();
+  });
+
+  it('opened for a card, the screen reads that card and says it when the server answers NOT_FOUND', async () => {
+    const asked: string[] = [];
+    const read = async (card: string) => {
+      asked.push(card);
+      throw problem('NOT_FOUND');
+    };
+    const api = { cards: { funderControls: read, getCard: read } } as unknown as Api;
+    await mount(
+      <ApiProvider value={api}>
+        <ParamsProvider value={{ card: 'c1' }}>
+          <FunderControlsScreen />
+        </ParamsProvider>
+      </ApiProvider>,
+    );
+    expect(asked).toEqual(['c1']);
+    expect(id('controls-empty')).toBeTruthy();
+  });
+});
+
+describe('invites that did not load (T-1955)', () => {
+  const invite = { id: 'i1', memberName: 'Eli Cohen', contact: '•••• 0101', status: 'open' };
+  it.each(['en', 'he'] as const)('are not "no invites yet", and Try again reads them (%s)', async (locale) => {
+    let reads = 0;
+    const invites = async () => {
+      if (++reads === 1) throw problem('INTERNAL');
+      return { items: [invite] };
+    };
+    const model = createFunderInviteModel({ funder: { invites }, newKey: () => 'k' } as unknown as Deps<typeof createFunderInviteModel>, 'solo');
+    await mount(<FunderInviteView model={model} />, locale);
+    expect(id('funder-invite-list').textContent).not.toContain(COPY[locale]['funder.invite.none']);
+    expect(id('funder-invite-list').textContent).toContain(COPY[locale]['funder.invite.listFailed']);
+    await press('funder-invite-retry');
+    expect(reads).toBe(2);
+    expect(id('funder-invite-i1').textContent).toContain('Eli Cohen');
+    expect(screen.queryByTestId('funder-invite-retry')).toBeNull();
+  });
+});
+
+describe('a long name or address beside an avatar (T-1955)', () => {
+  const long = 'maximiliana.oppenheimer@example.test';
+  it.each([
+    [320, 2, true],
+    [390, 1, false],
+  ] as const)('%i wide, text x%i: the words are never broken inside (smaller: %s)', async (width, fontScale, smaller) => {
+    Object.assign(phone, { width, fontScale });
+    await mount(<Person title={long} subtitle={long} testID="p" />);
+    const [title, subtitle] = screen.getAllByText(long) as [HTMLElement, HTMLElement];
+    for (const [el, base] of [
+      [title, mobileTheme.light.typography.headline.fontSize],
+      [subtitle, mobileTheme.light.typography.caption.fontSize],
+    ] as const) {
+      expect(getComputedStyle(el).overflowWrap).toBe('normal');
+      expect(parseFloat(getComputedStyle(el).fontSize) < base).toBe(smaller);
+    }
   });
 });
 
@@ -160,6 +258,26 @@ describe('a balance on a narrow phone with large text (T-1955)', () => {
     // Small enough for the card's line at that text size.
     if (smaller) expect(size * fontScale * '$1,234.56'.length * 0.55).toBeLessThanOrEqual(width - 2 * mobileTheme.light.layout.gutter.mobile - 2 * mobileTheme.light.space[4]);
   });
+
+  it.each([
+    ['en', 'ILS', 'Dana Levi'],
+    ['he', 'ILS', 'אלכסנדרה רוזנבלום'],
+    ['he', 'USD', 'אלכסנדרה רוזנבלום'],
+  ] as const)('%s, %s, %s: the size is the one the helper gives for the card’s line', async (locale, currency, displayName) => {
+    Object.assign(phone, { width: 320, fontScale: 2 });
+    const rich = { ...household, members: [{ ...household.members[0]!, displayName, balances: [usd('123456'), { currency: 'ILS' as const, minor: '123456789' }] }] };
+    const family = createFamilyModel({ funder: { household: async () => rich, resend: async () => undefined }, router: memoryRouter() } as unknown as Deps<typeof createFamilyModel>);
+    await mount(<FamilyView model={family} />, locale);
+    if (currency === 'ILS') await press('family-currency');
+    const balance = screen.getAllByTestId(/^family-balance-/)[0]!;
+    const text = balance.textContent!;
+    expect(text).toContain(currency === 'ILS' ? '₪' : '$');
+    const room = 320 - 2 * mobileTheme.light.layout.gutter.mobile - 2 * mobileTheme.light.space[4];
+    const size = parseFloat(getComputedStyle(balance).fontSize);
+    expect(size).toBe(fitFontSize({ text, base: mobileTheme.light.typography.title1.fontSize, width: room, fontScale: 2, min: 1 }));
+    expect(size).toBeLessThan(mobileTheme.light.typography.title1.fontSize);
+    expect(id('family-person-p1').textContent).toContain(displayName);
+  });
 });
 
 describe('plans (T-1955)', () => {
@@ -176,6 +294,33 @@ describe('plans (T-1955)', () => {
     ]);
     await press('funder-choose-duo');
     expect(state().map((s) => s[1])).toEqual(['false', 'true']);
+  });
+
+  it.each(['en', 'he'] as const)('the market group is named for the market, not for the screen (%s)', async (locale) => {
+    await mount(<FunderPlansView model={model()} />, locale);
+    expect(screen.getByRole('radiogroup').getAttribute('aria-label')).toBe(COPY[locale]['funder.market.label']);
+    expect(COPY[locale]['funder.market.label']).not.toBe(COPY[locale]['funder.plans.title']);
+  });
+
+  it('a market that did not load shows no plans of the other one, holds Continue and has Try again', async () => {
+    let down = true;
+    const plans = async (market: string) => {
+      if (market === 'IL' && down) throw problem('INTERNAL');
+      return { items: [plan(market === 'IL' ? 'club-il' : 'solo')] };
+    };
+    const m = createPlansModel({ funder: { plans }, kyc: { status: async () => ({ approvedTier: 'T1', status: 'approved' }) }, sheet: { present: async () => 'completed' }, router: memoryRouter() } as unknown as Deps<typeof createPlansModel>);
+    await mount(<FunderPlansView model={m} />);
+    const held = () => id('funder-next').getAttribute('aria-disabled') === 'true';
+    expect(held()).toBe(false);
+    await press('funder-market-IL');
+    expect(screen.queryByTestId('funder-plan-solo')).toBeNull();
+    expect(screen.queryByText(COPY.en['funder.plans.none'])).toBeNull();
+    expect(id('funder-error')).toBeTruthy();
+    expect(held()).toBe(true);
+    down = false;
+    await press('funder-plans-retry');
+    expect(id('funder-plan-club-il')).toBeTruthy();
+    expect(held()).toBe(false);
   });
 
   it('the market is one choice of two, spoken as checked', async () => {

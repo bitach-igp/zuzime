@@ -64,7 +64,15 @@ export function FunderInviteView({ model }: { model: FunderInviteModel }) {
       )}
       <Card testID="funder-invite-list">
         <Txt variant="headline">{t('funder.invite.list', locale)}</Txt>
-        {s.sent.length === 0 ? <Txt tone="secondary">{t('funder.invite.none', locale)}</Txt> : null}
+        {/* A list that was not read is not an empty one (T-1955). */}
+        {s.mode === 'error' && s.sent.length === 0 ? (
+          <>
+            <Txt tone="secondary">{t('funder.invite.listFailed', locale)}</Txt>
+            <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.load()} testID="funder-invite-retry" />
+          </>
+        ) : s.sent.length === 0 ? (
+          <Txt tone="secondary">{t('funder.invite.none', locale)}</Txt>
+        ) : null}
         {s.sent.map((i) => (
           <View key={i.id} style={{ gap: th.space[2] }}>
             {/* The funder's own entry, as they typed it; the contact comes back masked. */}

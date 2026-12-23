@@ -76,11 +76,23 @@ export interface PlansModel {
 
 export function createPlansModel(deps: PlansDeps, market: Market = 'US'): PlansModel {
   const store = createStore<PlansState>({ mode: 'loading', market, plans: [], verified: false, cardSaved: false, busy: false });
-  const fetchPlans = async (m: Market) => {
-    const { items } = await deps.funder.plans(m);
+  // Only the latest read of the plans counts (T-1955): an earlier market's late answer or failure changes nothing.
+  let asked = 0;
+  /** False when a later read was asked while this one was out. */
+  const fetchPlans = async (m: Market): Promise<boolean> => {
+    const mine = ++asked;
+    let items: readonly OfferedPlan[];
+    try {
+      ({ items } = await deps.funder.plans(m));
+    } catch (e) {
+      if (mine !== asked) return false;
+      throw e;
+    }
+    if (mine !== asked) return false;
     const plans = items.map(planCard);
     const chosen = store.get().chosen;
     store.patch({ plans, chosen: plans.some((p) => p.planCode === chosen) ? chosen : plans[0]?.planCode });
+    return true;
   };
   return {
     store,
@@ -99,10 +111,10 @@ export function createPlansModel(deps: PlansDeps, market: Market = 'US'): PlansM
 
     async setMarket(m) {
       if (m === store.get().market) return;
-      store.patch({ market: m, busy: true, error: undefined });
+      // The old market's plans go at once: what is shown is always of the market chosen.
+      store.patch({ market: m, plans: [], chosen: undefined, busy: true, error: undefined, notice: undefined });
       try {
-        await fetchPlans(m);
-        store.patch({ busy: false });
+        if (await fetchPlans(m)) store.patch({ busy: false });
       } catch (e) {
         if (errorIs(e, { code: 'FEATURE_OFF' })) return store.patch({ mode: 'off', busy: false, error: undefined });
         store.patch({ busy: false, error: 'common.error.generic' });

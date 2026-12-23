@@ -14,7 +14,7 @@ export default function FunderControlsScreen() {
   const api = useApi();
   const id = useParams()['card'] ?? '';
   const model = useMemo(() => createControlsModel({ cards: api.cards, newKey: uuidv7 }, id), [api, id]);
-  return <FunderControlsView model={model} />;
+  return <FunderControlsView model={model} named={id !== ''} />;
 }
 
 /** "You set this" and Hand back, for a key the funder holds. */
@@ -23,15 +23,17 @@ function HandBack({ card, k, model, busy, locale }: { card: CardData; k: FunderK
   return <ListRow title={t('controls.locked', locale)} trailing={t('controls.handBack', locale)} onPress={() => void (busy ? undefined : model.release(k))} last testID={`controls-release-${k}`} />;
 }
 
-export function FunderControlsView({ model }: { model: ControlsModel }) {
+/** `named`: the screen was opened for a card. */
+export function FunderControlsView({ model, named = true }: { model: ControlsModel; named?: boolean }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const router = useRouter();
   useEffect(() => void model.load(), [model]);
 
   if (s.mode === 'error') {
-    // A card that is no longer theirs has nothing to try again (T-1955).
-    const gone = s.error === 'controls.error.notFound';
+    // A card that is no longer theirs has nothing to try again (T-1955). Only the server's answer about a named card says so:
+    // without a card there is no such route, which is not about who pays.
+    const gone = named && s.error === 'controls.error.notFound';
     const out = <Button label={t('family.title', locale)} variant={gone ? 'primary' : 'tertiary'} onPress={() => finish(router, '/funder/family')} testID="controls-leave" />;
     return (
       <Screen
@@ -49,7 +51,7 @@ export function FunderControlsView({ model }: { model: ControlsModel }) {
             <EmptyState title={t('funder.off.title', locale)} body={t('controls.error.notFound', locale)} />
           </View>
         ) : (
-          <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} testID="controls-error" />
+          <Banner tone="danger" body={t(named ? (s.error ?? 'common.error.generic') : 'common.error.generic', locale)} testID="controls-error" />
         )}
       </Screen>
     );
