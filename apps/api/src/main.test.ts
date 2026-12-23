@@ -12,7 +12,7 @@ import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import { computeCrowdedSignature } from '@zuz/adapters';
 import { ConfigError, uuidv7 } from '@zuz/domain';
 import { fixedClock, type AdvanceableClock } from '@zuz/ports';
-import { exportJWK, generateKeyPair } from 'jose';
+import { exportJWK, exportPKCS8, generateKeyPair } from 'jose';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from './app.ts';
 import { generateSigningKey } from './auth/tokens.ts';
@@ -96,6 +96,38 @@ describe('main (T-0021)', () => {
     expect(err).toBeInstanceOf(ConfigError);
     expect((err as ConfigError).missing).toEqual(['PII_INDEX_KEY']);
     await expect(fetch(`http://127.0.0.1:${env['PORT']}/v1/status`)).rejects.toThrow();
+  });
+});
+
+// T-1916 (REQ-AUTH-004): the configured redirect address reaches the browser sign-in, which is off where the providers are not configured.
+describe('browser sign-in wiring (T-1916)', () => {
+  const OIDC = { PROVIDER_FEDERATED_IDP: 'oidc', APPLE_CLIENT_ID: 'a', APPLE_TEAM_ID: 'TEAMID1234', APPLE_KEY_ID: 'KEYID12345', GOOGLE_CLIENT_ID: 'g', GOOGLE_CLIENT_SECRET: 'not-used-at-the-start', SOCIAL_CALLBACK_URL: 'https://callback.zuz.test/auth/social/callback' };
+  beforeAll(async () => {
+    await lite.exec(`set session_replication_role = replica;
+      insert into ops.flag_state (key, value, changed_at, approval_id, audit_id) values ('auth.social.enabled', true, now(), gen_random_uuid(), gen_random_uuid());
+      reset session_replication_role;`);
+  });
+  afterAll(async () => {
+    await lite.exec(`delete from ops.flag_state where key = 'auth.social.enabled'`);
+  });
+
+  it.each([
+    ['both providers configured', OIDC, 'https://callback.zuz.test/auth/social/callback'],
+    ['the simulator in test', {}, 'https://api.zuz.test/auth/social/callback'],
+    ['the simulator in staging', { APP_ENV: 'staging' }, undefined],
+  ] as const)('%s', async (_name, extra, redirectUri) => {
+    await new Promise((r) => setTimeout(r, 250)); // the wire server serves one client at a time; let the closed one go
+    const APPLE_PRIVATE_KEY = await exportPKCS8((await generateKeyPair('ES256', { extractable: true })).privateKey);
+    const api = await main({ ...env, ...extra, ...(extra === OIDC ? { APPLE_PRIVATE_KEY } : {}), PORT: String(await freePort()) });
+    try {
+      expect((await get(api.port, '/v1/auth/social/providers')).body).toEqual({ providers: redirectUri ? ['apple', 'google'] : [] });
+      const res = await fetch(`http://127.0.0.1:${api.port}/v1/auth/social/start`, { method: 'POST', body: JSON.stringify({ provider: 'google', deviceId: 'd-1', challenge: 'c'.repeat(43) }) });
+      const body = (await res.json()) as { url?: string; code?: string };
+      if (redirectUri) expect(new URL(body.url!).searchParams.get('redirect_uri')).toBe(redirectUri);
+      else expect([res.status, body.code]).toEqual([404, 'FEATURE_OFF']);
+    } finally {
+      await api.shutdown();
+    }
   });
 });
 
