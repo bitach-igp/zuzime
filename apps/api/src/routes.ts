@@ -18,6 +18,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/auth/passkeys/register', operationId: 'registerPasskey', public: true },
   { method: 'POST', path: '/auth/passkeys/authenticate', operationId: 'authenticatePasskey', public: true },
   { method: 'POST', path: '/auth/token/refresh', operationId: 'refreshToken', public: true },
+  { method: 'POST', path: '/auth/sign-out', operationId: 'signOut', public: true },
   { method: 'GET', path: '/auth/social/providers', operationId: 'listSocialProviders', public: true },
   { method: 'POST', path: '/auth/social/start', operationId: 'startSocialSignIn', public: true },
   { method: 'GET', path: '/auth/social/callback', operationId: 'socialCallback', public: true },
