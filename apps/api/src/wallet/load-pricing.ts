@@ -2,7 +2,7 @@
 // another purse is priced at when it begins, the postings of its settle and hold journals, where a load lands, and the POST /loads body
 // checks. Moved from LoadService with the SQL, the ordering, the account lookups and the error text unchanged; each function takes the
 // narrow slice of `Deps` it reads and returns a plain value.
-import { applyBps, DomainError, fromWire, money, sub, type Currency, type Money, type Posting } from '@zuz/domain';
+import { applyBps, DomainError, fromWire, isUuidShape, money, sub, type Currency, type Money, type Posting } from '@zuz/domain';
 import { applyRate, type FundingAccountPort, type FundingMethod } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
@@ -88,7 +88,7 @@ export function destination(d: LegsDeps, transfer: Transfer, into: 'wallet' | 'p
 }
 
 export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): Promise<LoadInput> {
-  const b = (body ?? {}) as { memberPartyId?: unknown; amount?: unknown; method?: unknown; paymentMethodId?: unknown; purseCurrency?: unknown; consent?: unknown };
+  const b = (body ?? {}) as { memberPartyId?: unknown; amount?: unknown; method?: unknown; paymentMethodId?: unknown; purseCurrency?: unknown; consent?: unknown; enrolmentId?: unknown };
   if (typeof b.memberPartyId !== 'string' || !b.memberPartyId) throw new DomainError('VALIDATION_FAILED', 'memberPartyId is required');
   if (b.method === 'ach' && !(await d.flags.isOn(ACH_FLAG))) throw new DomainError('FEATURE_OFF', 'Bank loads are not enabled');
   // `hosted` is accepted only here, behind funding.ach (B2) and the account gate; consent is T-1430; the payer's IP is read from the connection by the route.
@@ -99,6 +99,11 @@ export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): 
     if (b.consent !== true) throw new DomainError('VALIDATION_FAILED', 'Confirm that you agree to pay on the payment page', { field: 'consent' });
   } else if (b.method === 'rtp') throw new DomainError('FEATURE_OFF', 'Instant bank loads are not enabled');
   if (typeof b.method !== 'string' || (b.method !== 'ach' && b.method !== 'hosted' && !LOAD_METHODS.includes(b.method as FundingMethod))) throw new DomainError('VALIDATION_FAILED', `method must be one of ${[...LOAD_METHODS, 'ach', 'hosted'].join(', ')}`);
+  // The enrolment the payer names (T-1780): only where a load goes through one, and an id by shape; whose it is, is `admit`'s to judge.
+  if (b.enrolmentId !== undefined) {
+    if (b.method !== 'hosted' || !d.hostedPayer) throw new DomainError('VALIDATION_FAILED', 'enrolmentId goes only with a payment-page load through an institution', { field: 'enrolmentId' });
+    if (typeof b.enrolmentId !== 'string' || !isUuidShape(b.enrolmentId)) throw new DomainError('VALIDATION_FAILED', 'enrolmentId must be a uuid', { field: 'enrolmentId' });
+  }
   let amount: Money;
   try {
     amount = fromWire(b.amount as { minor: string; currency: string });
@@ -119,5 +124,7 @@ export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): 
     amount,
     ...(typeof b.paymentMethodId === 'string' ? { paymentMethodId: b.paymentMethodId } : {}),
     ...(b.purseCurrency !== undefined ? { purse: b.purseCurrency as Currency } : {}),
+    // In lower case, as the database writes an id: the pin is compared as text.
+    ...(typeof b.enrolmentId === 'string' ? { enrolmentId: b.enrolmentId.toLowerCase() } : {}),
   };
 }
