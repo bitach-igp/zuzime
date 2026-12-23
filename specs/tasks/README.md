@@ -1358,4 +1358,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1971](T-1971.md) | AGT | An assistant's published name and address are bounded (reviewer-money) | REQ-AGT-003, REQ-AGT-007, REQ-AGT-010 | phase 3 · CODED 2026-12-23 (#1442); the review is owed. Was: READY |
 | [T-2021](T-2021.md) | CRD | Two runs that record one virtual card at once answer the same row (after T-1777; reviewer-money) | REQ-CRD-001 | phase 1 · BUILT 2026-12-23 (#1436). |
 | [T-1972](T-1972.md) | UX | eSIM usage and credit wording, Hebrew units and two card paths: what is shown, and where Back leads (after T-1950; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-CRD-001, REQ-CRD-005, REQ-UX-001 | phase 1 · CODED 2026-12-23 (#1443); the review is owed. |
+| [T-2013](T-2013.md) | LED | A refund of a load and a ledger correction of that load take turns (after T-1998, T-2011; reviewer-money) | REQ-LED-001, REQ-WAL-005, REQ-ADM-002 | phase 1 · BUILT 2026-12-23 (#1447). |
 | [T-2022](T-2022.md) | OPS | The worker's app seals, opens and indexes personal data under the configured keys (after T-0022, T-0024; reviewer-money) | — | phase 1 · BUILT 2026-12-23 (#1438). |
