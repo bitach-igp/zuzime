@@ -140,6 +140,7 @@ const HEADER_OPS: Record<string, { idempotency: boolean; stepUp: boolean | 'when
   'post /fx/quotes': { idempotency: true, stepUp: false },
   'post /fx/conversions': { idempotency: true, stepUp: true },
   'post /cards/physical': { idempotency: true, stepUp: false },
+  'post /cards/virtual': { idempotency: true, stepUp: true },
   'post /cards/{id}/activate': { idempotency: true, stepUp: true },
   'post /cards/{id}/status': { idempotency: true, stepUp: 'when-asked' },
   'post /cards/{id}/details-token': { idempotency: false, stepUp: true },
