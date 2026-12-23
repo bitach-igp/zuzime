@@ -401,6 +401,111 @@ describe('StripeFundingAdapter refund lookup on every call (T-1416, TST-WAL-005)
   });
 });
 
+// T-2011 (REQ-WAL-005): a caller that is refused ends the refund and gives the money back, so a refusal is only what Stripe says of the refund itself.
+describe('StripeFundingAdapter: only a definite answer refuses a refund (T-2011, TST-WAL-005)', () => {
+  const amount = money(10_000n, 'USD');
+  const READ = /^GET \/v1\/payment_intents\/[^/]+$/;
+  const LISTING = /^GET \/v1\/refunds$/;
+  const POST = /^POST \/v1\/refunds$/;
+  /** `answer` is asked first, for each request; what it leaves undefined goes to the fake. */
+  const setup = async () => {
+    const fake = new FakeStripe({ secretKey, webhookSecret });
+    const on: { answer: (request: string, real: () => Promise<Response>) => Promise<Response> | undefined } = { answer: () => undefined };
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const real = () => fake.fetch(input, init);
+      return (await on.answer(`${(init?.method ?? 'GET').toUpperCase()} ${new URL(String(input)).pathname}`, real)) ?? real();
+    }) as typeof fetch;
+    const port = new StripeFundingAdapter({ secretKey, webhookSecret, fetch: fetchImpl });
+    const { loadId } = await port.createLoad({ customerId: 'c', method: 'card', amount, paymentMethodId: 'pm_card_ok' }, 'k-t2011-0001');
+    return { fake, port, on, loadId };
+  };
+  const says = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+  const error = (status: number, type: string, code?: string) => says(status, { error: { type, message: 'no', ...(code ? { code } : {}) } });
+  const once = (at: RegExp, reply: () => Response) => {
+    let done = false;
+    return (request: string) => (!done && at.test(request) ? ((done = true), Promise.resolve(reply())) : undefined);
+  };
+  const madeAt = async (fake: FakeStripe, loadId: string): Promise<number> =>
+    ((await (await fake.fetch(`https://api.stripe.com/v1/refunds?payment_intent=${loadId}&limit=100`, { headers: { authorization: `Bearer ${secretKey}` } })).json()) as { data: unknown[] }).data.length;
+
+  it('two refunds at once under one key: the one told that the key is in use is PROVIDER_UNAVAILABLE while the other succeeds, and asked again it is the same refund', async () => {
+    const { fake, port, on, loadId } = await setup();
+    let reached!: () => void;
+    let release!: () => void;
+    const atStripe = new Promise<void>((r) => (reached = r));
+    const held = new Promise<void>((r) => (release = r));
+    let posts = 0;
+    on.answer = (request, real) => {
+      if (!POST.test(request)) return undefined;
+      posts += 1;
+      if (posts > 1) return Promise.resolve(error(409, 'idempotency_error', 'idempotency_key_in_use'));
+      reached();
+      return held.then(real);
+    };
+    const first = port.refund({ loadId, amount }, 'rk-t2011-both');
+    await atStripe;
+    await expect(port.refund({ loadId, amount }, 'rk-t2011-both')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    release();
+    const made = await first;
+    expect(made.status).toBe('succeeded');
+    const fresh = new StripeFundingAdapter({ secretKey, webhookSecret, fetch: fake.fetch });
+    expect(await fresh.refund({ loadId, amount }, 'rk-t2011-both')).toEqual(made);
+    expect([posts, await madeAt(fake, loadId)]).toEqual([2, 1]);
+  });
+
+  const DOUBT: [string, RegExp, () => Response][] = [
+    ['401 on the read of the load', READ, () => error(401, 'invalid_request_error', 'api_key_expired')],
+    ['403 on the read of the load', READ, () => error(403, 'invalid_request_error')],
+    ['400 on the read of the load', READ, () => error(400, 'invalid_request_error')],
+    ['404 on the read of the load that names no missing object', READ, () => error(404, 'invalid_request_error')],
+    ['401 on the refund listing', LISTING, () => error(401, 'invalid_request_error', 'api_key_expired')],
+    ['403 on the refund listing', LISTING, () => error(403, 'invalid_request_error')],
+    ['400 on the refund listing', LISTING, () => error(400, 'invalid_request_error')],
+    ['404 on the refund listing', LISTING, () => error(404, 'invalid_request_error', 'resource_missing')],
+    ['401 on the refund', POST, () => error(401, 'invalid_request_error', 'api_key_expired')],
+    ['403 on the refund', POST, () => error(403, 'invalid_request_error')],
+    ['409 on the refund', POST, () => error(409, 'invalid_request_error', 'idempotency_key_in_use')],
+    ['key used with other parameters, on the refund', POST, () => error(400, 'idempotency_error')],
+    ['404 on the refund that names no missing object', POST, () => error(404, 'invalid_request_error')],
+    ['400 with no error of Stripe in it, on the refund', POST, () => says(400, { message: 'Bad Request' })],
+    ['400 that is not JSON, on the refund', POST, () => new Response('<html></html>', { status: 400 })],
+    ['a refund that cannot be read', POST, () => says(200, { object: 'refund' })],
+  ];
+  it.each(DOUBT)('%s is PROVIDER_UNAVAILABLE, and the same key then makes one refund', async (_name, at, reply) => {
+    const { fake, port, on, loadId } = await setup();
+    on.answer = once(at, reply);
+    await expect(port.refund({ loadId, amount }, 'rk-t2011-doubt')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((await port.refund({ loadId, amount }, 'rk-t2011-doubt')).status).toBe('succeeded');
+    expect(await madeAt(fake, loadId)).toBe(1);
+  });
+
+  it('what Stripe says of the refund itself is a refusal: more than remains, an object it does not have, a declined request', async () => {
+    for (const [reply, code] of [
+      [() => error(400, 'invalid_request_error', 'charge_already_refunded'), 'VALIDATION_FAILED'],
+      [() => error(404, 'invalid_request_error', 'resource_missing'), 'UNKNOWN_LOAD'],
+      [() => error(402, 'card_error', 'card_declined'), 'DECLINED'],
+    ] as const) {
+      const { fake, port, on, loadId } = await setup();
+      on.answer = once(POST, reply);
+      await expect(port.refund({ loadId, amount }, 'rk-t2011-no')).rejects.toMatchObject({ code });
+      expect(await madeAt(fake, loadId)).toBe(0);
+    }
+  });
+
+  it.each([401, 403, 409])('a %i says nothing of what was asked, whatever was asked: a load, its read, a refund read and the statement are PROVIDER_UNAVAILABLE', async (status) => {
+    const { port, on, loadId } = await setup();
+    const r = await port.refund({ loadId, amount: money(100n, 'USD') }, 'rk-t2011-read');
+    on.answer = () => Promise.resolve(error(status, 'invalid_request_error'));
+    const asked = [
+      () => port.createLoad({ customerId: 'c', method: 'card', amount, paymentMethodId: 'pm_card_ok' }, 'k-t2011-0002'),
+      () => port.getLoad(loadId),
+      () => port.getRefund(r.refundId),
+      () => port.listSettled({ from: '2026-01-01T00:00:00Z', to: '2026-01-02T00:00:00Z' }),
+    ];
+    for (const ask of asked) await expect(ask()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+  });
+});
+
 describe('StripeFundingAdapter load create looks up its key before posting (T-1417, TST-WAL-002, TST-WAL-003)', () => {
   const amount = money(10_000n, 'USD');
   const day = 86_400_000;
