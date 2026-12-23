@@ -1,7 +1,7 @@
 // The caller's conversions (T-1966, REQ-FX-001/002; TST-FX-001): every unfinished one, then the newest finished ones, each with
 // whether its amount is set aside; and the sweep that ends a conversion nobody carried past `created`.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { fixedClock, FxError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FxPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -12,6 +12,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { FxService, reserveKey, STALE_CONVERSION_MS, unreserveKey, type FxQuoteView } from './service.ts';
+import type { Transfer } from '../transfers/service.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -244,6 +245,9 @@ describe('GET /fx/conversions', () => {
   });
 });
 
+/** What a run answers, or what it throws. */
+const ran = (run: Promise<Transfer[]>): Promise<unknown> => run.catch((e: unknown) => e);
+
 describe('the sweep ends a conversion left `created` (T-1966)', () => {
   const failedOnce = async (id: string) => (await db.query<{ n: number }>(`select count(*)::int as n from ops.transfer_event where transfer_id = $1 and to_state = 'failed'`, [id])).rows[0]!.n;
 
@@ -281,11 +285,13 @@ describe('the sweep ends a conversion left `created` (T-1966)', () => {
         await apply(args[0], 'submit', args[2]);
         return undefined; // the real fail runs, and its guard refuses
       },
-      () => sweep(),
+      () => ran(sweep()),
     );
     expect(warn.mock.calls.map((c) => (JSON.parse(String(c[0])) as { transferId: string }).transferId)).toEqual(how === 'submitted' ? [] : [first.id]);
     warn.mockRestore();
-    expect(swept.map((t) => t.id)).not.toContain(first.id);
+    // Moved on is nothing to report. Anything else fails the run once every step is done, so that the job's alarm rings.
+    if (how === 'submitted') expect((swept as Transfer[]).map((t) => t.id)).not.toContain(first.id);
+    else expect(swept).toMatchObject({ name: 'SweepRowsFailed', message: '1 conversion(s) could not be swept' });
     expect(await stateOf(`sw-first-${how.length}`)).toBe(how === 'submitted' ? 'submitted' : 'created');
     expect(await stateOf(`sw-second-${how.length}`)).toBe('failed');
     expect(await stateOf(`sw-hedged-${how.length}`)).toBe('settled');
@@ -310,14 +316,14 @@ describe('the sweep ends a conversion left `created` (T-1966)', () => {
     const swept = await at(
       'fail',
       async () => {
-        throw new Error('database gone for one row');
+        throw new DomainError('PROVIDER_UNAVAILABLE', 'database gone for one row');
       },
-      () => sweep(),
+      () => ran(sweep()),
     );
     const logged = warn.mock.calls.map((c) => JSON.parse(String(c[0])) as object);
     warn.mockRestore();
-    expect(logged).toEqual([{ level: 'warn', event: 'fx_sweep_row_failed', transferId: broken, error: 'Error' }]);
-    expect(swept.map((t) => t.id)).not.toContain(broken);
+    expect(logged).toEqual([{ level: 'warn', event: 'fx_sweep_row_failed', transferId: broken, error: 'DomainError', code: 'PROVIDER_UNAVAILABLE' }]);
+    expect(swept).toMatchObject({ name: 'SweepRowsFailed', message: '1 conversion(s) could not be swept' });
     expect([await stateOf('sw-broken'), await stateOf('sw-after'), await stateOf('sw-broken-created'), await stateOf('sw-broken-hedged')]).toEqual(['submitted', 'failed', 'failed', 'settled']);
     expect(await journals(unreserveKey('sw-broken-strand'))).toBe(1);
   });

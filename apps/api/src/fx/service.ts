@@ -168,6 +168,14 @@ class CloseRefused extends Error {
 /** A transfer is no longer in the state a guarded step needs (T-1965). */
 class MovedOn extends Error {}
 
+/** Every step of a sweep ran, and some of its rows failed (T-1966): the run rejects, so that its job is a failed one. */
+class SweepRowsFailed extends Error {
+  constructor(rows: number) {
+    super(`${rows} conversion(s) could not be swept`);
+    this.name = 'SweepRowsFailed';
+  }
+}
+
 /** Another request already brought the transfer to a terminal state while this one was inside the hedge leg (T-1233). */
 class Resolved extends Error {
   readonly transfer: Transfer;
@@ -477,7 +485,8 @@ export class FxService {
    * (a crash before the transfer settled), which the sweep finishes as before. The void step makes no vendor call; T-1235's replay step below calls the vendor at most `hedgedPerRun` times a run (per instance). A close is refused when an attempt was recorded
    * after the select. A conversion whose settle journal already posted is settled instead. Idempotent: a failed conversion is not submitted any more.
    * T-1966: it also fails a conversion still `created` as long after it was made (at most `limit` a run): the vendor was never asked and
-   * nothing is reserved. One that moved on meanwhile, or whose failing fails, is skipped and the run goes on.
+   * nothing is reserved. One that moved on meanwhile is skipped. A row of these two steps that fails is logged and the run goes on to its end,
+   * then rejects, so that the job counts as failed.
    */
   async voidStale(now: Date, olderThanMs = STALE_CONVERSION_MS, limit = 100, hedgedPerRun = HEDGED_REPLAYS_PER_RUN): Promise<Transfer[]> {
     const cutoff = new Date(now.getTime() - olderThanMs);
@@ -486,6 +495,11 @@ export class FxService {
       [cutoff, limit],
     );
     const out: Transfer[] = [];
+    let failedRows = 0;
+    const rowFailed = (transferId: string, e: unknown): void => {
+      failedRows += 1;
+      warnSweepRow(transferId, e);
+    };
     for (const row of r.rows) {
       try {
         const t = await this.d.transfers.get(row.id);
@@ -493,7 +507,7 @@ export class FxService {
         const closed = await this.close(t, 'QUOTE_EXPIRED', 'stale conversion: its quote expired', now, 0);
         if (closed) out.push(closed);
       } catch (e) {
-        warnSweepRow(row.id, e);
+        rowFailed(row.id, e);
       }
     }
     const unsubmitted = await this.d.db.query<{ id: string }>(
@@ -505,7 +519,7 @@ export class FxService {
         out.push(await this.failCreated(row.id, 'stale conversion: never submitted', now));
       } catch (e) {
         // One that moved on is left to whoever moved it; anything else is logged, and the next run looks again.
-        if (!(e instanceof MovedOn)) warnSweepRow(row.id, e);
+        if (!(e instanceof MovedOn)) rowFailed(row.id, e);
       }
     }
     // Hedged replay (T-1235): a bounded page after the cursor, so every hedged row is replayed within ceil(n / hedgedPerRun) runs whatever
@@ -545,6 +559,7 @@ export class FxService {
         // Refused or failed: the next run looks again.
       }
     }
+    if (failedRows > 0) throw new SweepRowsFailed(failedRows);
     return out;
   }
 
@@ -929,8 +944,8 @@ const isKeyClosed = async (db: SqlClient, partyId: string, key: string): Promise
 
 const startNewConversion = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was closed; start a new conversion', { reason: 'start_new_conversion' });
 
-/** One row of the sweep failed and the run goes on (T-1966): the error's name only, never its message. */
-const warnSweepRow = (transferId: string, e: unknown): void => console.warn(JSON.stringify({ level: 'warn', event: 'fx_sweep_row_failed', transferId, error: e instanceof Error ? e.name : 'unknown' }));
+/** One row of the sweep failed and the run goes on (T-1966): the error's name and code only, never its message. */
+const warnSweepRow = (transferId: string, e: unknown): void => console.warn(JSON.stringify({ level: 'warn', event: 'fx_sweep_row_failed', transferId, error: e instanceof Error ? e.name : 'unknown', ...(e instanceof DomainError ? { code: e.code } : {}) }));
 
 /** The key already names a conversion of another quote, or another operation (T-1234). */
 function otherQuote(quoteId: string): DomainError {
