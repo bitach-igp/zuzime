@@ -20,6 +20,7 @@ export type AgentConsent = Schemas['AgentConsent'];
 export type Capabilities = Schemas['Capabilities'];
 export type Card = Schemas['Card'];
 export type CardControlsPatch = Schemas['CardControlsPatch'];
+export type FunderCard = Schemas['FunderCard'];
 export type ShipTo = Schemas['ShipTo'];
 export type ProvisioningPayload = Schemas['ProvisioningPayload'];
 export type KycStatus = Schemas['KycStatus'];
@@ -227,6 +228,11 @@ export interface CardsApi {
   activate(id: string, last4: string, idempotencyKey: string): Promise<Card>;
   detailsToken(id: string): Promise<{ token: string; expiresAt: string }>;
   startProvisioning(id: string, wallet: 'apple' | 'google', deviceId: string, clientData: Record<string, string>, idempotencyKey: string): Promise<ProvisioningPayload>;
+}
+
+/** P09 (T-1973): the funder's own read of a paid-for member's card; `getCard` is the owner's alone. */
+export interface FunderCardsApi {
+  funderControls(id: string): Promise<FunderCard>;
 }
 
 /** M12–M19 pay screens (T-0508): purses, sends, requests and splits over the P2P contract (T-0505..T-0507). */
@@ -706,7 +712,7 @@ export interface Api {
   club: ClubApi;
   help: HelpApi;
   kyc: KycApi;
-  cards: CardsApi;
+  cards: CardsApi & FunderCardsApi;
   pay: PayApi;
   preferences: PreferencesApi;
   notificationPreferences: NotificationPreferencesApi;
@@ -828,6 +834,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     cards: {
       listCards: () => client.get('/cards'),
       getCard: (id) => client.get('/cards/{id}', { path: { id } }),
+      funderControls: (id) => client.get('/cards/{id}/controls', { path: { id } }),
       setStatus: (id, status, idempotencyKey, reason) => client.post('/cards/{id}/status', { path: { id }, body: { status, ...(reason ? { reason } : {}) }, idempotencyKey, ...(status === 'frozen' ? {} : { stepUp: true as const }) }),
       updateControls: (id, patch, idempotencyKey) => client.patch('/cards/{id}/controls', { path: { id }, body: patch, idempotencyKey }),
       orderPhysical: (shipTo, idempotencyKey) => client.post('/cards/physical', { body: { shipTo }, idempotencyKey }),

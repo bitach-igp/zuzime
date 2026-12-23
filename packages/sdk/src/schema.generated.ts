@@ -2015,7 +2015,11 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * The funder's read of a paid-for member's card, for the controls screen
+         * @description REQ-CRD-005 (T-1973). The funder of the owner's membership only, while it is active, past_due or paused. Anyone else, the owner (who reads getCard) and a former funder included, answers 404 NOT_FOUND alike. No card type, limits, agent setting, wallet token, shipping, spend or balance.
+         */
+        readonly get: operations["getFunderCardControls"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -2023,7 +2027,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Change card controls; funder-set controls are locked for members
-         * @description REQ-CRD-004/005. Idempotent.
+         * @description REQ-CRD-004/005. Idempotent. The answer to the funder carries an empty `tokens`.
          */
         readonly patch: operations["updateCardControls"];
         readonly trace?: never;
@@ -2079,7 +2083,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Freeze, unfreeze or close (lost or stolen) a card
-         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder may freeze and unfreeze the member's card. Idempotent.
+         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder may freeze and unfreeze the member's card; the answer to the funder carries an empty `tokens` and no `shipping`. Idempotent.
          */
         readonly post: operations["setCardStatus"];
         readonly delete?: never;
@@ -6109,6 +6113,20 @@ export interface components {
             readonly receipt?: components["schemas"]["Receipt"];
             /** @enum {string} */
             readonly status: "due" | "paid" | "waived";
+        };
+        readonly FunderCard: {
+            readonly controls: {
+                readonly allowedCountries?: readonly string[];
+                readonly atm: boolean;
+                readonly blockedMccs: readonly string[];
+                readonly online: boolean;
+            };
+            /** Format: uuid */
+            readonly id: string;
+            readonly last4: string;
+            readonly lockedByFunder: readonly string[];
+            /** @enum {string} */
+            readonly status: "inactive" | "active" | "frozen" | "closed";
         };
         readonly FunderInvite: {
             /** @description Masked: "•••• 0101" or "d•••@example.com" */
@@ -11528,6 +11546,29 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Card"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getFunderCardControls: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The card's status and the controls the funder screen sets */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FunderCard"];
                 };
             };
             readonly default: components["responses"]["Problem"];
