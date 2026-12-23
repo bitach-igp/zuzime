@@ -9,6 +9,10 @@
 // key (a refund made whose answer was lost), with no POST (T-1411, T-1416). That lookup, not Stripe's 24-hour Idempotency-Key
 // replay, is what makes a same-key retry safe at any age. Not found on a load that reads `failed` (cancelled, or an ACH debit
 // returned) is VALIDATION_FAILED with no POST; otherwise the POST. Stripe has no filter on metadata, so ours.
+// A caller that is refused ends the refund for good, so `refund` refuses only on a definite answer (T-2011): the load read says Stripe has no such
+// PaymentIntent or a failed one, or the POST itself is refused by an `invalid_request_error` or a `card_error`. Everything else, on any of the three
+// requests, is PROVIDER_UNAVAILABLE: a key in use or used with other parameters (a refund may exist under it), a 404 that names no missing object,
+// a listing that did not answer, an error with no error of Stripe in it. The same key is asked again and finds what was made.
 // `createLoad` does the same before its POST (T-1417): it lists the customer's PaymentIntents and returns the first made whose
 // metadata.loadKey is the key, so a retry after Stripe's 24-hour window does not charge the payer twice.
 //   - A found PaymentIntent is mapped as getLoad maps it, with no decline exception: a card one back in requires_payment_method
@@ -40,6 +44,15 @@ export interface StripeFundingOptions {
 
 const ACH_HOLD_BUSINESS_DAYS = 3;
 const SUPPORTED_CURRENCIES: ReadonlySet<string> = new Set(['usd', 'ils']);
+/**
+ * Statuses that say nothing of the object or the request, for any method (T-2011): 401 and 403 are about our key, and 409 is a request with the same
+ * Idempotency-Key that is still being answered. None says whether what was asked was made, so none is a refusal.
+ */
+const NO_ANSWER: ReadonlySet<number> = new Set([401, 403, 409]);
+/** Stripe says it has no such object. A 404 without this code is about the address, not the object. */
+const noSuchObject = (e: StripeApiError): boolean => e.code === 'resource_missing';
+/** Stripe read the refund request and will not make the refund. */
+const refusesRefund = (e: StripeApiError): boolean => (e.type === 'invalid_request_error' || e.type === 'card_error') && (e.status !== 404 || noSuchObject(e));
 const METHODS: ReadonlySet<string> = new Set(['card', 'apple_pay', 'google_pay', 'ach', 'rtp']);
 
 export class StripeFundingAdapter implements FundingPort, FundingStatementPort {
@@ -125,20 +138,25 @@ export class StripeFundingAdapter implements FundingPort, FundingStatementPort {
     return load;
   }
 
-  async getLoad(loadId: string): Promise<Load> {
-    const pi = await this.call(() => this.client.get(`/v1/payment_intents/${encodeURIComponent(loadId)}`), { missing: () => new FundingError('UNKNOWN_LOAD', loadId) });
+  getLoad(loadId: string): Promise<Load> {
+    return this.readLoad(loadId);
+  }
+
+  private async readLoad(loadId: string, definite?: (e: StripeApiError) => boolean): Promise<Load> {
+    const pi = await this.call(() => this.client.get(`/v1/payment_intents/${encodeURIComponent(loadId)}`), { missing: () => new FundingError('UNKNOWN_LOAD', loadId), ...(definite ? { definite } : {}) });
     return mapPaymentIntent(pi, this.known.get(loadId));
   }
 
   async refund(input: { loadId: string; amount: Money }, idempotencyKey: string): Promise<Refund> {
     if (input.amount.minor <= 0n) throw new FundingError('VALIDATION_FAILED', 'Refund amount must be positive');
     return this.refundIdem.run(idempotencyKey, async () => {
-      const load = await this.getLoad(input.loadId);
+      const load = await this.readLoad(input.loadId, noSuchObject);
       const made = await this.refundMadeUnder(input.loadId, idempotencyKey);
       if (made) return made;
       if (load.status === 'failed') throw new FundingError('VALIDATION_FAILED', 'A failed or returned load is never refunded');
       const r = await this.call(() => this.client.post('/v1/refunds', { payment_intent: input.loadId, amount: input.amount.minor, metadata: { refundKey: idempotencyKey } }, idempotencyKey), {
         missing: () => new FundingError('UNKNOWN_LOAD', input.loadId),
+        definite: refusesRefund,
       });
       return mapRefund(r, input.loadId);
     });
@@ -149,7 +167,7 @@ export class StripeFundingAdapter implements FundingPort, FundingStatementPort {
     const found: Record<string, unknown>[] = [];
     let after: string | undefined;
     for (;;) {
-      const page = await this.call(() => this.client.get('/v1/refunds', { payment_intent: loadId, limit: 100n, ...(after ? { starting_after: after } : {}) }));
+      const page = await this.call(() => this.client.get('/v1/refunds', { payment_intent: loadId, limit: 100n, ...(after ? { starting_after: after } : {}) }), { definite: () => false });
       if (!Array.isArray(page['data']) || typeof page['has_more'] !== 'boolean') throw unexpected('refund list shape');
       let last: string | undefined;
       for (const row of page['data'] as unknown[]) {
@@ -245,15 +263,15 @@ export class StripeFundingAdapter implements FundingPort, FundingStatementPort {
     return { entries, ...(page['has_more'] === true && last ? { nextCursor: last } : {}) };
   }
 
-  /** Runs one vendor call and maps vendor failures to FundingError. Never retries. */
-  private async call(fn: () => Promise<Record<string, unknown>>, map: { missing?: () => FundingError } = {}): Promise<Record<string, unknown>> {
+  /** Runs one vendor call and maps vendor failures to FundingError. Never retries. With `definite`, an error it does not hold for is PROVIDER_UNAVAILABLE. */
+  private async call(fn: () => Promise<Record<string, unknown>>, map: { missing?: () => FundingError; definite?: (e: StripeApiError) => boolean } = {}): Promise<Record<string, unknown>> {
     try {
       return await fn();
     } catch (e) {
       if (e instanceof FundingError) throw e;
       if (e instanceof StripeTransportError) throw new FundingError('PROVIDER_UNAVAILABLE', e.message);
       if (e instanceof StripeApiError) {
-        if (e.isOutage) throw new FundingError('PROVIDER_UNAVAILABLE', `Stripe ${e.status} ${e.type}`);
+        if (e.isOutage || NO_ANSWER.has(e.status) || (map.definite && !map.definite(e))) throw new FundingError('PROVIDER_UNAVAILABLE', `Stripe ${e.status} ${e.type}`);
         if (e.isMissing && map.missing) throw map.missing();
         if (e.type === 'card_error') throw new FundingError('DECLINED', e.declineCode ?? e.code ?? 'declined');
         throw new FundingError('VALIDATION_FAILED', `Stripe refused the request (${e.code ?? e.type})`);
