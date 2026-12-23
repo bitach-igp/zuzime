@@ -13,11 +13,12 @@ import { createCloseModel } from './close.model.ts';
 import { CloseView } from './close.tsx';
 
 // The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
-const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[] }));
+const phone = vi.hoisted(() => ({ os: 'web', fontScale: 1, listeners: [] as (() => boolean | null | undefined)[] }));
 vi.mock('react-native', async (orig) => {
   const real = await orig<typeof ReactNative>();
   return {
     ...real,
+    useWindowDimensions: () => ({ width: 320, height: 640, scale: 2, fontScale: phone.fontScale }),
     Platform: {
       ...real.Platform,
       get OS() {
@@ -41,6 +42,7 @@ const pressPhoneBack = async () => {
 afterEach(() => {
   cleanup();
   phone.os = 'web';
+  phone.fontScale = 1;
   phone.listeners.length = 0;
 });
 
@@ -113,5 +115,23 @@ describe('closing the account (T-1958)', () => {
     expect(await pressPhoneBack()).toBe(false);
     it.router.back();
     expect(it.router.history).toEqual([HOME]);
+  });
+});
+
+describe('Close account in the app\u2019s look (T-1954)', () => {
+  it('with large text a long amount gets smaller, so no number is broken, and what each line says is unchanged', async () => {
+    const big = { minor: '9999999999', currency: 'ILS' as const };
+    const rich = closure({ balances: [{ currency: 'ILS', available: big, holds: { minor: '0', currency: 'ILS' } }] });
+    const lines = ['close-balance-ILS', 'close-plan-ILS'];
+    const size = (id: string) => parseFloat(getComputedStyle(screen.getByTestId(id)).fontSize);
+    await open(rich);
+    const usual = lines.map((id) => [size(id), screen.getByTestId(id).textContent]);
+    cleanup();
+    phone.fontScale = 2;
+    await open(rich);
+    for (const [i, id] of lines.entries()) {
+      expect(size(id), id).toBeLessThan(usual[i]![0] as number);
+      expect(screen.getByTestId(id).textContent, id).toBe(usual[i]![1]);
+    }
   });
 });

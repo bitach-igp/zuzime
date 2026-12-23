@@ -68,3 +68,28 @@ describe('T-1006 rate limits (TST-AGT-009)', () => {
     expect(m.store.get().grants).toHaveLength(2);
   });
 });
+
+describe('T-1954: a reload while a revoke has no answer', () => {
+  it('keeps that grant marked as being revoked, so the screen still waits for it', async () => {
+    let answer: (() => void) | undefined;
+    const fake = fakeGrants();
+    const m = createGrantsModel({ grants: { ...fake.api, revokeAgentGrant: () => new Promise<void>((r) => void (answer = r)) } });
+    await m.load();
+    const done = m.revoke('g1');
+    await m.load();
+    expect(m.store.get().grants.map((g) => [g.id, g.revoking])).toEqual([['g1', true], ['g2', false]]);
+    answer!();
+    await done;
+    expect(m.store.get().grants.map((g) => g.id)).toEqual(['g2']);
+    await m.load();
+    expect(m.store.get().grants.every((g) => !g.revoking)).toBe(true);
+  });
+
+  it('a revoke that failed is not marked after the next reload', async () => {
+    const m = createGrantsModel({ grants: fakeGrants({ revokeFails: 'other' }).api });
+    await m.load();
+    await m.revoke('g1');
+    await m.load();
+    expect(m.store.get().grants.map((g) => g.revoking)).toEqual([false, false]);
+  });
+});

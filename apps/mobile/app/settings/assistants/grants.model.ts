@@ -48,13 +48,15 @@ export interface GrantsModel {
 export function createGrantsModel(deps: { grants: GrantsApi }): GrantsModel {
   const store = createStore<GrantsState>({ status: 'idle', grants: [] });
   const limited = (e: unknown) => errorIs(e, { code: 'RATE_LIMITED' }) || errorIs(e, { status: 429 });
+  /** Revokes with no answer yet: a reload keeps them marked (T-1954). */
+  const out = new Set<string>();
   return {
     store,
     async load() {
       store.patch({ status: 'loading', error: undefined });
       try {
         const page = await deps.grants.listAgentGrants();
-        store.patch({ status: 'ready', grants: page.items.map(row) });
+        store.patch({ status: 'ready', grants: page.items.map((g) => ({ ...row(g), revoking: out.has(g.id) })) });
       } catch (e) {
         store.patch({ status: 'error', error: limited(e) ? 'grants.rateLimited' : 'common.error.generic' });
       }
@@ -62,11 +64,14 @@ export function createGrantsModel(deps: { grants: GrantsApi }): GrantsModel {
     async revoke(id) {
       const g = store.get().grants.find((x) => x.id === id);
       if (!g || g.revoking) return;
+      out.add(id);
       store.set((s) => ({ ...s, notice: undefined, error: undefined, grants: s.grants.map((x) => (x.id === id ? { ...x, revoking: true } : x)) }));
       try {
         await deps.grants.revokeAgentGrant(id);
+        out.delete(id);
         store.set((s) => ({ ...s, notice: 'grants.revoked', grants: s.grants.filter((x) => x.id !== id) }));
       } catch (e) {
+        out.delete(id);
         store.set((s) => ({ ...s, error: limited(e) ? 'grants.rateLimited' : 'grants.revokeFailed', grants: s.grants.map((x) => (x.id === id ? { ...x, revoking: false } : x)) }));
       }
     },

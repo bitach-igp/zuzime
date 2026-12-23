@@ -460,6 +460,8 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         // And the funder surface: its rows show only while the flag reads on; an unknown or failed read hides them.
         const features = deps.capabilities ? await deps.capabilities().then((c) => c.features, () => undefined) : undefined;
         const funderAvailable = features?.['billing.stripe'] === true;
+        // A newer load has the screen now: these answers neither replace its own nor move the member (T-1954).
+        if (asked !== loads) return;
         const rows = purseRows(accounts.items);
         const chosen = store.get().selectedAccountId;
         const selected = rows.some((r) => r.accountId === chosen) ? chosen : rows[0]?.accountId;

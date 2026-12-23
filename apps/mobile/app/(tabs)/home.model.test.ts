@@ -1234,3 +1234,31 @@ describe('the steps after Home do not wait for the activity (T-1947)', () => {
     expect(m.store.get().mode).toBe('ready');
   });
 });
+
+describe('an older load that answers last (T-1954)', () => {
+  it('leaves the newer accounts in place and sends the member nowhere', async () => {
+    const f = fakes();
+    let release: (() => void) | undefined;
+    let reads = 0;
+    const wallet: WalletApi = {
+      ...f.wallet,
+      listAccounts: async () => {
+        reads += 1;
+        if (reads > 1) return { items: [acc('a-ils', 'ILS', '999')] };
+        await new Promise<void>((r) => void (release = r));
+        return { items: [acc('a-ils', 'ILS', '1')] };
+      },
+    };
+    const router = memoryRouter('/');
+    let asked = 0;
+    const m = createHomeModel({ ...f, wallet, router, now: () => NOW, intent: { shouldShow: () => (asked += 1) === 2 } });
+    const older = m.load();
+    await m.load();
+    release!();
+    await older;
+    expect(m.store.get().accounts.map((a) => a.settled.minor)).toEqual(['999']);
+    // The offer is the newer load's to make: the older one does not ask again or move the member.
+    expect(asked).toBe(1);
+    expect(router.current()).toBe('/');
+  });
+});
