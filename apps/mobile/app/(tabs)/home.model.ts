@@ -9,7 +9,7 @@
 // member's tier still lacks: a T1 member is told about the card, never that payments are locked. T-0532: a
 // "Your name" row reads the name others see, or "Not set", and opens the screen that sets it.
 import { format, fromWire, money, type Currency, type Money } from '@zuz/domain';
-import { errorIs, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type ServiceStatus, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
+import { errorIs, surfaceOn, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type ServiceStatus, type SignInMethodsApi, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
 import { PROFILE_HREF, PROFILE_SETTINGS_HREF } from '../(auth)/profile.model.ts';
 import { safeReturnTo } from '../../src/consent.ts';
 
@@ -19,6 +19,8 @@ export const REFERRAL_SETTINGS_HREF = '/settings/referral';
 export const QUALIFICATION_SETTINGS_HREF = '/settings/qualification';
 /** Where 'Notifications' lives (T-1844). */
 export const NOTIFICATIONS_SETTINGS_HREF = '/settings/notifications';
+/** Where 'Sign-in methods' lives (T-1920). */
+export const SIGN_IN_METHODS_SETTINGS_HREF = '/settings/sign-in-methods';
 import type { IntentGate } from '../intent.model.ts';
 import { FUNDER_LINK_FLAG, FUNDING_LINKS_HREF } from '../settings/funding-links.model.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
@@ -84,6 +86,8 @@ export interface HomeState {
   funderAvailable: boolean;
   /** T-1758: the 'Funding links' row shows only while `wallet.funderLink` reads on, with or without the Israel profile; off, unknown or any failure hides it. */
   fundingLinksAvailable: boolean;
+  /** The 'Sign-in methods' row (T-1920) shows only while its read answers: while the feature is on, or for a member who still has a link. */
+  signInMethodsAvailable: boolean;
 }
 
 export interface HomeDeps {
@@ -96,6 +100,8 @@ export interface HomeDeps {
   recipientProfile?: Pick<RecipientProfileApi, 'get'>;
   /** The probe for the qualification row (T-1756): a read only. */
   qualification?: Pick<QualificationApi, 'mine'>;
+  /** The probe for the sign-in methods row (T-1920): a read only. */
+  signInMethods?: Pick<SignInMethodsApi, 'list'>;
   /** The probe for the referral row: `mine` makes nothing. */
   referral?: Pick<ReferralApi, 'mine'>;
   /** T-1358: the per-diem rows; `list` is the only read (no report or card on Home). */
@@ -311,6 +317,7 @@ export interface HomeModel {
   goAppearance(): void;
   /** T-1844: language of messages, quiet hours and what to receive; never gated. */
   goNotifications(): void;
+  goSignInMethods(): void;
   /** "Your name": the name others see when they pay the member. */
   goName(): void;
   /** T-1260: Close account, the last row of the settings card; never gated. */
@@ -322,7 +329,8 @@ export interface HomeModel {
 
 export function createHomeModel(deps: HomeDeps): HomeModel {
   const locale = deps.locale ?? 'en';
-  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false, fundingLinksAvailable: false });
+  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, referralAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false, fundingLinksAvailable: false, signInMethodsAvailable: false });
+  let loads = 0;
   const page = async (accountId: string, cursor?: string): Promise<void> => {
     try {
       const p = await deps.wallet.listTransactions(accountId, cursor);
@@ -335,7 +343,11 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
   return {
     store,
     async load() {
-      store.patch({ mode: 'loading', error: undefined });
+      store.patch({ mode: 'loading', error: undefined, signInMethodsAvailable: false });
+      // T-1920: beside the other reads, so Home never waits for this row; an answer for an earlier load is dropped.
+      const load = (loads += 1);
+      const methods = deps.signInMethods;
+      if (methods) void surfaceOn(() => methods.list()).then((on) => (load === loads ? store.patch({ signInMethodsAvailable: on }) : undefined));
       try {
         let kycOff = false;
         const [accounts, kyc, cards] = await Promise.all([
@@ -468,6 +480,9 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
     },
     goNotifications() {
       deps.router.push(NOTIFICATIONS_SETTINGS_HREF);
+    },
+    goSignInMethods() {
+      deps.router.push(SIGN_IN_METHODS_SETTINGS_HREF);
     },
     goName() {
       deps.router.push(deps.nameHref ?? '/settings/name');

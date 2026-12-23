@@ -21,6 +21,7 @@ import { appLocale } from '../src/device-language.ts';
 import { LocaleProvider, t, useLocale, type Locale } from '../src/i18n.ts';
 import { OpenerProvider, type Opener } from '../src/linking.ts';
 import { forgetUnsettledOrder } from './card/card.model.ts';
+import { forgetEsimPurchase } from './club/esim.model.ts';
 import { forgetUnanswered } from './payout/payout.model.ts';
 import { forgetNotificationSaves } from './settings/notifications.model.ts';
 import { CONSENT_HREF, ConsentGateProvider, createConsentGate, legalBuild, type ConsentGate } from '../src/consent.ts';
@@ -37,6 +38,7 @@ import { createPerDiemSends, PerDiemSendsProvider, type PerDiemSends, type WebLo
 import { secureInstallIdStore, secureSession } from '../src/secure-session.ts';
 import { createSeenStore, SeenStoreProvider } from '../src/seen-store.ts';
 import { spentFlows } from '../src/spent-flows.ts';
+import { unansweredAsks } from '../src/unanswered-asks.ts';
 import type { IntentSeenStore } from './intent.model.ts';
 import { withPush, type PushRegistrar } from '../src/push.ts';
 import { createSessionRefresher, sdkRefresh } from '../src/session-refresh.ts';
@@ -157,6 +159,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       entry?.dismiss();
       // Only on leaving a signed-in session (T-1769): a launch that is still restoring keeps the pending payment.
       pendingLoad.clear();
+      unansweredAsks.clear();
       forgetNotificationSaves();
       deps.perDiemSends.dropIntents();
     }
@@ -183,6 +186,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       resetSharedAppearance(shared);
       forgetUnanswered();
       forgetUnsettledOrder();
+      forgetEsimPurchase();
       setReleased(false);
       return;
     }
