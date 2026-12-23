@@ -62,7 +62,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
       {installable.length ? (
         <Card>
           {installable.map((h, i) => (
-            <ListRow key={h.order.id} title={t('esim.late.install', locale)} {...(h.order.plan ? { subtitle: heldName(h, h.order.plan) } : {})} onPress={() => model.openOrder(h.order.id)} last={i === installable.length - 1} testID={`esim-held-${h.order.id}`} />
+            <ListRow key={h.order.id} title={t('esim.late.install', locale)} {...(h.order.plan ? { subtitle: heldName(h, h.order.plan) } : {})} icon={{ name: 'qr-code', tint: 'green' }} onPress={() => model.openOrder(h.order.id)} last={i === installable.length - 1} testID={`esim-held-${h.order.id}`} />
           ))}
         </Card>
       ) : null}
@@ -115,6 +115,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
             <ListRow
               key={p.sku}
               title={p.title}
+              icon={{ name: 'smartphone', tint: 'blue' }}
               subtitle={[p.dataGb ? t('esim.row.data', locale, { gb: p.dataGb }) : undefined, p.days ? t('esim.row.days', locale, { days: p.days }) : undefined, p.covered ? t('esim.credit.badge', locale) : undefined].filter(Boolean).join(' · ')}
               trailing={p.covered && (s.credit?.remaining ?? 0) > 0 ? t('checkout.buyFree', locale) : format(p.price, intlLocale(locale))}
               onPress={() => model.select(p.sku)}
