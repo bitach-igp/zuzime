@@ -54,12 +54,15 @@ afterEach(() => {
 /** What a camera would see: the square and its dark runs, a point to a pixel. */
 function drawn() {
   const square = screen.getByTestId('qr-image');
-  const points = (el: Element, name: string) => Number.parseFloat(getComputedStyle(el).getPropertyValue(name));
-  const side = points(square, 'width');
-  expect(points(square, 'height')).toBe(side);
+  // One look at each view's styles: a long code has a thousand of them.
+  const points = (style: CSSStyleDeclaration, name: string) => Number.parseFloat(style.getPropertyValue(name));
+  const outer = getComputedStyle(square);
+  const side = points(outer, 'width');
+  expect(points(outer, 'height')).toBe(side);
   const dark = new Uint8Array(side * side);
   const runs = Array.from(square.children).map((el) => {
-    const run = { x: points(el, 'left'), y: points(el, 'top'), w: points(el, 'width'), h: points(el, 'height'), colour: getComputedStyle(el).backgroundColor };
+    const style = getComputedStyle(el);
+    const run = { x: points(style, 'left'), y: points(style, 'top'), w: points(style, 'width'), h: points(style, 'height'), colour: style.backgroundColor };
     for (let y = run.y; y < run.y + run.h; y++) dark.fill(1, y * side + run.x, y * side + run.x + run.w);
     return run;
   });
@@ -68,14 +71,12 @@ function drawn() {
 }
 
 /** The symbol without its quiet zone, a string to a row. */
-function matrix(): string[] {
-  const { side, module, dark } = drawn();
+function matrix({ side, module, dark } = drawn()): string[] {
   const size = side / module - 8;
   return Array.from({ length: size }, (_, y) => Array.from({ length: size }, (_, x) => (dark[(y + 4) * module * side + (x + 4) * module] ? '1' : '0')).join(''));
 }
 
-async function read(): Promise<string | undefined> {
-  const { side, dark } = drawn();
+async function read({ side, dark }: Pick<ReturnType<typeof drawn>, 'side' | 'dark'> = drawn()): Promise<string | undefined> {
   const data = new Uint8ClampedArray(side * side * 4).fill(255);
   dark.forEach((d, i) => d && data.fill(0, i * 4, i * 4 + 3));
   return (await zxing.readBarcodes({ data, width: side, height: side }, { formats: ['QRCode'] }))[0]?.text;
@@ -129,10 +130,12 @@ describe('the drawn code is the code of the text (TST-ESIM-001)', () => {
   it.each([
     ['the longest activation code (255 characters are allowed)', LONG],
     ['a much longer one', VERY_LONG],
-  ])('%s: the same modules as the reference, and it reads back', async (_name, payload) => {
+    // Thousands of views, each looked at: more than the usual five seconds on a busy machine.
+  ])('%s: the same modules as the reference, and it reads back', { timeout: 30_000 }, async (_name, payload) => {
     box(payload);
-    expect(matrix()).toEqual(await reference(payload));
-    expect(await read()).toBe(payload);
+    const code = drawn();
+    expect(matrix(code)).toEqual(await reference(payload));
+    expect(await read(code)).toBe(payload);
   });
 
   it.each([
@@ -149,8 +152,9 @@ describe('the drawn code is the code of the text (TST-ESIM-001)', () => {
     ['he', 'dark'],
   ] as const)('the eSIM install screen draws the activation code (%s, %s)', async (locale, mode) => {
     await install(LONG, locale, mode);
-    expect(matrix()).toEqual(await reference(LONG));
-    expect(await read()).toBe(LONG);
+    const code = drawn();
+    expect(matrix(code)).toEqual(await reference(LONG));
+    expect(await read(code)).toBe(LONG);
   });
 
   it.each([
@@ -166,8 +170,9 @@ describe('the drawn code is the code of the text (TST-ESIM-001)', () => {
       </ThemeOverrideProvider>,
     );
     // ZXing would pick another mask for this text, so it is asked for the one a pay code of this member gets here.
-    expect(matrix()).toEqual(await reference(model.qrPayload(), 2));
-    expect(await read()).toBe(model.qrPayload());
+    const code = drawn();
+    expect(matrix(code)).toEqual(await reference(model.qrPayload(), 2));
+    expect(await read(code)).toBe(model.qrPayload());
     fireEvent.change(screen.getByTestId('qr-amount'), { target: { value: '12.50' } });
     expect(model.qrPayload()).toContain('amount=1250');
     expect(await read()).toBe(model.qrPayload());
