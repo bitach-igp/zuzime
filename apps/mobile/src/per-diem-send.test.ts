@@ -1211,7 +1211,7 @@ describe('TST-PAY-005 I: two tabs on web', () => {
   });
 });
 
-describe('TST-PAY-005 "no money left" is never plain where another payment may have been made (T-2024)', () => {
+describe('TST-PAY-005 "no money left" is never plain where another payment may have been made (T-2031)', () => {
   const UNPAID_STATES = ['failed', 'cancelled', 'returned'] as const;
   const PAID_STATES = ['held', 'pending', 'in_review', 'settled'] as const;
   const retried = async (state: string, locks?: 'phone') => {
@@ -1713,11 +1713,11 @@ const FIXED: readonly (readonly [string, readonly Step[]])[] = [
     ],
   ],
   ...(['failed', 'cancelled', 'returned'] as const).map(
-    (state) => [`"Check and stop" answered with a send that ${state}, settled by the other tab first (T-2024)`, [...endedElsewhere(state), ASK]] as const,
+    (state) => [`"Check and stop" answered with a send that ${state}, settled by the other tab first (T-2031)`, [...endedElsewhere(state), ASK]] as const,
   ),
-  ['"Try again" answered with a send that failed, settled by the other tab first (T-2024)', [...endedElsewhere('failed'), { do: 'retry', tab: 0, how: 'answer', dismiss: false }]],
+  ['"Try again" answered with a send that failed, settled by the other tab first (T-2031)', [...endedElsewhere('failed'), { do: 'retry', tab: 0, how: 'answer', dismiss: false }]],
   [
-    'a purse payment that lands late, during a send the other tab has refused (T-2024)',
+    'a purse payment that lands late, during a send the other tab has refused (T-2031)',
     [
       { do: 'purse', tab: 0, intent: 1, late: true },
       { do: 'send', tab: 1, intent: 1, how: undefined, dismiss: false },
@@ -1745,7 +1745,7 @@ describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign
     await play(steps);
   });
 
-  it('on a phone, one tab and no look-first to lean on (T-2024)', { timeout: 240_000 }, async () => {
+  it('on a phone, one tab and no look-first to lean on (T-2031)', { timeout: 240_000 }, async () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), (steps) => play(steps, 'phone')), { numRuns: 4000 });
   });
 
