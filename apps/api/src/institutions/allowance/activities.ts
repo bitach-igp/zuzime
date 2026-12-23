@@ -59,6 +59,12 @@ export interface AllowanceRailOptions {
 export const lockRun = async (tx: SqlClient, workflowId: string): Promise<void> => {
   await tx.query(`select pg_advisory_xact_lock(hashtextextended('allowance-run:' || $1, 0))`, [workflowId]);
 };
+/**
+ * The schedule's row lock (T-1811), held to the end of `tx`: a run's start and the stop of its schedule both take it before they read or write
+ * `active`, so one of the two sees the other. Taken after `institution-credit` and the run lock. Answers `active`, or `undefined` for no such schedule.
+ */
+export const lockSchedule = async (tx: SqlClient, scheduleId: string): Promise<boolean | undefined> =>
+  (await tx.query<{ active: boolean }>('select active from org.allowance_schedule where id = $1 for no key update', [scheduleId])).rows[0]?.active;
 const railSeq = (runDate: string): number => Math.floor(Date.parse(`${runDate}T00:00:00Z`) / 86_400_000);
 
 export class PostgresAllowanceActivities implements AllowanceActivities {
@@ -168,13 +174,14 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
   /**
    * Starts the run: one transaction under the institution lock, then the run lock (always in that order). It chooses the rail once
    * (a stored `allowance_rail` marker is never re-chosen; the marker is written before the checks and rolls back with them), refuses a non-USD schedule on the per-diem rail, checks the headroom on the
-   * ledger rail only, writes the next `allowance_started:{runDate}` attempt marker and the `running` row, and answers the attempt's seq.
+   * ledger rail only, refuses a schedule stopped since the preview (T-1811), writes the next `allowance_started:{runDate}` attempt marker and the `running` row, and answers the attempt's seq.
    */
   async startRun(p: Preview): Promise<number> {
     const institutionId = await this.institutionOf(p.workflowId);
     if (!institutionId) throw new DomainError('NOT_FOUND', 'The run names no institution');
     return this.credit.withLock(institutionId, async (tx) => {
       await lockRun(tx, p.workflowId);
+      if (!(await lockSchedule(tx, p.scheduleId))) throw new DomainError('VALIDATION_FAILED', 'Schedule is not active');
       const stored = await getMarker(tx, RAIL_KIND, p.scheduleId, railSeq(p.runDate));
       let rail: AllowanceRail = stored === 'per_diem' || stored === 'ledger' ? stored : await this.chooseRail(institutionId, tx);
       if (stored === undefined && !(await putMarker(tx, { kind: RAIL_KIND, subjectId: p.scheduleId, seq: railSeq(p.runDate), value: rail }))) {
@@ -260,7 +267,9 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
        on conflict (workflow_id) do update set status = excluded.status, member_count = excluded.member_count, total_minor = excluded.total_minor,
          failures = coalesce($8, org.allowance_run.failures), started_at = coalesce(org.allowance_run.started_at, excluded.started_at), completed_at = excluded.completed_at
          -- A preview of a date that already ran (or waits for approval) reads; it never turns that run back into a preview.
-         where excluded.status <> 'preview' or org.allowance_run.status = 'preview'`,
+         -- A request that still waits for its second approval never takes \`running\` off a run that started meanwhile (T-1811).
+         where (excluded.status <> 'preview' or org.allowance_run.status = 'preview')
+           and (excluded.status <> 'awaiting_second_approval' or org.allowance_run.status <> 'running')`,
       [p.workflowId, p.scheduleId, p.runDate, status, p.memberCount, p.total.minor.toString(), p.total.currency, extra.failures ?? null, now],
     );
   }
@@ -308,6 +317,10 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
         metadata: { institutionId, workflowId: wf },
       },
       async (tx) => {
+        // A schedule stops only while none of its runs is `running`, so this ends an attempt that another attempt's end closed the run over
+        // (T-1811). The share lock is held to the commit: the stop waits for this payment, or this payment sees the stop.
+        const s = await tx.query<{ active: boolean }>('select s.active from org.allowance_run r join org.allowance_schedule s on s.id = r.schedule_id where r.workflow_id = $1 for share of s', [wf]);
+        if (!s.rows[0]?.active) throw new PaymentRejected('schedule_stopped');
         const h = await this.credit.headroom(institutionId, amount.currency, wf, tx);
         if (amount.minor > h.balance.minor + h.limit.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the institution account (with its credit) for this payment');
       },

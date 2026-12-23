@@ -11,17 +11,22 @@
 // the institution's currency, a cadence, and every active member or a listed few. It takes a passkey step-up
 // (REQ-AUTH-006). Its Idempotency-Key is kept in org.allowance_schedule_request with the body's fingerprint, so
 // a retry answers the schedule it made.
+// POST /institutions/{id}/allowance-schedules/{scheduleId}/stop (T-1811) ends a schedule: it leaves the list and starts no
+// run again, its runs and payments stay as they are, and while one of its runs is `running` it answers 409. The stop
+// and a run's start take the schedule's row lock, so of the two at once exactly one succeeds.
 import { DomainError, isUuidShape, toWire, uuidv7, type Currency } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import { staffNames } from './staff-names.ts';
+import type { AuditService } from '../audit/service.ts';
+import { inTx } from '../admin/institutions.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
-import type { AllowanceRail } from './allowance/activities.ts';
+import { lockSchedule, type AllowanceRail } from './allowance/activities.ts';
 import { preview, run, type AllowanceActivities, type Preview } from './allowance/workflow.ts';
 import { perDiemAccountOf } from '../wallet/member-accounts.ts';
 import { owedByRun, type InstitutionCredit } from './credit.ts';
@@ -61,6 +66,7 @@ export interface AllowanceRunDeps {
   identity: Pick<IdentityRepository, 'findUsers'>;
   /** A run that moves money and a new schedule take a passkey step-up younger than 5 minutes (REQ-AUTH-006); a preview does not. */
   stepUp: StepUpService;
+  audit: Pick<AuditService, 'record'>;
 }
 
 type Cadence = 'weekly' | 'monthly' | 'once';
@@ -141,7 +147,7 @@ interface ScheduleRow {
   last_run: string | Date | null;
 }
 
-/** The institution's active schedules, or the one asked for, with the active members each would pay today. */
+/** The institution's active schedules, or the one asked for (stopped or not), with the active members each would pay today. */
 const readSchedules = async (db: Database, institutionId: string, scheduleId?: string): Promise<ScheduleRow[]> =>
   (
     await db.query<ScheduleRow>(
@@ -149,7 +155,7 @@ const readSchedules = async (db: Database, institutionId: string, scheduleId?: s
               (select count(*)::int from org.member m where m.institution_id = s.institution_id and m.status = 'active' and m.member_party_id is not null
                  and (jsonb_array_length(s.member_filter) = 0 or s.member_filter ? m.member_party_id::text)) as member_count,
               (select max(run_date) from org.allowance_run r where r.schedule_id = s.id and r.status <> 'preview') as last_run
-         from org.allowance_schedule s where s.institution_id = $1 and s.active and ($2::uuid is null or s.id = $2) order by s.created_at, s.id`,
+         from org.allowance_schedule s where s.institution_id = $1 and (s.id = $2::uuid or ($2::uuid is null and s.active)) order by s.created_at, s.id`,
       [institutionId, scheduleId ?? null],
     )
   ).rows;
@@ -172,7 +178,7 @@ async function perDiemRows(d: AllowanceRunDeps, institutionId: string, parties: 
   return out;
 }
 
-export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance' | 'listAllowanceSchedules' | 'createAllowanceSchedule' | 'listAllowanceRuns', Handler> {
+export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance' | 'listAllowanceSchedules' | 'createAllowanceSchedule' | 'stopAllowanceSchedule' | 'listAllowanceRuns', Handler> {
   return {
     listAllowanceSchedules: route(async (req) => {
       const { institutionId } = await ownInstitution(d, req);
@@ -227,6 +233,28 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         throw e;
       }
       return answer(id);
+    }),
+
+    stopAllowanceSchedule: route(async (req) => {
+      const { principal: p, staff } = await institutionStaff(req, d.staffOf, ['finance']);
+      const institutionId = req.params['id'] ?? '';
+      const gone = () => new DomainError('NOT_FOUND', 'Institution not found');
+      if (staff?.institutionId !== institutionId) throw gone();
+      if (!(await d.flags.isOn(INSTITUTIONS_MONEY_FLAG))) throw new DomainError('FEATURE_OFF', 'Institution money is not enabled');
+      // It only ends payments, so it asks for no step-up, no Idempotency-Key and no end of a recovery hold.
+      const id = (req.params['scheduleId'] ?? '').toLowerCase();
+      await d.db.transaction(async (tx) => {
+        await staffStill(d.staffOf, p.partyId, institutionId, ['finance'], gone, tx);
+        const own = isUuidShape(id) && (await tx.query('select 1 from org.allowance_schedule where id = $1 and institution_id = $2', [id, institutionId])).rowCount > 0;
+        if (!own) throw new DomainError('NOT_FOUND', 'Schedule not found');
+        if (!(await lockSchedule(tx, id))) return;
+        // Read after the lock: a run that started first is seen here as `running`.
+        const running = await tx.query(`select 1 from org.allowance_run where schedule_id = $1 and status = 'running' limit 1`, [id]);
+        if (running.rowCount > 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A run of this schedule is in progress', { reason: 'run_in_progress' });
+        await tx.query('update org.allowance_schedule set active = false where id = $1', [id]);
+        await d.audit.record({ actorId: p.partyId, actorRole: 'org_finance', action: 'institution.allowance_schedule.stop', subject: institutionId, reason: 'Allowance schedule stopped', before: { active: true }, after: { active: false }, payload: { institutionId, scheduleId: id } }, req.now, inTx(tx));
+      });
+      return ok({ id, status: 'stopped' as const });
     }),
 
     listAllowanceRuns: route(async (req) => {
