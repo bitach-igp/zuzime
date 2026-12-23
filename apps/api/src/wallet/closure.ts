@@ -211,11 +211,12 @@ export class ClosureService {
       await this.mend(partyId, (await this.refundTransfers(partyId)).filter((t) => t.state === 'settled').map((t) => t.id), now);
       return this.status(partyId, now);
     }
-    const gated = await this.perDiemBlocked(partyId, now);
-    if (gated) return gated;
-    // Refunds already begun come first, each from the step it stopped at. A load whose refund is cancelled now waits for the next Close.
+    // Refunds already begun come first, each from the step it stopped at, before the per-diem gate: that one stands before a new refund and the
+    // closing. A load whose refund is cancelled now waits for the next Close.
     const cancelled = new Set<string>();
     for (const t of (await this.refundTransfers(partyId)).filter(isOpen)) if ((await this.takeUp(t, now)).state === 'cancelled') cancelled.add(loadOf(t));
+    const gated = await this.perDiemBlocked(partyId, now);
+    if (gated) return gated;
     const found = await this.balances(partyId);
     const reason = blockedBy(found);
     if (reason) return this.blocked(partyId, reason, now);

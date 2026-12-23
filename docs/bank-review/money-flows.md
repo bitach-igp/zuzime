@@ -753,7 +753,7 @@ Mistakes are fixed by a new reversing journal, never by editing one.
 - `reverse()` posts the original postings negated, kind `reversal`, once per journal
   (`apps/api/src/ledger/post.ts:89-94`; `db/migrations/ledger/0001_init.sql:24`).
 - The flows above use it for an ACH return (flow 2), a cancelled hold (flow 6), a failed payout
-  (flow 13) and a failed add-on (flow 16).
+  (flow 13), a failed add-on (flow 16) and the amount set aside for a refused closure refund (flow 17).
 - A ledger correction is an approval kind that always needs two people
   (`apps/api/src/approvals/service.ts:8`, `:52`). The nightly proof never fixes anything itself
   (`apps/worker/src/ledger/balance-proof.ts:4`).

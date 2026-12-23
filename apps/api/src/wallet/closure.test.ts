@@ -479,6 +479,33 @@ describe("TST-WAL-005: a refund's amount is set aside first (T-2011)", () => {
   });
 
   describe('two runs of one refund: the step taken first stands', () => {
+    it('two Closes at once, the second told that the provider is unavailable while the first is being answered: one refund, one settle, nothing given back', async () => {
+      const m = await register('+12125556090');
+      const l = await load(m, 3_000n);
+      const real = funding().refund.bind(funding());
+      let reached!: () => void;
+      let release!: () => void;
+      const atProvider = new Promise<void>((r) => (reached = r));
+      const held = new Promise<void>((r) => (release = r));
+      const spy = vi.spyOn(funding(), 'refund').mockImplementation(async (...a) => {
+        if (spy.mock.calls.length > 1) throw new FundingError('PROVIDER_UNAVAILABLE', 'the key is in use');
+        reached();
+        await held;
+        return real(...a);
+      });
+      const first = close2(m);
+      await atProvider;
+      await expect(close2(m)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      expect([await purse(m), (await refundOf(keyOf(m, l))).state, await steps(keyOf(m, l))]).toEqual([[0n, 3_000n], 'submitted', ['hold']]);
+      release();
+      expect(await first).toMatchObject({ state: 'closed', refunds: [{ state: 'settled' }] });
+      expect(spy.mock.calls.map((c) => c[1])).toEqual([keyOf(m, l), keyOf(m, l)]);
+      spy.mockRestore();
+      expect(funding().refundCount(await vendorOf(l))).toBe(1);
+      expect(await booked(keyOf(m, l))).toEqual([HELD(3_000), PAID(3_000)]);
+      expect(await purse(m)).toEqual([0n, 0n]);
+    });
+
     const posted = (step: string) => (...a: unknown[]) => (a[0] as { idempotencyKey: string }).idempotencyKey.endsWith(step);
     /** Another run of the member's closure that stops right after it posted `step`. */
     async function otherRunUpTo(m: Member, method: 'post' | 'postNoOverdraft', step: string): Promise<void> {

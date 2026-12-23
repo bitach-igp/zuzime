@@ -105,9 +105,9 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
     return party;
   }
 
-  /** `payout` cools off, so it takes the money for its reserve. */
-  type Taker = 'card' | 'transfer' | 'payout';
-  const AMOUNT: Record<Taker, bigint> = { card: 40_000n, transfer: 40_000n, payout: 300_000n };
+  /** A payout goes straight to the rail and takes the money for its journal (T-2000); one that cools off takes it for its reserve. */
+  type Taker = 'card' | 'transfer' | 'payout' | 'payout that cools off';
+  const AMOUNT: Record<Taker, bigint> = { card: 40_000n, transfer: 40_000n, payout: 40_000n, 'payout that cools off': 300_000n };
 
   async function closing() {
     const party = await member();
@@ -135,7 +135,13 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
     };
     const take = async (what: Taker): Promise<(db: Database) => Promise<boolean>> => {
       if (what === 'transfer') return (db) => send(db, AMOUNT.transfer).then((v) => v.state === 'settled', refused);
-      if (what === 'payout') return (db) => payout(db, AMOUNT.payout).then((v) => v.state === 'cooling_off', refused);
+      if (what === 'payout' || what === 'payout that cools off')
+        return (db) =>
+          payout(db, AMOUNT[what]).then((v) => {
+            const took = v.state !== 'failed';
+            if (took) expect(v.state).toBe(what === 'payout' ? 'processing' : 'cooling_off');
+            return took;
+          }, refused);
       const cardId = (await owner.query<{ id: string }>('select processor_card_id as id from cards.card where party_id = $1', [party])).rows[0]!.id;
       const signed = (host.registry.resolve<CardIssuingPort>('card-issuing', 'IL') as CardIssuingSimulator).authorize(cardId, { amount: { minor: AMOUNT.card, currency: 'ILS' }, merchant: { name: 'Super-Pharm', mcc: '5912', country: 'IL' }, channel: 'pos' });
       return async (db) => {
@@ -183,7 +189,7 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
   }
   const ON_WALLET = { like: '%pg_advisory_xact_lock%', event: 'advisory' };
 
-  it.each(['card', 'transfer', 'payout'] as const)('the set-aside has the lock of the wallet and a %s waits: the refund is paid, the other is told there is not enough', async (what) => {
+  it.each(['card', 'transfer', 'payout', 'payout that cools off'] as const)('the set-aside has the lock of the wallet and a %s waits: the refund is paid, the other is told there is not enough', async (what) => {
     const m = await closing();
     const l = await m.load(AMOUNT[what]);
     const [view, took] = await overlap(m.close, WALLET_LOCK, await m.take(what), ON_WALLET);
@@ -195,7 +201,7 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
     await m.neverBelowZero();
   });
 
-  it.each([['card', 'blocked', 'HOLDS_OUTSTANDING'], ['transfer', 'closed', undefined], ['payout', 'blocked', 'HOLDS_OUTSTANDING']] as const)('a %s has the lock of the wallet and the set-aside waits: the other takes the money, no refund is asked for, the closure is %s', async (what, state, reason) => {
+  it.each([['card', 'blocked', 'HOLDS_OUTSTANDING'], ['transfer', 'closed', undefined], ['payout', 'closed', undefined], ['payout that cools off', 'blocked', 'HOLDS_OUTSTANDING']] as const)('a %s has the lock of the wallet and the set-aside waits: the other takes the money, no refund is asked for, the closure is %s', async (what, state, reason) => {
     const m = await closing();
     const l = await m.load(AMOUNT[what]);
     const [took, view] = await overlap(await m.take(what), WALLET_LOCK, m.close, ON_WALLET);
