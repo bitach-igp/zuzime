@@ -705,6 +705,7 @@ const en = {
   'billing.error.notFound': "You don't pay for this membership any more.",
   'funder.plans.title': 'Choose a plan',
   'funder.plans.subtitle': "You pay; they use it. Nothing is charged until the person you invite accepts.",
+  'funder.market.label': 'Market',
   'funder.market.IL': 'Israel',
   'funder.market.US': 'United States',
   'funder.plans.none': 'No plans are on offer in this market yet.',
@@ -740,6 +741,7 @@ const en = {
   'funder.invite.cancel': 'Cancel invite',
   'funder.invite.list': 'Invites you sent',
   'funder.invite.none': 'No invites yet.',
+  'funder.invite.listFailed': 'Your invites did not load.',
   'funder.invite.duplicate': 'You already have an open invite for this contact. Send it again or cancel it below.',
   'funder.invite.refused': 'That plan is no longer on offer, or the details were not accepted. Check them and try again.',
   'funder.invite.name.invalid': 'Enter their name, up to 80 characters.',
@@ -983,6 +985,10 @@ const en = {
   'devices.error.unknown': 'No answer came back, so we do not know if the device was signed out. Check the list.',
   'connect.title': 'Connect an assistant',
   'connect.asks': '{name} is asking to connect to your Zuz account.',
+  'connect.ownWords': 'This is how the assistant describes itself.',
+  'connect.host': 'Its details were read from {host}.',
+  'connect.noHost': 'This app cannot tell where this assistant comes from, so it cannot be connected here.',
+  'connect.unshowable': 'This assistant\'s published details cannot be shown, so it cannot be connected. Choose "Not now" to turn down its request.',
   'connect.tier.read': 'See',
   'connect.tier.act': 'Act for you',
   'connect.tier.propose': 'Propose payments for you to approve',
@@ -2181,6 +2187,8 @@ const he: Record<CopyKey, string> = {
   'billing.error.notFound': 'אתם כבר לא משלמים על החברות הזו.',
   'funder.plans.title': 'בחירת מסלול',
   'funder.plans.subtitle': 'אתם משלמים, והם נהנים. לא יגבה דבר עד שהמוזמן יאשר.',
+  // DRAFT, unreviewed (T-1955): joins the open Hebrew copy review.
+  'funder.market.label': 'שוק',
   'funder.market.IL': 'ישראל',
   'funder.market.US': 'ארצות הברית',
   'funder.plans.none': 'עדיין אין מסלולים בשוק הזה.',
@@ -2216,6 +2224,8 @@ const he: Record<CopyKey, string> = {
   'funder.invite.cancel': 'ביטול ההזמנה',
   'funder.invite.list': 'הזמנות ששלחתם',
   'funder.invite.none': 'עדיין אין הזמנות.',
+  // DRAFT, unreviewed (T-1955): joins the open Hebrew copy review.
+  'funder.invite.listFailed': 'ההזמנות ששלחתם לא נטענו.',
   'funder.invite.duplicate': 'כבר יש הזמנה פתוחה לאיש הקשר הזה. אפשר לשלוח אותה שוב או לבטל אותה למטה.',
   'funder.invite.refused': 'המסלול כבר לא מוצע, או שהפרטים לא התקבלו. יש לבדוק ולנסות שוב.',
   'funder.invite.name.invalid': 'יש להזין את השם, עד 80 תווים.',
@@ -2542,6 +2552,14 @@ const he: Record<CopyKey, string> = {
   'devices.error.unknown': 'לא התקבלה תשובה, ולכן לא ידוע אם המכשיר נותק. בדקו ברשימה.',
   'connect.title': 'חיבור עוזר',
   'connect.asks': '{name} מבקש להתחבר לחשבון זוז שלכם.',
+  // DRAFT, unreviewed (T-1971): joins the open Hebrew copy review.
+  'connect.ownWords': 'כך העוזר מתאר את עצמו.',
+  // DRAFT, unreviewed (T-1971): joins the open Hebrew copy review.
+  'connect.host': 'הפרטים שלו נקראו מ־{host}.',
+  // DRAFT, unreviewed (T-1971): joins the open Hebrew copy review.
+  'connect.noHost': 'אי אפשר לדעת מאיפה העוזר הזה, ולכן אי אפשר לחבר אותו כאן.',
+  // DRAFT, unreviewed (T-1971): joins the open Hebrew copy review.
+  'connect.unshowable': 'אי אפשר להציג את הפרטים שהעוזר הזה מפרסם, ולכן אי אפשר לחבר אותו. לדחיית הבקשה בוחרים "לא עכשיו".',
   'connect.tier.read': 'לראות',
   'connect.tier.act': 'לפעול בשבילכם',
   'connect.tier.propose': 'להציע תשלומים לאישורכם',
