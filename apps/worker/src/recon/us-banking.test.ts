@@ -263,6 +263,24 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
       expect((await db.query('select 1 from org.fee_external_payment where provider_payment_ref = $1', [p.paymentRef])).rows).toEqual([]);
     });
 
+    it('a returned payment that is listed as paid again opens one more fee case and no break; a rerun opens none', async () => {
+      const p = await recorded(TEN_DAYS_AGO, 'declined');
+      await run([p]);
+      for (let night = 0; night < 2; night++) {
+        await run([{ ...p, status: 'paid' }]);
+        expect(await opened(p.paymentRef)).toEqual(['us_fee_collection paid_after_return', 'us_fee_collection returned']);
+      }
+    });
+
+    it('a recorded payment that is still listed as paid is not handed over', async () => {
+      const p = await recorded(TEN_DAYS_AGO, 'paid');
+      const applied = vi.spyOn(app.services.usCollections, 'applyPayment');
+      await run([p]);
+      expect(applied).not.toHaveBeenCalled();
+      applied.mockRestore();
+      expect(await opened(p.paymentRef)).toEqual([]);
+    });
+
     it('a payment that comes with the return of the earlier one counts, whichever the provider lists first', async () => {
       for (const flip of [false, true]) {
         const gone = await recorded(TEN_DAYS_AGO, 'declined');

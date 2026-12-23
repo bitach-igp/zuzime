@@ -3,7 +3,7 @@
 // compared with what Zuz recorded:
 // - a provider payment with no row: if it is one of our payment pages, the row is created through the same insert as T-0652 and a case notes it;
 //   if we made no page for it, a case says so;
-// - a recorded payment of the last 30 days that the provider now lists as declined or refunded: T-0652 records it and opens the fee's case (T-2018);
+// - a recorded payment of the last 30 days that the provider now lists as declined or refunded, or as paid again after that: T-0652 records it and opens the fee's case (T-2018);
 // - a row with no provider payment (a payment recorded yesterday that the provider does not list);
 // - an amount mismatch between the provider's payment and our row;
 // - an outbound debit that no US funding request accounts for.
@@ -164,10 +164,10 @@ export class UsBankingRecon {
     const listed = new Map<string, CollectedPayment>();
     for await (const p of port.collectPayments({ entityRef: a.entity_ref, since: new Date(from.getTime() - READ_BACK_MS) })) listed.set(p.paymentRef, p);
     // Money of a recorded payment that went back, whatever day it was paid, and before the day's payments: after it, the next payment of the fee counts (T-2018).
-    const gone = [...listed.values()].filter((p) => p.status !== 'paid');
-    const standing = await this.refsWith('payment', gone.map((p) => p.paymentRef));
-    const back = await this.refsWith('refund', [...standing]);
-    for (const p of gone) if (standing.has(p.paymentRef) && !back.has(p.paymentRef)) await this.collections.applyPayment(p, a.provider, now);
+    // One recorded as gone and listed as paid again is handed over too, and gets its one case.
+    const recorded = await this.refsWith('payment', [...listed.keys()]);
+    const back = await this.refsWith('refund', [...recorded]);
+    for (const p of listed.values()) if (recorded.has(p.paymentRef) && back.has(p.paymentRef) === (p.status === 'paid')) await this.collections.applyPayment(p, a.provider, now);
     for (const p of listed.values()) {
       if (p.paidAt < from || p.paidAt >= to || p.status === 'declined') continue;
       // A hosted load's payment (`<chapter>:<collection>:<intent>`) is the hosted-load recon's, only while it reads that load (T-1472): else the break stands.

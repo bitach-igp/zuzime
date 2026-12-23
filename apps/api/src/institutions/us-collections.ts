@@ -274,7 +274,8 @@ export class UsCollections {
   /**
    * Reads an entity's payments since a time through the port and records each against its fee item. The provider's answer is the only source of
    * "paid". Payments for pages we did not make are left to the nightly reconciliation (T-0654). A page boundary loses nothing: the port yields
-   * every page. Money that went back is applied first, and the paid ones once the list is whole, so its order does not matter (T-2018).
+   * every page. Money that went back is applied first and the paid ones after the list, so its order does not matter (T-2018). A list that fails halfway
+   * still has the payments read before it recorded, and then fails: one of them can open a `paid_twice` case when the return of the earlier one was not read yet.
    * Answers how many items it marked paid and how many cases it opened.
    */
   async reconcileEntity(port: InstitutionBankingPort, entityRef: string, since: Date, now: Date, provider?: string): Promise<{ marked: number; cases: number }> {
@@ -286,11 +287,14 @@ export class UsCollections {
       cases += r.cases;
     };
     const paid: CollectedPayment[] = [];
-    for await (const p of port.collectPayments({ entityRef, since })) {
-      if (p.status === 'paid') paid.push(p);
-      else await apply(p);
+    try {
+      for await (const p of port.collectPayments({ entityRef, since })) {
+        if (p.status === 'paid') paid.push(p);
+        else await apply(p);
+      }
+    } finally {
+      for (const p of paid) await apply(p);
     }
-    for (const p of paid) await apply(p);
     return { marked, cases };
   }
 
@@ -339,6 +343,8 @@ export class UsCollections {
         return { marked: 0, cases: refunded.rowCount > 0 ? await this.openCaseIn(tx, item, p.paymentRef, 'refunded', { afterPayment: had }, now) : 0 };
       }
       const paid = await row('payment');
+      // Recorded as gone and listed as paid again: its rows stay as they are, and a person looks at the provider once (T-2018).
+      if (paid.rowCount === 0 && (await tx.query(`select 1 from org.fee_external_payment where provider_payment_ref = $1 and kind = 'refund'`, [p.paymentRef])).rows.length > 0) return { marked: 0, cases: await this.openCaseIn(tx, item, p.paymentRef, 'paid_after_return', {}, now) };
       if (item.status === 'waived') return { marked: 0, cases: paid.rowCount > 0 ? await this.openCaseIn(tx, item, p.paymentRef, 'paid_after_waive', {}, now) : 0 };
       // One payment of a fee counts: a further one is recorded, not marked, and a person settles it. The fee's lock makes this read see every earlier payment.
       if (paid.rowCount > 0 && (await this.paidBefore(tx, item, p.paymentRef))) return { marked: 0, cases: await this.openCaseIn(tx, item, p.paymentRef, 'paid_twice', {}, now) };

@@ -377,15 +377,37 @@ describe('a returned payment of a US fee (T-2018)', () => {
   const amounts = async (fee: string) => (await db.query<{ row: string }>(`select kind || ' ' || amount_minor::text as row from org.fee_external_payment where fee_item_id = $1 order by seq`, [fee])).rows.map((r) => r.row);
 
   describe.each(WAYS)('%s', (_way, record) => {
-    it('writes one refund row and opens one case, and the fee keeps its status; told again, or told refunded or paid afterwards, nothing changes', async () => {
+    it('writes one refund row and opens one case, and the fee keeps its status; told again, or told refunded afterwards, nothing changes', async () => {
       const { fee, pages } = await newFee();
       const a = paid(pages[0]);
       expect(await record([a])).toEqual({ marked: 1, cases: 0 });
       expect(await record([returned(a)])).toEqual({ marked: 0, cases: 1 });
       const after = { status: 'paid', rows: [`payment ${a.paymentRef}`, `refund ${a.paymentRef}`], cases: [`returned ${a.paymentRef}`] };
       expect(await of(fee)).toEqual(after);
-      for (const p of [returned(a), refunded(a), a]) expect(await record([p])).toEqual({ marked: 0, cases: 0 });
+      for (const p of [returned(a), refunded(a)]) expect(await record([p])).toEqual({ marked: 0, cases: 0 });
       expect(await of(fee)).toEqual(after);
+    });
+
+    it.each([['returned', returned], ['refunded', refunded]] as const)('a %s payment that is listed as paid again opens one case, and nothing else changes', async (reason, gone) => {
+      const { fee, pages } = await newFee();
+      const a = paid(pages[0]);
+      await record([a]);
+      await record([gone(a)]);
+      expect(await record([a])).toEqual({ marked: 0, cases: 1 });
+      const after = { status: 'paid', rows: [`payment ${a.paymentRef}`, `refund ${a.paymentRef}`], cases: [`paid_after_return ${a.paymentRef}`, `${reason} ${a.paymentRef}`] };
+      expect(await of(fee)).toEqual(after);
+      for (const p of [a, gone(a), a]) expect(await record([p])).toEqual({ marked: 0, cases: 0 });
+      expect(await of(fee)).toEqual(after);
+    });
+
+    it('a waived fee whose returned payment is listed as paid again opens the case too', async () => {
+      const { fee, pages } = await newFee();
+      const a = paid(pages[0]);
+      await record([a]);
+      await db.query(`update org.fee_item set status = 'waived' where id = $1`, [fee]);
+      await record([returned(a)]);
+      expect(await record([a])).toEqual({ marked: 0, cases: 1 });
+      expect(await of(fee)).toMatchObject({ status: 'waived', cases: [`paid_after_return ${a.paymentRef}`, `returned ${a.paymentRef}`] });
     });
 
     it('a refunded payment that is declined later writes and opens nothing more', async () => {
@@ -445,6 +467,20 @@ describe('a returned payment of a US fee (T-2018)', () => {
       expect(await of(one.fee)).toMatchObject({ rows: [`payment ${a.paymentRef}`], cases: [] });
       expect(await of(other.fee)).toEqual({ status: 'due', rows: [], cases: [] });
     });
+  });
+
+  it('a list that fails halfway: the payments read before it are recorded, and the failure goes on', async () => {
+    const [one, two] = [await newFee(), await newFee()];
+    const [a, gone] = [paid(one.pages[0]), paid(two.pages[0])];
+    await WAYS[0]![1]([gone]);
+    const failing = async function* () {
+      yield a;
+      yield returned(gone);
+      throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'a row that cannot be read');
+    };
+    await expect(main.services.usCollections.reconcileEntity({ collectPayments: failing } as unknown as InstitutionBankingPort, entityRef, new Date(0), NOW)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await of(one.fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`], cases: [] });
+    expect((await of(two.fee)).cases).toEqual([`returned ${gone.paymentRef}`]);
   });
 
   it.each([['returned', returned], ['refunded', refunded]] as const)('one read that lists the new payment and the %s one gives the same in either order: the new one counts', async (reason, gone) => {
