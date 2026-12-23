@@ -131,3 +131,10 @@ describe('TST-PAY-008 who sees a member\'s name (T-1748)', () => {
     for (const key of ['name.preview', 'name.notSet', 'settings.name.hint'] as const) expect(COPY.he[key], key).not.toMatch(/שמשלם לכם|משלמים לכם/);
   });
 });
+
+describe('TST-WAL-008 the labels of a card purchase (T-1773)', () => {
+  it('names the category and the country in both languages', () => {
+    expect([COPY.en['tx.category'], COPY.en['tx.country']]).toEqual(['Category', 'Country']);
+    for (const key of ['tx.category', 'tx.country'] as const) expect(COPY.he[key], key).toMatch(/^[א-ת]+$/);
+  });
+});
