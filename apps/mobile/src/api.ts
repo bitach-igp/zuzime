@@ -1,7 +1,7 @@
 // Narrow API surfaces per screen, bound to the typed SDK client in `sdkApi()`. View models depend
 // on these interfaces only, so tests inject fakes and no screen touches `fetch` or vendor code.
 import { createContext, useContext } from 'react';
-import { money, type Money } from '@zuz/domain';
+import { ERROR_CODES, money, type Money } from '@zuz/domain';
 import { ApiError, type ApiProblem, type Client, type Schemas } from '@zuz/sdk';
 import type { EsimUsage } from '@zuz/ports';
 import type { Locale } from './i18n.ts';
@@ -430,7 +430,29 @@ export type ClosedSendKey = { closed: true } | { closed: false; send: Schemas['P
 export const SEND_CALL_TIMEOUT_MS = 15_000;
 const NOT_THE_MEMBER = 'Not signed in as this member';
 
-/** T-1900 (REQ-PAY-005). */
+/** A send as the contract answers it (T-1735). */
+export type PerDiemSend = Schemas['PerDiemSend'];
+
+/** A per-diem send that never left the device: no passkey, or the signed-in member is not the one it was started for. */
+export class SendNotStarted extends Error {
+  readonly reason: unknown;
+  constructor(reason: unknown) {
+    super('The send was not started');
+    this.name = 'SendNotStarted';
+    this.reason = reason;
+  }
+}
+
+/**
+ * The problem of a definite refusal: a 4xx with the contract's problem body and a code the server sent. A 408, a 499 and any other
+ * body are no answer. The SDK puts a stand-in code on a body it cannot read, under the title 'Unexpected response'.
+ */
+export function definiteRefusal(e: unknown): ApiProblem | undefined {
+  if (!(e instanceof ApiError) || e.status < 400 || e.status > 499 || e.status === 408 || e.status === 499) return undefined;
+  return e.problem.title !== 'Unexpected response' && Object.hasOwn(ERROR_CODES, e.problem.code) ? e.problem : undefined;
+}
+
+/** T-1900 and T-1738 (REQ-PAY-001, REQ-PAY-005). */
 export interface PerDiemSendApi {
   /**
    * Settles the key of a send that got no answer: one POST under exactly this key, no body, no step-up, with a token of
@@ -438,14 +460,29 @@ export interface PerDiemSendApi {
    * connection, the time limit or anything else throws, and the key stays open.
    */
   closeSendKey(key: string, partyId: string): Promise<ClosedSendKey>;
+  /** Who this per-diem can pay. A read: no key, no step-up. */
+  resolveRecipient(enrolmentId: string, input: { phone: string } | { memberId: string }): Promise<Schemas['PerDiemRecipient']>;
+  /**
+   * One start under exactly this key: a passkey step-up, then a token of `partyId` and no other. `SendNotStarted` means nothing left
+   * the device. It resolves only with a send that has an id and a state while that member stayed signed in. Of what it throws
+   * otherwise, only `definiteRefusal` is an answer.
+   */
+  send(enrolmentId: string, input: Schemas['TransferRequest'], idempotencyKey: string, partyId: string): Promise<PerDiemSend>;
+  /** The newest 50 sends of one enrolment. */
+  sends(enrolmentId: string): Promise<{ items: readonly PerDiemSend[] }>;
+  getSend(enrolmentId: string, sendId: string): Promise<PerDiemSend>;
+  cancelSend(enrolmentId: string, sendId: string, idempotencyKey: string): Promise<PerDiemSend>;
 }
 
-/**
- * The token is checked and pinned in one step: the shared client asks for its token later, when another member may be signed in,
- * and that member's close would answer "closed" for a key that is not theirs. Any sign-in or sign-out while the call is out,
- * a token refresh included, discards the answer.
- */
-async function closeSendKey(session: Session, extras: { clientFor: (accessToken: string) => Client; renew?: () => Promise<unknown> }, key: string, partyId: string): Promise<ClosedSendKey> {
+interface PinnedExtras {
+  clientFor: (accessToken: string, stepUpToken?: string) => Client;
+  /** A passkey step-up token for the member signed in now (the root layout's). */
+  stepUp?: () => Promise<string>;
+  renew?: () => Promise<unknown>;
+}
+
+/** Runs one call under the time limit: reaching it aborts the request and throws. */
+async function within<T>(call: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<never>((_, reject) => {
@@ -454,29 +491,66 @@ async function closeSendKey(session: Session, extras: { clientFor: (accessToken:
       reject(new Error('The call took too long'));
     }, SEND_CALL_TIMEOUT_MS);
   });
-  const call = async () => {
-    await extras.renew?.();
-    const token = session.accessToken();
-    if (abort.signal.aborted || !token || subjectOf(token) !== partyId) throw new Error(NOT_THE_MEMBER);
-    const generation = session.generation();
-    const stillTheMember = () => {
-      if (session.generation() !== generation) throw new Error(NOT_THE_MEMBER);
-    };
-    const answer = await extras
-      .clientFor(token)
-      .post('/per-diem-sends/close', { idempotencyKey: key, signal: abort.signal })
-      .catch((e: unknown) => {
-        stillTheMember();
-        throw e;
-      });
-    stillTheMember();
-    return closedSendKey(answer);
-  };
   try {
-    return await Promise.race([call(), limit]);
+    return await Promise.race([call(abort.signal), limit]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** The signed-in member's token, only when it is `partyId`'s. */
+function tokenOf(session: Session, partyId: string): string {
+  const token = session.accessToken();
+  if (!token || subjectOf(token) !== partyId) throw new Error(NOT_THE_MEMBER);
+  return token;
+}
+
+/**
+ * The request leaves in the same tick the generation is read, and any sign-in or sign-out while it is out, a token refresh
+ * included, discards what comes back, an answer or a refusal.
+ */
+async function unchanged<T>(session: Session, request: () => Promise<T>): Promise<T> {
+  const generation = session.generation();
+  const stillTheMember = () => {
+    if (session.generation() !== generation) throw new Error(NOT_THE_MEMBER);
+  };
+  const answer = await request().catch((e: unknown) => {
+    stillTheMember();
+    throw e;
+  });
+  stillTheMember();
+  return answer;
+}
+
+/**
+ * The token is checked and pinned in one step: the shared client asks for its token later, when another member may be signed in,
+ * and that member's close would answer "closed" for a key that is not theirs.
+ */
+function closeSendKey(session: Session, extras: PinnedExtras, key: string, partyId: string): Promise<ClosedSendKey> {
+  return within(async (signal) => {
+    await extras.renew?.();
+    if (signal.aborted) throw new Error(NOT_THE_MEMBER);
+    const client = extras.clientFor(tokenOf(session, partyId));
+    return closedSendKey(await unchanged(session, () => client.post('/per-diem-sends/close', { idempotencyKey: key, signal })));
+  });
+}
+
+/** The time limit starts when the request leaves: the passkey sheet is the member's own time. */
+async function startSend(session: Session, extras: PinnedExtras, enrolmentId: string, input: Schemas['TransferRequest'], key: string, partyId: string): Promise<PerDiemSend> {
+  let client: Client;
+  try {
+    tokenOf(session, partyId);
+    if (!extras.stepUp) throw new Error('No passkey step-up in this build');
+    const stepUpToken = await extras.stepUp();
+    await extras.renew?.();
+    client = extras.clientFor(tokenOf(session, partyId), stepUpToken);
+  } catch (e) {
+    throw new SendNotStarted(e);
+  }
+  const answer = await within((signal) => unchanged(session, () => client.post('/per-diem/{id}/sends', { path: { id: enrolmentId }, body: input, idempotencyKey: key, signal })));
+  const sent = answer as Partial<PerDiemSend> | null | undefined;
+  if (typeof sent?.id !== 'string' || !sent.id || typeof sent.state !== 'string' || !sent.state) throw new Error('The answer could not be read');
+  return answer;
 }
 
 /** An answer counts only in one of the two shapes of the contract. */
@@ -566,7 +640,7 @@ export function subjectOf(accessToken: string | undefined): string | undefined {
  * Binds the generated SDK client. `extras` cover operations the contract does not expose yet, and `clientFor`, a client that sends the
  * given access token and no other (the push removal runs after sign-out, when the session has none to give).
  */
-export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsageApi; clientFor: (accessToken: string) => Client; paymentMethods?: () => Promise<readonly SavedPaymentMethod[]>; renew?: () => Promise<unknown> }): Api {
+export function sdkApi(client: Client, session: Session, extras: PinnedExtras & { esim: EsimUsageApi; paymentMethods?: () => Promise<readonly SavedPaymentMethod[]> }): Api {
   return {
     auth: {
       startOtp: ({ phone, locale }) => client.post('/auth/otp', { body: { phone, locale } }),
@@ -750,6 +824,11 @@ export function sdkApi(client: Client, session: Session, extras: { esim: EsimUsa
       setFunder: (id, funderId, idempotencyKey) => client.post('/per-diem/{id}/funder', { path: { id }, body: { funderId }, idempotencyKey }),
       removeFunder: (id) => client.delete('/per-diem/{id}/funder', { path: { id } }),
       closeSendKey: (key, partyId) => closeSendKey(session, extras, key, partyId),
+      resolveRecipient: (id, input) => client.post('/per-diem/{id}/recipients/resolve', { path: { id }, body: input }),
+      send: (id, input, idempotencyKey, partyId) => startSend(session, extras, id, input, idempotencyKey, partyId),
+      sends: (id) => client.get('/per-diem/{id}/sends', { path: { id } }),
+      getSend: (id, sendId) => client.get('/per-diem/{id}/sends/{sendId}', { path: { id, sendId } }),
+      cancelSend: (id, sendId, idempotencyKey) => client.post('/per-diem/{id}/sends/{sendId}/cancel', { path: { id, sendId }, idempotencyKey }),
     },
     feeAuthorization: {
       get: (id) => client.get('/per-diem/{id}/fee-authorization', { path: { id } }),
