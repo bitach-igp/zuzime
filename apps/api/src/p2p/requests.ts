@@ -366,7 +366,7 @@ export class PaymentRequestService {
   private async refuse(req: PaymentRequest, status: 'declined' | 'cancelled', now: Date): Promise<PaymentRequestView> {
     const { request: found, moved } = req.status === 'open' ? await this.close(req.id, status, now) : { request: req, moved: false };
     if (found.status !== status) throw new RequestClosedError(found.status);
-    if (moved && status === 'declined') await this.notices.declined(found);
+    if (moved && status === 'declined') await this.notices.declined(found, now);
     return view(found);
   }
 

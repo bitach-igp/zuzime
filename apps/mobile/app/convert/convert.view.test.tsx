@@ -4,7 +4,7 @@ import { ApiError } from '@zuz/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ReactNative from 'react-native';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { FxApi, FxCloseApi } from '../../src/api.ts';
+import type { FxApi, FxCloseApi, FxListApi, FxListItem } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
@@ -49,7 +49,7 @@ const pressPhoneBack = async () => {
 describe('M11 the amount (TST-FX-001)', () => {
   it.each(['en', 'he'] as const)('"1,50" shows the field words and asks for no quote (%s)', async (locale) => {
     const quoted: unknown[] = [];
-    const fx = { quote: async (i: unknown) => void quoted.push(i) } as unknown as FxApi & FxCloseApi;
+    const fx = { quote: async (i: unknown) => void quoted.push(i) } as unknown as FxApi & FxCloseApi & FxListApi;
     const model = createFxModel({ fx, accounts: async () => ({ items: [] }), newKey: () => 'k-1', now: () => new Date(0), locale });
     render(
       <LocaleProvider value={locale}>
@@ -70,8 +70,9 @@ describe('M11 the end of a conversion (T-1958)', () => {
   const usd = { minor: '100000', currency: 'USD' };
 
   function open(converts: string[], locale: Locale = 'en', accounts: () => Promise<unknown> = async () => undefined) {
-    const fx: FxApi & FxCloseApi = {
+    const fx: FxApi & FxCloseApi & FxListApi = {
       closeKey: async () => ({ closed: true }),
+      conversions: async () => [],
       quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 30_000).toISOString() }),
       convert: async (quoteId, key) => (converts.push(key), { conversionId: 'c1', quoteId, from: { minor: '10000', currency: 'USD' }, total: { minor: '37000', currency: 'ILS' }, status: 'settled' }),
     };
@@ -150,8 +151,9 @@ describe('M11 the way back while a conversion is out (T-1958)', () => {
     try {
       phone.os = 'android';
       let quoted!: () => void;
-      const fx: FxApi & FxCloseApi = {
+      const fx: FxApi & FxCloseApi & FxListApi = {
       closeKey: async () => ({ closed: true }),
+      conversions: async () => [],
         quote: (i) => new Promise((resolve) => (quoted = () => resolve({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 300_000).toISOString() }))),
         convert: () => new Promise(() => undefined),
       };
@@ -185,8 +187,9 @@ describe('M11 the way back while a conversion is out (T-1958)', () => {
   });
 
   it.each([{ status: 500 }, { code: 'STEP_UP_REQUIRED', status: 401 }, { code: 'QUOTE_EXPIRED', status: 409 }])('lets go after a refusal (%o)', async (refusal) => {
-    const fx: FxApi & FxCloseApi = {
+    const fx: FxApi & FxCloseApi & FxListApi = {
       closeKey: async () => ({ closed: true }),
+      conversions: async () => [],
       quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 30_000).toISOString() }),
       convert: async () => Promise.reject(Object.assign(new Error('no'), refusal)),
     };
@@ -215,7 +218,8 @@ describe('M11 a conversion with no answer (T-1962)', () => {
     const sent: string[] = [];
     const state = { close: { closed: true } as Awaited<ReturnType<FxCloseApi['closeKey']>>, hold: undefined as undefined | (() => void), wait: false, holdClose: false, fails: undefined as unknown };
     const conversion = { conversionId: 'c1', quoteId: 'q', from: { minor: '10000', currency: 'USD' as const }, total: { minor: '37000', currency: 'ILS' as const }, status: 'settled' as const };
-    const fx: FxApi & FxCloseApi = {
+    const fx: FxApi & FxCloseApi & FxListApi = {
+      conversions: async () => [],
       quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: new Date(at).toISOString(), expiresAt: new Date(at + 30_000).toISOString() }),
       convert: async (_, key) => {
         sent.push(key);
@@ -348,5 +352,92 @@ describe('M11 a conversion with no answer (T-1962)', () => {
     await act(async () => answerFirst());
     await it.mount();
     expect(late()).not.toBe('');
+  });
+});
+
+// T-1966: the conversions the server lists, above the amount.
+describe('M11 the list of conversions (T-1966)', () => {
+  const usd = { minor: '100000', currency: 'USD' };
+  const row = (id: string, state: FxListItem['state'], setAside: boolean, total = true): FxListItem => ({ id, createdAt: '2026-11-01T09:00:00Z', from: { minor: '10000', currency: 'USD' }, state, setAside, ...(total ? { total: { minor: '37000', currency: 'ILS' as const } } : {}) });
+
+  async function open(conversions: () => Promise<FxListItem[]>, locale: Locale) {
+    const fx = { conversions, quote: async () => new Promise(() => undefined) } as unknown as FxApi & FxCloseApi & FxListApi;
+    const model = createFxModel({ fx, accounts: async () => ({ items: [{ id: 'a', currency: 'USD', settled: usd, holds: { minor: '0', currency: 'USD' }, available: usd }] as never }), newKey: () => 'k', now: () => new Date(0), locale });
+    render(
+      <LocaleProvider value={locale}>
+        <ConvertView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+  }
+  const text = (id: string) => screen.getByTestId(id).textContent!;
+  const total = (locale: Locale) => fmt({ minor: '37000', currency: 'ILS' }, locale);
+
+  it.each(['en', 'he'] as const)('marks an unfinished one as being processed, above the amount, and says set aside only when the server does (%s)', async (locale) => {
+    await open(async () => [row('a', 'processing', true), row('b', 'processing', false)], locale);
+    const c = COPY[locale];
+    for (const id of ['a', 'b']) {
+      expect(text(`fx-item-${id}`)).toContain(c['fx.list.processing']);
+      expect(text(`fx-item-${id}`)).toContain(fmt({ minor: '10000', currency: 'USD' }, locale));
+      expect(text(`fx-item-${id}`)).toContain(total(locale));
+      expect(text(`fx-item-${id}`)).toContain(c['fx.list.toReceive'].split('{')[0]);
+      expect(text(`fx-item-${id}`)).not.toContain(c['fx.list.converted']);
+      expect(text(`fx-item-${id}`)).not.toContain(c['fx.list.received'].split('{')[0]);
+    }
+    expect(text('fx-item-a')).toContain(c['fx.list.setAside']);
+    expect(text('fx-item-b')).not.toContain(c['fx.list.setAside']);
+    // Unfinished ones first, as the server orders them, and all of them above the amount field.
+    const [a, b, amount] = [screen.getByTestId('fx-item-a'), screen.getByTestId('fx-item-b'), screen.getByTestId('fx-amount')];
+    expect(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(b.compareDocumentPosition(amount) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByRole('heading', { name: c['fx.list.title'] })).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('says of a finished one that it was converted or not, with no amount to receive for the latter (%s)', async (locale) => {
+    await open(async () => [row('c', 'converted', false), row('n', 'not_converted', false), row('s', 'not_converted', true), row('q', 'converted', false, false)], locale);
+    const c = COPY[locale];
+    expect(text('fx-item-c')).toContain(c['fx.list.converted']);
+    expect(text('fx-item-c')).toContain(c['fx.list.received'].replace('{total}', `\u2068${total(locale)}\u2069`));
+    expect(text('fx-item-c')).not.toContain(c['fx.list.processing']);
+    expect(text('fx-item-n')).toContain(c['fx.list.notConverted']);
+    expect(text('fx-item-n')).not.toContain(total(locale));
+    expect(text('fx-item-n')).not.toContain(c['fx.list.setAside']);
+    // A failed one whose reserve is not back yet.
+    expect(text('fx-item-s')).toContain(c['fx.list.setAside']);
+    expect(text('fx-item-q')).not.toContain(c['fx.list.received'].split('{')[0]);
+  });
+
+  it.each(['en', 'he'] as const)('shows a skeleton while the first read is out, and again while a retry is (%s)', async (locale) => {
+    let answer!: (how: 'fail' | 'none') => void;
+    await open(() => new Promise((resolve, reject) => (answer = (how) => (how === 'fail' ? reject(new Error('The call took too long')) : resolve([])))), locale);
+    expect(screen.getByTestId('fx-list-loading')).toBeTruthy();
+    expect(screen.getByTestId('fx-amount')).toBeTruthy();
+    await act(async () => answer('fail'));
+    expect([screen.queryByTestId('fx-list-loading'), screen.queryByTestId('fx-list-failed') !== null]).toEqual([null, true]);
+    await act(async () => void fireEvent.click(screen.getByRole('button', { name: COPY[locale]['common.retry'] })));
+    expect([screen.queryByTestId('fx-list-loading') !== null, screen.queryByTestId('fx-list-failed')]).toEqual([true, null]);
+    await act(async () => answer('none'));
+    expect([screen.queryByTestId('fx-list-loading'), screen.queryByTestId('fx-list')]).toEqual([null, null]);
+  });
+
+  it.each(['en', 'he'] as const)('with none there is no list and no failure (%s)', async (locale) => {
+    await open(async () => [], locale);
+    expect([screen.queryByTestId('fx-list'), screen.queryByTestId('fx-list-loading'), screen.queryByTestId('fx-list-failed'), screen.queryByTestId('screen-convert') !== null]).toEqual([null, null, null, true]);
+  });
+
+  it.each(['en', 'he'] as const)('a failed read says so and offers to try again (%s)', async (locale) => {
+    let fail = true;
+    await open(async () => (fail ? Promise.reject(new TypeError('x')) : [row('a', 'processing', false)]), locale);
+    expect(text('fx-list-failed')).toContain(COPY[locale]['fx.list.failed']);
+    expect(screen.queryByTestId('fx-list')).toBeNull();
+    expect(screen.getByTestId('fx-amount')).toBeTruthy();
+    fail = false;
+    await act(async () => void fireEvent.click(screen.getByRole('button', { name: COPY[locale]['common.retry'] })));
+    expect(screen.queryByTestId('fx-list-failed')).toBeNull();
+    expect(screen.getByTestId('fx-item-a')).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('the word about a conversion still being processed claims nothing about what is set aside (%s)', (locale) => {
+    expect(COPY[locale]['fx.processing']).not.toContain(locale === 'en' ? 'set aside' : 'בצד');
   });
 });

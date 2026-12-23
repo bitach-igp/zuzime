@@ -19,6 +19,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { PERDIEM_ACCOUNT_REF, PERDIEM_OWNER_REF } from './member-accounts.ts';
+import { parse } from './load-pricing.ts';
 import { settleKey } from './loads.ts';
 
 const T = new Date('2026-11-03T10:00:00Z');
@@ -369,5 +370,110 @@ describe('W5 pins (T-1450)', () => {
         expect(isFundingAccountPort(r.host.registry.resolve<unknown>(capability, 'US')), capability).toBe(false);
       }
     }
+  });
+});
+
+describe('choose the enrolment (T-1780): TST-WAL-002 a payment-page load goes through the enrolment the payer names', () => {
+  const UNKNOWN = '00000000-0000-4000-8000-000000000001';
+  let r: Rig;
+  let create: ReturnType<typeof vi.spyOn>;
+  beforeAll(async () => {
+    r = await build();
+  }, 60_000);
+  beforeEach(() => {
+    create = vi.spyOn(funding, 'createLoad');
+  });
+  /** A refusal leaves nothing: no transfer (of the payer, or under the key), no marker and no provider call. */
+  const refused = async (m: Member, key: string, body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    const markers = () => count('select count(*) as n from ops.workflow_marker', []);
+    const [before, transfers] = [await markers(), await transfersOf(m.partyId)];
+    const res = await post(r, m, body, key);
+    expect(res.status).toBe(422);
+    expect(await transfersOf(m.partyId)).toBe(transfers);
+    expect(await anyTransferFor(key)).toBe(0);
+    expect(await markers()).toBe(before);
+    expect(create).not.toHaveBeenCalled();
+    // The trace id is random per request; the rest is the answer.
+    const { traceId, ...answer } = res.body as Record<string, unknown>;
+    expect(traceId).toBeTypeOf('string');
+    return answer;
+  };
+
+  it('two enrolments: each id loads through its own owner and is pinned; no id is refused as before', async () => {
+    const m = await register(r);
+    const a = await enrol(r, m.partyId, await institution(r));
+    const b = await enrol(r, m.partyId, await institution(r));
+    expect(await refused(m, 't1780-none-0001', {})).toMatchObject({ code: 'VALIDATION_FAILED', detail: 'Choose the institution to pay into', enrolmentRequired: true });
+    for (const [e, key] of [[a, 't1780-two-a-01'], [b, 't1780-two-b-01']] as const) {
+      create.mockClear();
+      const res = await hosted(r, m, key, { enrolmentId: e.id });
+      expect(res).toMatchObject({ status: 201, body: { state: 'requires_action' } });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0]![0]).toMatchObject({ customerId: e.owner, method: 'hosted' });
+      expect(await getMarker(db, MARKER, (await transferOf(r, key))!.id)).toBe(e.id);
+    }
+  });
+
+  it('one enrolment: no id, its own id and the same id in capitals all load through it; the capitals replay', async () => {
+    const m = await register(r);
+    const e = await enrol(r, m.partyId, await institution(r));
+    const upper = { enrolmentId: e.id.toUpperCase() };
+    for (const [body, key] of [[{}, 't1780-one-00001'], [{ enrolmentId: e.id }, 't1780-one-00002'], [upper, 't1780-one-00003']] as const) {
+      expect((await hosted(r, m, key, body)).status).toBe(201);
+      expect(create.mock.calls.at(-1)![0]).toMatchObject({ customerId: e.owner });
+    }
+    expect(await hosted(r, m, 't1780-one-00003', upper)).toMatchObject({ status: 201, body: { id: (await transferOf(r, 't1780-one-00003'))!.id } });
+    expect(create).toHaveBeenCalledTimes(3);
+  });
+
+  it('every id that is not a usable enrolment of the payer answers one and the same problem body', async () => {
+    const m = await register(r);
+    const other = await register(r);
+    const inst = await institution(r);
+    await enrol(r, m.partyId, inst);
+    const theirs = await enrol(r, other.partyId, inst);
+    const inStatus = async (status: 'invited' | 'declined' | 'removed') => {
+      const e = await enrol(r, m.partyId, await institution(r));
+      await db.query(`update org.member set status = $2 where id = $1`, [e.id, status]);
+      return e.id;
+    };
+    const [invited, declined, removed] = [await inStatus('invited'), await inStatus('declined'), await inStatus('removed')];
+    const noAccount = await enrol(r, m.partyId, await institution(r), { account: false });
+    const noOwner = await enrol(r, m.partyId, await institution(r), { owner: false });
+    const ids = { unknown: UNKNOWN, theirs: theirs.id, invited, declined, removed, noAccount: noAccount.id, noOwner: noOwner.id };
+    const bodies: Record<string, unknown>[] = [];
+    for (const [name, id] of Object.entries(ids)) bodies.push(await refused(m, `t1780-same-${name}`, { enrolmentId: id }));
+    expect(bodies[0]).toMatchObject({ code: 'VALIDATION_FAILED', field: 'enrolmentId' });
+    expect(bodies[0]).not.toHaveProperty('enrolmentRequired');
+    for (const b of bodies) expect(b).toStrictEqual(bodies[0]);
+    // A payer with no usable enrolment at all is answered the same.
+    expect(await refused(await register(r), 't1780-same-nobody', { enrolmentId: theirs.id })).toStrictEqual(bodies[0]);
+  });
+
+  it('the institution check still follows for the payer\'s own enrolment', async () => {
+    const m = await register(r);
+    const inst = await institution(r);
+    const closed = await enrol(r, m.partyId, inst);
+    const open = await enrol(r, m.partyId, await institution(r));
+    await decideKyb(db, inst, 'rejected');
+    expect((await hosted(r, m, 't1780-kyb-00001', { enrolmentId: closed.id })).body).toMatchObject({ code: 'FEATURE_OFF', detail: 'Per-diem accounts are not available for this institution' });
+    expect(await transfersOf(m.partyId)).toBe(0);
+    expect(create).not.toHaveBeenCalled();
+    expect((await hosted(r, m, 't1780-kyb-00002', { enrolmentId: open.id })).status).toBe(201);
+  });
+
+  it('an id with any other method, and a value that is not a uuid, are 422 on the field', async () => {
+    const m = await register(r);
+    const e = await enrol(r, m.partyId, await institution(r));
+    for (const method of ['card', 'apple_pay', 'google_pay', 'ach']) expect(await refused(m, `t1780-${method}-1`, { method, paymentMethodId: 'pm_ok', enrolmentId: e.id })).toMatchObject({ code: 'VALIDATION_FAILED', field: 'enrolmentId' });
+    let n = 0;
+    for (const bad of ['', 'not-a-uuid', `${e.id}0`, ` ${e.id}`, 7, null, true, [e.id], { id: e.id }]) expect(await refused(m, `t1780-bad-${n++}-01`, { enrolmentId: bad }), JSON.stringify(bad)).toMatchObject({ code: 'VALIDATION_FAILED', field: 'enrolmentId' });
+  });
+
+  it('hosted loads that go through no enrolment refuse an id', async () => {
+    const parsed = (enrolmentId?: string) =>
+      parse({ flags: new StaticFlags(undefined, { 'funding.ach': true }), memberships: r.app.services.memberships, fundingAccounts: {} as never, details: { read: async () => undefined } }, UNKNOWN, { memberPartyId: UNKNOWN, amount: USD_100, method: 'hosted', consent: true, ...(enrolmentId ? { enrolmentId } : {}) });
+    await expect(parsed()).resolves.toMatchObject({ method: 'hosted' });
+    await expect(parsed(UNKNOWN)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'enrolmentId' } });
   });
 });

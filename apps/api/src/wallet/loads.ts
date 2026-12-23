@@ -254,7 +254,7 @@ export class LoadService implements LoadActivities {
       else {
         // A load that has begun carries its pinned enrolment and is never re-admitted: a later enrolment or KYB change cannot refuse it (T-1450).
         const begun = await this.d.transfers.byKey(key);
-        if (!begun || (await getMarker(this.d.db, ENROLMENT_MARKER, begun.id)) === undefined) input = { ...input, hostedEnrolment: await payer.admit(input.payerPartyId) };
+        if (!begun || (await getMarker(this.d.db, ENROLMENT_MARKER, begun.id)) === undefined) input = { ...input, hostedEnrolment: await payer.admit(input.payerPartyId, input.enrolmentId) };
       }
     }
     const run = await runLoad(this, input, key, now);
@@ -282,6 +282,8 @@ export class LoadService implements LoadActivities {
     if (!(await putMarker(this.d.db, { kind: FAMILY_MARKER, subjectId: t.id, value: family })) && (await getMarker(this.d.db, FAMILY_MARKER, t.id)) !== family) throw KEY_REUSED();
     // Last, after every check above, so a refused request pins nothing; first writer wins and a later value is ignored. Before `submit`: no pull without the pin.
     if (input.hostedEnrolment) await putMarker(this.d.db, { kind: ENROLMENT_MARKER, subjectId: t.id, value: input.hostedEnrolment });
+    // A request that names an enrolment goes on only with the one pinned (T-1780), read back after the write: of two requests at once, the one whose pin lost stops here.
+    if (input.enrolmentId !== undefined && (await getMarker(this.d.db, ENROLMENT_MARKER, t.id)) !== input.enrolmentId) throw KEY_REUSED();
     return t;
   }
 
@@ -758,13 +760,7 @@ export class LoadService implements LoadActivities {
     }, transfer, vendor, now);
   }
 
-  /**
-   * The vendor load id when the vendor may already hold this load's money in the member's wallet without our journal, else undefined. Reads
-   * only our own records and calls no vendor: attempt `n` (the next after the credit case's) has a `began` marker, written before the call,
-   * and its outcome row is `credited` or `pending`, or missing (a crash between the call and the outcome: the vendor may have credited).
-   * A `refused` outcome, no marker, or an open credit case (the last attempt was refused, no later key sent) means no money moved: a refusal is
-   * final for its key at the vendor, so a `refused` outcome means no money moved under that key.
-   */
+  /** `creditMayHaveMoved` of load-credit.ts, which says when an attempt moved nothing: undefined also for a transfer that is no load, or that no vendor load is linked to. */
   private async creditMayHaveMoved(transfer: Transfer, db: SqlClient = this.d.db): Promise<string | undefined> {
     if (transfer.kind !== 'load') return undefined;
     const vendorId = await refOf(db, 'transfer', transfer.id, this.d.provider);
