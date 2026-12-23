@@ -279,7 +279,7 @@ export interface IdentityRepository {
   deleteStepUp(sessionId: string): Promise<void>;
   /**
    * Ends the step-ups of every session of the member but `sessionId` (T-1744). One that expired before `now` counts for nothing and is left
-   * to the sweep of `putStepUp`, so the two never wait for each other's rows.
+   * to the sweep of `putStepUp`, so the two do not normally meet on a row.
    */
   deleteOtherStepUps(partyId: string, sessionId: string, now: string): Promise<void>;
 

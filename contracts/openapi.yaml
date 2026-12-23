@@ -1044,7 +1044,7 @@ paths:
         REQ-AUTH-006, REQ-AUTH-002 (T-1744). Access token and a step-up of this session younger than 5 minutes. The path names the
         passkey by the `credentialIdHint` of the list. It no longer signs in and no longer completes a step-up; every session of the
         device it was registered on ends, except the caller's own, and that device's push token is cleared unless it is the caller's
-        device. The member's sessions on other devices stay signed in and must confirm again before a protected step.
+        device. The member's other remaining sessions stay signed in and must confirm again before a protected step.
         No Idempotency-Key: a repeat finds nothing and is 404. Errors: 401 STEP_UP_REQUIRED; 404 NOT_FOUND, one answer for
         another member's, an unknown and a removed passkey; 409 IDEMPOTENCY_CONFLICT for the last one, which stays also when Apple or
         Google is linked, and, with `reason` `ambiguous_hint`, when two of the caller's own share the hint.
