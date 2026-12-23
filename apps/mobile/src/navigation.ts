@@ -14,6 +14,14 @@ export interface Router {
   push(href: Href): void;
   replace(href: Href): void;
   back(): void;
+  /** Goes to a screen and leaves nothing of the flow behind it (T-1957). The app and `memoryRouter` always have it; call `finish()`. */
+  finish?(href: Href): void;
+}
+
+/** Leaves a finished flow through `router.finish`; a stand-in without it has no stack to empty, so it replaces. */
+export function finish(router: Router, to: Href): void {
+  if (router.finish) router.finish(to);
+  else router.replace(to);
 }
 
 export const RouterContext = createContext<Router | undefined>(undefined);
@@ -31,7 +39,7 @@ export const ParamsProvider = ParamsContext.Provider;
 export const useParams = (): Readonly<Record<string, string | undefined>> => useContext(ParamsContext);
 
 /** In-memory router for tests and previews. */
-export function memoryRouter(initial: Href = '/'): Router & { history: Href[]; current: () => Href } {
+export function memoryRouter(initial: Href = '/'): Required<Router> & { history: Href[]; current: () => Href } {
   const history: Href[] = [initial];
   return {
     history,
@@ -39,6 +47,7 @@ export function memoryRouter(initial: Href = '/'): Router & { history: Href[]; c
     push: (href) => void history.push(href),
     replace: (href) => void history.splice(history.length - 1, 1, href),
     back: () => void (history.length > 1 && history.pop()),
+    finish: (href) => void history.splice(0, history.length, href),
   };
 }
 

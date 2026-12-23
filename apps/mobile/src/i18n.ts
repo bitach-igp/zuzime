@@ -7,6 +7,10 @@ export type Locale = 'en' | 'he';
 const en = {
   'common.retry': 'Try again',
   'common.back': 'Back',
+  'common.done': 'Done',
+  'common.notNow': 'Not now',
+  'pay.amount.unanswered': 'We did not get an answer about your last payment. Check your activity before you send again.',
+  'pay.confirm.nothing': 'There is nothing to send here.',
   'common.cancel': 'Cancel',
   'common.continue': 'Continue',
   'common.loading': 'Loading',
@@ -1234,6 +1238,10 @@ export type CopyKey = keyof typeof en;
 const he: Record<CopyKey, string> = {
   'common.retry': 'נסו שוב',
   'common.back': 'חזרה',
+  'common.done': 'סיום',
+  'common.notNow': 'לא עכשיו',
+  'pay.amount.unanswered': 'לא קיבלנו תשובה על התשלום האחרון. בדקו את הפעילות לפני שתשלחו שוב.',
+  'pay.confirm.nothing': 'אין כאן מה לשלוח.',
   'common.cancel': 'ביטול',
   'common.continue': 'המשך',
   'common.loading': 'טוען',

@@ -5,16 +5,19 @@
 // step-up and a retry, so a double tap or a flaky network is one transfer (REQ-PAY-005). Server
 // refusals become copy with the server's own numbers (the remaining amount, the available balance);
 // nothing here recomputes a limit. Request notes and recipient names are data, rendered as written.
+// T-1957: each pass through the flow has an id in the address, kept as spent just before a send or a request leaves the phone; a model
+// seeded with an amount whose id is not good starts without the amount and the note.
 // Currencies (T-0516, REQ-PAY-006/007): M14 offers the purses the member holds and opens on one with
 // money in it; M15 shows what the recipient receives from the server's preview (T-0518), which prices
 // exactly as the send does, and the sent sheet shows both amounts from the transfer itself.
-import { format, fromWire, isUuidShape, money, parseMajor, toDecimal, toWire, type Currency, type Money } from '@zuz/domain';
+import { format, fromWire, isUuidShape, money, parseMajor, toDecimal, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { errorIs, problemMoney, problemOf, type Account, type LastRecipientAnswer, type LastRecipientContext, type MoneyWire, type PayApi, type PaymentRequest, type QualificationBasis, type RecipientCategory, type SendOrganization, type Split, type Transfer, type TransferPreview } from '../../src/api.ts';
 import type { Camera, Contacts } from '../../src/device.ts';
 import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, type Router } from '../../src/navigation.ts';
 import { toE164 } from '../../src/phone.ts';
+import type { SpentFlows } from '../../src/spent-flows.ts';
 
 export type PayMode = 'loading' | 'ready' | 'error';
 export interface Problem {
@@ -168,6 +171,12 @@ export interface PayState {
   who: WhoState;
   split: { totalText: string; participants: string[]; created?: Split | undefined };
   qrAmountText: string;
+  /** T-1957: this pass through the flow; travels in the address. */
+  flow: string;
+  /** T-1957: the address this screen opened from belongs to a payment that got no answer. */
+  unanswered: boolean;
+  /** T-1957: the request was sent; typing the person or the amount again clears it. */
+  sent: boolean;
   error?: Problem | undefined;
   notice?: Problem | undefined;
 }
@@ -189,7 +198,16 @@ export interface PayDeps {
   capabilities?: (() => Promise<{ features: Readonly<Record<string, boolean>> }>) | undefined;
   /** Where the `who` step's answers wait for the next screen; defaults to the app's one in-memory entry. */
   whoHandoff?: WhoHandoff | undefined;
+  /** T-1957: the passes that left the phone. The app always gives it; absent, the address carries no id and nothing is checked. */
+  spent?: SpentFlows | undefined;
   locale?: Locale;
+}
+
+/** A refusal that says the server did nothing: a 4xx other than a timeout or a conflict, and the one conflict it marks `start_new_send`. */
+function definiteRefusal(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null)?.status;
+  if (status === 409) return problemOf(e)?.['reason'] === 'start_new_send';
+  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408;
 }
 
 export const QR_SCHEME = 'zuz://pay';
@@ -412,16 +430,23 @@ export interface PayModel {
   stepUpDone(): void;
 }
 
-export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'recipient' | 'amountText' | 'note' | 'currency'>> = {}): PayModel {
+export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'recipient' | 'amountText' | 'note' | 'currency' | 'flow'>> = {}): PayModel {
   const locale = deps.locale ?? 'en';
+  const newFlow = () => uuidv7(deps.now());
+  // T-1957: an address with an amount is believed only while its pass has not left the phone.
+  const openedAs = deps.spent && initial.flow !== undefined ? deps.spent.check(deps.me, initial.flow) : 'stale';
+  const dropped = deps.spent !== undefined && !!initial.amountText && openedAs !== 'free';
   const store = createStore<PayState>({
     mode: 'loading',
     accounts: [],
     requests: [],
     currency: initial.currency ?? 'ILS',
     recipient: initial.recipient ?? '',
-    amountText: initial.amountText ?? '',
-    note: initial.note ?? '',
+    amountText: dropped ? '' : (initial.amountText ?? ''),
+    note: dropped ? '' : (initial.note ?? ''),
+    flow: initial.flow ?? newFlow(),
+    unanswered: openedAs === 'unanswered',
+    sent: false,
     busy: false,
     canScan: false,
     canPickContact: false,
@@ -534,7 +559,30 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   };
   const flowParams = () => {
     const s = store.get();
-    return { to: s.recipient.trim(), amount: s.amountText, currency: s.currency, ...(s.note ? { note: s.note } : {}) };
+    return { to: s.recipient.trim(), amount: s.amountText, currency: s.currency, ...(s.note ? { note: s.note } : {}), ...(deps.spent ? { flow: s.flow } : {}) };
+  };
+
+  // T-1957. The id stays while nothing of the pass has left, so an earlier address of the same pass is spent along with it.
+  /** The ids this model marked, and those of them whose outcome it does not know: only it may send under them again. */
+  const marked = new Set<string>();
+  const unknown = new Set<string>();
+  const renew = () => {
+    if (deps.spent && deps.spent.check(deps.me, store.get().flow) !== 'free') store.patch({ flow: newFlow() });
+  };
+  const leaving = (): string => {
+    const { flow } = store.get();
+    deps.spent?.mark(deps.me, flow);
+    marked.add(flow);
+    return flow;
+  };
+  const answered = (flow: string) => {
+    unknown.delete(flow);
+    deps.spent?.answered(deps.me, flow);
+  };
+  /** A refusal takes the id off, unless an earlier try under it got no answer: the refusal says nothing about that one. */
+  const failed = (flow: string, e: unknown) => {
+    if (definiteRefusal(e) && !unknown.has(flow)) deps.spent?.release(deps.me, flow);
+    else unknown.add(flow);
   };
   /** Where M13 goes on: the `who` step while the wizard is on (asked once), else M14 as ever. */
   const afterRecipient = async (): Promise<'/pay/who' | '/pay/amount'> => {
@@ -597,7 +645,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     setRecipient(v) {
       lookup++;
-      store.patch({ recipient: v, error: undefined, canInvite: false, ...(amountFromCode ? { amountText: '' } : {}) });
+      renew();
+      store.patch({ recipient: v, sent: false, error: undefined, canInvite: false, ...(amountFromCode ? { amountText: '' } : {}) });
       amountFromCode = false;
     },
     leave() {
@@ -606,7 +655,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     setAmount(v) {
       amountFromCode = false;
-      store.patch({ amountText: v, error: undefined });
+      renew();
+      store.patch({ amountText: v, sent: false, unanswered: false, error: undefined });
     },
     setNote(v) {
       store.patch({ note: v.slice(0, NOTE_MAX), error: undefined });
@@ -736,6 +786,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (!parsed) return store.patch({ error: { key: 'pay.recipient.badCode' } });
         if (parsed.to === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
         const mine = lookup;
+        // A scanned code is a new pass, whatever the last one did.
+        store.patch({ flow: newFlow(), sent: false, unanswered: false });
         // The amount is this code's or none: the screens that scan have no amount field, so one already here was not typed for this member.
         store.patch({ recipient: parsed.to, amountText: parsed.amount ? toDecimal(parsed.amount.minor) : '', ...(parsed.amount ? { currency: parsed.amount.currency } : {}) });
         amountFromCode = parsed.amount !== undefined;
@@ -824,6 +876,11 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const s = store.get();
       // One send at a time: a second tap while the first is in flight does nothing, so a 409 or a double tap never mints or reuses a key twice.
       if (s.busy) return;
+      // T-1957: the sheet that has its answer sends nothing more.
+      if (s.result && s.result.state !== 'failed') return;
+      // T-1957: a sheet built before this pass left from somewhere else.
+      const elsewhere = marked.has(s.flow) ? undefined : deps.spent?.check(deps.me, s.flow);
+      if (elsewhere === 'answered' || elsewhere === 'unanswered') return store.patch({ amountText: '', note: '', unanswered: elsewhere === 'unanswered', error: undefined });
       if (!recipientOk()) return;
       const amount = amountOrProblem();
       if (!amount) return;
@@ -841,18 +898,23 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const withContext = wizard || (c.enabled && c.category !== undefined);
       if (!wizard && c.enabled && c.category === undefined && (text !== '' || c.required)) return store.set((cur) => ({ ...cur, context: { ...cur.context, problem: 'category' } }));
       store.patch({ busy: true, error: undefined, notice: undefined });
+      const flow = leaving();
       try {
         const t = await deps.pay.send({ toPartyId: s.recipient.trim(), amount: toWire(amount), ...(s.note ? { note: s.note } : {}), ...(wizard ? { recipientContext: { recipientName: w.name.trim(), category: c.category!, israelConnection: text, qualificationBasis: w.basis!, organizationId: w.organizationId! } } : withContext ? { recipientContext: { category: c.category!, ...(text ? { israelConnection: text } : {}) } } : {}) }, key);
         // T-1283: a 201 can answer a failed transfer (a retry under the kept key after a timeout): never "sent". The key is spent either way.
         if (t.state === 'failed') {
+          unknown.delete(flow);
+          deps.spent?.release(deps.me, flow);
           return store.patch({ busy: false, result: undefined, needsStepUp: false, confirmKey: undefined, error: { key: t.failureCode === 'RESTART_REQUIRED' ? 'pay.send.restart' : 'pay.send.failed' } });
         }
+        answered(flow);
         const received = convertedTo(t);
         const notice: Problem = received ? { key: 'pay.confirm.sentConverted', vars: { amount: formatMoney(t.amount, locale), received: formatMoney(received, locale) } } : { key: 'pay.confirm.sent' };
         handoff.clear();
         store.patch({ busy: false, result: t, needsStepUp: false, confirmKey: undefined, ...(t.state === 'pending_hold' ? {} : { notice }) });
         await this.load().catch(() => undefined);
       } catch (e) {
+        failed(flow, e);
         // A refusal about the context names its field (never the text): this is the member's to fill, not a generic failure.
         const field = errorIs(e, { code: 'VALIDATION_FAILED' }) ? problemOf(e)?.['field'] : undefined;
         if (typeof field === 'string' && field.startsWith('recipientContext')) {
@@ -886,32 +948,38 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     async request() {
       const s = store.get();
+      // T-1957: one request at a time, and a sent one is not sent again until it is typed again.
+      if (s.busy || s.sent) return;
       if (!recipientOk()) return;
       const r = parseAmount(s.amountText, s.currency);
       if ('problem' in r) return store.patch({ error: { key: r.problem } });
       store.patch({ busy: true, error: undefined, notice: undefined });
+      const flow = leaving();
       try {
         await deps.pay.createRequest({ payerPartyId: s.recipient.trim(), amount: toWire(r.amount), ...(s.note ? { note: s.note } : {}) }, deps.newKey());
-        store.patch({ busy: false, notice: { key: 'pay.request.sent' }, amountText: '', note: '' });
+        answered(flow);
+        store.patch({ busy: false, sent: true, notice: { key: 'pay.request.sent' }, amountText: '', note: '' });
         await refreshRequests().catch(() => undefined);
       } catch (e) {
+        failed(flow, e);
         fail(e);
       }
     },
     setSplitTotal(v) {
-      store.set((s) => ({ ...s, split: { ...s.split, totalText: v }, error: undefined }));
+      store.set((s) => ({ ...s, split: { ...s.split, totalText: v, created: undefined }, notice: undefined, error: undefined }));
     },
     addParticipant(id) {
       const v = id.trim();
       if (!isMemberId(v)) return store.patch({ error: { key: 'pay.recipient.invalid' } });
       if (v === deps.me) return store.patch({ error: { key: 'pay.recipient.self' } });
-      store.set((s) => ({ ...s, split: { ...s.split, participants: s.split.participants.includes(v) ? s.split.participants : [...s.split.participants, v] }, error: undefined }));
+      store.set((s) => ({ ...s, split: { ...s.split, participants: s.split.participants.includes(v) ? s.split.participants : [...s.split.participants, v], created: undefined }, notice: undefined, error: undefined }));
     },
     removeParticipant(id) {
       store.set((s) => ({ ...s, split: { ...s.split, participants: s.split.participants.filter((p) => p !== id) } }));
     },
     async createSplit() {
       const s = store.get();
+      if (s.busy) return;
       const r = parseAmount(s.split.totalText, s.currency);
       if ('problem' in r) return store.patch({ error: { key: r.problem } });
       if (s.split.participants.length === 0) return store.patch({ error: { key: 'pay.split.noOthers' } });
@@ -919,7 +987,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       store.patch({ busy: true, error: undefined, notice: undefined });
       try {
         const created = await deps.pay.createSplit({ total: toWire(r.amount), participants: s.split.participants, ...(s.note ? { note: s.note } : {}) }, deps.newKey());
-        store.set((cur) => ({ ...cur, busy: false, split: { ...cur.split, created }, notice: { key: 'pay.split.created', vars: { n: created.requests.length } } }));
+        // T-1957: the total and the people go, so a second press cannot make it twice.
+        store.set((cur) => ({ ...cur, busy: false, split: { totalText: '', participants: [], created }, notice: { key: 'pay.split.created', vars: { n: created.requests.length } } }));
         await refreshRequests().catch(() => undefined);
       } catch (e) {
         fail(e);
