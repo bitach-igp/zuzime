@@ -34,6 +34,8 @@ import { US_BANKING_FLAG, type InstitutionUsBanking } from './us-banking.ts';
 
 /** The `ops.external_ref` entity type under which a US funding ACH's bank payment ref is stored. */
 export const US_FUNDING_REF_TYPE = 'institution_us_funding';
+/** The `ops.case` kind for a US funding request that failed, came back or has no known outcome. */
+export const US_FUNDING_CASE = 'us_funding_failed';
 const QUOTE_TTL_MS = 10 * 60_000;
 /** A claim older than this was abandoned (a crash, or an unavailable provider): the sweep may claim it again. */
 const SENDING_STALE_MS = 10 * 60_000;
@@ -465,7 +467,7 @@ export class InstitutionUsFunding {
   }
 
   private async openCase(req: RequestRow, reason: string, now: Date): Promise<void> {
-    await openCase(this.d.db, { kind: 'us_funding_failed', dedupeKey: `us-funding-case:${req.id}:${reason}`, severity: 'high', payload: { requestId: req.id, institutionId: req.institution_id, reason, amount: { minor: req.amount_minor, currency: req.currency }, reference: req.reference }, now });
+    await openCase(this.d.db, { kind: US_FUNDING_CASE, dedupeKey: `us-funding-case:${req.id}:${reason}`, severity: 'high', payload: { requestId: req.id, institutionId: req.institution_id, reason, amount: { minor: req.amount_minor, currency: req.currency }, reference: req.reference }, now });
     await this.d.audit.record({ actorId: req.requested_by, actorRole: 'system', action: 'institution.us_funding.failed', subject: req.institution_id, reason: `US funding ${reason}`, payload: { requestId: req.id } }, now);
   }
 

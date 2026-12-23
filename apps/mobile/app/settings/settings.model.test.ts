@@ -48,10 +48,10 @@ const rowOf = (s: SettingsState, id: string, locale: Locale = 'en', theme: 'syst
 const ALL = [
   'home-receive-in', 'home-funding-links',
   'home-profile', 'home-qualification',
-  'home-appearance', 'home-notifications', 'home-sign-in-methods',
+  'home-appearance', 'home-notifications', 'home-sign-in-methods', 'home-passkeys',
   'home-referral', 'home-family', 'home-funder-entry', 'home-legal',
 ];
-const ALWAYS = ['home-receive-in', 'home-appearance', 'home-notifications', 'home-legal'];
+const ALWAYS = ['home-receive-in', 'home-appearance', 'home-notifications', 'home-passkeys', 'home-legal'];
 
 describe('TST-UX-001 the groups of the Settings page (T-1945)', () => {
   it('has every row in its group and order, with its icon and tint', async () => {
@@ -59,12 +59,12 @@ describe('TST-UX-001 the groups of the Settings page (T-1945)', () => {
     expect(groups(s).map((g) => [g.title, g.rows.map((r) => [r.id, r.icon, r.tint])])).toEqual([
       ['Money', [['home-receive-in', 'arrow-down-left', 'green'], ['home-funding-links', 'link', 'green']]],
       ['About you', [['home-profile', 'user-round', 'blue'], ['home-qualification', 'shield-check', 'blue']]],
-      ['App', [['home-appearance', 'moon', 'orange'], ['home-notifications', 'bell', 'orange'], ['home-sign-in-methods', 'link', 'orange']]],
+      ['App', [['home-appearance', 'moon', 'orange'], ['home-notifications', 'bell', 'orange'], ['home-sign-in-methods', 'link', 'orange'], ['home-passkeys', 'lock', 'orange']]],
       ['More', [['home-referral', 'gift', 'pink'], ['home-family', 'users', 'pink'], ['home-funder-entry', 'heart-handshake', 'pink'], ['home-legal', 'file-text', 'pink']]],
     ]);
   });
 
-  it('has the four that always show before any read answers, and when all of them fail', async () => {
+  it('has the five that always show before any read answers, and when all of them fail', async () => {
     const waiting = createSettingsModel(deps({ ways: { preferences: 'waits', displayName: 'waits', profile: 'waits', qualification: 'waits', referral: 'waits', signInMethods: 'waits', capabilities: 'waits' } }));
     expect(ids(waiting.store.get())).toEqual(ALWAYS);
     waiting.load();
@@ -193,6 +193,7 @@ describe('TST-UX-001 where the rows lead (T-1945)', () => {
       'home-appearance': '/settings/appearance',
       'home-notifications': '/settings/notifications',
       'home-sign-in-methods': '/settings/sign-in-methods',
+      'home-passkeys': '/settings/passkeys',
       'home-referral': '/settings/referral',
       'home-family': '/funder/family',
       'home-funder-entry': '/funder/plans',
