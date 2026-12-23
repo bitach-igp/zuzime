@@ -171,7 +171,8 @@ export async function runSend(a: SendActivities, input: SendInput, workflowId: s
       replayed = true;
       continue;
     }
-    if (done.held) return { workflowId, transfer: done.transfer, replayed, notified: false, held: true };
+    // Held, or a hold whose return to the sender was recorded: the recipient has nothing to be told.
+    if (done.transfer.state !== 'settled') return { workflowId, transfer: done.transfer, replayed, notified: false, held: done.held };
     // The money has moved: nothing from here on may turn the answer into an error. A failed notification is not re-driven (T-1431, O2).
     // Only the run that settled the transfer gets here, so the recipient is told at most once.
     const notified = await a.notify(done.transfer, workflowId, now).then(() => true, () => false);
@@ -179,7 +180,7 @@ export async function runSend(a: SendActivities, input: SendInput, workflowId: s
   }
 }
 
-/** From a state that is not an end to the hold, or to settled. */
+/** From a state that is not an end to the hold, to settled, or to cancelled when the hold's money is back with the sender. */
 async function advance(a: SendActivities, t: Transfer, workflowId: string, now: Date): Promise<{ transfer: Transfer; held: boolean }> {
   // `pending` is a release that began (the hold left, its journal is posted) and did not finish: it is finished, never posted again.
   if (t.state === 'pending_hold' || t.state === 'pending') return { transfer: await a.release(t, workflowId, now), held: false };
@@ -583,6 +584,12 @@ export class P2pSendService implements SendActivities {
 
   /** A converted hold releases here, at the price fixed when it began; a same-currency one through the hold service. */
   async release(transfer: Transfer, workflowId: string, now: Date): Promise<Transfer> {
+    // The sender's cancel returned the money and stopped before its state (T-1994): it is recorded as `cancel` does, and nothing is paid.
+    // The row is read again: a cancel that has ended the send refuses this release, below.
+    if ((await this.d.holds.holdReversed(workflowId)) && (await this.d.transfers.get(transfer.id))?.state === 'pending_hold') {
+      await this.d.limits.giveBack(usageKey(workflowId));
+      return this.d.holds.cancel(transfer.id, transfer.fromPartyId!, now);
+    }
     if (!transfer.conversion) return this.d.holds.release(transfer, workflowId, now);
     if (transfer.state !== 'pending_hold' && transfer.state !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot release a transfer that is ${transfer.state}`);
     if (transfer.state === 'pending_hold' && (!transfer.holdReleasesAt || Date.parse(transfer.holdReleasesAt) > now.getTime())) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The hold has not expired yet');
@@ -595,7 +602,7 @@ export class P2pSendService implements SendActivities {
       effectiveAt: now,
       postings: await this.legs(transfer, pending),
       metadata: { workflowId, heldUntil: transfer.holdReleasesAt, ...conversionMetadata(transfer) },
-    });
+    }, this.d.holds.endsOnce(transfer, 'release'));
     // A pending row already left its hold (a release that died before it settled): the journal above is the one already posted, and only the settle is left.
     const released = transfer.state === 'pending' ? transfer : await this.d.transfers.apply(transfer.id, 'release_hold', now, { reason: 'hold expired' });
     return this.d.transfers.apply(released.id, 'settle', now, { journalId: journal.id });
