@@ -4,13 +4,25 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { APP_LINK_PATHS, LINK_HOST, systemPathFor } from './deep-links.ts';
-import { TABS, visibleTabs } from './navigation.ts';
+import { memoryRouter, TABS, visibleTabs } from './navigation.ts';
 import { ICONS } from './components/icons.generated.ts';
 import type { CapabilityState, ServiceStatus } from './api.ts';
 
 const status = (o: Partial<Record<'card' | 'fx' | 'p2p' | 'payouts' | 'wallet', CapabilityState>> = {}): ServiceStatus => ({ capabilities: { card: 'off', fx: 'off', p2p: 'off', payouts: 'off', wallet: 'off', ...o }, features: { 'growth.referral': false } });
 const keys = (i: Parameters<typeof visibleTabs>[0]) => visibleTabs(i).map((t) => t.key);
 const off = { status: status(), features: {}, requestLinkOn: false, inviteOn: false };
+
+describe('finish (T-1957)', () => {
+  it('goes to the screen and leaves nothing behind it', () => {
+    const r = memoryRouter('/pay');
+    r.push('/pay/amount');
+    r.push('/pay/confirm');
+    r.finish('/(tabs)/home');
+    expect(r.history).toEqual(['/(tabs)/home']);
+    r.back();
+    expect(r.current()).toBe('/(tabs)/home');
+  });
+});
 
 describe('visibleTabs', () => {
   it('with everything off, only Home and Help', () => {

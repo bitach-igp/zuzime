@@ -1,0 +1,322 @@
+// @vitest-environment jsdom
+// T-1942 (TST-UX-001, REQ-UX-001): rows in the app's look. The row with its icon tile, value and check, the avatar,
+// the section title, the banner and the toggle draw with the app's tokens, say what they show and keep their targets.
+import type { ReactNode } from 'react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mobileTheme } from '@zuz/tokens';
+
+const phone = vi.hoisted(() => ({ width: 390, fontScale: 1 }));
+vi.mock('react-native', async (original) => ({
+  ...(await original<object>()),
+  useWindowDimensions: () => ({ width: phone.width, height: 844, scale: 1, fontScale: phone.fontScale }),
+}));
+
+import { initialOf, LocaleProvider, type Locale } from '../i18n.ts';
+import { ThemeOverrideProvider, type ThemeMode } from '../theme.ts';
+import { Avatar } from './Avatar.tsx';
+import { Banner, type BannerTone } from './Banner.tsx';
+import { IconTile, type TileTint } from './IconTile.tsx';
+import * as index from './index.ts';
+import { ListRow } from './ListRow.tsx';
+import { SectionTitle } from './SectionTitle.tsx';
+import { Toggle } from './Toggle.tsx';
+
+afterEach(() => {
+  cleanup();
+  phone.width = 390;
+  phone.fontScale = 1;
+});
+
+const show = (node: ReactNode, mode: ThemeMode = 'light', locale: Locale = 'en') =>
+  render(
+    <ThemeOverrideProvider value={mode}>
+      <LocaleProvider value={locale}>{node}</LocaleProvider>
+    </ThemeOverrideProvider>,
+  );
+/** A token colour as jsdom reports it. */
+const rgb = (hex: string) => {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return `rgb(${r}, ${g}, ${b})`;
+};
+const css = (el: Element) => getComputedStyle(el);
+/** The names of the icon files drawn inside an element, in order. */
+const icons = (el: Element) => Array.from(el.querySelectorAll('img')).map((i) => /([a-z0-9-]+)\.png$/.exec(i.getAttribute('src') ?? '')?.[1]);
+const nothing = () => undefined;
+const light = mobileTheme.light;
+
+describe('TST-UX-001 IconTile', () => {
+  it.each(['light', 'dark'] as const)('is its tint behind a 20-point icon, 40 or small 36, and hidden (%s)', (mode) => {
+    const tints: readonly TileTint[] = ['blue', 'green', 'orange', 'pink'];
+    show(<>{tints.map((t) => <IconTile key={t} name="link" tint={t} testID={t} />)}<IconTile name="bell" tint="blue" small testID="small" /></>, mode);
+    const th = mobileTheme[mode];
+    for (const t of tints) {
+      const tile = css(screen.getByTestId(t));
+      expect([tile.backgroundColor, tile.width, tile.height, tile.borderTopLeftRadius]).toEqual([rgb(th.color.tint[t].fill), '40px', '40px', '14px']);
+      expect(screen.getByTestId(t).querySelector('feFlood')?.getAttribute('flood-color')).toBe(th.color.tint[t].ink);
+      expect(screen.getByTestId(t).querySelector('[aria-hidden="true"]')).not.toBeNull();
+    }
+    const small = css(screen.getByTestId('small'));
+    expect([small.width, small.height, small.borderTopLeftRadius]).toEqual(['36px', '36px', '12px']);
+    expect(css(screen.getByTestId('small').firstElementChild!).width).toBe('20px');
+  });
+});
+
+describe('TST-UX-001 ListRow', () => {
+  it('has an icon that is not spoken and a value that is, and is no button without a press handler', () => {
+    show(<ListRow title="Appearance" value="Light" icon={{ name: 'moon', tint: 'orange', small: true }} testID="r" />);
+    const row = screen.getByTestId('r');
+    expect(icons(row)).toEqual(['moon']);
+    expect(row.querySelector('img')!.closest('[aria-hidden="true"]')).not.toBeNull();
+    expect(row.textContent).toBe('AppearanceLight');
+    expect(screen.queryByRole('button')).toBeNull();
+    const value = css(screen.getByText('Light'));
+    expect([value.fontSize, value.lineHeight, value.fontWeight, value.color]).toEqual(['14px', '20px', '400', rgb(light.color.text.secondary)]);
+  });
+
+  it.each([
+    [{ title: 'Legal' }, 'Legal'],
+    [{ title: 'Coffee', subtitle: 'Today' }, 'Coffee. Today'],
+    [{ title: 'Appearance', value: 'Light' }, 'Appearance. Light'],
+    [{ title: 'Profile', subtitle: 'In Israel', value: 'Student' }, 'Profile. In Israel. Student'],
+  ])('is named by title, subtitle and value in that order (%o)', (props, name) => {
+    const onPress = vi.fn();
+    show(<ListRow {...props} onPress={onPress} testID="r" />);
+    fireEvent.click(screen.getByRole('button', { name }));
+    expect(onPress).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['en', 'he'] as const)('says it is selected, and shows a check in place of the chevron (%s)', (locale) => {
+    show(
+      <>
+        <ListRow title="a" selected onPress={nothing} testID="on" />
+        <ListRow title="b" selected={false} onPress={nothing} testID="off" />
+        <ListRow title="c" selected testID="still" />
+      </>,
+      'light',
+      locale,
+    );
+    expect(['on', 'off', 'still'].map((id) => screen.getByTestId(id).getAttribute('aria-selected') ?? screen.getByTestId(id).getAttribute('aria-pressed'))).toEqual(['true', 'false', 'true']);
+    expect(icons(screen.getByTestId('on'))).toEqual(['check']);
+    expect(icons(screen.getByTestId('off'))).toEqual([]);
+    expect(icons(screen.getByTestId('still'))).toEqual(['check']);
+    expect(screen.getByTestId('on').textContent).toBe('a');
+  });
+
+  it('keeps the states a screen passes beside selected', () => {
+    const onPress = vi.fn();
+    show(<ListRow title="a" selected accessibilityState={{ busy: true, disabled: true }} onPress={onPress} testID="r" />);
+    const row = screen.getByTestId('r');
+    expect(['aria-pressed', 'aria-busy', 'aria-disabled'].map((a) => row.getAttribute(a))).toEqual(['true', 'true', 'true']);
+    fireEvent.click(row);
+    expect(onPress).not.toHaveBeenCalled();
+  });
+
+  it('is at least 56 high, 62 with a subtitle, never fixed, with no line between rows', () => {
+    show(
+      <div data-testid="rows">
+        <ListRow title="a" testID="one" onPress={nothing} />
+        <ListRow title="b" subtitle="c" testID="two" />
+      </div>,
+    );
+    const inner = (id: string) => css(id === 'one' ? screen.getByTestId(id).firstElementChild! : screen.getByTestId(id).firstElementChild!);
+    expect([inner('one').minHeight, inner('two').minHeight]).toEqual([`${light.size.row}px`, `${light.size.rowTwoLine}px`]);
+    expect(['', 'auto']).toContain(inner('one').height);
+    expect(screen.getByTestId('rows').children).toHaveLength(2);
+  });
+
+  it('writes its title 16 at 500, and 15 at 600 beside an amount; money in takes the success colour', () => {
+    show(
+      <>
+        <ListRow title="plain" trailing="Pending" />
+        <ListRow title="out" trailing="-₪18.00" />
+        <ListRow title="in" trailing="+$250.00" amountTone="in" />
+      </>,
+    );
+    const type = (s: string) => [css(screen.getByText(s)).fontSize, css(screen.getByText(s)).fontWeight];
+    expect(type('plain')).toEqual(['16px', '500']);
+    expect(type('out')).toEqual(['15px', '600']);
+    expect(type('in')).toEqual(['15px', '600']);
+    expect(type('-₪18.00')).toEqual(['15px', '600']);
+    expect(css(screen.getByText('+$250.00')).color).toBe(rgb(light.color.money.in));
+    expect(css(screen.getByText('-₪18.00')).color).toBe(rgb(light.color.text.primary));
+  });
+
+  it('points onward with an icon when it can be pressed and shows nothing else at the end', () => {
+    show(
+      <>
+        <ListRow title="a" onPress={nothing} testID="a" />
+        <ListRow title="b" value="v" onPress={nothing} testID="b" />
+        <ListRow title="c" trailing="✓" onPress={nothing} testID="c" />
+        <ListRow title="d" testID="d" />
+      </>,
+    );
+    expect(['a', 'b', 'c', 'd'].map((id) => icons(screen.getByTestId(id)))).toEqual([['chevron-right'], ['chevron-right'], [], []]);
+  });
+
+  /** Whether a text sits in the column that holds the title. */
+  const under = (title: string, text: string) => screen.getByText(title).parentElement === screen.getByText(text).parentElement;
+  it.each([
+    [390, 1, false],
+    [340, 1.3, false],
+    [339, 1, true],
+    [320, 1, true],
+    [390, 1.31, true],
+    [430, 2, true],
+  ])('at %i wide with text at %f, value and amount move under the title: %s', (width, fontScale, moved) => {
+    phone.width = width;
+    phone.fontScale = fontScale;
+    show(
+      <>
+        <ListRow title="t" value="Dollars" trailing="-₪18.00" testID="r" />
+        <ListRow title="mark" trailing="✓" />
+      </>,
+    );
+    expect([under('t', 'Dollars'), under('t', '-₪18.00')]).toEqual([moved, moved]);
+    expect(under('mark', '✓')).toBe(false);
+    expect(screen.getByTestId('r').textContent).toBe('tDollars-₪18.00');
+  });
+});
+
+describe('TST-UX-001 Avatar', () => {
+  it.each([
+    ['Dana E.', 'D'],
+    ['  dana', 'D'],
+    ['דנה', 'ד'],
+    ['e\u0301mile', 'E\u0301'],
+    ['\u{1F600} Sam', '\u{1F600}'],
+    ['\u{1F468}\u200D\u{1F469} home', '\u{1F468}\u200D\u{1F469}'],
+    ['\u{1F44D}\u{1F3FD}', '\u{1F44D}\u{1F3FD}'],
+    ['\u{1F1EE}\u{1F1F1}', '\u{1F1EE}\u{1F1F1}'],
+    ['\u200Fdana', 'D'],
+    ['<b>', '<'],
+    ['', ''],
+    ['   ', ''],
+  ])('the letter of %j is %j', (name, letter) => {
+    expect(initialOf(name)).toBe(letter);
+  });
+
+  it('is a circle of 44, or 60, in the avatar colours, and hidden from screen readers', () => {
+    show(
+      <>
+        <Avatar name="Dana E." testID="a" />
+        <Avatar name="Avi" large tone="pink" testID="b" />
+      </>,
+    );
+    const a = screen.getByTestId('a');
+    const b = screen.getByTestId('b');
+    expect([css(a).minWidth, css(a).minHeight, css(b).minWidth, css(b).minHeight]).toEqual(['44px', '44px', '60px', '60px']);
+    expect([css(a).backgroundColor, css(screen.getByText('D')).color]).toEqual([rgb(light.color.avatar.fill), rgb(light.color.avatar.ink)]);
+    expect([css(b).backgroundColor, css(screen.getByText('A')).color]).toEqual([rgb(light.color.tint.pink.fill), rgb(light.color.tint.pink.ink)]);
+    expect([a.getAttribute('aria-hidden'), b.getAttribute('aria-hidden')]).toEqual(['true', 'true']);
+  });
+
+  it('grows with the text, so a large letter stays inside its circle', () => {
+    phone.fontScale = 2;
+    show(<Avatar name="Dana" testID="a" />);
+    const a = css(screen.getByTestId('a'));
+    expect(a.minWidth).toBe(a.minHeight);
+    expect(parseFloat(a.minHeight)).toBeGreaterThanOrEqual(parseFloat(css(screen.getByText('D')).lineHeight));
+  });
+
+  it.each([undefined, '', '  '])('shows a person when there is no name (%j)', (name) => {
+    show(<Avatar {...(name === undefined ? {} : { name })} testID="a" />);
+    expect(icons(screen.getByTestId('a'))).toEqual(['user-round']);
+    expect(screen.getByTestId('a').textContent).toBe('');
+  });
+});
+
+describe('TST-UX-001 SectionTitle', () => {
+  it('is a heading, 18 at 700, with an action of 44 points at the end', () => {
+    const onPress = vi.fn();
+    show(<SectionTitle title="Recent activity" action={{ label: 'See all', onPress, testID: 'all' }} />);
+    const heading = screen.getByRole('heading', { name: 'Recent activity' });
+    expect([css(heading).fontSize, css(heading).fontWeight]).toEqual(['18px', '700']);
+    const action = screen.getByRole('button', { name: 'See all' });
+    expect(action).toBe(screen.getByTestId('all'));
+    expect(parseFloat(css(action).minHeight)).toBeGreaterThanOrEqual(44);
+    expect(parseFloat(css(action).minWidth)).toBeGreaterThanOrEqual(44);
+    expect([css(screen.getByText('See all')).fontSize, css(screen.getByText('See all')).fontWeight]).toEqual(['14px', '600']);
+    fireEvent.click(action);
+    expect(onPress).toHaveBeenCalledTimes(1);
+  });
+
+  it('is small and secondary for a group of rows, with no action', () => {
+    show(<SectionTitle title="Money" small />);
+    const heading = css(screen.getByRole('heading', { name: 'Money' }));
+    expect([heading.fontSize, heading.fontWeight, heading.color]).toEqual(['14px', '600', rgb(light.color.text.secondary)]);
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+});
+
+describe('TST-UX-001 Banner', () => {
+  const TONES: readonly [BannerTone, string, string, string][] = [
+    ['info', light.color.action.primarySubtle, light.color.action.onSubtle, 'bell'],
+    ['success', light.color.status.successSubtle, light.color.status.success, 'check'],
+    ['warning', light.color.status.warningSubtle, light.color.status.warning, 'bell'],
+    ['danger', light.color.status.dangerSubtle, light.color.status.danger, 'bell'],
+  ];
+  it.each(TONES)('%s: radius 20, no side bar, its fill and a small icon tile', (tone, fill, ink, icon) => {
+    show(<Banner tone={tone} title="T" body="B" testID="b" />);
+    const banner = screen.getByTestId('b');
+    expect([css(banner).backgroundColor, css(banner).borderTopLeftRadius]).toEqual([rgb(fill), '20px']);
+    expect(['', '0px', 'medium']).toContain(css(banner).borderLeftWidth);
+    expect(icons(banner)).toEqual([icon]);
+    expect(banner.querySelector('feFlood')?.getAttribute('flood-color')).toBe(ink);
+    expect(banner.textContent).toBe('TB');
+    expect(banner.getAttribute('role')).toBe(tone === 'danger' ? 'alert' : 'region');
+    expect(banner.getAttribute('aria-live')).toBe('polite');
+  });
+
+  it('keeps its action', () => {
+    const onPress = vi.fn();
+    show(<Banner tone="info" body="B" action={{ label: 'Try again', onPress }} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(onPress).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('TST-UX-001 Toggle', () => {
+  it('has the row’s height and type, and keeps its role and state', () => {
+    const onChange = vi.fn();
+    show(
+      <>
+        <Toggle label="Online" value onChange={onChange} testID="one" />
+        <Toggle label="Abroad" hint="Outside Israel" value={false} onChange={nothing} testID="two" />
+      </>,
+    );
+    const one = screen.getByRole('switch', { name: 'Online' });
+    expect([css(one).minHeight, css(screen.getByTestId('two')).minHeight]).toEqual([`${light.size.row}px`, `${light.size.rowTwoLine}px`]);
+    expect([css(screen.getByText('Online')).fontSize, css(screen.getByText('Online')).fontWeight]).toEqual(['16px', '500']);
+    expect(one.getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(one);
+    expect(onChange).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('TST-UX-001 Hebrew order', () => {
+  it.each([
+    ['en', 'ltr'],
+    ['he', 'rtl'],
+  ] as const)('the row, the toggle, the section title and the banner run in the reading order on the web (%s)', (locale, direction) => {
+    show(
+      <>
+        <ListRow title="a" testID="row" />
+        <ListRow title="b" onPress={nothing} testID="button" />
+        <Toggle label="c" value onChange={nothing} testID="toggle" />
+        <SectionTitle title="d" testID="section" />
+        <Banner tone="info" body="e" testID="banner" />
+      </>,
+      'light',
+      locale,
+    );
+    const laidOut = [screen.getByTestId('row').firstElementChild!, screen.getByTestId('button').firstElementChild!, ...['toggle', 'section', 'banner'].map((id) => screen.getByTestId(id))];
+    expect(laidOut.map((e) => css(e).direction)).toEqual(Array(5).fill(direction));
+  });
+});
+
+describe('TST-UX-001 the shared index', () => {
+  it('gives the new parts', () => {
+    expect([index.IconTile, index.Avatar, index.SectionTitle]).toEqual([IconTile, Avatar, SectionTitle]);
+  });
+});

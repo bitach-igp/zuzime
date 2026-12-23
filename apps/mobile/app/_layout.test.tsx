@@ -118,6 +118,49 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('after a flow (T-1957)', () => {
+  it('a signed-in member stays on the identity check; a consent owed goes first; signed out stays', async () => {
+    const { guard } = await layoutFor('preview');
+    expect(guard(true, ['(auth)', 'kyc'])).toBeUndefined();
+    expect(guard(true, ['(auth)', 'kyc'], undefined, true)).toContain('/(auth)/consent');
+    expect(guard(false, ['(auth)', 'kyc'])).toBeUndefined();
+  });
+
+  it('finish closes what is above the first screen only when there is something to close, then replaces', async () => {
+    const { bindRouter } = await layoutFor('preview');
+    for (const open of [true, false]) {
+      const calls: string[] = [];
+      const expo = { push: () => undefined, back: () => undefined, replace: (h: string) => void calls.push(`replace ${h}`), canDismiss: () => open, dismissAll: () => void calls.push('dismissAll') };
+      bindRouter(expo as never).finish('/(tabs)/home');
+      expect(calls).toEqual(open ? ['dismissAll', 'replace /(tabs)/home'] : ['replace /(tabs)/home']);
+    }
+  });
+
+  it('a press on a tab leaves nothing behind it', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { deps } = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok' });
+    deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    const router = memoryRouter('/pay/amount');
+    router.push('/pay/confirm');
+    render(<RootLayoutView deps={deps} router={router} segments={['pay', 'confirm']} />);
+    await act(async () => undefined);
+    fireEvent.click(screen.getByRole('tab', { name: new RegExp(COPY_EN['tabs.card']) }));
+    expect(router.history).toEqual(['/card']);
+  });
+
+  it('the app binds the record of spent passes to the browser storage, and a sign-out keeps it', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const { spentFlows } = await import('../src/spent-flows.ts');
+    const { uuidv7 } = await import('@zuz/domain');
+    const storage = new MemoryStorage() as unknown as Storage;
+    const deps = createRootDeps(config, { storage });
+    const id = uuidv7();
+    spentFlows.mark('member-1', id);
+    deps.session.signOut();
+    expect(storage.getItem('zuz.spentFlows.member-1')).toContain(id);
+  });
+});
+
 describe('routing on the session', () => {
   it('signed out, it routes to (auth)/sign-in; signed in, to (tabs)/home', async () => {
     const { RootLayoutView, createRootDeps } = await layoutFor('preview');
@@ -1572,7 +1615,7 @@ describe('the member\'s appearance reaches every screen (T-1021, TST-UX-003)', (
     const model = createAppearanceModel({ preferences: { get: async () => ({ receiveCurrency: 'as_sent', theme: 'dark' }), set: async (p) => ({ receiveCurrency: 'as_sent', theme: 'dark', ...p }) }, shared });
     render(<LocaleProvider value="en"><AppearanceView model={model} /></LocaleProvider>);
     await act(async () => undefined);
-    expect(['system', 'light', 'dark'].map((v) => screen.getByTestId(`appearance-${v}`).textContent)).toEqual(['SystemFollow the light or dark setting of your phone.›', 'Light›', 'Dark✓']);
+    expect(['system', 'light', 'dark'].map((v) => screen.getByTestId(`appearance-${v}`).textContent)).toEqual(['SystemFollow the light or dark setting of your phone.', 'Light', 'Dark✓']);
     await act(async () => void fireEvent.click(screen.getByTestId('appearance-light')));
     expect(screen.getByTestId('appearance-light').textContent).toBe('Light✓');
     expect(shared.store.get().theme).toBe('light');
