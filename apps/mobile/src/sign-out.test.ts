@@ -13,7 +13,7 @@ const accessFor = (party: string, n: number) => `h.${btoa(JSON.stringify({ sub: 
 const tokens = (party: string, n = 1): TokenPair => ({ accessToken: accessFor(party, n), refreshToken: `REFRESH-SECRET-${party}-${n}`, accessExpiresAt: '2030-01-01T00:00:00.000Z' });
 const ANAS = tokens(ANA).refreshToken;
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
-const answered = (status: number) => new ApiError(status, { type: 'about:blank', title: 'x', status, code: 'VALIDATION_FAILED' });
+const answered = (status: number, extra: Record<string, unknown> = {}) => new ApiError(status, { type: 'about:blank', title: 'x', status, code: 'VALIDATION_FAILED', ...extra });
 
 /** Timers that run when the test says so. */
 function handTimer() {
@@ -48,9 +48,10 @@ function setup(answers: (() => Promise<unknown>)[] = [], session: Session = memo
     return (answers[calls.length - 1] ?? (async () => undefined))();
   };
   const hand = handTimer();
-  const signOut = createSignOut({ session, client, afterClear: () => void order.push(session.current() ? 'afterClear while signed in' : 'afterClear'), timer: hand.timer });
+  const recheck = vi.fn(async () => undefined);
+  const signOut = createSignOut({ session, client, afterClear: () => void order.push(session.current() ? 'afterClear while signed in' : 'afterClear'), recheck, timer: hand.timer });
   session.signIn(tokens(ANA));
-  return { session, signOut, calls, order, ...hand };
+  return { session, signOut, calls, order, recheck, ...hand };
 }
 
 describe('sign out (T-1743, REQ-AUTH-007)', () => {
@@ -153,6 +154,24 @@ describe('sign out (T-1743, REQ-AUTH-007)', () => {
       expect(s.waiting.size).toBe(0);
     });
 
+    it('after a 429 that says how long: that long, at most 90 seconds; without a usable number, the usual wait', async () => {
+      for (const [retryAfterSeconds, ms] of [[1, 1_000], [42, 42_000], [90, 90_000], [3_600, 90_000], [undefined, REPEAT_AFTER_MS], [0, REPEAT_AFTER_MS], [-5, REPEAT_AFTER_MS], [Number.NaN, REPEAT_AFTER_MS], ['42', REPEAT_AFTER_MS]] as const) {
+        const s = setup([() => Promise.reject(answered(429, { retryAfterSeconds }))]);
+        s.signOut();
+        await flush();
+        expect([...s.waiting].map((w) => w.ms), String(retryAfterSeconds)).toEqual([ms]);
+        await s.pass(ms);
+        expect(s.calls, String(retryAfterSeconds)).toHaveLength(2);
+      }
+    });
+
+    it('only a 429 sets the wait', async () => {
+      const s = setup([() => Promise.reject(answered(503, { retryAfterSeconds: 42 }))]);
+      s.signOut();
+      await flush();
+      expect([...s.waiting].map((w) => w.ms)).toEqual([REPEAT_AFTER_MS]);
+    });
+
     it('any other answer is final', async () => {
       for (const status of [204, 400, 401, 403, 404, 409, 422]) {
         const s = setup([status === 204 ? async () => undefined : () => Promise.reject(answered(status))]);
@@ -195,6 +214,98 @@ describe('sign out (T-1743, REQ-AUTH-007)', () => {
       await s.pass(REPEAT_AFTER_MS);
       expect(s.calls.map((c) => c.token)).toEqual([ANAS, ANAS]);
       expect(s.session.current()).toEqual(tokens(BEN));
+    });
+  });
+
+  // A call already out may end the session of a member who is back, so the app asks at once whether that session still lives.
+  describe('a sign-in while a call is out', () => {
+    /** A client answer that the test gives when it says so. */
+    function held() {
+      let settle!: (outcome: Promise<unknown>) => void;
+      const answer = new Promise<unknown>((resolve) => void (settle = resolve));
+      answer.catch(() => undefined); // one that no call asked for
+      return { answer: () => answer, settle };
+    }
+    const outcomes: [string, () => Promise<unknown>][] = [
+      ['a 204', async () => undefined],
+      ['a 401', () => Promise.reject(answered(401))],
+      ['a 503', () => Promise.reject(answered(503))],
+      ['no network', () => Promise.reject(new TypeError('Network request failed'))],
+    ];
+    for (const [name, outcome] of outcomes) {
+      it(`of the same member, the first call ending in ${name}: one check once it has ended, and no repeat`, async () => {
+        const first = held();
+        const s = setup([first.answer]);
+        s.signOut();
+        await flush();
+        s.session.signIn(tokens(ANA, 2));
+        await flush();
+        expect(s.recheck).not.toHaveBeenCalled();
+        first.settle(outcome());
+        await flush();
+        expect(s.recheck).toHaveBeenCalledTimes(1);
+        expect(s.waiting.size).toBe(0);
+        expect(s.calls).toHaveLength(1);
+      });
+
+      it(`of the same member while the repeat is out, ending in ${name}: one check`, async () => {
+        const second = held();
+        const s = setup([() => Promise.reject(answered(503)), second.answer]);
+        s.signOut();
+        await flush();
+        await s.pass(REPEAT_AFTER_MS);
+        s.session.signIn(tokens(ANA, 2));
+        await flush();
+        expect(s.recheck).not.toHaveBeenCalled();
+        second.settle(outcome());
+        await flush();
+        expect(s.recheck).toHaveBeenCalledTimes(1);
+        expect(s.calls).toHaveLength(2);
+        expect(s.waiting.size).toBe(0);
+      });
+    }
+
+    it('of the same member, the call dropped at the limit: one check', async () => {
+      const s = setup([() => new Promise<never>(() => undefined)]);
+      s.signOut();
+      await flush();
+      s.session.signIn(tokens(ANA, 2));
+      await s.pass(ANSWER_LIMIT_MS);
+      expect(s.recheck).toHaveBeenCalledTimes(1);
+      expect(s.waiting.size).toBe(0);
+    });
+
+    it('of another member, or of nobody: no check', async () => {
+      for (const next of [tokens(BEN), undefined]) {
+        for (const [name, outcome] of outcomes) {
+          const [first, second] = [held(), held()];
+          const s = setup([first.answer, second.answer]);
+          s.signOut();
+          await flush();
+          if (next) s.session.signIn(next);
+          first.settle(outcome());
+          await flush();
+          await s.pass(REPEAT_AFTER_MS);
+          second.settle(outcome());
+          await flush();
+          expect(s.recheck, name).not.toHaveBeenCalled();
+        }
+      }
+    });
+
+    it('a check that rejects or throws, or none at all (web), changes nothing', async () => {
+      for (const recheck of [() => Promise.reject(new Error('boom')), () => { throw new Error('boom'); }, undefined]) {
+        const session = memorySession('install-1');
+        session.signIn(tokens(ANA));
+        const first = held();
+        const signOut = createSignOut({ session, client: first.answer, afterClear: () => undefined, timer: handTimer().timer, ...(recheck ? { recheck } : {}) });
+        signOut();
+        await flush();
+        session.signIn(tokens(ANA, 2));
+        first.settle(Promise.resolve());
+        await flush();
+        expect(session.current()).toEqual(tokens(ANA, 2));
+      }
     });
   });
 

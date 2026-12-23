@@ -548,6 +548,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
       consent.set({ pending: false });
       signedOut();
     },
+    recheck: refresher?.check,
   });
   const opener: Opener = { openURL: (url) => Linking.openURL(url).then(() => undefined), openSettings: () => Linking.openSettings() };
   // This device only, as the install id; the browser's storage on web (T-1900).

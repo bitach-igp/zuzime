@@ -347,11 +347,11 @@ describe('Home qualification row (T-1756)', () => {
 });
 
 describe('Home sign-out row (T-1743, REQ-AUTH-007)', () => {
-  async function home(locale: Locale) {
+  async function home(locale: Locale, accounts: () => Promise<unknown> = wallet.listAccounts) {
     const router = memoryRouter('/(tabs)/home');
     const session = memorySession('install-1');
     session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: 'party-1' }))}.s`, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
-    const api = { wallet, kyc, cards, club: { getCapabilities: off } } as unknown as Api;
+    const api = { wallet: { ...wallet, listAccounts: accounts }, kyc, cards, club: { getCapabilities: off } } as unknown as Api;
     render(
       <RouterProvider value={router}>
         <LocaleProvider value={locale}>
@@ -379,6 +379,7 @@ describe('Home sign-out row (T-1743, REQ-AUTH-007)', () => {
       expect(screen.getByTestId('home-sign-out').textContent).toContain(COPY[locale]['signOut.entry']);
       press('home-sign-out');
       expect(screen.getByTestId('home-sign-out-ask').textContent).toContain(COPY[locale]['signOut.ask']);
+      expect(screen.getByText(COPY[locale]['signOut.ask']).getAttribute('aria-live')).toBe('polite');
       expect(rows().at(-1)).toBe('home-close');
       expect(session.current()).toBeDefined();
       press('home-sign-out-cancel');
@@ -396,5 +397,24 @@ describe('Home sign-out row (T-1743, REQ-AUTH-007)', () => {
       expect(session.current()).toBeUndefined();
       expect(router.current()).toBe('/(auth)/sign-in');
     });
+
+    for (const [name, accounts, shown] of [
+      ['could not load', () => Promise.reject(Object.assign(new Error('down'), { status: 503 })), 'home-retry'],
+      ['is still loading', () => new Promise(() => undefined), 'skeleton'],
+    ] as const) {
+      it(`${locale}: when Home ${name}, the row is there, asks once and signs out`, async () => {
+        const { router, session } = await home(locale, accounts);
+        expect(screen.getByTestId(shown)).toBeTruthy();
+        expect(screen.getByTestId('home-sign-out').textContent).toContain(COPY[locale]['signOut.entry']);
+        press('home-sign-out');
+        press('home-sign-out-cancel');
+        expect(session.current()).toBeDefined();
+        press('home-sign-out');
+        expect(screen.getByTestId('home-sign-out-ask').textContent).toContain(COPY[locale]['signOut.ask']);
+        press('home-sign-out-confirm');
+        expect(session.current()).toBeUndefined();
+        expect(router.current()).toBe('/(auth)/sign-in');
+      });
+    }
   }
 });

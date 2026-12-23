@@ -30,6 +30,8 @@ export interface SessionRefresher {
   restore(): Promise<void>;
   /** The access token to send: refreshed first when within the skew of expiry; undefined while signed out. Never rejects. */
   accessToken(): Promise<string | undefined>;
+  /** Refreshes now, however long the pair still has (T-1743), so a session the server has ended signs the member out at once. Never rejects. */
+  check(): Promise<void>;
 }
 
 export interface RefresherOptions {
@@ -126,6 +128,13 @@ export function createSessionRefresher({ session, now, refresh, onSignedOut }: R
       if (!current) return undefined;
       if (expiring(current) && now().getTime() >= retryAt) await run(current);
       return session.accessToken();
+    },
+    async check() {
+      await restoring;
+      // A refresh already out may have been answered before what this check is about.
+      await flight;
+      const current = session.current();
+      if (current) await run(current);
     },
   };
 }

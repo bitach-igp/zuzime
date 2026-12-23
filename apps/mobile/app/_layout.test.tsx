@@ -1953,6 +1953,50 @@ describe('sign out clears the phone and ends the server session (T-1743, REQ-AUT
     expect(p.seen.at(-1)).toEqual({ call: 'POST /auth/sign-out', authorization: 'Bearer REFRESH-SECRET-1' });
   });
 
+  describe('the member signs in again while the call is out', () => {
+    async function back(platform: (p: ReturnType<typeof phone>) => object, refresh?: () => Promise<Response>) {
+      const { createRootDeps } = await layoutFor('preview');
+      const p = phone();
+      let answer!: (r: Response) => void;
+      p.answers.signOut = () => new Promise<Response>((resolve) => void (answer = resolve));
+      if (refresh) p.answers.refresh = refresh;
+      const deps = createRootDeps(api, platform(p));
+      await deps.restore;
+      if (!deps.session.current()) deps.session.signIn(pair(1));
+      await settle();
+      deps.signOut();
+      await settle();
+      deps.session.signIn(pair(5));
+      await settle();
+      const told = vi.fn();
+      deps.watchSignOut?.(told);
+      answer(new Response(null, { status: 204 }));
+      await settle();
+      return { p, deps, told, refreshes: p.seen.filter((c) => c.call === 'POST /auth/token/refresh').map((c) => c.authorization) };
+    }
+
+    it('a session the server ended leads to sign-in at once', async () => {
+      const r = await back((p) => p.platform, async () => json({ type: 'about:blank', title: 'x', status: 401, code: 'UNAUTHENTICATED' }, 401));
+      expect(r.refreshes).toEqual(['Bearer REFRESH-SECRET-5']);
+      expect(r.deps.session.current()).toBeUndefined();
+      expect(r.told).toHaveBeenCalledTimes(1);
+      expect(r.p.items.has('zuz.session')).toBe(false);
+    });
+
+    it('one that still lives keeps the member in', async () => {
+      const r = await back((p) => p.platform);
+      expect(r.refreshes).toEqual(['Bearer REFRESH-SECRET-5']);
+      expect(r.deps.session.current()).toMatchObject({ refreshToken: 'REFRESH-SECRET-2' });
+      expect(r.told).not.toHaveBeenCalled();
+    });
+
+    it('the web has no refresh, so nothing is asked', async () => {
+      const r = await back((p) => ({ fetch: p.platform.fetch }));
+      expect(r.refreshes).toEqual([]);
+      expect(r.deps.session.current()).toEqual(pair(5));
+    });
+  });
+
   describe('through the layout', () => {
     afterEach(() => {
       nav.native = undefined;
