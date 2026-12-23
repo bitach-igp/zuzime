@@ -17,6 +17,7 @@ import { createEsimModel, forgetEsimPurchase, heldPurchases } from './esim.model
 import { createHubModel } from './hub.model.ts';
 import { ClubHubView } from './index.tsx';
 import { EsimPlansView } from './esim.tsx';
+import { QrCode } from '../../src/components/index.ts';
 
 // The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
 const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[], width: 390, fontScale: 1 }));
@@ -1049,5 +1050,46 @@ describe('M25 the add-on tiles (T-1950, TST-UX-001)', () => {
     phone.width = width;
     phone.fontScale = fontScale;
     expect(basis(await tiles())).toEqual(['100%', '100%']);
+  });
+});
+
+describe('M27 the activation code box (T-1950)', () => {
+  const payload = 'LPA:1$smdp.example.com$ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+
+  it('at 320 wide and 200% text it stays inside its card, keeps the quiet zone, and the code under it wraps', () => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    render(<QrCode payload={payload} label="code" />);
+    const box = getComputedStyle(screen.getByTestId('qr'));
+    expect(box.maxWidth).toBe('100%');
+    expect(box.paddingLeft).toBe('16px');
+    expect(box.paddingRight).toBe('16px');
+    const text = getComputedStyle(screen.getByText(payload));
+    expect(text.wordWrap || text.overflowWrap).toBe('break-word');
+    expect(text.whiteSpace).not.toBe('nowrap');
+  });
+});
+
+describe('the unit of a data allowance (T-1950)', () => {
+  const entitlements = { 'esim.dataGb': { remaining: '5', limit: '5', unit: 'gb' }, 'concierge.calls': { remaining: '3', limit: '3', unit: 'calls' } };
+
+  it('the club says GB, and leaves another unit as it is', async () => {
+    const club = { getCapabilities: async () => ({ features: {}, entitlements }) } as unknown as ClubApi;
+    render(
+      <RouterProvider value={memoryRouter('/club')}>
+        <ClubHubView model={createHubModel({ club, router: memoryRouter('/club') })} />
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    expect(document.body.textContent).toContain(t('hub.entitlement.left', 'en', { n: 5, unit: 'GB' }));
+    expect(document.body.textContent).toContain(t('hub.entitlement.left', 'en', { n: 3, unit: 'calls' }));
+    expect(document.body.textContent).not.toContain('5 gb');
+  });
+
+  it('the plans say GB for the credit that is left', async () => {
+    const club = { listCatalogue: async () => ({ items: [plan] }), getCapabilities: async () => ({ features: {}, entitlements: { 'esim.data': entitlements['esim.dataGb'] } }) } as unknown as ClubApi;
+    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
+    render(<EsimPlansView model={model} />);
+    await waitFor(() => expect(document.body.textContent).toContain(t('esim.credit.left', 'en', { n: 5, unit: 'GB' })));
   });
 });

@@ -3,7 +3,7 @@ import { useEffect, useMemo } from 'react';
 import { Platform, Pressable, useWindowDimensions, View } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { Banner, Card, EmptyState, IconTile, ListRow, Screen, SectionTitle, Skeleton, Txt, type IconName, type TileTint } from '../../src/components/index.ts';
-import { isRtl, t, useLocale, type CopyKey } from '../../src/i18n.ts';
+import { isRtl, t, unitName, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
@@ -45,7 +45,7 @@ export function ClubHubView({ model }: { model: HubModel }) {
           <SectionTitle title={t('hub.entitlements', locale)} />
           <Card>
             {s.entitlements.map((e, i) => (
-              <ListRow key={e.key} title={t(e.copyKey, locale)} icon={TILES[e.key.split('.')[0]!] ?? OTHER} {...(e.resetsAt ? { subtitle: t('hub.entitlement.resets', locale, { date: e.resetsAt.slice(0, 10) }) } : {})} trailing={t('hub.entitlement.left', locale, { n: e.remaining, unit: e.unit })} last={i === s.entitlements.length - 1} />
+              <ListRow key={e.key} title={t(e.copyKey, locale)} icon={TILES[e.key.split('.')[0]!] ?? OTHER} {...(e.resetsAt ? { subtitle: t('hub.entitlement.resets', locale, { date: e.resetsAt.slice(0, 10) }) } : {})} trailing={t('hub.entitlement.left', locale, { n: e.remaining, unit: unitName(e.unit) })} last={i === s.entitlements.length - 1} />
             ))}
           </Card>
         </View>

@@ -1731,7 +1731,7 @@ const he: Record<CopyKey, string> = {
   'card.tokens.deleted': 'הוסר',
   'card.stepUp': 'אשרו עם מפתח הגישה כדי להמשיך.',
   // DRAFT, unreviewed (T-1950): joins the open Hebrew copy review.
-  'card.controls.closed.title': 'הכרטיס שלך סגור',
+  'card.controls.closed.title': 'הכרטיס שלכם סגור',
   // DRAFT, unreviewed (T-1950): joins the open Hebrew copy review.
   'card.controls.closed.body': 'לכרטיס סגור אין הגדרות שאפשר לשנות.',
   'card.controls.title': 'הגדרות כרטיס',
@@ -2868,6 +2868,9 @@ export function t(key: CopyKey, locale: Locale, vars: Record<string, string | nu
   const raw = maps[locale][key];
   return raw.replace(/\{(\w+)\}/g, (m, name: string) => (name in vars ? String(vars[name]) : m));
 }
+
+/** A data unit as it is written. The server says `gb`; any other unit stays as sent. */
+export const unitName = (unit: string): string => (unit === 'gb' ? 'GB' : unit);
 
 export const isRtl = (locale: Locale): boolean => locale === 'he';
 

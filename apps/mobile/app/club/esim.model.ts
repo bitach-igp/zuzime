@@ -4,7 +4,7 @@ import { fromWire, zero, type Money } from '@zuz/domain';
 import type { EsimUsage } from '@zuz/ports';
 import { definiteRefusal, errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
-import type { CopyKey } from '../../src/i18n.ts';
+import { unitName, type CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { finish, href, type Router } from '../../src/navigation.ts';
@@ -260,7 +260,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         const [page, caps] = await Promise.all([deps.club.listCatalogue(), deps.club.getCapabilities().catch(() => undefined)]);
         const plans = page.items.filter((i) => i.kind === 'esim').map(planRow);
         const ent = caps?.entitlements['esim.data'];
-        const credit = ent ? { remaining: Number(ent.remaining), unit: ent.unit ?? 'GB' } : undefined;
+        const credit = ent ? { remaining: Number(ent.remaining), unit: unitName(ent.unit ?? 'GB') } : undefined;
         store.patch({ status: plans.length ? 'ready' : 'empty', plans, ...(credit ? { credit } : {}) });
       } catch (e) {
         store.patch({ status: 'error', error: failure(e) });

@@ -1039,6 +1039,11 @@ describe('the look of the card screens (T-1950)', () => {
     expect(shown()).not.toContain(t('card.none.body', 'en'));
   });
 
+  it('in Hebrew the closed-card words address the member in the same number as the card screen title', () => {
+    expect(t('card.title', 'he')).toContain('שלכם');
+    expect(t('card.controls.closed.title', 'he')).toContain('שלכם');
+  });
+
   it('controls with no card at all keep the words of the card screen', async () => {
     mount(CardControlsScreen, {}, async () => ({ items: [] }));
     await settle();
