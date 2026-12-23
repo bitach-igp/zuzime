@@ -89,6 +89,12 @@ export const payKey = (requestId: string): string => `request:${requestId}:pay`;
 const PAY_KEY = /^request:([^:]+):pay(?::[0-9]+)?$/;
 const ENDED: ReadonlySet<Transfer['state']> = new Set(['failed', 'cancelled', 'reversed']);
 
+/** The key of the request a claimed link makes (request-link.ts). It is the service's own: no client names a request by it (T-1993). */
+const CLAIM_KEY = /^request-link:[^:]+:claim$/;
+function clientKey(key: string): void {
+  if (CLAIM_KEY.test(key)) throw new DomainError('VALIDATION_FAILED', 'This Idempotency-Key cannot be used');
+}
+
 /** The answer to a payment whose request is no longer open: 409 with the request's state. */
 export class RequestClosedError extends DomainError {
   constructor(status: RequestStatus) {
@@ -143,6 +149,7 @@ export class PaymentRequestService {
 
   /** POST /requests. Idempotent by key. */
   async create(requesterPartyId: string, body: unknown, key: string, now: Date): Promise<PaymentRequestView> {
+    clientKey(key);
     const b = (body ?? {}) as { payerPartyId?: unknown; amount?: unknown; note?: unknown };
     // A repeat answers what is stored, whatever has happened since to the payer (T-1961).
     const stored = await this.byKey(key);
@@ -164,6 +171,7 @@ export class PaymentRequestService {
 
   /** POST /splits: one request per other participant, all or none, once per key (T-1961). */
   async split(requesterPartyId: string, body: unknown, key: string, now: Date): Promise<SplitView> {
+    clientKey(key);
     // A repeat answers the member's own stored split before anything in the body is checked: a participant may have left since.
     // The lock makes a repeat that overtakes the first call wait for it.
     const stored = await this.db.transaction((tx) => this.lockedSplit(tx, key));
