@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 // T-1374 TST-WAL-015: the funding-links screen in English and Hebrew: rows, empty state, the confirmation sentence before any end call,
 // the invite button, and the Settings row only with the flag on.
+import { createSharedAppearance, SharedAppearanceProvider } from './appearance.model.ts';
+import { SettingsView } from './index.tsx';
+import { createSettingsModel } from './settings.model.ts';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,8 +14,6 @@ import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { ApiProvider, type Api } from '../../src/api.ts';
 import { RouterProvider } from '../../src/navigation.ts';
-import { createHomeModel } from '../(tabs)/home.model.ts';
-import { HomeView } from '../(tabs)/home.tsx';
 import { createFundingLinksEntryModel, createFundingLinksModel } from './funding-links.model.ts';
 import ProfileSettingsScreen from './profile.tsx';
 import { FundingLinksRow, FundingLinksView } from './funding-links.tsx';
@@ -175,20 +176,16 @@ describe('the Settings row', () => {
 describe('where the row lives (T-1758)', () => {
   const capabilities = async () => ({ entitlements: {}, features: { 'wallet.funderLink': true } });
 
-  it('is on Home', async () => {
-    const router = memoryRouter('/(tabs)/home');
-    const model = createHomeModel({
-      wallet: { listAccounts: async () => ({ items: [] }), listTransactions: async () => ({ items: [] }) } as never,
-      kyc: { status: async () => ({ status: 'approved', approvedTier: 'T2' }) } as never,
-      cards: { listCards: async () => ({ items: [] }) } as never,
-      capabilities,
-      router,
-      now: () => new Date('2026-11-10T09:00:00Z'),
-    });
+  it('is on the Settings page', async () => {
+    const router = memoryRouter('/settings');
+    const none = async () => Promise.reject(new Error('not read'));
+    const model = createSettingsModel({ preferences: { get: none }, displayName: { get: none }, recipientProfile: { get: none }, qualification: { mine: none }, referral: { mine: none }, signInMethods: { list: none }, capabilities });
     render(
-      <RouterProvider value={router}>
-        <HomeView model={model} />
-      </RouterProvider>,
+      <SharedAppearanceProvider value={createSharedAppearance()}>
+        <RouterProvider value={router}>
+          <SettingsView model={model} />
+        </RouterProvider>
+      </SharedAppearanceProvider>,
     );
     await act(async () => undefined);
     fireEvent.click(screen.getByTestId('home-funding-links'));

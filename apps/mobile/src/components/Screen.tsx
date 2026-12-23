@@ -50,6 +50,8 @@ function useKeyboardOpen(): boolean {
 export interface ScreenProps {
   title: string;
   subtitle?: string;
+  /** A test id for the title, where a screen's title says more than its name (T-1946). */
+  titleTestID?: string;
   /** At the far side of the title row, on its first line. */
   headerEnd?: ReactNode;
   children: ReactNode;
@@ -64,7 +66,7 @@ export interface ScreenProps {
   writing?: boolean;
 }
 
-export function Screen({ title, subtitle, headerEnd, children, footer, testID, writing = false, fill = false }: ScreenProps) {
+export function Screen({ title, subtitle, titleTestID, headerEnd, children, footer, testID, writing = false, fill = false }: ScreenProps) {
   const th = useTheme();
   const locale = useLocale();
   const back = useBack();
@@ -108,7 +110,7 @@ export function Screen({ title, subtitle, headerEnd, children, footer, testID, w
               </Pressable>
             ) : null}
             <View style={[styles.title, { paddingTop: beside ? Math.max(0, (th.size.touch - line) / 2) : 0 }]}>
-              <Txt variant="title1" accessibilityRole="header">
+              <Txt variant="title1" accessibilityRole="header" testID={titleTestID}>
                 {title}
               </Txt>
             </View>
