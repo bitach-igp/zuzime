@@ -32,7 +32,7 @@ describe('createLogger', () => {
 
   it('writes the counts of the outbox drain and of the webhook deliveries (T-1826)', () => {
     const { log, last } = capture();
-    const counts = { published: 6, failed: 5, delivered: 4, retried: 3, exhausted: 2, unrecorded: 1 };
+    const counts = { published: 6, failed: 5, delivered: 4, retried: 3, exhausted: 2, unrecorded: 1, deferred: 7 };
     log('job_ran', { job: 'outbox-publish', ms: 7, ...counts });
     expect(last()).toMatchObject(counts);
     expect(last()).not.toHaveProperty('dropped');

@@ -160,7 +160,7 @@ describe('Scheduler', () => {
   });
 
   it('the webhook delivery counts ride the same line, and a delivery error by its class alone (T-1826)', async () => {
-    const counts = { delivered: 4, retried: 3, exhausted: 2, unrecorded: 1 };
+    const counts = { delivered: 4, retried: 3, exhausted: 2, unrecorded: 1, deferred: 5 };
     const job = (name: string, deliveryError: unknown): Job => ({ name, scope: 'club', everyMs: 10_000, run: async () => ({ ...counts, deliveryError }) });
     const { log, lines } = recorder();
     const s = new Scheduler([job('class', '23-514'), job('text', 'refused msg_1'), job('none', undefined)], noLock, log);
