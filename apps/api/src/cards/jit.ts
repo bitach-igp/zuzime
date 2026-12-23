@@ -21,7 +21,7 @@ import { rateString } from '../fx/service.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { IntentService } from '../intents/service.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
-import { controlsFromWire, type WireControls } from './service.ts';
+import { controlsFromWire, replacedCardId, type WireControls } from './service.ts';
 
 /** Entitlement key a plan may carry to cap card spend per month, in minor units. */
 export const CARD_SPEND_ENTITLEMENT = 'card.monthlySpendMinor';
@@ -133,7 +133,7 @@ export class JitService {
     // the wallet balance. A replay answers what the first one did, without a second hold.
     const lookup = await this.d.db.query<LookupRow>(
       `select (select id from ledger.journal where idempotency_key = $1) as prior_journal,
-              c.id, c.party_id, c.status, c.currency, c.controls,
+              c.id, c.party_id, c.status, c.currency, c.controls, c.workflow_id,
               w.id as wallet_id, wb.balance_minor::text as wallet_balance, p.id as pending_id, t.status as token_status,
               o.id as other_wallet_id, ob.balance_minor::text as other_balance
          from (select 1) as one
@@ -185,15 +185,17 @@ export class JitService {
     // the decision is a TIMEOUT decline.
     const pending = row.pending_id ?? (await this.d.accounts.findMemberAccount(card.party_id, 'pending', currency));
 
-    // One read for both windows, daily first (T-0774); either answers LIMIT_EXCEEDED. Nothing is read when no limit applies.
-    if (await firstSpendLimitHit(this.d.db, { cardId: card.id, pendingAccount: pending, now, amount: req.amount, ...(controls.dailyLimit ? { dailyLimit: controls.dailyLimit } : {}), ...(controls.monthlyLimit ? { monthlyLimit: controls.monthlyLimit } : {}) })) return done(decline('LIMIT_EXCEEDED'));
+    // One read for both windows, daily first (T-0774); either answers LIMIT_EXCEEDED. No hold is read when no limit applies.
+    // The limits come from the card before when this one replaced it, and so do the holds counted under them (T-1777).
+    const replaced = await replacedCards(this.d.db, row.workflow_id ?? '', now);
+    if (await firstSpendLimitHit(this.d.db, { cardId: card.id, replaced, pendingAccount: pending, now, amount: req.amount, ...(controls.dailyLimit ? { dailyLimit: controls.dailyLimit } : {}), ...(controls.monthlyLimit ? { monthlyLimit: controls.monthlyLimit } : {}) })) return done(decline('LIMIT_EXCEEDED'));
 
     const funding = await this.funding(card.party_id, req, row, now);
     if (!funding) return done(decline('INSUFFICIENT_FUNDS'));
 
     // Velocity and the plan's card cap in parallel: independent reads, one wait.
     const [recent, membership] = await Promise.all([
-      this.d.db.query<{ n: number }>(`select count(*)::int as n from ledger.journal where kind = 'auth_hold' and metadata->>'cardId' = $1 and effective_at > $2`, [card.id, new Date(now.getTime() - 60_000)]),
+      this.d.db.query<{ n: number }>(`select count(*)::int as n from ledger.journal where kind = 'auth_hold' and metadata->>'cardId' = any($1::text[]) and effective_at > $2`, [[card.id, ...replaced], new Date(now.getTime() - 60_000)]),
       this.d.memberships.forMember(card.party_id),
     ]);
     if ((recent.rows[0]?.n ?? 0) >= VELOCITY_LIMIT_PER_MINUTE) return done(decline('LIMIT_EXCEEDED'));
@@ -309,17 +311,40 @@ export class JitService {
   }
 }
 
+/** Covers the last minute before a month begins, and an approval given while the issuer was still closing the card. */
+const CLOSE_MARGIN_MS = 86_400_000;
+
+/**
+ * The cards that the card of this workflow replaced, back to those closed a day before the start of the UTC month: an older one holds
+ * nothing that a limit or the per-minute rule still counts. Each is named by the next one's workflow id; a card that replaced none costs no
+ * query. `updated_at` of a closed card is when it was closed, or when a second close at the same time ended.
+ */
+export async function replacedCards(db: SqlClient, workflowId: string, now: Date): Promise<string[]> {
+  const first = replacedCardId(workflowId);
+  if (!first) return [];
+  const r = await db.query<{ id: string }>(
+    `with recursive replaced(id, workflow_id) as (
+       select c.id, c.workflow_id from cards.card c where c.id = $1::uuid and c.updated_at >= $2
+       union
+       select c.id, c.workflow_id from replaced r join cards.card c on c.id = case when r.workflow_id like 'card-replace:%' then split_part(r.workflow_id, ':', 2)::uuid end and c.updated_at >= $2
+     )
+     select id::text as id from replaced`,
+    [first, new Date(startOfUtcMonth(now).getTime() - CLOSE_MARGIN_MS)],
+  );
+  return r.rows.map((x) => x.id);
+}
+
 export type SpendLimitHit = 'daily' | 'monthly';
 
 /**
  * The first spend limit the authorisation would break, the daily one before the monthly one, or undefined.
- * A limit applies only in the authorisation's currency. One read-only statement sums what this card already
- * holds on its pending purse: from the start of the UTC month, and (`filter`) from the start of the UTC day,
+ * A limit applies only in the authorisation's currency. One read-only statement sums what this card, and the cards it
+ * replaced (`replacedCards`), held on the pending purse: from the start of the UTC month, and (`filter`) from the start of the UTC day,
  * which is never before it. No limit applying means no query. The caller maps either hit to LIMIT_EXCEEDED.
  */
 export async function firstSpendLimitHit(
   db: SqlClient,
-  i: { cardId: string; pendingAccount: string; now: Date; amount: Money; dailyLimit?: Money; monthlyLimit?: Money },
+  i: { cardId: string; replaced?: readonly string[]; pendingAccount: string; now: Date; amount: Money; dailyLimit?: Money; monthlyLimit?: Money },
 ): Promise<SpendLimitHit | undefined> {
   const daily = i.dailyLimit && i.dailyLimit.currency === i.amount.currency ? i.dailyLimit : undefined;
   const monthly = i.monthlyLimit && i.monthlyLimit.currency === i.amount.currency ? i.monthlyLimit : undefined;
@@ -328,8 +353,8 @@ export async function firstSpendLimitHit(
     `select coalesce(sum(-p.amount_minor), 0)::text as month_held,
             coalesce(sum(-p.amount_minor) filter (where j.effective_at >= $4), 0)::text as day_held
        from ledger.journal j join ledger.posting p on p.journal_id = j.id
-      where j.kind = 'auth_hold' and j.metadata->>'cardId' = $1 and p.account_id = $2 and j.effective_at >= $3`,
-    [i.cardId, i.pendingAccount, startOfUtcMonth(i.now), startOfUtcDay(i.now)],
+      where j.kind = 'auth_hold' and j.metadata->>'cardId' = any($1::text[]) and p.account_id = $2 and j.effective_at >= $3`,
+    [[i.cardId, ...(i.replaced ?? [])], i.pendingAccount, startOfUtcMonth(i.now), startOfUtcDay(i.now)],
   );
   if (daily && BigInt(r.rows[0]?.day_held ?? '0') + i.amount.minor > daily.minor) return 'daily';
   if (monthly && BigInt(r.rows[0]?.month_held ?? '0') + i.amount.minor > monthly.minor) return 'monthly';
@@ -343,6 +368,7 @@ interface LookupRow {
   status: CardRow['status'] | null;
   currency: Currency | null;
   controls: WireControls | null;
+  workflow_id: string | null;
   wallet_id: string | null;
   wallet_balance: string | null;
   pending_id: string | null;
