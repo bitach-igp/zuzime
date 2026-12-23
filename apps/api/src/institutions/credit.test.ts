@@ -269,7 +269,7 @@ describe('the approval and its effect are one (T-1894)', () => {
 
   it('a first approval of a request that holds no decision does not complete it, and sets nothing', async () => {
     const inst = await institution(0n);
-    const skip = vi.spyOn(app.services.approvals, 'decide').mockImplementationOnce(async (id) => (await app.services.approvals.get(id))!);
+    const skip = vi.spyOn(app.services.approvals, 'decide').mockImplementationOnce(async (id, _by, _decision, _now, opts) => (await app.services.approvals.get(id, opts.tx))!);
     const req = await propose(inst);
     skip.mockRestore();
     const r = await approve(req.id);
@@ -290,5 +290,35 @@ describe('the approval and its effect are one (T-1894)', () => {
     await expect(approve(req.id)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
     change.mockRestore();
     expect(await state(inst, req.id)).toEqual(open);
+  });
+});
+
+describe('a proposal is written whole (T-1990)', () => {
+  async function failing(table: string, work: () => Promise<void>): Promise<void> {
+    await db.query(`create or replace function public.t1940_fail() returns trigger language plpgsql as $$ begin raise exception 't1940 injected'; end $$`);
+    await db.query(`create trigger t1940_fail before insert on ${table} for each row execute function public.t1940_fail()`);
+    try {
+      await work();
+    } finally {
+      await db.query(`drop trigger t1940_fail on ${table}`);
+    }
+  }
+
+  it.each(['ops.approval_request', 'ops.approval_decision', 'audit.entry'])('a failing write of %s leaves nothing of the proposal, and the same call then succeeds', async (table) => {
+    const inst = await institution(0n);
+    const by = { partyId: uuidv7(), role: 'admin' };
+    const propose = (minor = '500000') => app.services.institutionCredit.propose({ idempotencyKey: 't1940-limit', institutionId: inst, limit: { minor, currency: 'ILS' }, reason: 'Term credit line' }, by, NOW);
+    const left = async () => ({
+      requests: (await db.query(`select 1 from ops.approval_request where kind = 'credit_limit' and payload->>'institutionId' = $1`, [inst])).rows.length,
+      audit: (await db.query(`select 1 from audit.entry where action = 'institution.credit.propose' and subject = $1`, [inst])).rows.length,
+    });
+    await failing(table, async () => expect(propose()).rejects.toThrow('t1940 injected'));
+    expect(await left()).toEqual({ requests: 0, audit: 0 });
+    const req = await propose();
+    expect(req).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+    // A repeat answers the same request; the same key for another amount is a conflict. Neither writes anything.
+    expect((await propose()).id).toBe(req.id);
+    await expect(propose('900000')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await left()).toEqual({ requests: 1, audit: 1 });
   });
 });
