@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type * as ReactNative from 'react-native';
+import { mobileTheme } from '@zuz/tokens';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { OpenerProvider, recordingOpener, type Opener } from '../../src/linking.ts';
 import { memoryRouter } from '../../src/navigation.ts';
@@ -78,5 +79,25 @@ describe('M32 emergency screen (T-1856)', () => {
     fireEvent.click(screen.getByTestId('emergency-call'));
     expect(opener.opened).toEqual(['tel:+97239999999']);
     expect(fetch.mock.calls.length).toBe(before);
+  });
+});
+
+describe.each(['en', 'he'] as const)('the number on the emergency screen (T-1951) (%s)', (locale) => {
+  const run = '\u2066+97239999999\u2069';
+
+  it('is large and first, held left to right, and never broken', () => {
+    mount(locale, recordingOpener());
+    const number = screen.getByTestId('emergency-number');
+    expect(number.textContent).toBe(COPY[locale]['emergency.notReady'].replace('{phone}', run));
+    expect(parseFloat(getComputedStyle(number).fontSize)).toBeGreaterThanOrEqual(mobileTheme.light.typography.title2.fontSize);
+    expect(getComputedStyle(number).overflowWrap).toBe('normal');
+    const after = number.compareDocumentPosition(screen.getByTestId('emergency-call'));
+    expect(after & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('is held left to right in the banner of a failed call too', async () => {
+    mount(locale, { openURL: () => Promise.reject(new Error('no dialler')), openSettings: async () => undefined });
+    fireEvent.click(screen.getByTestId('emergency-call'));
+    await waitFor(() => expect(screen.getByTestId('emergency-dial-failed').textContent).toContain(run));
   });
 });
