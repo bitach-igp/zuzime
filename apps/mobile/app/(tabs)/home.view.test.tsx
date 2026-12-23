@@ -809,3 +809,40 @@ describe('TST-WAL-008 recent activity (T-1947)', () => {
     expect(screen.getByTestId('home-tx-odd').textContent).toBe(`${COPY.en['tx.title']}${COPY.en['tx.state.unknown']} · Today, 9:00`);
   });
 });
+
+describe('a Home read that answers after its member left (T-1954)', () => {
+  const token = (n: number) => ({ accessToken: `h.${btoa(JSON.stringify({ sub: `00000000-0000-7000-8000-00000000000${n}` }))}.s`, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' });
+  // A member apiece: a gate remembers for the whole launch whom it has asked.
+  it.each([
+    ['sign-out', 3, (s: ReturnType<typeof memorySession>) => s.signOut(), '/(tabs)/home'],
+    ['another member', 4, (s: ReturnType<typeof memorySession>) => s.signIn(token(5)), '/(tabs)/home'],
+    ['the same member, a refreshed token', 6, (s: ReturnType<typeof memorySession>) => s.signIn(token(6)), '/(auth)/profile'],
+  ])('%s', async (_name, member, change, ends) => {
+    let release: (() => void) | undefined;
+    const api = {
+      wallet: { ...wallet, listAccounts: () => new Promise((r) => void (release = () => r({ items: [acc] }))) },
+      kyc,
+      cards,
+      recipientProfile: { get: async () => ({ category: null, program: null, israelConnection: null, updatedAt: null }) },
+      club: { getCapabilities: async () => Promise.reject(new Error('off')) },
+    } as unknown as Api;
+    const router = memoryRouter('/(tabs)/home');
+    const session = memorySession('d');
+    session.signIn(token(member));
+    render(
+      <RouterProvider value={router}>
+        <ApiProvider value={api}>
+          <SessionProvider value={session}>
+            <SeenStoreProvider value={{ getItem: () => null, setItem: () => undefined }}>
+              <HomeScreen />
+            </SeenStoreProvider>
+          </SessionProvider>
+        </ApiProvider>
+      </RouterProvider>,
+    );
+    change(session);
+    await act(async () => release!());
+    await act(async () => undefined);
+    expect(router.current().split('?')[0]).toBe(ends);
+  });
+});

@@ -2,7 +2,7 @@
 // T-1920 TST-AUTH-013: the Sign-in methods screen in English and Hebrew: what each provider shows, a button that names its provider for a
 // screen reader, the confirmation before a removal, the hold, the closing line, and the Settings row that leads here.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { ApiProvider, type Api, type SignInMethodsApi, type SocialProvider } from '../../src/api.ts';
 import { BrowserSignInProvider, type BrowserSignIn } from '../../src/browser-sign-in.ts';
 import { COPY, intlLocale, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
@@ -159,5 +159,19 @@ describe('Sign-in methods, the screen itself (T-1920)', () => {
     expect(text('signin-methods-error')).toBe(COPY.en['signInMethods.error.offline']);
     expect(screen.getByTestId('signin-methods-retry')).toBeTruthy();
     for (const p of ['apple', 'google']) expect(screen.queryByTestId(`signin-methods-${p}`)).toBeNull();
+  });
+});
+
+describe('Sign-in methods in the app\u2019s look (T-1954)', () => {
+  it('each method has its icon, and the removal question sits in its method\u2019s card', async () => {
+    await mount('en', { linked: ['apple'] });
+    const icon = (id: string, name: string) => screen.getByTestId(id).querySelector(`img[src*="${name}"]`);
+    await waitFor(() => {
+      expect(icon('signin-methods-passkey', 'lock')).not.toBeNull();
+      for (const p of ['apple', 'google']) expect(icon(`signin-methods-${p}`, 'link'), p).not.toBeNull();
+    });
+    await press('signin-methods-remove-apple');
+    // Not a card inside a card: the question has no surface of its own.
+    expect(getComputedStyle(screen.getByTestId('signin-methods-confirm')).backgroundColor).toMatch(/^(|rgba\(0, 0, 0, 0\))$/);
   });
 });

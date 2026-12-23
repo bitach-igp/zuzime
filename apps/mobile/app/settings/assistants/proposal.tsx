@@ -4,11 +4,12 @@
 // A card change is named with its values, or offers Decline only; a purchase's shop is unchecked text (T-1868).
 // What became of a proposal follows its status, and it is read again when its deadline passes here.
 import { useEffect, useMemo, useState } from 'react';
-import { View } from 'react-native';
+import { useWindowDimensions, View } from 'react-native';
 import { fromWire, uuidv7 } from '@zuz/domain';
 import { useApi } from '../../../src/api.ts';
 import { useNow } from '../../../src/clock.ts';
 import { Banner, Button, Card, ListRow, Screen, Skeleton, Txt } from '../../../src/components/index.ts';
+import { Words } from '../../../src/components/ListRow.tsx';
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
 import { useParams } from '../../../src/navigation.ts';
@@ -31,6 +32,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
   const locale = useLocale();
   const now = useNow()();
   const th = useTheme();
+  const { width } = useWindowDimensions();
   useEffect(() => {
     void model.load().then(() => (initialId ? model.open(initialId) : undefined));
   }, [model, initialId]);
@@ -91,7 +93,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
 
       {p && words ? (
         <Card testID="proposal-card">
-          <Txt variant="title2" testID="proposal-sentence">{t(words.key, locale, words.vars)}</Txt>
+          <Words text={t(words.key, locale, words.vars)} room={width - 2 * th.layout.gutter.mobile - 2 * th.space[4]} variant="title2" testID="proposal-sentence" />
           {limitLine ? <Txt tone="secondary" testID="proposal-limit-now">{t(limitLine.key, locale, limitLine.vars)}</Txt> : null}
           {p.amount ? <Txt tone="secondary">{t('proposal.purse', locale, { currency: p.amount.currency })}</Txt> : null}
           {s.preview && p.amount && s.preview.received.currency !== p.amount.currency ? <Txt tone="secondary" testID="proposal-receives">{t('proposal.receives', locale, { received: fmt(fromWire(s.preview.received), locale) })}</Txt> : null}
