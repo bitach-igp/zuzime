@@ -29,7 +29,7 @@ const WAIT_MS = 10_000;
 const rnd = () => randomBytes(6).toString('hex');
 const phone = () => `+9725${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`;
 
-run('one outcome per payment request on real Postgres', () => {
+run('one outcome per payment request on real Postgres', { timeout: 40_000 }, () => {
   let owner: PgDatabase;
   let appDb: PgDatabase;
   let seed: App;

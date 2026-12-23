@@ -173,7 +173,7 @@ export async function runSend(a: SendActivities, input: SendInput, workflowId: s
     }
     if (done.held) return { workflowId, transfer: done.transfer, replayed, notified: false, held: true };
     // The money has moved: nothing from here on may turn the answer into an error. A failed notification is not re-driven (T-1431, O2).
-    // Only the run that settled the transfer gets here, so the recipient is told once.
+    // Only the run that settled the transfer gets here, so the recipient is told at most once.
     const notified = await a.notify(done.transfer, workflowId, now).then(() => true, () => false);
     return { workflowId, transfer: done.transfer, replayed, notified, held: false };
   }
