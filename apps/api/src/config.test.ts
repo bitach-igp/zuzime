@@ -53,6 +53,19 @@ describe('API and worker config (T-0020)', () => {
     }
   });
 
+  it('CONSOLE_WEB_ORIGIN (T-1803) is optional and, when set, is exactly one https origin, for the API and the worker', () => {
+    const { PORT: _port, ...workerEnv } = env;
+    for (const [load, base] of [[loadApiConfig, env], [loadWorkerConfig, workerEnv]] as const) {
+      expect(load(base).CONSOLE_WEB_ORIGIN).toBeUndefined();
+      expect(load({ ...base, CONSOLE_WEB_ORIGIN: 'https://console.example.com' }).CONSOLE_WEB_ORIGIN).toBe('https://console.example.com');
+      for (const bad of ['*', 'https://*.example.com', 'http://console.example.com', 'https://console.example.com/', 'https://console.example.com/x', 'https://console.example.com?x=1', 'https://u:p@console.example.com', 'console.example.com']) {
+        const err = thrown(() => load({ ...base, CONSOLE_WEB_ORIGIN: bad }));
+        expect(err.invalid.join(' '), bad).toContain('CONSOLE_WEB_ORIGIN');
+        if (bad !== '*') expect(err.message, bad).not.toContain(bad);
+      }
+    }
+  });
+
   it('AUTH_CEREMONY_RATE_PER_MINUTE (T-1229) defaults to 30 and accepts whole numbers from 5 to 10000', () => {
     expect(loadApiConfig(env).AUTH_CEREMONY_RATE_PER_MINUTE).toBe(30);
     for (const good of ['5', '30', '10000']) expect(loadApiConfig({ ...env, AUTH_CEREMONY_RATE_PER_MINUTE: good }).AUTH_CEREMONY_RATE_PER_MINUTE).toBe(Number(good));

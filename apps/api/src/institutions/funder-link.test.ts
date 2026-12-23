@@ -21,6 +21,7 @@ let app: App;
 let later: App; // the same database, its clock eight days on
 let off: App; // wallet.funderLink off
 let sim: SimulatorHost;
+let signingKey: SigningKey;
 let inst: string;
 let otherInst: string;
 let importId: string;
@@ -62,7 +63,8 @@ const inviteRows = async (memberId: string) => (await db.query<Record<string, un
 beforeAll(async () => {
   db = await createTestDatabase();
   sim = new SimulatorHost();
-  const base = { db, fundingInviteRatePerMinute: 100, registry: sim.registry, market: 'US' as const, signingKey: (await generateSigningKey()) as SigningKey, issuer: 'https://api.zuz.example' };
+  signingKey = await generateSigningKey();
+  const base = { db, fundingInviteRatePerMinute: 100, registry: sim.registry, market: 'US' as const, signingKey, issuer: 'https://api.zuz.example' };
   const flags = () => new StaticFlags(undefined, { 'wallet.funderLink': true });
   app = createApp({ ...base, clock: () => NOW, flags: flags() });
   later = createApp({ ...base, clock: () => LATER, flags: flags() });
@@ -262,5 +264,38 @@ describe('REQ-NOT-001: the language of a sign-up link follows the address it goe
     const audit = (await db.query(`select * from audit.entry where action = 'institution.funder_link.sent'`)).rows;
     expect(JSON.stringify([r.body, audit, logs.flatMap((l) => l.mock.calls)])).not.toMatch(/locale|language|"he"|"en"|hebrew|english/i);
     vi.restoreAllMocks();
+  });
+});
+
+describe('REQ-INS-030: a sign-up link is built on the configured member app origin (T-1803)', () => {
+  const MEMBER_APP = 'https://app.example.com';
+  const prod = (webOrigins?: { memberApp?: string; console?: string }) => {
+    const a = createApp({ db, registry: sim.registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, flags: new StaticFlags(undefined, { 'wallet.funderLink': true }), appEnv: 'prod', ...(webOrigins ? { webOrigins } : {}) });
+    bearers.set(a, bearers.get(app)!);
+    return a;
+  };
+
+  it('in production with no member app origin it answers 503 with no invite, no audit row and no message, and spends none of the day\'s sends; once it is set the same request sends once', async () => {
+    const m = await enrol('Origin Roster', { email: 'origin@example.com' });
+    const a0 = await audits();
+    const sent0 = mails().length;
+    for (const a of [prod(), prod({ console: 'https://console.example.com' }), prod(), prod()]) {
+      const r = await post(a, 'fin', m.id, 'origin-sends-0001');
+      expect([r.status, body(r)['code']]).toEqual([503, 'PROVIDER_UNAVAILABLE']);
+      expect(JSON.stringify(r.body)).not.toMatch(/MEMBER_APP_URL|CONSOLE_WEB_ORIGIN/);
+    }
+    expect([await inviteRows(m.id), await audits(), mails().length]).toEqual([[], a0, sent0]);
+
+    const set = prod({ memberApp: MEMBER_APP });
+    const first = await post(set, 'fin', m.id, 'origin-sends-0001');
+    expect(first.status).toBe(201);
+    for (const a of [set, prod()]) expect(await post(a, 'fin', m.id, 'origin-sends-0001')).toMatchObject({ status: 201, body: first.body });
+    expect(mails().slice(sent0).map((n) => n.data['inviteUrl'])).toEqual([expect.stringMatching(/^https:\/\/app\.example\.com\/link\?token=[\w-]{32}$/)]);
+    expect([(await inviteRows(m.id)).length, await audits()]).toEqual([1, a0 + 1]);
+
+    // Another institution's staff learn nothing from the refusal, and cancelling sends nothing, so it needs no origin.
+    expect((await post(prod(), 'otherFin', m.id, 'origin-sends-0002')).status).toBe(404);
+    const cancelled = await dispatch(prod(), { method: 'POST', url: `/v1/institutions/${inst}/members/${m.id}/funder-link/cancel`, headers: { authorization: `Bearer ${bearers.get(app)!['fin']!}` }, rawBody: '', now: NOW });
+    expect(cancelled.status).toBe(200);
   });
 });
