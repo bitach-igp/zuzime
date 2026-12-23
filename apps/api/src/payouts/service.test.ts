@@ -4,12 +4,15 @@
 // awaiting_second_approval; a settled webhook settles once; a failed webhook reverses the journal once
 // and queues a push to the payer.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money, uuidv7 } from '@zuz/domain';
+import { money, toWire, uuidv7 } from '@zuz/domain';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
-import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type NotifySimulator, type PayoutSimulator } from '@zuz/ports';
+import { fixedClock, PayoutError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type NotifySimulator, type PayoutPort, type PayoutSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
-import { DatabaseUnavailableError } from '../db.ts';
+import { ApprovalService } from '../approvals/service.ts';
+import { DatabaseUnavailableError, type Database } from '../db.ts';
+import { AccountService } from '../ledger/accounts.ts';
+import { PostgresLedger } from '../ledger/post.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { PostgresPreferenceStore } from '../notify/preferences.ts';
@@ -18,7 +21,8 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { monthlyExport } from '../institutions/export.ts';
 import { statement } from '../institutions/statement.ts';
 import { runLoad } from '../wallet/loads.ts';
-import { COOL_OFF_MS, RETRY_AFTER_MS, runPayout, settleKey, type PayoutView } from './service.ts';
+import { TransferService, type Transfer } from '../transfers/service.ts';
+import { COOL_OFF_MS, PayoutService, RETRY_AFTER_MS, runPayout, settleKey, type PayoutInput, type PayoutView } from './service.ts';
 import { seedTransfer } from '../test-seed.ts';
 
 let db: TestDatabase;
@@ -976,4 +980,451 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
     expect((await app.services.accounts.purses(partyId)).find((p) => p.currency === 'ILS')!.available.minor).toBe(200_000n);
     expect(told('money.payout_failed')).toEqual([]);
   });
+});
+
+// T-1997 (REQ-PO-001, REQ-PO-002, REQ-LED-001): two messages for one payout meet in every order one connection can show. The first is stopped after
+// each of its writes, or waits before each of its statements while the second runs to its end. Whoever comes next (the sweep, the message again)
+// ends the payout once, and its journals, its reserve and its cases agree with that end.
+describe.each(['member', 'institution'] as const)('a %s payout ends once, and its reserve ends with it (T-1997, TST-PO-001, TST-PO-002, TST-LED-001)', (who) => {
+  const T0 = new Date('2026-12-01T09:00:00Z');
+  const DUE = new Date(T0.getTime() + COOL_OFF_MS + 60_000);
+  /** Past the seven days an approval waits. */
+  const LATE = new Date(DUE.getTime() + 8 * 86_400_000);
+  const FINANCE = { partyId: uuidv7(T0), role: 'finance' as const };
+  let seq = 0;
+
+  /** What the first message's process does at its n-th write (it ends right after it) or before its n-th statement (it waits for `meanwhile`). */
+  type At = { stopAfterWrite: number } | { waitBefore: number; meanwhile: () => Promise<unknown> };
+  const WRITES = /^\s*(insert|update|delete)/i;
+  const oneProcess = (at: At) => {
+    let calls = 0;
+    let writes = 0;
+    let over = false;
+    let reached = false;
+    const step = async <T,>(writing: boolean, go: () => Promise<T>): Promise<T> => {
+      if (over) throw new Error('process stopped');
+      calls += 1;
+      if ('waitBefore' in at && calls === at.waitBefore) {
+        reached = true;
+        await at.meanwhile();
+      }
+      const out = await go();
+      if (writing) writes += 1;
+      if ('stopAfterWrite' in at && writing && writes === at.stopAfterWrite) {
+        reached = over = true;
+        throw new Error('process stopped');
+      }
+      return out;
+    };
+    const base: Database = { query: (t, p) => step(WRITES.test(t), () => db.query(t, p)), transaction: (fn) => step(true, () => db.transaction(fn)) };
+    return { base, reached: () => reached };
+  };
+
+  /**
+   * Where the payout is when the first message comes: `new` to a new payee, over the cooling-off amount; `unsent` one that needs no wait; `asking` for a
+   * second person with nothing reserved yet; `short` the same, the purse holding just its amount; `cooling` with nothing reserved yet; and so on to `sent`.
+   */
+  type Setup = 'new' | 'unsent' | 'straight' | 'cooling' | 'reserved' | 'asking' | 'short' | 'waiting' | 'sent';
+  /** What the rail says to the call itself, when it is more than that it has the payout. */
+  type Rail = 'refuses' | 'settled' | 'failed';
+  type Msg = 'run' | 'send' | 'cancel' | 'approve' | 'reject' | 'expire' | 'settled' | 'failed';
+  const secondPerson = (setup: Setup) => setup === 'waiting' || setup === 'asking' || setup === 'short';
+
+  async function start(setup: Setup, rail?: Rail) {
+    const FUNDS = setup === 'short' ? 600_000n : 1_000_000n;
+    const n = seq++;
+    const key = `t1997-${who}-${n}`;
+    const party = uuidv7(T0);
+    const accounts = app.services.accounts;
+    if (who === 'institution') await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
+    const own = who === 'institution' ? await accounts.institutionAccount(party, 'ILS') : await accounts.memberAccount(party, 'wallet', 'ILS');
+    const partner = await accounts.systemAccount('partner_settlement', 'ILS');
+    await app.services.ledger.post({ idempotencyKey: `t1997-fund-${party}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: FUNDS }, { accountId: own, currency: 'ILS', amountMinor: -FUNDS }] });
+    const payeeId = uuidv7(T0);
+    await db.query(`insert into ops.payee (id, party_id, iban, iban_last4, name, bank_code, validated_at, created_at) values ($1, $2, $3, '9999', 'Yeshivat Example', null, $4, $4)`, [payeeId, party, IL, T0]);
+    if (setup === 'asking' || setup === 'short') await db.query('update ops.payee set first_settled_at = $2 where id = $1', [payeeId, T0]);
+    // Under the approval threshold unless the payout is to wait for a second person; under the cooling-off one when it goes straight to the rail.
+    const amount = secondPerson(setup) ? 600_000n : setup === 'unsent' || setup === 'straight' ? 100_000n : 300_000n;
+    const input: PayoutInput = { partyId: party, source: who === 'institution' ? { kind: 'institution', requestedBy: party, requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IL, name: 'Yeshivat Example' }, amount: money(amount, 'ILS'), reference: 'tuition' };
+    const payoutId = `rail-${key}`;
+    const asked: string[] = [];
+    const answered = new Set<'settled' | 'failed'>();
+    const port: PayoutPort = {
+      validatePayee: async () => ({ valid: true, reasons: [] }),
+      createPayout: async (i, k) => {
+        asked.push(k);
+        if (rail) answered.add(rail === 'settled' ? 'settled' : 'failed');
+        if (rail === 'refuses') throw new PayoutError('INVALID_PAYEE', 'NAME_MISMATCH');
+        return { payoutId, payee: i.payee, amount: i.amount, status: rail ?? 'processing', ...(rail === 'failed' ? { failureReason: 'ACCOUNT_CLOSED' } : {}) };
+      },
+      getPayout: async () => { throw new Error('not asked'); },
+      parseWebhook: async () => { throw new Error('not asked'); },
+    };
+    const service = (base: Database = db): { payouts: PayoutService; approvals: ApprovalService } => {
+      const ledger = new PostgresLedger(base);
+      const approvals = new ApprovalService(base);
+      return { approvals, payouts: new PayoutService({ db: base, port, ledger, accounts: new AccountService(base, ledger), transfers: new TransferService(base, 'IL'), approvals, identity: app.services.identity, notify: host.simulators.notify, flags: app.services.flags, provider: 'simulator', kyb: app.services.kybGate, payoutAccounts: app.services.payoutAccounts }) };
+    };
+    const row = async () => (await app.services.transfers.byKey(key))!;
+    const drive = (s: PayoutService, at: Date) => runPayout(s, input, key, at);
+    const decide = async (s: ReturnType<typeof service>, decision: 'approve' | 'reject') => {
+      const at = new Date(DUE.getTime() + 60_000);
+      const t = await row();
+      if (who === 'institution') return s.payouts.decide(t.id, party, FINANCE, decision, at, decision === 'reject' ? 'wrong payee' : undefined);
+      const req = (await s.approvals.find('payout', t.id))!;
+      if (req.status === 'awaiting_second_approval') await s.approvals.decide(req.id, FINANCE, decision, at, { expectedKind: 'payout', reason: 'checked' });
+      return drive(s.payouts, at);
+    };
+    /** The rail's own status message; it has one only for a payout it was asked for. */
+    const word = async (s: PayoutService, status: 'settled' | 'failed') => {
+      if (!asked.length) return undefined;
+      answered.add(status);
+      return s.applyWebhook({ provider: 'payout', eventId: `evt-${uuidv7()}`, receivedAt: DUE.toISOString(), signatureOk: true, payload: { idempotencyKey: key, payout: { payoutId, status, amount: toWire(input.amount), ...(status === 'failed' ? { failureReason: 'ACCOUNT_CLOSED' } : {}) } } }, DUE);
+    };
+    const act: Record<Msg, (s: ReturnType<typeof service>) => Promise<unknown>> = {
+      run: (s) => drive(s.payouts, T0),
+      send: (s) => drive(s.payouts, DUE),
+      cancel: async (s) => s.payouts.cancel((await row()).id, party, DUE),
+      approve: (s) => decide(s, 'approve'),
+      reject: (s) => decide(s, 'reject'),
+      expire: (s) => drive(s.payouts, LATE),
+      settled: (s) => word(s.payouts, 'settled'),
+      failed: (s) => word(s.payouts, 'failed'),
+    };
+    /** Sweeps until the payout is not listed; a sweep answers no error. */
+    const sweep = async (at = new Date((secondPerson(setup) ? LATE : setup === 'new' ? new Date(DUE.getTime() + COOL_OFF_MS) : DUE).getTime() + 10 * 60_000)) => {
+      const s = service().payouts;
+      for (let i = 0; i < 5; i += 1) {
+        const t = await row();
+        if (!(await s.resumable(at, 100_000)).some((x) => x.id === t.id)) return;
+        await runPayout(s, await s.inputFor(t), key, at);
+      }
+      throw new Error('still listed after five sweeps');
+    };
+    const journalKeys = async () => (await db.query<{ k: string }>(`select substr(idempotency_key, length($1) + 2) as k from ledger.journal where transfer_id = $2 order by k`, [key, (await row()).id])).rows.map((r) => r.k);
+    const balances = async () => Object.fromEntries((await db.query<{ type: string; b: string }>(`select a.type::text as type, b.balance_minor::text as b from ledger.account a join ops.account_balance b on b.account_id = a.id where a.owner_party_id = $1 and b.balance_minor <> 0`, [party])).rows.map((r) => [r.type, -BigInt(r.b)]));
+    const net = async () => Object.fromEntries((await db.query<{ type: string; n: string }>(`select a.type::text as type, sum(p.amount_minor)::text as n from ledger.posting p join ledger.account a on a.id = p.account_id join ledger.journal j on j.id = p.journal_id where j.transfer_id = $1 group by 1 having sum(p.amount_minor) <> 0`, [(await row()).id])).rows.map((r) => [r.type, BigInt(r.n)]));
+    const cases = async () => (await db.query<{ reason: string }>(`select payload->>'reason' as reason from ops.case where kind = 'payout_webhook_unmatched' and (payload->>'payoutId' = $1 or payload->>'transferId' = $2)`, [payoutId, (await row()).id])).rows.map((r) => r.reason);
+    const all = async () => ({ row: { ...(await row()), updatedAt: '' }, history: await app.services.transfers.history((await row()).id), keys: await journalKeys(), balances: await balances(), cases: await cases(), asked: asked.length });
+
+    const s = service();
+    if (setup === 'unsent' || setup === 'new') await s.payouts.begin(input, key, T0);
+    if (setup === 'cooling') await s.payouts.coolOff(await s.payouts.begin(input, key, T0), T0);
+    if (setup === 'straight' || setup === 'reserved' || setup === 'waiting' || setup === 'sent') await drive(s.payouts, T0);
+    if (setup === 'waiting' || setup === 'sent') await drive(s.payouts, DUE);
+    if (setup === 'asking' || setup === 'short') {
+      // The run that asked for the second person died before it reserved.
+      vi.spyOn(s.payouts, 'reserve').mockRejectedValueOnce(new Error('died'));
+      await expect(drive(s.payouts, T0)).rejects.toThrow('died');
+    }
+    const expected: Record<Setup, [string, string[], number]> = { new: ['created', [], 0], asking: ['created', [], 0], short: ['created', [], 0], unsent: ['created', [], 0], straight: ['submitted', ['settle'], 1], cooling: ['pending_hold', [], 0], reserved: ['pending_hold', ['reserve'], 0], waiting: ['pending', ['reserve'], 0], sent: ['pending', ['reserve', 'settle'], 1] };
+    expect([(await row()).state, await journalKeys(), asked.length]).toEqual(expected[setup]);
+    if (secondPerson(setup)) expect((await s.approvals.find('payout', (await row()).id))!.status).toBe('awaiting_second_approval');
+    /** `heard`: whether every message was applied to its end, so a disagreement has its case. */
+    const ends = async (note: string, heard = true): Promise<string> => {
+      const t = await row();
+      expect(['settled', 'failed', 'cancelled'], note).toContain(t.state);
+      const paid = t.state === 'settled';
+      const mine = who === 'institution' ? 'institution_master' : 'wallet';
+      expect((await app.services.transfers.history(t.id)).filter((e) => ['settled', 'failed', 'cancelled'].includes(e.to)), note).toHaveLength(1);
+      expect(await net(), note).toEqual(paid ? { [mine]: amount, partner_settlement: -amount } : {});
+      expect(await balances(), note).toEqual(paid && amount === FUNDS ? {} : { [mine]: paid ? FUNDS - amount : FUNDS });
+      if (heard) expect(await cases(), note).toEqual(paid ? (answered.has('failed') ? ['failed_after_settled'] : []) : answered.has('settled') ? ['paid_after_ended'] : []);
+      // Nothing a person refused or let run out was ever asked of the rail.
+      if (setup === 'new') expect((await app.services.transfers.history(t.id)).map((e) => e.to).slice(0, 4), note).toEqual(['created', 'submitted', 'pending_hold', 'pending']);
+      if (t.state === 'cancelled' || t.failureCode === 'REJECTED' || t.failureCode === 'APPROVAL_EXPIRED') expect(asked, note).toEqual([]);
+      // The purse had the amount from the start: the payout's own money is never what it is missing.
+      expect(t.failureCode, note).not.toBe('INSUFFICIENT_FUNDS');
+      return t.state;
+    };
+    return { act, service, sweep, row, all, ends, asked, answered, balances, amount, FUNDS, own: who === 'institution' ? 'institution_master' : 'wallet', journalKeys, input, key, party };
+  }
+
+  /** Only a state another message recorded, the test's own stop, or a rail that refuses the payee may refuse a message. */
+  const told = async (p: Promise<unknown>): Promise<void> => {
+    try {
+      await p;
+    } catch (e) {
+      if ((e as Error).message !== 'process stopped') expect(['IDEMPOTENCY_CONFLICT', 'VALIDATION_FAILED']).toContain((e as { code?: string }).code);
+    }
+  };
+
+  type Pair = [setup: Setup, first: Msg, second: Msg, ends: string[], rail?: Rail];
+  /** What differs for an institution is where the money waits and who asks for the second person; the steps between are the same code. */
+  const both: Pair[] = [
+    ['asking', 'run', 'approve', ['settled', 'failed']],
+    ['asking', 'approve', 'run', ['settled', 'failed']],
+    ['asking', 'approve', 'expire', ['settled', 'failed']],
+    ['short', 'run', 'approve', ['settled', 'failed']],
+    ['waiting', 'expire', 'approve', ['failed', 'settled']],
+    ['waiting', 'approve', 'expire', ['failed', 'settled']],
+    ['waiting', 'expire', 'reject', ['failed']],
+    ['waiting', 'reject', 'expire', ['failed']],
+    ['reserved', 'send', 'failed', ['failed', 'settled']],
+    ['sent', 'settled', 'failed', ['settled', 'failed']],
+    ['sent', 'failed', 'settled', ['settled', 'failed']],
+  ];
+  const member: Pair[] = [
+    ['new', 'run', 'run', ['settled']],
+    ['cooling', 'run', 'send', ['settled']],
+    ['short', 'run', 'run', ['failed']],
+    ['sent', 'failed', 'failed', ['failed']],
+    ['cooling', 'run', 'cancel', ['cancelled']],
+    ['cooling', 'cancel', 'run', ['cancelled']],
+    ['cooling', 'send', 'cancel', ['cancelled', 'settled']],
+    ['cooling', 'send', 'send', ['settled']],
+    ['reserved', 'send', 'cancel', ['cancelled', 'settled']],
+    ['reserved', 'cancel', 'send', ['cancelled', 'settled']],
+    ['reserved', 'cancel', 'cancel', ['cancelled']],
+    ['waiting', 'expire', 'expire', ['failed']],
+    ['unsent', 'send', 'send', ['settled']],
+    ['unsent', 'send', 'settled', ['settled']],
+    ['unsent', 'send', 'failed', ['failed', 'settled']],
+    ['straight', 'settled', 'failed', ['settled', 'failed']],
+    ['straight', 'failed', 'settled', ['settled', 'failed']],
+    ['straight', 'settled', 'settled', ['settled']],
+    ['straight', 'send', 'failed', ['failed']],
+  ];
+  const PAIRS = who === 'member' ? [...member, ...both] : both;
+  /** The rail's answer to the call itself against its message; a process that stops does not hear its answer. */
+  const ANSWERS: Pair[] = who === 'institution' ? [] : [
+    ['unsent', 'send', 'failed', ['settled', 'failed'], 'settled'],
+    ['unsent', 'send', 'settled', ['settled', 'failed'], 'failed'],
+    ['reserved', 'send', 'settled', ['failed', 'settled'], 'refuses'],
+  ];
+  const over = (t: Transfer) => ['settled', 'failed', 'cancelled'].includes(t.state);
+  const finish = async (l: Awaited<ReturnType<typeof start>>, msgs: readonly Msg[], note: string, stopped: boolean): Promise<string> => {
+    // Once it is recorded as ended, the journals agree already: nothing waits for a message to come again.
+    if (over(await l.row())) await l.ends(`${note}: at once`, !stopped);
+    await l.sweep();
+    if (over(await l.row())) await l.ends(`${note}: swept`, !stopped);
+    for (const m of msgs) await told(l.act[m](l.service()));
+    await l.sweep();
+    // Whatever the two messages left with the rail is paid.
+    if (!over(await l.row())) await l.act.settled(l.service());
+    const end = await l.ends(note);
+    // One the rail was asked for fails only by the rail's word.
+    if (end === 'failed' && l.asked.length) expect(l.answered.has('failed'), note).toBe(true);
+    const before = await l.all();
+    for (const m of msgs) await told(l.act[m](l.service()));
+    await l.sweep();
+    expect(await l.all(), `${note}: the messages again`).toEqual(before);
+    return end;
+  };
+
+  it.each(PAIRS)('%s: a %s stopped after any write, then a %s, ends once', async (setup, first, second, ends) => {
+    for (let k = 1; ; k += 1) {
+      const l = await start(setup);
+      const p = oneProcess({ stopAfterWrite: k });
+      await told(l.act[first](l.service(p.base)));
+      if (!p.reached()) break;
+      await told(l.act[second](l.service()));
+      expect(ends).toContain(await finish(l, [first, second], `stopped after write ${k}`, true));
+    }
+  }, 60_000);
+
+  it.each([...PAIRS, ...ANSWERS])('%s: a %s that waits before any statement while a %s runs, ends once', async (setup, first, second, ends, rail) => {
+    for (let k = 1; ; k += 1) {
+      const l = await start(setup, rail);
+      const p = oneProcess({ waitBefore: k, meanwhile: () => told(l.act[second](l.service())) });
+      await told(l.act[first](l.service(p.base)));
+      if (!p.reached()) break;
+      expect(ends).toContain(await finish(l, [first, second], `waited before statement ${k}`, false));
+    }
+  }, 60_000);
+
+  /** The second stops too, after its n-th write: a reversal is posted and no state recorded, and the first goes on from there. */
+  it.each([
+    ['sent', 'settled', 'failed', ['failed', 'settled'], 1],
+    ...(who === 'member'
+      ? ([
+          ['waiting', 'approve', 'expire', ['failed', 'settled'], 1],
+          ['sent', 'settled', 'failed', ['failed', 'settled'], 2],
+          ['sent', 'failed', 'failed', ['failed'], 1],
+          ['reserved', 'send', 'cancel', ['cancelled', 'settled'], 1],
+        ] as const)
+      : []),
+  ] as const)('%s: a %s that waits before any statement while a %s runs and stops, ends once (%s, after write %i)', async (setup, first, second, ends, write) => {
+    for (let k = 1; ; k += 1) {
+      const l = await start(setup);
+      const p = oneProcess({ waitBefore: k, meanwhile: () => told(l.act[second](l.service(oneProcess({ stopAfterWrite: write }).base))) });
+      await told(l.act[first](l.service(p.base)));
+      if (!p.reached()) break;
+      expect(ends).toContain(await finish(l, [first, second], `waited before statement ${k}`, true));
+    }
+  }, 60_000);
+
+  it('a payout the rail refuses, stopped after any write: its money is back and its reserve empty, or it is held with both journals standing', async () => {
+    const ends = new Set<string>();
+    for (const setup of ['reserved', 'unsent'] as const) {
+      for (let k = 1; ; k += 1) {
+        const l = await start(setup, 'refuses');
+        const p = oneProcess({ stopAfterWrite: k });
+        await l.act.send(l.service(p.base)).catch(() => undefined);
+        if (!p.reached()) break;
+        await l.sweep().catch((e: unknown) => expect(e).toMatchObject({ code: 'VALIDATION_FAILED' }));
+        await l.act.send(l.service()).catch((e: unknown) => expect(e).toMatchObject({ code: 'VALIDATION_FAILED' }));
+        if ((await l.row()).state === 'failed') {
+          expect((await l.row()).failureCode).toBe('INVALID_PAYEE');
+          ends.add(await l.ends(`${setup}, stopped after write ${k}`));
+        } else {
+          expect(await l.service().payouts.isHeld(await l.row())).toBe(true);
+          expect(await l.journalKeys()).toEqual(setup === 'reserved' ? ['reserve', 'settle'] : ['settle']);
+          ends.add('held');
+        }
+      }
+    }
+    expect([...ends].sort()).toEqual(['failed', 'held']);
+  }, 60_000);
+
+  it.runIf(who === 'member')('an approval asked for by a run that stopped before the asker\'s own approval was counted runs out, and the reserve goes back', async () => {
+    const l = await start('reserved');
+    const s = l.service();
+    vi.spyOn(s.approvals, 'decide').mockRejectedValueOnce(new Error('died'));
+    await expect(l.act.send(s)).rejects.toThrow('died');
+    await l.sweep(LATE);
+    expect(await l.row()).toMatchObject({ state: 'failed', failureCode: 'APPROVAL_EXPIRED' });
+    await l.ends('ran out');
+  });
+
+  it.runIf(who === 'member')('a cancelled payout whose reserve still stands gives it back when the cancel is repeated, once', async () => {
+    const l = await start('reserved');
+    await app.services.transfers.apply((await l.row()).id, 'cancel', DUE);
+    for (let i = 0; i < 2; i += 1) expect(await l.act.cancel(l.service())).toMatchObject({ state: 'cancelled' });
+    expect(await l.journalKeys()).toEqual(['reserve', 'unreserve']);
+    await l.ends('repeated');
+  });
+
+  it.each(['settled', 'failed'] as const)('a payout journal reversed under another key counts as reversed: a %s message ends the payout failed', async (status) => {
+    const l = await start('straight');
+    const journal = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [settleKey(l.key)])).rows[0]!.id;
+    await app.services.ledger.reverse(journal, `correction:${l.key}`);
+    await l.act[status](l.service());
+    expect((await l.row()).reversalJournalId).toBeDefined();
+    expect(await l.ends('reversed elsewhere')).toBe('failed');
+  });
+
+  it.runIf(who === 'member')('a payout the rail has is not cancelled, whatever its row says', async () => {
+    const l = await start('straight');
+    await db.query(`update ops.transfer set state = 'pending_hold' where id = $1`, [(await l.row()).id]);
+    const before = await l.all();
+    await expect(l.act.cancel(l.service())).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await l.all()).toEqual(before);
+  });
+
+  it.each([
+    ['cools off', 'cooling', async () => undefined],
+    ['has ended', 'cooling', (l) => app.services.transfers.apply(l.id, 'cancel', DUE)],
+    ['has its reserve returned', 'waiting', async (l) => app.services.ledger.reverse((await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${l.key}:reserve`])).rows[0]!.id, `correction:${l.key}`)],
+  ] satisfies [string, Setup, (l: { id: string; key: string }) => Promise<unknown>][])('nothing is posted or asked of the rail for a payout that %s, by a run that read it before', async (_name, setup, then) => {
+    const l = await start(setup);
+    const before = await l.row();
+    await then({ id: before.id, key: l.key });
+    const keys = await l.journalKeys();
+    await l.service().payouts.submit({ ...before, state: 'pending' }, l.input, l.key, DUE);
+    expect(await l.journalKeys()).toEqual(keys);
+    expect(l.asked).toEqual([]);
+  });
+
+  it('a reserve and a payout journal posted at the same time take the amount once, and nothing stays in the reserve', async () => {
+    for (let k = 1; ; k += 1) {
+      const l = await start('unsent');
+      const t = await l.row();
+      const p = oneProcess({ waitBefore: k, meanwhile: () => l.service().payouts.reserve(t, l.input, T0) });
+      await l.service(p.base).payouts.submit(t, l.input, l.key, T0);
+      if (!p.reached()) break;
+      await l.service().payouts.reserve(t, l.input, T0);
+      expect(await l.balances(), `before statement ${k}`).toEqual({ [l.own]: l.FUNDS - l.amount });
+      expect(l.asked).toEqual([l.key]);
+    }
+  }, 60_000);
+
+  it.runIf(who === 'member').each(['reserved', 'cooling'] as const)('%s: a cancel that waits while the payout is released cancels it with its reserve, or leaves both', async (setup) => {
+    const reserve = setup === 'reserved' ? ['reserve'] : [];
+    const seen = new Set<string>();
+    for (let k = 1; ; k += 1) {
+      const l = await start(setup);
+      const t = await l.row();
+      const p = oneProcess({ waitBefore: k, meanwhile: () => told(l.service().payouts.release(t, DUE)) });
+      await told(l.act.cancel(l.service(p.base)));
+      if (!p.reached()) break;
+      const { state } = await l.row();
+      seen.add(state);
+      expect([state, await l.journalKeys()], `before statement ${k}`).toEqual(state === 'cancelled' ? ['cancelled', reserve.length ? ['reserve', 'unreserve'] : []] : ['pending', reserve]);
+    }
+    expect([...seen].sort()).toEqual(['cancelled', 'pending']);
+  }, 60_000);
+
+  it('a payout that was sent is not made to cool off', async () => {
+    const l = await start('straight');
+    const before = await l.all();
+    await expect(l.service().payouts.coolOff(await l.row(), T0)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await l.all()).toEqual(before);
+  });
+
+  it.each(['settle', 'reserve'])('a failure that waits while the %s journal is reversed under another key reverses it once and ends the payout', async (journal) => {
+    for (let k = 1; ; k += 1) {
+      const l = await start('sent');
+      const ledger = new PostgresLedger(db);
+      const p = oneProcess({
+        waitBefore: k,
+        meanwhile: async () => {
+          if (journal === 'reserve' && !(await l.journalKeys()).includes('settle:reversal')) return;
+          const id = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${l.key}:${journal}`])).rows[0]!.id;
+          // Already reversed: nothing to correct.
+          await ledger.reverse(id, `correction:${l.key}`).catch(() => undefined);
+        },
+      });
+      await l.act.failed(l.service(p.base));
+      if (!p.reached()) break;
+      expect(await l.ends(`before statement ${k}`)).toBe('failed');
+    }
+  }, 60_000);
+
+  it('a failure that waits while the payout is sent from its reserve takes the payout journal back before the reserve', async () => {
+    let raced = 0;
+    for (let k = 1; ; k += 1) {
+      const l = await start('waiting');
+      const t = await l.row();
+      const p = oneProcess({ waitBefore: k, meanwhile: () => l.service().payouts.submit(t, l.input, l.key, DUE) });
+      await l.service(p.base).payouts.fail(t, 'PAYOUT_FAILED', DUE).catch((e: unknown) => expect(e).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' }));
+      if (!p.reached()) break;
+      const keys = await l.journalKeys();
+      if (!keys.includes('settle') || (await l.row()).state !== 'failed') continue;
+      raced += 1;
+      const order = (await db.query<{ k: string }>(`select substr(j.idempotency_key, length($1) + 2) as k from ledger.journal j join ledger.posting p on p.journal_id = j.id where j.transfer_id = $2 group by j.id order by min(p.id)`, [l.key, t.id])).rows.map((r) => r.k);
+      expect(order, `before statement ${k}`).toEqual(['reserve', 'settle', 'settle:reversal', 'unreserve']);
+      expect(await l.balances()).toEqual({ [l.own]: l.FUNDS });
+    }
+    expect(raced).toBeGreaterThan(1);
+  }, 60_000);
+
+  it.runIf(who === 'member')('a cancel that stopped once the reserve was back is recorded by the next sweep, before the cool-off is over', async () => {
+    const l = await start('reserved');
+    const at = new Date(T0.getTime() + 60_000);
+    await expect(l.service(oneProcess({ stopAfterWrite: 1 }).base).payouts.cancel((await l.row()).id, l.party, at)).rejects.toThrow('process stopped');
+    expect([(await l.row()).state, await l.journalKeys()]).toEqual(['pending_hold', ['reserve', 'unreserve']]);
+    await l.sweep(new Date(at.getTime() + 60_000));
+    expect((await l.row()).state).toBe('cancelled');
+    await l.ends('swept');
+  });
+
+  it('a run that read the payout before it settled does not ask the rail again', async () => {
+    const l = await start('straight');
+    const before = await l.row();
+    await l.act.settled(l.service());
+    const all = await l.all();
+    await l.service().payouts.submit(before, l.input, l.key, DUE);
+    expect(await l.all()).toEqual(all);
+  });
+
+  it('a lapse that waits while the approval is given and the payout sent answers the payout as it is', async () => {
+    for (let k = 1; ; k += 1) {
+      const l = await start('waiting');
+      const p = oneProcess({ waitBefore: k, meanwhile: () => told(l.act.approve(l.service())) });
+      await l.act.expire(l.service(p.base));
+      if (!p.reached()) break;
+      expect((await l.row()).state, `before statement ${k}`).toBe(l.asked.length ? 'pending' : 'failed');
+    }
+  }, 60_000);
 });
