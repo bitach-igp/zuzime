@@ -46,6 +46,8 @@ export type UnclearReason = 'vendor_unanswered' | 'unpriceable' | 'replay_failed
 export const STALE_CONVERSION_MS = QUOTE_TTL_MS + 5 * 60_000;
 /** Most hedged conversions one sweep run replays, so no run makes more vendor calls than this (T-1235). */
 export const HEDGED_REPLAYS_PER_RUN = 20;
+/** Finished conversions GET /fx/conversions returns; unfinished ones are all returned (T-1966). */
+export const FINISHED_LISTED = 20;
 /** A failed conversion whose reserve is still out is repaired by the sweep for this long; after it, reconciliation owns it (T-1235). */
 export const REPAIR_WINDOW_MS = 24 * 3_600_000;
 /**
@@ -68,6 +70,16 @@ export interface FxQuoteView {
   /** When the server priced it (T-0533): a client times the lock as expiresAt − quotedAt, never against its own clock. */
   quotedAt: string;
   expiresAt: string;
+}
+
+/** One conversion of the caller's list (T-1966). */
+export interface FxConversionListItem {
+  id: string;
+  createdAt: string;
+  from: ReturnType<typeof toWire>;
+  state: 'processing' | 'converted' | 'not_converted';
+  setAside: boolean;
+  total?: ReturnType<typeof toWire>;
 }
 
 /** What a close answers (T-1965): `closed` when nothing was or ever will be converted under the key. */
@@ -158,6 +170,14 @@ class MovedOn extends Error {}
 
 /** A journal has already reversed the reserve (T-1998): nothing is left to return. */
 class ReserveReturned extends Error {}
+
+/** Every step of a sweep ran, and some of its rows failed (T-1966): the run rejects, so that its job is a failed one. */
+class SweepRowsFailed extends Error {
+  constructor(rows: number) {
+    super(`${rows} conversion(s) could not be swept`);
+    this.name = 'SweepRowsFailed';
+  }
+}
 
 /** Another request already brought the transfer to a terminal state while this one was inside the hedge leg (T-1233). */
 class Resolved extends Error {
@@ -427,11 +447,49 @@ export class FxService {
   }
 
   /**
+   * GET /fx/conversions (T-1966): every unfinished conversion of the member, then the newest FINISHED_LISTED finished ones, newest first in
+   * each. One statement, so a state and its journals are read together. `setAside` is what the ledger says: the reserve posted, and neither
+   * reversed (under any key, as a ledger correction does) nor paid out. The amount to receive is the one of the quote the key spent (as `spentQuoteId`), absent without one.
+   */
+  async list(partyId: string): Promise<{ items: FxConversionListItem[] }> {
+    const r = await this.d.db.query<{ id: string; state: string; amount_minor: string; currency: Currency; created_at: string | Date; set_aside: boolean; total_minor: string | null; to_currency: Currency | null }>(
+      `with mine as (
+         (select id, idempotency_key, state, amount_minor, currency, created_at, true as unfinished from ops.transfer
+           where from_party_id = $1 and kind = 'fx' and state not in ('settled', 'failed', 'cancelled', 'reversed'))
+         union all
+         (select id, idempotency_key, state, amount_minor, currency, created_at, false from ops.transfer
+           where from_party_id = $1 and kind = 'fx' and state in ('settled', 'failed', 'cancelled', 'reversed') order by created_at desc, id desc limit $2)
+       )
+       select m.id, m.state, m.amount_minor::text, m.currency, m.created_at, q.total_minor::text, q.to_currency,
+              exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':reserve'
+                        and not exists (select 1 from ledger.journal r where r.reverses_id = j.id))
+              and not exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':settle') as set_aside
+         from mine m
+         left join lateral (select total_minor, to_currency from ops.fx_quote where party_id = $1 and spent_key = m.idempotency_key order by spent_at, id limit 1) q on true
+        order by m.unfinished desc, m.created_at desc, m.id desc`,
+      [partyId, FINISHED_LISTED],
+    );
+    return {
+      items: r.rows.map((x) => ({
+        id: x.id,
+        createdAt: new Date(x.created_at).toISOString(),
+        from: toWire(money(BigInt(x.amount_minor), x.currency)),
+        state: x.state === 'settled' ? 'converted' : x.state === 'failed' || x.state === 'cancelled' || x.state === 'reversed' ? 'not_converted' : 'processing',
+        setAside: x.set_aside,
+        ...(x.total_minor !== null && x.to_currency !== null ? { total: toWire(money(BigInt(x.total_minor), x.to_currency)) } : {}),
+      })),
+    };
+  }
+
+  /**
    * The sweep (T-0520, amended by T-1233): fails every conversion still submitted STALE_CONVERSION_MS after it was submitted that the vendor
    * was never asked to fill (no ops.fx_hedge_attempt row: no convert was ever sent). A hedged conversion is left alone, so no number of
    * unanswered hedged ones holds back a void (T-1235 then replays them, below); the one exception is a hedged conversion whose settle journal already posted
    * (a crash before the transfer settled), which the sweep finishes as before. The void step makes no vendor call; T-1235's replay step below calls the vendor at most `hedgedPerRun` times a run (per instance). A close is refused when an attempt was recorded
    * after the select. A conversion whose settle journal already posted is settled instead. Idempotent: a failed conversion is not submitted any more.
+   * T-1966: it also fails a conversion still `created` as long after it was made (at most `limit` a run): the vendor was never asked and
+   * nothing is reserved. One that moved on meanwhile is skipped. A row of these two steps that fails is logged and the run goes on to its end,
+   * then rejects, so that the job counts as failed.
    */
   async voidStale(now: Date, olderThanMs = STALE_CONVERSION_MS, limit = 100, hedgedPerRun = HEDGED_REPLAYS_PER_RUN): Promise<Transfer[]> {
     const cutoff = new Date(now.getTime() - olderThanMs);
@@ -440,11 +498,32 @@ export class FxService {
       [cutoff, limit],
     );
     const out: Transfer[] = [];
+    let failedRows = 0;
+    const rowFailed = (transferId: string, e: unknown): void => {
+      failedRows += 1;
+      warnSweepRow(transferId, e);
+    };
     for (const row of r.rows) {
-      const t = await this.d.transfers.get(row.id);
-      if (t?.state !== 'submitted') continue;
-      const closed = await this.close(t, 'QUOTE_EXPIRED', 'stale conversion: its quote expired', now, 0);
-      if (closed) out.push(closed);
+      try {
+        const t = await this.d.transfers.get(row.id);
+        if (t?.state !== 'submitted') continue;
+        const closed = await this.close(t, 'QUOTE_EXPIRED', 'stale conversion: its quote expired', now, 0);
+        if (closed) out.push(closed);
+      } catch (e) {
+        rowFailed(row.id, e);
+      }
+    }
+    const unsubmitted = await this.d.db.query<{ id: string }>(
+      `select t.id from ops.transfer t where t.kind = 'fx' and t.state = 'created' and t.updated_at <= $1 order by t.updated_at limit $2`,
+      [cutoff, limit],
+    );
+    for (const row of unsubmitted.rows) {
+      try {
+        out.push(await this.failCreated(row.id, 'stale conversion: never submitted', now));
+      } catch (e) {
+        // One that moved on is left to whoever moved it; anything else is logged, and the next run looks again.
+        if (!(e instanceof MovedOn)) rowFailed(row.id, e);
+      }
     }
     // Hedged replay (T-1235): a bounded page after the cursor, so every hedged row is replayed within ceil(n / hedgedPerRun) runs whatever
     // its vendor answers, and a run makes at most `hedgedPerRun` vendor calls. The cursor is this instance's: a restart costs one lap of fairness.
@@ -483,6 +562,7 @@ export class FxService {
         // Refused or failed: the next run looks again.
       }
     }
+    if (failedRows > 0) throw new SweepRowsFailed(failedRows);
     return out;
   }
 
@@ -643,17 +723,22 @@ export class FxService {
   /** Fails a conversion that is still `created` under its row lock; one that moved on meanwhile is handed back as it is. */
   private async failUnasked(t: Transfer, now: Date): Promise<Transfer> {
     try {
-      return await this.d.transfers.apply(t.id, 'fail', now, {
-        failureCode: 'QUOTE_EXPIRED',
-        reason: 'closed by the member before the vendor was asked',
-        guard: async (_tx, cur) => {
-          if (cur.state !== 'created') throw new MovedOn();
-        },
-      });
+      return await this.failCreated(t.id, 'closed by the member before the vendor was asked', now);
     } catch (e) {
       if (!(e instanceof MovedOn)) throw e;
       return (await this.d.transfers.get(t.id))!;
     }
+  }
+
+  /** `fail` with QUOTE_EXPIRED, refused with `MovedOn` unless the row, read under its lock, is still `created`. Nothing is reserved yet. */
+  private failCreated(id: string, reason: string, now: Date): Promise<Transfer> {
+    return this.d.transfers.apply(id, 'fail', now, {
+      failureCode: 'QUOTE_EXPIRED',
+      reason,
+      guard: async (_tx, cur) => {
+        if (cur.state !== 'created') throw new MovedOn();
+      },
+    });
   }
 
   /** The quote this member's conversion under `key` spent, if any (the earliest when a defect ever left more than one). */
@@ -854,7 +939,6 @@ function view(h: HeldQuote): FxQuoteView {
   return { quoteId: q.quoteId, from: toWire(q.from), total: toWire(q.total), markup: toWire(q.markup), markupBps: Number(q.markupBps), rate: rateString(q.rateScaled), rateVersion: h.rateVersion, quotedAt: h.quotedAt, expiresAt: q.expiresAt };
 }
 
-/** The key already names a conversion of another quote, or another operation (T-1234). */
 /** `ops.workflow_marker` kind of a conversion key closed for good (T-1965): the subject is the per-diem close's, of member and key. Never deleted. */
 export const FX_CLOSED_KEY_KIND = 'fx_conversion_key_closed';
 
@@ -867,6 +951,10 @@ const isKeyClosed = async (db: SqlClient, partyId: string, key: string): Promise
 
 const startNewConversion = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was closed; start a new conversion', { reason: 'start_new_conversion' });
 
+/** One row of the sweep failed and the run goes on (T-1966): the error's name and code only, never its message. */
+const warnSweepRow = (transferId: string, e: unknown): void => console.warn(JSON.stringify({ level: 'warn', event: 'fx_sweep_row_failed', transferId, error: e instanceof Error ? e.name : 'unknown', ...(e instanceof DomainError ? { code: e.code } : {}) }));
+
+/** The key already names a conversion of another quote, or another operation (T-1234). */
 function otherQuote(quoteId: string): DomainError {
   return new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names a conversion of another quote', { quoteId });
 }
