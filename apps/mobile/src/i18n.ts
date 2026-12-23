@@ -817,6 +817,8 @@ const en = {
   'close.title': 'Close account',
   'close.entry': 'Close account',
   'close.entry.hint': 'Deletes your account. Any balance is refunded first.',
+  'signOut.entry': 'Sign out',
+  'signOut.ask': 'Sign out of this device?',
   'close.subtitle': 'What is left in your purses goes back where it came from before the account closes.',
   'close.balance': '{currency} purse: {amount}',
   'close.refundTo': '{amount} goes back to the card or account it was loaded from.',
@@ -2223,6 +2225,10 @@ const he: Record<CopyKey, string> = {
   'close.title': 'סגירת החשבון',
   'close.entry': 'סגירת החשבון',
   'close.entry.hint': 'מוחק את החשבון שלכם. כל יתרה מוחזרת קודם.',
+  // DRAFT, unreviewed (T-1743): joins the open Hebrew copy review.
+  'signOut.entry': 'התנתקות',
+  // DRAFT, unreviewed (T-1743): joins the open Hebrew copy review.
+  'signOut.ask': 'להתנתק מהמכשיר הזה?',
   'close.subtitle': 'מה שנשאר בארנקים חוזר למקום שממנו הגיע לפני שהחשבון נסגר.',
   'close.balance': 'ארנק {currency}: {amount}',
   'close.refundTo': '{amount} חוזר לכרטיס או לחשבון שממנו נטען.',

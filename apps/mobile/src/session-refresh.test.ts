@@ -372,3 +372,46 @@ describe('a late refresh result is dropped when the session moved on (T-1251)', 
     expect(t.items.has(SESSION_KEY)).toBe(false);
   });
 });
+
+describe('check asks the server at once whether the session still lives (T-1743, TST-AUTH-007)', () => {
+  it('refreshes a pair that is not expiring; a good answer keeps the member in with the new pair', async () => {
+    const t = launch({ items: storedPair() });
+    await t.refresher.restore();
+    await t.refresher.check();
+    expect(t.refreshCalls.map((c) => c.authorization)).toEqual(['Bearer REFRESH-SECRET-1']);
+    expect(t.session.current()).toEqual(rotated(2));
+  });
+
+  it('a refusal signs the member out; no answer keeps them in', async () => {
+    const refused = launch({ items: storedPair(), answer: () => problem(401, 'UNAUTHENTICATED') });
+    await refused.refresher.restore();
+    await refused.refresher.check();
+    expect(refused.session.current()).toBeUndefined();
+    const offline = launch({ items: storedPair(), answer: () => Promise.reject(new TypeError('offline')) });
+    await offline.refresher.restore();
+    await expect(offline.refresher.check()).resolves.toBeUndefined();
+    expect(offline.session.accessToken()).toBe('ACCESS-SECRET-1');
+  });
+
+  it('signed out, it asks nothing', async () => {
+    const t = launch();
+    await t.refresher.check();
+    expect(t.refreshCalls).toEqual([]);
+  });
+
+  it('never two refreshes at a time: one already out is waited for, then the pair it gave is checked', async () => {
+    let first!: (a: Answer) => void;
+    const t = launch({ items: storedPair({ accessExpiresAt: iso(START + REFRESH_SKEW_MS + 1000) }), answer: (n) => (n === 1 ? new Promise<Answer>((r) => void (first = r)) : { status: 200, body: rotated(3) }) });
+    await t.refresher.restore();
+    t.clock.t += 2000;
+    const call = t.callApi();
+    await flush();
+    const check = t.refresher.check();
+    await flush();
+    expect(t.refreshCalls).toHaveLength(1);
+    first({ status: 200, body: rotated(2) });
+    await Promise.all([call, check]);
+    expect(t.refreshCalls.map((c) => c.authorization)).toEqual(['Bearer REFRESH-SECRET-1', 'Bearer REFRESH-SECRET-2']);
+    expect(t.session.current()).toEqual(rotated(3));
+  });
+});
