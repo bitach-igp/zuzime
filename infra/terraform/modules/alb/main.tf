@@ -160,6 +160,11 @@ locals {
   admin_auth_path_regex = "^/auth/"
 }
 
+# T-1934: every spelling of a provider webhook path the API serves. apps/api and alb.tftest.hcl check it against tests/webhook-paths.json.
+locals {
+  webhook_path_regex = "^(/v1)?/webhooks/"
+}
+
 # T-1500: the exempt large-body routes, grouped so the WAF can test "one of the listed routes" with the three statement levels the provider allows
 # (and -> not -> one leaf): by host, then by method within a host, then by path within a host and method. A request is exempt only when its
 # host, its method for that host and its path for that host and method are all listed together, so two routes are never mixed. Keys are sorted
@@ -609,7 +614,8 @@ resource "aws_wafv2_web_acl" "this" {
     }
   }
 
-  # Webhook paths are reachable only from the provider allow-list, whichever listener they hit.
+  # Webhook paths are reachable only from the provider allow-list, whichever listener they hit: with and without the API's /v1 prefix (T-1934).
+  # The expression reads the path as sent; the API serves the receiver only under a path its URL parser left as sent (apps/api server.ts).
   dynamic "rule" {
     for_each = var.webhook_listener == null ? [] : [1]
     content {
@@ -621,9 +627,8 @@ resource "aws_wafv2_web_acl" "this" {
       statement {
         and_statement {
           statement {
-            byte_match_statement {
-              positional_constraint = "STARTS_WITH"
-              search_string         = var.webhook_listener.path_prefix
+            regex_match_statement {
+              regex_string = local.webhook_path_regex
               field_to_match {
                 uri_path {}
               }
