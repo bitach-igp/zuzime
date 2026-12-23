@@ -1151,7 +1151,7 @@ describe('what the plans and the checkout say of the credit (T-1972, REQ-ESIM-00
   it('a Hebrew plan row keeps the data figure with its unit, apart from the days', async () => {
     await plans('0', plan, 'he');
     // Without the isolate a right-to-left line draws the two figures together, before the unit.
-    expect(text()).toContain('\u20665 GB\u2069 · 30');
+    expect(text()).toContain('\u20685 GB\u2069 · 30');
   });
 
   it('with no credit left a plan is not called covered', async () => {

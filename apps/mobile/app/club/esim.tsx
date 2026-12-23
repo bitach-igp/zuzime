@@ -119,12 +119,14 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
           {s.plans.map((p, i) => {
             const cover = creditCover(p, s.credit?.remaining ?? 0);
             const covered = cover ? t(cover.whole ? 'esim.credit.badge' : 'esim.credit.part', locale) : undefined;
+            // Isolated, so a Hebrew line keeps the figure beside its unit, apart from the days (T-1972).
+            const data = p.dataGb ? `\u2068${t('esim.row.data', locale, { gb: p.dataGb })}\u2069` : undefined;
             return (
               <ListRow
                 key={p.sku}
                 title={p.title}
                 icon={{ name: 'smartphone', tint: 'blue' }}
-                subtitle={[p.dataGb ? t('esim.row.data', locale, { gb: p.dataGb }) : undefined, p.days ? t('esim.row.days', locale, { days: p.days }) : undefined, covered].filter(Boolean).join(' · ')}
+                subtitle={[data, p.days ? t('esim.row.days', locale, { days: p.days }) : undefined, covered].filter(Boolean).join(' · ')}
                 trailing={cover?.whole ? t('esim.row.free', locale) : format(p.price, intlLocale(locale))}
                 onPress={() => model.select(p.sku)}
                 testID={`plan-${p.sku}`}

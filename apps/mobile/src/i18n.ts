@@ -1539,8 +1539,7 @@ const he: Record<CopyKey, string> = {
   'esim.notCapable.body': 'eSIM דורש טלפון תומך ומפעיל לא נעול. אפשר לקנות למכשיר אחר.',
   'esim.empty.title': 'אין חבילות כרגע',
   'esim.empty.body': 'אין כרגע חבילות eSIM להצגה.',
-  // Left to right and apart, so the figure stays beside its unit in a Hebrew line (T-1972).
-  'esim.row.data': '\u2066{gb} GB\u2069',
+  'esim.row.data': '{gb} GB',
   'esim.row.days': '{days} ימים',
 
   'checkout.title': 'אישור ה־eSIM',
