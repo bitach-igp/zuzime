@@ -18,11 +18,13 @@ Related: REQ-LED-003, REQ-WAL-002, REQ-PO-002; flags `wallet.enabled`, `card.vir
 
 ## Held payouts
 The payout sweep runs every minute and finishes what stopped (T-2005). By itself it:
-- goes on with a payout whose request or run stopped, once it has not changed for 5 minutes. A payout with no money set aside (a member's, or an institution's whose requester's approval was not recorded) goes on for 24 hours, then fails and the member is told;
+- goes on with a payout whose request or run stopped, once it has not changed for 5 minutes. A payout with no money set aside (a member's, or an institution's whose requester's approval was not recorded) goes on for 24 hours, then fails and the member is told. An institution's with no requester recorded does not go on, and fails after the same 24 hours;
 - asks the bank again under the same key while there is no answer, for 30 minutes, and never more than 12 hours after the first call;
 - finishes an ending that began, and tells the payer of a failure once;
 - reads the bank's status of a payout the bank has (T-2020): first once the payout has not changed for 10 minutes, then every 10 minutes in the first hour after its payout journal and each hour after that. A final answer ends the payout as a status message would. Staff work from the case and ask for no status message for it;
 - asks the bank for nothing more in that minute after three outages in a row; endings, reserves and notices that are due still go.
+
+A payout not yet sent goes to the bank only while the checks of its request hold, read again each time (T-2026): the member, or the institution's requester, is under no account recovery hold, and an institution's requester is still its finance staff and its KYB decision opens payouts. While one does not hold nothing is sent. The payout ends by its usual clocks (the approval's expiry; 24 hours for one with nothing set aside, approved or not), and goes once the check holds again. One already sent is followed as above.
 
 With `payouts.nium` off, the sweep sends no payout that was not sent before: it waits, one past its cooling-off with its money set aside, and the member can still cancel that one. It goes when the flag is on again. The flag does not hold back a payout that was sent (it is asked for again, recorded or held), a reserve that is due, an ending that began, an approval that ran out, a read of its status, or a notice.
 
@@ -37,10 +39,13 @@ A `payout_outcome_unknown` case names its reason:
 | `not_final` | the bank has the payout and it is not final 5 days after its payout journal | ops asks the bank for the status by the `reference`; when it is final there, the next read records it |
 | `unknown_reference` | the bank does not know the `reference`, 24 hours after the payout journal | finance and the engineer compare the reference, the payout's key and the amount with the bank; nothing is sent or returned by hand |
 | `answer_differs` | the bank answered about another payout id, amount or currency | the same as `unknown_reference` |
+| `not_allowed` | the payout was not sent: the check named in `check` (`recovery_hold`, `not_finance_staff` or `kyb_closed`) does not hold, 24 hours or more after its money was set aside; it has its own case | finance: the member cancels theirs while it still cools off, or a finance member of the institution rejects one that still waits for its second approver. Otherwise it goes when the check holds again (a recovery hold ends by itself) |
 | `stopped` | the payout still fails with an error 24 hours after its last step, or after its cooling-off or approval; it has its own case, next to one for another reason | the engineer, with the transfer's id and the error code in the case |
 
 For `stopped`, the sweep keeps trying and the payout goes on by itself once the error is gone. Steps 4, 5 and 7 apply to it as well.
-Whatever the reason, the payout may be at the bank: the member's money MUST stay reserved until the bank's answer is recorded (T-1907).
+For `not_allowed` the bank does not have the payout: there is nothing to ask it, and steps 2, 3 and 6 do not apply. Nothing else ends it: an institution's approved payout, or a member's that the member does not cancel, keeps its money set aside until the check holds.
+
+For every other reason the payout may be at the bank: the member's money MUST stay reserved until the bank's answer is recorded (T-1907).
 1. Open the case and note the transfer id, amount, provider and the payout's key (the transfer's Idempotency-Key). Set the case to being worked.
 2. Ask the bank named by the case whether it has a payout under that key (or under the case's `reference`, when it has one), and its status. Keep the answer with the case.
 3. If the bank has it and the case has no `reference`, ask it to send the status message again. A final status is applied to the payout, or opens a `payout_webhook_unmatched` case to compare with the bank.

@@ -134,7 +134,7 @@ run('a payout the bank has, read while it is being ended, on real Postgres (T-20
       const gate = new NoticeGate({ db, identity: base.identity, port: host.simulators.notify, optOuts: { isOptedOut: async () => false }, clock: () => T0 });
       const noticeGate: Pick<NoticeGate, 'send'> = { send: (party, notice, ...rest) => ((pushes += notice.template === FAILED_TEMPLATE ? 1 : 0), gate.send(party, notice, ...rest)) };
       const l = new PostgresLedger(db);
-      return new PayoutService({ db, port, ledger: l, accounts: new AccountService(db, l), transfers: new TransferService(db, 'IL'), approvals: new ApprovalService(db), noticeGate, flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts });
+      return new PayoutService({ db, port, ledger: l, accounts: new AccountService(db, l), transfers: new TransferService(db, 'IL'), approvals: new ApprovalService(db), noticeGate, flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts, identity: base.identity, staffOf: base.staffOf });
     };
     const row = async (k = key) => (await new TransferService(owner, 'IL').byKey(k))!;
     await runPayout(service(owner), input, key, T0);

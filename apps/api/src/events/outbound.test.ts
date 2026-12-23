@@ -503,6 +503,8 @@ describe('payout.status_changed for an institution\'s own payouts (T-1819, REQ-N
     return { inst, url: await listen(inst), master, partner };
   }
   const ask = async (inst: string, key: string, minor: bigint, at = NOW) => {
+    // One person asks for each institution here, so their row follows the institution asked for.
+    await pdb.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance') on conflict (party_id) do update set institution_id = excluded.institution_id`, [requester, inst]);
     await app.services.payouts.request(inst, { payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: { minor: minor.toString(), currency: 'ILS' }, reference: 'tuition' }, key, at, { kind: 'institution', requestedBy: requester, requesterRole: 'finance' });
     return (await app.services.transfers.byKey(key))!;
   };
