@@ -371,6 +371,59 @@ describe('a further payment of a US fee (T-2015)', () => {
   });
 });
 
+describe('REQ-NOT-002: collection.paid is written with the fee that a US payment marks paid (T-1818)', () => {
+  const events = async (fee: string) => (await db.query(`select aggregate_id, payload from ops.outbox where type = 'collection.paid' and (aggregate_id = $1 or payload->>'feeItemId' = $1::text)`, [fee])).rows;
+  const event = (fee: string) => ({ aggregate_id: fee, payload: { institutionId: INST, feeItemId: fee, status: 'paid' } });
+
+  it.each(WAYS)('%s: one event for the payment that counts, none when it is told again, for a further payment or a refund', async (_way, record) => {
+    const { fee, pages } = await newFee();
+    const [a, b, c] = [paid(pages[0]), paid(pages[1]), paid(pages[0])];
+    expect(await record([a])).toEqual({ marked: 1, cases: 0 });
+    expect(await events(fee)).toEqual([event(fee)]);
+    await record([a]);
+    await record([a, b]);
+    // The one after both were given back counts, and the fee was paid all along.
+    expect(await record([refunded(a), refunded(b), c])).toMatchObject({ marked: 1 });
+    expect(await events(fee)).toEqual([event(fee)]);
+  });
+
+  it.each(WAYS)('%s: a payment that marks nothing writes no event', async (_way, record) => {
+    const { fee, pages } = await newFee();
+    await record([paid(pages[0], 'paid', 24_000n), paid(pages[0], 'declined'), paid(pages[0], 'refunded')]);
+    expect((await of(fee)).status).toBe('due');
+    await db.query(`update org.fee_item set status = 'waived' where id = $1`, [fee]);
+    await record([paid(pages[0])]);
+    expect((await of(fee)).status).toBe('waived');
+    expect(await events(fee)).toEqual([]);
+  });
+
+  it('a transaction that fails after the event leaves no payment, no paid fee and no event; told again, all three are written', async () => {
+    const { fee, pages } = await newFee();
+    const p = paid(pages[0]);
+    const real = db.transaction.bind(db);
+    const spy = vi.spyOn(db, 'transaction').mockImplementation((fn) =>
+      real((tx) =>
+        fn({
+          query: async (sql, args) => {
+            const r = await tx.query(sql, args);
+            if (sql.includes('ops.outbox')) throw new Error('connection lost');
+            return r as never;
+          },
+        }),
+      ),
+    );
+    try {
+      await expect(main.services.usCollections.applyPayment(p, undefined, NOW)).rejects.toThrow('connection lost');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await of(fee)).toEqual({ status: 'due', rows: [], cases: [] });
+    expect(await events(fee)).toEqual([]);
+    expect(await main.services.usCollections.applyPayment(p, undefined, NOW)).toEqual({ marked: 1, cases: 0 });
+    expect(await events(fee)).toEqual([event(fee)]);
+  });
+});
+
 // TST-INS-023, REQ-INS-023: a recorded payment the provider answers `declined` for went back. It is written down once, a person settles it, and it stands no longer.
 describe('a returned payment of a US fee (T-2018)', () => {
   const returned = (p: Payment, minor?: bigint): Payment => ({ ...p, status: 'declined', ...(minor === undefined ? {} : { amount: money(minor, 'USD') }) });
