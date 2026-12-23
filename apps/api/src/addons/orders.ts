@@ -5,6 +5,11 @@
 //   fee_income        −(price − cost)   (commission; negative when a credit makes us subsidise)
 // Given a $25 eSIM with $20 cost: addon_payable $20 and fee_income $5. Fulfilment is the
 // AddonWorkflow's job through the port; failure refunds to source and restores the credit.
+// The charge takes only what the wallet holds (T-2012): the balance is read under the wallet's lock, in the posting transaction. Short of it,
+// nothing is posted and the order goes created → failed (INSUFFICIENT_FUNDS) → refunded, which gives the credit back. Lock order of the charge:
+// the advisory `wallet:{id}` locks of the accounts it debits, in id order (the member's wallet, and fee_income when the credit is larger than
+// the margin), the order's row, the balance rows in account-id order. `transition` takes the order's row alone, so nothing waits for a wallet's
+// lock while it holds a row.
 import { DomainError, money, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
@@ -84,6 +89,14 @@ interface Row {
   failure_code: string | null;
 }
 
+/** The order is not where a guarded step needs it: another request took it further. */
+class MovedOn extends Error {}
+
+const isShort = (e: unknown): e is DomainError => e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS';
+const isConflict = (e: unknown): boolean => e instanceof DomainError && e.code === 'IDEMPOTENCY_CONFLICT';
+const notEnough = (extra?: Record<string, unknown>): DomainError => new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the wallet for this purchase', extra);
+const chargeKey = (orderId: string): string => `addon:${orderId}:charge`;
+
 export class AddonOrderService {
   private readonly db: Database;
   private readonly ledger: PostgresLedger;
@@ -116,13 +129,20 @@ export class AddonOrderService {
     const quantity = parseQuantity(input.quantity);
     const existing = await this.byKey(input.idempotencyKey);
     // An order the key already made but that never got its charge (a crash between the row and the charge) is charged on the replay.
-    if (existing) return this.chargeIfCreated(this.sameRequest(existing, input.memberPartyId, input.sku, quantity), now);
+    if (existing) return this.answer(this.sameRequest(existing, input.memberPartyId, input.sku, quantity), now);
     const item = await this.catalogueItem(input.sku);
     if (!item || !item.active) throw new DomainError('NOT_FOUND', 'Add-on not available');
     if (item.kind === 'insurance' && !input.disclosuresAcknowledged) throw new DomainError('VALIDATION_FAILED', 'Insurance disclosures must be acknowledged before payment (REQ-INSR-001)');
     // Funds are checked on what the member would pay after credit, before the credit is spent and before an order row exists:
     // a refusal leaves nothing behind and a retry with the same key starts clean.
-    await this.assertFunds(input.memberPartyId, (await this.credit.quote(input.membership, item, quantity, now)).price);
+    try {
+      await this.assertFunds(input.memberPartyId, (await this.credit.quote(input.membership, item, quantity, now)).price);
+    } catch (e) {
+      // The same key, asked twice at once, may have made and charged its order since: that order is the answer.
+      const twin = isShort(e) ? await this.byKey(input.idempotencyKey) : undefined;
+      if (twin) return this.answer(this.sameRequest(twin, input.memberPartyId, input.sku, quantity), now);
+      throw e;
+    }
     const id = uuidv7(now);
     let q;
     try {
@@ -130,7 +150,7 @@ export class AddonOrderService {
     } catch (e) {
       // A racing create with this key may have taken the whole credit after our quote: the key's order is the answer, not LIMIT_EXCEEDED.
       const winner = e instanceof DomainError && e.code === 'LIMIT_EXCEEDED' ? await this.byKey(input.idempotencyKey) : undefined;
-      if (winner) return this.chargeIfCreated(this.sameRequest(winner, input.memberPartyId, input.sku, quantity), now);
+      if (winner) return this.answer(this.sameRequest(winner, input.memberPartyId, input.sku, quantity), now);
       throw e;
     }
     const cost = money(item.cost.minor * BigInt(quantity), item.cost.currency);
@@ -150,15 +170,45 @@ export class AddonOrderService {
       // Known window, left open (T-0557 As-built): a crash between credit.apply and the insert strands the consumption.
       if (!(await this.get(id))) {
         await this.restoreCredit(id);
-        if (isPgError(e, PG.UNIQUE_VIOLATION)) return this.chargeIfCreated(this.sameRequest((await this.byKey(input.idempotencyKey))!, input.memberPartyId, input.sku, quantity), now);
+        if (isPgError(e, PG.UNIQUE_VIOLATION)) return this.answer(this.sameRequest((await this.byKey(input.idempotencyKey))!, input.memberPartyId, input.sku, quantity), now);
         throw e;
       }
     }
     return this.charge(id, now);
   }
 
-  private chargeIfCreated(order: AddonOrder, now: Date): Promise<AddonOrder> | AddonOrder {
-    return order.state === 'created' ? this.charge(order.id, now) : order;
+  /**
+   * The answer of a key that has its order: one still `created` is charged, one the wallet did not hold the price of (T-2012) is refused again,
+   * after a step a stop left undone, and any other is answered as it stands.
+   */
+  private async answer(order: AddonOrder, now: Date, refusal = notEnough()): Promise<AddonOrder> {
+    if (order.state === 'created') return this.charge(order.id, now);
+    if (order.failureCode !== 'INSUFFICIENT_FUNDS' || order.chargeJournalId) return order;
+    if (order.state === 'failed') {
+      try {
+        await this.refund(order.id, now, 'nothing was charged');
+      } catch (e) {
+        // Another request with the key finished it first.
+        if (!isConflict(e) || (await this.must(order.id)).state !== 'refunded') throw e;
+      }
+    }
+    throw refusal;
+  }
+
+  /** Ends an order whose price the wallet did not hold, unless another request has charged it: then its journal is there, or its state moved. */
+  private async endShort(orderId: string, now: Date, e: DomainError): Promise<AddonOrder> {
+    try {
+      await this.transition(orderId, 'failed', now, {
+        failureCode: 'INSUFFICIENT_FUNDS',
+        reason: 'the wallet no longer held the price',
+        guard: async (tx, state) => {
+          if (state !== 'created' || (await tx.query('select 1 from ledger.journal where idempotency_key = $1', [chargeKey(orderId)])).rowCount > 0) throw new MovedOn();
+        },
+      });
+    } catch (other) {
+      if (!(other instanceof MovedOn) && !isConflict(other)) throw other;
+    }
+    return this.answer(await this.must(orderId), now, notEnough(e.extra));
   }
 
   /** A key names one request: the same member, sku and quantity. Anything else is another operation's key (409), never its order. */
@@ -167,24 +217,23 @@ export class AddonOrderService {
     return order;
   }
 
-  /** The wallet must hold the price (the same check P2P makes). It is a pre-check, not a lock: concurrent orders are F13. */
+  /** The wallet must hold the price (the same check P2P makes). An early answer before there is an order; the charge decides under the wallet's lock (T-2012). */
   private async assertFunds(memberPartyId: string, price: Money): Promise<void> {
     if (price.minor <= 0n) return;
     const purse = (await this.accounts.purses(memberPartyId)).find((p) => p.currency === price.currency);
     const available = purse?.available.minor ?? 0n;
-    if (available < price.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the wallet for this purchase', { available: available.toString(), currency: price.currency });
+    if (available < price.minor) throw notEnough({ available: available.toString(), currency: price.currency });
   }
 
-  /** Posts the charge journal (REQ-MKT-001). Idempotent on the order id. */
+  /** Posts the charge journal (REQ-MKT-001) while the wallet holds the price and the order is `created`. Idempotent on the order id. */
   async charge(orderId: string, now: Date): Promise<AddonOrder> {
     const o = await this.must(orderId);
-    if (o.state !== 'created') return o;
+    if (o.state !== 'created') return this.answer(o, now);
     // A charge already posted (a crash between the journal and the state) is not paid for twice, and the member is not refused for the
     // money that has already left their wallet: only the state moves.
-    const posted = (await this.db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [`addon:${o.id}:charge`])).rows[0];
+    const posted = (await this.db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [chargeKey(o.id)])).rows[0];
     let journalId: string | undefined = posted?.id;
     if (!posted) {
-      await this.assertFunds(o.memberPartyId, o.price);
       const wallet = await this.accounts.memberAccount(o.memberPartyId, 'wallet', o.price.currency);
       const payable = await this.accounts.systemAccount('addon_payable', o.price.currency);
       const feeIncome = await this.accounts.systemAccount('fee_income', o.price.currency);
@@ -195,7 +244,21 @@ export class AddonOrderService {
         { accountId: feeIncome, currency: o.price.currency, amountMinor: -commission },
       ].filter((p) => p.amountMinor !== 0n);
       if (postings.length >= 2) {
-        journalId = (await this.ledger.post({ idempotencyKey: `addon:${o.id}:charge`, kind: 'addon', postings, metadata: { orderId: o.id, sku: o.sku, listPriceMinor: o.listPrice.minor.toString(), creditMinor: o.credit.minor.toString() } })).id;
+        try {
+          journalId = (
+            await this.ledger.postNoOverdraft(
+              { idempotencyKey: chargeKey(o.id), kind: 'addon', postings, metadata: { orderId: o.id, sku: o.sku, listPriceMinor: o.listPrice.minor.toString(), creditMinor: o.credit.minor.toString() } },
+              async (tx) => {
+                const state = (await tx.query<{ state: OrderState }>('select state from addons.addon_order where id = $1 for update', [o.id])).rows[0]?.state;
+                if (state !== 'created') throw new MovedOn();
+              },
+            )
+          ).id;
+        } catch (e) {
+          if (isShort(e)) return this.endShort(o.id, now, e);
+          if (e instanceof MovedOn) return this.answer(await this.must(o.id), now);
+          throw e;
+        }
       }
     }
     try {
@@ -208,12 +271,14 @@ export class AddonOrderService {
     }
   }
 
-  async transition(orderId: string, to: OrderState, now: Date, extra: { chargeJournalId?: string; refundJournalId?: string; fulfilment?: Record<string, unknown>; failureCode?: string; reason?: string } = {}): Promise<AddonOrder> {
+  /** One step of the state machine, under the lock of the order's row; `guard` reads there before anything is written, and a throw writes nothing. */
+  async transition(orderId: string, to: OrderState, now: Date, extra: { chargeJournalId?: string; refundJournalId?: string; fulfilment?: Record<string, unknown>; failureCode?: string; reason?: string; guard?: (tx: SqlClient, state: OrderState) => Promise<void> } = {}): Promise<AddonOrder> {
     return this.db.transaction(async (tx) => {
       const r = await tx.query<Row>('select * from addons.addon_order where id = $1 for update', [orderId]);
       const o = r.rows[0];
       if (!o) throw new DomainError('NOT_FOUND', 'Order not found');
       if (!TRANSITIONS[o.state].includes(to)) throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot move an order from ${o.state} to ${to}`);
+      if (extra.guard) await extra.guard(tx, o.state);
       await tx.query(
         `update addons.addon_order set state = $2, charge_journal_id = coalesce($3, charge_journal_id), refund_journal_id = coalesce($4, refund_journal_id), fulfilment = coalesce($5, fulfilment), failure_code = coalesce($6, failure_code), updated_at = $7 where id = $1`,
         [orderId, to, extra.chargeJournalId ?? null, extra.refundJournalId ?? null, extra.fulfilment ? JSON.stringify(extra.fulfilment) : null, extra.failureCode ?? null, now],
