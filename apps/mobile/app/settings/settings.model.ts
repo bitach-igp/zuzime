@@ -9,6 +9,7 @@ import { createStore, type Store } from '../../src/model.ts';
 import { PROFILE_SETTINGS_HREF } from '../(auth)/profile.model.ts';
 import { NOTIFICATIONS_SETTINGS_HREF, QUALIFICATION_SETTINGS_HREF, REFERRAL_SETTINGS_HREF, SIGN_IN_METHODS_SETTINGS_HREF } from '../(tabs)/home.model.ts';
 import { FUNDER_LINK_FLAG, FUNDING_LINKS_HREF } from './funding-links.model.ts';
+import { PASSKEYS_SETTINGS_HREF } from './passkeys.model.ts';
 
 export interface SettingsState {
   /** The name others see; `nameRead` tells a member with none from a read that has not answered. */
@@ -125,6 +126,7 @@ export function settingsGroups(s: SettingsState, theme: Theme, locale: Locale): 
       row('home-appearance', 'home.appearance', 'moon', 'orange', '/settings/appearance', { value: worded('appearance', theme, locale) }),
       row('home-notifications', 'notifications.title', 'bell', 'orange', NOTIFICATIONS_SETTINGS_HREF),
       s.signInMethods && row('home-sign-in-methods', 'signInMethods.title', 'link', 'orange', SIGN_IN_METHODS_SETTINGS_HREF),
+      row('home-passkeys', 'passkeys.title', 'lock', 'orange', PASSKEYS_SETTINGS_HREF),
     ]),
     group('settings.group.more', [
       s.referral && row('home-referral', 'referral.entry', 'gift', 'pink', REFERRAL_SETTINGS_HREF, { hint: 'referral.entry.hint' }),

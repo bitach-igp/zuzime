@@ -179,3 +179,13 @@ GET /admin/cases added the new `load_account_conflict` enum value to the `items/
 GET /admin/cases/{id} added the new `load_account_conflict` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/assign added the new `load_account_conflict` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/decisions added the new `load_account_conflict` enum value to the `kind` response property for the response status `200`
+
+# T-2003 (REQ-ADM-005): the US fee and US funding cases join the ops queue, so OpsCaseKind gains `us_fee_collection`, `us_funding_failed`. OpsCase is read only by the admin console
+GET /admin/cases added the new `us_fee_collection` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `us_fee_collection` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `us_fee_collection` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `us_fee_collection` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `us_funding_failed` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `us_funding_failed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `us_funding_failed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `us_funding_failed` enum value to the `kind` response property for the response status `200`
