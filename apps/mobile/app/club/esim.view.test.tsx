@@ -11,7 +11,7 @@ import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
 import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { EsimInstallView } from './esim/install.tsx';
-import { createEsimModel, forgetEsimPurchase } from './esim.model.ts';
+import { createEsimModel, forgetEsimPurchase, heldPurchases } from './esim.model.ts';
 import { EsimPlansView } from './esim.tsx';
 
 // The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
@@ -267,6 +267,12 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
         await model.loadPlans();
         model.select(plan.sku);
         void model.buy();
+        // Asked is not bought: what the member had stays until the new order is there.
+        expect(it.create().store.get().order?.id).toBe('o1');
+        await it.answer('fulfilling');
+        expect(heldPurchases.get().orders.map((h) => h.order.state)).toEqual(['fulfilling']);
+        cleanup();
+        continue;
       }
       expect(it.create().store.get().order).toBeUndefined();
       cleanup();
@@ -286,10 +292,10 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
 describe('the install details, each screen with its own model as in the app (T-1963)', () => {
   const second: CatalogueItem = { sku: 'esim-il-20gb-30d', kind: 'esim', title: 'Israel 20 GB / 30 days', price: { minor: '4000', currency: 'USD' } };
   const code = (n: number) => `LPA:1$smdp.example$CODE-${n}`;
-  type State = 'fulfilled' | 'fulfilling' | 'failed' | 'lost';
+  type State = 'fulfilled' | 'fulfilling' | 'failed' | 'refunded' | 'lost';
 
   /** A club that holds each purchase until the test answers it, by the order it was asked in (1, 2, ...). */
-  function app() {
+  function app(locale: Locale = 'en') {
     const waiting: ((state: State) => void)[] = [];
     const club = {
       listCatalogue: async () => ({ items: [plan, second] }),
@@ -307,7 +313,7 @@ describe('the install details, each screen with its own model as in the app (T-1
     const mount = async (View: typeof EsimPlansView) => {
       cleanup();
       render(
-        <LocaleProvider value="en">
+        <LocaleProvider value={locale}>
           <RouterProvider value={router}>
             <View model={create()} />
           </RouterProvider>
@@ -354,6 +360,7 @@ describe('the install details, each screen with its own model as in the app (T-1
     await it.answer(1, 'fulfilling');
     await it.install();
     expect(shown()).toContain(t('install.preparing', 'en'));
+    expect(screen.getByTestId('skeleton')).toBeTruthy();
     expect(lpa()).toBeUndefined();
   });
 
@@ -408,15 +415,15 @@ describe('the install details, each screen with its own model as in the app (T-1
 
   it('with nothing held, as after the page is loaded again, it says so with ways out and waits for nothing', async () => {
     for (const locale of ['en', 'he'] as const) {
-      const it = app();
+      const it = app(locale);
       await it.buy();
       await it.answer(1, 'fulfilled');
       forgetEsimPurchase();
       await it.install();
-      expect(shown()).toContain(t('install.none.title', 'en'));
-      expect(shown()).toContain(t('install.none.body', 'en'));
-      expect(t('install.none.body', locale)).toBeTruthy();
-      expect(shown()).not.toContain(t('install.preparing', 'en'));
+      expect(shown()).toContain(t('install.none.title', locale));
+      expect(shown()).toContain(t('install.none.body', locale));
+      expect(shown()).not.toContain(t('install.preparing', locale));
+      expect(screen.queryByTestId('skeleton')).toBeNull();
       await it.tap('install-none-help');
       expect(it.router.current()).toBe('/help');
       await it.tap('flow-done');
@@ -493,6 +500,104 @@ describe('the install details, each screen with its own model as in the app (T-1
     await it.plans();
     expect(shown()).toContain(t('esim.late.bought', 'en'));
     expect(shown().includes(t('esim.late.unconfirmed', 'en'))).toBe(left);
+    await it.tap('esim-held-o1');
+    await it.install();
+    expect(lpa()).toBe(code(1));
+  });
+
+  it.each([
+    ['failed', true],
+    ['refunded', true],
+    ['lost', true],
+    ['failed', false],
+    ['refunded', false],
+    ['lost', false],
+  ] as const)('an order the member has seen survives a second purchase that is %s (the member left: %s)', async (state, left) => {
+    const it = app();
+    await it.buy();
+    await it.answer(1, 'fulfilled');
+    await it.install();
+    it.leave();
+    await it.buy(second.sku);
+    if (left) it.leave();
+    await it.answer(2, state);
+    expect(it.router.current()).toBe(left ? '/club' : '/club/esim');
+    await it.plans();
+    expect(screen.queryByTestId('esim-late')).toBeNull();
+    expect(shown().includes(t('esim.late.unconfirmed', 'en'))).toBe(left);
+    await it.tap('esim-held-o1');
+    await it.install();
+    expect(lpa()).toBe(code(1));
+  });
+
+  it('an order first seen while the next one is out is not dropped by it', async () => {
+    const it = app();
+    await it.buy();
+    it.leave();
+    await it.answer(1, 'fulfilled');
+    await it.buy(second.sku);
+    it.leave();
+    await it.install();
+    it.leave();
+    await it.answer(2, 'fulfilled');
+    await it.plans();
+    expect(screen.getByTestId('esim-held-o1')).toBeTruthy();
+    expect(screen.getByTestId('esim-held-o2')).toBeTruthy();
+  });
+
+  it('a new purchase does not drop a late order being prepared that no screen has said', async () => {
+    const it = app();
+    await it.buy();
+    it.leave();
+    await it.plans();
+    await it.tap(`plan-${second.sku}`);
+    cleanup();
+    await it.answer(1, 'fulfilling');
+    const model = it.create();
+    await model.loadPlans();
+    model.select(second.sku);
+    void model.buy();
+    await it.answer(2, 'fulfilled');
+    await it.plans();
+    expect(shown()).toContain(t('esim.late.bought', 'en'));
+    it.leave();
+    await it.plans();
+    expect(screen.queryByTestId('esim-late')).toBeNull();
+  });
+
+  it('closing the plans clears the line of an order being prepared, not that of one whose steps are still unseen', async () => {
+    const it = app();
+    await it.buy();
+    it.leave();
+    await it.buy(second.sku);
+    it.leave();
+    await it.answer(1, 'fulfilling');
+    await it.answer(2, 'fulfilled');
+    await it.plans();
+    it.leave();
+    expect(heldPurchases.get().orders.map((h) => [h.order.id, h.unseen])).toEqual([
+      ['o2', true],
+      ['o1', false],
+    ]);
+    await it.plans();
+    expect(screen.getByTestId('esim-late')).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('two orders of one plan can be told apart, also by a screen reader (%s)', async (locale) => {
+    const it = app(locale);
+    await it.buy();
+    it.leave();
+    await it.buy();
+    it.leave();
+    await it.answer(2, 'fulfilled');
+    await it.answer(1, 'fulfilled');
+    await it.plans();
+    for (const n of [1, 2]) {
+      const line = t('esim.late.nth', locale, { plan: plan.title, n });
+      const row = screen.getByTestId(`esim-held-o${n}`);
+      expect(row.textContent).toContain(line);
+      expect(row.getAttribute('aria-label')).toContain(line);
+    }
     await it.tap('esim-held-o1');
     await it.install();
     expect(lpa()).toBe(code(1));

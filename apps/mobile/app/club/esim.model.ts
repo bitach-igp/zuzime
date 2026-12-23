@@ -125,7 +125,7 @@ export interface HeldOrder {
 /**
  * The orders bought in this run, newest first (T-1958, T-1963): every screen makes its own model, so the install screen and the
  * plans read them here. `open` is the one the install screen shows. Held in memory only; "Installed" drops its order, a new
- * purchase drops those the member has seen, a sign-out drops all.
+ * purchase that went through drops those the member had seen when it was asked, a sign-out drops all.
  */
 export const heldPurchases = createStore<{ orders: readonly HeldOrder[]; open?: string | undefined; failed?: boolean | undefined }>({ orders: [] });
 let purchases = 0;
@@ -181,6 +181,9 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
 
     close() {
       screen += 1;
+      // A late order with no install details has no row to open: the line on this screen was all there is to say of it.
+      const cur = heldPurchases.get();
+      if (cur.orders.some((h) => h.unseen && !h.order.installUrl)) heldPurchases.set({ ...cur, orders: cur.orders.map((h) => (h.order.installUrl ? h : { ...h, unseen: false })) });
     },
 
     openOrder(id) {
@@ -227,12 +230,15 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       const asked = screen;
       const signedIn = signOuts;
       const n = ++purchases;
-      heldPurchases.set({ orders: heldPurchases.get().orders.filter((h) => h.unseen && h.order.installUrl) });
+      const before = heldPurchases.get().orders;
+      const seen = new Set(before.filter((h) => !h.unseen).map((h) => h.n));
+      heldPurchases.set({ orders: before });
       const hold = (order: OrderView, unseen: boolean) => {
         if (signedIn !== signOuts) return;
         const cur = heldPurchases.get();
         // By the order of asking: an older answer that arrives last never takes a newer order's place.
-        heldPurchases.set({ ...cur, orders: [...cur.orders, { order, n, unseen }].sort((a, b) => b.n - a.n) });
+        // Only now do the orders seen before it go: one that fails or is lost takes no install details with it.
+        heldPurchases.set({ ...cur, orders: [...cur.orders.filter((h) => !seen.has(h.n)), { order, n, unseen }].sort((a, b) => b.n - a.n) });
       };
       const unconfirmed = () => {
         if (signedIn === signOuts) heldPurchases.set({ ...heldPurchases.get(), failed: true });
@@ -243,7 +249,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         const order: OrderView = { id: o.id, state: o.state, plan, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}) };
         const install = installFor(order);
         store.patch({ busy: false, order, ...(install ? { install } : { install: undefined }), copied: false });
-        if (o.state === 'failed') return asked !== screen ? unconfirmed() : store.patch({ error: 'common.error.generic' });
+        if (o.state === 'failed' || o.state === 'refunded') return asked !== screen ? unconfirmed() : store.patch({ error: 'common.error.generic' });
         hold(order, asked !== screen);
         if (asked !== screen) return;
         deps.router.push('/club/esim/install');
