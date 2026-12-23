@@ -315,7 +315,7 @@ function fakeApi(w: World): Api {
   return {
     wallet: {
       listAccounts: w.accounts === 'fail' ? () => Promise.reject(new Error('down')) : w.accounts === 'wait' ? never : async () => ({ items: (w.accounts as Account[] | undefined) ?? BOTH }),
-      listTransactions: w.activity === 'off' ? no : w.activity === 'fail' ? () => Promise.reject(Object.assign(new Error('boom'), { status: 500 })) : async () => ({ items: (w.activity as object[] | undefined) ?? [coffee, declined] }),
+      listTransactions: w.activity === 'off' ? no : w.activity === 'fail' ? () => Promise.reject(Object.assign(new Error('boom'), { status: 500 })) : async (id: string) => ({ items: id === 'a-ILS' ? ((w.activity as object[] | undefined) ?? [coffee, declined]) : [] }),
     },
     kyc: { status: w.kyc === 'off' ? no : async () => w.kyc ?? { status: 'approved', approvedTier: 'T2' } },
     cards: { listCards: async () => ({ items: w.frozen ? [{ id: 'c1', status: 'frozen' }] : [] }) },
@@ -474,7 +474,7 @@ const NOTHING_IS_DROPPED: Case[] = [
   ['recent activity with no rows while the wallet is ok', onHome({ activity: [] }, 'home-recent', 'home.recent')],
   ['a row (home-tx-t1)', onHome({}, 'home-tx-t1', 'Corner Coffee', '/wallet/transaction?id=t1&account=a-ILS')],
   ['"Declined" on a declined purchase', onHome({}, 'home-tx-t2', 'tx.declined.title')],
-  ['a payment between members says who and where it stands (T-1748)', onHome({ activity: [{ ...coffee, id: 't3', kind: 'p2p', counterparty: 'Avi E.' }] }, 'home-tx-t3', `\u2068Avi E.\u2069${t('tx.member.out', 'en')} · ${t('tx.state.settled', 'en')}`)],
+  ['a payment between members says who and where it stands (T-1748)', onHome({ activity: [{ ...coffee, id: 't3', kind: 'p2p', counterparty: 'Avi E.' }] }, 'home-tx-t3', `\u2068Avi E.\u2069${t('tx.member.out', 'en')} · `)],
   ['"Activity is not available"', onHome({ activity: 'off' }, 'home-recent', 'home.unavailable')],
 ];
 
@@ -690,5 +690,93 @@ describe('TST-UX-001 the order, and Home with nothing to show (T-1946)', () => {
     await home({ ...BARE, ...w });
     expect(gone('home-about')).toBeNull();
     expect(gone('home-profile')).toBeNull();
+  });
+});
+
+describe('TST-WAL-008 recent activity (T-1947)', () => {
+  const at = (d: number, h: number) => new Date(2026, 10, d, h, 0).toISOString();
+  const two = (id: string, currency: 'ILS' | 'USD'): Account => ({ id, currency, settled: { minor: '100', currency }, holds: { minor: '0', currency }, available: { minor: '100', currency } });
+  const row = (id: string, h: number, currency: 'ILS' | 'USD' = 'ILS') => ({ id, kind: 'card', mcc: '5814', direction: 'out', amount: { minor: '1800', currency }, at: at(10, h), state: 'settled', counterparty: 'Shop' });
+  async function show(locale: Locale, pages: Record<string, unknown[]>, accounts: Account[] = [two('usd', 'USD'), two('ils', 'ILS')]) {
+    const router = memoryRouter();
+    const model = createHomeModel({
+      wallet: { listAccounts: async () => ({ items: accounts }), listTransactions: async (id: string) => ({ items: pages[id] ?? [] }) } as unknown as WalletApi,
+      kyc,
+      cards,
+      status: { get: async () => ({ capabilities: { wallet: 'ok', card: 'ok', p2p: 'ok', fx: 'ok', payouts: 'ok' }, features: {} }) } as unknown as StatusApi,
+      router,
+      now: () => new Date(2026, 10, 10, 15),
+      locale,
+    });
+    render(
+      <RouterProvider value={router}>
+        <LocaleProvider value={locale}>
+          <HomeView model={model} />
+        </LocaleProvider>
+      </RouterProvider>,
+    );
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    return router;
+  }
+  const shown = () => screen.getAllByTestId(/^home-tx-/).map((r) => r.getAttribute('data-testid'));
+  const press = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
+
+  it('shows the newest five of both purses together, each opening its own purse', async () => {
+    const router = await show('en', { ils: [row('i1', 13), row('i2', 11), row('i3', 9)], usd: [row('u1', 14, 'USD'), row('u2', 12, 'USD'), row('u3', 10, 'USD')] });
+    expect(shown()).toEqual(['home-tx-u1', 'home-tx-i1', 'home-tx-u2', 'home-tx-i2', 'home-tx-u3']);
+    await press('home-tx-u1');
+    expect(router.current()).toBe('/wallet/transaction?id=u1&account=usd');
+  });
+
+  it('a conversion is a row in each purse, and each opens its own', async () => {
+    const router = await show('en', { ils: [row('x', 9)], usd: [row('x', 9, 'USD')] });
+    expect(screen.getAllByTestId('home-tx-x')).toHaveLength(2);
+    await act(async () => void fireEvent.click(screen.getAllByTestId('home-tx-x')[1]!));
+    expect(router.current()).toBe('/wallet/transaction?id=x&account=usd');
+  });
+
+  it('"See all" opens the wallet for the first purse', async () => {
+    const router = await show('en', {});
+    expect(screen.getByTestId('home-see-all').textContent).toBe(COPY.en['home.seeAll']);
+    await press('home-see-all');
+    expect(router.current()).toBe('/wallet?account=ils');
+  });
+
+  it('has no "See all" without a purse', async () => {
+    await show('en', {}, []);
+    expect(screen.queryByTestId('home-see-all')).toBeNull();
+  });
+
+  it.each([
+    ['en', 'Today, 9:00', '\u2066+$250.00\u2069'],
+    ['he', 'היום, 9:00', '\u2066+250.00 $\u2069'],
+  ] as const)('%s: says when, writes the sign in front and speaks the amount', async (locale, when, amount) => {
+    await show(locale, { usd: [{ ...row('m', 9, 'USD'), kind: 'load', direction: 'in', amount: { minor: '25000', currency: 'USD' }, counterparty: 'From Mom' }] });
+    const line = screen.getByTestId('home-tx-m');
+    expect(line.textContent).toBe(`From Mom${when}${amount}`);
+    expect(line.getAttribute('aria-label')).toBe(`From Mom. ${when}. ${amount}`);
+  });
+
+  it('an amount or a time this build cannot read does not blank the list', async () => {
+    await show('en', { ils: [{ ...row('bad', 9), amount: { minor: '1', currency: 'EUR' }, at: 'soon' }, row('ok', 9)] });
+    expect(shown()).toEqual(['home-tx-ok', 'home-tx-bad']);
+    expect(screen.getByTestId('home-tx-bad').textContent).toBe('Shop');
+  });
+
+  it('a new model, as after a change of member or a sign-out, shows no row of the one before while it loads', async () => {
+    const router = memoryRouter();
+    const make = (listTransactions: () => Promise<unknown>) => createHomeModel({ wallet: { listAccounts: async () => ({ items: [two('ils', 'ILS')] }), listTransactions } as unknown as WalletApi, kyc, cards, router, now: () => new Date(2026, 10, 10, 15) });
+    const view = (model: ReturnType<typeof make>) => (
+      <RouterProvider value={router}>
+        <LocaleProvider value="en">
+          <HomeView model={model} />
+        </LocaleProvider>
+      </RouterProvider>
+    );
+    const { rerender } = render(view(make(async () => ({ items: [row('mine', 9)] }))));
+    await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    expect(shown()).toEqual(['home-tx-mine']);
+    await act(async () => rerender(view(make(() => new Promise(() => undefined)))));
+    expect(screen.queryAllByTestId(/^home-tx-/)).toEqual([]);
   });
 });

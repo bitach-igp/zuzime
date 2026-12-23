@@ -35,6 +35,8 @@ export function TransactionView({ model, hold, id, accountId }: { model: HomeMod
   const [searched, setSearched] = useState(false);
   useEffect(() => {
     setSearched(false);
+    // T-1947: the row's own purse, chosen before anything is read: a conversion has a row of this id in each.
+    if (accountId) model.store.patch({ selectedAccountId: accountId });
     void (async () => {
       await model.load();
       if (accountId) await model.selectAccount(accountId);

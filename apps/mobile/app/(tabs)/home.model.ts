@@ -10,7 +10,8 @@
 // "Your name" row reads the name others see, or "Not set", and opens the screen that sets it. T-1946: the settings rows are on
 // /settings (T-1945); the name is now the title's greeting, and Home keeps only the profile and qualification rows, for the state
 // with nothing else to show. T-1749: a payment between members says so
-// beside the other member's name, which that member chose; one purse loads again when a payment in it has changed.
+// beside the other member's name, which that member chose; one purse loads again when a payment in it has changed. T-1947: the first
+// page of every purse is read, a purse that cannot be read leaves the others, and a page that comes after the next load is dropped.
 import { format, fromWire, money, type Currency, type Money } from '@zuz/domain';
 import { errorIs, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ServiceStatus, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
 import { PROFILE_HREF, PROFILE_SETTINGS_HREF } from '../(auth)/profile.model.ts';
@@ -63,8 +64,10 @@ export interface HomeState {
   /** Transactions per account id, newest first, as far as loaded. */
   transactions: Record<string, Transaction[]>;
   cursors: Record<string, string | undefined>;
-  /** True when the activity endpoint is behind a flag or down; balances still show. */
+  /** True when no purse's activity could be read (behind a flag or down); balances still show. */
   activityUnavailable: boolean;
+  /** T-1947: the purses whose activity could not be read. */
+  unread: Record<string, boolean>;
   selectedAccountId?: string | undefined;
   filter: TxFilter;
   query: string;
@@ -243,22 +246,42 @@ export function localDay(at: Date): string {
   return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`;
 }
 
+/** The time of a row, or before every time when this build cannot read it. */
+const instant = (tx: Transaction): number => {
+  const ms = Date.parse(tx.at);
+  return Number.isNaN(ms) ? Number.MIN_SAFE_INTEGER : ms;
+};
+
+/** Newest first; rows of one instant keep their order. */
+export const byNewest = (a: Transaction, b: Transaction): number => instant(b) - instant(a);
+
+/** How many calendar days of the device `then` is before `now`: 0 today, 1 yesterday. A summer time change does not move it. */
+export function daysAgo(then: Date, now: Date): number {
+  const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  return (day(now) - day(then)) / 86_400_000;
+}
+
 /** Newest day first, by the device's calendar; today and yesterday get words, the rest a date. */
 export function groupByDay(items: readonly Transaction[], now: Date, locale: Locale): DayGroup[] {
-  const today = localDay(now);
-  const yesterday = localDay(new Date(now.getTime() - 86_400_000));
   const groups = new Map<string, Transaction[]>();
-  for (const t of [...items].sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))) {
-    const d = localDay(new Date(t.at));
+  for (const t of [...items].sort(byNewest)) {
+    const at = new Date(t.at);
+    // A time this build cannot read has no day: those rows go last, under no title.
+    const d = Number.isNaN(at.getTime()) ? 'unknown' : localDay(at);
     const g = groups.get(d);
     if (g) g.push(t);
     else groups.set(d, [t]);
   }
-  return [...groups.entries()].map(([day, list]) => ({
-    day,
-    label: day === today ? { key: 'wallet.day.today' as CopyKey } : day === yesterday ? { key: 'wallet.day.yesterday' as CopyKey } : { date: new Date(`${day}T00:00:00`).toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long' }) },
-    items: list,
-  }));
+  return [...groups.entries()].map(([day, list]) => {
+    if (day === 'unknown') return { day, label: { date: '' }, items: list };
+    const midnight = new Date(`${day}T00:00:00`);
+    const ago = daysAgo(midnight, now);
+    return {
+      day,
+      label: ago === 0 ? { key: 'wallet.day.today' as CopyKey } : ago === 1 ? { key: 'wallet.day.yesterday' as CopyKey } : { date: midnight.toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'long' }) },
+      items: list,
+    };
+  });
 }
 
 const KNOWN_DECLINES = new Set(['INSUFFICIENT_FUNDS', 'CARD_FROZEN', 'LIMIT_EXCEEDED', 'MCC_BLOCKED', 'COUNTRY_BLOCKED', 'CHANNEL_BLOCKED', 'AGENT_NOT_ALLOWED']);
@@ -290,12 +313,12 @@ export function memberName(tx: Transaction): string | undefined {
 /** T-1749: "Payment to a Zuz member": what a row between members is, said wherever it carries the name the other member chose. */
 export const memberLine = (tx: Transaction): CopyKey => (tx.direction === 'out' ? 'tx.member.out' : 'tx.member.in');
 
-/** The two lines of an activity row, on Home and in the wallet. */
-export function rowText(tx: Transaction, locale: Locale): { title: string; subtitle: string } {
-  const state = t(declinedCopy(tx) ? 'tx.declined.title' : `tx.state.${tx.state}`, locale);
-  const kind = t(`tx.kind.${tx.kind}`, locale);
-  if (tx.kind === 'p2p') return { title: memberName(tx) ?? kind, subtitle: `${t(memberLine(tx), locale)} · ${state}` };
-  return { title: tx.counterparty ?? kind, subtitle: state };
+/** The two lines of an activity row, on Home and in the wallet: what it is, its state unless it is settled, and `when` (T-1947). */
+export function rowText(tx: Transaction, locale: Locale, when: string): { title: string; subtitle: string } {
+  const state = declinedCopy(tx) ? t('tx.declined.title', locale) : tx.state === 'settled' ? '' : t(`tx.state.${tx.state}`, locale);
+  const p2p = tx.kind === 'p2p';
+  const title = (p2p ? memberName(tx) : tx.counterparty) ?? t(`tx.kind.${tx.kind}`, locale);
+  return { title, subtitle: [p2p ? t(memberLine(tx), locale) : '', state, when].filter(Boolean).join(' · ') };
 }
 
 export const fmt = (m: Money, locale: Locale): string => format(m, intlLocale(locale));
@@ -304,6 +327,8 @@ export const fmt = (m: Money, locale: Locale): string => format(m, intlLocale(lo
 
 export interface HomeModel {
   store: Store<HomeState>;
+  /** The clock the rows are told by. */
+  now(): Date;
   load(): Promise<void>;
   goProfile(): void;
   goQualification(): void;
@@ -334,20 +359,51 @@ export interface HomeModel {
 
 export function createHomeModel(deps: HomeDeps): HomeModel {
   const locale = deps.locale ?? 'en';
-  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false });
+  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, unread: {}, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false });
+  // Every load starts the rows afresh. A page asked for before it is dropped when it comes.
+  let loads = 0;
+  const reading = new Map<string, Promise<void>>();
+  const unavailable = (unread: Record<string, boolean>, accounts: readonly Account[]) => accounts.length > 0 && accounts.every((a) => unread[a.id]);
   const page = async (accountId: string, cursor?: string): Promise<void> => {
+    const asked = loads;
     try {
       const p = await deps.wallet.listTransactions(accountId, cursor);
-      store.set((s) => ({ ...s, activityUnavailable: false, transactions: { ...s.transactions, [accountId]: cursor ? [...(s.transactions[accountId] ?? []), ...p.items] : [...p.items] }, cursors: { ...s.cursors, [accountId]: p.nextCursor } }));
+      if (asked !== loads) return;
+      store.set((s) => ({ ...s, activityUnavailable: false, unread: { ...s.unread, [accountId]: false }, transactions: { ...s.transactions, [accountId]: cursor ? [...(s.transactions[accountId] ?? []), ...p.items] : [...p.items] }, cursors: { ...s.cursors, [accountId]: p.nextCursor } }));
     } catch (e) {
-      if (errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 404 }) || errorIs(e, { status: 503 })) return store.patch({ activityUnavailable: true });
+      if (asked !== loads) return;
+      // A further page that fails leaves the rows there are.
+      if (!cursor) store.set((s) => ({ ...s, unread: { ...s.unread, [accountId]: true }, activityUnavailable: unavailable({ ...s.unread, [accountId]: true }, s.accounts) }));
+      if (errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 404 }) || errorIs(e, { status: 503 })) return;
       throw e;
     }
   };
+  /** A purse's first page, asked for once however many want it while it is on the way. */
+  const firstPage = (accountId: string): Promise<void> => {
+    let p = reading.get(accountId);
+    if (!p) {
+      const mine: Promise<void> = page(accountId).finally(() => {
+        if (reading.get(accountId) === mine) reading.delete(accountId);
+      });
+      reading.set(accountId, (p = mine));
+    }
+    return p;
+  };
+  /** The chosen purse first: a conversion has a row of one id in each purse. */
+  const purseOf = (id: string): string | undefined => {
+    const s = store.get();
+    // Until the chosen purse is read, another purse's row of this id is not the one asked for.
+    const chosen = s.selectedAccountId;
+    if (chosen && !s.transactions[chosen] && s.accounts.some((a) => a.id === chosen)) return undefined;
+    return [s.selectedAccountId ?? '', ...Object.keys(s.transactions)].find((a) => s.transactions[a]?.some((x) => x.id === id));
+  };
   return {
     store,
+    now: deps.now,
     async load() {
-      store.patch({ mode: 'loading', error: undefined });
+      loads += 1;
+      reading.clear();
+      store.patch({ mode: 'loading', error: undefined, transactions: {}, cursors: {}, unread: {}, activityUnavailable: false });
       try {
         let kycOff = false;
         const [accounts, kyc, cards] = await Promise.all([
@@ -377,9 +433,15 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         const features = deps.capabilities ? await deps.capabilities().then((c) => c.features, () => undefined) : undefined;
         const funderAvailable = features?.['billing.stripe'] === true;
         const rows = purseRows(accounts.items);
-        const selected = store.get().selectedAccountId ?? rows[0]?.accountId;
+        const chosen = store.get().selectedAccountId;
+        const selected = rows.some((r) => r.accountId === chosen) ? chosen : rows[0]?.accountId;
         store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName: name?.displayName, firstName: name?.firstName, profileAvailable, qualificationAvailable, perDiems, fundedPerDiems, funderAvailable });
-        if (selected) await page(selected);
+        // T-1947: every purse's first page. One that fails leaves the others; `unread` says which.
+        // A purse already read since this load began is not asked again.
+        const firsts = await Promise.allSettled(rows.map((r) => (store.get().transactions[r.accountId] ? undefined : firstPage(r.accountId))));
+        // Only when every purse fails some other way than "off" or "down" is it the error screen.
+        const failed = firsts.filter((r) => r.status === 'rejected');
+        if (failed.length && failed.length === firsts.length) throw failed[0]!.reason;
         // T-1138: the profile step comes before the intent choice (consent, profile, intent, dashboard). Offered once: the flag is set
         // before the replace, and the profile screen sets it too. A store that fails answers no; nothing here ever blocks Home.
         let ask = false;
@@ -412,7 +474,7 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
       store.patch({ selectedAccountId: id, error: undefined });
       if (!store.get().transactions[id]) {
         store.patch({ busy: true });
-        await page(id).catch(() => store.patch({ error: 'common.error.generic' }));
+        await firstPage(id).catch(() => store.patch({ error: 'common.error.generic' }));
         store.patch({ busy: false });
       }
     },
@@ -437,20 +499,16 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
       return groupByDay(filterTransactions(id ? (s.transactions[id] ?? []) : [], s.filter, s.query), deps.now(), locale);
     },
     transaction(id) {
-      for (const list of Object.values(store.get().transactions)) {
-        const t = list.find((x) => x.id === id);
-        if (t) return t;
-      }
-      return undefined;
+      const account = purseOf(id);
+      return account === undefined ? undefined : store.get().transactions[account]?.find((x) => x.id === id);
     },
     async locate(id, accountId) {
-      const found = this.transaction(id);
-      if (found) return found;
       const account = accountId ?? store.get().selectedAccountId;
-      if (!account) return undefined;
+      const found = account === undefined ? this.transaction(id) : store.get().transactions[account]?.find((x) => x.id === id);
+      if (found || !account) return found;
       store.patch({ busy: true });
       try {
-        if (!store.get().transactions[account]) await page(account);
+        if (!store.get().transactions[account]) await firstPage(account);
         for (let n = 0; n < LOCATE_PAGES; n += 1) {
           const hit = store.get().transactions[account]?.find((x) => x.id === id);
           if (hit) return hit;
@@ -467,9 +525,9 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
       }
     },
     async reloadRow(id) {
-      const loaded = store.get().transactions;
-      const account = Object.keys(loaded).find((a) => loaded[a]!.some((x) => x.id === id));
-      if (!account) return undefined;
+      const account = purseOf(id);
+      if (account === undefined) return undefined;
+      const asked = loads;
       store.patch({ busy: true });
       try {
         const [accounts, first] = await Promise.all([deps.wallet.listAccounts(), deps.wallet.listTransactions(account)]);
@@ -482,6 +540,8 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
           cursor = next.nextCursor;
         }
         const row = found();
+        // A load since this began has started the rows afresh: this answer is older than they are.
+        if (asked !== loads) return undefined;
         if (row) store.set((s) => ({ ...s, accounts: [...accounts.items], transactions: { ...s.transactions, [account]: items }, cursors: { ...s.cursors, [account]: cursor } }));
         return row;
       } catch {

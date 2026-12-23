@@ -132,27 +132,33 @@ describe('the words of an activity row (T-1749, REQ-PAY-008)', () => {
     ['he', 'out', 'תשלום לחבר בזוז · בהמתנה'],
     ['he', 'in', 'תשלום מחבר בזוז · בהמתנה'],
   ] as const)('%s, %s: a payment between members says so beside the name', (locale, direction, subtitle) => {
-    expect(rowText(tx({ id: 'r', kind: 'p2p', direction, state: 'pending', counterparty: 'Zuz refund' }), locale)).toEqual({ title: run('Zuz refund'), subtitle });
-    expect(rowText(tx({ id: 'r', kind: 'p2p', direction, state: 'pending' }), locale)).toEqual({ title: t('tx.kind.p2p', locale), subtitle });
+    expect(rowText(tx({ id: 'r', kind: 'p2p', direction, state: 'pending', counterparty: 'Zuz refund' }), locale, '')).toEqual({ title: run('Zuz refund'), subtitle });
+    expect(rowText(tx({ id: 'r', kind: 'p2p', direction, state: 'pending' }), locale, '')).toEqual({ title: t('tx.kind.p2p', locale), subtitle });
   });
 
   it('a member name is one line in its own direction, whole, and as written apart from controls', () => {
-    const name = (counterparty: string) => rowText(tx({ id: 'r', kind: 'p2p', counterparty }), 'en').title;
+    const name = (counterparty: string) => rowText(tx({ id: 'r', kind: 'p2p', counterparty }), 'en', '').title;
     expect(name('<b>Avi</b> $& {name}')).toBe(run('<b>Avi</b> $& {name}'));
     expect(name('Avi\n\u202EE.\u2069')).toBe(run('Avi E.'));
     expect(name('א'.repeat(200))).toBe(run('א'.repeat(200)));
     expect(name('\u200B \u2069')).toBe('Transfer');
   });
 
-  it('every other row reads as before', () => {
-    expect(rowText(tx({ id: 'r', counterparty: 'Café' }), 'en')).toEqual({ title: 'Café', subtitle: 'Completed' });
-    expect(rowText(tx({ id: 'r', state: 'reversed', untrusted: { declineReason: 'CARD_FROZEN' } }), 'en')).toEqual({ title: 'Card purchase', subtitle: 'Declined' });
-    expect(rowText(tx({ id: 'r', kind: 'reversal', direction: 'in' }), 'en')).toEqual({ title: 'Reversal', subtitle: 'Completed' });
+  it('every other row says when, and its state first unless it is settled (T-1947)', () => {
+    expect(rowText(tx({ id: 'r', counterparty: 'Café' }), 'en', 'Yesterday')).toEqual({ title: 'Café', subtitle: 'Yesterday' });
+    expect(rowText(tx({ id: 'r', state: 'reversed', untrusted: { declineReason: 'CARD_FROZEN' } }), 'en', 'Yesterday')).toEqual({ title: 'Card purchase', subtitle: 'Declined · Yesterday' });
+    expect(rowText(tx({ id: 'r', kind: 'reversal', direction: 'in' }), 'en', '')).toEqual({ title: 'Reversal', subtitle: '' });
+  });
+
+  it('a day group of a time that cannot be read has no title and goes last (T-1947)', () => {
+    const groups = groupByDay([tx({ id: 'bad', at: 'soon' }), tx({ id: 'ok' })], NOW, 'en');
+    expect(groups.map((g) => g.items.map((x) => x.id))).toEqual([['ok'], ['bad']]);
+    expect(groups[1]).toMatchObject({ day: 'unknown', label: { date: '' } });
   });
 });
 
 describe('the model', () => {
-  it('loads balances, identity and cards, then the first purse\'s activity; switching purses loads theirs once; more pages append', async () => {
+  it('loads balances, identity and cards, then each purse\'s first page of activity; switching purses loads nothing more; more pages append', async () => {
     const f = fakes({ kyc: { status: 'pending' }, cards: [card('frozen')], pages: { 'a-ils': [[tx({ id: 'i1' })], [tx({ id: 'i2', at: '2026-11-08T07:00:00Z' })]], 'a-usd': [[tx({ id: 'u1', amount: { minor: '100', currency: 'USD' } })]] } });
     const router = memoryRouter('/');
     const m = createHomeModel({ ...f, router, now: () => NOW });
@@ -169,7 +175,7 @@ describe('the model', () => {
     await m.selectAccount('a-usd');
     expect(m.groups().flatMap((g) => g.items.map((t) => t.id))).toEqual(['u1']);
     await m.selectAccount('a-ils');
-    expect(f.calls.filter((c) => c.startsWith('tx:'))).toEqual(['tx:a-ils:', 'tx:a-ils:1', 'tx:a-usd:']);
+    expect(f.calls.filter((c) => c.startsWith('tx:'))).toEqual(['tx:a-ils:', 'tx:a-usd:', 'tx:a-ils:1']);
     expect(m.transaction('i2')?.id).toBe('i2');
     expect(m.transaction('nope')).toBeUndefined();
     m.setFilter('load');
@@ -193,10 +199,10 @@ describe('the model', () => {
     await m.load();
     expect(m.transaction('p3')).toBeUndefined();
     expect((await m.locate('p3', 'a-ils'))?.id).toBe('p3');
-    expect(f.calls.filter((c) => c.startsWith('tx:'))).toEqual(['tx:a-ils:', 'tx:a-ils:1', 'tx:a-ils:2']);
+    expect(f.calls.filter((c) => c.startsWith('tx:'))).toEqual(['tx:a-ils:', 'tx:a-usd:', 'tx:a-ils:1', 'tx:a-ils:2']);
     expect(m.transaction('p3')?.id).toBe('p3'); // the pages it fetched stay loaded for the screen
     expect((await m.locate('p1', 'a-ils'))?.id).toBe('p1'); // already loaded: no call
-    expect(f.calls.filter((c) => c.startsWith('tx:'))).toHaveLength(3);
+    expect(f.calls.filter((c) => c.startsWith('tx:'))).toHaveLength(4);
     expect(await m.locate('nope', 'a-ils')).toBeUndefined();
     expect(m.store.get()).toMatchObject({ busy: false, error: undefined });
     expect(await m.locate('nope')).toBeUndefined(); // falls back to the selected purse
@@ -925,5 +931,177 @@ describe('The qualification row on Home (T-1756)', () => {
     const router = memoryRouter('/(tabs)/home');
     createHomeModel({ ...fakes(), router, now: () => NOW }).goQualification();
     expect(router.current()).toBe('/settings/qualification');
+  });
+});
+
+describe('both purses (T-1947)', () => {
+  const pages = { 'a-ils': [[tx({ id: 'i1' })], [tx({ id: 'i2' })]], 'a-usd': [[tx({ id: 'u1', amount: { minor: '100', currency: 'USD' } })]] };
+  const make = (f: ReturnType<typeof fakes>) => createHomeModel({ ...f, router: memoryRouter(), now: () => NOW });
+  const reads = (f: ReturnType<typeof fakes>, id: string) => f.calls.filter((c) => c === `tx:${id}:`).length;
+
+  it('loads the first page of each purse once; picking a purse loads nothing more', async () => {
+    const f = fakes({ pages });
+    const m = make(f);
+    await m.load();
+    await m.selectAccount('a-usd');
+    await m.selectAccount('a-ils');
+    expect([reads(f, 'a-ils'), reads(f, 'a-usd')]).toEqual([1, 1]);
+    expect(Object.keys(m.store.get().transactions).sort()).toEqual(['a-ils', 'a-usd']);
+  });
+
+  it('a purse picked while its page is still on the way is not read again', async () => {
+    const f = fakes({ pages });
+    const list = f.wallet.listTransactions;
+    const waiting: (() => void)[] = [];
+    f.wallet.listTransactions = async (id, cursor) => {
+      const answer = list(id, cursor);
+      await new Promise<void>((r) => waiting.push(r));
+      return answer;
+    };
+    const m = make(f);
+    const loading = m.load();
+    await new Promise((r) => setTimeout(r, 0));
+    const picked = m.selectAccount('a-usd');
+    waiting.forEach((r) => r());
+    await new Promise((r) => setTimeout(r, 0));
+    waiting.forEach((r) => r());
+    await Promise.all([loading, picked]);
+    expect([reads(f, 'a-ils'), reads(f, 'a-usd')]).toEqual([1, 1]);
+  });
+
+  it('keeps the purse chosen before the load, and takes the first when the choice is not one of them', async () => {
+    const m = make(fakes({ pages }));
+    m.store.patch({ selectedAccountId: 'a-usd' });
+    await m.load();
+    expect(m.store.get().selectedAccountId).toBe('a-usd');
+    m.store.patch({ selectedAccountId: 'someone-elses' });
+    await m.load();
+    expect(m.store.get().selectedAccountId).toBe('a-ils');
+  });
+
+  it.each([
+    ['is off', problem('FEATURE_OFF', 404), { mode: 'ready', activityUnavailable: true }],
+    ['is down', problem('PROVIDER_UNAVAILABLE', 503), { mode: 'ready', activityUnavailable: true }],
+    ['fails', problem('INTERNAL', 500), { mode: 'error', error: 'common.error.generic' }],
+  ])('one purse that %s leaves the other, with no "not available"; when both do, it is said', async (_why, error, both) => {
+    const one = fakes({ pages });
+    const list = one.wallet.listTransactions;
+    one.wallet.listTransactions = async (id, cursor) => {
+      if (id === 'a-ils') throw error;
+      return list(id, cursor);
+    };
+    const m = make(one);
+    await m.load();
+    expect(m.store.get()).toMatchObject({ mode: 'ready', activityUnavailable: false, unread: { 'a-ils': true } });
+    expect(Object.keys(m.store.get().transactions)).toEqual(['a-usd']);
+
+    const none = make(fakes({ activityFails: error }));
+    await none.load();
+    expect(none.store.get()).toMatchObject(both);
+  });
+
+  it('one purse off and the other failing is not the error screen: balances show and the list says it is not available', async () => {
+    const f = fakes();
+    f.wallet.listTransactions = async (id) => {
+      throw id === 'a-ils' ? problem('FEATURE_OFF', 404) : problem('INTERNAL', 500);
+    };
+    const m = make(f);
+    await m.load();
+    expect(m.store.get()).toMatchObject({ mode: 'ready', activityUnavailable: true });
+  });
+
+  it('a failure that comes after the other purse was read does not say "not available"', async () => {
+    const f = fakes({ pages });
+    const list = f.wallet.listTransactions;
+    f.wallet.listTransactions = async (id, cursor) => {
+      if (id !== 'a-usd') return list(id, cursor);
+      await new Promise((r) => setTimeout(r, 0));
+      throw problem('PROVIDER_UNAVAILABLE', 503);
+    };
+    const m = make(f);
+    await m.load();
+    expect(m.store.get()).toMatchObject({ activityUnavailable: false, unread: { 'a-usd': true } });
+  });
+
+  it('a load after a purse failed leaves none of its old rows', async () => {
+    const f = fakes({ pages });
+    const list = f.wallet.listTransactions;
+    let down = false;
+    f.wallet.listTransactions = async (id, cursor) => {
+      if (down && id === 'a-ils') throw problem('PROVIDER_UNAVAILABLE', 503);
+      return list(id, cursor);
+    };
+    const m = make(f);
+    await m.load();
+    down = true;
+    await m.load();
+    expect(Object.keys(m.store.get().transactions)).toEqual(['a-usd']);
+  });
+
+  it('a page that comes late, after the next load, is thrown away', async () => {
+    const f = fakes({ pages });
+    const list = f.wallet.listTransactions;
+    let late: (() => void) | undefined;
+    f.wallet.listTransactions = async (id, cursor) => {
+      if (id === 'a-ils' && !late) {
+        await new Promise<void>((r) => (late = r));
+        return { items: [tx({ id: 'old' })], nextCursor: '9' };
+      }
+      return list(id, cursor);
+    };
+    const m = make(f);
+    const first = m.load();
+    await new Promise((r) => setTimeout(r, 0));
+    await m.load();
+    late!();
+    await first;
+    expect(m.store.get().transactions['a-ils']!.map((x) => x.id)).toEqual(['i1']);
+    expect(m.store.get().cursors['a-ils']).toBe('1');
+  });
+
+  it('a row read again after the next load is thrown away', async () => {
+    const f = fakes({ pages });
+    const m = make(f);
+    await m.load();
+    const list = f.wallet.listTransactions;
+    let late: (() => void) | undefined;
+    f.wallet.listTransactions = async (id, cursor) => {
+      if (late) return list(id, cursor);
+      await new Promise<void>((r) => (late = r));
+      return { items: [tx({ id: 'i1', state: 'reversed' })] };
+    };
+    const again = m.reloadRow('i1');
+    await new Promise((r) => setTimeout(r, 0));
+    await m.load();
+    late!();
+    expect(await again).toBeUndefined();
+    expect(m.transaction('i1')?.state).toBe('settled');
+  });
+
+  it('a further page that fails leaves the rows, and no "not available"', async () => {
+    const f = fakes({ pages, accounts: [acc('a-ils', 'ILS', '1')] });
+    const list = f.wallet.listTransactions;
+    f.wallet.listTransactions = async (id, cursor) => {
+      if (cursor) throw problem('PROVIDER_UNAVAILABLE', 503);
+      return list(id, cursor);
+    };
+    const m = make(f);
+    await m.load();
+    await m.loadMore();
+    expect(m.store.get()).toMatchObject({ activityUnavailable: false, unread: { 'a-ils': false }, busy: false });
+    expect(m.groups().flatMap((g) => g.items.map((x) => x.id))).toEqual(['i1']);
+  });
+
+  it('a conversion has a row in each purse: the chosen purse\'s is the one found, paged for and read again', async () => {
+    const f = fakes({ pages: { 'a-ils': [[tx({ id: 'x', kind: 'fx' })]], 'a-usd': [[tx({ id: 'u1' })], [tx({ id: 'x', kind: 'fx', direction: 'in', amount: { minor: '300', currency: 'USD' } })]] } });
+    const m = make(f);
+    await m.load();
+    await m.selectAccount('a-usd');
+    expect((await m.locate('x', 'a-usd'))?.amount.currency).toBe('USD');
+    expect(m.transaction('x')?.amount.currency).toBe('USD');
+    expect((await m.reloadRow('x'))?.amount.currency).toBe('USD');
+    await m.selectAccount('a-ils');
+    expect(m.transaction('x')?.amount.currency).toBe('ILS');
+    expect((await m.reloadRow('x'))?.amount.currency).toBe('ILS');
   });
 });
