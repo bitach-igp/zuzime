@@ -95,16 +95,20 @@ export function AmountView({ model }: { model: PayModel }) {
             <Txt variant="caption" tone="secondary">
               {t('pay.amount.purse', locale)}
             </Txt>
-            {account && !chosen ? (
-              s.perDiemList === 'failed' ? (
-                <Banner tone="warning" body={t('pay.perDiem.listFailed', locale)} testID="amount-source-failed" />
-              ) : s.perDiemList === 'ready' ? (
-                <Banner tone="warning" body={t('pay.perDiem.gone', locale)} testID="amount-source-gone" />
-              ) : (
-                <Txt tone="secondary">{t('pay.perDiem.asking', locale)}</Txt>
-              )
+            {account && (!chosen || chosen.reach === 'failed') ? (
+              <View style={{ gap: th.space[2], paddingVertical: th.space[2] }}>
+                {account && !chosen ? (
+                  s.perDiemList === 'failed' ? (
+                    <Banner tone="warning" body={t('pay.perDiem.listFailed', locale)} testID="amount-source-failed" />
+                  ) : s.perDiemList === 'ready' ? (
+                    <Banner tone="warning" body={t('pay.perDiem.gone', locale)} testID="amount-source-gone" />
+                  ) : (
+                    <Txt tone="secondary">{t('pay.perDiem.asking', locale)}</Txt>
+                  )
+                ) : null}
+                {account && (s.perDiemList === 'failed' || chosen?.reach === 'failed') ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.loadPerDiems()} testID="amount-source-retry" /> : null}
+              </View>
             ) : null}
-            {account && (s.perDiemList === 'failed' || chosen?.reach === 'failed') ? <Button label={t('pay.perDiem.retry', locale)} variant="secondary" onPress={() => void model.loadPerDiems()} testID="amount-source-retry" /> : null}
             {accounts.map((a) => {
               const reason = a.reach === 'yes' ? undefined : t(REASON[a.reach], locale);
               const off = a.reach !== 'yes' || s.busy;
