@@ -111,6 +111,30 @@ environment's name). Staging first, after T-1426 and T-1427 are deployed. A pers
    three 5-minute periods; quiet until the api emits it). A message SNS drops after the last retry lands in the queue; read or redrive it by hand.
 6. Turning off is the reverse: `subscribe = false` first, then `delivery_events = null` (topics, destination and env together).
 
+## Placeholders of the notices with an amount (T-1848)
+
+The data keys each of these templates is given; nothing else is passed. `amount` is text, ready to show: the number with its currency sign, in the language of
+the notice (`$1,234.50` or `₪1,234.50` in English; `1,234.50 $` or `1,234.50 ₪` in Hebrew, inside direction isolates). It is never negative, so the words around it say
+which way the money went. There is no `currency` key: do not put a sign or a currency code beside `{{amount}}`. `reason` is a code, `transferId` an id.
+
+| Template | Channels | Data keys |
+|---|---|---|
+| `money.p2p_received` | SMS | `amount`, `transferId` |
+| `money.payout_checking` | push | `amount`, `transferId` |
+| `money.payout_failed` | push | `amount`, `reason`, `transferId` |
+| `wallet.load.released` | push, SMS | `amount`, `transferId` |
+| `wallet.load.returned` | push, SMS | `amount`, `transferId` |
+| `wallet.load.failed` | push, SMS | `amount`, `transferId` |
+| `wallet.perdiem.debit` | push, SMS | `amount` |
+| `wallet.perdiem.credit` | push, SMS | `amount` |
+
+- The templates bound in an environment (`eum_sms_templates` or the Twilio map for SMS, the Expo map for push) are updated together with the release that changes
+  the data keys. A placeholder with no data key renders as nothing, and a data key with no placeholder is ignored: neither fails the send.
+- Size: a dollar amount keeps an English SMS in the GSM alphabet (160 characters, 153 in each part of a longer one). The shekel sign is not in that alphabet, so an
+  English SMS with a shekel amount is counted as a Hebrew one is: 70 characters, 67 in each part. The two isolates count as one character each.
+
+`apps/api/src/notify/amount-scan.test.ts` holds this table to the senders in the source.
+
 ## Zuz staff mails (T-1627)
 
 Three mails go to `STAFF_ALERT_EMAIL` through the notify port: `zuz_staff.sign_in_failures`, `zuz_staff.suspended` and

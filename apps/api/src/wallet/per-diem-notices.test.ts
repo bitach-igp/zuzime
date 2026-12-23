@@ -72,7 +72,7 @@ class Bank extends MemberAccountSimulator {
 class FlakySms extends NotifySimulator {
   failNext = 0;
   failedDeliveries = 0;
-  /** Amounts (minor units) whose sends always throw: a poison row. */
+  /** Amounts, as the text tells them, whose sends always throw: a poison row. */
   poison = new Set<string>();
   /** Every call to send, including a repeat of a key the simulator would answer from memory. */
   attempts = 0;
@@ -221,8 +221,8 @@ describe('PerDiemNotices (T-1223)', () => {
     expect(w.sms.sent).toHaveLength(2);
     const credit = w.sms.sent.find((n) => n.template === CREDIT_TEMPLATE)!;
     const debit = w.sms.sent.find((n) => n.template === DEBIT_TEMPLATE)!;
-    expect(credit).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
-    expect(debit).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '1234', currency: 'USD' } });
+    expect(credit).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '$25.00' } });
+    expect(debit).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '$12.34' } });
     expect(JSON.stringify(w.sms.sent)).not.toMatch(/Dana|Dinner|Credit|d:chap|Noa/);
   });
 
@@ -235,7 +235,7 @@ describe('PerDiemNotices (T-1223)', () => {
     w.bank.credit(s.accountRef, USD(2500n));
     await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo }, 'move-key-1686');
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2, failed: 0 });
-    expect(w.sms.sent.map((n) => [n.template, n.data]).sort()).toEqual([[CREDIT_TEMPLATE, { amount: '2500', currency: 'USD' }], [DEBIT_TEMPLATE, { amount: '1234', currency: 'USD' }]].sort());
+    expect(w.sms.sent.map((n) => [n.template, n.data]).sort()).toEqual([[CREDIT_TEMPLATE, { amount: '$25.00' }], [DEBIT_TEMPLATE, { amount: '$12.34' }]].sort());
     for (const secret of [memo, key, s.party, 'allowance-run', 'pd-']) expect(JSON.stringify(w.sms.sent), secret).not.toContain(secret);
   });
 
@@ -404,8 +404,8 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     await w.ingest(s);
     expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 2, sent: 2, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
     expect(w.bank.listCalls).toBe(0);
-    expect(w.sms.sent.find((n) => n.template === CREDIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
-    expect(w.sms.sent.find((n) => n.template === DEBIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '1234', currency: 'USD' } });
+    expect(w.sms.sent.find((n) => n.template === CREDIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '$25.00' } });
+    expect(w.sms.sent.find((n) => n.template === DEBIT_TEMPLATE)).toMatchObject({ channel: 'sms', to: s.phone, locale: 'en', category: 'money', data: { amount: '$12.34' } });
     expect(w.sms.sent).toHaveLength(2);
     expect(JSON.stringify(w.sms.sent)).not.toMatch(/Dana|Dinner|Credit|d:chap|Noa/);
     expect(await markers(s.enrolment)).toBe(4); // per entry: its own marker and the bank-path claim (see the switch test)
@@ -421,7 +421,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo }, 'move-key-16861');
     await w.ingest(s);
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2, failed: 0 });
-    expect(w.sms.sent.map((n) => n.data).sort((a, b) => String(a['amount']).localeCompare(String(b['amount'])))).toEqual([{ amount: '1234', currency: 'USD' }, { amount: '2500', currency: 'USD' }]);
+    expect(w.sms.sent.map((n) => n.data).sort((a, b) => String(a['amount']).localeCompare(String(b['amount'])))).toEqual([{ amount: '$12.34' }, { amount: '$25.00' }]);
     for (const secret of [memo, s.party, 'pd-']) expect(JSON.stringify(w.sms.sent), secret).not.toContain(secret);
   });
 
@@ -441,7 +441,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1 });
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
     expect(w.sms.attempts).toBe(2);
-    expect(w.sms.sent.map((n) => n.data.amount)).toEqual(['700', '900']);
+    expect(w.sms.sent.map((n) => n.data.amount)).toEqual(['$7.00', '$9.00']);
   });
 
   it('flag off keeps today\'s path byte for byte: the bank listing, the bank-path claim, and the projection ignored', async () => {
@@ -555,7 +555,7 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
       await w.ingest(s, new Date('2026-12-07T09:02:00Z'));
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2 });
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 0, sent: 0 });
-      expect(w.sms.sent.map((n) => n.data.amount)).toEqual(['500', '600', '700']);
+      expect(w.sms.sent.map((n) => n.data.amount)).toEqual(['$5.00', '$6.00', '$7.00']);
     });
 
     it('a row whose send keeps throwing cannot starve later rows: a failing row goes behind the others', async () => {
@@ -565,20 +565,20 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
       await w.ingest(s, new Date('2026-12-07T09:05:00Z'));
       for (const a of [20n, 21n, 22n, 23n]) w.bank.credit(s.accountRef, USD(a));
       await w.ingest(s, new Date('2026-12-07T09:06:00Z'));
-      w.sms.poison = new Set(['1', '2', '3']);
+      w.sms.poison = new Set(['$0.01', '$0.02', '$0.03']);
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 3, sent: 0, failed: 3 }); // the page holds only the three poison rows
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 3 }); // now the rows that never failed come first
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 2 });
-      expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['20', '21', '22', '23']);
+      expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['$0.20', '$0.21', '$0.22', '$0.23']);
       w.sms.poison.clear(); // the channel is back: the failing rows are still there to be told, never given up
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 3, failed: 0 });
-      expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['1', '2', '20', '21', '22', '23', '3']);
+      expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['$0.01', '$0.02', '$0.03', '$0.20', '$0.21', '$0.22', '$0.23']);
     });
 
     it('501 rows behind a poison row are all told, within the page of 500', async () => {
       const w = world({ projection: true });
       const s = await w.student();
-      w.sms.poison = new Set(['1']);
+      w.sms.poison = new Set(['$0.01']);
       w.bank.credit(s.accountRef, USD(1n));
       await w.ingest(s, new Date('2026-12-07T09:05:00Z'));
       for (let i = 0; i < 501; i++) w.bank.credit(s.accountRef, USD(BigInt(10 + i)));
@@ -659,7 +659,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       await credited(w, s, 2500n);
       expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
       expect(pushes(w)).toHaveLength(1);
-      expect(pushes(w)[0]).toMatchObject({ channel: 'push', to: TOKEN, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
+      expect(pushes(w)[0]).toMatchObject({ channel: 'push', to: TOKEN, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '$25.00' } });
       expect(texts(w)).toHaveLength(0);
       expect(w.sms.attempts).toBe(1);
       expect(await markers(s.enrolment)).toBeGreaterThan(0);
@@ -671,7 +671,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       await credited(w, s, 2500n);
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 1, sent: 1, failed: 0 });
       expect(texts(w)).toHaveLength(1);
-      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' } });
+      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '$25.00' } });
       expect(w.sms.attempts).toBe(1); // the one SMS: no push was tried
       expect(pushes(w)).toHaveLength(0);
     });
@@ -684,7 +684,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 1, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
       expect(pushes(w)).toHaveLength(0); // the failed push is not a delivery
       expect(texts(w)).toHaveLength(1);
-      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '2500', currency: 'USD' } });
+      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, locale: 'en', category: 'money', data: { amount: '$25.00' } });
       expect(w.sms.attempts).toBe(2); // one push, one SMS
       expect(await markers(s.enrolment)).toBeGreaterThan(0);
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: projection ? 0 : 1, sent: 0, failed: 0 }); // the bank lists the row again; the marker answers it
@@ -731,7 +731,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 1, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 0, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
       expect(pushes(w)).toHaveLength(0);
       expect(texts(w)).toHaveLength(1);
-      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' } });
+      expect(texts(w)[0]).toMatchObject({ channel: 'sms', to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '$25.00' } });
       expect(w.sms.attempts).toBe(1); // the push never reached the adapter: the gate answered it
       expect(await markers(s.enrolment)).toBeGreaterThan(0);
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: projection ? 0 : 1, sent: 0, failed: 0 });
@@ -836,7 +836,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
       await credited(w, s, 200n);
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0, tokensCleared: 0 });
       expect(w.sms.attempts).toBe(3); // one SMS, no push
-      expect(texts(w).map((n) => n.data['amount'])).toEqual(expect.arrayContaining(['100', '200']));
+      expect(texts(w).map((n) => n.data['amount'])).toEqual(expect.arrayContaining(['$1.00', '$2.00']));
       expect(pushes(w)).toHaveLength(0);
     });
 
@@ -908,7 +908,7 @@ describe('PerDiemNotices by push first (T-1613)', () => {
     w.bank.credit(s.accountRef, USD(2500n));
     await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1234n), memo: 'Dinner with Dana Cohen' }, 'move-key-1613');
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 2 });
-    expect(pushes(w).map((n) => [n.template, n.data])).toEqual(expect.arrayContaining([[CREDIT_TEMPLATE, { amount: '2500', currency: 'USD' }], [DEBIT_TEMPLATE, { amount: '1234', currency: 'USD' }]]));
+    expect(pushes(w).map((n) => [n.template, n.data])).toEqual(expect.arrayContaining([[CREDIT_TEMPLATE, { amount: '$25.00' }], [DEBIT_TEMPLATE, { amount: '$12.34' }]]));
     expect(JSON.stringify(w.sms.sent)).not.toMatch(/Dana|Dinner|Credit|d:chap|Noa/);
   });
 
@@ -1189,7 +1189,7 @@ describe('PerDiemNotices reads the push receipt (T-1647)', () => {
       expect(await w.sweeper().sweep(at(20))).toMatchObject({ tokensCleared: 1, receiptFallbacks: 1, failed: 0, deferred: 0, receiptExpired: 0, sent: 0 });
       expect(await tokenOf(w, s.party)).toEqual([undefined]);
       expect(texts(w)).toHaveLength(1);
-      expect(texts(w)[0]).toMatchObject({ to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '2500', currency: 'USD' }, category: 'money' });
+      expect(texts(w)[0]).toMatchObject({ to: s.phone, template: CREDIT_TEMPLATE, data: { amount: '$25.00' }, category: 'money' });
       expect(w.sms.smsKeys).toEqual([noticeKey(claim)]); // the notice's own SMS key, which an accepted push never used
       expect(await ofKind(s.party, RECEIPT_FAILED_KIND)).toEqual([expect.objectContaining({ seq: 0, value: 'INVALID_RECIPIENT' })]);
       expect(await ofKind(s.party, RECEIPT_TRY_KIND)).toEqual([expect.objectContaining({ seq: 0 })]);
@@ -1441,7 +1441,7 @@ describe('PerDiemNotices reads the push receipt (T-1647)', () => {
         if (m === a) for (let i = 0; i < 5; i += 1) await putMarker(db, { kind: RECEIPT_TRY_KIND, subjectId: r.subject_id, seq: i, value: 'crashed' });
       }
       expect(await w.sweeper().sweep(at(20))).toMatchObject({ receiptFallbacks: 2 });
-      expect(texts(w).map((n) => n.data['amount'])).toEqual(['222', '111']); // the page is 200 and cannot be shrunk here: the order the receipts are taken in is the order the SMS go out
+      expect(texts(w).map((n) => n.data['amount'])).toEqual(['$2.22', '$1.11']); // the page is 200 and cannot be shrunk here: the order the receipts are taken in is the order the SMS go out
     });
 
     it('a device read that throws, and a clear that throws, are each swallowed: the SMS still goes once and the receipt is answered', async () => {
@@ -1661,5 +1661,75 @@ describe('T-1846: a per-diem notice is in the member\'s language (REQ-NOT-001)',
     await w.sweeper(w.bank, false, database).sweep(NOW);
     for (const s of members) expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, 'he']]);
     expect(asked.count).toBe(1);
+  });
+});
+
+describe('T-1848: a per-diem notice carries the amount as text (REQ-NOT-001)', () => {
+  const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
+  const text = { en: ['$1,234.50', '$12.34'], he: ['\u20671,234.50 $\u2069', '\u206712.34 $\u2069'] } as const;
+  const told = (w: ReturnType<typeof world>, to: string) => w.sms.sent.filter((n) => n.to === to).map((n) => [n.template, n.data]).sort();
+
+  describe.each([{ source: 'the bank listing', projection: false }, { source: 'the projection', projection: true }])('on $source', ({ projection }) => {
+    it.each(['en', 'he'] as const)('the text carries the formatted amount and no minor units, by push and by SMS (%s)', async (language) => {
+      const w = world({ projection });
+      const token = `ExponentPushToken[amount-${language}-${projection}]`;
+      const members = [await w.student(), await w.student({ devices: [{ token, lastSeenAt: T0 }] })];
+      for (const [i, s] of members.entries()) {
+        await chose(s.party, language);
+        w.bank.credit(s.accountRef, USD(123_450n));
+        await w.bank.move({ fromRef: s.accountRef, toRef: w.homeRef, amount: USD(1_234n), memo: 'm' }, `amount-move-${i}`);
+        if (projection) await w.ingest(s);
+      }
+      expect((await w.sweeper().sweep(NOW)).sent).toBe(4);
+      const both = [[CREDIT_TEMPLATE, { amount: text[language][0] }], [DEBIT_TEMPLATE, { amount: text[language][1] }]];
+      expect(told(w, members[0]!.phone!)).toEqual(both);
+      expect(told(w, token)).toEqual(both);
+    });
+  });
+
+  it('a row whose amount cannot be told fails alone: the rows beside it are told and it stays for a later run', async () => {
+    const w = world();
+    const s = await w.student();
+    w.bank.credit(s.accountRef, USD(700n));
+    w.bank.credit(s.accountRef, USD(900n));
+    const all = w.bank.transactions.bind(w.bank);
+    let first = true;
+    w.bank.transactions = async function* (input) {
+      for await (const row of all(input)) {
+        yield first ? { ...row, amount: USD(-700n) } : row;
+        first = false;
+      }
+    };
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 1, failed: 1, unavailable: 0 });
+    expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, { amount: '$9.00' }]]);
+    w.bank.transactions = all;
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0 });
+  });
+
+  /** A receipt whose SMS is owed, stored as the sweep stores it: minor units and a currency. */
+  const owed = async (w: ReturnType<typeof world>, party: string, stored: Record<string, unknown>) => {
+    const h = noticeHash(w.provider, `owed-${JSON.stringify(stored)}`);
+    const value = JSON.stringify({ messageId: 'm-owed', deviceId: 'dev-0', partyId: party, tokenHash: 'x', amount: '123450', currency: 'USD', template: CREDIT_TEMPLATE, ...stored });
+    await putMarker(db, { kind: RECEIPT_MARKER_KIND, subjectId: noticeSubjectId(h), value, claim: h });
+    await putMarker(db, { kind: RECEIPT_FAILED_KIND, subjectId: noticeSubjectId(h), value: 'PROVIDER_UNAVAILABLE' });
+  };
+
+  it.each([['en', { locale: 'en' }], ['he', { locale: 'he' }], ['he', {}]] as const)('a stored receipt, of any age, goes out readable (%s, %j)', async (language, stored) => {
+    const w = world();
+    const s = await w.student();
+    await chose(s.party, 'he');
+    await owed(w, s.party, stored);
+    expect((await w.sweeper().sweep(NOW)).receiptFallbacks).toBe(1);
+    expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, { amount: text[language][0] }]]);
+  });
+
+  it('a stored receipt in a currency that is not ours is answered and sends nothing', async () => {
+    const w = world();
+    const s = await w.student();
+    await owed(w, s.party, { currency: 'EUR' });
+    expect(await w.sweeper().sweep(NOW)).toMatchObject({ receiptFallbacks: 0, failed: 0 });
+    expect(w.sms.sent).toEqual([]);
+    const done = await db.query<{ value: string }>('select d.value from ops.workflow_marker d join ops.workflow_marker r on r.subject_id = d.subject_id and r.kind = $2 where d.kind = $1 and r.value like $3', [RECEIPT_DONE_KIND, RECEIPT_MARKER_KIND, `%${s.party}%`]);
+    expect(done.rows).toEqual([{ value: 'unreadable' }]);
   });
 });
