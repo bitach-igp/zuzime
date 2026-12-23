@@ -23,7 +23,7 @@ const RUN = new Date('2026-11-02T03:30:00Z');
 const INST = uuidv7(RUN);
 const BATCH = uuidv7(RUN);
 const ACTOR = uuidv7(RUN);
-const items = Array.from({ length: 6 }, () => uuidv7(RUN));
+const items = Array.from({ length: 7 }, () => uuidv7(RUN));
 const sim = () => host.simulators['institution-banking'];
 const port = () => host.registry.resolve<InstitutionBankingPort>('institution-banking', 'IL');
 const cases = async () => (await db.query<{ reason: string; ref: string }>(`select payload->>'reason' as reason, payload->>'externalId' as ref from ops.case where kind = 'recon_break' order by payload->>'reason', payload->>'externalId'`)).rows;
@@ -44,7 +44,7 @@ beforeAll(async () => {
   await app.services.usBanking.read(INST, RUN);
   (sim() as unknown as { pageSize: number }).pageSize = 2;
   const member = uuidv7(RUN);
-  await db.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, 'recon-batch-01', $2, 'Tuition', 25000, 'USD', '2026-12-01', 6, 'h', $3, $4)`, [BATCH, INST, member, RUN]);
+  await db.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, 'recon-batch-01', $2, 'Tuition', 25000, 'USD', '2026-12-01', 7, 'h', $3, $4)`, [BATCH, INST, member, RUN]);
   for (const id of items) await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, 'Tuition', 25000, 'USD', 'due', '2026-12-01', $4, $5)`, [id, INST, member, RUN, BATCH]);
   const funders = items.map((feeItemId, i) => ({ feeItemId, name: `Funder ${i}`, email: `f${i}@example.org`, mobile: `+1415555020${i}` }));
   await app.services.usCollections.collect(INST, BATCH, { funders }, ACTOR, RUN);
@@ -206,13 +206,23 @@ describe('U1: hosted-load payments and payment_without_page (T-1472, TST-LED-004
     const expired = await load({ state: 'failed', ageDays: 121, code: 'PAGE_EXPIRED' });
     const unlinked = payment('chx:colx:intx');
     const otherName = await load({ state: 'settled', ageDays: 5, provider: 'stripe' });
-    const fee = sim().pay(await intentOf(5)).payment;
+    const fee = sim().pay(await intentOf(6)).payment; // a fee with no earlier payment
     await run([covered, closed, expired, unlinked, otherName, fee]);
     const broken = await withoutPage();
     expect(broken).not.toContain(covered.paymentRef);
     expect(broken).not.toContain(fee.paymentRef);
     expect(broken).toEqual(expect.arrayContaining([closed.paymentRef, expired.paymentRef, unlinked.paymentRef, otherName.paymentRef]));
     expect((await cases()).find((c) => c.ref === fee.paymentRef)?.reason).toBe('payment_row_created');
+  });
+
+  it('a further payment of a fee that has a recorded one is written and opens the fee\'s own case, not payment_row_created; a rerun opens none (T-2015)', async () => {
+    const further = sim().pay(await intentOf(5)).payment; // this fee has the payment recorded above
+    const opened = async () => (await db.query<{ kind: string; reason: string }>(`select kind, payload->>'reason' as reason from ops.case where payload->>'paymentRef' = $1 or payload->>'externalId' = $1`, [further.paymentRef])).rows;
+    for (let night = 0; night < 2; night++) {
+      await run([further]);
+      expect(await opened()).toEqual([{ kind: 'us_fee_collection', reason: 'paid_twice' }]);
+      expect((await db.query(`select 1 from org.fee_external_payment where provider_payment_ref = $1 and kind = 'payment'`, [further.paymentRef])).rows).toHaveLength(1);
+    }
   });
 
   it('a recently capped market loses the cover: the same kind of payment breaks', async () => {
