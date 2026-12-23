@@ -48,11 +48,14 @@ async function mount(view: ReactNode, locale: Locale = 'en', router = memoryRout
 // The funder's read of a card as the server answers it (T-1973): these fields and no other, or a problem.
 const card = { id: 'c1', status: 'active', last4: '4242', controls: { atm: true, online: true, blockedMccs: [] }, lockedByFunder: [] };
 const problem = (code: string) => Object.assign(new Error(code), { code, status: code === 'NOT_FOUND' ? 404 : 500 });
+const ownersOnly = async () => {
+  throw problem('NOT_FOUND');
+};
 function controls(answers: (() => unknown)[]) {
   let reads = 0;
   const read = async () => answers[Math.min(reads++, answers.length - 1)]!();
-  // One read, the funder's, under each name a screen may ask for it by.
-  const cards = { funderControls: read, getCard: read, updateControls: async () => card, setStatus: async () => card };
+  // As the server answers a funder (T-1973): the funder's read, and NOT_FOUND from the card's own, which is the owner's.
+  const cards = { funderControls: read, getCard: ownersOnly, updateControls: async () => card, setStatus: async () => card };
   const model = createControlsModel({ cards, newKey: () => 'key-1' } as unknown as Deps<typeof createControlsModel>, 'c1');
   return { model, reads: () => reads };
 }
@@ -118,7 +121,7 @@ describe('a card that did not load is not called unfunded unless the server said
     const read = async () => {
       throw problem('NOT_FOUND');
     };
-    const api = { cards: { funderControls: read, getCard: read } } as unknown as Api;
+    const api = { cards: { funderControls: read, getCard: ownersOnly } } as unknown as Api;
     await mount(
       <ApiProvider value={api}>
         <ParamsProvider value={{}}>
@@ -140,7 +143,7 @@ describe('a card that did not load is not called unfunded unless the server said
       asked.push(card);
       throw problem('NOT_FOUND');
     };
-    const api = { cards: { funderControls: read, getCard: read } } as unknown as Api;
+    const api = { cards: { funderControls: read, getCard: ownersOnly } } as unknown as Api;
     await mount(
       <ApiProvider value={api}>
         <ParamsProvider value={{ card: 'c1' }}>
