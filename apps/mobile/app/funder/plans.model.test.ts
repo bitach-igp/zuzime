@@ -191,6 +191,27 @@ describe('the plans shown are those of the market chosen (T-1955)', () => {
     expect(shown(t)).toEqual(us);
   });
 
+  it('a switch while a card is being saved changes nothing, and no second save starts', async () => {
+    let finish!: (outcome: 'completed') => void;
+    let sheets = 0;
+    const markets: string[] = [];
+    const model = createPlansModel({
+      funder: { plans: async (market) => (markets.push(market!), { items: [market === 'US' ? US : IL] }), setupSheet: async () => (sheets++, { clientSecret: 'seti_cus_1_secret_sim', wallets: { applePay: false, googlePay: false } }) },
+      kyc,
+      sheet: { present: () => new Promise((done) => (finish = done)) },
+      router: { push: () => undefined, replace: () => undefined, back: () => undefined },
+    });
+    await model.load();
+    const saving = model.saveCard();
+    await model.setMarket('IL');
+    await model.saveCard();
+    expect(model.store.get()).toMatchObject({ market: 'US', chosen: 'demo-club-us', busy: true, savingCard: true });
+    finish('completed');
+    await saving;
+    expect(model.store.get()).toMatchObject({ busy: false, cardSaved: true });
+    expect({ sheets, markets }).toEqual({ sheets: 1, markets: ['US'] });
+  });
+
   it('a failed switch keeps none of the old market’s plans, and Continue goes nowhere', async () => {
     const t = held();
     await t.model.load();

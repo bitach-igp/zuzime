@@ -326,6 +326,14 @@ describe('plans (T-1955)', () => {
     expect(held()).toBe(false);
   });
 
+  it('the market control is held while a card is being saved', async () => {
+    const m = createPlansModel({ funder: { plans: async () => ({ items: [plan('solo')] }), setupSheet: () => new Promise(() => undefined) }, kyc: { status: async () => ({ approvedTier: 'T1', status: 'approved' }) }, sheet: { present: async () => 'completed' }, router: memoryRouter() } as unknown as Deps<typeof createPlansModel>);
+    await mount(<FunderPlansView model={m} />);
+    expect(id('funder-market-IL').getAttribute('aria-disabled')).not.toBe('true');
+    await act(async () => void m.saveCard());
+    expect(id('funder-market-IL').getAttribute('aria-disabled')).toBe('true');
+  });
+
   it('the market is one choice of two, spoken as checked', async () => {
     await mount(<FunderPlansView model={model()} />);
     expect(id('funder-market-US').getAttribute('role')).toBe('radio');

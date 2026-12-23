@@ -95,7 +95,7 @@ export function FunderPlansView({ model }: { model: PlansModel }) {
       {!s.verified ? <Banner tone="info" body={t('funder.verify.needed', locale)} testID="funder-verify" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="funder-error" /> : null}
       {s.notice ? <Banner tone="warning" body={t(s.notice, locale)} testID="funder-notice" /> : null}
-      <SegmentedControl label={t('funder.market.label', locale)} plainNames value={s.market} onChange={(m) => void model.setMarket(m)} options={MARKETS.map((m) => ({ value: m, label: t(`funder.market.${m}`, locale), testID: `funder-market-${m}` }))} />
+      <SegmentedControl label={t('funder.market.label', locale)} plainNames disabled={s.savingCard === true} value={s.market} onChange={(m) => void model.setMarket(m)} options={MARKETS.map((m) => ({ value: m, label: t(`funder.market.${m}`, locale), testID: `funder-market-${m}` }))} />
       {none && s.busy ? <Skeleton /> : null}
       {none && !s.busy && s.error ? <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.load()} testID="funder-plans-retry" /> : null}
       {none && !s.busy && !s.error ? <EmptyState title={t('funder.plans.none', locale)} body="" /> : null}

@@ -110,7 +110,8 @@ export function createPlansModel(deps: PlansDeps, market: Market = 'US'): PlansM
     },
 
     async setMarket(m) {
-      if (m === store.get().market) return;
+      // Not while a card is being saved: both use `busy`, and a second save could start behind the vendor's sheet.
+      if (m === store.get().market || store.get().savingCard) return;
       // The old market's plans go at once: what is shown is always of the market chosen.
       store.patch({ market: m, plans: [], chosen: undefined, busy: true, error: undefined, notice: undefined });
       try {
