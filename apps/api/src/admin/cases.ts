@@ -5,6 +5,8 @@
 // carries `admin`, so `admin` says nothing about who may act). A suspense credit is
 // resolved only by recording it against an institution (T-0631), so here it can only be dismissed, when the money
 // went back to its sender. A payload may quote a remitter's text: it is returned as data, never interpreted.
+// A job may add facts to an open case, so a case carries a version of its facts, and a decision that names one is taken
+// only while the case still has it (T-2001).
 import { DomainError, ERROR_CODES, isUuidShape } from '@zuz/domain';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -72,6 +74,8 @@ export interface OpsCase {
   /** What opened it, as the job wrote it: data, never instructions. */
   payload: Record<string, unknown>;
   openedAt: string;
+  /** Opaque; another one whenever the payload or the opening time changes, the same after a read or an assignment (T-2001). */
+  version: string;
   assignedTo?: string;
   assignedAt?: string;
   decidedBy?: string;
@@ -92,6 +96,7 @@ interface Row {
   status: CaseStatus;
   payload: Record<string, unknown>;
   opened_at: string | Date;
+  version: string;
   assigned_to: string | null;
   assigned_at: string | Date | null;
   decided_by: string | null;
@@ -99,7 +104,10 @@ interface Row {
   decision_note: string | null;
 }
 
-const COLUMNS = 'id, kind, severity, status, payload, opened_at, assigned_to, assigned_at, decided_by, decided_at, decision_note';
+/** The version of a case's facts: a digest of the jsonb's own text and the opening time as an epoch, so the session's time zone does not matter. */
+const VERSION_SQL = `left(encode(sha256(convert_to(payload::text || extract(epoch from opened_at)::text, 'UTF8')), 'hex'), 32)`;
+const VERSION_SHAPE = /^[0-9a-f]{32}$/;
+const COLUMNS = `id, kind, severity, status, payload, opened_at, ${VERSION_SQL} as version, assigned_to, assigned_at, decided_by, decided_at, decision_note`;
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 const spaced = (v: unknown): string => str(v).replace(/_/g, ' ');
 /** An id as the job wrote it: only a uuid is echoed. */
@@ -213,6 +221,7 @@ const toCase = (r: Row): OpsCase => ({
   summary: summaryOf(r),
   payload: r.payload,
   openedAt: iso(r.opened_at),
+  version: r.version,
   ...(r.assigned_to ? { assignedTo: r.assigned_to } : {}),
   ...(r.assigned_at ? { assignedAt: iso(r.assigned_at) } : {}),
   ...(r.decided_by ? { decidedBy: r.decided_by } : {}),
@@ -327,8 +336,11 @@ export class OpsCases {
     return { enrolmentId, seq, written };
   }
 
-  /** Resolved or dismissed, with a note; final. A suspense credit is resolved only through its deposit (T-0631). */
-  async decide(id: string, decision: CaseDecision, note: string, by: CaseActor, now: Date): Promise<OpsCase> {
+  /**
+   * Resolved or dismissed, with a note; final. A suspense credit is resolved only through its deposit (T-0631). With `version`, only while the
+   * case's facts are still the ones the person read (T-2001).
+   */
+  async decide(id: string, decision: CaseDecision, note: string, by: CaseActor, now: Date, version?: string): Promise<OpsCase> {
     if (!DECISIONS.includes(decision)) throw new DomainError('VALIDATION_FAILED', `decision must be one of ${DECISIONS.join(', ')}`);
     const trimmed = note.trim();
     if (!trimmed || trimmed.length > MAX_NOTE) throw new DomainError('VALIDATION_FAILED', `note must be 1 to ${MAX_NOTE} characters`);
@@ -338,6 +350,14 @@ export class OpsCases {
       throw new DomainError('VALIDATION_FAILED', 'A suspense credit is resolved by recording it against an institution; dismiss it only when the money went back to its sender', { reason: 'resolve_through_deposit' });
     }
     return this.db.transaction(async (tx) => {
+      if (version !== undefined) {
+        // Compared under the row lock, which the decision then holds to its end, and before anything is written. A case decided meanwhile falls
+        // through to its own 409 below.
+        const held = (await tx.query<{ status: CaseStatus; version: string }>(`select status, ${VERSION_SQL} as version from ops.case where id = $1 for update`, [id])).rows[0];
+        if ((held?.status === 'open' || held?.status === 'investigating') && held.version !== version) {
+          throw new DomainError('IDEMPOTENCY_CONFLICT', 'This case changed after you read it; read it again before you decide', { reason: 'case_changed' });
+        }
+      }
       const r = await tx.query<Row>(
         `update ops.case set status = $2, decided_by = $3, decided_at = $4, decision_note = $5, resolved_at = $4, resolved_by = $6::uuid, resolution = $5
           where id = $1 and status in ('open', 'investigating') returning ${COLUMNS}`,
@@ -382,9 +402,10 @@ export function caseHandlers(cases: OpsCases): Record<string, Handler> {
     assignAdminCase: route(async (req) => ok(await cases.assign(req.params['id'] ?? '', actorOf(requireStaff(req, ...CASE_WORKERS)), req.now))),
     decideAdminCase: route(async (req) => {
       const by = actorOf(requireStaff(req, ...CASE_WORKERS));
-      const b = (req.body ?? {}) as { decision?: unknown; note?: unknown };
+      const b = (req.body ?? {}) as { decision?: unknown; note?: unknown; version?: unknown };
       if (typeof b.decision !== 'string' || typeof b.note !== 'string') throw new DomainError('VALIDATION_FAILED', 'decision and note are required');
-      return ok(await cases.decide(req.params['id'] ?? '', b.decision as CaseDecision, b.note, by, req.now));
+      if (b.version !== undefined && (typeof b.version !== 'string' || !VERSION_SHAPE.test(b.version))) throw new DomainError('VALIDATION_FAILED', 'version must be the one the case was read with', { field: 'version' });
+      return ok(await cases.decide(req.params['id'] ?? '', b.decision as CaseDecision, b.note, by, req.now, b.version));
     }),
   };
 }

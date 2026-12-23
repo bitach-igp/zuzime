@@ -1,7 +1,8 @@
 // TST-ADM-005 (T-0930): the ops queue. It lists the ops case kinds and never a compliance alert; it filters by kind,
 // status and "mine"; ops staff assign a balance break and resolves it with a note, both audited; support reads
 // but cannot act; a decided case takes nothing more; a suspense credit can only be dismissed here, because it is
-// resolved by recording it against an institution (T-0631).
+// resolved by recording it against an institution (T-0631). A decision that names the version the person read is taken
+// only while the case still has it (T-2001).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
@@ -11,7 +12,12 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import type { OpsCase } from './cases.ts';
+import type { Database } from '../db.ts';
+import { getMarker, putMarker } from '../ops/workflow-marker.ts';
+import { LOAD_PAID_TWICE_CASE, LOAD_RETURNED_CASE, reopenableCase, upsertPaymentCase } from '../wallet/load-cases.ts';
+import { PERDIEM_OPEN_UNCONFIRMED_CASE } from '../wallet/member-accounts.ts';
+import { OWNER_FAILED_CASE, ownerKind } from '../wallet/sub-accounts.ts';
+import { OpsCases, type OpsCase } from './cases.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -100,5 +106,136 @@ describe('T-1206: an unclear FX conversion case in the queue (TST-FX-CASE)', () 
     } finally {
       await db.query(`delete from ops.case where id = $1`, [id]);
     }
+  });
+});
+
+describe('T-2001: a decision counts for the case as the person read it (TST-ADM-005)', () => {
+  const VERSION = /^[0-9a-f]{32}$/;
+  const OTHER_VERSION = '0'.repeat(32);
+  const ACTOR = { subject: 'ops-admin-a', partyId: uuidv7(NOW), role: 'ops' };
+  const open = async (kind: string, payload: Record<string, unknown>): Promise<string> => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, $2, $3, 'high', 'open', $4, $5)`, [id, kind, `t2001:${id}`, payload, NOW]);
+    return id;
+  };
+  /** One more payment on the load of a paid-twice case, through the statement the load code runs. */
+  const pay = (id: string, payment: string, on: Pick<Database, 'query'> = db) =>
+    upsertPaymentCase(on, { kind: LOAD_PAID_TWICE_CASE, dedupeKey: `t2001:${id}`, severity: 'high', now: NOW, payload: { transferId: id }, paymentIds: [payment] });
+  const paidTwice = () => open(LOAD_PAID_TWICE_CASE, { transferId: uuidv7(NOW), paymentIds: ['pay_1', 'pay_2'] });
+  const read = async (id: string) => (await call(ADMIN, 'GET', `/admin/cases/${id}`)).body as OpsCase;
+  const decide = (id: string, version?: unknown, decision = 'resolved') => call(ADMIN, 'POST', `/admin/cases/${id}/decisions`, { decision, note: 'One payment refunded', ...(version === undefined ? {} : { version }) });
+  const answer = (r: { status: number; body?: unknown }) => [r.status, (r.body as { code?: string }).code, (r.body as { reason?: string }).reason];
+  const CHANGED = [409, 'IDEMPOTENCY_CONFLICT', 'case_changed'];
+  const row = async (id: string) => (await db.query<{ status: string; decided_by: string | null; decision_note: string | null; resolution: string | null }>('select status, decided_by, decision_note, resolution from ops.case where id = $1', [id])).rows[0];
+  const UNDECIDED = { status: 'open', decided_by: null, decision_note: null, resolution: null };
+  const audits = async (id: string) => (await db.query<{ action: string }>('select action from audit.entry where subject = $1 order by seq', [id])).rows.map((x) => x.action);
+
+  it('a payment merged into the open case between the read and the decision refuses it: open, undecided, no audit row; the new version is taken', async () => {
+    const id = await paidTwice();
+    const before = await read(id);
+    expect(before.version).toMatch(VERSION);
+    await pay(id, 'pay_3');
+    expect(answer(await decide(id, before.version))).toEqual(CHANGED);
+    expect(await row(id)).toEqual(UNDECIDED);
+    expect(await audits(id)).toEqual([]);
+    const after = await read(id);
+    expect(after.version).not.toBe(before.version);
+    expect(after.payload['paymentIds']).toEqual(['pay_1', 'pay_2', 'pay_3']);
+    const taken = await decide(id, after.version);
+    expect(taken.status).toBe(200);
+    expect(taken.body).toMatchObject({ status: 'resolved', version: after.version });
+    expect(await audits(id)).toEqual(['case.resolved']);
+  });
+
+  it('the version is the same in the list, the single read and the answer of an assignment, in every time zone; a payment already stored keeps it', async () => {
+    const id = await paidTwice();
+    const { version } = await read(id);
+    expect((await list(ADMIN, `?kind=${LOAD_PAID_TWICE_CASE}`)).find((c) => c.id === id)?.version).toBe(version);
+    expect(((await call(ADMIN, 'POST', `/admin/cases/${id}/assign`)).body as OpsCase).version).toBe(version);
+    await pay(id, 'pay_2');
+    expect((await read(id)).version).toBe(version);
+    try {
+      await db.query(`set time zone 'Asia/Jerusalem'`);
+      expect((await read(id)).version).toBe(version);
+    } finally {
+      await db.query('reset time zone');
+    }
+    expect((await decide(id, version)).status).toBe(200);
+  });
+
+  it('the opening time is part of the version', async () => {
+    const id = await paidTwice();
+    const { version } = await read(id);
+    await db.query(`update ops.case set opened_at = opened_at + interval '1 millisecond' where id = $1`, [id]);
+    expect((await read(id)).version).not.toBe(version);
+    expect(answer(await decide(id, version))).toEqual(CHANGED);
+  });
+
+  it('a decided case answers its own 409 whatever version is named; reopened with the same facts it has another version', async () => {
+    const payload = { transferId: uuidv7(NOW), stage: 'after_release' };
+    const id = await open(LOAD_RETURNED_CASE, payload);
+    const { version } = await read(id);
+    expect((await decide(id, version, 'dismissed')).status).toBe(200);
+    for (const v of [version, OTHER_VERSION]) expect(answer(await decide(id, v))).toEqual([409, 'IDEMPOTENCY_CONFLICT', undefined]);
+    expect(await reopenableCase(db, { kind: LOAD_RETURNED_CASE, dedupeKey: `t2001:${id}`, severity: 'high', payload, now: NOW })).toBe(true);
+    expect((await read(id)).version).not.toBe(version);
+    expect(answer(await decide(id, version))).toEqual(CHANGED);
+    expect(await row(id)).toEqual(UNDECIDED);
+  });
+
+  it('the version is compared inside the decision, under the row lock: a change after its first read refuses it, a decision after it keeps its own 409', async () => {
+    // `meanwhile` commits after `decide` read the case and before its transaction starts.
+    const racing = (meanwhile: () => Promise<unknown>, seen: string[] = []) =>
+      new OpsCases(
+        { query: db.query, transaction: async (fn) => { await meanwhile(); return db.transaction((tx) => fn({ query: (t: string, p?: readonly unknown[]) => { seen.push(t); return tx.query(t, p); } } as typeof tx)); } },
+        app.services.audit,
+      );
+    const id = await paidTwice();
+    const { version } = await read(id);
+    const seen: string[] = [];
+    await expect(racing(() => pay(id, 'pay_3'), seen).decide(id, 'resolved', 'Refunded', ACTOR, NOW, version)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'case_changed' } });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatch(/from ops\.case where id = \$1 for update$/);
+    expect(await row(id)).toEqual(UNDECIDED);
+    const now = await read(id);
+    const changedAndDecided = async () => {
+      await pay(id, 'pay_4');
+      expect((await decide(id, (await read(id)).version)).status).toBe(200);
+    };
+    const twice = racing(changedAndDecided).decide(id, 'dismissed', 'Mine', ACTOR, NOW, now.version);
+    await expect(twice).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'This case was decided a moment ago' });
+    expect(await audits(id)).toEqual(['case.resolved']);
+  });
+
+  it('a decision with a side effect writes none on 409: the owner marker stays, and an unconfirmed open is not even looked at', async () => {
+    const party = uuidv7(NOW);
+    const owner = await open(OWNER_FAILED_CASE, { partyId: party });
+    const markerKind = ownerKind('simulator');
+    await putMarker(db, { kind: markerKind, subjectId: party, value: 'failed' });
+    expect(answer(await decide(owner, OTHER_VERSION))).toEqual(CHANGED);
+    expect(await getMarker(db, markerKind, party)).toBe('failed');
+    expect((await decide(owner, (await read(owner)).version)).status).toBe(200);
+    expect(await getMarker(db, markerKind, party)).toBeUndefined();
+
+    // The payload names no attempt, so reaching the outcome step answers 422: with an old version the answer is the 409 before it.
+    const unconfirmed = await open(PERDIEM_OPEN_UNCONFIRMED_CASE, {});
+    const markers = async () => (await db.query('select kind, subject_id, seq from ops.workflow_marker')).rows.length;
+    const had = await markers();
+    expect(answer(await decide(unconfirmed, OTHER_VERSION))).toEqual(CHANGED);
+    expect(answer(await decide(unconfirmed, (await read(unconfirmed)).version))).toEqual([422, 'VALIDATION_FAILED', 'case_payload_invalid']);
+    expect(await markers()).toBe(had);
+    expect([await row(unconfirmed), await audits(unconfirmed)]).toEqual([UNDECIDED, []]);
+  });
+
+  it('a malformed version is 422 and decides nothing; without a version a decision is taken as before', async () => {
+    const id = await paidTwice();
+    const { version } = await read(id);
+    for (const bad of ['', ' ', version.toUpperCase() + 'x', version.slice(1), `${version}0`, `${version}\n`, 7, null, [version], { v: version }]) {
+      const r = await decide(id, bad);
+      expect([r.status, (r.body as { code?: string }).code], JSON.stringify(bad)).toEqual([422, 'VALIDATION_FAILED']);
+    }
+    expect(await row(id)).toEqual(UNDECIDED);
+    await pay(id, 'pay_3');
+    expect((await decide(id)).status).toBe(200);
   });
 });

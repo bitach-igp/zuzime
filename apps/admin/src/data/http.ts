@@ -155,6 +155,7 @@ export const opsCase = (c: Schemas['OpsCase']): OpsCase => ({
   summary: c.summary,
   payload: { ...c.payload },
   openedAt: c.openedAt,
+  version: c.version,
   assignedTo: c.assignedTo,
   assignedAt: c.assignedAt,
   decidedBy: c.decidedBy,
@@ -321,6 +322,12 @@ const FIELD_SHAPE = /^[A-Za-z][A-Za-z0-9_.]*$/;
 const fieldOf = (problem: object): string | undefined => {
   const f = (problem as { field?: unknown }).field;
   return typeof f === 'string' && f.length <= 64 && FIELD_SHAPE.test(f) ? f : undefined;
+};
+
+/** A decision on a case whose facts are no longer the ones the person read (T-2001), told apart from the other conflicts. */
+const caseChanged = (e: unknown): never => {
+  if (e instanceof ApiError && e.problem.code === 'IDEMPOTENCY_CONFLICT' && (e.problem as { reason?: unknown }).reason === 'case_changed') throw new AdminDataError('CONFLICT', e.message, 'case_changed');
+  throw e;
 };
 
 const mapError = (e: unknown): never => {
@@ -667,8 +674,8 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     async assignOpsCase(id) {
       return opsCase(await run(() => client.post('/admin/cases/{id}/assign', { path: { id } })));
     },
-    async decideOpsCase(id, decision, note) {
-      return opsCase(await run(() => client.post('/admin/cases/{id}/decisions', { path: { id }, body: { decision, note } })));
+    async decideOpsCase(id, decision, note, version) {
+      return opsCase(await run(() => client.post('/admin/cases/{id}/decisions', { path: { id }, body: { decision, note, version } }).catch(caseChanged)));
     },
     async listPlanVersions() {
       return (await run(() => client.get('/admin/plans'))).items.map(planVersion);

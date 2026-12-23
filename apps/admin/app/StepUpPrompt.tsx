@@ -7,6 +7,7 @@
 import { useEffect, useState } from 'react';
 import { passkeyStepUp } from '../src/auth/passkey.ts';
 import { isInviteCodeShown, ONE_SHOT_EVENT, ONE_SHOT_HEADER, ONE_SHOT_LOST_COPY } from '../src/ui/one-shot.ts';
+import { dropKeptNotes } from './ops/[caseId]/KeepNote.tsx';
 import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER } from '../src/ui/step-up-copy.ts';
 
 const asksForStepUp = async (res: Response): Promise<boolean> => {
@@ -30,6 +31,7 @@ export function StepUpPrompt() {
       if (!(form instanceof HTMLFormElement) || event.defaultPrevented) return;
       if (form.method.toLowerCase() !== 'post') return;
       const action = new URL(form.action, window.location.href);
+      if (action.pathname === '/auth/sign-out') dropKeptNotes(); // the next person on this tab starts without them (T-2001)
       if (action.origin !== window.location.origin || action.pathname.startsWith('/auth/')) return;
       event.preventDefault();
       const submitter = (event as SubmitEvent).submitter;

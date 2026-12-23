@@ -16,11 +16,10 @@
 // `runPayout` is the deterministic body over `PayoutActivities`, so the scheduler (ADR-002) runs it
 // and tests drive it without a vendor; `PayoutService` is both the activities and the HTTP-facing entry.
 import { DomainError, fromWire, money, toWire, type Money } from '@zuz/domain';
-import { PayoutError, type NotifyPort, type Payout as VendorPayout, type PayoutPort } from '@zuz/ports';
+import { PayoutError, type Payout as VendorPayout, type PayoutPort } from '@zuz/ports';
 import { uuidv7 } from '@zuz/domain';
 import type { ApprovalService } from '../approvals/service.ts';
 import { approversRequired, SECOND_APPROVER_THRESHOLD_ILS_MINOR } from '../approvals/service.ts';
-import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
@@ -36,8 +35,8 @@ import type { WebhookVerifier } from '../webhooks/verify.ts';
 import { checkPayee, type PayeeCheck } from './iban.ts';
 import type { KybGate } from '../institutions/kyb-gate.ts';
 import type { PayoutAccounts } from '../institutions/payout-account.ts';
-import { noticeAmount } from '../notify/amount.ts';
-import { memberLanguage } from '../notify/language.ts';
+import type { NoticeGate } from '../notify/gate.ts';
+import { noticeKey, noticeNotSent } from '../notify/tell.ts';
 
 export const PAYOUT_FLAG = 'payouts.nium';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -50,6 +49,8 @@ export const COOL_OFF_MS = 24 * 60 * 60_000;
 export const COOL_OFF_THRESHOLD_MINOR = 200_000n;
 export const FAILED_TEMPLATE = 'money.payout_failed';
 export const CHECKING_TEMPLATE = 'money.payout_checking';
+/** A reason a notice may carry: short, letters and underscores, so the gate reads neither an address nor a price in it. */
+const REASON_CODE = /^[A-Za-z_]{1,31}$/;
 /** `ops.workflow_marker` kind: this payout (the transfer) is held for a person (T-1907). Written once, last in the hold. */
 const HELD_KIND = 'payout_unconfirmed';
 export const HELD_CASE = 'payout_outcome_unknown';
@@ -291,8 +292,7 @@ interface Deps {
   accounts: AccountService;
   transfers: TransferService;
   approvals: ApprovalService;
-  identity: IdentityRepository;
-  notify: NotifyPort;
+  noticeGate: Pick<NoticeGate, 'send'>;
   flags: FeatureFlags;
   provider: string;
   /** An institution's payout waits on its KYB decision (T-0621); a member's does not. */
@@ -525,7 +525,7 @@ export class PayoutService implements PayoutActivities {
     // Ended by the rail's message meanwhile: nothing to hold.
     if (this.d.transfers.isTerminal(t)) return t;
     // A notice that fails does not undo the hold; the payout reads as being checked either way.
-    await this.tellPayer(t, CHECKING_TEMPLATE, `${t.idempotencyKey}:checking`).catch(() => undefined);
+    await this.tellPayer(t, CHECKING_TEMPLATE, 'checking', now).catch(() => noticeNotSent(CHECKING_TEMPLATE));
     await putMarker(this.d.db, { kind: HELD_KIND, subjectId: t.id, value: 'held' });
     return t;
   }
@@ -802,7 +802,7 @@ export class PayoutService implements PayoutActivities {
     const t = await this.end(transfer, 'fail', now, { failureCode: code, reason, mayEnd });
     if (!t) return (await this.d.transfers.get(transfer.id))!;
     // The payout has ended and its money is back: a notice that fails does not turn that into an error.
-    await this.tellPayer(t, FAILED_TEMPLATE, `${t.idempotencyKey}:failed`, code).catch(() => undefined);
+    await this.tellPayer(t, FAILED_TEMPLATE, 'failed', now, code).catch(() => noticeNotSent(FAILED_TEMPLATE));
     return t;
   }
 
@@ -1159,15 +1159,12 @@ export class PayoutService implements PayoutActivities {
     return id !== undefined ? this.d.transfers.get(id) : undefined;
   }
 
-  private async tellPayer(t: Transfer, template: string, key: string, reason?: string): Promise<void> {
+  /** A push to each of the payer's devices, at any hour; the gate finds them and puts each one's id in the key. `reason` is passed on as a code only: the rail can answer in its own words. */
+  private async tellPayer(t: Transfer, template: string, step: 'checking' | 'failed', now: Date, reason?: string): Promise<void> {
     // An institution has no devices; its finance staff see the payout in the console's payout list (I09).
     if ((await this.sourceOf(t)).kind === 'institution') return;
-    const devices = await this.d.identity.listDevices(t.fromPartyId!);
-    const locale = await memberLanguage(this.d.db, t.fromPartyId!);
-    for (const d of devices) {
-      if (!d.pushToken) continue;
-      await this.d.notify.send({ channel: 'push', to: d.pushToken, template, locale, data: { amount: noticeAmount(t.amount, locale), ...(reason ? { reason } : {}), transferId: t.id }, category: 'money' }, `${key}:${d.deviceId}`);
-    }
+    const code = reason === undefined || REASON_CODE.test(reason) ? reason : 'PAYOUT_FAILED';
+    await this.d.noticeGate.send(t.fromPartyId!, { channel: 'push', template, data: { ...(code ? { reason: code } : {}), transferId: t.id }, amount: t.amount, category: 'money' }, noticeKey(t, t.idempotencyKey, step), now);
   }
 }
 

@@ -99,7 +99,7 @@ interface BookPayment { id: string; chapterId: string; key: string; source: stri
 /** A release of held collection funds (T-0741). */
 interface Release { chapterId: string; amount: bigint; key: string; at: Date }
 interface BookFixture { refuse?: string; status?: 'Rejected' | 'Pending'; lose?: boolean; settleIn?: number }
-interface Intent { id: string; chapterId: string; collectionId: string; email: string; contactId?: number; amount: bigint; paid?: { id: string; at: Date }; payments: IntentPayment[]; successUrl?: string; failureUrl?: string; payerIp?: string }
+interface Intent { id: string; chapterId: string; collectionId: string; email: string; firstName?: string; lastName?: string; contactId?: number; amount: bigint; paid?: { id: string; at: Date }; payments: IntentPayment[]; successUrl?: string; failureUrl?: string; payerIp?: string }
 /** The fee of an originated ACH, in minor units: a SYNTHETIC test value, not any vendor's price (T-1631). The quote route answers the same number. */
 export const FAKE_ACH_FEE = 25n;
 /** The summary the fee row carries: it names the fee's kind (as the sandbox's `finance.transaction.created` does), never an amount. */
@@ -354,6 +354,9 @@ export class FakeCrowded {
       id: i.id,
       requestedAmount: wire(i.amount),
       status,
+      ...(i.firstName === undefined ? {} : { firstName: i.firstName }),
+      ...(i.lastName === undefined ? {} : { lastName: i.lastName }),
+      email: i.email,
       paymentUrl: `${this.paymentUrlBase}/${i.id}`,
       ...(i.contactId === undefined ? {} : { contactId: i.contactId }),
       ...(i.successUrl ? { successUrl: i.successUrl } : {}),
@@ -915,11 +918,15 @@ export class FakeCrowded {
       let i = this.intents.find((x) => x.collectionId === col.id && x.email === email);
       const created = !i;
       i ??= (() => {
-        const n: Intent = { id: this.id('int'), chapterId: ch.id, collectionId: col.id, email, ...(contact ? { contactId: contact.id } : {}), amount: cents(d['requestedAmount']), payments: [], payerIp: String(d['payerIp']), ...(typeof d['successUrl'] === 'string' ? { successUrl: d['successUrl'] } : {}), ...(typeof d['failureUrl'] === 'string' ? { failureUrl: d['failureUrl'] } : {}) };
+        const n: Intent = { id: this.id('int'), chapterId: ch.id, collectionId: col.id, email, ...(contact ? { contactId: contact.id, firstName: contact.firstName, lastName: contact.lastName } : { firstName: String(d['firstName']), lastName: String(d['lastName']) }), amount: cents(d['requestedAmount']), payments: [], payerIp: String(d['payerIp']), ...(typeof d['successUrl'] === 'string' ? { successUrl: d['successUrl'] } : {}), ...(typeof d['failureUrl'] === 'string' ? { failureUrl: d['failureUrl'] } : {}) };
         this.intents.push(n);
         return n;
       })();
       return ok(this.intentJson(i), created ? 201 : 200);
+    }
+    if ((m = rest.match(/^collections\/([^/]+)\/intents$/)) && method === 'GET') {
+      if (!this.collections.some((x) => x.chapterId === ch.id && x.id === m![1])) return err(404, 'Collection not found');
+      return this.page(this.intents.filter((x) => x.chapterId === ch.id && x.collectionId === m![1]).map((x) => this.intentJson(x)), q);
     }
     if ((m = rest.match(/^collections\/([^/]+)\/intents\/([^/]+)$/)) && method === 'GET') {
       const i = this.intents.find((x) => x.chapterId === ch.id && x.collectionId === m![1] && x.id === m![2]);
