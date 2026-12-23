@@ -111,7 +111,7 @@ export class PhysicalCardService {
     const had = (await this.db.query<Row>(`select * from cards.card where party_id = $1 and type = 'physical'`, [partyId])).rows;
     const kept = await getMarker(this.db, keyMarker(idempotencyKey), partyId);
     const same = had.find((c) => c.workflow_id === physicalWorkflowId(partyId, idempotencyKey) || (kept !== undefined && c.workflow_id === physicalWorkflowId(partyId, kept)));
-    if (same) return this.view(same.id, partyId);
+    if (same) return this.view(same.id, partyId, undefined, true);
     await this.kyc.requireApproved(partyId, 'T2');
     if (had.some((c) => c.status !== 'closed')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A physical card is already on its way or in use; freeze and replace it instead');
     const place = had.length + 1;
@@ -142,7 +142,7 @@ export class PhysicalCardService {
     const row = r.rows[0];
     if (!row) throw new DomainError('NOT_FOUND', 'Card not found');
     if (row.type !== 'physical') throw new DomainError('VALIDATION_FAILED', 'Only a physical card is activated');
-    if (row.status === 'active') return this.view(cardId, partyId);
+    if (row.status === 'active') return this.view(cardId, partyId, undefined, true);
     if (row.status !== 'inactive') throw new DomainError('VALIDATION_FAILED', `A ${row.status} card cannot be activated`);
     const card = await this.provider(() => this.port.activate(row.processor_card_id, { last4 }, idempotencyKey));
     await this.db.query(`update cards.card set status = $2, updated_at = $3 where id = $1`, [cardId, card.status, now]);
@@ -157,7 +157,7 @@ export class PhysicalCardService {
     const r = await this.db.query<Row>(`select * from cards.card where id = $1 and party_id = $2`, [cardId, partyId]);
     const row = r.rows[0];
     if (!row) throw new DomainError('NOT_FOUND', 'Card not found');
-    if (row.status === 'closed') return this.view(cardId, partyId);
+    if (row.status === 'closed') return this.view(cardId, partyId, undefined, true);
     const card = await this.provider(() => this.port.setStatus(row.processor_card_id, 'closed', idempotencyKey));
     await this.db.transaction(async (tx) => {
       await tx.query(`update cards.card set status = 'closed', updated_at = $2 where id = $1`, [cardId, now]);
@@ -166,13 +166,22 @@ export class PhysicalCardService {
     return this.view(cardId, partyId, card);
   }
 
-  /** The card view plus, for a physical card, what the processor knows about the shipment and activation. */
-  async view(cardId: string, partyId: string, fromProcessor?: Card): Promise<PhysicalCardView> {
+  /**
+   * The card view plus, for a physical card, what the processor knows about the shipment and activation. `landed`: the answer
+   * to a change that is already made, which a failed read of the shipment does not turn into an error; the shipment is left out.
+   */
+  async view(cardId: string, partyId: string, fromProcessor?: Card, landed = false): Promise<PhysicalCardView> {
     const base = await this.cards.getCard(partyId, cardId);
     if (!base) throw new DomainError('NOT_FOUND', 'Card not found');
     if (base.type !== 'physical') return base;
     const row = (await this.db.query<Row>(`select * from cards.card where id = $1`, [cardId])).rows[0]!;
-    const card = fromProcessor ?? (await this.provider(() => this.port.getCard(row.processor_card_id)));
+    let card = fromProcessor;
+    try {
+      card ??= await this.provider(() => this.port.getCard(row.processor_card_id));
+    } catch (e) {
+      if (landed) return base;
+      throw e;
+    }
     return { ...base, shipping: { ...(card.shipping?.trackingUrl ? { trackingUrl: card.shipping.trackingUrl } : {}), ...(card.shipping?.activatedAt ? { activatedAt: card.shipping.activatedAt } : {}), pinSet: Boolean(card.shipping?.activatedAt) } };
   }
 

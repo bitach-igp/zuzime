@@ -189,7 +189,9 @@ describe('freeze cascades to tokens (TST-CRD-004) and funder controls override (
   it('a funder PATCH applies and locks its keys; the member sees lockedByFunder and is refused on them with the reason', async () => {
     const f = await patch(funderToken, { dailyLimit: { minor: '50000', currency: 'ILS' }, blockedMccs: ['7995'] }, 'controls-f-1');
     expect(f.status).toBe(200);
-    expect(f.body).toMatchObject({ controls: { dailyLimit: { minor: '50000', currency: 'ILS' }, blockedMccs: ['7995'], atm: false, online: true }, lockedByFunder: ['dailyLimit', 'blockedMccs'] });
+    // The funder's answer is the narrow shape (T-1976): the limit it set is held, and read back by the member below.
+    expect(f.body).toMatchObject({ controls: { blockedMccs: ['7995'], atm: false, online: true }, lockedByFunder: ['dailyLimit', 'blockedMccs'] });
+    expect(f.body).not.toHaveProperty('controls.dailyLimit');
     const seen = (await dispatch(app, { method: 'GET', url: `/v1/cards/${cardId}`, headers: { authorization: `Bearer ${memberToken}` }, rawBody: '', now: NOW })).body as { lockedByFunder: string[] };
     expect(seen.lockedByFunder).toEqual(['dailyLimit', 'blockedMccs']);
 
