@@ -1193,7 +1193,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1809](T-1809.md) | FEAT | Admin console: the ledger explorer finds a journal and shows its postings (after T-1808, T-0926; reviewer-money) | REQ-LED-001 | later · BUILT 2026-12-23 (#1418). |
 | [T-1810](T-1810.md) | FEAT | Admin console: a ledger correction is proposed, approved by two others and followed to its reversal (after T-1809, T-1495; reviewer-money) | REQ-LED-001, REQ-ADM-002 | later · BUILT 2026-12-23 (#1433). |
 | [T-1811](T-1811.md) | API | Finance stops an allowance schedule (after T-0627; reviewer-money) | REQ-INS-003 | later · BUILT 2026-12-23 (#1437). |
-| [T-1812](T-1812.md) | FEAT | Institution console: finance stops an allowance schedule from its page (after T-1811, T-0610; reviewer) | REQ-INS-003 | later · READY 2026-12-22 (build-ready). |
+| [T-1812](T-1812.md) | FEAT | Institution console: finance stops an allowance schedule from its page (after T-1811, T-0610; reviewer) | REQ-INS-003 | later · BUILT 2026-12-23 (#1448). |
 | [T-1813](T-1813.md) | FEAT | Institution console: "Collect in the US" for a USD fee batch, with one payment page for each funder (after T-0652, T-0629; reviewer-money) | REQ-INS-023, REQ-INS-006 | later · BUILT 2026-12-23 (#1407). |
 | [T-1814](T-1814.md) | FEAT | Institution console: staff sign in through their institution's IdP, with the console relaying the browser binding (after T-0792, T-1123, T-1803; reviewer-money) | REQ-AUTH-008 | later · READY 2026-12-22 (build-ready). |
 | [T-1815](T-1815.md) | FEAT | Institution console: a staff member links their account to their institution's IdP identity from the team page (after T-1814, T-1141; reviewer-money) | REQ-AUTH-008, REQ-AUTH-006 | later · READY 2026-12-22 (build-ready). |
@@ -1334,6 +1334,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1960](T-1960.md) | APP | A send to the same person for the same amount as a recent one is shown first and confirmed (after T-1933, T-1937; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · READY 2026-12-23 (build-ready). |
 | [T-1961](T-1961.md) | PAY | A split is made whole or not at all, once per key (after T-0507; reviewer-money) | REQ-PAY-004, REQ-PAY-005 | phase 1 · CODED 2026-12-23 (#1371); the review is owed. Was: READY 2026-12-23 (build-ready). |
 | [T-1973](T-1973.md) | CRD | A funder reads the controls of a card they pay for (before T-1955; reviewer-money) | REQ-CRD-005 | phase 1 · CODED 2026-12-23 (#1435); the review is owed. |
+| [T-1974](T-1974.md) | APP | "Check and stop" on the web does not say plainly that nothing was sent: another tab may have been there (after T-1937; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | later · CODED 2026-12-23 (#1441); the review is owed. |
 | [T-1997](T-1997.md) | PO | A payout ends once, and its reserve ends with it (reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-LED-001 | fix · BUILT 2026-12-23 (#1405). |
 | [T-1998](T-1998.md) | LED | A ledger correction and its transfer take turns (after T-1808, T-1899, T-1996, T-1997; reviewer-money) | REQ-LED-001, REQ-ADM-002 | fix · BUILT 2026-12-23 (#1422). |
 | [T-2000](T-2000.md) | PO | A payout takes money only while the purse or the institution account holds it (after T-1997, T-1853; reviewer-money) | REQ-PO-001, REQ-LED-001 | fix · BUILT 2026-12-23 (#1419). |
