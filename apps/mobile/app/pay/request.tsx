@@ -51,7 +51,11 @@ export function RequestView({ model }: { model: PayModel }) {
     if (given) {
       void Promise.resolve()
         .then(() => api.pay.resolveRecipient({ memberId }))
-        .then((r) => !left && setPerson({ name: r.displayName, problem: r.canReceive ? undefined : 'pay.confirm.unverified' }))
+        .then((r) => {
+          if (left) return;
+          if (r.displayName) model.knowName(memberId, r.displayName);
+          setPerson({ name: r.displayName, problem: r.canReceive ? undefined : 'pay.confirm.unverified' });
+        })
         .catch((e: unknown) => !left && errorIs(e, { code: 'NOT_FOUND' }) && setPerson({ problem: 'pay.request.recipientGone' }));
     }
     return () => void (left = true);
@@ -87,7 +91,7 @@ export function RequestView({ model }: { model: PayModel }) {
     <Screen fill writing={s.busy} title={t('pay.request.title', locale)} testID="screen-pay-request" footer={s.sent ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.request.action', locale)} onPress={send} loading={s.busy} disabled={!s.recipient.trim() || !s.amountText.trim()} testID="request-send" />}>
       {error ? <Banner tone="danger" body={problemWords(error, locale)} {...(error.key.startsWith('pay.ask.') ? { action: toInbox } : {})} testID="request-error" /> : null}
       {!s.error && !s.sent && person.problem ? <Banner tone="danger" body={t(person.problem, locale)} testID="request-person-problem" /> : null}
-      {late.map((w) => <Banner key={w.id} tone="warning" body={t(w.key, locale, w.vars)} action={toInbox} testID={w.word === 'made' ? 'request-landed' : 'request-refused'} />)}
+      {late.map((w) => <Banner key={w.id} tone="warning" body={problemWords(w, locale)} action={toInbox} testID={w.word === 'made' ? 'request-landed' : 'request-refused'} />)}
       {unanswered ? <Banner tone={s.heldBack ? 'warning' : 'info'} body={t(model.sameAsk('request') ? 'pay.ask.unanswered' : 'pay.ask.unanswered.other', locale)} action={toInbox} testID="request-unanswered" /> : null}
       {notice ? <Banner tone="success" body={notice} testID="request-notice" /> : null}
       {given ? (

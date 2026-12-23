@@ -4,13 +4,18 @@
 // sheet shows both amounts from the transfer itself (T-0516). T-0530: the sheet names the recipient as the API
 // resolved them ("Avi E.", or "a Zuz member"), never by id. T-1185: the context block is left out when the wizard's `who` step collected it.
 // T-1186: with the wizard on the old context card never shows (the `who` screen asks all five), the sheet gives a one-line summary of the steps, and a conflict on the key shows a calm notice.
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src/components/index.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { usePayModel } from './index.tsx';
-import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
+import { PerDiemNotice, usePayModel } from './index.tsx';
+import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, fromPerDiem, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
+
+/** When a send still on its way is read again, counted from when the sheet first shows it. */
+export const ASK_AGAIN_MS = [3000, 10_000, 30_000] as const;
+/** A state outside these reads as `pending`. */
+const NOT_PENDING = ['settled', 'returned', 'failed', 'cancelled', 'held', 'in_review'];
 
 export default function ConfirmScreen() {
   return <ConfirmView model={usePayModel()} />;
@@ -25,6 +30,8 @@ export function ConfirmView({ model }: { model: PayModel }) {
     void model.resolveRecipient();
     void model.previewSend();
     void model.loadContext().then(() => model.loadOrganizations());
+    // The source in the address is checked against the member's list again.
+    if (fromPerDiem(model.store.get())) void model.loadPerDiems();
     return () => model.closeConfirm();
   }, [model]);
   const parsed = parseAmount(s.amountText, s.currency);
@@ -35,11 +42,30 @@ export function ConfirmView({ model }: { model: PayModel }) {
   const summary = s.who.enabled && s.who.collected && s.context.category !== undefined && s.who.basis !== undefined ? [s.who.name.trim(), t(`profile.category.${s.context.category}`, locale), t(`pay.basis.${s.who.basis}`, locale), orgName, amount].filter((x): x is string => !!x).join(' · ') : undefined;
   const orgs = s.who.organizations;
   const orgBlocked = s.who.enabled && s.who.collected && !done && !held && (orgs.status === 'failed' || (orgs.status === 'ready' && orgs.items.length === 0));
+  const account = fromPerDiem(s);
+  const row = account ? s.perDiems?.find((r) => r.enrolmentId.toLowerCase() === s.source!.toLowerCase()) : undefined;
+  const kept = s.lock && s.lock.state !== 'signed_out' ? s.lock.kept : undefined;
+  /** This sheet's per-diem send is out: nothing more is sent from it. */
+  const over = account && s.diemOver === true;
+  const shown = account && kept?.outcome.kind === 'sent' ? (s.diemNow?.[kept.outcome.send.id] ?? kept.outcome.send) : undefined;
+  const awaited = shown && !NOT_PENDING.includes(shown.state) ? shown.id : undefined;
+  const [stopped, setStopped] = useState(false);
+  useEffect(() => {
+    setStopped(false);
+    if (!awaited) return;
+    const timers = ASK_AGAIN_MS.map((ms, i) => setTimeout(() => void Promise.resolve(model.diemAsk(awaited)).then(() => i === ASK_AGAIN_MS.length - 1 && setStopped(true)), ms));
+    return () => timers.forEach(clearTimeout);
+  }, [model, awaited]);
   // T-1957: an address that was spent, or has no amount, offers no send.
-  const nothing = s.result === undefined && !('amount' in parsed);
+  const nothing = s.result === undefined && !over && !('amount' in parsed);
   // A send on its way holds back; an answered or an empty sheet leaves for Home; after a refusal back is the step before.
-  const leave = useFlowEnd(s.busy ? { href: FLOW_HOME, blocked: true } : s.result !== undefined || nothing ? { href: FLOW_HOME } : {});
-  const doneButton = <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />;
+  const leave = useFlowEnd(s.busy ? { href: FLOW_HOME, blocked: true } : s.result !== undefined || over || nothing ? { href: FLOW_HOME } : {});
+  // Done closes the answer shown with it, when this sheet's send made it.
+  const close = async () => {
+    if (over && kept && !(await model.diemDismiss(kept.id))) return;
+    leave();
+  };
+  const doneButton = <Button label={t('common.done', locale)} onPress={() => void close()} testID="flow-done" />;
   const willReceive = done ? undefined : convertedTo(s.preview);
   const received = done ? convertedTo(s.result) : undefined;
   return (
@@ -53,13 +79,20 @@ export function ConfirmView({ model }: { model: PayModel }) {
             {doneButton}
             <Button label={t('pay.hold.cancel', locale)} variant="destructive" onPress={() => void model.cancelHold()} loading={s.busy} testID="confirm-cancel-hold" />
           </>
-        ) : done || nothing ? (
+        ) : done || over || nothing ? (
           doneButton
         ) : (
-          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void model.send()} loading={s.busy} testID="confirm-send" />
+          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void model.send()} loading={s.busy} disabled={account && (kept !== undefined || s.perDiemList !== 'ready')} testID="confirm-send" />
         )
       }
     >
+      <PerDiemNotice model={model} {...(over && kept?.outcome.kind !== 'nothing_sent' ? { onDismissed: leave } : {})} />
+      {stopped && awaited ? <Banner tone="info" body={t('pay.perDiem.stillPending', locale)} testID="confirm-still-pending" /> : null}
+      {row ? (
+        <Txt tone="secondary" testID="confirm-source">
+          {t('pay.perDiem.from', locale, { institution: `\u2068${row.institutionName}\u2069` })}
+        </Txt>
+      ) : null}
       {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : s.unchecked ? 'pay.unchecked' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="confirm-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="confirm-error" /> : null}

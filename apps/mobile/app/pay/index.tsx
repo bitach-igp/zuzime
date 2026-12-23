@@ -1,7 +1,7 @@
 // M12 pay home: the available balance, send, request, split, scan and my code, and how many requests
 // wait for the member. Each pay screen builds its own model; the flow travels in route params.
 // T-1921: the scan button follows the device and its flag; "access is off" offers the phone's settings.
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import { surfaceOn, useApi } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
@@ -11,9 +11,22 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useOpener } from '../../src/linking.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
+import { usePerDiemSends, type PerDiemSends } from '../../src/per-diem-send.ts';
 import { useSession } from '../../src/session.ts';
 import { spentFlows } from '../../src/spent-flows.ts';
-import { available, createPayModel, formatMoney, inboxView, partyIdOf, type PayModel, type Problem } from './pay.model.ts';
+import { available, createPayModel, diemLines, formatMoney, fromPerDiem, inboxView, partyIdOf, type PayModel, type Problem } from './pay.model.ts';
+
+/** How long a passkey sheet may be out before the screen says what else can be done. */
+export const PASSKEY_WAIT_MS = 8000;
+
+/** The app's one per-diem send service; a screen mounted without the root layout has none. */
+function useSendsIfAny(): PerDiemSends | undefined {
+  try {
+    return usePerDiemSends();
+  } catch {
+    return undefined;
+  }
+}
 
 /** One model per screen, seeded from the URL (`to`, `amount`, `currency`, `note`, and the pass's id `flow`, T-1957). */
 export function usePayModel(): PayModel {
@@ -23,14 +36,15 @@ export function usePayModel(): PayModel {
   const session = useSession();
   const locale = useLocale();
   const now = useNow();
+  const sends = useSendsIfAny();
   const params = useParams();
   return useMemo(
     () =>
       createPayModel(
-        { pay: api.pay, router, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', member: () => partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale },
-        { ...(params['flow'] ? { flow: params['flow'] } : {}), ...(params['to'] ? { recipient: params['to'] } : {}), ...(params['amount'] ? { amountText: params['amount'] } : {}), ...(params['note'] ? { note: params['note'] } : {}), ...(params['currency'] === 'USD' || params['currency'] === 'ILS' ? { currency: params['currency'] } : {}) },
+        { pay: api.pay, router, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', member: () => partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale, ...(sends ? { perDiem: { api: api.perDiem, sends } } : {}) },
+        { ...(params['flow'] ? { flow: params['flow'] } : {}), ...(params['to'] ? { recipient: params['to'] } : {}), ...(params['amount'] ? { amountText: params['amount'] } : {}), ...(params['note'] ? { note: params['note'] } : {}), ...(params['currency'] === 'USD' || params['currency'] === 'ILS' ? { currency: params['currency'] } : {}), ...(params['from'] ? { source: params['from'] } : {}) },
       ),
-    [api, router, device, session, locale, now, params],
+    [api, router, device, session, locale, now, sends, params],
   );
 }
 
@@ -48,6 +62,71 @@ function AccessOffBanner({ body, testID }: { body: string; testID: string }) {
   const locale = useLocale();
   const opener = useOpener();
   return <Banner tone="danger" body={body} action={{ label: t('pay.recipient.openSettings', locale), onPress: () => void opener.openSettings().catch(() => undefined) }} testID={testID} />;
+}
+
+/**
+ * T-1933: what the per-diem service holds, on every pay screen: an outcome nobody has dismissed, the lock and its ways out, and after a
+ * press what else it led to. `onDismissed` hears that the kept outcome was closed.
+ */
+export function PerDiemNotice({ model, onDismissed }: { model: PayModel; onDismissed?: () => void }) {
+  const s = useStore(model.store);
+  const locale = useLocale();
+  useEffect(() => model.diemOpen(), [model]);
+  const lock = s.lock && s.lock.state !== 'signed_out' ? s.lock : undefined;
+  const waiting = lock?.state === 'busy';
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!waiting) return;
+    const timer = setTimeout(() => setSlow(true), PASSKEY_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [waiting]);
+  if (!lock) return null;
+  const kept = lock.kept;
+  const send = kept?.outcome.kind === 'sent' ? (s.diemNow?.[kept.outcome.send.id] ?? kept.outcome.send) : undefined;
+  // A record that cannot be used holds up only a per-diem: it is said where one can be chosen.
+  const offered = fromPerDiem(s) || !!s.perDiems?.length;
+  const dismiss = async (id: number) => {
+    if (await model.diemDismiss(id)) onDismissed?.();
+  };
+  return (
+    <>
+      {kept ? (
+        <>
+          <Banner tone={send?.state === 'settled' ? 'success' : 'warning'} body={diemLines(kept.outcome, send, locale).map((l) => t(l.key, locale, l.vars)).join(' ')} testID="diem-kept" />
+          {send?.state === 'held' ? <Button label={t('pay.perDiem.cancel', locale)} variant="destructive" onPress={() => void model.diemCancel(send.id)} loading={s.busy} testID="diem-cancel" /> : null}
+          <Button label={t('pay.perDiem.dismiss', locale)} variant="secondary" onPress={() => void dismiss(kept.id)} testID="diem-dismiss" />
+        </>
+      ) : null}
+      {lock.state === 'locked' ? (
+        <>
+          <Banner tone="warning" body={t('pay.perDiem.locked', locale)} testID="diem-locked" />
+          {lock.retry ? <Button label={t('pay.perDiem.retry', locale)} onPress={() => void model.diemRetry()} loading={s.busy} testID="diem-retry" /> : null}
+          <Button label={t('pay.perDiem.check', locale)} variant="secondary" onPress={() => void model.diemCheck()} loading={s.busy} testID="diem-check" />
+        </>
+      ) : null}
+      {lock.state === 'unreadable' && offered ? (
+        <>
+          <Banner tone="warning" body={t('pay.perDiem.unreadable', locale)} testID="diem-unreadable" />
+          {lock.clearable ? <Button label={t('pay.perDiem.clear', locale)} variant="secondary" onPress={() => void model.diemClear()} loading={s.busy} testID="diem-clear" /> : null}
+        </>
+      ) : null}
+      {lock.state === 'unwritable' && offered ? <Banner tone="warning" body={t('pay.perDiem.unwritable', locale)} testID="diem-unwritable" /> : null}
+      {waiting && slow ? <Banner tone="info" body={t('pay.perDiem.stillAsking', locale)} testID="diem-still-asking" /> : null}
+      {s.diemSaid ? <Banner tone="warning" body={t(s.diemSaid.key, locale, s.diemSaid.vars)} testID="diem-said" /> : null}
+      {s.diemOthers ? (
+        <Card testID="diem-others">
+          <Txt>{t('pay.perDiem.others', locale)}</Txt>
+          {s.diemOthers.map((o) => (
+            <Txt key={o.id} variant="headline">
+              {o.recipientName ? t('pay.perDiem.other', locale, { amount: `\u2068${formatMoney(o.amount, locale)}\u2069`, name: `\u2068${o.recipientName}\u2069` }) : formatMoney(o.amount, locale)}
+            </Txt>
+          ))}
+          <Button label={t('pay.perDiem.confirm', locale)} onPress={() => void model.diemConfirm()} loading={s.busy} testID="diem-confirm" />
+        </Card>
+      ) : null}
+    </>
+  );
 }
 
 export default function PayHomeScreen() {
@@ -68,12 +147,14 @@ export function PayHomeView({ model, me }: { model: PayModel; me: string }) {
   if (s.mode === 'loading') {
     return (
       <Screen title={t('pay.title', locale)} testID="screen-pay">
+        <PerDiemNotice model={model} />
         <Skeleton />
       </Screen>
     );
   }
   return (
     <Screen title={t('pay.title', locale)} testID="screen-pay" footer={<Button label={t('pay.home.send', locale)} onPress={() => router.push('/pay/recipient')} testID="pay-send" />}>
+      <PerDiemNotice model={model} />
       {s.error ? <PayErrorBanner error={s.error} testID="pay-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="pay-notice" /> : null}
       <Card testID="pay-balance">

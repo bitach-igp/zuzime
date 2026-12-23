@@ -1,17 +1,24 @@
 // @vitest-environment jsdom
 // T-1105 review round 1: the confirm sheet shows the context problem next to the field the API named, the statement's included.
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiError } from '@zuz/sdk';
-import type { PayApi } from '../../src/api.ts';
+import type { PayApi, PerDiemApi, PerDiemSendApi } from '../../src/api.ts';
+import { createOpenSends } from '../../src/open-send.ts';
+import { createPerDiemSends, type PerDiemSends } from '../../src/per-diem-send.ts';
+import { memorySession } from '../../src/session.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { ConfirmView } from './confirm.tsx';
+import { PASSKEY_WAIT_MS } from './index.tsx';
 import { createPayModel, createWhoHandoff, QUALIFICATION_BASES } from './pay.model.ts';
 import { WhoView } from './who.tsx';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 const BOB = '22222222-2222-7222-8222-222222222222';
 
 function mount(field: string) {
@@ -249,5 +256,178 @@ describe.each(['en', 'he'] as const)('the ends of the sheet (%s)', (locale) => {
     expect(screen.getByTestId('confirm-nothing').textContent).toBe(COPY[locale]['pay.confirm.nothing']);
     await press('flow-done');
     expect(router.history).toEqual(['/(tabs)/home']);
+  });
+});
+
+// T-1933: the per-diem source and what its bank answers, on the screens. The send service is the real one over a fake server.
+const DIEM = '44444444-4444-7444-8444-444444444444';
+const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub }))}.s`;
+
+function diemWorld(over: { list?: 'ok' | 'none' | 'off' | 'fails'; send?: object | 'lost' | 'waits'; get?: object } = {}) {
+  const world = { list: 'ok', send: { id: 's1', state: 'settled', amount: { minor: '5000', currency: 'USD' }, createdAt: '2026-12-23T00:00:00Z' } as object | string, get: {} as object, ...over };
+  const calls: string[] = [];
+  const api = {
+    list: async () => {
+      if (world.list === 'off') throw new ApiError(404, { type: 'about:blank', title: 'FEATURE_OFF', status: 404, code: 'FEATURE_OFF' });
+      if (world.list === 'fails') throw new Error('down');
+      return { items: world.list === 'none' ? [] : [{ enrolmentId: DIEM, institutionId: 'i', institutionName: 'The School', hasCard: false }] };
+    },
+    resolveRecipient: async () => ({ partyId: BOB }),
+    sends: async () => ({ items: [] }),
+    send: async () => {
+      calls.push('send');
+      if (world.send === 'lost') throw new Error('lost');
+      if (world.send === 'waits') await new Promise(() => undefined);
+      return world.send;
+    },
+    getSend: async () => (calls.push('get'), world.get),
+    cancelSend: async () => world.get,
+    closeSendKey: async () => ({ closed: true as const }),
+  } as unknown as PerDiemApi & PerDiemSendApi;
+  const items = new Map<string, string>();
+  const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v) };
+  /** A run of the app over the same device. */
+  const run = () => {
+    const session = memorySession('d');
+    session.signIn({ accessToken: jwt(ME), refreshToken: 'r', accessExpiresAt: '2099-01-01T00:00:00Z' });
+    return createPerDiemSends({ api, openSends: createOpenSends(store), session, locks: 'one_screen' });
+  };
+  return { world, calls, api, run, items };
+}
+
+const sendAt = (state: string, extra: object = {}) => ({ id: 's1', state, amount: { minor: '5000', currency: 'USD' }, createdAt: '2026-12-23T00:00:00Z', ...extra });
+
+async function diemSheet(locale: Locale, over: Parameters<typeof diemWorld>[0] = {}, run?: { d: ReturnType<typeof diemWorld>; sends: PerDiemSends }) {
+  const d = run?.d ?? diemWorld(over);
+  const sends = run?.sends ?? d.run();
+  const pay = { listAccounts: async () => ({ items: [] }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, displayName: 'Bob E.', canReceive: true }), preview: async () => Promise.reject(new Error('never asked')), send: async () => Promise.reject(new Error('never')) } as unknown as PayApi;
+  const router = memoryRouter('/pay/confirm');
+  const model = createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, perDiem: { api: d.api, sends }, names: new Map() }, { recipient: BOB, amountText: '50', note: '<b>hi</b>', source: DIEM });
+  render(
+    <LocaleProvider value={locale}>
+      <RouterProvider value={router}>
+        <ConfirmView model={model} />
+      </RouterProvider>
+    </LocaleProvider>,
+  );
+  await act(async () => undefined);
+  return { d, sends, model, router };
+}
+const press = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
+const text = () => document.body.textContent ?? '';
+
+describe.each(['en', 'he'] as const)('M15 from a per-diem (T-1933, %s)', (locale) => {
+  const copy = COPY[locale];
+
+  it('names the account, shows the note as text, and after the send offers Done, which closes the answer', async () => {
+    const t = await diemSheet(locale);
+    expect(screen.getByTestId('confirm-source').textContent).toContain('The School');
+    expect(text()).toContain('<b>hi</b>');
+    await press('confirm-send');
+    expect(screen.queryByTestId('confirm-send')).toBeNull();
+    expect(screen.getByTestId('diem-kept').textContent).toContain(copy['pay.perDiem.settledNoName'].split('{')[0]);
+    expect(t.sends.refresh()).toMatchObject({ kept: { id: 1 } });
+    await press('flow-done');
+    expect(t.sends.refresh()).toEqual({ state: 'free' });
+  });
+
+  it('the answer’s own button closes it and leaves for Home', async () => {
+    const t = await diemSheet(locale);
+    await press('confirm-send');
+    await press('diem-dismiss');
+    expect(t.sends.refresh()).toEqual({ state: 'free' });
+    expect(t.router.current()).toBe('/(tabs)/home');
+  });
+
+  it.each([
+    ['pending', 'pay.perDiem.pending'],
+    ['held', 'pay.perDiem.held'],
+    ['in_review', 'pay.perDiem.inReview'],
+    ['failed', 'pay.perDiem.failed'],
+    ['returned', 'pay.perDiem.returned'],
+    ['cancelled', 'pay.perDiem.cancelled'],
+  ] as const)('a %s send has its line, and a cancel button only while held', async (state, key) => {
+    await diemSheet(locale, { send: sendAt(state, { holdReleasesAt: '2026-12-24T09:00:00Z' }) });
+    await press('confirm-send');
+    const line = screen.getByTestId('diem-kept').textContent!;
+    expect(line).toContain(copy[key].split('{amount}').at(-1)!.split('{')[0]);
+    if (locale === 'en' && ['pending', 'held', 'in_review'].includes(state)) expect(text().replace(/Send \S+/g, '')).not.toMatch(/\bsent\b/i);
+    expect(screen.queryByTestId('diem-cancel') !== null).toBe(state === 'held');
+  });
+
+  it('asks again about a pending send after 3, 10 and 30 seconds, then stops and points to the account', async () => {
+    vi.useFakeTimers();
+    const t = await diemSheet(locale, { send: sendAt('pending'), get: sendAt('pending') });
+    await press('confirm-send');
+    const asked = () => t.d.calls.filter((c) => c === 'get').length;
+    for (const [at, n] of [[2999, 0], [1, 1], [6999, 1], [1, 2], [19_999, 2]] as const) {
+      await act(async () => void (await vi.advanceTimersByTimeAsync(at)));
+      expect(asked()).toBe(n);
+    }
+    expect(screen.queryByTestId('confirm-still-pending')).toBeNull();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(1)));
+    expect(asked()).toBe(3);
+    expect(screen.getByTestId('confirm-still-pending').textContent).toBe(copy['pay.perDiem.stillPending']);
+    await act(async () => void (await vi.advanceTimersByTimeAsync(120_000)));
+    expect(asked()).toBe(3);
+  });
+
+  it('stops asking once it settles', async () => {
+    vi.useFakeTimers();
+    const t = await diemSheet(locale, { send: sendAt('pending'), get: sendAt('settled') });
+    await press('confirm-send');
+    await act(async () => void (await vi.advanceTimersByTimeAsync(120_000)));
+    expect(t.d.calls.filter((c) => c === 'get')).toHaveLength(1);
+    expect(screen.queryByTestId('confirm-still-pending')).toBeNull();
+  });
+
+  it('a lost answer offers both ways out, and after a restart only Check and stop', async () => {
+    const t = await diemSheet(locale, { send: 'lost' });
+    await press('confirm-send');
+    expect(screen.getByTestId('diem-locked').textContent).toBe(copy['pay.perDiem.locked']);
+    expect([screen.queryByTestId('diem-retry'), screen.queryByTestId('diem-check'), screen.queryByTestId('flow-done')].every(Boolean)).toBe(true);
+    cleanup();
+    await diemSheet(locale, {}, { d: t.d, sends: t.d.run() });
+    expect(screen.queryByTestId('diem-retry')).toBeNull();
+    await press('diem-check');
+    expect(screen.getByTestId('diem-kept').textContent).toBe(copy['pay.perDiem.nothing']);
+    await press('diem-dismiss');
+    expect(screen.queryByTestId('diem-kept')).toBeNull();
+  });
+
+  it('a kept outcome is shown when the sheet opens, holds the button, and is closed only by the member', async () => {
+    const d = diemWorld();
+    const sends = d.run();
+    await sends.send({ enrolmentId: DIEM, body: { toPartyId: BOB, amount: { minor: '100', currency: 'USD' } } });
+    await diemSheet(locale, {}, { d, sends });
+    expect(screen.getByTestId('diem-kept')).toBeTruthy();
+    expect(screen.getByTestId('confirm-send').getAttribute('aria-disabled')).toBe('true');
+    cleanup();
+    expect(sends.refresh()).toMatchObject({ kept: { id: 1 } });
+    await diemSheet(locale, {}, { d, sends });
+    await press('diem-dismiss');
+    expect(screen.getByTestId('confirm-send').getAttribute('aria-disabled')).not.toBe('true');
+  });
+
+  it('a record that cannot be read says so, starts nothing, and offers to clear it', async () => {
+    const d = diemWorld();
+    d.items.set(`zuz.openSend.${ME}`, 'not a record');
+    await diemSheet(locale, {}, { d, sends: d.run() });
+    expect(screen.getByTestId('diem-unreadable').textContent).toBe(copy['pay.perDiem.unreadable']);
+    expect([screen.queryByTestId('diem-retry'), screen.queryByTestId('diem-check')]).toEqual([null, null]);
+    await press('confirm-send');
+    expect(d.calls).toEqual([]);
+    await press('diem-clear');
+    expect(screen.queryByTestId('diem-unreadable')).toBeNull();
+    expect(screen.getByTestId('diem-said').textContent).toBe(copy['pay.perDiem.cleared']);
+  });
+
+  it('a passkey sheet that does not come back gets its own words after a while', async () => {
+    vi.useFakeTimers();
+    await diemSheet(locale, { send: 'waits' });
+    await press('confirm-send');
+    expect(screen.queryByTestId('diem-still-asking')).toBeNull();
+    await act(async () => void (await vi.advanceTimersByTimeAsync(PASSKEY_WAIT_MS)));
+    expect(screen.getByTestId('diem-still-asking').textContent).toBe(copy['pay.perDiem.stillAsking']);
   });
 });
