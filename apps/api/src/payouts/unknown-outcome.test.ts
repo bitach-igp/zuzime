@@ -521,7 +521,7 @@ describe('T-1907: a hold that stopped part way is taken up again', () => {
 
 describe('T-2007: a payout is held before its payer is told, and the payer is told once', () => {
   const notify = () => host.simulators.notify as NotifySimulator;
-  const holdNow = (t: unknown) => (app.services.payouts as unknown as { hold(t: unknown, now: Date): Promise<unknown> }).hold(t, now);
+  const holdNow = (t: unknown) => (app.services.payouts as unknown as { hold(t: unknown, reason: string, now: Date): Promise<unknown> }).hold(t, 'no_answer', now);
   const due = async (id: string) => (await app.services.payouts.toBeTold(1000)).some((t) => t.id === id);
   /** The payout sweep, for one payout: resumes it when it is listed, then finishes its hold when that is listed. Six minutes on, past the wait of a retry. */
   async function sweep(key: string): Promise<void> {
@@ -625,8 +625,10 @@ describe('T-2007: a payout is held before its payer is told, and the payer is to
     };
     const [cases, claims] = [barrier(2), barrier(3)];
     const query = db.query.bind(db);
+    const payouts = app.services.payouts as unknown as { openHeldCase(...a: unknown[]): Promise<boolean> };
+    const openHeldCase = payouts.openHeldCase.bind(payouts);
+    vi.spyOn(payouts, 'openHeldCase').mockImplementation(async (...args) => (await cases.arrive(), openHeldCase(...args)));
     vi.spyOn(db, 'query').mockImplementation((async (sql: string, params?: readonly unknown[]) => {
-      if (sql.includes('insert into ops.case')) await cases.arrive();
       if (marker('payout_checking_notice')(sql, params ?? [])) await claims.arrive();
       return query(sql, params);
     }) as typeof db.query);

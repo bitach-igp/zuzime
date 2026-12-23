@@ -2,7 +2,7 @@
 // share sheet (the share message carries the amount and the link, never the note); the same screen lists the links made so far and
 // cancels an open one. The calls are bound over the SDK in `api.ts` (T-1136). Until the first read answers the screen shows a skeleton, and while the API answers FEATURE_OFF
 // one notice and no control, and `useRequestLinksOn` lets the entries to this screen stay hidden.
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Share } from 'react-native';
 import { surfaceOn, useApi } from '../../src/api.ts';
 import { Banner, Button, Card, ListRow, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
@@ -10,6 +10,7 @@ import { legalBuild } from '../../src/consent.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
+import { PerDiemNotice, usePayModel } from './index.tsx';
 import { formatMoney } from './pay.model.ts';
 import { createRequestLinkModel, type RequestLinkModel } from './request-link.model.ts';
 
@@ -23,6 +24,11 @@ export function useRequestLinksOn(): boolean | undefined {
     return () => void (live = false);
   }, [api]);
   return on;
+}
+
+/** T-1933: a kept per-diem outcome and the lock are on every pay screen; they live in the pay model. */
+function PayNotice() {
+  return <PerDiemNotice model={usePayModel()} />;
 }
 
 export default function RequestLinkScreen() {
@@ -41,10 +47,10 @@ export default function RequestLinkScreen() {
       </Screen>
     );
   }
-  return <RequestLinkView model={model} />;
+  return <RequestLinkView model={model} notice={<PayNotice />} />;
 }
 
-export function RequestLinkView({ model }: { model: RequestLinkModel }) {
+export function RequestLinkView({ model, notice }: { model: RequestLinkModel; notice?: ReactNode }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => void model.load(), [model]);
@@ -52,6 +58,7 @@ export function RequestLinkView({ model }: { model: RequestLinkModel }) {
   if (!s.loaded) {
     return (
       <Screen title={t('pay.link.title', locale)} testID="screen-pay-request-link">
+        {notice}
         <Skeleton />
       </Screen>
     );
@@ -60,6 +67,7 @@ export function RequestLinkView({ model }: { model: RequestLinkModel }) {
   if (s.off) {
     return (
       <Screen title={t('pay.link.title', locale)} testID="screen-pay-request-link">
+        {notice}
         <Banner tone="info" body={t('pay.link.unavailable', locale)} testID="request-link-unavailable" />
       </Screen>
     );
@@ -67,6 +75,7 @@ export function RequestLinkView({ model }: { model: RequestLinkModel }) {
   const open = s.links.filter((l) => l.status === 'open');
   return (
     <Screen writing={s.busy} title={t('pay.link.title', locale)} testID="screen-pay-request-link" footer={<Button label={t('pay.link.create', locale)} onPress={() => void model.create()} loading={s.busy} disabled={!s.amountText.trim()} testID="request-link-create" />}>
+      {notice}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="request-link-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="request-link-notice" /> : null}
       <Txt>{t('pay.link.intro', locale)}</Txt>

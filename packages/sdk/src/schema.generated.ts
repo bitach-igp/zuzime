@@ -1688,6 +1688,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/webhook-deliveries": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Outbound webhook messages of every institution, with the attempts per endpoint
+         * @description REQ-NOT-002 (T-1828), behind webhooks.outbound. Staff token with the admin role. Newest first, 25 a page, optionally of one institution, one event type or both; an institution that does not exist lists nothing. Payloads and signing secrets are not shown. A message lists the endpoints it was tried on, so one with no attempt yet lists none. When the attempts cannot be read the call answers PROVIDER_UNAVAILABLE.
+         */
+        readonly get: operations["listAdminWebhookDeliveries"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/webhook-deliveries/{id}/replay": {
         readonly parameters: {
             readonly query?: never;
@@ -5625,6 +5645,24 @@ export interface components {
             readonly setBy?: string;
             readonly tier: components["schemas"]["RiskTierName"];
         };
+        readonly AdminWebhookDelivery: {
+            readonly endpoints: readonly {
+                /** @description True while the endpoint is a live one of the message's institution. Only such an endpoint takes a replay. */
+                readonly active: boolean;
+                readonly attempts: readonly components["schemas"]["WebhookAttempt"][];
+                readonly endpointId: string;
+                /** @description The endpoint's address, origin and path only: a query string or fragment is left out. Data, shown as plain text. Absent when the endpoint is not on record for this institution. */
+                readonly url?: string;
+            }[];
+            readonly eventType: string;
+            /** Format: uuid */
+            readonly institutionId: string;
+            /** @description The institution's name: data, shown as plain text, never as markup */
+            readonly institutionName: string;
+            readonly messageId: string;
+            /** Format: date-time */
+            readonly sentAt: string;
+        };
         readonly AgentConsent: {
             /** @description From the client's own metadata document; shown as text, never followed without the member's tap. */
             readonly client: {
@@ -8281,6 +8319,28 @@ export interface components {
          *     - `status`: a value of `InstitutionPayout.state`: `awaiting_second_approval` (sent when the payout is created), `cooling_off`, `processing`, `settled`, `rejected`, `reversed` or `failed`.
          *
          *     The status is the one at the time of the change, which may be earlier than the current state; read the payout for that. Deliveries can be retried out of order. A payout that moves to `processing` after a cooling-off without a new transition sends no `processing` event, and one that returns to `awaiting_second_approval` after it sends no second event; the read shows both.
+         *
+         *     `member.onboarded` is sent when a roster member becomes active: they accepted their invite and their identity is approved (REQ-INS-002). Its payload:
+         *     - `institutionId` (uuid): the institution whose roster it is.
+         *     - `memberId` and `aggregateId` (uuid): the roster member's id at that institution.
+         *     - `status`: `active`.
+         *
+         *     It is sent once per roster member; a person on the rosters of two institutions gives each institution its own event.
+         *
+         *     `roster.import.completed` is sent when a roster import commits (REQ-INS-001). Its payload:
+         *     - `institutionId` (uuid): the institution whose roster it is.
+         *     - `importId` and `aggregateId` (uuid): the import's id.
+         *     - `status`: `committed`.
+         *     - `count`: the number of members the import added, as a string (for example `"120"`).
+         *
+         *     It is sent once per import. An import that only validates the file, and a rejected one, send no event.
+         *
+         *     `collection.paid` is sent when a fee item becomes paid, from the member's purse or from a US payment (REQ-INS-006). Its payload:
+         *     - `institutionId` (uuid): the institution the fee is owed to.
+         *     - `feeItemId` and `aggregateId` (uuid): the fee item's id.
+         *     - `status`: `paid`.
+         *
+         *     It is sent once per fee item. A further payment of the fee, a refund or a returned payment sends no event.
          * @enum {string}
          */
         readonly WebhookEventType: "member.onboarded" | "membership.status_changed" | "allowance.run.completed" | "collection.paid" | "payout.status_changed" | "roster.import.completed";
@@ -11221,6 +11281,34 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminWebhookDeliveries: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly eventType?: components["schemas"]["WebhookEventType"];
+                readonly institutionId?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of messages */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["AdminWebhookDelivery"][];
+                        readonly nextCursor?: string;
+                    };
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };

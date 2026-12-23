@@ -4,6 +4,7 @@
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { ok, requireIdempotencyKey, route, type Handler } from '../http.ts';
+import { enqueue } from '../transfers/outbox.ts';
 import { institutionStaff, type StaffOf } from './staff-role.ts';
 
 export interface Mapping {
@@ -57,7 +58,9 @@ export class RosterService {
         for (const r of parsed) {
           await tx.query(`insert into org.roster_row (import_id, row_number, member_name, member_phone, funder_email, funder_phone, programme, errors) values ($1, $2, $3, $4, $5, $6, $7, $8)`, [importId, r.row, r.memberName, r.memberPhone ?? null, r.funderEmail ?? null, r.funderPhone ?? null, r.programme ?? null, JSON.stringify(errors.filter((e) => e.row === r.row).map(({ column, message }) => ({ column, message })))]);
         }
-        if (status === 'committed') await this.commitRows(tx, importId, input.institutionId, parsed, now);
+        if (status !== 'committed') return;
+        await this.commitRows(tx, importId, input.institutionId, parsed, now);
+        await enqueue(tx, 'roster_import', importId, 'roster.import.completed', { institutionId: input.institutionId, importId, status, count: String(rows.length) });
       });
     } catch (e) {
       if (isPgError(e, PG.UNIQUE_VIOLATION)) return (await this.byKey(input.idempotencyKey))!;
