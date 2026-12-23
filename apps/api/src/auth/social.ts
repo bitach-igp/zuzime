@@ -34,6 +34,8 @@ export async function inTime<T>(call: () => Promise<T>, waitMs: number = PROVIDE
   }
 }
 
+/** The ops case of a sign-in link Apple did not confirm as ended. */
+export const APPLE_REVOKE_CASE = 'apple_revoke_failed';
 export const appleRevokeKey = (partyId: string): string => `closure:${partyId}:apple-revoke`;
 export const appleRevokeCaseKey = (partyId: string): string => `apple-revoke:${partyId}`;
 
@@ -86,7 +88,7 @@ export class SocialTokenRevoker {
     }
     // The case first: if recording it fails the links stay and a retry tries again; once it is there they go.
     if (failure !== undefined) {
-      await openCase(this.d.db, { kind: 'apple_revoke_failed', dedupeKey: appleRevokeCaseKey(partyId), severity: 'high', payload: { partyId, provider: 'apple', failure }, now });
+      await openCase(this.d.db, { kind: APPLE_REVOKE_CASE, dedupeKey: appleRevokeCaseKey(partyId), severity: 'high', payload: { partyId, provider: 'apple', failure }, now });
     }
     await this.revokeFlows((tx) => tx.dropSocialFlows(partyId), now);
     for (const provider of SOCIAL_PROVIDERS) await this.d.links.unlink(partyId, provider);
@@ -94,7 +96,7 @@ export class SocialTokenRevoker {
 
   /** The case of a link's revoke, on `db` (the transaction that ends the link, so it exists exactly when the link is gone). */
   async openEndedCase(db: SqlClient, partyId: string, sealed: Uint8Array, now: Date, failure = 'REVOKE_PENDING'): Promise<void> {
-    await openCase(db, { kind: 'apple_revoke_failed', dedupeKey: linkRevokeCaseKey(sealed), severity: 'high', payload: { partyId, provider: 'apple', failure }, now });
+    await openCase(db, { kind: APPLE_REVOKE_CASE, dedupeKey: linkRevokeCaseKey(sealed), severity: 'high', payload: { partyId, provider: 'apple', failure }, now });
   }
 
   /** The revoke of a link already ended. Call it after the commit, holding no lock. It does not throw: the case stays open instead. */

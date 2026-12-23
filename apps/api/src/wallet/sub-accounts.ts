@@ -135,7 +135,7 @@ export class SubAccountService {
     return { subAccountRef: ensured.subAccountRef, accountRef: ensured.accountRef, created: true, status: ensured.status, ownerStatus: ensured.ownerStatus };
   }
 
-  /** One case for the whole outage: open it, count another refusal on it while it is open, or reopen it once ops has resolved it. */
+  /** One case for the whole outage: open it, count another refusal on it while it is open, or reopen it once it was decided. An open case carries no decision. */
   private async recordQuotaRefusal(now: Date): Promise<void> {
     const live = `ops.case.status in ('open', 'investigating')`;
     await this.d.db.query(
@@ -146,7 +146,8 @@ export class SubAccountService {
          status = case when ${live} then ops.case.status else 'open' end,
          resolved_at = case when ${live} then ops.case.resolved_at else null end,
          resolved_by = case when ${live} then ops.case.resolved_by else null end,
-         resolution = case when ${live} then ops.case.resolution else null end`,
+         resolution = case when ${live} then ops.case.resolution else null end,
+         decided_by = null, decided_at = null, decision_note = null`,
       [uuidv7(now), QUOTA_FULL_CASE, QUOTA_CASE_KEY, now],
     );
   }

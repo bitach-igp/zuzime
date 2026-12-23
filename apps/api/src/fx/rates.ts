@@ -14,6 +14,8 @@ import { iso } from '../dates.ts';
 
 export type RatePair = 'USD/ILS';
 export const PAIRS: readonly RatePair[] = ['USD/ILS'];
+/** The ops case of a refused rate offer (T-0546). */
+export const RATE_DEVIATION_CASE = 'fx_rate_deviation';
 export type RateSource = 'port' | 'manual';
 export type RateStatus = 'proposed' | 'active' | 'superseded' | 'rejected';
 /** A port-sourced rate is good for this long; the worker republishes well inside it (REQ-FX-004). */
@@ -193,10 +195,10 @@ export class RateService {
     if (out.kind === 'manual') return undefined;
     if (out.kind === 'refused') {
       const movedBps = ((midScaled > out.old ? midScaled - out.old : out.old - midScaled) * 10_000n) / out.old;
-      // Outside the transaction (it ended): the case must survive the throw. One case per active rate (a feed that keeps offering wrong values keeps one open case, carrying the latest offer).
+      // Outside the transaction (it ended): the case must survive the throw. One case per active rate (a feed that keeps offering wrong values keeps one open case, carrying the latest offer). A reopened case carries no decision: only an undecided case is open.
       await this.db.query(
-        `insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'fx_rate_deviation', $2, 'high', 'open', $3, $4) on conflict (dedupe_key) do update set payload = excluded.payload, status = case when ops.case.status in ('resolved', 'dismissed') then 'open' else ops.case.status end`,
-        [uuidv7(now), `fx_rate_deviation:${pair}:v${out.version}`, JSON.stringify({ pair, activeVersion: out.version, activeMid: formatRate(out.old), offeredMid: formatRate(midScaled), movedBps: movedBps.toString(), boundBps: MAX_RATE_MOVE_BPS.toString(), summary: `The feed offered ${pair} ${formatRate(midScaled)}, ${movedBps.toString()} bp from the active ${formatRate(out.old)}; refused` }), now],
+        `insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, $2, $3, 'high', 'open', $4, $5) on conflict (dedupe_key) do update set payload = excluded.payload, status = case when ops.case.status in ('resolved', 'dismissed') then 'open' else ops.case.status end, decided_by = null, decided_at = null, decision_note = null`,
+        [uuidv7(now), RATE_DEVIATION_CASE, `${RATE_DEVIATION_CASE}:${pair}:v${out.version}`, JSON.stringify({ pair, activeVersion: out.version, activeMid: formatRate(out.old), offeredMid: formatRate(midScaled), movedBps: movedBps.toString(), boundBps: MAX_RATE_MOVE_BPS.toString(), summary: `The feed offered ${pair} ${formatRate(midScaled)}, ${movedBps.toString()} bp from the active ${formatRate(out.old)}; refused` }), now],
       );
       throw new DomainError('VALIDATION_FAILED', `The feed rate for ${pair} moved ${movedBps.toString()} bp, more than the ${MAX_RATE_MOVE_BPS.toString()} bp allowed; the active rate is kept`, { pair });
     }
