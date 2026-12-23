@@ -461,3 +461,60 @@ describe('who is asking (T-1751, REQ-PAY-008)', () => {
     expect([await nameOf(one.id), await nameOf(two.id)]).toEqual([undefined, 'Tal']);
   });
 });
+
+describe('a key and the request it names (T-1993, REQ-PAY-004, REQ-PAY-005)', () => {
+  let n = 200;
+  const next = () => register(`+972504000${++n}`);
+  const count = async (like: string) => (await db.query<{ n: number }>('select count(*)::int as n from ops.payment_request where idempotency_key like $1', [like])).rows[0]!.n;
+
+  it('the key of a claimed link\'s request is refused on POST /requests and POST /splits, before and after the claim', async () => {
+    const [a, b, c] = [await next(), await next(), await next()];
+    const link = await app.services.requestLinks.create(a.partyId, { amount: ils('5000') }, now);
+    const key = `request-link:${link.id}:claim`;
+    const refused = async (m: Member) => {
+      const requests = await count(`${key}%`);
+      const texts = notifySim().sent.length;
+      for (const [url, body] of [
+        ['/v1/requests', { payerPartyId: c.partyId, amount: ils('700') }],
+        ['/v1/splits', { total: ils('20000'), participants: [c.partyId] }],
+      ] as const) {
+        const r = await call(m, 'POST', url, body, { 'idempotency-key': key });
+        expect(r.body, url).toMatchObject({ status: 422, code: 'VALIDATION_FAILED' });
+      }
+      expect(await count(`${key}%`)).toBe(requests);
+      expect(notifySim().sent.length).toBe(texts);
+    };
+    await refused(a);
+    const claimed = await app.services.requestLinks.claim(b.partyId, { token: link.token }, now);
+    expect(claimed).toMatchObject({ requesterPartyId: a.partyId, payerPartyId: b.partyId, amount: ils('5000') });
+    expect(await count(key)).toBe(1);
+    await refused(a);
+    await refused(c);
+  });
+
+  it.each(['request-link:mine', 'my-request-link:1:claim', 'request-link:1:claimed'])('a key that only looks like it is an ordinary key: %s', async (key) => {
+    const [a, b] = [await next(), await next()];
+    expect((await call(a, 'POST', '/v1/requests', { payerPartyId: b.partyId, amount: ils('100') }, { 'idempotency-key': key })).status).toBe(201);
+  });
+
+  it('a split takes no request the member made on its own under one of its keys: it is a conflict, and nothing is stored', async () => {
+    const [a, b, c] = [await next(), await next(), await next()];
+    const key = `own-request-${a.partyId}`;
+    const mine = await app.services.requests.create(a.partyId, { payerPartyId: b.partyId, amount: ils('100') }, `${key}:1`, now);
+    const texts = notifySim().sent.length;
+    expect((await call(a, 'POST', '/v1/splits', { total: ils('30000'), participants: [b.partyId, c.partyId] }, { 'idempotency-key': key })).body).toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await inbox(a)).map((x) => x.id)).toEqual([mine.id]);
+    expect(notifySim().sent.length).toBe(texts);
+  });
+
+  it('a key that is the start of another split\'s key names a split of its own', async () => {
+    const [a, b, c] = [await next(), await next(), await next()];
+    const split = async (key: string, total: string, who: string[]) => (await call(a, 'POST', '/v1/splits', { total: ils(total), participants: who }, { 'idempotency-key': key })).body as { id: string; requests: { payerPartyId: string }[] };
+    const longer = await split('dinner-1:late', '30000', [b.partyId, c.partyId]);
+    const shorter = await split('dinner-1', '20000', [c.partyId]);
+    expect(shorter.id).not.toBe(longer.id);
+    expect(shorter.requests).toHaveLength(1);
+    expect((await split('dinner-1', '20000', [c.partyId])).id).toBe(shorter.id);
+    expect((await split('dinner-1:late', '30000', [b.partyId, c.partyId])).id).toBe(longer.id);
+  });
+});

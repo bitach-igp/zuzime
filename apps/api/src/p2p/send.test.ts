@@ -5,7 +5,7 @@
 // first ₪600 to a new counterparty holds two hours with cancel (T-0506). TST-PAY-006: a send to a member who
 // receives in the other currency converts at the club rate with their plan markup, once, at the start (T-0515).
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { money, uuidv7, type Money } from '@zuz/domain';
+import { DomainError, money, uuidv7, type Money } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -18,7 +18,7 @@ import type { Transfer } from '../transfers/service.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { HOLD_MS, holdKey, releaseKey } from './holds.ts';
 import { claimRequest, payKey, REQUEST_TTL_MS } from './requests.ts';
-import { RECEIVED_TEMPLATE, runSend, settleKey } from './send.ts';
+import { RECEIVED_TEMPLATE, runSend, settleKey, type P2pSendService, type SendActivities, type SendRun } from './send.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -794,5 +794,375 @@ describe('T-1848: the money received text carries the amount as text (REQ-NOT-00
     expect(r).toMatchObject({ notified: false, transfer: { state: 'settled' } });
     expect(await available(b.partyId)).toBe(5_000n);
     expect(notifySim().sent.filter((n) => n.to === b.phone)).toEqual([]);
+  });
+});
+
+describe('one answer per key (T-1993, REQ-PAY-005)', () => {
+  type Answer = Awaited<ReturnType<P2pSendService['send']>>;
+  type Step = 'eligible' | 'begin' | 'submit' | 'shouldHold' | 'post' | 'hold' | 'settle';
+  const RUN_STEPS: readonly Step[] = ['begin', 'submit', 'shouldHold', 'post', 'hold', 'settle'];
+  let seq = 0;
+  const next = () => register(`+97250199${String(1000 + seq++)}`);
+  const freshKey = () => `one-answer-${++seq}`;
+  const input = (from: Member, to: Member, minor: bigint, currency: 'ILS' | 'USD' = 'ILS') => ({ fromPartyId: from.partyId, toPartyId: to.partyId, amount: money(minor, currency) });
+  const p2p = () => app.services.p2p;
+  const byKey = async (key: string) => (await app.services.transfers.byKey(key))!;
+  const statesOf = async (key: string) => (await app.services.transfers.history((await byKey(key)).id)).map((e) => e.to);
+  const journalsOf = async (key: string) => (await db.query<{ k: string }>(`select idempotency_key as k from ledger.journal where idempotency_key like $1 order by 1`, [`${key}:%`])).rows.map((r) => r.k);
+  const purseOf = async (m: Member) => {
+    const p = (await app.services.accounts.purses(m.partyId)).find((x) => x.currency === 'ILS')!;
+    return { available: p.available.minor, holds: p.holds.minor };
+  };
+  const credit = async (m: Member, minor: bigint) => {
+    const wallet = await app.services.accounts.memberAccount(m.partyId, 'wallet', 'ILS');
+    const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
+    await app.services.ledger.post({ idempotencyKey: `credit-${++seq}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: minor }, { accountId: wallet, currency: 'ILS', amountMinor: -minor }] });
+  };
+  /** The calls made to the port, not what the simulator keeps: it answers a repeated key by itself. */
+  function port() {
+    const spy = vi.spyOn(notifySim(), 'send');
+    return { told: async (key: string) => { const id = (await byKey(key)).id; return spy.mock.calls.filter(([n]) => n.data['transferId'] === id).length; }, restore: () => spy.mockRestore() };
+  }
+
+  interface Stepped<T> {
+    result: Promise<T>;
+    /** Does the run's next step; false once the run has answered. */
+    next(): Promise<boolean>;
+    /** Goes on until the run is about to do `step`, or has answered. */
+    until(step: Step): Promise<void>;
+  }
+  /** A run whose every step waits to be let through, so another run can go ahead between any two of them. */
+  function stepped<T>(start: (svc: P2pSendService) => Promise<T>, steps: readonly Step[] = RUN_STEPS): Stepped<T> {
+    type Asked = { step: Step; go: () => Promise<void> } | undefined;
+    const asks: Asked[] = [];
+    let wake = () => {};
+    const ask = (a: Asked) => { asks.push(a); wake(); };
+    const peek = async (): Promise<Asked> => {
+      while (asks.length === 0) await new Promise<void>((r) => (wake = r));
+      return asks[0];
+    };
+    const real = p2p();
+    const svc = Object.create(real) as P2pSendService;
+    for (const step of steps) {
+      const fn = (real[step] as (...a: unknown[]) => Promise<unknown>).bind(real);
+      Object.defineProperty(svc, step, { value: (...args: unknown[]) => new Promise((res, rej) => ask({ step, go: () => fn(...args).then(res, rej) })) });
+    }
+    const result = start(svc);
+    result.then(() => ask(undefined), () => ask(undefined));
+    const next = async () => {
+      const a = await peek();
+      if (!a) return false;
+      asks.shift();
+      await a.go();
+      return true;
+    };
+    return { result, next, until: async (step) => { while ((await peek()) && (await peek())!.step !== step) await next(); } };
+  }
+  const finish = async <T>(r: Stepped<T>): Promise<T> => {
+    while (await r.next());
+    return r.result;
+  };
+  /** Every order of `a` steps of the first run and `b` of the second in which the first begins. */
+  function orders(a: number, b: number): string[] {
+    const rest = (x: number, y: number): string[] => (x === 0 ? ['2'.repeat(y)] : y === 0 ? ['1'.repeat(x)] : [...rest(x - 1, y).map((o) => `1${o}`), ...rest(x, y - 1).map((o) => `2${o}`)]);
+    return rest(a - 1, b).map((o) => `1${o}`);
+  }
+  async function interleave(order: string, start: (svc: SendActivities) => Promise<SendRun>): Promise<[SendRun, SendRun]> {
+    const runs = [stepped(start), stepped(start)] as const;
+    for (const who of order) await runs[who === '1' ? 0 : 1].next();
+    let [one, two] = [true, true];
+    while (one || two) {
+      one = await runs[0].next();
+      two = await runs[1].next();
+    }
+    return Promise.all([runs[0].result, runs[1].result]);
+  }
+
+  it('two runs of a send that settles, in every order of their steps: one transfer, one journal, one text, one answer', async () => {
+    const [a, b] = [await next(), await next()];
+    await credit(a, 50_000n);
+    const texts = port();
+    try {
+      let left = 50_000n;
+      for (const order of orders(5, 5)) {
+        const key = freshKey();
+        const [r1, r2] = await interleave(order, (svc) => runSend(svc, input(a, b, 100n), key, NOW));
+        expect(r1.transfer, order).toEqual(r2.transfer);
+        expect(r1.transfer.state, order).toBe('settled');
+        expect(await statesOf(key), order).toEqual(['created', 'submitted', 'settled']);
+        expect(await journalsOf(key), order).toEqual([settleKey(key)]);
+        expect([r1, r2].filter((r) => r.notified), order).toHaveLength(1);
+        expect([r1, r2].find((r) => !r.notified), order).toMatchObject({ replayed: true, held: false });
+        expect(await texts.told(key), order).toBe(1);
+        expect(await available(a.partyId), order).toBe((left -= 100n));
+      }
+    } finally {
+      texts.restore();
+    }
+  }, 90_000);
+
+  it('two runs of a send that waits, in every order of their steps: one transfer, one hold, no text, one answer', async () => {
+    const [a, b] = [await next(), await next()];
+    await credit(a, 60_000n);
+    const texts = port();
+    try {
+      for (const order of orders(4, 4)) {
+        const key = freshKey();
+        const [r1, r2] = await interleave(order, (svc) => runSend(svc, input(a, b, 60_000n), key, NOW));
+        expect(r1.transfer, order).toEqual(r2.transfer);
+        expect(r1.transfer, order).toMatchObject({ state: 'pending_hold', holdReleasesAt: new Date(NOW.getTime() + HOLD_MS).toISOString() });
+        expect(await statesOf(key), order).toEqual(['created', 'submitted', 'pending_hold']);
+        expect(await journalsOf(key), order).toEqual([holdKey(key)]);
+        expect([r1, r2].filter((r) => r.held), order).toHaveLength(1);
+        expect([r1, r2].find((r) => !r.held), order).toMatchObject({ replayed: true, notified: false });
+        expect(await texts.told(key), order).toBe(0);
+        expect(await purseOf(a), order).toEqual({ available: 0n, holds: 60_000n });
+        await p2p().cancel(a.partyId, r1.transfer.id, NOW);
+      }
+    } finally {
+      texts.restore();
+    }
+  }, 90_000);
+
+  it.each([
+    ['hold', 'settle'],
+    ['settle', 'hold'],
+  ] as const)('a run that chose to %s goes on from the %s journal the other run posted', async (mine, theirs) => {
+    const [a, b] = [await next(), await next()];
+    await credit(a, 200_000n);
+    const key = freshKey();
+    const body = input(a, b, 60_000n);
+    await p2p().submit(await p2p().begin(body, key, NOW), NOW);
+    const chose = (svc: P2pSendService, wait: boolean) => Object.defineProperty(svc, 'shouldHold', { value: vi.fn(p2p().shouldHold.bind(p2p())).mockResolvedValueOnce(wait) });
+    const first = stepped((svc) => runSend(chose(svc, mine === 'hold'), body, key, NOW), ['begin', 'submit', 'post', 'hold', 'settle']);
+    await first.until(mine === 'hold' ? 'hold' : 'post');
+    // Both began at `submitted`; the other run has posted its journal and has not moved the transfer yet.
+    const second = stepped((svc) => runSend(chose(svc, theirs === 'hold'), body, key, NOW), ['begin', 'submit', 'post', 'hold', 'settle']);
+    if (theirs === 'settle') await second.until('settle');
+    else {
+      const apply = vi.spyOn(app.services.transfers, 'apply').mockRejectedValueOnce(new Error('process died'));
+      await expect(finish(second)).rejects.toThrow('process died');
+      apply.mockRestore();
+    }
+    expect((await byKey(key)).state).toBe('submitted');
+    const r1 = await finish(first);
+    if (theirs === 'settle') expect((await finish(second)).transfer).toEqual(r1.transfer);
+    expect(r1.transfer.state).toBe(theirs === 'hold' ? 'pending_hold' : 'settled');
+    expect(await journalsOf(key)).toEqual([theirs === 'hold' ? holdKey(key) : settleKey(key)]);
+  });
+
+  describe('a run refused under the lock never ends the other run\'s transfer', () => {
+    /** Runs `between` after the first run was refused for funds and before it would end the transfer. */
+    async function refusedThen(body: ReturnType<typeof input>, key: string, between: () => Promise<unknown>): Promise<SendRun> {
+      const { transfers } = app.services;
+      const apply = transfers.apply.bind(transfers);
+      let refused = 0;
+      const spy = vi.spyOn(transfers, 'apply').mockImplementation(async (id, event, ...rest) => {
+        if (event === 'fail' && refused++ === 0) await between();
+        return apply(id, event, ...rest);
+      });
+      try {
+        return await runSend(p2p(), body, key, NOW);
+      } finally {
+        spy.mockRestore();
+        expect(refused).toBe(1);
+      }
+    }
+
+    it.each(['posted', 'settled'] as const)('at the post: the other run has %s', async (stage) => {
+      const [a, b] = [await next(), await next()];
+      await credit(a, 1_000n);
+      const [key, body] = [freshKey(), input(a, b, 5_000n)];
+      const other = stepped((svc) => runSend(svc, body, key, NOW));
+      const r = await refusedThen(body, key, async () => {
+        await credit(a, 5_000n);
+        await (stage === 'posted' ? other.until('settle') : finish(other));
+      });
+      expect(r.transfer.state).toBe('settled');
+      expect((await finish(other)).transfer).toEqual(r.transfer);
+      expect(await statesOf(key)).toEqual(['created', 'submitted', 'settled']);
+      expect(await journalsOf(key)).toEqual([settleKey(key)]);
+      expect(await available(a.partyId)).toBe(1_000n);
+      expect(await available(b.partyId)).toBe(5_000n);
+    });
+
+    it.each(['posted the hold', 'held'] as const)('at the hold: the other run has %s, and the hold stays in place', async (stage) => {
+      const [a, b] = [await next(), await next()];
+      await credit(a, 1_000n);
+      const [key, body] = [freshKey(), input(a, b, 60_000n)];
+      const r = await refusedThen(body, key, async () => {
+        await credit(a, 60_000n);
+        if (stage === 'held') return runSend(p2p(), body, key, NOW);
+        // The journal alone, as a run that has not moved the transfer yet leaves it.
+        const wallet = await app.services.accounts.memberAccount(a.partyId, 'wallet', 'ILS');
+        const pending = await app.services.accounts.memberAccount(a.partyId, 'pending', 'ILS');
+        return app.services.ledger.postNoOverdraft({ idempotencyKey: holdKey(key), kind: 'p2p_hold', transferId: (await byKey(key)).id, effectiveAt: NOW, postings: [{ accountId: wallet, currency: 'ILS', amountMinor: 60_000n }, { accountId: pending, currency: 'ILS', amountMinor: -60_000n }] });
+      });
+      expect(r.transfer.state).toBe('pending_hold');
+      expect(await statesOf(key)).toEqual(['created', 'submitted', 'pending_hold']);
+      expect(await journalsOf(key)).toEqual([holdKey(key)]);
+      expect(await purseOf(a)).toEqual({ available: 1_000n, holds: 60_000n });
+    });
+  });
+
+  describe('a transfer that ended answers as its replay', () => {
+    const settleIt = (body: ReturnType<typeof input>, key: string) => runSend(p2p(), body, key, NOW);
+    it.each([
+      ['failed', 'submit', 1_000n, (_b: unknown, _k: string, id: string) => app.services.transfers.apply(id, 'fail', NOW, { failureCode: 'RESTART_REQUIRED' })],
+      ['cancelled', 'submit', 60_000n, async (b: ReturnType<typeof input>, k: string, id: string) => (await settleIt(b, k), p2p().cancel(b.fromPartyId, id, NOW))],
+      ['cancelled', 'hold', 60_000n, async (b: ReturnType<typeof input>, k: string, id: string) => (await settleIt(b, k), p2p().cancel(b.fromPartyId, id, NOW))],
+      ['failed', 'post', 1_000n, (_b: unknown, _k: string, id: string) => app.services.transfers.apply(id, 'fail', NOW, { failureCode: 'LIMIT_EXCEEDED' })],
+      ['reversed', 'settle', 1_000n, async (b: ReturnType<typeof input>, k: string, id: string) => (await settleIt(b, k), app.services.transfers.apply(id, 'reverse', NOW))],
+    ] as const)('%s, met at %s', async (state, step, minor, end) => {
+      const [a, b] = [await next(), await next()];
+      await credit(a, 100_000n);
+      const [key, body] = [freshKey(), input(a, b, minor)];
+      const sent = { toPartyId: b.partyId, amount: ils(minor.toString()) };
+      const late = stepped((svc) => svc.send(a.partyId, sent, key, NOW));
+      await late.until(step);
+      await end(body, key, (await byKey(key)).id);
+      const journals = await journalsOf(key);
+      const answer = await finish(late);
+      expect(answer.state).toBe(state);
+      expect(answer).toEqual(await p2p().send(a.partyId, sent, key, NOW));
+      expect((await byKey(key)).state).toBe(state);
+      expect(await journalsOf(key)).toEqual(journals);
+    });
+
+    it('two runs refused for the same reason both answer that reason', async () => {
+      const [a, b] = [await next(), await next()];
+      await credit(a, 1_000n);
+      const [key, body] = [freshKey(), input(a, b, 5_000n)];
+      const late = stepped((svc) => runSend(svc, body, key, NOW));
+      await late.until('post');
+      await expect(runSend(p2p(), body, key, NOW)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+      await expect(finish(late)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+      expect(await byKey(key)).toMatchObject({ state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' });
+      expect(await journalsOf(key)).toEqual([]);
+    });
+  });
+
+  describe('the checks before a send never judge it against its own money', () => {
+    const judged = (from: Member, to: Member, minor: bigint, key: string): Stepped<Answer> => stepped((svc) => svc.send(from.partyId, { toPartyId: to.partyId, amount: ils(minor.toString()) }, key, NOW), ['eligible']);
+
+    it.each([
+      ['the whole balance', 40_000n, 40_000n],
+      ['most of the month\'s limit', 50_001n, 200_000n],
+    ] as const)('a send of %s made by the other run meanwhile is the answer', async (_what, minor, funds) => {
+      const [a, b] = [await next(), await next()];
+      await credit(a, funds);
+      const key = freshKey();
+      const late = judged(a, b, minor, key);
+      await late.until('eligible');
+      const first = await p2p().send(a.partyId, { toPartyId: b.partyId, amount: ils(minor.toString()) }, key, NOW);
+      expect(await finish(late)).toEqual(first);
+      expect(await journalsOf(key)).toHaveLength(1);
+    });
+
+    it('a transfer another member made under the key changes nothing: the refusal stands', async () => {
+      const [a, b, c] = [await next(), await next(), await next()];
+      await credit(c, 5_000n);
+      const key = freshKey();
+      const late = judged(a, b, 1_000n, key);
+      await late.until('eligible');
+      await p2p().send(c.partyId, { toPartyId: b.partyId, amount: ils('1000') }, key, NOW);
+      await expect(finish(late)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    });
+
+    it('a transfer the other run made and that failed for the same reason keeps the refusal', async () => {
+      const [a, b] = [await next(), await next()];
+      const key = freshKey();
+      const late = judged(a, b, 1_000n, key);
+      await late.until('eligible');
+      await expect(runSend(p2p(), input(a, b, 1_000n), key, NOW)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+      await expect(finish(late)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    });
+
+    it('a send that cannot be priced answers the transfer the other run made and priced', async () => {
+      const [a, b] = [await next(), await next()];
+      await credit(a, 5_000n);
+      const key = freshKey();
+      let first: SendRun | undefined;
+      const spy = vi.spyOn(p2p(), 'price').mockImplementationOnce(async () => {
+        first = await runSend(p2p(), input(a, b, 1_000n), key, NOW);
+        throw new DomainError('PROVIDER_UNAVAILABLE', 'no valid rate');
+      });
+      try {
+        expect((await runSend(p2p(), input(a, b, 1_000n), key, NOW)).transfer).toEqual(first!.transfer);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  describe('a hold whose time has passed', () => {
+    const LATER = new Date(NOW.getTime() + HOLD_MS);
+    async function held() {
+      const [a, b] = [await next(), await next()];
+      await credit(a, 60_000n);
+      const [key, body] = [freshKey(), input(a, b, 60_000n)];
+      const run = await runSend(p2p(), body, key, NOW);
+      return { a, b, key, body, id: run.transfer.id };
+    }
+
+    it.each(['release_hold', 'settle'] as const)('two releases at once, the other done before this one\'s %s: paid once, told once, one answer', async (at) => {
+      const { a, b, key, body } = await held();
+      const { transfers } = app.services;
+      const apply = transfers.apply.bind(transfers);
+      const texts = port();
+      let other: SendRun | undefined;
+      const spy = vi.spyOn(transfers, 'apply').mockImplementation(async (id, event, ...rest) => {
+        if (event === at && !spy.mock.calls.slice(0, -1).some(([, e]) => e === at)) other = await runSend(p2p(), body, key, LATER);
+        return apply(id, event, ...rest);
+      });
+      try {
+        const r = await runSend(p2p(), body, key, LATER);
+        expect(r.transfer).toEqual(other!.transfer);
+        expect(r.transfer.state).toBe('settled');
+        expect(await texts.told(key)).toBe(1);
+      } finally {
+        spy.mockRestore();
+        texts.restore();
+      }
+      expect(await journalsOf(key)).toEqual([holdKey(key), releaseKey(key)]);
+      expect(await purseOf(a)).toEqual({ available: 0n, holds: 0n });
+      expect(await available(b.partyId)).toBe(60_000n);
+    });
+
+    it('a release that meets a cancel is still refused, and pays nobody', async () => {
+      const { a, b, key, body, id } = await held();
+      const release = p2p().release.bind(p2p());
+      const spy = vi.spyOn(p2p(), 'release').mockImplementationOnce(async (...args) => {
+        await p2p().cancel(a.partyId, id, NOW);
+        return release(...args);
+      });
+      await expect(runSend(p2p(), body, key, LATER)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      spy.mockRestore();
+      expect((await byKey(key)).state).toBe('cancelled');
+      expect(await available(b.partyId)).toBe(0n);
+      expect(await purseOf(a)).toEqual({ available: 60_000n, holds: 0n });
+    });
+  });
+
+  it('a run refused at every step ends with the refusal: no state is worked on without end', async () => {
+    const refusal = new DomainError('IDEMPOTENCY_CONFLICT', 'refused');
+    const no = vi.fn(async () => Promise.reject(no.mock.calls.length > 50 ? new Error('still running') : refusal));
+    const states = ['created', 'submitted', 'pending'] as const;
+    let reads = 0;
+    const t = { id: uuidv7(NOW), amount: money(1n, 'ILS') } as unknown as Transfer;
+    const fake: SendActivities = { begin: async () => ({ ...t, state: states[reads++ % 3]! }), submit: no, post: no, settle: no, hold: no, release: no, notify: async () => {}, shouldHold: async () => false };
+    await expect(runSend(fake, { fromPartyId: 'a', toPartyId: 'b', amount: t.amount }, 'bounded-key', NOW)).rejects.toBe(refusal);
+    expect(no.mock.calls.length).toBeLessThanOrEqual(5);
+  });
+
+  it('an error that is not a refusal is passed on at once', async () => {
+    const [a, b] = [await next(), await next()];
+    await credit(a, 5_000n);
+    const key = freshKey();
+    const spy = vi.spyOn(p2p(), 'post').mockRejectedValue(new Error('db down'));
+    await expect(runSend(p2p(), input(a, b, 1_000n), key, NOW)).rejects.toThrow('db down');
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+    expect((await byKey(key)).state).toBe('submitted');
   });
 });
