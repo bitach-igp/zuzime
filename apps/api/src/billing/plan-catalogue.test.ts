@@ -185,11 +185,39 @@ describe('the approval and its effect are one (T-1894)', () => {
   });
 
   it('a first approval of a request that holds no decision does not complete it, and offers nothing', async () => {
-    const skip = vi.spyOn(app.services.approvals, 'decide').mockImplementationOnce(async (id) => (await app.services.approvals.get(id))!);
+    const skip = vi.spyOn(app.services.approvals, 'decide').mockImplementationOnce(async (id, _by, _decision, _now, opts) => (await app.services.approvals.get(id, opts.tx))!);
     const v = await propose();
     skip.mockRestore();
     expect(await state(v)).toEqual({ ...open, decisions: 0 });
     expect(await approve(v)).toMatchObject({ version: { state: 'proposed' }, approval: { status: 'awaiting_second_approval' } });
     expect(await state(v)).toEqual(open);
+  });
+});
+
+describe('a proposal is written whole (T-1990)', () => {
+  async function failing(event: 'insert' | 'update', table: string, work: () => Promise<void>): Promise<void> {
+    await db.query(`create or replace function public.t1940_fail() returns trigger language plpgsql as $$ begin raise exception 't1940 injected'; end $$`);
+    await db.query(`create trigger t1940_fail before ${event} on ${table} for each row execute function public.t1940_fail()`);
+    try {
+      await work();
+    } finally {
+      await db.query(`drop trigger t1940_fail on ${table}`);
+    }
+  }
+
+  it.each([['insert', 'billing.plan'], ['insert', 'billing.plan_version'], ['insert', 'ops.approval_request'], ['update', 'billing.plan_version'], ['insert', 'ops.approval_decision']] as const)('a failing %s on %s leaves nothing of the proposal, and the same call then succeeds', async (event, table) => {
+    const by = { partyId: uuidv7(NOW), role: 'finance', subject: 'auth0|t1940' };
+    const planCode = `club-t1940-${event}-${table.replace(/[._]/g, '-')}`;
+    const propose = () => new PlanCatalogue(db, new PlanService(db), app.services.approvals, app.services.audit).propose(parseVersion(proposal({ planCode }), NOW), by, NOW);
+    const left = async () =>
+      (await db.query<{ plans: number; versions: number; requests: number; decisions: number }>(`select (select count(*)::int from billing.plan) as plans, (select count(*)::int from billing.plan_version) as versions, (select count(*)::int from ops.approval_request) as requests, (select count(*)::int from ops.approval_decision) as decisions`)).rows[0]!;
+    const before = await left();
+    await failing(event, table, async () => expect(propose()).rejects.toThrow('t1940 injected'));
+    expect(await left()).toEqual(before);
+    const { version, approval } = await propose();
+    expect(version).toMatchObject({ planCode, version: 1, state: 'proposed', offered: false });
+    expect(approval).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+    expect((await db.query('select approval_id from billing.plan_version where plan_code = $1', [planCode])).rows).toEqual([{ approval_id: approval.id }]);
+    expect(await left()).toEqual({ plans: before.plans + 1, versions: before.versions + 1, requests: before.requests + 1, decisions: before.decisions + 1 });
   });
 });

@@ -7,7 +7,7 @@ import { DomainError, money, toWire, uuidv7, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { created, ok, route, type Handler } from '../http.ts';
 import { iso } from '../dates.ts';
 
@@ -132,23 +132,28 @@ export class PriceRules {
     return r.rows.map(view);
   }
 
-  async get(id: string): Promise<PriceRuleView | undefined> {
+  async get(id: string, client: SqlClient = this.db): Promise<PriceRuleView | undefined> {
     if (!/^[0-9a-f-]{36}$/i.test(id)) return undefined;
-    const r = await this.db.query<Row>('select * from addons.price_rule where id = $1', [id]);
+    const r = await client.query<Row>('select * from addons.price_rule where id = $1', [id]);
     return r.rows[0] ? view(r.rows[0]) : undefined;
   }
 
-  /** Finance proposes; the proposer counts as the first approver, and the rule waits inactive for a second. */
+  /**
+   * Finance proposes; the proposer counts as the first approver, and the rule waits inactive for a second. The rule, its request and
+   * the proposer's approval are one transaction, whose rows are all new: it waits for no lock.
+   */
   async propose(input: RuleInput, by: Approver & { subject: string }, now: Date): Promise<{ rule: PriceRuleView; approval: ApprovalRequest }> {
     const id = uuidv7(now);
-    await this.db.query(
-      `insert into addons.price_rule (id, kind, provider, sku_pattern, margin_bps, floor_minor, currency, round_to_99, priority, active, proposed_by, reason, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, $10, $11, $12)`,
-      [id, input.kind, input.provider, input.skuPattern, input.marginBps, input.floorMinor.toString(), input.currency, input.roundTo99, input.priority, by.subject, input.reason, now],
-    );
-    const req = await this.approvals.request({ kind: 'price_rule', subject: approvalSubject(id), scope: 'platform', requestedBy: by, payload: { ruleId: id, kind: input.kind, provider: input.provider, skuPattern: input.skuPattern, marginBps: input.marginBps, reason: input.reason } }, now);
-    await this.db.query('update addons.price_rule set approval_id = $2 where id = $1', [id, req.id]);
-    const approval = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'price_rule', reason: input.reason }) : req;
-    return { rule: (await this.get(id))!, approval };
+    return this.db.transaction(async (tx) => {
+      await tx.query(
+        `insert into addons.price_rule (id, kind, provider, sku_pattern, margin_bps, floor_minor, currency, round_to_99, priority, active, proposed_by, reason, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, $10, $11, $12)`,
+        [id, input.kind, input.provider, input.skuPattern, input.marginBps, input.floorMinor.toString(), input.currency, input.roundTo99, input.priority, by.subject, input.reason, now],
+      );
+      const req = await this.approvals.request({ kind: 'price_rule', subject: approvalSubject(id), scope: 'platform', requestedBy: by, payload: { ruleId: id, kind: input.kind, provider: input.provider, skuPattern: input.skuPattern, marginBps: input.marginBps, reason: input.reason } }, now, { tx });
+      await tx.query('update addons.price_rule set approval_id = $2 where id = $1', [id, req.id]);
+      const approval = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'price_rule', reason: input.reason, tx });
+      return { rule: (await this.get(id, tx))!, approval };
+    });
   }
 
   /**
