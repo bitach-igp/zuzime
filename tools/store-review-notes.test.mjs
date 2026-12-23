@@ -149,14 +149,14 @@ test('consistent with listing.json: no invites, request links or referral claime
   }
 });
 
-test('account deletion matches listing.json: Home, Close account, no erasure claim', () => {
+test('account deletion matches listing.json: Home, Settings, Close account, no erasure claim', () => {
   const sentence = listing.accountDeletion.en;
-  assert.equal(sentence, 'You can close your account in the app (Home, Close account).');
-  for (const k of ['appleNotes', 'playAppAccess']) assert.ok(blocks[k].includes('Home, Close account'), `${k} does not give the path`);
+  assert.equal(sentence, 'You can close your account in the app (Home, Settings, Close account).');
+  for (const k of ['appleNotes', 'playAppAccess']) assert.ok(blocks[k].includes('Home, Settings, Close account'), `${k} does not give the path`);
   assert.ok(blocks.appleNotes.includes(sentence), 'the notes use listing.json accountDeletion.en');
   assert.equal(flags.get('phase1.accountErasure').defaultProd, false);
   const pasted = Object.values(blocks).join('\n');
-  assert.ok(!/eras|wipe|purge|permanent|data (?:is|are|will be) (?:deleted|removed)|delete your data|Settings, Close account/i.test(pasted), 'an erasure claim or the old path');
+  assert.ok(!/eras|wipe|purge|permanent|data (?:is|are|will be) (?:deleted|removed)|delete your data|Home, Close account/i.test(pasted), 'an erasure claim or the old path');
 });
 
 test('the product paragraph is listing.json promotionalText, so the two cannot drift', () => {

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // T-1920 TST-AUTH-013: the Sign-in methods screen in English and Hebrew: what each provider shows, a button that names its provider for a
-// screen reader, the confirmation before a removal, the hold, the closing line, and the Home row that leads here.
+// screen reader, the confirmation before a removal, the hold, the closing line, and the Settings row that leads here.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiProvider, type Api, type SignInMethodsApi, type SocialProvider } from '../../src/api.ts';
@@ -8,7 +8,8 @@ import { BrowserSignInProvider, type BrowserSignIn } from '../../src/browser-sig
 import { COPY, intlLocale, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { memorySession, SessionProvider } from '../../src/session.ts';
-import HomeScreen from '../(tabs)/home.tsx';
+import { createSharedAppearance, SharedAppearanceProvider } from './appearance.model.ts';
+import SettingsScreen from './index.tsx';
 import SignInMethodsScreen from './sign-in-methods.tsx';
 
 afterEach(cleanup);
@@ -31,14 +32,16 @@ async function mount(locale: Locale, o: { linked?: SocialProvider[]; canLink?: b
   session.signIn({ accessToken: 'a', refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z', ...(o.restrictedUntil ? { restrictedUntil: o.restrictedUntil } : {}) });
   const router = memoryRouter('/settings/sign-in-methods');
   const Shown = o.screenOf ?? SignInMethodsScreen;
-  const api = { signInMethods, wallet: { listAccounts: async () => ({ items: [] }) }, kyc: { status: off }, cards: { listCards: off }, club: { getCapabilities: off } } as unknown as Api;
+  const api = { signInMethods, preferences: { get: off }, displayName: { get: off }, recipientProfile: { get: off }, qualification: { mine: off }, referral: { mine: off }, club: { getCapabilities: off } } as unknown as Api;
   const view = render(
     <RouterProvider value={router}>
       <LocaleProvider value={locale}>
         <ApiProvider value={api}>
           <SessionProvider value={session}>
             <BrowserSignInProvider value={browser}>
-              <Shown />
+              <SharedAppearanceProvider value={createSharedAppearance()}>
+                <Shown />
+              </SharedAppearanceProvider>
             </BrowserSignInProvider>
           </SessionProvider>
         </ApiProvider>
@@ -128,16 +131,14 @@ for (const locale of ['en', 'he'] as const) {
       expect(screen.queryByTestId('signin-methods-error')).toBeNull();
     });
 
-    it('the Home row leads here while the read answers, with Close account still last', async () => {
-      const m = await mount(locale, { screenOf: HomeScreen });
+    it('the Settings row leads here while the read answers', async () => {
+      const m = await mount(locale, { screenOf: SettingsScreen });
       expect(text('home-sign-in-methods')).toContain(c['signInMethods.title']);
-      const rows = Array.from(screen.getByTestId('home-settings').querySelectorAll('[data-testid]'), (e) => e.getAttribute('data-testid'));
-      expect(rows.at(-1)).toBe('home-close');
       await press('home-sign-in-methods');
       expect(m.router.current()).toBe('/settings/sign-in-methods');
       cleanup();
-      await mount(locale, { screenOf: HomeScreen, canLink: false });
-      expect(screen.getByTestId('home-settings')).toBeTruthy();
+      await mount(locale, { screenOf: SettingsScreen, canLink: false });
+      expect(screen.getByTestId('screen-settings')).toBeTruthy();
       expect(screen.queryByTestId('home-sign-in-methods')).toBeNull();
     });
   });
