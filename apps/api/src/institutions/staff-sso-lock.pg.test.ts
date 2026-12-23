@@ -115,7 +115,7 @@ run('staff SSO link completion on real Postgres: one lock order, no deadlock (T-
     const audit = new AuditService(db);
     links = new StaffIdpLinks({ db, audit });
     // Only `staff` invites here: approvals and notify are never reached.
-    const team = new InstitutionTeam({ db, identity, approvals: undefined as never, audit, notify: undefined as never });
+    const team = new InstitutionTeam({ db, identity, approvals: undefined as never, audit, notify: undefined as never, webLinks: undefined as never });
     return new StaffSso({ db, flags: { isOn: async () => true, keys: () => [] }, identity, events: new MemoryAuthEvents(), tokens: { issue: async () => ({}) as never }, links, team, port: () => port, configured: () => true, orgs: { [INST]: {} }, consoleUrl: CONSOLE, callbackUrl: 'https://api.zuz.example/v1/sso/callback', metrics: createMetrics({ write: () => undefined }), log: (l) => log.push(l), floorMs: 0, ...over });
   };
 

@@ -157,3 +157,49 @@ describe('REQ-NOT-001: the language of a funder invite follows the address it go
     vi.restoreAllMocks();
   });
 });
+
+describe('REQ-BIL-002: a funder invite is built on the configured member app origin (T-1803)', () => {
+  const MEMBER_APP = 'https://app.example.com';
+  const PHONE = '+15555550166';
+  let key: Awaited<ReturnType<typeof generateSigningKey>>;
+  let bearer: string;
+  const prod = (webOrigins?: { memberApp?: string; console?: string }) =>
+    createApp({ db, registry: sim.registry, market: 'US', signingKey: key, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, flags: new StaticFlags(undefined, BILLING_ON), appEnv: 'prod', ...(webOrigins ? { webOrigins } : {}) });
+  const post = (a: App, path: string, body?: unknown, idem?: string, now = NOW) =>
+    dispatch(a, { method: 'POST', url: `/v1/funder-invites${path}`, headers: { authorization: `Bearer ${bearer}`, ...(idem ? { 'idempotency-key': idem } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now });
+  const invite = (a: App, idem: string, now = NOW) => post(a, '', { memberName: 'Origin Example', phone: PHONE, planCode: 'demo-club-us' }, idem, now);
+  const rows = async () => (await db.query<{ id: string }>('select * from billing.funder_invite where contact = $1 order by id', [PHONE])).rows;
+  const audits = async () => (await db.query<{ n: number }>('select count(*)::int as n from audit.entry')).rows[0]!.n;
+  const refused = (r: { status: number; body?: unknown }) => {
+    expect([r.status, (r.body as { code: string }).code]).toEqual([503, 'PROVIDER_UNAVAILABLE']);
+    expect(JSON.stringify(r.body)).not.toMatch(/MEMBER_APP_URL|CONSOLE_WEB_ORIGIN/);
+  };
+
+  beforeAll(async () => {
+    key = await generateSigningKey();
+    bearer = (await prod().services.tokens.issue({ partyId: people['tal']!.partyId, deviceId: 'phone', roles: ['member'] })).accessToken;
+  });
+
+  it('in production with no member app origin it answers 503 with no invite, no audit row and no message; once it is set the same request sends once', async () => {
+    const before = await audits();
+    for (const a of [prod(), prod({ console: 'https://console.example.com' })]) refused(await invite(a, 'origin-funder-1'));
+    expect([await rows(), await audits(), sms(PHONE)]).toEqual([[], before, []]);
+    const first = await invite(prod({ memberApp: MEMBER_APP }), 'origin-funder-1');
+    expect(first.status).toBe(201);
+    for (const a of [prod({ memberApp: MEMBER_APP }), prod()]) expect(await invite(a, 'origin-funder-1')).toMatchObject({ status: 201, body: first.body });
+    expect(sms(PHONE).map((n) => n.data['inviteUrl'])).toEqual([expect.stringMatching(/^https:\/\/app\.example\.com\/join\?token=[\w-]{32}$/)]);
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it('a refused resend leaves the earlier link working and its count as it was; a refused new invite leaves an old one unmarked; cancelling needs no origin', async () => {
+    const before = await rows();
+    const id = before[0]!.id;
+    refused(await post(prod(), `/${id}/resend`));
+    refused(await invite(prod(), 'origin-funder-2', LATER));
+    expect(await rows()).toEqual(before);
+    expect(sms(PHONE)).toHaveLength(1);
+    expect(await post(prod({ memberApp: MEMBER_APP }), `/${id}/resend`)).toMatchObject({ status: 200, body: { sentCount: 2 } });
+    expect(sms(PHONE).at(-1)!.data['inviteUrl']).toMatch(/^https:\/\/app\.example\.com\/join\?token=/);
+    expect(await post(prod(), `/${id}/cancel`)).toMatchObject({ status: 200, body: { status: 'cancelled' } });
+  });
+});

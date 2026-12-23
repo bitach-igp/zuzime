@@ -20,6 +20,7 @@ import { PG_WAIT_MS, roundNames, tagTransaction, waitForLockWait } from '../test
 import { StaticFlags } from './capabilities.ts';
 import { FundingLinkInvites, type FundingLinkInvite, type FundingLinkInviteDeps } from './funding-link-invites.ts';
 import { FundingLinks } from './funding-links.ts';
+import { webLinks } from '../web-links.ts';
 
 const url = process.env['TEST_PG_URL'];
 /** CI's `postgres` job sets both: the owner URL (seeds, `pg_stat_activity`) and `club_app`'s (the services under test). */
@@ -95,6 +96,7 @@ run('T-1412 the free invite minute slot under the sender lock, on real Postgres 
   const invites = (db: Database): FundingLinkInvites =>
     new FundingLinkInvites({
       db,
+      webLinks: webLinks({ production: false }),
       notify,
       flags,
       displayNames: names,

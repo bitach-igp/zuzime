@@ -26,8 +26,8 @@ import { approvedBy, followStaffRole, inTx, lockStaffPerson, refuseRemovedSince,
 import { approvalBody } from '../admin/handlers.ts';
 import { iso } from '../dates.ts';
 import { contactLanguage } from '../notify/language.ts';
+import type { WebLinks } from '../web-links.ts';
 
-export const STAFF_INVITE_BASE_URL = 'https://console.zuz.example/staff-invite?token=';
 const INVITE_TTL_MS = 7 * 86_400_000;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const PHONE = /^\+[1-9]\d{7,14}$/;
@@ -69,6 +69,7 @@ export interface TeamDeps {
   approvals: ApprovalService;
   audit: AuditService;
   notify: NotifyPort;
+  webLinks: Pick<WebLinks, 'requireConsole' | 'staffInvite'>;
 }
 
 const notStaff = (): DomainError => new DomainError('NOT_FOUND', 'Not active staff of this institution');
@@ -102,7 +103,7 @@ export class InstitutionTeam {
     };
   }
 
-  /** Sends an invite once per key; the address is hashed, the token travels only in the message. */
+  /** Sends an invite once per key; the address is hashed, the token travels only in the message. With no console origin nothing is written (T-1803). */
   async invite(institutionId: string, admin: string, body: unknown, key: string, now: Date): Promise<StaffInvite> {
     const b = (body ?? {}) as Record<string, unknown>;
     const role = asRole(b['role']);
@@ -116,6 +117,7 @@ export class InstitutionTeam {
       if (seen.rows[0].institution_id !== institutionId || seen.rows[0].role !== role) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key sent a different invite');
       return this.inviteView(seen.rows[0].id);
     }
+    this.d.webLinks.requireConsole();
     const token = randomBytes(24).toString('base64url');
     const id = uuidv7(now);
     const channel = email ? 'email' : 'sms';
@@ -125,7 +127,7 @@ export class InstitutionTeam {
       [id, institutionId, key, role, channel, sha256(email || phone), sha256(token), admin, now, new Date(now.getTime() + INVITE_TTL_MS)],
     );
     const name = (await this.d.db.query<{ name: string }>('select name from org.institution where id = $1', [institutionId])).rows[0]?.name ?? '';
-    await this.d.notify.send({ channel, to, template: 'institution.staff_invite', locale: contactLanguage(to), data: { institutionName: name, role, inviteUrl: `${STAFF_INVITE_BASE_URL}${token}` }, category: 'service' }, `staff-invite:${id}`);
+    await this.d.notify.send({ channel, to, template: 'institution.staff_invite', locale: contactLanguage(to), data: { institutionName: name, role, inviteUrl: this.d.webLinks.staffInvite(token) }, category: 'service' }, `staff-invite:${id}`);
     await this.d.audit.record({ actorId: admin, actorRole: 'org_admin', action: 'institution.staff.invite', subject: id, reason: `Invited as ${role}`, payload: { institutionId, role, channel } }, now);
     return this.inviteView(id);
   }

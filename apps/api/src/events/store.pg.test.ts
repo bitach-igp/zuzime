@@ -189,4 +189,126 @@ run('T-1823 PostgresWebhookStore on real Postgres as club_app', () => {
     expect(await claiming).toMatchObject([{ position: 1 }]);
     expect((await store.attempts(messageId)).map((a) => [a.attemptNumber, a.status])).toEqual([[1, 'succeeded'], [2, 'pending']]);
   }, 20_000);
+
+  const row = async (messageId: string) =>
+    (await admin.query<{ position: number; next: number | null; give_up: boolean }>('select position, (extract(epoch from next_attempt_at) * 1000)::float8 as next, give_up_at is not null as give_up from notify.webhook_delivery where message_id = $1', [messageId])).rows[0]!;
+
+  it('a hand-back that meets an uncommitted re-claim of its delivery waits for it and writes nothing (T-1992)', async () => {
+    const messageId = await send();
+    const [claim] = await store.claimDue(1, NOW, ladder);
+    const again = later(LEASE + RETRY_SCHEDULE_MS[0]!);
+    const first = held(app, /update notify\.webhook_delivery/);
+    const claiming = new PostgresWebhookStore(first.db).claimDue(1, again, ladder);
+    let giving: Promise<boolean> | undefined;
+    try {
+      await first.reached;
+      giving = store.giveBack(claim!, again);
+      await queued('transactionid');
+    } finally {
+      first.release();
+    }
+    expect(await claiming).toMatchObject([{ position: 2 }]);
+    expect(await giving).toBe(false);
+    expect(await row(messageId)).toMatchObject({ position: 2, give_up: true });
+  }, 20_000);
+
+  it('a claim passes over a delivery being handed back, then takes the same place; the claim before it writes nothing (T-1992)', async () => {
+    const messageId = await send();
+    const [claim] = await store.claimDue(1, NOW, ladder);
+    const due = later(LEASE);
+    const first = held(app, /insert into notify\.webhook_attempt/);
+    const giving = new PostgresWebhookStore(first.db).giveBack(claim!, due);
+    try {
+      await first.reached;
+      expect(await store.claimDue(1, later(LEASE + RETRY_SCHEDULE_MS[0]!), ladder)).toEqual([]);
+    } finally {
+      first.release();
+    }
+    expect(await giving).toBe(true);
+    expect(await row(messageId)).toEqual({ position: 0, next: due.getTime(), give_up: false });
+    const [next] = await store.claimDue(1, due, ladder);
+    expect(next).toMatchObject({ position: 1 });
+    expect(await store.recordDelivery(claim!, outcome(messageId))).toBeUndefined();
+    expect(await store.recordDelivery(next!, outcome(messageId))).toMatchObject({ attemptId: next!.attemptId, attemptNumber: 2 });
+    expect(await store.attempts(messageId)).toHaveLength(1);
+  }, 20_000);
+
+  it('a deletion that meets an uncommitted claim waits for it, and then the delivery has ended (T-1992)', async () => {
+    const messageId = await send();
+    const first = held(app, /skip locked/);
+    const claiming = new PostgresWebhookStore(first.db).claimDue(1, NOW, ladder);
+    let deleting: Promise<boolean> | undefined;
+    try {
+      await first.reached;
+      deleting = store.deactivateEndpoint(endpointId);
+      await queued('transactionid');
+    } finally {
+      first.release();
+    }
+    const [claim] = await claiming;
+    expect(claim).toMatchObject({ position: 1 });
+    expect(await deleting).toBe(true);
+    expect(await store.giveBack(claim!, NOW)).toBe(false);
+    expect(await row(messageId)).toMatchObject({ position: 1, next: null });
+  }, 20_000);
+
+  it('a claim made while a deletion is uncommitted does not wait for it, and the deletion ends what it took (T-1992)', async () => {
+    const messageId = await send();
+    const first = held(app, /update notify\.webhook_endpoint/);
+    const deleting = new PostgresWebhookStore(first.db).deactivateEndpoint(endpointId);
+    try {
+      await first.reached;
+      expect(await store.claimDue(1, NOW, ladder)).toMatchObject([{ position: 1 }]);
+      expect((await row(messageId)).next).not.toBeNull();
+    } finally {
+      first.release();
+    }
+    expect(await deleting).toBe(true);
+    expect(await row(messageId)).toMatchObject({ position: 1, next: null });
+  }, 20_000);
+
+  it('a deletion that meets an uncommitted hand-back or outcome of a last place ends that delivery too (T-1992)', async () => {
+    const only = { ...ladder, retryAfterMs: [] };
+    for (const write of ['giveBack', 'recordDelivery'] as const) {
+      await admin.query('update notify.webhook_endpoint set active = true');
+      const messageId = await send();
+      const [claim] = await store.claimDue(1, NOW, only);
+      expect((await row(messageId)).next).toBeNull();
+      const first = held(app, /update notify\.webhook_delivery/);
+      const writer = new PostgresWebhookStore(first.db);
+      const writing = write === 'giveBack' ? writer.giveBack(claim!, later(LEASE)) : writer.recordDelivery(claim!, { ...outcome(messageId), status: 'failed', nextRetryAt: later(LEASE).toISOString() });
+      let deleting: Promise<boolean> | undefined;
+      try {
+        await first.reached;
+        deleting = store.deactivateEndpoint(endpointId);
+        await queued('transactionid');
+      } finally {
+        first.release();
+      }
+      expect(await writing, write).toBeTruthy();
+      expect(await deleting).toBe(true);
+      expect((await row(messageId)).next, write).toBeNull();
+    }
+  }, 20_000);
+
+  it('a hand-back and an outcome that meet an uncommitted deletion wait for it and open nothing (T-1992)', async () => {
+    const sent = [await send(), await send()];
+    const claims = await store.claimDue(2, NOW, ladder);
+    const first = held(app, /update notify\.webhook_delivery/);
+    const deleting = new PostgresWebhookStore(first.db).deactivateEndpoint(endpointId);
+    let giving: Promise<boolean> | undefined;
+    let recording: Promise<unknown> | undefined;
+    try {
+      await first.reached;
+      giving = store.giveBack(claims[0]!, later(LEASE));
+      recording = store.recordDelivery(claims[1]!, { ...outcome(claims[1]!.messageId), status: 'failed', nextRetryAt: later(LEASE).toISOString() });
+      await queued('transactionid');
+    } finally {
+      first.release();
+    }
+    expect(await deleting).toBe(true);
+    expect(await giving).toBe(false);
+    expect(await recording).toMatchObject({ status: 'failed' });
+    for (const id of sent) expect((await row(id)).next).toBeNull();
+  }, 20_000);
 });
