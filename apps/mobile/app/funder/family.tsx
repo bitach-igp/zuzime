@@ -3,6 +3,7 @@
 import { useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
+import { Person } from '../../src/components/Person.tsx';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
@@ -62,13 +63,13 @@ export function FamilyView({ model, openBilling }: { model: FamilyModel; openBil
         return (
           <Card key={m.partyId} testID={`family-member-${m.partyId}`}>
             {/* The member's own display name, shown as written. */}
-            <Txt variant="headline">{m.name}</Txt>
+            <Person name={m.name} title={m.name} testID={`family-person-${m.partyId}`} />
             <Txt variant="title1" tabular testID={`family-balance-${m.partyId}`}>
               {fmt(m.balances[s.shown], locale)}
             </Txt>
             {status ? <Txt tone="secondary">{t(status, locale)}</Txt> : null}
             <Txt tone="secondary">{m.lastSpend ? t('family.lastSpend', locale, { amount: fmt(m.lastSpend.amount, locale), date: new Date(m.lastSpend.at).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short' }) }) : t('family.noSpend', locale)}</Txt>
-            <Button label={t('family.addMoney', locale)} onPress={() => model.addMoney(m.partyId)} testID={`family-add-${m.partyId}`} />
+            <Button label={t('family.addMoney', locale)} variant="secondary" onPress={() => model.addMoney(m.partyId)} testID={`family-add-${m.partyId}`} />
             <Button label={t('family.open', locale)} variant="tertiary" onPress={() => model.open(m.partyId)} testID={`family-open-${m.partyId}`} />
           </Card>
         );
@@ -76,8 +77,7 @@ export function FamilyView({ model, openBilling }: { model: FamilyModel; openBil
       {s.invited.map((i) => (
         <Card key={i.inviteId} testID={`family-invited-${i.inviteId}`}>
           {/* The name the funder typed, shown as written. */}
-          <Txt variant="headline">{i.name}</Txt>
-          <Txt tone="secondary">{t('family.inviteSent', locale)}</Txt>
+          <Person name={i.name} title={i.name} subtitle={t('family.inviteSent', locale)} testID={`family-person-${i.inviteId}`} />
           <Button label={t('funder.invite.resend', locale)} variant="tertiary" onPress={() => void model.resend(i.inviteId)} disabled={s.busy} testID={`family-resend-${i.inviteId}`} />
         </Card>
       ))}

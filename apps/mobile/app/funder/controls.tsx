@@ -1,11 +1,12 @@
 // P09 a member's card in funder mode (T-0412): online and ATM, where the card works, the categories it refuses, and
 // freeze. Each control the funder set says so and offers Hand back. Unfreezing asks for the passkey first.
 import { useEffect, useMemo } from 'react';
+import { View } from 'react-native';
 import { useApi, type Card as CardData } from '../../src/api.ts';
-import { Banner, Button, Card, ListRow, Screen, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Toggle, Txt } from '../../src/components/index.ts';
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { useParams } from '../../src/navigation.ts';
+import { finish, useParams, useRouter } from '../../src/navigation.ts';
 import { uuidv7 } from '@zuz/domain';
 import { BLOCKABLE_ORDER, COUNTRIES, createControlsModel, isBlocked, type ControlsModel, type FunderKey } from './controls.model.ts';
 
@@ -25,12 +26,38 @@ function HandBack({ card, k, model, busy, locale }: { card: CardData; k: FunderK
 export function FunderControlsView({ model }: { model: ControlsModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
+  const router = useRouter();
   useEffect(() => void model.load(), [model]);
 
+  if (s.mode === 'error') {
+    // A card that is no longer theirs has nothing to try again (T-1955).
+    const gone = s.error === 'controls.error.notFound';
+    const out = <Button label={t('family.title', locale)} variant={gone ? 'primary' : 'tertiary'} onPress={() => finish(router, '/funder/family')} testID="controls-leave" />;
+    return (
+      <Screen
+        title={t('controls.title', locale)}
+        testID="screen-funder-controls"
+        footer={
+          <>
+            {gone ? null : <Button label={t('common.retry', locale)} onPress={() => void model.load()} testID="controls-retry" />}
+            {out}
+          </>
+        }
+      >
+        {gone ? (
+          <View testID="controls-empty">
+            <EmptyState title={t('funder.off.title', locale)} body={t('controls.error.notFound', locale)} />
+          </View>
+        ) : (
+          <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} testID="controls-error" />
+        )}
+      </Screen>
+    );
+  }
   if (s.mode !== 'ready' || !s.card) {
     return (
       <Screen title={t('controls.title', locale)} testID="screen-funder-controls">
-        {s.mode === 'error' ? <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} testID="controls-error" /> : <Skeleton />}
+        <Skeleton />
       </Screen>
     );
   }
@@ -59,7 +86,7 @@ export function FunderControlsView({ model }: { model: ControlsModel }) {
       ))}
 
       <Card testID="controls-countries">
-        <Txt variant="headline">{t('controls.countries.title', locale)}</Txt>
+        <SectionTitle title={t('controls.countries.title', locale)} />
         <Toggle label={t('controls.countries.anywhere', locale)} value={anywhere} onChange={(v) => void (s.busy ? undefined : v ? model.anywhere() : model.setCountry('IL', true))} testID="controls-anywhere" />
         {anywhere
           ? null
@@ -70,7 +97,7 @@ export function FunderControlsView({ model }: { model: ControlsModel }) {
       </Card>
 
       <Card testID="controls-categories">
-        <Txt variant="headline">{t('controls.categories.title', locale)}</Txt>
+        <SectionTitle title={t('controls.categories.title', locale)} />
         {BLOCKABLE_ORDER.map((c) => (
           <Toggle key={c} label={t(`controls.category.${c}`, locale)} value={isBlocked(card, c)} onChange={(v) => void (s.busy ? undefined : model.setCategory(c, v))} testID={`controls-category-${c}`} />
         ))}

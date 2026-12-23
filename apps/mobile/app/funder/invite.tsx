@@ -4,7 +4,8 @@ import { useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
-import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
+import { Banner, Button, Card, EmptyState, Screen, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
+import { Person } from '../../src/components/Person.tsx';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
@@ -55,11 +56,7 @@ export function FunderInviteView({ model }: { model: FunderInviteModel }) {
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="funder-invite-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="funder-invite-notice" /> : null}
       <TextField label={t('funder.invite.name', locale)} value={s.form.memberName} onChangeText={(memberName) => model.setForm({ memberName })} autoComplete="name" testID="funder-invite-name" {...problem('funder.invite.name.invalid')} />
-      <View style={{ flexDirection: 'row', gap: th.space[2] }}>
-        {KINDS.map((k) => (
-          <Button key={k} label={t(`funder.invite.kind.${k}`, locale)} variant={k === s.form.kind ? 'primary' : 'secondary'} onPress={() => model.setForm({ kind: k })} testID={`funder-invite-kind-${k}`} />
-        ))}
-      </View>
+      <SegmentedControl label={t('funder.invite.title', locale)} plainNames value={s.form.kind} onChange={(kind) => model.setForm({ kind })} options={KINDS.map((k) => ({ value: k, label: t(`funder.invite.kind.${k}`, locale), testID: `funder-invite-kind-${k}` }))} />
       {s.form.kind === 'phone' ? (
         <TextField label={t('funder.invite.phone', locale)} value={s.form.contact} onChangeText={(contact) => model.setForm({ contact })} keyboardType="phone-pad" autoComplete="tel" testID="funder-invite-phone" {...problem('funder.invite.phone.invalid')} />
       ) : (
@@ -68,12 +65,12 @@ export function FunderInviteView({ model }: { model: FunderInviteModel }) {
       <Card testID="funder-invite-list">
         <Txt variant="headline">{t('funder.invite.list', locale)}</Txt>
         {s.sent.length === 0 ? <Txt tone="secondary">{t('funder.invite.none', locale)}</Txt> : null}
-        {s.sent.map((i, n) => (
-          <View key={i.id}>
+        {s.sent.map((i) => (
+          <View key={i.id} style={{ gap: th.space[2] }}>
             {/* The funder's own entry, as they typed it; the contact comes back masked. */}
-            <ListRow title={`${i.memberName} · ${i.contact}`} subtitle={t(stateKey(i), locale)} last={n === s.sent.length - 1 && i.status !== 'open'} testID={`funder-invite-${i.id}`} />
+            <Person name={i.memberName} title={`${i.memberName} · ${i.contact}`} subtitle={t(stateKey(i), locale)} testID={`funder-invite-${i.id}`} />
             {i.status === 'open' ? (
-              <View style={{ flexDirection: 'row', gap: th.space[2] }}>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: th.space[2] }}>
                 <Button label={t('funder.invite.resend', locale)} variant="tertiary" onPress={() => void model.resend(i.id)} disabled={s.busy} testID={`funder-invite-resend-${i.id}`} />
                 <Button label={t('funder.invite.cancel', locale)} variant="tertiary" onPress={() => void model.cancel(i.id)} disabled={s.busy} testID={`funder-invite-cancel-${i.id}`} />
               </View>
