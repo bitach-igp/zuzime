@@ -19,6 +19,8 @@ export function AmountView({ model }: { model: PayModel }) {
   return (
     <Screen title={t('pay.amount.title', locale)} testID="screen-pay-amount" footer={<Button label={t('common.continue', locale)} onPress={model.goConfirm} disabled={!s.amountText.trim()} testID="amount-continue" />}>
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="amount-error" /> : null}
+      {s.unanswered ? <Banner tone="warning" body={t('pay.amount.unanswered', locale)} testID="amount-unanswered" /> : null}
+      {s.unchecked ? <Banner tone="warning" body={t('pay.unchecked', locale)} testID="amount-unchecked" /> : null}
       {purses.length ? (
         <Card testID="amount-purses">
           <Txt variant="caption" tone="secondary">
