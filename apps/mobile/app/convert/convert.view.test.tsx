@@ -1,16 +1,18 @@
 // @vitest-environment jsdom
 // T-1892: the convert screen says why an amount cannot be used.
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ReactNative from 'react-native';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { FxApi } from '../../src/api.ts';
+import type { FxApi, FxCloseApi } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
+import { READ_MS, unansweredAsks } from '../../src/unanswered-asks.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { createFxModel } from './fx.model.ts';
 import { ConvertView } from './index.tsx';
 
+beforeEach(() => unansweredAsks.clear());
 afterEach(() => {
   cleanup();
   phone.os = 'web';
@@ -46,7 +48,7 @@ const pressPhoneBack = async () => {
 describe('M11 the amount (TST-FX-001)', () => {
   it.each(['en', 'he'] as const)('"1,50" shows the field words and asks for no quote (%s)', async (locale) => {
     const quoted: unknown[] = [];
-    const fx = { quote: async (i: unknown) => void quoted.push(i) } as unknown as FxApi;
+    const fx = { quote: async (i: unknown) => void quoted.push(i) } as unknown as FxApi & FxCloseApi;
     const model = createFxModel({ fx, accounts: async () => ({ items: [] }), newKey: () => 'k-1', now: () => new Date(0), locale });
     render(
       <LocaleProvider value={locale}>
@@ -67,9 +69,10 @@ describe('M11 the end of a conversion (T-1958)', () => {
   const usd = { minor: '100000', currency: 'USD' };
 
   function open(converts: string[], locale: Locale = 'en', accounts: () => Promise<unknown> = async () => undefined) {
-    const fx: FxApi = {
+    const fx: FxApi & FxCloseApi = {
+      closeKey: async () => ({ closed: true }),
       quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 30_000).toISOString() }),
-      convert: async (_, key) => (converts.push(key), { id: 'c1', total: { minor: '37000', currency: 'ILS' } }) as never,
+      convert: async (quoteId, key) => (converts.push(key), { conversionId: 'c1', quoteId, from: { minor: '10000', currency: 'USD' }, total: { minor: '37000', currency: 'ILS' }, status: 'settled' }),
     };
     const router = memoryRouter(HOME);
     router.push('/convert');
@@ -146,7 +149,8 @@ describe('M11 the way back while a conversion is out (T-1958)', () => {
     try {
       phone.os = 'android';
       let quoted!: () => void;
-      const fx: FxApi = {
+      const fx: FxApi & FxCloseApi = {
+      closeKey: async () => ({ closed: true }),
         quote: (i) => new Promise((resolve) => (quoted = () => resolve({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 300_000).toISOString() }))),
         convert: () => new Promise(() => undefined),
       };
@@ -180,7 +184,8 @@ describe('M11 the way back while a conversion is out (T-1958)', () => {
   });
 
   it.each([{ status: 500 }, { code: 'STEP_UP_REQUIRED', status: 401 }, { code: 'QUOTE_EXPIRED', status: 409 }])('lets go after a refusal (%o)', async (refusal) => {
-    const fx: FxApi = {
+    const fx: FxApi & FxCloseApi = {
+      closeKey: async () => ({ closed: true }),
       quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 30_000).toISOString() }),
       convert: async () => Promise.reject(Object.assign(new Error('no'), refusal)),
     };
@@ -196,5 +201,96 @@ describe('M11 the way back while a conversion is out (T-1958)', () => {
     await act(async () => void fireEvent.click(screen.getByTestId('fx-quote')));
     await act(async () => void fireEvent.click(screen.getByTestId('fx-confirm')));
     expect(end.get()).toBeUndefined();
+  });
+});
+
+// T-1962: what the screen says while a conversion has no answer, and after one was answered off the screen.
+describe('M11 a conversion with no answer (T-1962)', () => {
+  const usd = { minor: '100000', currency: 'USD' };
+
+  /** A club that loses every conversion until `made` is set, and keeps the key's outcome as the server does. */
+  function rig(locale: Locale = 'en') {
+    let at = Date.parse('2026-11-01T09:00:00Z');
+    const sent: string[] = [];
+    const state = { close: { closed: true } as Awaited<ReturnType<FxCloseApi['closeKey']>>, hold: undefined as undefined | (() => void), wait: false };
+    const conversion = { conversionId: 'c1', quoteId: 'q', from: { minor: '10000', currency: 'USD' as const }, total: { minor: '37000', currency: 'ILS' as const }, status: 'settled' as const };
+    const fx: FxApi & FxCloseApi = {
+      quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: new Date(at).toISOString(), expiresAt: new Date(at + 30_000).toISOString() }),
+      convert: async (_, key) => {
+        sent.push(key);
+        if (!state.wait) throw new TypeError('Network request failed');
+        await new Promise<void>((r) => (state.hold = r));
+        return conversion;
+      },
+      closeKey: async () => state.close,
+    };
+    let n = 0;
+    const mount = async () => {
+      cleanup();
+      const model = createFxModel({ fx, accounts: async () => ({ items: [{ id: 'a', currency: 'USD', settled: usd, holds: { minor: '0', currency: 'USD' }, available: usd }] as never }), newKey: () => `key-${++n}-00000000`, now: () => new Date(at), locale });
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={memoryRouter('/convert')}>
+            <ConvertView model={model} />
+          </RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      fireEvent.change(screen.getByTestId('fx-amount'), { target: { value: '100' } });
+    };
+    const tap = async (id: string) => {
+      at += READ_MS;
+      await act(async () => void fireEvent.click(screen.getByTestId(id)));
+    };
+    return { mount, tap, sent, state, conversion };
+  }
+  const said = (id: string) => screen.queryByTestId(id)?.textContent;
+
+  it.each(['en', 'he'] as const)('says there was no answer, of this amount and of an earlier one, and no other error (%s)', async (locale) => {
+    const it = rig(locale);
+    await it.mount();
+    expect(said('fx-unanswered')).toBeUndefined();
+    await it.tap('fx-quote');
+    await it.tap('fx-confirm');
+    expect([said('fx-unanswered'), said('fx-error')]).toEqual([COPY[locale]['fx.noAnswer'], undefined]);
+    fireEvent.change(screen.getByTestId('fx-amount'), { target: { value: '50' } });
+    await act(async () => undefined);
+    expect(said('fx-unanswered')).toBe(COPY[locale]['fx.noAnswer.other']);
+  });
+
+  it.each(['en', 'he'] as const)('left and come back: the screen says so, and says converted nothing once closed (%s)', async (locale) => {
+    const it = rig(locale);
+    await it.mount();
+    await it.tap('fx-quote');
+    await it.tap('fx-confirm');
+    await it.mount();
+    expect(said('fx-unanswered')).toBe(COPY[locale]['fx.noAnswer']);
+    await it.tap('fx-quote');
+    expect([said('fx-unanswered'), said('fx-notice')]).toEqual([undefined, COPY[locale]['fx.nothingConverted']]);
+    expect(screen.getByTestId('fx-confirm')).toBeTruthy();
+  });
+
+  it.each(['en', 'he'] as const)('still being processed is the one line said, with no rate to confirm (%s)', async (locale) => {
+    const it = rig(locale);
+    await it.mount();
+    await it.tap('fx-quote');
+    await it.tap('fx-confirm');
+    it.state.close = { closed: false };
+    await it.mount();
+    await it.tap('fx-quote');
+    expect([said('fx-notice'), said('fx-unanswered'), screen.queryByTestId('fx-confirm')]).toEqual([COPY[locale]['fx.processing'], undefined, null]);
+  });
+
+  it.each(['en', 'he'] as const)('answered after the screen was left: told on return, and only until that screen is left (%s)', async (locale) => {
+    const it = rig(locale);
+    it.state.wait = true;
+    await it.mount();
+    await it.tap('fx-quote');
+    await it.tap('fx-confirm');
+    await it.mount();
+    await act(async () => it.state.hold!());
+    expect([said('fx-landed'), said('fx-unanswered')]).toEqual([COPY[locale]['fx.landed'], undefined]);
+    await it.mount();
+    expect(said('fx-landed')).toBeUndefined();
   });
 });

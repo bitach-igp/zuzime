@@ -2,12 +2,13 @@
 // add-on order (T-0711) charged to the wallet or covered by the monthly credit (REQ-ESIM-002).
 import { fromWire, zero, type Money } from '@zuz/domain';
 import type { EsimUsage } from '@zuz/ports';
-import { errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
+import { definiteRefusal, errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { finish, href, type Router } from '../../src/navigation.ts';
+import { createAskGate, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 
 export interface PlanRow {
   sku: string;
@@ -80,6 +81,9 @@ export interface EsimDeps {
   router: Router;
   now: () => Date;
   newKey: () => string;
+  /** The signed-in party, whose keys these are. */
+  member?: () => string;
+  asks?: UnansweredAsks;
 }
 
 const GB = /(\d+(?:\.\d+)?)\s*GB/i;
@@ -122,12 +126,15 @@ export interface HeldOrder {
   unseen: boolean;
 }
 
+/** What to say of a purchase that did not end in an eSIM. */
+export type LateWord = 'esim.late.unconfirmed' | 'esim.unconfirmed' | 'esim.refunded' | 'esim.failed';
+
 /**
  * The orders bought in this run, newest first (T-1958, T-1963): every screen makes its own model, so the install screen and the
  * plans read them here. `open` is the one the install screen shows. Held in memory only; "Installed" drops its order, a new
  * purchase that went through drops those the member had seen when it was asked, a sign-out drops all.
  */
-export const heldPurchases = createStore<{ orders: readonly HeldOrder[]; open?: string | undefined; failed?: boolean | undefined }>({ orders: [] });
+export const heldPurchases = createStore<{ orders: readonly HeldOrder[]; open?: string | undefined; failed?: LateWord | undefined }>({ orders: [] });
 let purchases = 0;
 let signOuts = 0;
 /** For a sign-out: an answer that arrives after it is not kept. */
@@ -148,6 +155,8 @@ export interface EsimModel {
   installed(): void;
   /** The plans screen closed: no answer still on its way moves the member. */
   close(): void;
+  /** Whether a purchase has no answer: of the plan at checkout (`this`), or only of another one. */
+  openLine(): 'this' | 'other' | undefined;
   /** Opens the install screen for a held order. */
   openOrder(id: string): void;
   /** The install screen showed its order. */
@@ -161,6 +170,10 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
   let checkoutKey: string | undefined;
   /** Moves on each close. */
   let screen = 0;
+  const asks = deps.asks ?? unansweredAsks;
+  const gate = createAskGate(asks, () => deps.now().getTime());
+  const member = () => deps.member?.() ?? 'local';
+  const askFor = (sku: string): Ask => ({ member: member(), kind: 'esim', intent: [sku] });
 
   const failure = (e: unknown): CopyKey =>
     errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : errorIs(e, { code: 'NOT_FOUND' }) ? 'checkout.notFound' : 'common.error.generic';
@@ -184,6 +197,12 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       // A late order with no install details has no row to open: the line on this screen was all there is to say of it.
       const cur = heldPurchases.get();
       if (cur.orders.some((h) => h.unseen && !h.order.installUrl)) heldPurchases.set({ ...cur, orders: cur.orders.map((h) => (h.order.installUrl ? h : { ...h, unseen: false })) });
+    },
+
+    openLine() {
+      if (!asks.open(member(), 'esim')) return undefined;
+      const sku = store.get().checkout?.plan.sku;
+      return !sku || asks.keyOf(askFor(sku)) !== undefined ? 'this' : 'other';
     },
 
     openOrder(id) {
@@ -226,6 +245,10 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     async buy() {
       const s = store.get();
       if (!s.checkout || !checkoutKey || s.busy) return;
+      const { sku } = s.checkout.plan;
+      const ask = askFor(sku);
+      if (asks.full(ask)) return store.patch({ error: 'esim.full' });
+      if (!gate.press(ask)) return;
       store.patch({ busy: true, error: undefined });
       const asked = screen;
       const signedIn = signOuts;
@@ -240,22 +263,47 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         // Only now do the orders seen before it go: one that fails or is lost takes no install details with it.
         heldPurchases.set({ ...cur, orders: [...cur.orders.filter((h) => !seen.has(h.n)), { order, n, unseen }].sort((a, b) => b.n - a.n) });
       };
-      const unconfirmed = () => {
-        if (signedIn === signOuts) heldPurchases.set({ ...heldPurchases.get(), failed: true });
+      const say = (word: LateWord) => {
+        if (signedIn === signOuts) heldPurchases.set({ ...heldPurchases.get(), failed: word });
       };
       const plan = s.checkout.plan.title;
+      const quoted = checkoutKey;
       try {
-        const o = await deps.club.createAddonOrder({ sku: s.checkout.plan.sku }, checkoutKey);
+        const o = await asks.send(
+          ask,
+          () => quoted,
+          (key) => {
+            // The key that goes out is this checkout's from here on: a second press answers the same order.
+            checkoutKey = key;
+            return deps.club.createAddonOrder({ sku }, key);
+          },
+          (a) => typeof a?.id === 'string' && a.id !== '' && typeof a.state === 'string',
+        );
         const order: OrderView = { id: o.id, state: o.state, plan, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}) };
+        if (o.state === 'failed' || o.state === 'refunded') {
+          // Nothing was bought, so the next press is a new purchase, once this has been read.
+          if (checkoutKey !== undefined) checkoutKey = deps.newKey();
+          gate.pause();
+          const word = o.state === 'refunded' ? 'esim.refunded' : 'esim.failed';
+          store.patch({ busy: false, order: undefined, install: undefined, copied: false, ...(asked === screen ? { error: word } : {}) });
+          if (asked !== screen) say(word);
+          return;
+        }
         const install = installFor(order);
         store.patch({ busy: false, order, ...(install ? { install } : { install: undefined }), copied: false });
-        if (o.state === 'failed' || o.state === 'refunded') return asked !== screen ? unconfirmed() : store.patch({ error: 'common.error.generic' });
         hold(order, asked !== screen);
         if (asked !== screen) return;
         deps.router.push('/club/esim/install');
       } catch (e) {
-        store.patch({ busy: false, error: failure(e) });
-        if (asked !== screen) unconfirmed();
+        const conflict = errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) && definiteRefusal(e) !== undefined;
+        if (conflict) {
+          if (checkoutKey !== undefined) checkoutKey = deps.newKey();
+          gate.pause();
+        }
+        // With the key open, the screen's own line says there was no answer, here or on return.
+        const open = asks.keyOf(ask) !== undefined && !definiteRefusal(e);
+        store.patch({ busy: false, error: conflict ? 'esim.unconfirmed' : open ? undefined : failure(e) });
+        if (asked !== screen && asks.keyOf(ask) === undefined) say(conflict ? 'esim.unconfirmed' : 'esim.late.unconfirmed');
       }
     },
 

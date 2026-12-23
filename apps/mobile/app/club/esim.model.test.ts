@@ -1,9 +1,10 @@
 // TST-ESIM-001 (REQ-ESIM-001): buy, one-tap install (iOS 17.4+ universal link; Android link or QR) and usage.
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import type { AddonOrder, CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
 import { fakeDevice, supportsOneTapInstall } from '../../src/device.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { memoryRouter } from '../../src/navigation.ts';
+import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { createEsimModel, lpaFromInstallUrl, usageView } from './esim.model.ts';
 
 const INSTALL = 'https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA%3A1%24smdp.example%24ABC-123';
@@ -46,6 +47,7 @@ function fakeClub(opts: { empty?: boolean; fail?: boolean; fulfil?: 'now' | 'lat
 }
 
 const now = () => new Date('2026-11-01T09:00:00Z');
+beforeEach(() => unansweredAsks.clear());
 
 function setup(clubOpts: Parameters<typeof fakeClub>[0] = {}, device = fakeDevice()) {
   const { club, esim, orders } = fakeClub(clubOpts);

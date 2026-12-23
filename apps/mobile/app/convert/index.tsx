@@ -2,11 +2,13 @@
 // convert under the passkey step-up; an expired quote is replaced on its own.
 import { useEffect, useMemo } from 'react';
 import { uuidv7 } from '@zuz/domain';
-import { useApi } from '../../src/api.ts';
+import { subjectOf, useApi } from '../../src/api.ts';
+import { useSession } from '../../src/session.ts';
 import { useNow } from '../../src/clock.ts';
 import { Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { onward, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { available, createFxModel, fmt, markupPercent, other, type FxModel } from './fx.model.ts';
 
@@ -14,7 +16,11 @@ export function useFxModel(): FxModel {
   const api = useApi();
   const locale = useLocale();
   const now = useNow();
-  return useMemo(() => createFxModel({ fx: api.fx, accounts: () => api.pay.listAccounts(), newKey: uuidv7, now, locale }), [api, locale, now]);
+  const session = useSession();
+  return useMemo(
+    () => createFxModel({ fx: api.fx, accounts: () => api.pay.listAccounts(), newKey: uuidv7, now, locale, member: () => subjectOf(session.accessToken()) ?? '' }),
+    [api, locale, now, session],
+  );
 }
 
 export default function ConvertScreen() {
@@ -25,6 +31,9 @@ export function ConvertView({ model }: { model: FxModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => void model.load(), [model]);
+  useEffect(() => model.attach(), [model]);
+  // Another screen's answer changes what this one has to say.
+  useStore(unansweredAsks.store);
   useEffect(() => {
     if (!s.quote) return;
     const id = setInterval(() => model.tick(), 1000);
@@ -40,6 +49,9 @@ export function ConvertView({ model }: { model: FxModel }) {
       </Screen>
     );
   }
+  const landed = !s.result && model.landed();
+  // While it is still being processed, that is the line to show.
+  const open = s.busy || s.result || s.notice?.key === 'fx.processing' ? undefined : model.openLine();
   const footer = s.result ? (
     <>
       <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
@@ -55,6 +67,8 @@ export function ConvertView({ model }: { model: FxModel }) {
       {s.needsStepUp ? <Banner tone="info" body={t('fx.stepUp', locale)} testID="fx-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fx-error" /> : null}
       {s.notice ? <Banner tone={s.result ? 'success' : 'warning'} body={t(s.notice.key, locale, s.notice.vars)} testID="fx-notice" /> : null}
+      {landed ? <Banner tone="warning" body={t('fx.landed', locale)} testID="fx-landed" /> : null}
+      {open ? <Banner tone="warning" body={t(open === 'this' ? 'fx.noAnswer' : 'fx.noAnswer.other', locale)} testID="fx-unanswered" /> : null}
       {s.result ? null : (
         <Card>
           <Txt variant="caption" tone="secondary">

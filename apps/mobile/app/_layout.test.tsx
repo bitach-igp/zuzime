@@ -245,7 +245,7 @@ describe('routing on the session', () => {
     const router = memoryRouter('/');
     deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
     const { rerender } = render(<RootLayoutView deps={deps} router={router} segments={['(tabs)', 'home']} />);
-    heldPurchases.set({ orders: [], failed: true });
+    heldPurchases.set({ orders: [], failed: 'esim.late.unconfirmed' });
     lateReport.set({ answer: { cardId: 'c', failed: true, physical: false } });
     deps.session.signOut();
     rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'sign-in']} />);

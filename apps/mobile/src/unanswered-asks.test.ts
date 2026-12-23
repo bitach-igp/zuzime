@@ -167,16 +167,49 @@ describe('a refusal ends a key only when no try under it is unknown (TST-PAY-005
     expect(t.asks.open('m1', 'thing')).toBe(false);
   });
 
-  it('a caller names codes that end a key on a first try, and on a first try only', async () => {
+  it('a caller may keep the key on a conflict, and that try is not counted out (T-1962)', async () => {
     const t = setup();
+    const conflict = refuses(problem(409, 'IDEMPOTENCY_CONFLICT'));
+    await t.send(ask('a'), conflict, { keepOnConflict: true });
+    expect(t.asks.keyOf(ask('a'))).toBe('key-1');
+    // Two tries are counted now, so one refusal does not end the key.
+    await t.send(ask('a'), refuses(problem(422, 'LIMIT_EXCEEDED')), { keepOnConflict: true });
+    expect(t.asks.keyOf(ask('a'))).toBe('key-1');
+  });
+
+  it('what the caller calls final ends the key whatever other tries are out; anything else follows the rule (T-1962)', async () => {
+    const t = setup();
+    const final = (e: unknown) => e instanceof ApiError && 'transferId' in e.problem;
+    const proven = refuses(new ApiError(409, { type: 'about:blank', title: 'x', status: 409, code: 'QUOTE_EXPIRED', transferId: 't1' } as ApiProblem));
+    await t.send(ask('a'));
+    await t.send(ask('a'), refuses(problem(409, 'QUOTE_EXPIRED')), { final });
+    expect(t.asks.keyOf(ask('a'))).toBe('key-1');
+    await t.send(ask('a'), proven, { final });
+    expect(t.asks.keyOf(ask('a'))).toBeUndefined();
+  });
+
+  it('a refusal the caller says made nothing ends a lone key, and not one with a try unknown (T-1962)', async () => {
+    const t = setup();
+    const refused = (e: unknown) => e instanceof ApiError && e.problem.code === 'QUOTE_EXPIRED';
     const expired = refuses(problem(409, 'QUOTE_EXPIRED'));
-    await t.send(ask('a'), expired);
-    expect(t.asks.open('m1', 'thing')).toBe(true);
-    await t.send(ask('b'), expired, { ends: ['QUOTE_EXPIRED'] });
-    expect(t.asks.keyOf(ask('b'))).toBeUndefined();
-    await t.send(ask('c'));
-    await t.send(ask('c'), expired, { ends: ['QUOTE_EXPIRED'] });
-    expect(t.asks.keyOf(ask('c'))).toBe('key-3');
+    await t.send(ask('a'), expired, { refused });
+    expect(t.asks.keyOf(ask('a'))).toBeUndefined();
+    await t.send(ask('b'));
+    await t.send(ask('b'), expired, { refused });
+    expect(t.asks.keyOf(ask('b'))).toBe('key-2');
+  });
+
+  it('a key settled from outside goes, by key; word is left only when asked for and the key was open (T-1962)', async () => {
+    const t = setup();
+    await t.send(ask('a'));
+    await t.send(ask('b'));
+    t.asks.settle('key-1');
+    expect([t.asks.keyOf(ask('a')), t.asks.keyOf(ask('b')), t.asks.landed('m1', 'thing')]).toEqual([undefined, 'key-2', false]);
+    t.asks.settle('key-2', true);
+    expect([t.asks.keyOf(ask('b')), t.asks.landedSame(ask('b'))]).toEqual([undefined, true]);
+    t.asks.seen('m1', 'thing');
+    t.asks.settle('key-2', true);
+    expect(t.asks.landed('m1', 'thing')).toBe(false);
   });
 });
 
@@ -250,6 +283,19 @@ describe('a press that needs reading first (TST-PAY-004)', () => {
     expect(gate.press(ask('a'))).toBe(true);
     await t.send(ask('a'), ok);
     expect(t.asks.landed('m1', 'thing')).toBe(false);
+  });
+
+  it('a clock moved back holds no press (T-1962)', async () => {
+    const t = setup();
+    let at = 1_000_000;
+    const gate = createAskGate(t.asks, () => at);
+    await t.send(ask('a'));
+    expect(gate.press(ask('b'))).toBe(false);
+    at -= 500_000;
+    expect(gate.press(ask('b'))).toBe(true);
+    gate.pause();
+    at -= 1;
+    expect(gate.press(ask('a'))).toBe(true);
   });
 
   it('pause ignores every press until what was said could be read', () => {
