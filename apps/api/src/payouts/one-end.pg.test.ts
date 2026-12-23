@@ -21,6 +21,7 @@ import { ApprovalService } from '../approvals/service.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
+import { decideKyb } from '../test-institution.ts';
 import { TransferService } from '../transfers/service.ts';
 import { NoticeGate } from '../notify/gate.ts';
 import { COOL_OFF_MS, PayoutService, runPayout, type PayoutInput } from './service.ts';
@@ -93,7 +94,11 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
   type Who = 'member' | 'institution';
   async function fund(who: Who, minor = FUNDS): Promise<string> {
     const party = uuidv7();
-    if (who === 'institution') await owner.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
+    if (who === 'institution') {
+      await owner.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
+      await decideKyb(owner, party);
+      await owner.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [uuidv7(), party]);
+    }
     else await new PostgresIdentityRepository(owner, pii).createUser({ partyId: party, phone: `+9725${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`, status: 'active', roles: [], createdAt: T0.toISOString() });
     const ledger = new PostgresLedger(owner);
     const accounts = new AccountService(owner, ledger);
@@ -114,7 +119,8 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
     const payeeId = (await owner.query<{ id: string }>('select id from ops.payee where party_id = $1', [party])).rows[0]!.id;
     const amount = on?.amount ?? (setup === 'waiting' ? 600_000n : setup === 'straight' ? 100_000n : 300_000n);
     const finance = { partyId: uuidv7(), role: 'finance' as const };
-    const input: PayoutInput = { partyId: party, source: who === 'institution' ? { kind: 'institution', requestedBy: party, requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(amount, 'ILS'), reference: 'tuition' };
+    const asker = (await owner.query<{ party_id: string }>('select party_id from org.staff where institution_id = $1', [party])).rows[0]?.party_id;
+    const input: PayoutInput = { partyId: party, source: who === 'institution' ? { kind: 'institution', requestedBy: asker!, requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(amount, 'ILS'), reference: 'tuition' };
     const payoutId = `rail-${key}`;
     let asked = 0;
     const heard = new Set<'settled' | 'failed'>();
@@ -128,7 +134,7 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
     const service = (db: Database) => {
       const ledger = new PostgresLedger(db);
       const approvals = new ApprovalService(db);
-      return { approvals, payouts: new PayoutService({ db, port, ledger, accounts: new AccountService(db, ledger), transfers: new TransferService(db, 'IL'), approvals, noticeGate: new NoticeGate({ db, identity: base.identity, port: host.simulators.notify, optOuts: { isOptedOut: async () => false }, clock: () => T0 }), flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts }) };
+      return { approvals, payouts: new PayoutService({ db, port, ledger, accounts: new AccountService(db, ledger), transfers: new TransferService(db, 'IL'), approvals, noticeGate: new NoticeGate({ db, identity: base.identity, port: host.simulators.notify, optOuts: { isOptedOut: async () => false }, clock: () => T0 }), flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts, identity: base.identity, staffOf: base.staffOf }) };
     };
     const row = async () => (await new TransferService(owner, 'IL').byKey(key))!;
     const drive = (db: Database, at: Date) => runPayout(service(db).payouts, input, key, at);

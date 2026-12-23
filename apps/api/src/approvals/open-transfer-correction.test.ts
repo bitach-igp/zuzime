@@ -136,7 +136,9 @@ describe("an institution's payout", () => {
 
   it('cooling off, awaiting its approver and sent: its reserve is not corrected', async () => {
     const id = await inst();
-    await s().payouts.request(id, { payee: { iban: IL, name: 'Yeshivat Example' }, amount: { minor: '600000', currency: 'ILS' }, reference: 'transfer' }, 'po-inst-open', now, { kind: 'institution', requestedBy: uuidv7(), requesterRole: 'finance' });
+    const requester = uuidv7();
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [requester, id]);
+    await s().payouts.request(id, { payee: { iban: IL, name: 'Yeshivat Example' }, amount: { minor: '600000', currency: 'ILS' }, reference: 'transfer' }, 'po-inst-open', now, { kind: 'institution', requestedBy: requester, requesterRole: 'finance' });
     await refused(reserveKey('po-inst-open'));
     advance(COOL_OFF_MS + 60_000);
     await run('po-inst-open');

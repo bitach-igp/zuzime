@@ -1,0 +1,388 @@
+// T-2026 (REQ-PO-002, REQ-INS-004): an institution's payout keeps the person who asked for it, and every payout goes to the bank only while the
+// checks of its request still hold: the requester is under no account recovery hold and, for an institution's, is still its finance staff and its
+// KYB decision opens payouts. One already sent is followed as before. A process here stops right after one of its writes.
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { money, toWire, uuidv7 } from '@zuz/domain';
+import { PayoutError, type PayoutPort, type PayoutSimulator } from '@zuz/ports';
+import { SimulatorHost } from '@zuz/simulators';
+import { createApp, type App } from '../app.ts';
+import { ApprovalService } from '../approvals/service.ts';
+import { generateSigningKey } from '../auth/tokens.ts';
+import type { FeatureFlags } from '../billing/capabilities.ts';
+import type { Database } from '../db.ts';
+import { AccountService } from '../ledger/accounts.ts';
+import { PostgresLedger } from '../ledger/post.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
+import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
+import { TransferService } from '../transfers/service.ts';
+import { COOL_OFF_MS, PayoutService, runPayout, type PayoutInput, type PayoutSource } from './service.ts';
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+const IBAN = 'IL620108000000099999999';
+const FUNDS = 2_000_000n;
+/** One approver, no cool-off needed once the payee is known. */
+const SMALL = 100_000n;
+/** To a new payee this cools off; one approver. */
+const COOLS = 300_000n;
+/** Needs a second finance member. */
+const BIG = 600_000n;
+
+let db: TestDatabase;
+let app: App;
+let host: SimulatorHost;
+let now = new Date('2026-12-01T09:00:00Z');
+let on = true;
+let seq = 0;
+const flags: FeatureFlags = { isOn: (key) => key !== 'payouts.nium' || on, keys: () => ['payouts.nium'] };
+const advance = (ms: number) => void (now = new Date(now.getTime() + ms));
+const sim = () => host.simulators.payout as PayoutSimulator;
+const rows = async <T,>(sql: string, args: unknown[]) => (await db.query<T>(sql, args)).rows;
+
+/** The calls of the rail, by key. */
+let asked: string[] = [];
+
+/** One process: with `stopAfter`, it stops right after its n-th write. */
+function service(stopAfter = 0): { payouts: PayoutService; stopped: () => boolean } {
+  let writes = 0;
+  let stopped = false;
+  const step = async <T,>(writing: boolean, go: () => Promise<T>): Promise<T> => {
+    if (stopped) throw new Error('process stopped');
+    const out = await go();
+    if (writing && (writes += 1) === stopAfter) {
+      stopped = true;
+      throw new Error('process stopped');
+    }
+    return out;
+  };
+  const base: Database = { query: (t, p) => step(/^\s*(insert|update)/i.test(t), () => db.query(t, p)), transaction: (fn) => step(true, () => db.transaction(fn)) };
+  const s = app.services;
+  const rail = sim();
+  const port: PayoutPort = { validatePayee: (i) => rail.validatePayee(i), getPayout: (i) => rail.getPayout(i), parseWebhook: (h, b) => rail.parseWebhook(h, b), createPayout: (i, k) => step(true, () => rail.createPayout(i, k)) };
+  const ledger = new PostgresLedger(base);
+  const noticeGate = { send: ((...a) => (stopped ? Promise.reject(new Error('process stopped')) : s.noticeGate.send(...a))) as typeof s.noticeGate.send };
+  return { stopped: () => stopped, payouts: new PayoutService({ db: base, port, ledger, accounts: new AccountService(base, ledger), transfers: new TransferService(base, 'IL'), approvals: new ApprovalService(base), noticeGate, flags, provider: 'simulator', kyb: s.kybGate, payoutAccounts: s.payoutAccounts, identity: s.identity, staffOf: s.staffOf }) };
+}
+
+type Block = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed';
+const BLOCKS: Block[] = ['recovery_hold', 'not_finance_staff', 'kyb_closed'];
+const restrict = (partyId: string, ms: number) => app.services.identity.setRestriction(partyId, new Date(now.getTime() + ms).toISOString(), 'otp_recovery');
+
+/** A payer with money: an institution with two finance members, or a member; and the one payout asked for. */
+async function start(minor = SMALL, o: { member?: boolean; known?: boolean } = { known: true }) {
+  const party = uuidv7();
+  const [a, b] = [uuidv7(), uuidv7()];
+  const key = `t2026-${++seq}-payout`;
+  const accounts = app.services.accounts;
+  if (!o.member) {
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
+    await decideKyb(db, party);
+    await verifiedPayoutAccount(db, party, IBAN, 'Yeshivat Example');
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $3, 'finance'), ($2, $3, 'finance')`, [a, b, party]);
+  }
+  const own = o.member ? await accounts.memberAccount(party, 'wallet', 'ILS') : await accounts.institutionAccount(party, 'ILS');
+  const partner = await accounts.systemAccount('partner_settlement', 'ILS');
+  await app.services.ledger.post({ idempotencyKey: `t2026-fund-${party}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: FUNDS }, { accountId: own, currency: 'ILS', amountMinor: -FUNDS }] });
+  const payeeId = uuidv7();
+  await db.query(`insert into ops.payee (id, party_id, iban, iban_last4, name, bank_code, validated_at, created_at, first_settled_at) values ($1, $2, $3, '9999', 'Yeshivat Example', null, $4, $4, $5)`, [payeeId, party, IBAN, now, o.known ? now : null]);
+  const source = (who: string): PayoutSource => (o.member ? { kind: 'member' } : { kind: 'institution', requestedBy: who, requesterRole: 'finance' });
+  const amount = money(minor, 'ILS');
+  const body = { payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: toWire(amount), reference: 'roof' };
+  const input = (who = a): PayoutInput => ({ partyId: party, source: source(who), payeeId, payee: { iban: IBAN, name: 'Yeshivat Example' }, amount, reference: 'roof' });
+  const row = () => app.services.transfers.byKey(key);
+  const live = async () => (await row())!;
+  const requester = o.member ? party : a;
+  const p = {
+    party, a, b, key, amount, input, row, live, payeeId,
+    ask: (who = a, s = service()) => s.payouts.request(party, body, key, now, source(who)),
+    /** The worker's sweep, for this payout alone. */
+    sweep: async () => {
+      const s = service();
+      const [t] = (await s.payouts.resumable(now, 100_000)).filter((x) => x.idempotencyKey === key);
+      return t && s.payouts.resume(t, now);
+    },
+    decide: async (who: string, decision: 'approve' | 'reject' = 'approve') => service().payouts.decide((await live()).id, party, { partyId: who, role: 'finance' }, decision, now, decision === 'reject' ? 'no' : undefined),
+    /** Takes the check away from the requester (or the institution) and gives it back. */
+    block: async (kind: Block) => {
+      if (kind === 'recovery_hold') await restrict(requester, 30 * DAY);
+      else if (kind === 'not_finance_staff') await db.query(`update org.staff set role = 'admin' where party_id = $1`, [a]);
+      else await decideKyb(db, party, 'rejected');
+    },
+    unblock: async (kind: Block) => {
+      if (kind === 'recovery_hold') await restrict(requester, -MIN);
+      else if (kind === 'not_finance_staff') await db.query(`update org.staff set role = 'finance' where party_id = $1`, [a]);
+      else await decideKyb(db, party);
+    },
+    request: async () => app.services.approvals.find('payout', (await live()).id),
+    decisions: async () => (await rows<{ decided_by: string }>('select d.decided_by from ops.approval_decision d join ops.approval_request r on r.id = d.request_id where r.subject = $1 order by d.at, d.decided_by', [(await live()).id])).map((r) => r.decided_by),
+    journals: async () => (await rows<{ k: string }>(`select substr(idempotency_key, length($1) + 2) as k from ledger.journal where transfer_id = (select id from ops.transfer where idempotency_key = $1) order by k`, [key])).map((r) => r.k),
+    balances: async () => Object.fromEntries((await rows<{ type: string; b: string }>(`select a.type::text as type, b.balance_minor::text as b from ledger.account a join ops.account_balance b on b.account_id = a.id where a.owner_party_id = $1 and b.balance_minor <> 0`, [party])).map((r) => [r.type, -BigInt(r.b)])),
+    cases: async () => (await rows<{ payload: Record<string, unknown> }>(`select payload from ops.case where kind = 'payout_outcome_unknown' and payload->>'transferId' = $1`, [(await live()).id])).map((r) => r.payload),
+    asked: () => asked.filter((k) => k === key).length,
+  };
+  return p;
+}
+type Payout = Awaited<ReturnType<typeof start>>;
+
+/** Runs A's request in a process that stops after the first write after which `when` holds. */
+async function stopWhen(make: () => Promise<Payout>, when: (p: Payout) => Promise<boolean>): Promise<Payout> {
+  for (let n = 1; n < 20; n += 1) {
+    const p = await make();
+    const s = service(n);
+    await p.ask(p.a, s).catch(() => undefined);
+    if (!s.stopped()) break;
+    if ((await p.row()) && (await when(p))) return p;
+  }
+  throw new Error('no such stop');
+}
+/** The requester's approval is recorded and nothing is posted: ready to send. */
+const unsent = (minor = SMALL, member = false) => stopWhen(() => start(minor, { member, known: true }), async (p) => (await p.request())?.approvals === 1 && (await p.journals()).length === 0);
+
+beforeAll(async () => {
+  db = await createTestDatabase();
+  host = new SimulatorHost();
+  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
+  const create = sim().createPayout.bind(sim());
+  vi.spyOn(sim(), 'createPayout').mockImplementation((i, k) => (asked.push(k), create(i, k)));
+}, 60_000);
+afterAll(async () => db.close());
+beforeEach(() => {
+  on = true;
+  asked = [];
+});
+
+describe('the person who asked stays the requester (T-2026, TST-INS-004)', () => {
+  it('stopped at any write before the approval request: a second finance member repeats under the key, the requester stays the first, and only the second can approve', async () => {
+    let stops = 0;
+    for (let n = 1; n < 20; n += 1) {
+      const p = await start(BIG);
+      const s = service(n);
+      await p.ask(p.a, s).catch(() => undefined);
+      if (!(await p.row())) continue;
+      if (await p.request()) break;
+      stops += 1;
+      expect(await p.ask(p.b)).toMatchObject({ state: 'awaiting_second_approval' });
+      expect(await p.request()).toMatchObject({ requestedBy: p.a, approvals: 1 });
+      await expect(p.decide(p.a)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await p.decide(p.b)).toMatchObject({ idempotencyKey: p.key });
+      expect([p.asked(), await p.journals()], `stopped after write ${n}`).toEqual([1, ['reserve', 'settle']]);
+    }
+    // Among them, the stop right after the write that creates the transfer.
+    expect(stops).toBeGreaterThanOrEqual(2);
+  }, 60_000);
+
+  it('the sweep alone goes on with one stopped right after its transfer was written, under the recorded name', async () => {
+    const p = await stopWhen(() => start(BIG), async () => true);
+    expect(await p.request()).toBeUndefined();
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'approval' });
+    expect(await p.request()).toMatchObject({ requestedBy: p.a, approvals: 1 });
+  });
+
+  it('a run that carries another person\'s name, as the loser of two requests under one key does, records that person nowhere', async () => {
+    const p = await stopWhen(() => start(BIG), async (q) => !(await q.request()));
+    await runPayout(service().payouts, p.input(p.b), p.key, now);
+    expect(await p.request()).toMatchObject({ requestedBy: p.a, approvals: 1 });
+    expect(await p.decisions()).toEqual([p.a]);
+  });
+
+  it('for a payout with only the approval request\'s requester, that person stands for it', async () => {
+    const p = await start(SMALL);
+    const t = await app.services.transfers.create({ idempotencyKey: p.key, kind: 'payout', fromPartyId: p.party, amount: p.amount, note: 'roof' }, now);
+    await putMarker(db, { kind: 'payout_payee', subjectId: t.id, value: p.payeeId });
+    await app.services.approvals.request({ kind: 'payout', subject: t.id, scope: p.party, requestedBy: { partyId: p.a, role: 'finance' }, amount: p.amount }, now);
+    await p.block('not_finance_staff');
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed' });
+    await p.unblock('not_finance_staff');
+    await p.sweep();
+    expect(p.asked()).toBe(1);
+  });
+
+  it('a payout with no requester recorded does not go on: a repeat answers it as it stands, and the sweep ends it after a day with no money moved', async () => {
+    const p = await start(BIG);
+    const t = await app.services.transfers.create({ idempotencyKey: p.key, kind: 'payout', fromPartyId: p.party, amount: p.amount, note: 'roof' }, now);
+    await putMarker(db, { kind: 'payout_payee', subjectId: t.id, value: p.payeeId });
+    const untouched = async () => expect([await p.request(), await p.journals(), p.asked(), await p.balances()]).toEqual([undefined, [], 0, { institution_master: FUNDS }]);
+    expect(await p.ask(p.b)).toMatchObject({ id: t.id, state: 'awaiting_second_approval' });
+    expect(await runPayout(service().payouts, p.input(p.b), p.key, now)).toMatchObject({ waiting: 'not_allowed', transfer: { id: t.id, state: 'created' } });
+    await untouched();
+    advance(23 * HOUR);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed', transfer: { state: 'created' } });
+    await untouched();
+    advance(HOUR);
+    expect(await p.sweep()).toMatchObject({ transfer: { state: 'failed', failureCode: 'PAYOUT_FAILED' } });
+    await untouched();
+    expect([await p.cases(), await p.sweep()]).toEqual([[], undefined]);
+  });
+});
+
+describe('an approval reads payouts.nium (T-2026, TST-PO-002)', () => {
+  it('with the flag off an approval is FEATURE_OFF and records nothing; a rejection works', async () => {
+    const [p, q] = [await start(BIG), await start(BIG)];
+    for (const x of [p, q]) await x.ask();
+    on = false;
+    await expect(p.decide(p.b)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    expect([await p.decisions(), (await p.request())!.status, await p.journals()]).toEqual([[p.a], 'awaiting_second_approval', ['reserve']]);
+    expect(await q.decide(q.b, 'reject')).toMatchObject({ state: 'failed', failureCode: 'REJECTED' });
+    on = true;
+    await p.decide(p.b);
+    expect(p.asked()).toBe(1);
+  });
+});
+
+describe('a payout is sent only while the checks of its request hold (T-2026, TST-PO-002, TST-INS-004)', () => {
+  /** After the block is lifted, the sweep alone sends it, once. */
+  const sentOnce = async (p: Payout) => {
+    advance(6 * MIN);
+    await p.sweep();
+    await p.sweep();
+    expect([p.asked(), (await p.journals()).filter((k) => k === 'settle')]).toEqual([1, ['settle']]);
+    expect((await p.live()).journalId).toBeDefined();
+  };
+
+  it.each(BLOCKS)('%s: a repeat of the request sends nothing, nor does the sweep; once it holds again the sweep sends it once', async (kind) => {
+    const p = await unsent();
+    await p.block(kind);
+    // The repeat is a second finance member's: the checks are the requester's. A closed KYB refuses the repeat itself.
+    if (kind === 'kyb_closed') await expect(p.ask(p.b)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    else expect(await p.ask(p.b)).toMatchObject({ id: (await p.live()).id });
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed' });
+    expect([p.asked(), await p.journals(), await p.balances(), await p.cases()]).toEqual([0, [], { institution_master: FUNDS }, []]);
+    await p.unblock(kind);
+    await sentOnce(p);
+  });
+
+  it.each(BLOCKS)('%s: an approval is recorded and sends nothing; once it holds again the sweep sends it once', async (kind) => {
+    const p = await start(BIG);
+    await p.ask();
+    await p.block(kind);
+    expect(await p.decide(p.b)).toMatchObject({ state: 'created' });
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed' });
+    expect([(await p.request())!.status, p.asked(), await p.journals()]).toEqual(['approved', 0, ['reserve']]);
+    await p.unblock(kind);
+    await sentOnce(p);
+  });
+
+  it.each(BLOCKS)('%s: the end of a cool-off sends nothing; once it holds again the sweep sends it once', async (kind) => {
+    const p = await start(COOLS, {});
+    await p.ask();
+    await p.block(kind);
+    advance(COOL_OFF_MS);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed' });
+    expect([p.asked(), await p.journals()]).toEqual([0, ['reserve']]);
+    await p.unblock(kind);
+    await sentOnce(p);
+  });
+
+  it('a member under a recovery hold: a payout past its cool-off stays cancellable and unsent, and goes once the hold ends', async () => {
+    const [p, q] = [await start(COOLS, { member: true }), await start(COOLS, { member: true })];
+    for (const x of [p, q]) {
+      await x.ask();
+      await x.block('recovery_hold');
+    }
+    advance(COOL_OFF_MS);
+    for (const x of [p, q]) {
+      expect(await x.sweep()).toMatchObject({ waiting: 'not_allowed', transfer: { state: 'pending_hold' } });
+      expect(await x.ask()).toMatchObject({ state: 'cooling_off' });
+      expect([x.asked(), await x.journals()]).toEqual([0, ['reserve']]);
+    }
+    expect(await service().payouts.cancel((await q.live()).id, q.party, now)).toMatchObject({ state: 'cancelled' });
+    expect(await q.balances()).toEqual({ wallet: FUNDS });
+    await p.unblock('recovery_hold');
+    await sentOnce(p);
+  });
+
+  it.each([true, false])('one with nothing set aside ends after a day while the check does not hold, with no money moved (member: %s)', async (member) => {
+    const p = await unsent(SMALL, member);
+    await p.block('recovery_hold');
+    advance(23 * HOUR);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed' });
+    advance(HOUR);
+    expect(await p.sweep()).toMatchObject({ transfer: { state: 'failed', failureCode: 'PAYOUT_FAILED' } });
+    expect([p.asked(), await p.journals(), await p.cases(), await p.balances()]).toEqual([0, [], [], member ? { wallet: FUNDS } : { institution_master: FUNDS }]);
+  });
+
+  it('one that waits for its second person ends by the approval\'s expiry, with no case', async () => {
+    const p = await start(BIG);
+    await p.ask();
+    await p.block('not_finance_staff');
+    advance(8 * DAY);
+    expect(await p.sweep()).toMatchObject({ transfer: { state: 'failed', failureCode: 'APPROVAL_EXPIRED' } });
+    expect([p.asked(), await p.cases(), await p.balances()]).toEqual([0, [], { institution_master: FUNDS }]);
+  });
+
+  it('one that still waits for its second person with nothing set aside is not ended by the day', async () => {
+    const p = await stopWhen(() => start(BIG, {}), async (q) => (await q.live()).state === 'submitted' && (await q.journals()).length === 0);
+    await p.block('not_finance_staff');
+    advance(25 * HOUR);
+    expect(await p.sweep()).toMatchObject({ transfer: { state: 'pending_hold' } });
+    expect(await p.journals()).toEqual(['reserve']);
+  });
+
+  it.each(BLOCKS)('%s: a payout already sent is followed and finished as before', async (kind) => {
+    // One the rail answered, and one whose journal is posted and whose call had no answer.
+    const answered = await start(SMALL);
+    await answered.ask();
+    const lost = await unsent();
+    const rail = vi.mocked(sim().createPayout);
+    const real = rail.getMockImplementation()!;
+    rail.mockImplementationOnce(async (_i, k) => {
+      asked.push(k);
+      throw new PayoutError('PROVIDER_UNAVAILABLE', 'timeout');
+    });
+    await expect(lost.ask()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    rail.mockImplementation(real);
+    for (const p of [answered, lost]) await p.block(kind);
+    advance(6 * MIN);
+    await lost.sweep();
+    expect([lost.asked(), (await lost.live()).journalId]).toEqual([2, expect.any(String)]);
+    const [ref] = await rows<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'transfer' and entity_id = $1`, [(await answered.live()).id]);
+    await service().payouts.answer(await answered.live(), { payoutId: ref!.external_id, status: 'settled' }, now);
+    expect((await answered.live()).state).toBe('settled');
+    expect([await answered.cases(), await lost.cases()]).toEqual([[], []]);
+  });
+});
+
+describe('one that waits for a check with money set aside goes to a person once (T-2026, TST-PO-002)', () => {
+  it.each(BLOCKS)('%s: nothing at 23 hours, one case at 24 naming the check, none later, and no money moved', async (kind) => {
+    const p = await start(BIG);
+    await p.ask();
+    await p.block(kind);
+    await p.decide(p.b);
+    advance(23 * HOUR);
+    await p.sweep();
+    expect(await p.cases()).toEqual([]);
+    advance(HOUR);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed' });
+    const one = [{ reason: 'not_allowed', check: kind, transferId: (await p.live()).id, amount: { minor: '600000', currency: 'ILS' }, provider: 'simulator', runbook: 'RUN-01', summary: 'A payout for a person to check (not allowed)' }];
+    expect(await p.cases()).toEqual(one);
+    advance(DAY);
+    await p.sweep();
+    expect(await p.cases()).toEqual(one);
+    expect([await p.journals(), p.asked(), (await p.live()).state, await p.balances()]).toEqual([['reserve'], 0, 'created', { institution_master: FUNDS - BIG, payout_reserve: BIG }]);
+    // It still goes once the check holds, and is not held for the case.
+    await p.unblock(kind);
+    await p.sweep();
+    expect([p.asked(), await p.journals()]).toEqual([1, ['reserve', 'settle']]);
+  });
+
+  it('its case stands beside one opened later for another reason', async () => {
+    const p = await start(BIG);
+    await p.ask();
+    await p.block('kyb_closed');
+    await p.decide(p.b);
+    advance(DAY);
+    await p.sweep();
+    await p.unblock('kyb_closed');
+    vi.mocked(sim().createPayout).mockRejectedValueOnce(new PayoutError('PROVIDER_UNAVAILABLE', 'timeout')).mockRejectedValueOnce(new PayoutError('PROVIDER_UNAVAILABLE', 'timeout'));
+    await expect(p.sweep()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    advance(31 * MIN);
+    await expect(p.sweep()).resolves.toMatchObject({ waiting: 'review' });
+    expect((await p.cases()).map((c) => c['reason']).sort()).toEqual(['no_answer', 'not_allowed']);
+  });
+});

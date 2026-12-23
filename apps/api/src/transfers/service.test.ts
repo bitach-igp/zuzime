@@ -116,6 +116,20 @@ describe('TransferService', () => {
     expect(new Set(burst.map((t) => t.id)).size).toBe(1);
   });
 
+  it('create runs `record` with the new id in the inserting transaction: a throw leaves no transfer, and a repeat records nothing (T-2026)', async () => {
+    const input = { idempotencyKey: `rec-${uuidv7()}`, kind: 'payout' as const, fromPartyId: uuidv7(), amount: money(100n, 'ILS') };
+    await expect(transfers.create(input, now, undefined, async () => { throw new Error('not recorded'); })).rejects.toThrow('not recorded');
+    expect(await transfers.byKey(input.idempotencyKey)).toBeUndefined();
+    const seen: string[] = [];
+    const record = async (tx: Parameters<NonNullable<Parameters<TransferService['create']>[3]>>[0], id: string) => {
+      expect((await tx.query('select 1 from ops.transfer where id = $1', [id])).rows).toHaveLength(1);
+      seen.push(id);
+    };
+    const made = await transfers.create(input, now, undefined, record);
+    expect((await transfers.create(input, now, undefined, record)).id).toBe(made.id);
+    expect(seen).toEqual([made.id]);
+  });
+
   it('every state change appends history and an outbox row in the same transaction', async () => {
     const t = await transfers.create({ idempotencyKey: `h-${uuidv7()}`, kind: 'p2p', fromPartyId: uuidv7(), toPartyId: uuidv7(), amount: money(60_000n, 'ILS') }, now);
     await transfers.apply(t.id, 'submit', now);
