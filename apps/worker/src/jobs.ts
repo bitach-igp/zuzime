@@ -16,6 +16,7 @@ import { US_BANKING_FLAG } from '@zuz/api/institutions/us-banking';
 import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { NoticeGate } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
+import { MemberPreferences } from '@zuz/api/notify/zone';
 import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from '@zuz/api/intents/notices';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
 import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
@@ -194,6 +195,8 @@ const US_FUNDING_SWEEP_CYCLE_MS = 5 * 60_000;
 export function buildJobs({ app, db, registry, market, clock, runs, catalogue, metrics: injected, staffAlertEmail, loadNoticeTime }: JobDeps): Job[] {
   const s = app.services;
   const metrics = guarded(injected ?? stdoutMetrics);
+  // The load and per-diem notices keep the quiet hours of the zone in force for the member (T-2010).
+  const preferences = new MemberPreferences(new PostgresPreferenceStore(db), s.identity);
   const tokenEvents = new TokenEventsJob(s.inbound, cardIssuingProcessor({ provisioning: s.provisioning, settlement: s.settlement }), clock);
   // Billing events (T-0795): stored Stripe deliveries feed DunningService. Idle unless `billing.stripe` is on and billing is bound to a real vendor
   // (read on every run); the notice goes to the funder's most recently seen device with a push token, and nowhere when there is none.
@@ -215,7 +218,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     flags: s.flags,
     market,
     identity: s.identity,
-    notify: () => (registry.bindingFor('notify', market) ? new NotifyService(registry.resolve<NotifyPort>('notify', market), new PostgresPreferenceStore(db), clock) : undefined),
+    notify: () => (registry.bindingFor('notify', market) ? new NotifyService(registry.resolve<NotifyPort>('notify', market), preferences, clock) : undefined),
     metrics,
     ...(loadNoticeTime ? { time: loadNoticeTime } : {}),
   });
@@ -266,7 +269,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     notify: () => {
       if (!registry.bindingFor('notify', market)) return undefined;
       const port = registry.resolve<NotifyPort>('notify', market);
-      const service = new NotifyService(port, new PostgresPreferenceStore(db), clock);
+      const service = new NotifyService(port, preferences, clock);
       return { send: (partyId, n, key) => service.send(partyId, n, key), getDelivery: (id) => port.getDelivery(id) };
     },
     clock,

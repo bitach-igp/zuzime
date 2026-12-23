@@ -7,11 +7,13 @@ import type { ProjectionCardSweepRun } from './ledger/projection-card-sweep.ts';
 import { createApp } from '@zuz/api/app';
 import { PostgresIdentityRepository } from '@zuz/api/auth/pg-repository';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
-import { loadRegistry, type FeatureFlags } from '@zuz/api/billing/capabilities';
+import { loadRegistry, StaticFlags, type FeatureFlags } from '@zuz/api/billing/capabilities';
 import { decideKyb } from '@zuz/api/test-institution';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
+import { linkRef } from '@zuz/api/ops/external-ref';
 import type { Transfer } from '@zuz/api/transfers/service';
+import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
 import { NoticeGate, type GateNotice } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { createRegistry } from '@zuz/api/registry';
@@ -19,7 +21,7 @@ import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
-import { fixedClock, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
+import { fixedClock, MemberAccountSimulator, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
 const SRC = new URL('./', import.meta.url);
@@ -864,5 +866,89 @@ describe('notice-release (T-1852)', () => {
       await ndb.query('alter table notify.away rename to queued_notice');
     }
     expect(events).toEqual(['job_failed']);
+  });
+});
+
+// ---- T-2010 (REQ-NOT-001, TST-NOT-001): the jobs that tell a member read the zone of the phone's country ------------------------
+describe("the notices of the composed app keep the quiet hours of a +1 member's country (T-2010)", () => {
+  const NIGHT = new Date('2026-11-10T10:00:00Z'); // 05:00 in New York, 12:00 in Israel
+  const MORNING = new Date('2026-11-10T12:00:00Z'); // 07:00 in New York
+  const PROVIDER = 't2010-bank';
+  let zdb: TestDatabase;
+  let app: ReturnType<typeof createApp>;
+  let jobs: Job[];
+  let now = NIGHT;
+  const sent: Notification[] = [];
+  const bank = new MemberAccountSimulator(fixedClock(NIGHT.toISOString()) as AdvanceableClock);
+  const run = (name: string) => jobs.find((j) => j.name === name)!.run();
+
+  beforeAll(async () => {
+    zdb = await createTestDatabase();
+    const { registry } = createRegistry('sim', fixedClock(NIGHT.toISOString()) as AdvanceableClock);
+    const port: NotifyPort = { send: async (n) => ({ messageId: `m-${sent.push(n)}`, channel: n.channel, status: 'sent' }), getDelivery: () => Promise.reject(new Error('not used')) };
+    registry.register('notify', 't2010-notify', () => port);
+    registry.bind({ capability: 'notify', market: 'US', provider: 't2010-notify', mode: 'sim' });
+    registry.register('member-account', PROVIDER, () => bank);
+    registry.bind({ capability: 'member-account', market: 'US', provider: PROVIDER, mode: 'sim' });
+    const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true, 'wallet.perDiem': true });
+    app = createApp({ db: zdb, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
+    jobs = buildJobs({ app, db: zdb, registry, market: 'US', clock: () => now, runs: pgRunLog(zdb), catalogue: loadCatalogueConfig() });
+  }, 60_000);
+  afterAll(async () => zdb.close());
+  beforeEach(() => {
+    now = NIGHT;
+    sent.length = 0;
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  let members = 0;
+  async function member() {
+    const [partyId, phone] = [uuidv7(), `+1212555${String(2_010 + ++members)}`];
+    await app.services.identity.createUser({ partyId, phone, status: 'active', roles: [], createdAt: NIGHT.toISOString() });
+    return { partyId, phone };
+  }
+
+  it('the load notices', async () => {
+    const m = await member();
+    await app.services.loads.request(m.partyId, { memberPartyId: m.partyId, amount: { minor: '10000', currency: 'USD' }, method: 'ach', paymentMethodId: 'pm_declined' }, 't2010-load-1', now);
+    now = new Date(NIGHT.getTime() + 60_000);
+    expect(await run('load-sweep')).toMatchObject({ notices: { scanned: 1, deferred: 1, sent: 0 } });
+    expect(sent).toEqual([]);
+    now = MORNING;
+    expect(await run('load-sweep')).toMatchObject({ notices: { scanned: 1, deferred: 0, sent: 1 } });
+    expect(sent).toMatchObject([{ channel: 'sms', to: m.phone, template: 'wallet.load.failed' }]);
+  });
+
+  it('the per-diem notices', async () => {
+    const m = await member();
+    const [institution, enrolment] = [uuidv7(), uuidv7()];
+    await zdb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'US')`, [institution]);
+    await zdb.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [enrolment, institution, m.partyId]);
+    bank.fundHome('h:t2010', money(100_000n, 'USD'));
+    const opened = await bank.openAccount({ subjectId: enrolment, homeRef: 'h:t2010', owner: { firstName: 'Test', lastName: 'Owner', email: 'o@example.test', mobile: '+14155552010' } }, `perdiem-account:${enrolment}`);
+    if (opened.status === 'owner_rejected') throw new Error('unexpected');
+    await linkRef(zdb, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider: PROVIDER, externalId: opened.accountRef });
+    bank.credit(opened.accountRef, money(700n, 'USD'));
+    now = new Date(NIGHT.getTime() + 60_000);
+    expect(await run('per-diem-notices')).toMatchObject({ scanned: 1, deferred: 1, sent: 0 });
+    expect(sent).toEqual([]);
+    now = MORNING;
+    expect(await run('per-diem-notices')).toMatchObject({ scanned: 1, deferred: 0, sent: 1 });
+    expect(sent).toMatchObject([{ channel: 'sms', to: m.phone, template: 'wallet.perdiem.credit' }]);
+  });
+
+  it('the release of a stored text', async () => {
+    const m = await member();
+    await zdb.query(
+      `insert into notify.queued_notice (id, party_id, channel, template, category, data, idempotency_key, release_at, give_up_at, created_at)
+       values ($1, $2, 'sms', 'p2p.recipient_claimable', 'service', '{}', 't2010-stored', $3, $3::timestamptz + interval '48 hours', $3)`,
+      [uuidv7(), m.partyId, now],
+    );
+    expect(await run('notice-release')).toEqual({ sent: 0, dropped: 0, moved: 1, failed: 0 });
+    expect(await run('notice-release')).toEqual({ sent: 0, dropped: 0, moved: 0, failed: 0 });
+    now = MORNING;
+    expect(await run('notice-release')).toEqual({ sent: 1, dropped: 0, moved: 0, failed: 0 });
+    expect(sent.map((n) => n.to)).toEqual([m.phone]);
   });
 });

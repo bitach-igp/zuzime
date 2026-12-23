@@ -211,6 +211,25 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     expect(sentTo()).toEqual(['sms', 'sms', 'sms']);
   });
 
+  it('follows New York time for a +1 member who chose no zone, on one read of the account (T-2010)', async () => {
+    const m = await member({ token: null, phone: '+12125552010' });
+    const find = identity.findUser.bind(identity);
+    let reads = 0;
+    identity.findUser = (id) => ((reads += 1), find(id));
+    await propose(m, { expiresAt: at(5 * DAY) });
+    now = new Date('2026-11-11T04:30:00Z'); // 23:30 in New York
+    expect(await job().run()).toEqual(zero);
+    expect(reads).toBe(1);
+    now = new Date('2026-11-11T11:59:00Z');
+    expect(await job().run()).toEqual(zero);
+    now = new Date('2026-11-11T12:00:00Z'); // 07:00
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    now = new Date('2026-11-11T22:00:00Z'); // 17:00, and midnight in Israel
+    await propose(m, { expiresAt: at(5 * DAY) });
+    expect(await job().run()).toEqual({ ...zero, sent: 1 });
+    expect(sentTo()).toEqual(['sms', 'sms']);
+  });
+
   it('sends no SMS after a push refused in quiet hours, tries no more that night, and sends one message when they end', async () => {
     now = NIGHT;
     await propose(await member());
@@ -456,8 +475,15 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
     expect(calls).toHaveLength(4);
   });
 
-  it('counts a failed SMS against the SMS limit', async () => {
+  /** A member with the simulator's outage number, for whom it is day. */
+  const outage = async (): Promise<string> => {
     const m = await member({ token: null, phone: '+15550000001' });
+    await new PostgresPreferenceStore(db).set(m, { timeZone: 'Asia/Jerusalem' }, NOW);
+    return m;
+  };
+
+  it('counts a failed SMS against the SMS limit', async () => {
+    const m = await outage();
     for (let i = 0; i < 3; i += 1) {
       now = at(i * 11 * MIN);
       await propose(m);
@@ -612,7 +638,7 @@ describe('the proposal notice job (TST-AGT-006, TST-NOT-001)', () => {
   });
 
   it('never repeats an SMS whose outcome is unknown', async () => {
-    await propose(await member({ token: null, phone: '+15550000001' })); // the simulator's outage number
+    await propose(await outage());
     expect(await job().run()).toEqual({ ...zero, failed: 1 });
     now = at(HOUR);
     expect(await job().run()).toEqual(zero);
