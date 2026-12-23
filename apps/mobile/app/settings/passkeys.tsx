@@ -1,11 +1,14 @@
 // Settings, "Passkeys and devices" (T-1746, REQ-AUTH-006, REQ-AUTH-007): the member's passkeys, then the devices signed in, each with the
-// one action it has. The question opens under its own row and says what ends and what stays. A name is the member's own text, never a link.
+// one action it has, and "Add a passkey" (T-1747) where the platform can make one. The question opens under its own row and says what ends
+// and what stays. A name is the member's own text, never a link.
 import { useEffect, useMemo, type ReactElement } from 'react';
 import { View } from 'react-native';
 import { useApi, type MemberDevice, type MemberPasskey } from '../../src/api.ts';
 import { Banner, Button, Card, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
+import { useDevice } from '../../src/device.ts';
 import { intlLocale, t, useLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useAuthenticator } from '../../src/passkeys.ts';
 import { useSession } from '../../src/session.ts';
 import { useTheme } from '../../src/theme.ts';
 import { memberName } from '../(tabs)/home.model.ts';
@@ -14,9 +17,12 @@ import { canRemovePasskey, createPasskeysModel, passkeyKey, type PasskeysModel, 
 
 export default function PasskeysScreen() {
   const { passkeysAndDevices } = useApi();
-  const account = partyIdOf(useSession().accessToken());
+  const session = useSession();
+  const authenticator = useAuthenticator();
+  const deviceName = useDevice().info.model;
+  const account = partyIdOf(session.accessToken());
   // Another member gets a new model, so nothing read for the one before is drawn.
-  const model = useMemo(() => createPasskeysModel(passkeysAndDevices), [passkeysAndDevices, account]);
+  const model = useMemo(() => createPasskeysModel(passkeysAndDevices, { session, authenticator, deviceName }), [passkeysAndDevices, session, authenticator, deviceName, account]);
   return <PasskeysView model={model} />;
 }
 
@@ -52,7 +58,7 @@ export function PasskeysView({ model }: { model: PasskeysModel }) {
   const locale = useLocale();
   const th = useTheme();
   useEffect(() => void model.load(), [model]);
-  const waiting = s.busy || s.reading;
+  const waiting = s.busy || s.adding || s.reading;
   const thisDevice = t('passkeys.thisDevice', locale);
 
   const passkeyRow = (p: MemberPasskey, i: number): Row => ({
@@ -120,17 +126,20 @@ export function PasskeysView({ model }: { model: PasskeysModel }) {
   );
 
   return (
-    <Screen writing={s.busy} title={t('passkeys.title', locale)} testID="screen-passkeys">
+    <Screen writing={s.busy || s.adding} title={t('passkeys.title', locale)} testID="screen-passkeys">
       {section(
         'passkeys',
         'passkey',
         s.passkeys,
         passkeyRow,
-        s.passkeys.items.length === 1 ? (
-          <Txt tone="secondary" testID="passkeys-only">
-            {t('passkeys.only', locale)}
-          </Txt>
-        ) : null,
+        <>
+          {s.passkeys.items.length === 1 ? (
+            <Txt tone="secondary" testID="passkeys-only">
+              {t('passkeys.only', locale)}
+            </Txt>
+          ) : null}
+          {s.canAdd ? <Button label={t('passkeys.add', locale)} onPress={() => void model.add()} loading={s.adding} disabled={s.busy || s.reading} testID="passkeys-add" /> : null}
+        </>,
       )}
       {section(
         'devices',
