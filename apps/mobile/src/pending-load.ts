@@ -45,13 +45,15 @@ function shape(value: unknown): PendingLoad | undefined {
   const amount = b?.['amount'] as { minor?: unknown; currency?: unknown } | null | undefined;
   const currency = (v: unknown): v is 'USD' | 'ILS' => v === 'USD' || v === 'ILS';
   if (!r || !b || !amount || !isText(r.partyId) || !isText(r.key) || !isText(b['memberPartyId'])) return undefined;
-  const { method, purseCurrency, consent } = b;
+  const { method, purseCurrency, consent, enrolmentId } = b;
   if (typeof amount.minor !== 'string' || !/^\d+$/.test(amount.minor) || !currency(amount.currency) || !currency(purseCurrency)) return undefined;
   if (method !== 'card' && method !== 'apple_pay' && method !== 'google_pay' && method !== 'ach' && method !== 'hosted') return undefined;
   if (consent !== undefined && typeof consent !== 'boolean') return undefined;
+  // Never dropped in silence: a repeat without it would be another request.
+  if (enrolmentId !== undefined && !isText(enrolmentId)) return undefined;
   const answered = (r as { answered?: unknown }).answered;
   if (answered !== undefined && typeof answered !== 'boolean') return undefined;
-  return { ...(answered ? { answered } : {}), partyId: r.partyId, key: r.key, body: { memberPartyId: b['memberPartyId'], amount: { minor: amount.minor, currency: amount.currency }, method, purseCurrency, ...(consent === undefined ? {} : { consent }) } };
+  return { ...(answered ? { answered } : {}), partyId: r.partyId, key: r.key, body: { memberPartyId: b['memberPartyId'], amount: { minor: amount.minor, currency: amount.currency }, method, purseCurrency, ...(consent === undefined ? {} : { consent }), ...(enrolmentId === undefined ? {} : { enrolmentId }) } };
 }
 
 const parse = (raw: string): PendingLoad | undefined => {
