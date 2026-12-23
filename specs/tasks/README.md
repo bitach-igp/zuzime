@@ -1360,4 +1360,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2013](T-2013.md) | LED | A refund of a load and a ledger correction of that load take turns (after T-1998, T-2011; reviewer-money) | REQ-LED-001, REQ-WAL-005, REQ-ADM-002 | phase 1 · BUILT 2026-12-23 (#1447). |
 | [T-2022](T-2022.md) | OPS | The worker's app seals, opens and indexes personal data under the configured keys (after T-0022, T-0024; reviewer-money) | — | phase 1 · BUILT 2026-12-23 (#1438). |
 | [T-1976](T-1976.md) | CRD | A funder's card change is admitted and answered as the funder's read is (after T-1973; reviewer-money) | REQ-CRD-005 | phase 1 · CODED 2026-12-23 (#1453); the review is owed. |
-| [T-2024](T-2024.md) | WAL | What adding money and converting show is what was asked for and what happened (after T-1953; reviewer-money) | REQ-WAL-006, REQ-UX-001 | phase 1 · CODED 2026-12-23; the review is owed. |
+| [T-2024](T-2024.md) | WAL | What adding money and converting show is what was asked for and what happened (after T-1953; reviewer-money) | REQ-WAL-006, REQ-UX-001 | phase 1 · CODED 2026-12-23 (#1459); the review is owed. |
