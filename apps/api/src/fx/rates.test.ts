@@ -201,13 +201,13 @@ describe('T-0546: a feed rate that jumps is refused, and a manual rate runs out 
   it('T-1766: a decided deviation case, refused again, is open with no decision on it and is still one row', async () => {
     const active = (await r.current('USD/ILS', t(22 * 60_000)))!;
     const key = `fx_rate_deviation:USD/ILS:v${active.version}`;
-    const row = async () => (await db2.query(`select status, decided_by, decided_at, decision_note from ops.case where dedupe_key = $1`, [key])).rows;
+    const row = async () => (await db2.query(`select status, decided_by, decided_at, decision_note, resolved_at, resolved_by, resolution from ops.case where dedupe_key = $1`, [key])).rows;
     const refused = () => expect(r.publishFromPort('USD/ILS', 39_000_000n, t(23 * 60_000))).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
     await refused();
     for (const status of ['resolved', 'dismissed']) {
-      await db2.query(`update ops.case set status = $2, decided_by = 'finance-b', decided_at = $3, decision_note = 'Feed checked' where dedupe_key = $1`, [key, status, t(23 * 60_000)]);
+      await db2.query(`update ops.case set status = $2, decided_by = 'finance-b', decided_at = $3, decision_note = 'Feed checked', resolved_at = $3, resolved_by = '00000000-0000-7000-8000-000000000001', resolution = 'Feed checked' where dedupe_key = $1`, [key, status, t(23 * 60_000)]);
       await refused();
-      expect(await row(), status).toEqual([{ status: 'open', decided_by: null, decided_at: null, decision_note: null }]);
+      expect(await row(), status).toEqual([{ status: 'open', decided_by: null, decided_at: null, decision_note: null, resolved_at: null, resolved_by: null, resolution: null }]);
     }
   });
 
