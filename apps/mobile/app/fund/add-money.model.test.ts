@@ -1562,3 +1562,55 @@ describe('P07 the words of a rate that ran out (T-2032, TST-WAL-006)', () => {
     expect(t.model.store.get()).toMatchObject({ quote: undefined, notice: { key: 'fund.quote.ranOut' } });
   });
 });
+
+describe('P07 no word about the rate over a payment that was sent (T-2032, TST-WAL-006)', () => {
+  const usd = { minor: '10000', currency: 'USD' as const };
+  async function sent(opts: Parameters<typeof setup>[0] = {}) {
+    let now = NOW;
+    const t = setup({ now: () => now, ...opts });
+    await t.model.load();
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    /** The lock runs out, and the screen's clock ticks. */
+    const pass = () => {
+      now = new Date(NOW.getTime() + 31_000);
+      t.model.tick();
+    };
+    return { ...t, pass };
+  }
+  const silent = { quote: undefined, secondsLeft: 0, notice: undefined };
+
+  it('while the request is in flight', async () => {
+    let answer!: () => void;
+    const t = await sent({ onPost: () => new Promise<void>((resolve) => (answer = resolve)) });
+    const confirming = t.model.confirm();
+    await Promise.resolve();
+    t.pass();
+    expect(t.model.store.get()).toMatchObject({ sending: true, ...silent });
+    answer();
+    await confirming;
+  });
+
+  it('over a payment that is held because no answer came', async () => {
+    const t = await sent({ loads: [new Problem('PROVIDER_UNAVAILABLE', 503)] });
+    await t.model.confirm();
+    t.pass();
+    expect(t.model.store.get()).toMatchObject({ held: { unknown: true }, ...silent });
+  });
+
+  it('over a payment pending on its page, also before the lock ends', async () => {
+    const page = { url: 'https://pay.example/1', expiresAt: new Date(NOW.getTime() + 600_000).toISOString() };
+    const t = await sent({ loads: [{ id: 'l1', amount: usd, state: 'requires_action', action: { type: 'payment_page', ...page } }] });
+    await t.model.confirm();
+    expect(t.model.store.get().pending).toBeDefined();
+    t.model.tick();
+    expect(t.model.store.get()).toMatchObject(silent);
+  });
+
+  it('over a receipt', async () => {
+    const t = await sent();
+    await t.model.confirm();
+    t.pass();
+    expect(t.model.store.get()).toMatchObject({ receipt: { state: 'settled' }, ...silent });
+  });
+});

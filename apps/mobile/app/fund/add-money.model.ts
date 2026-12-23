@@ -500,8 +500,11 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       expire();
       const s = store.get();
       if (!s.quote) return;
+      // A payment held or received has no rate left to speak of.
+      if (s.held || s.receipt) return store.patch({ quote: undefined, secondsLeft: 0 });
       const left = secondsLeft(s.quote, deps.now());
-      if (left === 0) store.patch({ quote: undefined, secondsLeft: 0, notice: { key: 'fund.quote.ranOut' } });
+      // Nothing is said about the rate while the payment is being sent.
+      if (left === 0) store.patch({ quote: undefined, secondsLeft: 0, ...(s.sending ? {} : { notice: { key: 'fund.quote.ranOut' } }) });
       else if (left !== s.secondsLeft) store.patch({ secondsLeft: left });
     },
 

@@ -288,7 +288,9 @@ export function createFxModel(deps: FxDeps): FxModel {
       const s = store.get();
       if (!s.quote) return;
       const left = secondsLeft(s.quote, deps.now());
-      if (left === 0) store.patch({ quote: undefined, convertKey: undefined, secondsLeft: 0, notice: { key: 'fx.ranOut' } });
+      // Nothing is said about the rate over a conversion that is being sent, or was sent and got no answer.
+      const sent = s.converting || (quotedFor !== undefined && asks.keyOf(quotedFor) !== undefined);
+      if (left === 0) store.patch({ quote: undefined, convertKey: undefined, secondsLeft: 0, ...(sent ? {} : { notice: { key: 'fx.ranOut' } }) });
       else if (left !== s.secondsLeft) store.patch({ secondsLeft: left });
     },
     async confirm() {

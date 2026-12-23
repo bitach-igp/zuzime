@@ -885,3 +885,43 @@ describe('M11 the words of a rate that ran out (T-2032)', () => {
     expect(t.m.store.get()).toMatchObject({ quote: undefined, notice: { key: 'fx.ranOut' } });
   });
 });
+
+describe('M11 no word about the rate over a conversion that was sent (T-2032)', () => {
+  async function sent(convert: FxApi['convert'], asks = createUnansweredAsks()) {
+    const f = fakeFx();
+    let k = 0;
+    const m = createFxModel({ fx: { ...f.api, convert }, accounts: f.accounts, asks, newKey: () => `k${++k}`, now: f.nowRef });
+    await m.load();
+    m.setAmount('100');
+    await m.getQuote();
+    const pass = () => {
+      f.setNow(new Date(f.nowRef().getTime() + 31_000));
+      m.tick();
+    };
+    return { m, pass };
+  }
+
+  it('while converting, such as at the passkey', async () => {
+    let fail!: (e: unknown) => void;
+    let key!: string;
+    const asks = createUnansweredAsks();
+    const t = await sent((_, k) => new Promise((_resolve, reject) => ((key = k), (fail = reject))), asks);
+    const converting = t.m.confirm();
+    await Promise.resolve();
+    // Also once the list has settled its key: the request itself is still out.
+    asks.settle(key);
+    t.pass();
+    expect(t.m.store.get()).toMatchObject({ converting: true, quote: undefined, convertKey: undefined, notice: undefined });
+    fail(problem('STEP_UP_REQUIRED', 401));
+    await converting;
+  });
+
+  it('after a conversion that got no answer', async () => {
+    const t = await sent(async () => {
+      throw new Error('network');
+    });
+    await t.m.confirm();
+    t.pass();
+    expect(t.m.store.get()).toMatchObject({ quote: undefined, notice: undefined });
+  });
+});
