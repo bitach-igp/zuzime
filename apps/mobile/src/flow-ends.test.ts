@@ -45,7 +45,7 @@ const SHARED_MODULE_ONLY = [
 const HOLDS_BY_FLOW_END = ['pay/confirm', 'convert/index', 'card/lost', 'club/esim'];
 const NEVER_HOLDS = [
   // No header back: a tab's first screen, or an (auth) screen.
-  'pay/index', 'card/index', '(auth)/sign-in', '(auth)/consent', '(auth)/profile', '(auth)/invite', '(auth)/join', '(auth)/link',
+  'pay/index', 'card/index', '(tabs)/home', '(auth)/sign-in', '(auth)/consent', '(auth)/profile', '(auth)/invite', '(auth)/join', '(auth)/link',
   // The identity check goes Home as its own buttons do (T-1957).
   '(auth)/kyc',
   // Its writes are made on other screens.
