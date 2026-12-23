@@ -14,6 +14,7 @@ import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { ApiProvider, type Api } from '../../src/api.ts';
 import { RouterProvider } from '../../src/navigation.ts';
+import { mobileTheme } from '@zuz/tokens';
 import { createFundingLinksEntryModel, createFundingLinksModel } from './funding-links.model.ts';
 import ProfileSettingsScreen from './profile.tsx';
 import { FundingLinksRow, FundingLinksView } from './funding-links.tsx';
@@ -218,3 +219,16 @@ describe('the funding-links files follow the component rules', () => {
     }
   });
 });
+
+describe('Funding links in the app\u2019s look (T-1954)', () => {
+  it('each list is under a heading, and ending a link is the danger button, beside one primary', async () => {
+    mount('en');
+    await act(async () => undefined);
+    expect(screen.getAllByRole('heading').map((h) => h.textContent)).toEqual([COPY.en['fundingLinks.title'], COPY.en['fundingLinks.supportsYou'], COPY.en['fundingLinks.youSupport']]);
+    fireEvent.click(screen.getByTestId('funding-links-funders-0'));
+    const fill = (id: string) => getComputedStyle(screen.getByTestId(id)).backgroundColor;
+    expect(fill('funding-links-end')).toBe(rgb(mobileTheme.light.color.status.danger));
+    expect(fill('funding-links-invite')).toBe(rgb(mobileTheme.light.color.action.primary));
+  });
+});
+const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
