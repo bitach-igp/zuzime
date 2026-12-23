@@ -720,3 +720,122 @@ describe('PasskeyService writes against the account as it is (T-1889, REQ-AUTH-0
     });
   }
 });
+
+// TST-AUTH-006 (REQ-AUTH-006): what a phone is told when it is asked for a further passkey, and a credential that is stored already.
+describe('the options for a further passkey (T-2016)', () => {
+  let db: TestDatabase;
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  beforeAll(async () => {
+    db = await createTestDatabase();
+  });
+  afterAll(async () => db.close());
+
+  const taken = { code: 'IDEMPOTENCY_CONFLICT', message: 'That passkey is already on your account' };
+  const kinds: [string, () => InMemoryIdentityRepository | PostgresIdentityRepository][] = [
+    ['in memory', () => new InMemoryIdentityRepository()],
+    ['Postgres (PGlite)', () => new PostgresIdentityRepository(db, pii)],
+  ];
+  let seq = 0;
+
+  for (const [name, make] of kinds) {
+    describe(name, () => {
+      async function stack() {
+        const clock = fixedClock() as AdvanceableClock;
+        const repo = make();
+        const port = new AuthSimulator(clock);
+        const otp = new OtpService(port, repo, clock);
+        const tokens = new TokenService(repo, await generateSigningKey(), { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock });
+        const events = new MemoryAuthEvents();
+        const passkeys = new PasskeyService(port, repo, tokens, clock, otp, undefined, events);
+        const member = async () => {
+          const reg = await registerUser({ otp, passkeys }, `+97250${String(9_000_000 + ++seq)}`);
+          return { device: reg.device, principal: await tokens.verifyAccess(reg.tokens.accessToken) };
+        };
+        type Member = Awaited<ReturnType<typeof member>>;
+        const start = async (m: Member, deviceId: string) => (await passkeys.register({ principal: m.principal, deviceId, deviceName: deviceId })).options!;
+        const add = async (m: Member, deviceId: string, device = new SimPasskeyDevice()) => {
+          const response = await device.register(await start(m, deviceId));
+          await passkeys.register({ principal: m.principal, deviceId, deviceName: deviceId, response });
+          return device;
+        };
+        /** Everything a registration writes for the member: the passkey rows, the devices and the alerts. */
+        const written = async (m: Member) => ({
+          passkeys: await repo.listPasskeys(m.principal.partyId),
+          devices: await repo.listDevices(m.principal.partyId),
+          alerts: events.items.filter((e) => e.partyId === m.principal.partyId),
+        });
+        return { repo, port, passkeys, events, member, start, add, written };
+      }
+      const listed = (o: PasskeyRegistrationOptions) => (o as { excludeCredentials?: { type: string; id: string }[] }).excludeCredentials;
+
+      it('list every live passkey of the account, and neither a removed one nor another member’s', async () => {
+        const s = await stack();
+        const [noa, other] = [await s.member(), await s.member()];
+        const second = await s.add(noa, 'pixel-1');
+        const removed = await s.add(noa, 'ipad-1');
+        expect((await s.repo.withTransaction((tx) => tx.removePasskey(noa.principal.partyId, removed.credentialId.slice(-6)))).outcome).toBe('removed');
+        const list = listed(await s.start(noa, 'mac-1'));
+        expect(list).toHaveLength(2);
+        expect(list).toEqual(expect.arrayContaining([noa.device, second].map((d) => ({ type: 'public-key', id: d.credentialId }))));
+        expect(listed(await s.start(other, 'mac-1'))).toEqual([{ type: 'public-key', id: other.device.credentialId }]);
+      });
+
+      it('are the options the response is verified against', async () => {
+        const s = await stack();
+        const noa = await s.member();
+        const options = await s.start(noa, 'pixel-1');
+        const verify = vi.spyOn(s.port, 'verifyRegistration');
+        await s.passkeys.register({ principal: noa.principal, deviceId: 'pixel-1', deviceName: 'Pixel', response: await new SimPasskeyDevice().register(options) });
+        expect(verify).toHaveBeenCalledTimes(1);
+        expect(verify.mock.calls[0]![0]).toEqual(options);
+        expect(listed(verify.mock.calls[0]![0])).toEqual([{ type: 'public-key', id: noa.device.credentialId }]);
+      });
+
+      it('have no list for a sign-up or a recovery, and the same name in all three, with no id in it', async () => {
+        const s = await stack();
+        const noa = await s.member();
+        const { partyId } = noa.principal;
+        const signUp = (await s.passkeys.register({ otpSessionToken: 'tok-1', deviceId: 'd', deviceName: 'd' })).options!;
+        const recovery = await s.passkeys.recoveryOptions({ otpSessionToken: 'tok-2', deviceId: 'd', partyId });
+        const further = await s.start(noa, 'd');
+        expect(signUp).not.toHaveProperty('excludeCredentials');
+        expect(recovery).not.toHaveProperty('excludeCredentials');
+        for (const o of [signUp, recovery, further]) expect([o.userName, o.user.name, o.user.displayName]).toEqual(['Zuz member', 'Zuz member', 'Zuz member']);
+        expect([recovery.userId, further.userId]).toEqual([partyId, partyId]);
+        expect(signUp.userId).toMatch(/^pending:/);
+      });
+
+      it('a credential of the account sent again is refused, and no passkey, device or alert is written', async () => {
+        const s = await stack();
+        const noa = await s.member();
+        await s.add(noa, 'pixel-1');
+        const before = await s.written(noa);
+        await expect(s.add(noa, 'mac-1', noa.device)).rejects.toMatchObject(taken);
+        expect(await s.written(noa)).toEqual(before);
+      });
+
+      it('a credential of another account gets the same answer and stays where it is', async () => {
+        const s = await stack();
+        const [noa, other] = [await s.member(), await s.member()];
+        const before = [await s.written(noa), await s.written(other)];
+        await expect(s.add(noa, 'mac-1', other.device)).rejects.toMatchObject(taken);
+        expect([await s.written(noa), await s.written(other)]).toEqual(before);
+      });
+
+      it('a credential stored between the check and the write is refused, and its row stays as it was', async () => {
+        const s = await stack();
+        const [noa, other] = [await s.member(), await s.member()];
+        const device = new SimPasskeyDevice();
+        const emit = s.events.emit.bind(s.events);
+        const row = { credentialId: device.credentialId, partyId: other.principal.partyId, publicKey: 'cGs', counter: 0, deviceId: 'pixel-2', deviceName: 'Pixel', createdAt: '2026-12-23T09:00:00.000Z' };
+        s.events.emit = async (e) => {
+          await emit(e);
+          await s.repo.addPasskey(row);
+        };
+        await expect(s.add(noa, 'mac-1', device)).rejects.toMatchObject(taken);
+        expect(await s.repo.findPasskey(device.credentialId)).toMatchObject(row);
+        expect((await s.repo.listDevices(noa.principal.partyId)).map((d) => d.deviceId)).toEqual(['iphone-1']);
+      });
+    });
+  }
+});

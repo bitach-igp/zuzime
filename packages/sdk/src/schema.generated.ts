@@ -3742,6 +3742,46 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/me/devices": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * My signed-in devices
+         * @description REQ-AUTH-007 (T-1745). Access token only, no step-up. The caller's devices with a live session, the last seen first: the id that `removeMyDevice` takes, the name typed with the newest passkey registered on the device (none when it has no passkey), when it was first and last seen, and whether it is the device that asks. Never the push token. An assistant the member connected is not a device and is not listed.
+         */
+        readonly get: operations["listMyDevices"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/me/devices/{deviceId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        readonly post?: never;
+        /**
+         * Sign one of my other devices out
+         * @description REQ-AUTH-007, REQ-AUTH-002 (T-1745). Access token and a step-up of this session younger than 5 minutes. Every session of the caller on that device ends, with its access tokens, refresh tokens and step-ups, and the device's push token is cleared; another member signed in on the same device is not touched. The passkeys registered on the device are not touched either and sign in again: `removeMyPasskey` removes one. No Idempotency-Key: a repeat finds nothing and is 404. Errors: 401 STEP_UP_REQUIRED; 409 IDEMPOTENCY_CONFLICT for the device that asks, which uses `signOut`; 404 NOT_FOUND, one answer for a device of another member, an unknown one and one with no live session.
+         */
+        readonly delete: operations["removeMyDevice"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/me/display-name": {
         readonly parameters: {
             readonly query?: never;
@@ -3852,6 +3892,46 @@ export interface paths {
          * @description REQ-NOT-001. Send any of the fields; a field left out keeps its stored value. `language` null clears the choice. `optOut` replaces the list; it takes `money`, `service` and `marketing` only, since security alerts, emergency messages and sign-in codes always arrive. `timeZone` is a time zone name such as `Europe/London`, not an offset. `quietHours` hold back text messages (SMS and WhatsApp) and e-mail only; a push notification is sent at any hour. Equal `start` and `end` turn quiet hours off. Which messages read these choices today is stated on getNotificationPreferences. An empty body, an unknown field or a bad value answers VALIDATION_FAILED and changes nothing.
          */
         readonly patch: operations["updateNotificationPreferences"];
+        readonly trace?: never;
+    };
+    readonly "/me/passkeys": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * My passkeys
+         * @description REQ-AUTH-006 (T-1744). Access token only, no step-up. The caller's own passkeys, newest first: the last 6 characters of the credential id (`credentialIdHint`), the name typed for the device, when it was added and last used, and whether it was registered on the device that asks. Never the full id, the public key or the counter.
+         */
+        readonly get: operations["listMyPasskeys"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/me/passkeys/{credentialId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        readonly post?: never;
+        /**
+         * Remove one of my passkeys, never the last
+         * @description REQ-AUTH-006, REQ-AUTH-002 (T-1744). Access token and a step-up of this session younger than 5 minutes. The path names the passkey by the `credentialIdHint` of the list. It no longer signs in and no longer completes a step-up; every session of the device it was registered on ends, except the caller's own, and that device's push token is cleared unless it is the caller's device. The member's other remaining sessions stay signed in and must confirm again before a protected step. No Idempotency-Key: a repeat finds nothing and is 404. Errors: 401 STEP_UP_REQUIRED; 404 NOT_FOUND, one answer for another member's, an unknown and a removed passkey; 409 IDEMPOTENCY_CONFLICT for the last one, which stays also when Apple or Google is linked, and, with `reason` `ambiguous_hint`, when two of the caller's own share the hint.
+         */
+        readonly delete: operations["removeMyPasskey"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
         readonly trace?: never;
     };
     readonly "/me/preferences": {
@@ -6780,6 +6860,25 @@ export interface components {
             readonly en: string;
             readonly he: string;
         };
+        readonly MemberDevice: {
+            /** @description Whether it is the device that asks */
+            readonly current: boolean;
+            /** @description Chosen by the device: untrusted text, sent back to `removeMyDevice` as it is given here. The ids `.` and `..`, which a URL path drops, are given as `%2E` and `%2E%2E` */
+            readonly deviceId: string;
+            /** Format: date-time */
+            readonly firstSeenAt: string;
+            /**
+             * Format: date-time
+             * @description The last sign-in on the device or the last passkey registered there; a refresh does not change it
+             */
+            readonly lastSeenAt: string;
+            /** @description Typed by the member; untrusted text, shown as text */
+            readonly name?: string;
+        };
+        readonly MemberDeviceList: {
+            /** @description Last seen first */
+            readonly items: readonly components["schemas"]["MemberDevice"][];
+        };
         readonly MemberIntent: {
             readonly amount?: components["schemas"]["Money"];
             /** @description card_purchase only: the minutes an approval stays usable */
@@ -6842,6 +6941,22 @@ export interface components {
         };
         readonly MemberIntentPage: {
             readonly items: readonly components["schemas"]["MemberIntent"][];
+        };
+        readonly MemberPasskey: {
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** @description The last 6 characters of the credential id; never the full id */
+            readonly credentialIdHint: string;
+            /** @description Whether it was registered on the device that asks */
+            readonly currentDevice: boolean;
+            /** @description Typed by the member; untrusted text, shown as text */
+            readonly deviceName?: string;
+            /** Format: date-time */
+            readonly lastUsedAt?: string;
+        };
+        readonly MemberPasskeyList: {
+            /** @description Newest first */
+            readonly items: readonly components["schemas"]["MemberPasskey"][];
         };
         /** @description A member's own payout as they read it (T-1774). The full IBAN is never returned. */
         readonly MemberPayout: {
@@ -14197,6 +14312,52 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listMyDevices: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The caller's signed-in devices */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MemberDeviceList"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly removeMyDevice: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                /** @description The `deviceId` of the list, percent-encoded as one path segment */
+                readonly deviceId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Signed out */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly getDisplayName: {
         readonly parameters: {
             readonly query?: never;
@@ -14391,6 +14552,52 @@ export interface operations {
                 content: {
                     readonly "application/json": components["schemas"]["NotificationPreferences"];
                 };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listMyPasskeys: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The caller's passkeys */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MemberPasskeyList"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly removeMyPasskey: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                /** @description The `credentialIdHint` of one of the caller's own passkeys (6 characters) */
+                readonly credentialId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Removed */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
             readonly default: components["responses"]["Problem"];
         };
