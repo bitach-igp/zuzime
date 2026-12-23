@@ -5,6 +5,7 @@ import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { useRouter } from '../../src/navigation.ts';
 import { usePayModel } from './index.tsx';
 import { formatMoney, parseAmount, splitPreview, type PayModel } from './pay.model.ts';
 
@@ -23,9 +24,14 @@ export function SplitView({ model }: { model: PayModel }) {
   const totalProblem = s.split.totalText.trim() && 'problem' in parsed ? parsed.problem : undefined;
   const made = s.split.created !== undefined;
   const leave = useFlowEnd(made ? { href: FLOW_HOME } : {});
+  const router = useRouter();
+  useStore(model.asks);
+  const unanswered = !s.busy && !made && model.unanswered('split');
+  const toInbox = { label: t('pay.ask.check', locale), onPress: () => router.push('/pay/inbox') };
   return (
     <Screen title={t('pay.split.title', locale)} testID="screen-pay-split" footer={made ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.split.action', locale, { n })} onPress={() => void model.createSplit()} loading={s.busy} disabled={!preview} testID="split-create" />}>
-      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="split-error" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} {...(s.error.key === 'pay.ask.conflict' ? { action: toInbox } : {})} testID="split-error" /> : null}
+      {unanswered ? <Banner tone={s.heldBack ? 'warning' : 'info'} body={t('pay.ask.unanswered', locale)} action={toInbox} testID="split-unanswered" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="split-notice" /> : null}
       <TextField label={t('pay.split.total', locale)} value={s.split.totalText} onChangeText={model.setSplitTotal} keyboardType="decimal-pad" testID="split-total" {...(totalProblem ? { error: t(totalProblem, locale) } : {})} />
       <Card>

@@ -19,6 +19,7 @@ import { href, type Router } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { toE164 } from '../../src/phone.ts';
 import type { SpentFlows } from '../../src/spent-flows.ts';
+import { createAskGate, keyEnds, unansweredAsks, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 
 export type PayMode = 'loading' | 'ready' | 'error';
 export interface Problem {
@@ -180,6 +181,8 @@ export interface PayState {
   unchecked: boolean;
   /** T-1957: the request was sent; typing the person or the amount again clears it. */
   sent: boolean;
+  /** T-1959: the last press of a request or a split made no call: an earlier one has no answer and this is another. */
+  heldBack: boolean;
   error?: Problem | undefined;
   notice?: Problem | undefined;
 }
@@ -203,6 +206,8 @@ export interface PayDeps {
   whoHandoff?: WhoHandoff | undefined;
   /** T-1957: the passes that left the phone. The app always gives it; absent, the address carries no id and nothing is checked. */
   spent?: SpentFlows | undefined;
+  /** T-1959: the keys of requests and splits with no answer; defaults to the app's one set, so another screen finds them. */
+  asks?: UnansweredAsks | undefined;
   locale?: Locale;
 }
 
@@ -434,6 +439,10 @@ export interface PayModel {
   previewSend(): Promise<void>;
   send(): Promise<void>;
   cancelHold(): Promise<void>;
+  /** T-1959: the open keys, for a screen to follow. */
+  asks: UnansweredAsks['store'];
+  /** T-1959: a request, or a split, of this member has no answer. */
+  unanswered(kind: 'request' | 'split'): boolean;
   /** M16. */
   request(): Promise<void>;
   /** M17. */
@@ -476,6 +485,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     unanswered: openedAs === 'unanswered',
     unchecked: openedAs === 'unreadable',
     sent: false,
+    heldBack: false,
     busy: false,
     canScan: false,
     canPickContact: false,
@@ -491,6 +501,14 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     const p = problemFor(e, locale);
     if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
     store.patch({ busy: false, error: p });
+  };
+  const asks = deps.asks ?? unansweredAsks;
+  const mayAsk = createAskGate(asks);
+  /** T-1959: with the key still open the screen's own line says what to do, so no other error goes beside it. */
+  const askFailed = (e: unknown) => {
+    if (!keyEnds(e)) return store.patch({ busy: false, error: undefined });
+    if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' })) return store.patch({ busy: false, error: { key: 'pay.ask.conflict' } });
+    fail(e);
   };
   const handoff = deps.whoHandoff ?? sharedWhoHandoff;
   /** Keeps what the `who` step holds for the next screen and for going back; only while the wizard is on. */
@@ -984,6 +1002,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         fail(e);
       }
     },
+    asks: asks.store,
+    unanswered: (kind) => asks.open(deps.me, kind),
     async request() {
       const s = store.get();
       // T-1957: one request at a time, and a sent one is not sent again until it is typed again.
@@ -991,16 +1011,19 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       if (!recipientOk()) return;
       const r = parseAmount(s.amountText, s.currency);
       if ('problem' in r) return store.patch({ error: { key: r.problem } });
-      store.patch({ busy: true, error: undefined, notice: undefined });
+      const to = s.recipient.trim();
+      const ask = { member: deps.me, kind: 'request', intent: [to.toLowerCase(), r.amount.minor.toString(), r.amount.currency, s.note] };
+      if (!mayAsk(ask)) return store.patch({ heldBack: true, error: undefined, notice: undefined });
+      store.patch({ busy: true, heldBack: false, error: undefined, notice: undefined });
       const flow = leaving();
       try {
-        await deps.pay.createRequest({ payerPartyId: s.recipient.trim(), amount: toWire(r.amount), ...(s.note ? { note: s.note } : {}) }, deps.newKey());
+        await asks.send(ask, deps.newKey, (key) => deps.pay.createRequest({ payerPartyId: to, amount: toWire(r.amount), ...(s.note ? { note: s.note } : {}) }, key), (a) => typeof a === 'object' && a !== null);
         answered(flow);
         store.patch({ busy: false, sent: true, notice: { key: 'pay.request.sent' }, amountText: '', note: '' });
         await refreshRequests().catch(() => undefined);
       } catch (e) {
         failed(flow, e);
-        fail(e);
+        askFailed(e);
       }
     },
     setSplitTotal(v) {
@@ -1022,14 +1045,18 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       if ('problem' in r) return store.patch({ error: { key: r.problem } });
       if (s.split.participants.length === 0) return store.patch({ error: { key: 'pay.split.noOthers' } });
       if (!splitPreview(r.amount, s.split.participants.length)) return store.patch({ error: { key: 'pay.split.tooSmall' } });
-      store.patch({ busy: true, error: undefined, notice: undefined });
+      // The people in any order are the same split.
+      const people = s.split.participants.map((p) => p.toLowerCase()).sort();
+      const ask = { member: deps.me, kind: 'split', intent: [r.amount.minor.toString(), r.amount.currency, people.join(' '), s.note] };
+      if (!mayAsk(ask)) return store.patch({ heldBack: true, error: undefined, notice: undefined });
+      store.patch({ busy: true, heldBack: false, error: undefined, notice: undefined });
       try {
-        const created = await deps.pay.createSplit({ total: toWire(r.amount), participants: s.split.participants, ...(s.note ? { note: s.note } : {}) }, deps.newKey());
+        const created = await asks.send(ask, deps.newKey, (key) => deps.pay.createSplit({ total: toWire(r.amount), participants: s.split.participants, ...(s.note ? { note: s.note } : {}) }, key), (a) => Array.isArray(a?.requests));
         // T-1957: the total and the people go, so a second press cannot make it twice.
         store.set((cur) => ({ ...cur, busy: false, split: { totalText: '', participants: [], created }, notice: { key: 'pay.split.created', vars: { n: created.requests.length } } }));
         await refreshRequests().catch(() => undefined);
       } catch (e) {
-        fail(e);
+        askFailed(e);
       }
     },
     async payRequest(id) {

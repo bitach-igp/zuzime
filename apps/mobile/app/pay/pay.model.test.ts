@@ -15,6 +15,7 @@ import { COPY } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createSpentFlows, type SpentFlows } from '../../src/spent-flows.ts';
+import { createUnansweredAsks, unansweredAsks, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 import { askedByLine, askLine, available, buildQr, convertedTo, createPayModel, CONTEXT_CATEGORIES, createWhoHandoff, defaultPurse, formatMoney, inboxView, parseAmount, parseQr, partyIdOf, problemFor, purseOptions, recipientLabel, splitPreview, whoStepsOf, QUALIFICATION_BASES, WHO_NAME_MAX, WHO_STEPS, type PayDeps } from './pay.model.ts';
 
 const ME = '11111111-1111-7111-8111-111111111111';
@@ -2404,5 +2405,268 @@ describe('the spent pass (T-1957)', () => {
     t.model.setRecipient(BOB);
     expect(t.model.store.get().sent).toBe(false);
     expect(t.model.store.get().flow).not.toBe(flow);
+  });
+});
+
+// T-1959 (REQ-PAY-004, REQ-PAY-005): one tap, or a tap and its retries, makes one request or one split, whatever happens to the answer.
+describe('TST-PAY-004, TST-PAY-005 one key until the answer is known (T-1959)', () => {
+  type Answer = 'ok' | 'lost' | '500' | 'timeout' | 'unreadable' | 'empty' | 'hold' | ApiError;
+  /** A server that keeps keys: what a key made it answers again. A refusal makes nothing; every other answer is lost after the making. */
+  function server() {
+    const made = new Map<string, unknown>();
+    const keys: string[] = [];
+    const script: Answer[] = [];
+    const held: (() => void)[] = [];
+    let n = 0;
+    const answer = async <T,>(key: string, make: (id: string) => T): Promise<T> => {
+      keys.push(key);
+      const a = script.shift() ?? 'ok';
+      if (a instanceof ApiError) throw a;
+      if (!made.has(key)) made.set(key, make(`made-${++n}`));
+      const out = made.get(key) as T;
+      if (a === 'lost') throw new TypeError('Network request failed');
+      if (a === '500') throw refusal('PROVIDER_UNAVAILABLE', 500);
+      if (a === 'timeout') throw new DOMException('The operation timed out', 'TimeoutError');
+      if (a === 'unreadable') throw new SyntaxError('Unexpected token <');
+      if (a === 'empty') return undefined as T;
+      if (a === 'hold') await new Promise<void>((r) => held.push(r));
+      return out;
+    };
+    const api: PayApi = {
+      ...fakePay().api,
+      createRequest: (input, key) => answer(key, (id) => ({ id, requesterPartyId: ME, payerPartyId: input.payerPartyId, amount: input.amount, status: 'open', createdAt: NOW.toISOString(), expiresAt: NOW.toISOString() }) as PaymentRequest),
+      createSplit: (input, key) => answer(key, (id) => ({ id, total: input.total, share: input.total, requests: input.participants.map((p) => ({ id: `${id}-${p}` })) }) as unknown as Split),
+    };
+    return { api, made, keys, script, held };
+  }
+  type Server = ReturnType<typeof server>;
+
+  let n = 0;
+  const screenOn = (s: Server, asks: UnansweredAsks, over: Partial<PayDeps> = {}) =>
+    createPayModel({ pay: s.api, router: memoryRouter('/pay'), newKey: () => `key-${++n}`, now: () => NOW, me: ME, asks, ...over });
+  const KINDS = {
+    request: {
+      type: (m: ReturnType<typeof screenOn>, v: { amount?: string; to?: string; note?: string; people?: string[] } = {}) => {
+        m.setRecipient(v.to ?? BOB);
+        m.setAmount(v.amount ?? '50');
+        m.setNote(v.note ?? 'rent');
+      },
+      press: (m: ReturnType<typeof screenOn>) => m.request(),
+    },
+    split: {
+      type: (m: ReturnType<typeof screenOn>, v: { amount?: string; to?: string; note?: string; people?: string[] } = {}) => {
+        for (const p of m.store.get().split.participants) m.removeParticipant(p);
+        for (const p of v.people ?? [v.to ?? BOB, CAL]) m.addParticipant(p);
+        m.setSplitTotal(v.amount ?? '50');
+        m.setNote(v.note ?? 'rent');
+      },
+      press: (m: ReturnType<typeof screenOn>) => m.createSplit(),
+    },
+  } as const;
+
+  describe.each(['request', 'split'] as const)('a %s', (kind) => {
+    const { type, press } = KINDS[kind];
+    const setup = (...script: Answer[]) => {
+      const s = server();
+      s.script.push(...script);
+      const asks = createUnansweredAsks();
+      const m = screenOn(s, asks);
+      type(m);
+      return { s, asks, m };
+    };
+    const done = (m: ReturnType<typeof screenOn>) => (kind === 'request' ? m.store.get().sent : m.store.get().split.created !== undefined);
+
+    it('a double tap is one call', async () => {
+      const t = setup();
+      await Promise.all([press(t.m), press(t.m)]);
+      expect([t.s.keys.length, t.s.made.size, done(t.m)]).toEqual([1, 1, true]);
+    });
+
+    it.each(['lost', '500', 'timeout', 'unreadable', 'empty'] as const)('a %s answer and a retry: one key, one made', async (a) => {
+      const t = setup(a);
+      await press(t.m);
+      expect([done(t.m), t.m.unanswered(kind), t.m.store.get().busy, t.m.store.get().error]).toEqual([false, true, false, undefined]);
+      await press(t.m);
+      expect(t.s.keys).toEqual([t.s.keys[0], t.s.keys[0]]);
+      expect([t.s.made.size, done(t.m), t.m.unanswered(kind)]).toEqual([1, true, false]);
+    });
+
+    it('leaving and coming back finds the key', async () => {
+      const t = setup('lost');
+      await press(t.m);
+      t.m.leave();
+      const again = screenOn(t.s, t.asks);
+      expect(again.unanswered(kind)).toBe(true);
+      type(again);
+      await press(again);
+      expect([new Set(t.s.keys).size, t.s.made.size, done(again)]).toEqual([1, 1, true]);
+    });
+
+    it('the late answer of the first call changes nothing on the screen that retried', async () => {
+      const t = setup('hold');
+      const first = press(t.m);
+      const again = screenOn(t.s, t.asks);
+      type(again);
+      await press(again);
+      const shown = again.store.get();
+      t.s.held[0]!();
+      await first;
+      expect(again.store.get()).toBe(shown);
+      expect([new Set(t.s.keys).size, t.s.made.size, t.asks.store.get().items]).toEqual([1, 1, []]);
+    });
+
+    it('after a 201 the same intent again is a new one', async () => {
+      const t = setup();
+      await press(t.m);
+      type(t.m);
+      await press(t.m);
+      expect([new Set(t.s.keys).size, t.s.made.size]).toEqual([2, 2]);
+    });
+
+    it.each([
+      ['VALIDATION_FAILED', 400],
+      ['FORBIDDEN', 403],
+      ['NOT_FOUND', 404],
+      ['LIMIT_EXCEEDED', 422],
+    ] as const)('after the refusal %s the same intent has a new key', async (code, status) => {
+      const t = setup(refusal(code, status));
+      await press(t.m);
+      expect([t.m.unanswered(kind), t.m.store.get().error !== undefined]).toEqual([false, true]);
+      await press(t.m);
+      expect(new Set(t.s.keys).size).toBe(2);
+    });
+
+    it.each([
+      ['RATE_LIMITED', 429],
+      ['VALIDATION_FAILED', 408],
+    ] as const)('after %s %i it has the same key', async (code, status) => {
+      const t = setup(refusal(code, status));
+      await press(t.m);
+      expect(t.m.unanswered(kind)).toBe(true);
+      await press(t.m);
+      expect(new Set(t.s.keys).size).toBe(1);
+    });
+
+    const changes: [string, Parameters<typeof type>[1]][] =
+      kind === 'request'
+        ? [['amount', { amount: '51' }], ['person', { to: CAL }], ['note', { note: 'food' }]]
+        : [['total', { amount: '51' }], ['people', { people: [BOB] }], ['note', { note: 'food' }]];
+    it.each(changes)('a changed %s with a key open: held on the first press, a new key on the second, the first key on changing back', async (_n, change) => {
+      const t = setup('lost', 'lost');
+      await press(t.m);
+      type(t.m, change);
+      await press(t.m);
+      expect([t.s.keys.length, t.m.store.get().heldBack, t.m.unanswered(kind)]).toEqual([1, true, true]);
+      await press(t.m);
+      expect([t.s.keys.length, new Set(t.s.keys).size, t.m.store.get().heldBack]).toEqual([2, 2, false]);
+      type(t.m);
+      await press(t.m);
+      expect(t.s.keys[2]).toBe(t.s.keys[0]);
+      expect([t.s.made.size, done(t.m)]).toEqual([2, true]);
+    });
+
+    it('another currency is another intent', async () => {
+      const t = setup('lost');
+      await press(t.m);
+      t.m.setCurrency('USD');
+      await press(t.m);
+      expect(t.s.keys.length).toBe(1);
+      await press(t.m);
+      expect(new Set(t.s.keys).size).toBe(2);
+    });
+
+    it('the same amount written another way is the same intent', async () => {
+      const t = setup('lost');
+      await press(t.m);
+      type(t.m, { amount: '50.00' });
+      await press(t.m);
+      expect([t.s.keys.length, new Set(t.s.keys).size]).toEqual([2, 1]);
+    });
+
+    it('IDEMPOTENCY_CONFLICT drops the key and says to look at the requests first', async () => {
+      const t = setup('lost', refusal('IDEMPOTENCY_CONFLICT', 409));
+      await press(t.m);
+      await press(t.m);
+      expect([t.m.store.get().error, t.m.unanswered(kind)]).toEqual([{ key: 'pay.ask.conflict' }, false]);
+      await press(t.m);
+      expect([t.s.keys.length, new Set(t.s.keys).size]).toEqual([3, 2]);
+    });
+
+    it('another member on the same phone never gets the key', async () => {
+      const t = setup('lost');
+      await press(t.m);
+      const other = screenOn(t.s, t.asks, { me: ORG_A });
+      expect(other.unanswered(kind)).toBe(false);
+      type(other);
+      await press(other);
+      expect(new Set(t.s.keys).size).toBe(2);
+    });
+
+    it('a model with no store named uses the one of the app', async () => {
+      unansweredAsks.clear();
+      const s = server();
+      s.script.push('lost');
+      const first = screenOn(s, unansweredAsks, { asks: undefined });
+      type(first);
+      await press(first);
+      const again = screenOn(s, unansweredAsks, { asks: undefined });
+      type(again);
+      await press(again);
+      unansweredAsks.clear();
+      expect([new Set(s.keys).size, s.made.size]).toEqual([1, 1]);
+    });
+  });
+
+  it('a split with the people in another order is the same intent', async () => {
+    const s = server();
+    s.script.push('lost');
+    const m = screenOn(s, createUnansweredAsks());
+    KINDS.split.type(m, { people: [BOB, CAL] });
+    await m.createSplit();
+    KINDS.split.type(m, { people: [CAL, BOB] });
+    await m.createSplit();
+    expect([s.keys.length, new Set(s.keys).size, s.made.size]).toEqual([2, 1, 1]);
+  });
+
+  it('a request and a split do not hold each other back', async () => {
+    const s = server();
+    s.script.push('lost');
+    const asks = createUnansweredAsks();
+    const r = screenOn(s, asks);
+    KINDS.request.type(r);
+    await r.request();
+    const m = screenOn(s, asks);
+    expect(m.unanswered('split')).toBe(false);
+    KINDS.split.type(m);
+    await m.createSplit();
+    expect(s.made.size).toBe(2);
+  });
+
+  it('a request under a spent pass opens empty, and the same intent typed again finds the key (T-1957)', async () => {
+    const s = server();
+    s.script.push('lost');
+    const asks = createUnansweredAsks();
+    const spent = createSpentFlows(undefined, () => NOW);
+    const first = screenOn(s, asks, { spent });
+    KINDS.request.type(first);
+    const flow = first.store.get().flow;
+    await first.request();
+    const again = createPayModel({ pay: s.api, router: memoryRouter('/pay/request'), newKey: () => 'never', now: () => NOW, me: ME, asks, spent }, { flow, recipient: BOB, amountText: '50', note: 'rent' });
+    expect([again.store.get().amountText, again.store.get().note]).toEqual(['', '']);
+    KINDS.request.type(again);
+    await again.request();
+    expect([new Set(s.keys).size, s.made.size]).toEqual([1, 1]);
+  });
+
+  it('a held press marks no pass as spent (T-1957)', async () => {
+    const s = server();
+    s.script.push('lost');
+    const spent = createSpentFlows(undefined, () => NOW);
+    const m = screenOn(s, createUnansweredAsks(), { spent });
+    KINDS.request.type(m);
+    await m.request();
+    KINDS.request.type(m, { amount: '51' });
+    await m.request();
+    expect([s.keys.length, spent.check(ME, m.store.get().flow)]).toEqual([1, 'free']);
   });
 });
