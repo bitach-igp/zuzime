@@ -160,8 +160,9 @@ describe('TST-WAL-003 load notices in the worker (T-1783)', () => {
     await w.load(true);
     const money_ = await new LoadWorkflow(w.app.services.loads, w.built.registry.resolve('funding', 'US'), () => now).sweep();
     w.channel.throwAll = true;
-    const { notices, ...report } = await w.cycle();
+    const { notices, followed, ...report } = await w.cycle();
     expect(report).toEqual(money_);
+    expect(followed).toMatchObject({ taken: 0, errors: [] });
     expect(notices).toEqual(counts({ scanned: 1, failed: 1 }));
     expect(w.errors()).toEqual(['notify']);
     w.channel.throwAll = false;
@@ -174,7 +175,7 @@ describe('TST-WAL-003 load notices in the worker (T-1783)', () => {
     vi.spyOn(w.flags, 'isOn').mockRejectedValue(new Error('+12125550000 unreadable'));
     vi.spyOn(LoadWorkflow.prototype, 'sweep').mockResolvedValue({ attempted: 3 } as never);
     const report = await w.cycle();
-    expect(report).toEqual({ attempted: 3, notices: { error: true } });
+    expect(report).toEqual({ attempted: 3, followed: expect.any(Object), notices: { error: true } });
     expect(w.errors()).toEqual(['notify']);
   });
 

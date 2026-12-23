@@ -4,7 +4,8 @@
 // The amount is set aside before the vendor is asked (T-2011): wallet → the member's `pending` under `{key}:hold`,
 // posted only while the wallet holds it. The vendor's yes posts pending → partner_settlement under `{key}:settle`; its no
 // returns the amount under `{key}:hold:reversal` and the refund ends `failed`, final for that load. While the answer is not
-// known the refund stays `submitted` with the amount aside, and the next Close takes it up from the step it stopped at. A
+// known the refund stays `submitted` with the amount aside, and the next Close, or the worker's sweep (T-2014,
+// refund-follow.ts), takes it up from the step it stopped at, at the provider that holds its load and at no other. A
 // wallet that is short when the amount is to be set aside ends the refund `cancelled`, never sent; a later Close refunds the
 // load under the key with a number (`:2`, `:3`). A refund submitted before T-2011 has no set-aside and settles from the wallet.
 // A load is refunded only while each of its journals is in force (T-2013), read at the create and at the submit under the lock of the load's row,
@@ -248,7 +249,10 @@ export class ClosureService {
     return this.settle(partyId, now);
   }
 
-  /** GET /me/closure: where the closure stands; pending refunds are asked about at the vendor. */
+  /**
+   * GET /me/closure: where the closure stands; pending refunds are asked about at the vendor. It sends no refund, and like the worker it takes no
+   * closing step for a refund made before the member's latest recovery (T-2014): then it answers `open`, and the member's next Close closes.
+   */
   async status(partyId: string, now: Date): Promise<ClosureView> {
     const user = await this.d.identity.findUser(partyId);
     if (!user) throw new DomainError('NOT_FOUND', 'Account not found');
@@ -263,24 +267,51 @@ export class ClosureService {
       const refundId = refundIds.get(t.id);
       if (refundId && t.state === 'submitted') await this.applyRefund(t, await this.readRefund(refundId), now);
     }
-    return this.settle(partyId, now);
+    return this.settle(partyId, now, open[0]);
+  }
+
+  /**
+   * The worker's turn of one refund that is under way (T-2014): the steps of a Close from the one it stopped at, and when they leave it settled the
+   * closing step with all its gates. It begins no refund. It never goes on with a Close that was asked for before the member's latest account
+   * recovery: a refund of it that was not sent `waits` while the hold lasts and then ends `cancelled`, its set-aside back in the wallet; one that was
+   * sent is followed to its end, and the account is not closed. An account that this leaves open is closed by the member's next Close.
+   */
+  async follow(refundId: string, now: Date): Promise<{ waits: boolean }> {
+    const refund = await this.d.transfers.get(refundId);
+    if (!refund || !isOpen(refund)) return { waits: false };
+    const until = refund.state === 'created' ? await this.recoveredSince(this.d.db, refund) : undefined;
+    if (until && until > now) return { waits: true };
+    const t = until ? await this.orAsItStands(refund, () => this.withdraw(refund, now, 'asked for before an account recovery', { beforeRecovery: true })) : await this.takeUp(refund, now, true);
+    if (t.state === 'settled') await this.settle(t.fromPartyId!, now, t, true);
+    return { waits: t.state === 'created' && (await this.recoveredSince(this.d.db, t)) !== undefined };
   }
 
   // ---- the pieces ----
 
   /**
-   * One refund, from the step it is at to where the vendor's answer leaves it (T-2011). Each step is keyed, so a run that stopped is finished by
-   * the next, and two runs at once take the same steps. No lock and no transaction is held at a call of the vendor.
+   * When the hold ends, or ended, of an account recovery that began after this refund was made; undefined without one. The row of the member's latest
+   * recovery stays after its hold. Close is refused in a hold, so a refund made before the hold's end is of a Close from before the recovery.
    */
-  private async takeUp(refund: Transfer, now: Date): Promise<Transfer> {
-    const sent = refund.state === 'created' ? await this.setAside(refund, now) : refund;
+  private async recoveredSince(db: Pick<SqlClient, 'query'>, refund: Transfer): Promise<Date | undefined> {
+    const r = await db.query<{ until: Date }>('select until from identity.restriction where party_id = $1 and until > $2', [refund.fromPartyId, refund.createdAt]);
+    return r.rows[0] && new Date(r.rows[0].until);
+  }
+
+  /**
+   * One refund, from the step it is at to where the vendor's answer leaves it (T-2011). Each step is keyed, so a run that stopped is finished by
+   * the next, and two runs at once take the same steps. No lock and no transaction is held at a call of the vendor. A refund whose load has no
+   * reference at the bound provider stays as it stands (T-2014): nothing is set aside, sent or asked until the provider of its load is bound again.
+   * `away`: a run of the worker, without the member.
+   */
+  private async takeUp(refund: Transfer, now: Date, away = false): Promise<Transfer> {
+    const loadId = await refOf(this.d.db, 'transfer', loadOf(refund), this.d.provider);
+    if (!loadId) return refund;
+    const sent = refund.state === 'created' ? await this.setAside(refund, now, away) : refund;
     if (sent.state !== 'submitted') return sent;
     const t = await this.recordEnd(sent, now);
     if (t.state !== 'submitted') return t;
     const known = await refOf(this.d.db, 'refund', t.id, this.d.provider);
     if (known) return this.applyRefund(t, await this.readRefund(known), now);
-    const loadId = await refOf(this.d.db, 'transfer', loadOf(t), this.d.provider);
-    if (!loadId) return t;
     let answer: Refund;
     try {
       // The vendor refunds in the instrument's currency: for a converted load, that is the conversion's leg.
@@ -306,7 +337,7 @@ export class ClosureService {
    * The amount from the wallet to the member's `pending`, then `submitted`. A wallet that is short under its lock ends the refund `cancelled`, and so
    * does a load that does not stand at the submit.
    */
-  private async setAside(t: Transfer, now: Date): Promise<Transfer> {
+  private async setAside(t: Transfer, now: Date, away: boolean): Promise<Transfer> {
     const { minor, currency } = t.amount;
     const wallet = await this.d.accounts.memberAccount(t.fromPartyId!, 'wallet', currency);
     const pending = await this.d.accounts.memberAccount(t.fromPartyId!, 'pending', currency);
@@ -332,7 +363,7 @@ export class ClosureService {
         return this.d.transfers.apply(t.id, 'cancel', now, { reason: 'the wallet does not hold the amount', guard: this.stillAt(t, 'created', (j) => !j.held) });
       }
       try {
-        return await this.d.transfers.apply(t.id, 'submit', now, { reason: 'closure refund', guard: this.sendable(t) });
+        return await this.d.transfers.apply(t.id, 'submit', now, { reason: 'closure refund', guard: this.sendable(t, away) });
       } catch (e) {
         if (!(e instanceof LoadNotStanding)) throw e;
         return this.withdraw(t, now);
@@ -340,18 +371,22 @@ export class ClosureService {
     });
   }
 
-  /** A refund that was never sent and will not be: its set-aside is returned, once, then it ends `cancelled`. */
-  private async withdraw(t: Transfer, now: Date): Promise<Transfer> {
+  /** A refund that was never sent and will not be: its set-aside is returned, once, then it ends `cancelled`; one that another run set aside since stays. */
+  private async withdraw(t: Transfer, now: Date, reason = 'the load is not settled with its journals in force', metadata: Record<string, unknown> = { loadNotStanding: true }): Promise<Transfer> {
     const { held, returned } = await this.journalsOf(t);
-    if (held && !returned) await this.returnAside(t, held, 'created', { loadNotStanding: true }, now);
-    return this.d.transfers.apply(t.id, 'cancel', now, { reason: 'the load is not settled with its journals in force' });
+    if (held && !returned) await this.returnAside(t, held, 'created', metadata, now);
+    return this.d.transfers.apply(t.id, 'cancel', now, { reason, guard: this.stillAt(t, 'created', (j) => !j.held || j.returned !== undefined) });
   }
 
-  /** The guard of the submit (`apply` holds the refund's row): a refund whose set-aside came back is not sent, and the load's row is locked and stands. */
-  private sendable(t: Transfer): (tx: SqlClient) => Promise<void> {
+  /**
+   * The guard of the submit (`apply` holds the refund's row): a refund whose set-aside came back is not sent, and the load's row is locked and stands.
+   * `away`, last: no recovery came since the refund was made, else it stays as it stands. A plain read, so the submit takes no user row.
+   */
+  private sendable(t: Transfer, away: boolean): (tx: SqlClient) => Promise<void> {
     return async (tx) => {
       if ((await this.journalsOf(t, tx)).returned) throw new LoadNotStanding();
       await this.loadStands(tx, loadOf(t));
+      if (away && (await this.recoveredSince(tx, t))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The account was recovered since');
     };
   }
 
@@ -550,7 +585,8 @@ export class ClosureService {
    *  - a refund of this closure (T-2011, T-2013), each step a transaction of its own: its create takes the row of the load it is of and inserts the
    *    refund; its set-aside takes the `wallet:{id}` advisory lock, the refund's `ops.transfer` row, then the balance rows; its settle and its
    *    return take the refund's row, then the balance rows; its submit takes the refund's row, then the load's; its cancel and its end the refund's
-   *    row alone. None takes the user row, and none is open while the vendor is asked.
+   *    row alone. None takes the user row, and none is open while the vendor is asked. The worker's turn (`follow`, T-2014) takes these same
+   *    steps, then this closing; the case of a refund that stays under way (refund-follow.ts) takes the refund's row, then writes its `ops.case` row.
    *  - a ledger correction (`approvals/ledger-correction.ts`, T-1998) is such a posting: the `ops.transfer` row of the transfer its first journal
    *    belongs to, then the `card-hold:` advisory lock when that journal is a card hold's, then the balance rows. It takes no user row, and nothing
    *    that holds a card hold's lock waits for a transfer row. Of a load it reads the refund too (T-2013), with no lock on it: whoever holds a
@@ -577,11 +613,15 @@ export class ClosureService {
    * for loads: the credit journal takes the user row `for share`, so it either reads `closed` and posts nothing (the load is refused and refunded)
    * or holds the row until it commits, and this transaction's re-read then sees the credit and does not close.
    *
+   * `followed` (T-2014) is the refund that the worker settled, or the oldest that the member's read found under way: a closing that is not the member's
+   * Close. Under the user row, which a recovery takes before it writes its hold, a recovery since that refund was made leaves the account open, also
+   * after its hold. `byWorker` is for the audit entry alone.
+   *
    * Why the pair is race-free: a start that reaches the bank holds `for share` on the member's row from before its bank call until the call's
    * outcome is written, and its leg row (or ref) is written before that. If it commits first, step 2 or 3 sees its ref or unended leg and blocks.
    * If this commit comes first, the start's `for share` read sees `closed` and refuses before any bank call (T-1336).
    */
-  private async settle(partyId: string, now: Date): Promise<ClosureView> {
+  private async settle(partyId: string, now: Date, followed?: Transfer, byWorker = false): Promise<ClosureView> {
     const refunds = await this.refundTransfers(partyId);
     if (refunds.some(isOpen)) return this.view(partyId, 'refunding', now);
     const found = await this.balances(partyId);
@@ -589,11 +629,12 @@ export class ClosureService {
       const read = await this.perDiemRead(partyId);
       if (read.block) return this.perDiemBlockedView(partyId, read.block, read.enrolmentIds, now);
       const known = new Set(read.refs.map(refKey));
-      const outcome = await this.d.db.transaction(async (tx): Promise<'closed' | 'already' | { block: PerDiemBlock } | { balances: PurseBalance[] }> => {
+      const outcome = await this.d.db.transaction(async (tx): Promise<'closed' | 'already' | 'recovered' | { block: PerDiemBlock } | { balances: PurseBalance[] }> => {
         const locked = await tx.query<{ status: string }>(`select status::text as status from identity.user_account where party_id = $1 for update`, [partyId]);
         const row = locked.rows[0];
         if (!row) throw new DomainError('NOT_FOUND', 'Account not found');
         if (row.status === 'closed') return 'already';
+        if (followed && (await this.recoveredSince(tx, followed))) return 'recovered';
         const balances = await this.lockedBalances(tx, partyId);
         if (balances.some((b) => b.balance !== 0n)) return { balances };
         const now2 = await this.perDiemRefs(partyId, tx);
@@ -611,6 +652,7 @@ export class ClosureService {
         return 'closed';
       });
       // ---- after the commit: no lock is held from here ----
+      if (outcome === 'recovered') return this.view(partyId, 'open', now);
       if (typeof outcome === 'object' && 'balances' in outcome) {
         // T-1345: a load settled between the read above and the lock. Nothing was written; the member presses Close again to have it refunded.
         return (await this.underWay(partyId, outcome.balances, now)) ?? this.view(partyId, 'open', now);
@@ -618,7 +660,7 @@ export class ClosureService {
       if (typeof outcome === 'object') return this.perDiemBlockedView(partyId, outcome.block, outcome.block.enrolmentIds, now);
       // Only now that the account is closed: a refund that failed above never reaches here, so it never revokes Apple access.
       const settled = refunds.filter((t) => t.state === 'settled').map((t) => t.id);
-      if (outcome === 'closed') await this.afterClosed(partyId, settled, false, now);
+      if (outcome === 'closed') await this.afterClosed(partyId, settled, false, now, byWorker);
       else await this.mend(partyId, settled, now);
       return this.view(partyId, 'closed', now);
     }
@@ -742,8 +784,8 @@ export class ClosureService {
   }
 
   /** T-1346: the four steps a closure owes after its commit, each once (its own marker), in order: the audit row, the grants (T-1865), the revoke, the erasure. */
-  private async afterClosed(partyId: string, refunds: readonly string[], recovered: boolean, now: Date): Promise<void> {
-    await recordClosedOnce(this.d.db, this.d.audit, { partyId, refunds, recovered }, now);
+  private async afterClosed(partyId: string, refunds: readonly string[], recovered: boolean, now: Date, byWorker = false): Promise<void> {
+    await recordClosedOnce(this.d.db, this.d.audit, { partyId, refunds, recovered, byWorker }, now);
     await endGrantsOnce(this.d.db, partyId, now);
     await revokeOnce(this.d.revoker, this.d.db, partyId, now);
     await eraseOnce(this.d.erasure, this.d.flags, this.d.db, partyId, now);

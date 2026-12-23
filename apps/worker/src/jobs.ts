@@ -19,6 +19,7 @@ import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { NOTIFY_INTENTS_CYCLE_MS, NotifyIntentsJob } from '@zuz/api/intents/notices';
 import { perDiemHome } from '@zuz/api/wallet/per-diem-home';
 import { HostedLoadRecon } from '@zuz/api/wallet/load-recon';
+import { followRefunds } from '@zuz/api/wallet/refund-follow';
 import { RefundRecon } from '@zuz/api/wallet/refund-recon';
 import { CROWDED_PROVIDER } from '@zuz/api/webhooks/crowded';
 import { FundingError, type BankPort, type BillingPort, type EsimPort, type EventsPort, type FundingPort, type FundingStatementPort, type FederatedIdPPort, type FxPort, type InstitutionBankingPort, type InsurancePort, type KybPort, type Market, type MemberAccountPort, type NotifyPort, NotifyService, type OrgIdPPort, type ProviderRegistry } from '@zuz/ports';
@@ -388,14 +389,17 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'outbox-publish', scope: 'club', everyMs: OUTBOX_PUBLISH_CYCLE_MS, run: async () => ({ ...(await outbox.publishBatch()), ...(await webhookDelivery.run()) }) },
     // New-device and passkey-added alerts from the durable auth-event outbox (T-1127); counts and error classes only.
     { name: 'auth-event-deliver', scope: 'club', everyMs: AUTH_EVENT_CYCLE_MS, run: () => s.authEventDelivery.run() },
-    // The money sweep first: the notice step starts only after it answered, never throws and answers within its own limit (T-1783).
+    // The money sweep first: the loads, then the refunds of loads that stopped part way (T-2014). The notice step starts only after both answered, never
+    // throws and answers within its own limit (T-1783).
     {
       name: 'load-sweep',
       scope: 'market',
       everyMs: LOAD_SWEEP_CYCLE_MS,
       run: async () => {
         const report = await loads.sweep();
-        return { ...report, notices: await loadNotices.run(clock()) };
+        const followed = await followRefunds({ ...s.loads.closedRefundDeps, port: registry.resolve<FundingPort>('funding', market), closure: s.closure }, clock());
+        // Their number at the top level, where the scheduler's log line takes its counts from; each code stays in `followed.errors`.
+        return { ...report, followed, ...(followed.errors.length ? { followErrors: followed.errors.length } : {}), notices: await loadNotices.run(clock()) };
       },
     },
     { name: 'send-sweep', scope: 'club', everyMs: SEND_SWEEP_CYCLE_MS, run: () => sends.sweep() },
