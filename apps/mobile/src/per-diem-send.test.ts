@@ -644,7 +644,7 @@ describe('TST-PAY-005 restart, sign-out and two devices (T-1937)', () => {
     w.d.items.set(RECORD, 'none');
     w.d.fault[how] = true;
     const read = vi.spyOn(w.d.store, 'getItem');
-    expect(await t.sends.send(A())).toEqual({ kind: 'nothing_sent' });
+    expect(await t.sends.send(A())).toEqual({ kind: 'nothing_sent', lookFirst: true });
     expect(w.moneyCalls()).toEqual([]);
     expect(read.mock.calls.length).toBeGreaterThan(2);
     expect(shown(t.sends)).toBe('free!');
@@ -954,7 +954,7 @@ describe('TST-PAY-005 J: the store says no', () => {
       if (readsToFail-- > 0) throw new Error('store down');
       return getItem(k);
     };
-    expect(await t.sends.send(A())).toEqual({ kind: 'nothing_sent' });
+    expect(await t.sends.send(A())).toEqual({ kind: 'nothing_sent', lookFirst: true });
     expect(w.d.items.get(RECORD)).toBe('none');
     expect(w.moneyCalls()).toEqual([]);
   });
@@ -965,7 +965,7 @@ describe('TST-PAY-005 F and G: earlier unanswered calls', () => {
     const w = world();
     const t = w.tab();
     w.answer.send = 'passkey';
-    expect(await t.sends.send(A())).toEqual({ kind: 'nothing_sent' });
+    expect(await t.sends.send(A())).toEqual({ kind: 'nothing_sent', lookFirst: true });
     expect(w.d.items.get(RECORD)).toBe('none');
     await seen(t);
     w.answer.send = 'lost';
@@ -1211,6 +1211,96 @@ describe('TST-PAY-005 I: two tabs on web', () => {
   });
 });
 
+describe('TST-PAY-005 "no money left" is never plain where another payment may have been made (T-2031)', () => {
+  const UNPAID_STATES = ['failed', 'cancelled', 'returned'] as const;
+  const PAID_STATES = ['held', 'pending', 'in_review', 'settled'] as const;
+  const retried = async (state: string, locks?: 'phone') => {
+    const w = world();
+    const t = w.tab(locks ? { locks } : {});
+    w.answer.send = 'lost';
+    await t.sends.send(A());
+    w.api.send = async () => sendOf(state);
+    return t.sends.retry();
+  };
+  const stopped = async (state: string, locks?: 'phone') => {
+    const w = world();
+    const t = w.tab(locks ? { locks } : {});
+    w.answer.send = 'lost';
+    await t.sends.send(A());
+    w.api.closeSendKey = async () => ({ closed: false, send: sendOf(state) });
+    return t.sends.checkAndStop();
+  };
+
+  it.each(UNPAID_STATES)('web: "Try again" and "Check and stop" answered with a send that %s ask to look first', async (state) => {
+    expect(await retried(state)).toEqual({ kind: 'sent', send: sendOf(state), lookFirst: true });
+    expect(await stopped(state)).toEqual({ kind: 'sent', send: sendOf(state), lookFirst: true });
+  });
+
+  it.each(PAID_STATES)('web: a send that is %s carries no such words', async (state) => {
+    expect(await retried(state)).toEqual({ kind: 'sent', send: sendOf(state) });
+    expect(await stopped(state)).toEqual({ kind: 'sent', send: sendOf(state) });
+  });
+
+  it.each(['4xx', 'passkey'] as const)('web: a first send that ends with "nothing sent" (%s) asks to look first, a phone does not', async (answer) => {
+    for (const locks of [undefined, 'phone'] as const) {
+      const w = world();
+      w.answer.send = answer;
+      const said = await w.tab(locks ? { locks } : {}).sends.send(A());
+      expect(said.kind).toBe('nothing_sent');
+      expect('lookFirst' in said).toBe(!locks);
+    }
+  });
+
+  it.each(UNPAID_STATES)('a phone, its own key: a send that %s is said plainly', async (state) => {
+    expect(await retried(state, 'phone')).toEqual({ kind: 'sent', send: sendOf(state) });
+    expect(await stopped(state, 'phone')).toEqual({ kind: 'sent', send: sendOf(state) });
+  });
+
+  /** A phone stops a key while the record takes no write, pays from the purse, and starts again. */
+  const afterRestart = async (close: 'closed' | 'failed' | 'settled') => {
+    const w = world();
+    const first = w.tab({ locks: 'phone' });
+    w.answer.send = 'lost';
+    await first.sends.send(A());
+    if (close !== 'closed') w.api.closeSendKey = async () => ({ closed: false, send: sendOf(close) });
+    w.d.fault.write = true;
+    await first.sends.checkAndStop();
+    await seen(first);
+    await first.sends.pass(async () => 'paid');
+    w.d.fault.write = false;
+    return w.tab({ locks: 'phone' }).sends.checkAndStop();
+  };
+
+  it('a phone, after a restart: a key found on the record is not answered with a plain "nothing was sent"', async () => {
+    expect(await afterRestart('closed')).toEqual({ kind: 'nothing_sent', lookFirst: true });
+    expect(await afterRestart('failed')).toEqual({ kind: 'sent', send: sendOf('failed'), lookFirst: true });
+    expect(await afterRestart('settled')).toEqual({ kind: 'sent', send: sendOf('settled') });
+  });
+
+  const withLocks = (w: ReturnType<typeof world>, locks: WebLocks | undefined) => {
+    const session = memorySession('device-1');
+    session.signIn(tokens(MEMBER));
+    return createPerDiemSends({ api: w.api, openSends: createOpenSends(w.d.store), session, locks });
+  };
+
+  it('with no locks at all it is still the web: "Check and stop" asks to look first', async () => {
+    const w = world();
+    w.d.items.set(RECORD, 'key-of-another-run');
+    expect(await withLocks(w, undefined).checkAndStop()).toEqual({ kind: 'nothing_sent', lookFirst: true });
+  });
+
+  it('and so it is when the lock request starts to throw after the send, for a key of this run', async () => {
+    const w = world();
+    let down = false;
+    const tab = browserLocks().tab();
+    const sends = withLocks(w, { request: (name, o, callback) => (down ? Promise.reject(new Error('SecurityError')) : tab.request(name, o, callback)) });
+    w.answer.send = 'lost';
+    await sends.send(A());
+    down = true;
+    expect(await sends.checkAndStop()).toEqual({ kind: 'nothing_sent', lookFirst: true });
+  });
+});
+
 describe('TST-PAY-005 I: the purse and the browser lock (T-1974)', () => {
   const run = async () => 'paid';
 
@@ -1304,41 +1394,52 @@ describe('TST-PAY-005 I: the purse and the browser lock (T-1974)', () => {
 
 // ------------------------------------------------------------------ random orders of events against a server that counts payments
 
-type How = 'answer' | 'refuse' | 'passkey' | 'answer lost' | 'request late' | 'request lost';
+/** A send recorded in one of these states took no money. */
+const UNPAID = new Set(['failed', 'cancelled', 'returned']);
+type Unpaid = 'failed' | 'cancelled' | 'returned';
+type How = 'answer' | 'refuse' | 'passkey' | 'answer lost' | 'request late' | 'request lost' | `${'answer' | 'answer lost'}: ${Unpaid}`;
 
 /** The server's side of the contract: a key is recorded once, replayed for ever, or closed for good. A payment is member and intent. */
 function countingServer() {
   const recorded = new Map<string, string>();
+  /** The keys whose send ended with no money taken, and how. */
+  const ended = new Map<string, Unpaid>();
   const closed = new Set<string>();
   /** Requests that left the app and have not reached the server; one may arrive after the app gave up on it. */
   const late: { key: string; paid: string }[] = [];
   /** Requests whose answer the app is still waiting for. */
   const waiting: ((how: How) => void)[] = [];
-  const count = (paid: string) => [...recorded.values()].filter((p) => p === paid).length;
-  const record = (key: string, paid: string) => {
+  const count = (paid: string) => [...recorded].filter(([k, p]) => p === paid && !ended.has(k)).length;
+  const record = (key: string, paid: string, end?: Unpaid) => {
     if (closed.has(key)) return false;
-    if (!recorded.has(key)) recorded.set(key, paid);
+    if (!recorded.has(key)) {
+      recorded.set(key, paid);
+      if (end) ended.set(key, end);
+    }
     return true;
   };
+  const sent = (key: string) => sendOf(ended.get(key) ?? 'pending', key);
   const api = {
     list: async () => ({ items: [{ enrolmentId: 'e1', institutionId: 'i', institutionName: 'n', hasCard: false }] }),
-    sends: async () => ({ items: [...recorded.keys()].map((k) => sendOf('pending', k)) }),
+    sends: async () => ({ items: [...recorded.keys()].map(sent) }),
     send: (_: string, body: { amount: { minor: string } }, key: string, partyId: string) =>
       new Promise<PerDiemSend>((resolve, reject) => {
         const paid = `${partyId}:${body.amount.minor}`;
-        waiting.push((how) => {
-          if (how === 'answer') return record(key, paid) ? resolve(sendOf('pending', key)) : reject(refusal(409, 'IDEMPOTENCY_CONFLICT', { reason: 'start_new_send' }));
-          if (how === 'refuse') return recorded.has(key) ? resolve(sendOf('pending', key)) : reject(refusal(422, 'LIMIT_EXCEEDED'));
+        waiting.push((full) => {
+          const [how, end] = full.split(': ') as [How, Unpaid | undefined];
+          if (how === 'answer') return record(key, paid, end) ? resolve(sent(key)) : reject(refusal(409, 'IDEMPOTENCY_CONFLICT', { reason: 'start_new_send' }));
+          if (how === 'refuse') return recorded.has(key) ? resolve(sent(key)) : reject(refusal(422, 'LIMIT_EXCEEDED'));
           if (how === 'passkey') return reject(new SendNotStarted(null));
-          if (how === 'answer lost') record(key, paid);
+          if (how === 'answer lost') record(key, paid, end);
           if (how === 'request late') late.push({ key, paid });
           reject(lost());
         });
       }),
     closeSendKey: (key: string) =>
       new Promise<ClosedSendKey>((resolve, reject) => {
-        waiting.push((how) => {
-          const settle = (): ClosedSendKey => (recorded.has(key) ? { closed: false, send: sendOf('pending', key) } : (closed.add(key), { closed: true }));
+        waiting.push((full) => {
+          const how = full.split(': ')[0] as How;
+          const settle = (): ClosedSendKey => (recorded.has(key) ? { closed: false, send: sent(key) } : (closed.add(key), { closed: true }));
           if (how === 'answer') return resolve(settle());
           if (how === 'refuse') return reject(refusal(429, 'RATE_LIMITED'));
           if (how === 'answer lost') settle();
@@ -1356,7 +1457,10 @@ function countingServer() {
 }
 
 /** How the answer comes, for a press that is answered before anything else happens; absent: it waits. */
-const HOW = fc.constantFrom<How>('answer', 'answer', 'answer', 'answer lost', 'answer lost', 'request late', 'request lost', 'refuse', 'passkey');
+const HOW = fc.constantFrom<How>(
+  ...(['answer', 'answer', 'answer', 'answer lost', 'answer lost', 'request late', 'request lost', 'refuse', 'passkey'] as const),
+  ...(['answer: failed', 'answer lost: failed', 'answer lost: cancelled', 'answer lost: returned'] as const),
+);
 const tab = fc.nat(1);
 const now = fc.option(HOW, { nil: undefined, freq: 3 });
 /** The member dismisses what the press led to, once it is there. */
@@ -1369,7 +1473,8 @@ const step = fc.oneof(
   { weight: 1, arbitrary: fc.record({ do: fc.constant('arrive' as const) }) },
   { weight: 3, arbitrary: fc.record({ do: fc.constant('close' as const), tab }) },
   { weight: 3, arbitrary: fc.record({ do: fc.constant('open' as const), tab }) },
-  { weight: 2, arbitrary: fc.record({ do: fc.constant('purse' as const), tab, intent: fc.nat(1) }) },
+  // `late`: the payment gets no answer, and may reach the server after the lock is free.
+  { weight: 2, arbitrary: fc.record({ do: fc.constant('purse' as const), tab, intent: fc.nat(1), late: fc.boolean() }) },
   { weight: 1, arbitrary: fc.record({ do: fc.constant('clear' as const), tab }) },
   { weight: 1, arbitrary: fc.record({ do: fc.constant('garble' as const) }) },
   { weight: 1, arbitrary: fc.record({ do: fc.constant('restart' as const), tab }) },
@@ -1396,7 +1501,7 @@ const flush = async () => {
  * A screen may close before the answer, and then hears nothing. Lost and garbled KEYS are left out, and a restart forgets what only
  * memory could show: the record on the device is all a new run has.
  */
-async function play(steps: readonly Step[]) {
+async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web') {
   const AMOUNTS = ['2500', '900'];
   const d = device();
   const locks = browserLocks();
@@ -1408,6 +1513,7 @@ async function play(steps: readonly Step[]) {
     const session = memorySession('device-1');
     session.signIn(tokens(MEMBER));
     const handle = locks.tab();
+    const lock: WebLocks | 'one_screen' = on === 'phone' ? 'one_screen' : handle;
     const dead = { is: false };
     /** What this tab pressed for and was not yet told about: payments of the intent before the press, and the key. */
     const owed = new Map<string, { base: number; key: string }>();
@@ -1436,17 +1542,22 @@ async function play(steps: readonly Step[]) {
       send: (...a: Parameters<typeof server.api.send>) => (pay(`${a[3]}:${a[1].amount.minor}`, a[2]), heard(server.api.send(...a))),
       closeSendKey: (key: string) => heard(server.api.closeSendKey(key)),
     };
-    const sends = createPerDiemSends({ api, openSends: createOpenSends(d.store), session, locks: handle });
+    const sends = createPerDiemSends({ api, openSends: createOpenSends(d.store), session, locks: lock });
     return { sends, session, close: handle.close, dead, owed, pay, screen: 1, open: true, confirmed: new Set<string>() };
   };
   type Tab = ReturnType<typeof load>;
-  const tabs: Tab[] = [load(), load()];
+  // A phone has one screen stack: every step of either tab is its own.
+  const tabs: Tab[] = on === 'phone' ? [load()] : [load(), load()];
   const who = (t: Tab) => (t.session.accessToken() === jwt(OTHER) ? OTHER : MEMBER);
   const all = (t: Tab, member: string) => [...t.owed.keys()].filter((p) => p.startsWith(member)).forEach((p) => t.owed.delete(p));
   /** The member reads an outcome or a list on this tab's screen. */
   const learn = (t: Tab, member: string, o: SendOutcome) => {
     if (o.kind === 'sent') t.owed.delete(server.recorded.get(o.send.id)!);
-    if (o.kind === 'look' || ((o.kind === 'sent' || o.kind === 'nothing_sent') && o.lookFirst)) all(t, member);
+    // On a phone "look first" excuses nothing: there the invariants hold without it.
+    if (o.kind === 'look') all(t, member);
+    // The activity list shows what has been paid, not what may still arrive.
+    else if (on === 'web' && (o.kind === 'sent' || o.kind === 'nothing_sent') && o.lookFirst)
+      for (const [paid, was] of t.owed) if (paid.startsWith(member) && !server.live(was.key)) t.owed.delete(paid);
     if (o.kind === 'unseen') learn(t, member, o.kept.outcome);
     if (o.kind === 'confirm')
       for (const s of o.sends) {
@@ -1469,8 +1580,16 @@ async function play(steps: readonly Step[]) {
     const member = who(t);
     const screen = t.screen;
     void out(member).then((o) => {
-      // Told when it happens, whether or not anyone reads it: "nothing was sent" must be true of what this tab pressed for.
-      if (o.kind === 'nothing_sent' && !o.lookFirst)
+      // Told when it happens, whether or not anyone reads it. "No money left" is never said plainly on the web; on a phone it
+      // must be true of what was pressed for.
+      const unpaid = o.kind === 'sent' && UNPAID.has(o.send.state);
+      if (on === 'web' && (unpaid || o.kind === 'nothing_sent') && !o.lookFirst) broken.push(`a plain "${o.kind}" with no money sent, on the web`);
+      if (on === 'phone' && unpaid) {
+        const paid = server.recorded.get(o.send.id)!;
+        const was = t.owed.get(paid);
+        if (was && server.count(paid) !== was.base) broken.push(`told no money left after ${paid} was paid`);
+      }
+      if (on === 'phone' && o.kind === 'nothing_sent')
         for (const [paid, was] of t.owed) {
           if (!paid.startsWith(member)) continue;
           if (server.count(paid) !== was.base) broken.push(`told nothing was sent after ${paid} was paid`);
@@ -1484,7 +1603,8 @@ async function play(steps: readonly Step[]) {
     await flush();
   };
   for (const s of steps) {
-    const t = 'tab' in s ? tabs[s.tab]! : undefined;
+    const at = 'tab' in s ? s.tab % tabs.length : 0;
+    const t = 'tab' in s ? tabs[at]! : undefined;
     const before = server.waiting.length;
     if (s.do === 'send') press(t!, () => t!.sends.send(intent(AMOUNTS[s.intent]!), [...t!.confirmed]));
     if (s.do === 'retry') press(t!, () => t!.sends.retry());
@@ -1502,8 +1622,11 @@ async function play(steps: readonly Step[]) {
         .pass(async () => {
           const key = `purse-${++purses}`;
           t!.pay(paid, key);
-          server.record(key, paid);
-          t!.owed.delete(paid); // the purse answers at once here, and the member sees it
+          t!.owed.delete(paid); // what the purse screen says of its own payment is not this service's
+          // A phone run's purse answers at once.
+          if (!s.late || on === 'phone') return server.record(key, paid);
+          server.late.push({ key, paid });
+          throw lost();
         })
         .catch(() => undefined);
     }
@@ -1525,7 +1648,7 @@ async function play(steps: readonly Step[]) {
       // A new run reads its record at once, as the layout does, and can show only what that leads to. With the store down, nothing.
       next.sends.refresh();
       if (!d.fault.read) for (const [paid, was] of t!.owed) if (d.items.get(`zuz.openSend.${paid.split(':')[0]}`) === was.key && server.recorded.has(was.key)) next.owed.set(paid, was);
-      tabs[s.tab] = next;
+      tabs[at] = next;
     }
     if (s.do === 'sign') {
       t!.session.signOut();
@@ -1555,9 +1678,16 @@ const UNWRITTEN: Step[] = [
   { do: 'send', tab: 0, intent: 1, how: 'request late', dismiss: false },
   { do: 'fault', fault: 'write', on: true },
   { do: 'stop', tab: 1, how: 'answer', dismiss: true },
-  { do: 'purse', tab: 1, intent: 1 },
+  { do: 'purse', tab: 1, intent: 1, late: false },
 ];
 const ASK: Step = { do: 'stop', tab: 0, how: 'answer', dismiss: false };
+/** The other tab settles the key while the record takes no write, and pays from the purse. */
+const endedElsewhere = (state: Unpaid): Step[] => [
+  { do: 'send', tab: 0, intent: 1, how: `answer lost: ${state}`, dismiss: false },
+  { do: 'fault', fault: 'write', on: true },
+  { do: 'stop', tab: 1, how: 'answer', dismiss: true },
+  { do: 'purse', tab: 1, intent: 1, late: false },
+];
 const FIXED: readonly (readonly [string, readonly Step[]])[] = [
   ['a key another tab stopped and could not write off: the first tab is not told plainly that nothing was sent (T-1974)', [...UNWRITTEN, ASK]],
   ['nor once the store takes writes again, when nothing on the record says another tab was there (T-1974)', [...UNWRITTEN, { do: 'fault', fault: 'write', on: false }, ASK]],
@@ -1566,7 +1696,7 @@ const FIXED: readonly (readonly [string, readonly Step[]])[] = [
     [
       { do: 'send', tab: 1, intent: 1, how: undefined, dismiss: false },
       { do: 'fault', fault: 'read', on: true },
-      { do: 'purse', tab: 0, intent: 1 },
+      { do: 'purse', tab: 0, intent: 1, late: false },
       { do: 'fault', fault: 'read', on: false },
       { do: 'deliver', how: 'passkey' },
     ],
@@ -1582,6 +1712,19 @@ const FIXED: readonly (readonly [string, readonly Step[]])[] = [
       { do: 'stop', tab: 1, how: 'answer', dismiss: false },
     ],
   ],
+  ...(['failed', 'cancelled', 'returned'] as const).map(
+    (state) => [`"Check and stop" answered with a send that ${state}, settled by the other tab first (T-2031)`, [...endedElsewhere(state), ASK]] as const,
+  ),
+  ['"Try again" answered with a send that failed, settled by the other tab first (T-2031)', [...endedElsewhere('failed'), { do: 'retry', tab: 0, how: 'answer', dismiss: false }]],
+  [
+    'a purse payment that lands late, during a send the other tab has refused (T-2031)',
+    [
+      { do: 'purse', tab: 0, intent: 1, late: true },
+      { do: 'send', tab: 1, intent: 1, how: undefined, dismiss: false },
+      { do: 'arrive' },
+      { do: 'deliver', how: 'refuse' },
+    ],
+  ],
 ];
 
 type Edit = { kind: 'insert' | 'replace' | 'remove'; at: number; step: Step };
@@ -1595,18 +1738,22 @@ const nearFixed = fc.tuple(fc.constantFrom(...FIXED.map(([, steps]) => steps)), 
 
 describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign-outs, tabs and store faults (T-1937)', () => {
   it('never starts an unwarned second payment, and never leaves the member without a way out', { timeout: 240_000 }, async () => {
-    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), play), { numRuns: 4000 });
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), (steps) => play(steps)), { numRuns: 4000 });
   });
 
   it.each(FIXED)('%s', async (_, steps) => {
     await play(steps);
   });
 
+  it('on a phone, one tab and no look-first to lean on (T-2031)', { timeout: 240_000 }, async () => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { maxLength: 30, size: 'max' }), (steps) => play(steps, 'phone')), { numRuns: 4000 });
+  });
+
   it('nor in any order a few steps away from those', { timeout: 240_000 }, async () => {
-    await fc.assert(fc.asyncProperty(nearFixed, play), { numRuns: 5000 });
+    await fc.assert(fc.asyncProperty(nearFixed, (steps) => play(steps)), { numRuns: 5000 });
   });
 
   it('nor when two tabs take turns closing and sending', { timeout: 240_000 }, async () => {
-    await fc.assert(fc.asyncProperty(fc.array(exchange, { minLength: 8, maxLength: 16, size: 'max' }), play), { numRuns: 20_000 });
+    await fc.assert(fc.asyncProperty(fc.array(exchange, { minLength: 8, maxLength: 16, size: 'max' }), (steps) => play(steps)), { numRuns: 20_000 });
   });
 });

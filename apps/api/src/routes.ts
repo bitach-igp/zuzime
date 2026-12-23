@@ -190,6 +190,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'PATCH', path: '/institutions/{id}/webhook-endpoints/{endpointId}', operationId: 'updateWebhookEndpoint' },
   { method: 'DELETE', path: '/institutions/{id}/webhook-endpoints/{endpointId}', operationId: 'deleteWebhookEndpoint' },
   { method: 'GET', path: '/institutions/{id}/webhook-deliveries', operationId: 'listWebhookDeliveries' },
+  { method: 'GET', path: '/admin/webhook-deliveries', operationId: 'listAdminWebhookDeliveries' },
   { method: 'POST', path: '/admin/webhook-deliveries/{id}/replay', operationId: 'replayAdminWebhookDelivery' },
   { method: 'GET', path: '/institutions/{id}/collections', operationId: 'listCollections' },
   { method: 'GET', path: '/institutions/{id}/collections/export', operationId: 'exportCollections' },
