@@ -14,6 +14,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { CARD_SPEND_ENTITLEMENT, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey, JitService, VELOCITY_LIMIT_PER_MINUTE, type SpendLimitHit } from './jit.ts';
 import { AGENT_PURCHASE_ACTION, agentGrantIdFor } from '../intents/service.ts';
 import { provisionAuthorisationSystemAccounts } from '../ledger/accounts.ts';
+import { HOLD_RELEASE_MS } from './settlement.ts';
 import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS } from './service.ts';
 
 let db: TestDatabase;
@@ -789,5 +790,94 @@ describe('spend limits: old and new agree over random ledger states (T-0774)', (
       const input = { cardId: 'card-diff-usd', pendingAccount: p, now: N, amount: money(101n, 'USD'), ...(daily ? { dailyLimit: daily } : {}), ...(monthly ? { monthlyLimit: monthly } : {}) };
       expect(await firstSpendLimitHit(db, input)).toBe(await legacy(input));
     }
+  });
+});
+
+describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CRD-003, TST-CRD-005)', () => {
+  const N = new Date('2026-11-15T12:00:00Z');
+  const at = (ms: number) => new Date(N.getTime() + ms);
+  const LIM = 'LIMIT_EXCEEDED';
+
+  async function member(limits: { daily?: bigint; monthly?: bigint }) {
+    const party = uuidv7(NOW);
+    const s = await app.services.kyc.start(party, 'T2', `kyc:${party}`, NOW);
+    await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt:${party}`, sessionId: s.sessionId, status: 'approved' }), now: NOW });
+    const purse = await app.services.accounts.memberAccount(party, 'wallet', 'ILS');
+    const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
+    await app.services.ledger.post({ idempotencyKey: `load:${party}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: 100_000n }, { accountId: purse, currency: 'ILS', amountMinor: -100_000n }] });
+    const cards = app.services.cards;
+    const live = async () => (await cards.forParty(party)).find((c) => c.status !== 'closed')!;
+    const wire = (minor: bigint) => ({ minor: minor.toString(), currency: 'ILS' as const });
+    await cards.updateControls(party, (await live()).id, { ...(limits.daily ? { dailyLimit: wire(limits.daily) } : {}), ...(limits.monthly ? { monthlyLimit: wire(limits.monthly) } : {}) }, `limits:${party}`, NOW);
+    let n = 0;
+    /** Closes the live card and replaces it. */
+    const replace = async (now: Date) => {
+      const card = await live();
+      const row = (await db.query<{ processor_card_id: string }>(`select processor_card_id from cards.card where id = $1`, [card.id])).rows[0]!;
+      await sim.setStatus(row.processor_card_id, 'closed', `close:${card.id}`);
+      await db.query(`update cards.card set status = 'closed', updated_at = $2 where id = $1`, [card.id, now]);
+      return cards.replaceVirtual(party, `replace-key-${++n}`, now);
+    };
+    const spend = async (amount: bigint, now: Date) => {
+      const card = (await db.query<{ processor_card_id: string }>(`select processor_card_id from cards.card where id = $1`, [(await live()).id])).rows[0]!;
+      const authId = uuidv7(now);
+      const { decision } = await app.services.jit.decide({ authId, cardId: card.processor_card_id, amount: money(amount, 'ILS'), merchant: MERCHANT, channel: 'pos', receivedAt: now.toISOString() }, now);
+      return { authId, answer: decision.approve ? 'APPROVED' : decision.reason };
+    };
+    return { party, purse, replace, spend };
+  }
+
+  it('daily: spent to the limit, closed and replaced, the next authorisation is LIMIT_EXCEEDED; the next day it is approved', async () => {
+    const m = await member({ daily: 1_000n });
+    expect((await m.spend(900n, N)).answer).toBe('APPROVED');
+    await m.replace(at(60_000));
+    expect((await m.spend(101n, at(120_000))).answer).toBe(LIM);
+    expect((await m.spend(100n, at(130_000))).answer).toBe('APPROVED'); // the old card's 900 and the new one's 100
+    expect((await m.spend(1n, at(140_000))).answer).toBe(LIM);
+    expect((await m.spend(1_000n, at(86_400_000))).answer).toBe('APPROVED');
+  });
+
+  it('monthly: the same, across two replacements and three days', async () => {
+    const m = await member({ monthly: 1_000n });
+    expect((await m.spend(400n, at(-2 * 86_400_000))).answer).toBe('APPROVED');
+    await m.replace(at(-86_400_000));
+    expect((await m.spend(500n, at(-86_000_000))).answer).toBe('APPROVED');
+    await m.replace(at(-60_000));
+    expect((await m.spend(101n, N)).answer).toBe(LIM);
+    expect((await m.spend(100n, N)).answer).toBe('APPROVED');
+    expect((await m.spend(1n, at(1_000))).answer).toBe(LIM);
+    expect((await m.spend(1_000n, new Date('2026-12-01T00:00:00Z'))).answer).toBe('APPROVED');
+  });
+
+  it("another member's replaced card counts nothing here", async () => {
+    const other = await member({ daily: 1_000n });
+    expect((await other.spend(1_000n, N)).answer).toBe('APPROVED');
+    await other.replace(at(60_000));
+    const m = await member({ daily: 1_000n });
+    await m.replace(at(60_000));
+    expect((await m.spend(1_000n, at(120_000))).answer).toBe('APPROVED');
+  });
+
+  // The limits count what was approved in the window. What ends a hold later moves the money and never the count, on one card or on two.
+  it.each([['on one card', false], ['after the card is replaced', true]])('a smaller clearing, a release and a correction give the money back and leave the count: %s', async (_name, replaced) => {
+    const m = await member({ monthly: 1_000n });
+    const start = new Date('2026-11-02T12:00:00Z');
+    const auths = [await m.spend(400n, start), await m.spend(300n, start), await m.spend(300n, start)];
+    expect(auths.map((a) => a.answer)).toEqual(['APPROVED', 'APPROVED', 'APPROVED']);
+    if (replaced) await m.replace(new Date(start.getTime() + 60_000));
+    expect(await bal(m.purse)).toBe(99_000n);
+
+    const cleared = sim.clear(auths[0]!.authId, { minor: 150n, currency: 'ILS' });
+    expect((await dispatch(app, { method: 'POST', url: '/v1/hooks/card-issuing', headers: cleared.headers, rawBody: cleared.rawBody, now: new Date(start.getTime() + 120_000) })).status).toBe(200);
+    expect(await bal(m.purse)).toBe(99_250n);
+
+    const hold = (await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [holdKey(auths[1]!.authId)])).rows[0]!;
+    await app.services.ledger.reverse(hold.id, `fix:${hold.id}`);
+    expect(await bal(m.purse)).toBe(99_550n);
+
+    const after = new Date(start.getTime() + HOLD_RELEASE_MS + 1);
+    await app.services.settlement.releaseExpired(after, 5_000);
+    expect(await bal(m.purse)).toBe(99_850n);
+    expect((await m.spend(1n, after)).answer).toBe(LIM);
   });
 });

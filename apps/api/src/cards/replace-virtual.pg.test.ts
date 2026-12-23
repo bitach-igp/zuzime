@@ -1,0 +1,91 @@
+// T-1777 on real Postgres (TST-CRD-001, TST-CRD-005): two connections as `club_app` replacing one closed virtual card at once leave one new
+// row and one new card at the issuer, and the spend of the closed card counts toward the new one's limit. Both requests are held inside
+// the issuer call until each has arrived, so both write after it together. CI's `postgres` job sets both URLs and fails on a skip.
+import { money, uuidv7 } from '@zuz/domain';
+import { CardIssuingSimulator, type Card } from '@zuz/ports';
+import { SimulatorHost } from '@zuz/simulators';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createApp, type App } from '../app.ts';
+import { generateSigningKey } from '../auth/tokens.ts';
+import { StaticFlags } from '../billing/capabilities.ts';
+import { createPgDatabase, type PgDatabase } from '../pg.ts';
+import { dispatch } from '../server.ts';
+import { freshSimulatorIds } from '../test-sim-ids.ts';
+import { firstSpendLimitHit } from './jit.ts';
+import { CardService } from './service.ts';
+
+const ownerUrl = process.env['TEST_PG_URL'];
+const appUrl = process.env['TEST_PG_URL_APP'];
+const run = ownerUrl && appUrl ? describe : describe.skip;
+const NOW = new Date('2026-11-01T09:00:00Z');
+
+/** Once `meet` is called, holds each issue call until two have arrived. */
+class Meeting extends CardIssuingSimulator {
+  readonly made = new Set<string>();
+  private arrived = 0;
+  private release: () => void = () => undefined;
+  private both: Promise<void> | undefined;
+  meet(): void {
+    this.arrived = 0;
+    this.made.clear();
+    this.both = new Promise((r) => (this.release = r));
+  }
+  override async issueCard(input: Parameters<CardIssuingSimulator['issueCard']>[0], key: string): Promise<Card> {
+    if (this.both) {
+      if (++this.arrived === 2) this.release();
+      await this.both;
+    }
+    const card = await super.issueCard(input, key);
+    this.made.add(card.cardId);
+    return card;
+  }
+}
+
+run('replacing a closed virtual card on real Postgres', () => {
+  let owner: PgDatabase;
+  let sides: PgDatabase[] = [];
+  let app: App;
+  const sim = new Meeting();
+  const flags = new StaticFlags(undefined, { 'card.virtual': true });
+
+  beforeAll(async () => {
+    owner = createPgDatabase(ownerUrl!, { max: 4 });
+    sides = [createPgDatabase(appUrl!, { max: 1 }), createPgDatabase(appUrl!, { max: 1 })];
+    for (const side of sides) expect((await side.query<{ u: string }>(`select current_user as u`)).rows[0]!.u).toBe('club_app');
+    const host = new SimulatorHost();
+    freshSimulatorIds([host, sim]);
+    host.registry.register('card-issuing', 'meeting', () => sim);
+    host.registry.bind({ capability: 'card-issuing', market: 'IL', provider: 'meeting', mode: 'sim' });
+    app = createApp({ db: owner, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags });
+  }, 90_000);
+  afterAll(async () => {
+    for (const db of [owner, ...sides]) await db.close();
+  });
+
+  it.each([['two keys', 'pg-replace-b'], ['one key', 'pg-replace-a']])('two connections at once with %s leave one card, which counts the spend of the closed one', async (_name, second) => {
+    const member = uuidv7(NOW);
+    const s = app.services;
+    const kyc = await s.kyc.start(member, 'T2', `kyc-${member}`, NOW);
+    await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt-${member}`, sessionId: kyc.sessionId, status: 'approved' }), now: NOW });
+    const first = (await s.cards.forParty(member))[0]!;
+    const wallet = await s.accounts.memberAccount(member, 'wallet', 'ILS');
+    const pending = await s.accounts.memberAccount(member, 'pending', 'ILS');
+    await s.ledger.post({ idempotencyKey: `hold:${member}`, kind: 'auth_hold', effectiveAt: NOW, metadata: { cardId: first.id }, postings: [{ accountId: wallet, currency: 'ILS', amountMinor: 900n }, { accountId: pending, currency: 'ILS', amountMinor: -900n }] });
+    await s.physical.close(member, first.id, 'lost', `close-${member}`, NOW);
+
+    sim.meet();
+    const later = new Date(NOW.getTime() + 60_000);
+    const replace = (side: PgDatabase, key: string) => new CardService(side, sim, s.kyc, flags).replaceVirtual(member, key, later);
+    const [a, b] = await Promise.all([replace(sides[0]!, 'pg-replace-a'), replace(sides[1]!, second)]);
+    const rows = (await owner.query<{ id: string; workflow_id: string; status: string }>(`select id, workflow_id, status from cards.card where party_id = $1 order by issued_at`, [member])).rows;
+    expect(rows).toEqual([
+      { id: first.id, workflow_id: `card-issue:${member}`, status: 'closed' },
+      { id: a.id, workflow_id: `card-replace:${first.id}`, status: 'active' },
+    ]);
+    expect(b.id).toBe(a.id);
+    expect(sim.made.size).toBe(1);
+
+    const hit = (minor: bigint) => firstSpendLimitHit(sides[0]!, { cardId: a.id, replaces: first.id, pendingAccount: pending, now: later, amount: money(minor, 'ILS'), dailyLimit: money(1_000n, 'ILS') });
+    expect([await hit(100n), await hit(101n)]).toEqual([undefined, 'daily']);
+  }, 60_000);
+});

@@ -1,7 +1,7 @@
 // CardService (T-0402, REQ-CRD-001/002) over the card-issuing simulator and PGlite. TST-CRD-001: a T2
 // approval issues a virtual card through the workflow keyed card-issue:{partyId}, once, within the SLA;
 // TST-CRD-002: the record, the views and the details-token path never hold or return PAN, CVV or expiry.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { CardIssuingError, type CardIssuingPort, type CardIssuingSimulator, type KycPort, type KycSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -11,7 +11,9 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { CardService, controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, FREEZE_MARKER, ISSUE_SLA_MS, issueWorkflowId, UNFREEZE_MARKER } from './service.ts';
+import type { Database } from '../db.ts';
 import { signedUp } from '../test-accounts.ts';
+import { PhysicalCardService } from './physical.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -221,5 +223,153 @@ describe('a repeated issuing key with other input (T-1927)', () => {
     const refused = await service.issueCard('ch_1', 'key-held-1').then(() => undefined, (e: unknown) => e);
     expect(refused).toBeInstanceOf(DomainError);
     expect(refused).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'An earlier card request is still being settled' });
+  });
+});
+
+describe('replacing a closed virtual card (T-1777, TST-CRD-001)', () => {
+  const later = (seconds: number) => new Date(NOW.getTime() + seconds * 1_000);
+  const flags = new StaticFlags(undefined, { 'card.virtual': true });
+  const sim = () => host.registry.resolve<CardIssuingPort>('card-issuing', 'IL') as CardIssuingSimulator;
+  const over = (database: Database, port: CardIssuingPort = sim()) => new CardService(database, port, app.services.kyc, flags);
+  const physical = (cards = app.services.cards) => new PhysicalCardService(db, sim(), app.services.kyc, cards, flags);
+  const rows = async (party: string) => (await db.query<{ id: string; workflow_id: string; status: string }>(`select id, workflow_id, status from cards.card where party_id = $1 order by issued_at, id`, [party])).rows;
+
+  async function member() {
+    const party = uuidv7(NOW);
+    await approveT2(party);
+    const card = (await app.services.cards.forParty(party))[0]!;
+    const close = (id = card.id, at = later(30)) => physical().close(party, id, 'lost', `close:${id}`, at);
+    return { party, card, close };
+  }
+
+  /** A database that runs `cut` once, after its k-th answer outside a transaction. */
+  const cutting = (k: number, cut: () => Promise<unknown>) => {
+    let seen = 0;
+    const state = { ran: false };
+    const database: Database = {
+      query: async (t, p) => {
+        const r = await db.query(t, p);
+        if (++seen === k) {
+          state.ran = true;
+          await cut();
+        }
+        return r as never;
+      },
+      transaction: (fn) => db.transaction(fn),
+    };
+    return { database, state };
+  };
+
+  it.each([['another key', 'cut-key-b'], ['the same key', 'cut-key-a']])('a whole replacement with %s fitting between any two steps of a replacement leaves one card', async (_name, second) => {
+    let cuts = 0;
+    for (let k = 1; ; k++) {
+      const m = await member();
+      await m.close();
+      const issue = vi.spyOn(sim(), 'issueCard');
+      let inner: PromiseSettledResult<{ id: string }> | undefined;
+      const { database, state } = cutting(k, async () => ([inner] = await Promise.allSettled([app.services.cards.replaceVirtual(m.party, second, later(60))])));
+      const [outer] = await Promise.allSettled([over(database).replaceVirtual(m.party, 'cut-key-a', later(60))]);
+      const made = new Set((await Promise.all(issue.mock.results.map((r) => r.value as Promise<{ cardId: string }>))).map((c) => c.cardId));
+      issue.mockRestore();
+      if (!state.ran) break;
+      cuts++;
+      const now = await rows(m.party);
+      expect([now.length, made.size], `step ${k}`).toEqual([2, 1]);
+      expect(now.map((r) => r.workflow_id)).toContain(`card-replace:${m.card.id}`);
+      const card = now.find((r) => r.status === 'active')!;
+      for (const r of [inner!, outer!]) {
+        if (r.status === 'fulfilled') expect(r.value.id, `step ${k}`).toBe(card.id);
+        else {
+          expect(second, `step ${k}: one key is never refused`).not.toBe('cut-key-a');
+          expect(r.reason, `step ${k}`).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        }
+      }
+    }
+    expect(cuts).toBeGreaterThan(4);
+  }, 60_000);
+
+  it('an answer lost after the issuer made the card is settled by the next request, and both keys answer that card', async () => {
+    const m = await member();
+    await m.close();
+    const made: string[] = [];
+    let lose = true;
+    const port = new Proxy(sim(), {
+      get: (t, name) =>
+        name !== 'issueCard'
+          ? Reflect.get(t, name)
+          : async (input: Parameters<CardIssuingPort['issueCard']>[0], key: string) => {
+              const card = await t.issueCard(input, key);
+              made.push(card.cardId);
+              if (lose) throw new CardIssuingError('PROVIDER_UNAVAILABLE', 'answer lost');
+              return card;
+            },
+    });
+    const service = over(db, port);
+    await expect(service.replaceVirtual(m.party, 'lost-key-1', later(60))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await rows(m.party)).toHaveLength(1);
+    lose = false;
+    const card = await service.replaceVirtual(m.party, 'lost-key-2', later(70));
+    expect(new Set(made).size).toBe(1);
+    expect((await service.replaceVirtual(m.party, 'lost-key-1', later(80))).id).toBe(card.id);
+    expect((await service.replaceVirtual(m.party, 'lost-key-2', later(80))).id).toBe(card.id);
+    expect(await rows(m.party)).toHaveLength(2);
+  });
+
+  it('replaces the card closed last when several are closed', async () => {
+    const m = await member();
+    const other = uuidv7(NOW);
+    await db.query(
+      `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, workflow_id, issued_at, updated_at)
+       select $1, party_id, processor, processor_card_id || ':b', cardholder_id, type, 'closed', '0000', currency, controls, workflow_id || ':b', issued_at, $3 from cards.card where id = $2`,
+      [other, m.card.id, later(10)],
+    );
+    await m.close(m.card.id, later(40));
+    await app.services.cards.replaceVirtual(m.party, 'newest-key-1', later(60));
+    expect((await rows(m.party)).map((r) => r.workflow_id)).toContain(`card-replace:${m.card.id}`);
+  });
+
+  it('a card already replaced is not replaced again, whatever the clock said when each was closed', async () => {
+    const m = await member();
+    await m.close(m.card.id, later(40));
+    const second = await app.services.cards.replaceVirtual(m.party, 'clock-key-1', later(41));
+    await m.close(second.id, later(39));
+    const third = await app.services.cards.replaceVirtual(m.party, 'clock-key-2', later(42));
+    expect((await rows(m.party)).map((r) => [r.id, r.workflow_id])).toContainEqual([third.id, `card-replace:${second.id}`]);
+  });
+
+  it('a T2 approval running beside a replacement answers the first card and makes no other', async () => {
+    const m = await member();
+    await m.close();
+    const [first, card] = await Promise.all([app.services.cards.issueVirtual(m.party, later(60)), app.services.cards.replaceVirtual(m.party, 'beside-key-1', later(60))]);
+    expect(first).toMatchObject({ id: m.card.id, status: 'closed' });
+    expect((await app.services.cards.issueVirtual(m.party, later(70))).id).toBe(m.card.id);
+    expect((await rows(m.party)).filter((r) => r.status !== 'closed').map((r) => r.id)).toEqual([card.id]);
+  });
+
+  it('a closed card stays closed: a freeze or a controls change whose write comes after the close is refused, and the replacement has the controls of the close', async () => {
+    const limit = { dailyLimit: { minor: '700', currency: 'ILS' } };
+    const changes: [string, (cards: CardService, party: string, id: string) => Promise<unknown>][] = [
+      ['freeze', (cards, party, id) => cards.setStatus(party, id, 'frozen', `late-freeze:${id}`, later(50))],
+      ['controls', (cards, party, id) => cards.updateControls(party, id, limit, `late-controls:${id}`, later(50))],
+    ];
+    for (const [name, change] of changes) {
+      const m = await member();
+      await db.query(`insert into cards.card_token (token_id, card_id, wallet, device_id, status) values ($1, $2, 'apple', 'iphone-1', 'active')`, [`tok:${m.card.id}`, m.card.id]);
+      // The close fits after the issuer took the change and before it is written here.
+      const port = new Proxy(sim(), {
+        get: (t, member) =>
+          member !== 'setStatus' && member !== 'updateControls'
+            ? Reflect.get(t, member)
+            : async (...args: unknown[]) => {
+                const answer = await (t[member] as (...a: unknown[]) => Promise<unknown>).apply(t, args);
+                await m.close();
+                return answer;
+              },
+      });
+      await expect(change(over(db, port), m.party, m.card.id), name).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect(await app.services.cards.getCard(m.party, m.card.id), name).toMatchObject({ status: 'closed', controls: m.card.controls, tokens: [{ status: 'deleted' }] });
+      expect(await app.services.cards.replaceVirtual(m.party, `after-${name}-1`, later(60)), name).toMatchObject({ status: 'active', controls: m.card.controls });
+      expect((await rows(m.party)).filter((r) => r.status !== 'closed'), name).toHaveLength(1);
+    }
   });
 });
