@@ -17,7 +17,8 @@ import { LoadNoticesStep, NOTICE_BUDGET_MS, NOTICE_GRACE_MS, unrefTimer, type No
 import { LoadWorkflow } from './load-workflow.ts';
 
 const HOUR = 3_600_000;
-const START = Date.parse('2026-11-02T09:00:00Z');
+/** 10:00 in New York: the members here have +1 numbers, and it is their day. */
+const START = Date.parse('2026-11-02T15:00:00Z');
 const PROVIDER = 'load-notice-channel';
 
 /** Elapsed time and timers moved by hand. */

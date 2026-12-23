@@ -553,7 +553,7 @@ export class ClosureService {
    * Lock order (every path takes its locks left to right):
    *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
    *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of each revoke (T-1917), the
-   *    member's `agent.grant` rows (T-1991), and the new passkey and device rows.
+   *    member's `agent.grant` rows (T-1991), the new passkey row, and the member's device rows (T-2008).
    *  - a member's sign-out (`auth/tokens.ts`, T-1742): `identity.user_account` `for update`, then the device's session rows, then its device row.
    *  - the assistants' token endpoint (`oauth/token.ts`): the `agent.authorization_request` or `agent.refresh_token` row, then the `agent.grant` row.
    *    It takes no user row, and a recovery takes no request or token row, so the two cannot cross. A member's own revoke takes one grant row alone.
@@ -563,7 +563,7 @@ export class ClosureService {
    *    The one-time code is taken in a statement of its own before, and the provider is asked before or after, never inside.
    *    A link start clears stale flows on its own: the flow rows (`skip locked`), then the `ops.case` rows of their revokes, nothing else.
    *  - removing a passkey (`auth/member-passkeys.ts`, T-1744): `identity.user_account` `for update`, the member's passkey rows, then the session
-   *    rows, the step-up rows of the member's other sessions, the one device row, and the audit chain last.
+   *    rows, the step-up rows of the member's other sessions, the one device row, the new `ops.auth_event` row (T-2008), and the audit chain last.
    *  - signing one device out (`auth/member-devices.ts`, T-1745): `identity.user_account` `for update`, the session rows of the device, its
    *    device row, and the audit chain last.
    *  - ending the sessions of an unlinked staff member (`admin/institutions.ts` `unlinkStaffSso`, T-1816): `identity.user_account` `for update`,

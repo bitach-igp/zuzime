@@ -519,6 +519,7 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
 
     it('one payer of a split that cannot be reached leaves the others told', async () => {
       const [a, down, b] = [await member(), await member('+15550000001'), await member()]; // the simulator's outage number
+      await new PostgresPreferenceStore(db).set(down.id, { timeZone: 'Asia/Jerusalem' }, T0); // day for a +1 number too
       const logged = lines();
       expect((await call(a, 'POST', '/v1/splits', { total: ils('9000'), participants: [down.id, b.id] })).status).toBe(201);
       expect(texts(b)).toHaveLength(1);
