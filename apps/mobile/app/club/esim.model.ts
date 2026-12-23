@@ -1,6 +1,6 @@
 // eSIM view model for M26 plans, M27 install and M28 usage (T-0713, REQ-ESIM-001). Buying is an
 // add-on order (T-0711) charged to the wallet or covered by the monthly credit (REQ-ESIM-002).
-import { fromWire, zero, type Money } from '@zuz/domain';
+import { fromWire, money, type Money } from '@zuz/domain';
 import type { EsimUsage } from '@zuz/ports';
 import { definiteRefusal, errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
@@ -23,6 +23,11 @@ export interface Checkout {
   plan: PlanRow;
   creditApplied: boolean;
   total: Money;
+  /** When the credit applies: the data it covers and what that is worth. */
+  units?: number | undefined;
+  credit?: Money | undefined;
+  /** Credit is left and the server applies it at the purchase, but what this plan will cost after it is not known here (T-1972). */
+  unstated?: number | undefined;
 }
 
 export interface OrderView {
@@ -105,6 +110,17 @@ export function lpaFromInstallUrl(url: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The whole GB of a plan that the credit pays for, by the server's rule (apps/api addons/credit.ts). Undefined where this cannot be
+ * said: no credit left, a plan the catalogue does not mark, or a size the title does not give.
+ */
+export function creditCover(plan: PlanRow, left: number): { units: number; whole: boolean; worth: Money } | undefined {
+  const size = Math.trunc(plan.dataGb ?? 0);
+  const units = Math.min(Math.trunc(left), size);
+  if (!plan.covered || units <= 0) return undefined;
+  return { units, whole: units === size, worth: money((plan.price.minor * BigInt(units)) / BigInt(size), plan.price.currency) };
 }
 
 const DAY_MS = 86_400_000;
@@ -259,7 +275,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       try {
         const [page, caps] = await Promise.all([deps.club.listCatalogue(), deps.club.getCapabilities().catch(() => undefined)]);
         const plans = page.items.filter((i) => i.kind === 'esim').map(planRow);
-        const ent = caps?.entitlements['esim.data'];
+        const ent = caps?.entitlements['esim.dataGb'];
         const credit = ent ? { remaining: Number(ent.remaining), unit: unitName(ent.unit ?? 'GB') } : undefined;
         store.patch({ status: plans.length ? 'ready' : 'empty', plans, ...(credit ? { credit } : {}) });
       } catch (e) {
@@ -271,8 +287,11 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       const plan = store.get().plans.find((p) => p.sku === sku);
       if (!plan) return store.patch({ error: 'checkout.notFound' });
       checkoutKey = deps.newKey();
-      const creditApplied = plan.covered && (store.get().credit?.remaining ?? 0) > 0;
-      store.patch({ checkout: { plan, creditApplied, total: creditApplied ? zero(plan.price.currency) : plan.price }, error: undefined, order: undefined, install: undefined });
+      const left = store.get().credit?.remaining ?? 0;
+      const cover = creditCover(plan, left);
+      const total = cover ? money(plan.price.minor - cover.worth.minor, plan.price.currency) : plan.price;
+      const checkout: Checkout = { plan, creditApplied: cover !== undefined, total, units: cover?.units, credit: cover?.worth, unstated: !cover && left > 0 ? left : undefined };
+      store.patch({ checkout, error: undefined, order: undefined, install: undefined });
     },
 
     clearSelection() {
@@ -396,7 +415,8 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
 
     async loadUsage(iccid) {
       const read = ++usageRead;
-      store.patch({ status: 'loading', error: undefined });
+      // The meter of another number goes before this one is asked for (T-1972).
+      store.patch({ status: 'loading', error: undefined, ...(store.get().usage?.iccid === iccid ? {} : { usage: undefined }) });
       try {
         const u = await deps.esim.getUsage(iccid);
         if (read !== usageRead) return;
