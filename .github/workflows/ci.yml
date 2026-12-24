@@ -161,8 +161,8 @@ jobs:
   # T-0091: every migration proven on a real Postgres 16 on each PR, the step the desktop handoff used to run. Roles first,
   # then db/migrate.mjs twice: the second run must report "No migration files to execute" for every schema. Then each
   # schema's atlas.sum is validated (a hand-edited sum fails here). Then (T-0092) the real-Postgres suites: db/it (ledger grants,
-  # NOT VALID constraints, two-connection races) and the API's *.pg.test.ts, each guarded so that running nothing, or skipping,
-  # fails the job instead of passing it.
+  # NOT VALID constraints, two-connection races), the API's *.pg.test.ts and the worker's (T-1832), each guarded so that running
+  # nothing, or skipping, fails the job instead of passing it.
   postgres:
     name: postgres 16 · roles · migrate twice
     needs: changes
@@ -288,6 +288,21 @@ jobs:
               process.exit(1);
             }
           ' "$GITHUB_WORKSPACE/vitest-pg.json" "$expected"
+      - name: Worker suites that need a real Postgres (*.pg.test.ts)
+        run: pnpm --filter @zuz/worker exec vitest run .pg.test.ts --no-file-parallelism --reporter=default --reporter=json --outputFile.json="$GITHUB_WORKSPACE/vitest-pg-worker.json"
+      - name: The worker *.pg.test.ts suites ran and none was skipped
+        run: |
+          expected="$(find apps/worker/src -name '*.pg.test.ts' | wc -l)"
+          node -e '
+            const [file, expected] = process.argv.slice(1);
+            const r = JSON.parse(require("node:fs").readFileSync(file, "utf8"));
+            const files = r.testResults.filter((f) => f.name.endsWith(".pg.test.ts")).length;
+            const bad = r.numTotalTests === 0 || r.numPassedTests !== r.numTotalTests || r.numPendingTests !== 0 || r.numTodoTests !== 0 || r.numFailedTests !== 0 || files !== Number(expected);
+            if (bad) {
+              console.error(`::error::worker pg.test suites: ${r.numPassedTests} passed of ${r.numTotalTests}, ${r.numPendingTests} skipped, ${r.numFailedTests} failed, ${files} of ${expected} files`);
+              process.exit(1);
+            }
+          ' "$GITHUB_WORKSPACE/vitest-pg-worker.json" "$expected"
 
   tfsec:
     name: tfsec (infra/terraform)

@@ -17,8 +17,9 @@ async function post(request: Request, ctx: { params: Promise<{ caseId: string }>
   const form = await request.formData();
   const now = new Date();
   const data = await getAdminData();
+  const action = field(form, 'action') ?? '';
   try {
-    switch (field(form, 'action')) {
+    switch (action) {
       case 'assign':
         await data.assignOpsCase(caseId, by, now);
         return to('done=assign');
@@ -44,11 +45,30 @@ async function post(request: Request, ctx: { params: Promise<{ caseId: string }>
         await data.recordDeposit(institutionId, { amount: prefill.amount, rail: prefill.rail, bankReference: prefill.bankReference, valueDate: prefill.valueDate, ...(note ? { note: note.slice(0, 500) } : {}), key, caseId }, by, now);
         return to('done=recorded');
       }
+      case 'fx_end_propose': {
+        const c = await data.getOpsCase(caseId);
+        const transferId = c?.kind === 'fx_conversion_unclear' && c.payload['reason'] === 'reserve_returned' ? c.payload['transferId'] : undefined;
+        if (typeof transferId !== 'string') return to('error=fx_NOT_FOUND');
+        const [key, filled, statementReference, reason] = ['key', 'vendorFilled', 'statementReference', 'reason'].map((name) => field(form, name)?.trim());
+        if (!key || (filled !== 'yes' && filled !== 'no') || !statementReference || !reason) return to('error=fx_missing');
+        await data.proposeFxConversionEnd({ transferId, reason, vendorFilled: filled === 'yes', statementReference, key }, by, now);
+        return to('done=fx_asked');
+      }
+      case 'fx_end_approve': {
+        const answered = await data.approveFxConversionEnd(field(form, 'id') ?? '', by, now);
+        return to(answered.ended ? 'done=fx_ended' : 'done=fx_approved');
+      }
+      case 'fx_end_reject': {
+        const reason = field(form, 'reason')?.trim();
+        if (!reason) return to('error=fx_missing');
+        await data.rejectFxConversionEnd(field(form, 'id') ?? '', reason, by, now);
+        return to('done=fx_rejected');
+      }
       default:
         return to('error=INVALID');
     }
   } catch (e) {
-    if (e instanceof AdminDataError) return to(`error=${e.field === 'case_changed' ? e.field : e.code}`);
+    if (e instanceof AdminDataError) return to(`error=${action.startsWith('fx_end_') ? `fx_${e.field === 'fill_known' || e.field === 'settlement_in_force' ? e.field : e.code}` : e.field === 'case_changed' ? e.field : e.code}`);
     throw e;
   }
 }
