@@ -5560,7 +5560,7 @@ export interface components {
             readonly failureCode?: string;
             /** Format: uuid */
             readonly refundJournalId?: string;
-            /** @description The provider's own order id */
+            /** @description The provider's own order id, answered to the ops and finance roles only */
             readonly vendorOrderId?: string;
         };
         readonly AdminAddonOrderPage: {

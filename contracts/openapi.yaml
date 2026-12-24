@@ -9669,7 +9669,7 @@ components:
             failureCode: { type: string }
             attemptedAt: { type: string, format: date-time, description: When the vendor purchase was claimed }
             caseId: { type: string, format: uuid, description: The order's open ops case }
-            vendorOrderId: { type: string, description: The provider's own order id, answered to the ops and finance roles only }
+            vendorOrderId: { type: string, description: "The provider's own order id, answered to the ops and finance roles only" }
     AdminAddonOrderPage:
       type: object
       required: [items]
