@@ -46,7 +46,7 @@
       },
       "theme": "light",
       "status": "recorded",
-      "state": "Add money form: 50, paying in USD into the dollar purse by card",
+      "state": "Add money form: 50, paying in USD into the dollar purse on the payment page",
       "flow": "add-money"
     },
     {
@@ -77,9 +77,10 @@
         "height": 900
       },
       "theme": "light",
-      "status": "recorded",
+      "status": "not-retaken",
       "state": "Add money receipt: $100.00 paid, shekels credited at the club rate",
-      "flow": "add-money"
+      "flow": "add-money",
+      "reason": "The web build now pays on the bank's payment page, which the local stack does not serve, so it reaches no receipt (T-1956)"
     },
     {
       "file": "T-0525-auto-reload-on.png",
@@ -369,6 +370,86 @@
       "status": "recorded",
       "state": "The proposal: sentence, purse, proposer, time left, the assistant's note shown as plain text",
       "flow": "assistant-proposal"
+    },
+    {
+      "file": "T-1956-home-dark.png",
+      "card": "T-1956",
+      "app": "mobile",
+      "persona": "dana",
+      "route": "/home",
+      "locale": "en",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "theme": "dark",
+      "status": "recorded",
+      "state": "The redesigned Home in dark mode, after the money the earlier flows moved",
+      "flow": "redesign"
+    },
+    {
+      "file": "T-1956-home-hebrew.png",
+      "card": "T-1956",
+      "app": "mobile",
+      "persona": "dana",
+      "route": "/home",
+      "locale": "he",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "theme": "light",
+      "status": "recorded",
+      "state": "The redesigned Home in Hebrew, right to left",
+      "flow": "redesign"
+    },
+    {
+      "file": "T-1956-home-light.png",
+      "card": "T-1956",
+      "app": "mobile",
+      "persona": "dana",
+      "route": "/home",
+      "locale": "en",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "theme": "light",
+      "status": "recorded",
+      "state": "The redesigned Home: the balance card, the four actions and recent activity",
+      "flow": "redesign"
+    },
+    {
+      "file": "T-1956-send.png",
+      "card": "T-1956",
+      "app": "mobile",
+      "persona": "dana",
+      "route": "/pay/amount",
+      "locale": "en",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "theme": "light",
+      "status": "recorded",
+      "state": "The amount step: 50 dollars to Avi with a note",
+      "flow": "redesign"
+    },
+    {
+      "file": "T-1956-settings.png",
+      "card": "T-1956",
+      "app": "mobile",
+      "persona": "dana",
+      "route": "/settings",
+      "locale": "en",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "theme": "light",
+      "status": "recorded",
+      "state": "The Settings page: the member's name and the rows in groups",
+      "flow": "redesign"
     }
   ]
 }
