@@ -2,9 +2,11 @@
 // and block or unblock one, over dispatch(app) on PGlite with the real migrations. A block is one transaction: the client row, every
 // active grant of that client, one audit row. An unblock gives no grant back.
 // T-1874 (TST-AGT-008, TST-ADM-001; REQ-AGT-009): staff end one member's grant, with one audit row in the same transaction.
+// T-2117 (TST-AGT-003; REQ-AGT-003, REQ-ADM-001): the Idempotency-Key of a block or an unblock names one decision; a repeat of it changes
+// nothing, and the audit entry names the role that allows the action.
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { exportJWK, generateKeyPair } from 'jose';
+import { exportJWK, generateKeyPair, type CryptoKey } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -21,6 +23,7 @@ import { AssistantClientAdmin } from './assistants.ts';
 let db: TestDatabase;
 let app: App;
 let cora: TestStaff;
+let consoleKey: CryptoKey;
 const NOW = new Date('2026-11-10T09:00:00Z');
 const ISSUER = 'https://api.zuz.example';
 const HELPER = 'https://helper.example/oauth/client.json';
@@ -104,7 +107,8 @@ beforeAll(async () => {
   const pair = await generateKeyPair('ES256');
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: ISSUER, staffJwks: [jwk], clock: () => NOW, oauth: { consentUrl: 'https://app.zuz.example/connect' }, cimd: { resolve, fetch: fetchDoc }, flags: new StaticFlags(undefined, { 'mcp.enabled': true }) });
-  cora = await staffFor(db, 'cora', ['compliance'], { key: pair.privateKey, now: NOW });
+  consoleKey = pair.privateKey;
+  cora = await staffFor(db, 'cora', ['compliance'], { key: consoleKey, now: NOW });
   dana = await person('+972501270001');
   avi = await person('+972501270002');
 }, 60_000);
@@ -269,18 +273,102 @@ describe('a block and an unblock', () => {
     }
   });
 
+  it('T-2117: a key is bound only when its decision commits', async () => {
+    const id = 'https://retried.example/c';
+    await addClient(id);
+    const headers = { 'idempotency-key': 'retried-block-key' };
+    const send = () => asStaff(cora, 'POST', '/v1/admin/assistant-clients/block', { clientId: id, reason: 'Reported' }, headers);
+    await db.query(`create function audit.refuse() returns trigger language plpgsql as $$ begin raise exception 'injected'; end $$`);
+    await db.query('create trigger refuse before insert on audit.entry for each row execute function audit.refuse()');
+    try {
+      expect((await send()).status).toBe(500);
+    } finally {
+      await db.query('drop trigger refuse on audit.entry');
+      await db.query('drop function audit.refuse()');
+    }
+    expect((await send()).body).toMatchObject({ status: 'blocked' });
+    expect((await auditRows()).filter((r) => r.subject === id)).toHaveLength(1);
+  });
+
   it('takes the client row, then the grants, then the audit chain, all in one transaction', async () => {
     const statements: string[] = [];
     let transactions = 0;
     const recorded = (tx: SqlClient): SqlClient => ({ query: (text, params) => (statements.push(text), tx.query(text, params)) });
     const spy: Database = { query: db.query, transaction: (fn) => (transactions++, db.transaction((tx) => fn(recorded(tx)))) };
     const admin = new AssistantClientAdmin(spy, app.services.cimd, app.services.audit);
-    await admin.block(OTHER, 'Order', { partyId: cora.staffId, role: 'compliance' }, NOW);
+    await admin.block(OTHER, 'Order', { partyId: cora.staffId, role: 'compliance' }, 'order-block-key', NOW);
     const at = (re: RegExp) => statements.findIndex((s) => re.test(s));
     const order = [at(/from agent\.client where[^]*for update/), at(/^update agent\.client/), at(/^update agent\.grant/), at(/pg_advisory_xact_lock/), at(/insert into audit\.entry/)];
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(order.every((i) => i >= 0)).toBe(true);
     expect(transactions).toBe(1);
+  });
+});
+
+describe('the Idempotency-Key of a block or an unblock (T-2117)', () => {
+  const send = (who: TestStaff, action: 'block' | 'unblock', clientId: string, key: string, reason = 'Reviewed') =>
+    asStaff(who, 'POST', `/v1/admin/assistant-clients/${action}`, { clientId, reason }, { 'idempotency-key': key });
+  const actionsOn = async (clientId: string) => (await auditRows()).filter((r) => r.subject === clientId).map((r) => r.action);
+  const rolesOn = async (clientId: string) => (await auditRows()).filter((r) => r.subject === clientId).map((r) => r.actor_role);
+  let dina: TestStaff;
+  const staff = async (name: string, roles: Parameters<typeof staffFor>[2]) => staffFor(db, name, roles, { key: consoleKey, now: NOW });
+
+  beforeAll(async () => {
+    dina = await staff('dina', ['compliance']);
+  });
+
+  it('an unblock sent again after a newer block leaves the client blocked and writes nothing', async () => {
+    const id = 'https://again.example/c';
+    await addClient(id, { status: 'blocked' });
+    expect((await send(cora, 'unblock', id, 'again-key-one')).body).toMatchObject({ status: 'active' });
+    expect((await send(cora, 'block', id, 'again-key-two')).body).toMatchObject({ status: 'blocked' });
+    const repeat = await send(cora, 'unblock', id, 'again-key-one');
+    expect([repeat.status, repeat.body]).toEqual([200, expect.objectContaining({ clientId: id, status: 'blocked' })]);
+    expect((await clientRow(id))!.status).toBe('blocked');
+    expect(await actionsOn(id)).toEqual(['agent.client.unblock', 'agent.client.block']);
+  });
+
+  it('the key is bound also when the client already had the status, so a later repeat undoes nothing', async () => {
+    const id = 'https://already.example/c';
+    await addClient(id);
+    expect((await send(cora, 'unblock', id, 'already-key-three')).body).toMatchObject({ status: 'active' });
+    expect(await actionsOn(id)).toEqual([]);
+    await send(cora, 'block', id, 'already-key-four');
+    expect((await send(cora, 'unblock', id, 'already-key-three')).body).toMatchObject({ status: 'blocked' });
+    expect((await clientRow(id))!.status).toBe('blocked');
+    expect(await actionsOn(id)).toEqual(['agent.client.block']);
+  });
+
+  it('a block sent again after a newer unblock leaves the client active', async () => {
+    const id = 'https://reblock.example/c';
+    await addClient(id);
+    await send(cora, 'block', id, 'reblock-key-one');
+    await send(cora, 'unblock', id, 'reblock-key-two');
+    expect((await send(cora, 'block', id, 'reblock-key-one')).body).toMatchObject({ status: 'active' });
+    expect(await actionsOn(id)).toEqual(['agent.client.block', 'agent.client.unblock']);
+  });
+
+  it('the same key with another client, action, reason or person is IDEMPOTENCY_CONFLICT and changes nothing', async () => {
+    const [id, other] = ['https://first.example/c', 'https://second.example/c'];
+    await addClient(id);
+    await addClient(other);
+    const key = 'one-decision-key';
+    expect((await send(cora, 'block', id, key)).status).toBe(200);
+    const others = [await send(cora, 'block', other, key), await send(cora, 'unblock', id, key), await send(cora, 'block', id, key, 'Another reason'), await send(dina, 'block', id, key)];
+    for (const r of others) expect(r.body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', status: 409 });
+    expect([(await clientRow(id))!.status, (await clientRow(other))!.status]).toEqual(['blocked', 'active']);
+    expect([await actionsOn(id), await actionsOn(other)]).toEqual([['agent.client.block'], []]);
+    // The same request, its reason padded with spaces the API drops, is the same decision.
+    expect((await send(cora, 'block', id, key, '  Reviewed ')).status).toBe(200);
+  });
+
+  it('records the role that allows the action: compliance when the person holds it, else admin', async () => {
+    const id = 'https://roles.example/c';
+    await addClient(id);
+    await send(await staff('finn', ['finance', 'compliance']), 'block', id, 'role-key-finance');
+    await send(await staff('ada', ['admin', 'compliance']), 'unblock', id, 'role-key-both');
+    await send(await staff('abe', ['admin', 'finance']), 'block', id, 'role-key-admin');
+    expect(await rolesOn(id)).toEqual(['compliance', 'compliance', 'admin']);
   });
 });
 
