@@ -277,6 +277,27 @@ describe('org SSO wiring (T-1118)', () => {
     expect(today.institutions).toEqual([]);
   });
 
+  // T-1814: the worker builds the same sign-in addresses as the API, checked at its boot by the same rule.
+  it('the app the worker builds is given the console sign-in addresses', async () => {
+    const inst = '0192f3a0-0000-7000-8000-000000000001';
+    let redirect: string | null = null;
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ data: [{ state: 'active' }] })));
+    try {
+      const worker = await main({ ...ssoEnv({ [inst]: rec('org_01A', 'directory_01A') }), CONSOLE_WEB_ORIGIN: 'https://console.example.com' }, {
+        log: () => undefined,
+        buildJobs: ({ app }) => {
+          void app.services.staffSso.startSignIn(inst, { deviceId: 'd-1', challenge: 'c'.repeat(43) }, new Date()).then((r) => (redirect = new URL(r.body.url).searchParams.get('redirect_uri')));
+          return [];
+        },
+      });
+      await until(() => redirect !== null, 10_000, () => 'no sign-in start');
+      await worker.shutdown();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(redirect).toBe('https://console.example.com/v1/sso/callback');
+  });
+
   it('(2) a directory or organisation claimed twice refuses, naming the keys not the values, before a pool opens', async () => {
     for (const [record, field] of [
       [{ a1: rec('org_01A', 'directory_01A'), b2: rec('org_01B', 'directory_01A', 'scim-bearer-NER-do-not-print') }, 'directoryId'],
