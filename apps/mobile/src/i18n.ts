@@ -115,6 +115,7 @@ const en = {
   'orders.credit': 'Credit used {amount}',
   'orders.empty.title': 'No orders yet',
   'orders.empty.body': 'Your add-on orders show here once you buy one.',
+  'orders.empty.action': 'See the add-ons',
 
   'esim.title': 'eSIM data',
   'esim.late.bought': 'Your eSIM order went through.',
@@ -1691,6 +1692,8 @@ const he: Record<CopyKey, string> = {
   'orders.empty.title': 'אין עדיין הזמנות',
   // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
   'orders.empty.body': 'הזמנות התוספות שלכם יופיעו כאן אחרי הקנייה.',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.empty.action': 'לתוספות',
 
   'esim.title': 'חבילות eSIM',
   'esim.late.bought': 'הזמנת ה-eSIM בוצעה.',

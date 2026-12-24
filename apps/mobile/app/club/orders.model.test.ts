@@ -158,6 +158,26 @@ describe('add-on order history (T-1838)', () => {
     expect(model.store.get().rows.map((x) => x.id)).toEqual(['o2']);
   });
 
+  it('a next page that answers after a newer load changes nothing', async () => {
+    for (const late of ['answer', 'failure'] as const) {
+      const held: { resolve: (p: AddonOrderPage) => void; reject: (e: Error) => void }[] = [];
+      const club = { listAddonOrders: () => new Promise<AddonOrderPage>((resolve, reject) => held.push({ resolve, reject })) } as unknown as ClubApi;
+      const model = createOrdersModel({ club, router: memoryRouter('/club') });
+      const first = model.load();
+      held[0]!.resolve({ items: [order('o2', 'fulfilled')], nextCursor: 'b' });
+      await first;
+      const more = model.more();
+      const again = model.load();
+      held[2]!.resolve({ items: [order('o3', 'fulfilled')], nextCursor: 'c' });
+      await again;
+      if (late === 'answer') held[1]!.resolve({ items: [order('o1', 'fulfilled')] });
+      else held[1]!.reject(new Error('down'));
+      await more;
+      expect(model.store.get().rows.map((x) => x.id), late).toEqual(['o3']);
+      expect(model.store.get(), late).toMatchObject({ status: 'ready', next: 'c', loadingMore: false, error: undefined });
+    }
+  });
+
   it('every state word is in both languages', () => {
     for (const key of ['orders.state.onItsWay', 'orders.state.ready', 'orders.state.refundDue', 'orders.state.refunded', 'orders.state.notBought'] as const) {
       expect(COPY.en[key], key).toBeTruthy();

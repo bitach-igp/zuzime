@@ -89,10 +89,13 @@ describe.each(['en', 'he'] as const)('order history in %s (T-1838)', (locale) =>
     expect(screen.queryByTestId('orders-more')).toBeNull();
   });
 
-  it('says when there is none', async () => {
-    await open(async () => ({ items: [] }), locale);
+  it('says when there is none, and leads to the add-ons', async () => {
+    const { router } = await open(async () => ({ items: [] }), locale);
     expect(document.body.textContent).toContain(t('orders.empty.title', locale));
     expect(document.body.textContent).toContain(t('orders.empty.body', locale));
+    expect(screen.getByTestId('orders-addons').textContent).toBe(locale === 'he' ? 'לתוספות' : 'See the add-ons');
+    await tap('orders-addons');
+    expect(router.history).toEqual(['/club']);
   });
 
   it('the hub links to the history once there is an order', async () => {

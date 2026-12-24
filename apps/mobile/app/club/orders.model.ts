@@ -4,7 +4,7 @@ import { format, fromWire, money, type Money } from '@zuz/domain';
 import { errorIs, within, type AddonOrderDetail, type ClubApi } from '../../src/api.ts';
 import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
-import { href, type Href, type Router } from '../../src/navigation.ts';
+import { finish, href, type Href, type Router } from '../../src/navigation.ts';
 
 export interface OrderRow {
   id: string;
@@ -84,6 +84,8 @@ export interface OrdersModel {
   /** Appends the next page. */
   more(): Promise<void>;
   open(id: string): void;
+  /** To the club, where the add-ons are. */
+  seeAddons(): void;
 }
 
 export function createOrdersModel(deps: { club: ClubApi; router: Router }): OrdersModel {
@@ -130,6 +132,10 @@ export function createOrdersModel(deps: { club: ClubApi; router: Router }): Orde
     open(id) {
       const to = store.get().rows.find((r) => r.id === id)?.to;
       if (to) deps.router.push(to);
+    },
+
+    seeAddons() {
+      finish(deps.router, '/club');
     },
   };
 }

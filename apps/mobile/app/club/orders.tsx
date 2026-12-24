@@ -1,5 +1,5 @@
 // Add-on order history (T-1838): every order with its date, what was paid, the credit used and its state in words.
-// Edge: none yet → says so; a failed read → Try again.
+// Edge: none yet → the add-ons; a failed read → Try again.
 import { useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton } from '../../src/components/index.ts';
@@ -23,7 +23,9 @@ export function OrdersView({ model }: { model: OrdersModel }) {
   return (
     <Screen title={t('orders.title', locale)} testID="screen-club-orders">
       {s.status === 'idle' || s.status === 'loading' ? <Skeleton /> : null}
-      {s.status === 'empty' ? <EmptyState title={t('orders.empty.title', locale)} body={t('orders.empty.body', locale)} /> : null}
+      {s.status === 'empty' ? (
+        <EmptyState title={t('orders.empty.title', locale)} body={t('orders.empty.body', locale)} action={<Button label={t('orders.empty.action', locale)} onPress={model.seeAddons} testID="orders-addons" />} />
+      ) : null}
       {s.status === 'ready' ? (
         <Card>
           {s.rows.map((r, i) => {
