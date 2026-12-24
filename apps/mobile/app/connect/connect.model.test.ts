@@ -208,6 +208,23 @@ describe('consent screen, no dead ends (T-1276)', () => {
     expect(html).not.toContain('connect-approve');
   });
 
+  it('an assistant that cannot be connected is said to be just that, with no reason guessed', () => {
+    expect(t('connect.unshowable', 'en')).toBe('This assistant cannot be connected. Choose "Not now" to turn down its request.');
+    expect(t('connect.unshowable', 'he')).toBe('אי אפשר לחבר את העוזר הזה. לדחיית הבקשה בוחרים "לא עכשיו".');
+  });
+
+  it.each([
+    ['assistants are off', 404, 'FEATURE_OFF', 'off'],
+    ['the request is gone', 409, 'IDEMPOTENCY_CONFLICT', 'gone'],
+  ])('Not now after a passkey was asked for drops that line: %s', async (_name, status, code, mode) => {
+    const { m } = await loaded({ agent: { ...connectAnswers(problem(401, 'STEP_UP_REQUIRED')), denyConsent: async () => Promise.reject(problem(status, code)) } });
+    await m.connect();
+    expect(view(m)).toContain('data-testid="connect-stepup"');
+    await m.decline();
+    expect(m.store.get()).toMatchObject({ mode, needsStepUp: false, busy: false });
+    expect(view(m)).not.toContain('data-testid="connect-stepup"');
+  });
+
   it.each([
     ['connect', 'connected', 'connect.connected'],
     ['decline', 'declined', 'connect.declined'],
@@ -240,7 +257,8 @@ describe('consent screen, no dead ends (T-1276)', () => {
 
   const MORE: AgentConsent = { ...REQ, scopes: [...REQ.scopes, { scope: 'mystery:scope', tier: 'T0' }] };
   it('a scope with no words is never named, never offered and never sent', async () => {
-    const { m, f } = await loaded({ agent: { ...fake().agent, consent: async () => MORE } });
+    const f = fake();
+    const { m } = await loaded({ agent: { ...f.agent, consent: async () => MORE } });
     expect(m.store.get().kept).not.toContain('mystery:scope');
     m.toggle('mystery:scope');
     expect(m.store.get().kept).not.toContain('mystery:scope');
@@ -248,7 +266,8 @@ describe('consent screen, no dead ends (T-1276)', () => {
     expect(html).not.toContain('mystery');
     expect(html).toContain(written('connect.notOffered'));
     expect(html).toContain('connect-approve');
-    expect(f.calls.approve).toEqual([]);
+    await m.connect();
+    expect(f.calls.approve).toEqual([['balances:read', 'transactions:read', 'card:freeze']]);
   });
 
   it('a request with nothing that can be offered has no Connect', async () => {

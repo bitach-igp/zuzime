@@ -28,7 +28,7 @@ const TIER_FLAG: Partial<Record<Tier, string>> = { T1: 'mcp.write.enabled', T2: 
 
 export interface ConnectState {
   /**
-   * `unshowable`: the assistant's published details may not be shown, so the request can only be turned down.
+   * `unshowable`: the assistant cannot be connected (blocked, or its details may not be shown), so the request can only be turned down.
    * `off`: assistants are off. `connected` and `declined`: the member has answered.
    */
   mode: 'loading' | 'ready' | 'gone' | 'unshowable' | 'error' | 'off' | 'connected' | 'declined';
@@ -138,7 +138,7 @@ export function createConnectModel(deps: {
     async decline() {
       const { busy, mode } = store.get();
       if (busy || (mode !== 'ready' && mode !== 'unshowable')) return;
-      store.patch({ busy: true, error: undefined });
+      store.patch({ busy: true, error: undefined, needsStepUp: false });
       const asked = screen;
       try {
         settle('declined', (await deps.agent.denyConsent(deps.id)).redirect, asked);
