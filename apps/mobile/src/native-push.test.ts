@@ -152,6 +152,123 @@ describe('a token change (T-1255 c)', () => {
   });
 });
 
+/** The part of `expo-notifications` that answers taps: the response the app was started by stays until it is cleared. */
+function fakeTaps(launch?: { id: string; data: unknown }) {
+  const response = (id: string, data: unknown) => ({ actionIdentifier: 'expo.modules.notifications.actions.DEFAULT', notification: { request: { identifier: id, content: { data } } } });
+  const state = { last: launch ? response(launch.id, launch.data) : null };
+  const listeners = new Set<(r: unknown) => void>();
+  const received = vi.fn();
+  const module = {
+    getLastNotificationResponse: () => state.last,
+    clearLastNotificationResponse: () => void (state.last = null),
+    addNotificationResponseReceivedListener: (l: (r: unknown) => void) => (listeners.add(l), { remove: () => void listeners.delete(l) }),
+    addNotificationReceivedListener: received,
+  };
+  const tap = (id: string, data: unknown) => {
+    state.last = response(id, data);
+    listeners.forEach((l) => l(state.last));
+  };
+  return { module: module as unknown as NotificationsModule, state, listeners, received, tap, response };
+}
+
+/** The secure store of one phone: what it holds outlives a launch. */
+function handledStore() {
+  const items = new Map<string, string>();
+  return { items, store: { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v) } };
+}
+
+describe('a tap on a notice (T-1855)', () => {
+  const source = (module: NotificationsModule, store = handledStore().store) => nativePush({ notifications: module, constants: constants(), store }, 'android');
+
+  it('the tap that started the app is read once', () => {
+    const phone = handledStore();
+    const n = fakeTaps({ id: 'n-1', data: { template: 'esim.low_data' } });
+    const heard = vi.fn();
+    source(n.module, phone.store).onTap?.(heard);
+    expect(heard.mock.calls).toEqual([[{ template: 'esim.low_data' }]]);
+    expect(n.state.last).toBeNull();
+
+    source(n.module, phone.store).onTap?.(heard);
+    expect(heard).toHaveBeenCalledTimes(1);
+
+    // A restart on which the system hands the same response over again, to the last-response read and to the listener.
+    const again = fakeTaps({ id: 'n-1', data: { template: 'esim.low_data' } });
+    source(again.module, phone.store).onTap?.(heard);
+    again.tap('n-1', { template: 'esim.low_data' });
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect([...phone.items.keys()]).toEqual(['zuz.noticeTaps']);
+    expect([...phone.items.values()].join()).not.toContain('esim');
+  });
+
+  it('a later tap does not let an earlier response be read again', () => {
+    const phone = handledStore();
+    const n = fakeTaps({ id: 'n-1', data: { template: 'billing.paused' } });
+    const heard = vi.fn();
+    source(n.module, phone.store).onTap?.(heard);
+    n.tap('n-2', { template: 'agent.intent' });
+    const restarted = fakeTaps({ id: 'n-1', data: { template: 'billing.paused' } });
+    source(restarted.module, phone.store).onTap?.(heard);
+    expect(heard).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a short list of the handled responses', () => {
+    const phone = handledStore();
+    const n = fakeTaps();
+    source(n.module, phone.store).onTap?.(vi.fn());
+    for (let i = 0; i < 40; i += 1) n.tap(`n-${i}`, {});
+    const kept = JSON.parse([...phone.items.values()][0]!) as string[];
+    expect(kept).toHaveLength(16);
+    expect(kept.at(-1)).toBe('n-39');
+  });
+
+  it('later taps call the listener', () => {
+    const n = fakeTaps();
+    const heard = vi.fn();
+    const off = source(n.module).onTap?.(heard);
+    n.tap('n-1', { template: 'money.payout_failed' });
+    n.tap('n-2', { template: 'billing.paused' });
+    n.tap('n-2', { template: 'billing.paused' });
+    expect(heard.mock.calls).toEqual([[{ template: 'money.payout_failed' }], [{ template: 'billing.paused' }]]);
+    off?.();
+    expect(n.listeners.size).toBe(0);
+  });
+
+  it('listens to taps only, never to a notice that arrives', () => {
+    const n = fakeTaps();
+    source(n.module).onTap?.(vi.fn());
+    expect(n.received).not.toHaveBeenCalled();
+  });
+
+  it('a module that throws gives no tap', () => {
+    const boom = () => {
+      throw new Error('no native module');
+    };
+    const broken = { getLastNotificationResponse: boom, clearLastNotificationResponse: boom, addNotificationResponseReceivedListener: boom } as unknown as NotificationsModule;
+    const heard = vi.fn();
+    const off = source(broken).onTap?.(heard);
+    expect(() => off?.()).not.toThrow();
+    expect(heard).not.toHaveBeenCalled();
+
+    // A response of another shape is no tap either.
+    const odd = fakeTaps();
+    source(odd.module).onTap?.(heard);
+    for (const response of [null, undefined, {}, { notification: null }]) expect(() => odd.listeners.forEach((l) => l(response))).not.toThrow();
+    expect(heard).not.toHaveBeenCalled();
+  });
+
+  it('a clear or a store that fails still hands the tap over once', () => {
+    const boom = () => {
+      throw new Error('no');
+    };
+    const n = fakeTaps({ id: 'n-1', data: { template: 'billing.paused' } });
+    const module = { ...(n.module as object), clearLastNotificationResponse: boom } as unknown as NotificationsModule;
+    const heard = vi.fn();
+    source(module, { getItem: boom, setItem: boom }).onTap?.(heard);
+    n.tap('n-1', { template: 'billing.paused' });
+    expect(heard).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('the import rule and the log rule (T-1255 d)', () => {
   const strip = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 

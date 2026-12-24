@@ -3135,3 +3135,219 @@ describe('TST-PAY-001 a consent owed on a pay step, and back (T-1754, REQ-AUTH-0
     expect(deps.consent.get().returnTo).toBeUndefined();
   });
 });
+
+describe('a tapped notice opens its screen (T-1855)', () => {
+  const START = Date.parse('2026-12-08T09:00:00.000Z');
+  const HOME = '/(tabs)/home';
+  const HOME_SEGMENTS = ['(tabs)', 'home'];
+  const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub }))}.s`;
+  const pair = (sub: string, expiresInMs = 600_000) => ({ accessToken: jwt(sub), refreshToken: `rt-${sub}`, accessExpiresAt: new Date(START + expiresInMs).toISOString() });
+  let now = START;
+  beforeEach(() => {
+    now = START;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A phone over the native push seam: `tap` is a tap on a notice, `arrive` a notice that reaches the open app. */
+  async function phone(o: { launch?: unknown; stored?: ReturnType<typeof pair>; reads?: TabReads; fetch?: typeof fetch } = {}) {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { nativePush } = await import('../src/native-push.ts');
+    const response = (id: string, data: unknown) => ({ notification: { request: { identifier: id, content: { data } } } });
+    let last: unknown = o.launch === undefined ? null : response('launch', o.launch);
+    const taps = new Set<(r: unknown) => void>();
+    const arrivals = new Set<(n: unknown) => void>();
+    const notifications = {
+      getPermissionsAsync: async () => ({ status: 'denied' }),
+      addPushTokenListener: () => ({ remove: () => undefined }),
+      getLastNotificationResponse: () => last,
+      clearLastNotificationResponse: () => void (last = null),
+      addNotificationResponseReceivedListener: (l: (r: unknown) => void) => (taps.add(l), { remove: () => void taps.delete(l) }),
+      addNotificationReceivedListener: (l: (n: unknown) => void) => (arrivals.add(l), { remove: () => void arrivals.delete(l) }),
+    };
+    const items = new Map(o.stored ? [['zuz.session', JSON.stringify(o.stored)]] : []);
+    const secureStore: SecureKeyStore = { WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v), deleteItemAsync: async (k) => void items.delete(k) };
+    const push = nativePush({ notifications: notifications as never, constants: { expoConfig: null, easConfig: null } }, 'android');
+    const native: NativeBindings = { secureStore, passkey: fakePasskey().passkey, device: nativeDevice, push };
+    const offline = (async () => Promise.reject(new TypeError('offline'))) as typeof fetch;
+    const { deps } = withTabReads(withStoredAppearance(createRootDeps(config, { native, now: () => new Date(START), fetch: o.fetch ?? offline })), o.reads ?? { features: { 'esim.airalo': true } });
+    const router = memoryRouter('/');
+    let n = 0;
+    const view = (segments: readonly string[], restoring = false, ready = true) => <RootLayoutView deps={deps} router={router} segments={segments} restoring={restoring} ready={ready} />;
+    const settle = () => act(async () => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    let mounted: ReturnType<typeof render> | undefined;
+    return {
+      deps,
+      router,
+      /** Renders on these segments, as after a navigation or a change of the session. */
+      async show(segments: readonly string[], restoring = false, ready = true) {
+        if (mounted) mounted.rerender(view(segments, restoring, ready));
+        else mounted = render(view(segments, restoring, ready));
+        await settle();
+      },
+      async tap(data: unknown) {
+        await act(async () => taps.forEach((l) => l(response(`tap-${(n += 1)}`, data))));
+      },
+      async arrive(data: unknown) {
+        await act(async () => arrivals.forEach((l) => l(response(`arrival-${(n += 1)}`, data).notification)));
+      },
+      arrivals,
+    };
+  }
+
+  it('a tap while signed in opens the screen', async () => {
+    const p = await phone();
+    p.deps.session.signIn(pair('a'));
+    await p.show(HOME_SEGMENTS);
+    await p.tap({ template: 'money.payout_failed' });
+    expect(p.router.history).toEqual(['/', '/wallet']);
+    await p.tap({ template: 'billing.paused', url: '/settings/close' });
+    expect(p.router.current()).toBe('/funder/billing');
+    // Home over Home is not stacked.
+    await p.show(['funder', 'billing']);
+    await p.tap({ template: 'something.else' });
+    expect(p.router.current()).toBe(HOME);
+    const before = p.router.history.length;
+    await p.show(HOME_SEGMENTS);
+    await p.tap({ template: 'something.else' });
+    expect(p.router.history).toHaveLength(before);
+  });
+
+  it('a cold start tap opens it after the session is restored', async () => {
+    const p = await phone({ launch: { template: 'security.passkey_added' }, stored: pair('a') });
+    await p.deps.restore;
+    await p.show([], true);
+    expect(p.router.history).toEqual(['/']);
+    // Restored, but the navigator is still on the launch route: the sign-in redirect goes first.
+    await p.show([]);
+    expect(p.router.history).toEqual([HOME]);
+    await p.show(HOME_SEGMENTS);
+    expect(p.router.history).toEqual([HOME, '/settings/passkeys']);
+  });
+
+  it('a cold start tap whose session needs a refresh waits for the refreshed session', async () => {
+    let answer: (r: Response) => void = () => undefined;
+    const p = await phone({ launch: { template: 'money.payout_failed' }, stored: pair('a', -1), fetch: (() => new Promise<Response>((resolve) => (answer = resolve))) as typeof fetch });
+    await p.show([], true);
+    expect(p.router.current()).toBe('/');
+    answer(new Response(JSON.stringify(pair('a')), { status: 200, headers: { 'content-type': 'application/json' } }));
+    await p.deps.restore;
+    await p.show(HOME_SEGMENTS);
+    expect(p.router.current()).toBe('/wallet');
+  });
+
+  it('a tap while signed out opens it after sign-in, and is dropped after 10 minutes or for another member', async () => {
+    for (const [label, waited, member, opened] of [
+      ['after sign-in', 9 * 60_000, 'a', true],
+      ['too late', 10 * 60_000 + 1, 'a', false],
+      ['another member', 0, 'b', false],
+    ] as const) {
+      const p = await phone();
+      p.deps.session.signIn(pair('a'));
+      await p.show(HOME_SEGMENTS);
+      p.deps.session.signOut();
+      await p.show(['(auth)', 'sign-in']);
+      await p.tap({ template: 'money.payout_failed' });
+      expect(p.router.history, label).not.toContain('/wallet');
+      now += waited;
+      p.deps.session.signIn(pair(member));
+      await p.show(['(auth)', 'sign-in']);
+      await p.show(HOME_SEGMENTS);
+      expect(p.router.history.includes('/wallet'), label).toBe(opened);
+      cleanup();
+    }
+  });
+
+  it('a tap with nobody signed in before opens for whoever signs in', async () => {
+    const p = await phone({ launch: { template: 'money.payout_failed' } });
+    await p.show(['(auth)', 'sign-in']);
+    p.deps.session.signIn(pair('b'));
+    await p.show(['(auth)', 'sign-in']);
+    await p.show(HOME_SEGMENTS);
+    expect(p.router.current()).toBe('/wallet');
+  });
+
+  it('a stored session that needs a sign-in keeps the tap for its own member', async () => {
+    const refused = (async () => new Response(JSON.stringify({ type: 'about:blank', title: 'x', status: 401, code: 'UNAUTHENTICATED' }), { status: 401, headers: { 'content-type': 'application/problem+json' } })) as typeof fetch;
+    for (const [member, opened] of [['a', true], ['b', false]] as const) {
+      // Network failure first, so the stored pair stays and nobody is signed in when the tap is read.
+      for (const fetch of [undefined, refused]) {
+        const p = await phone({ launch: { template: 'money.payout_failed' }, stored: pair('a', -1), ...(fetch ? { fetch } : {}) });
+        await p.show([], true);
+        await p.deps.restore;
+        await p.show(['(auth)', 'sign-in']);
+        expect(p.router.history).not.toContain('/wallet');
+        p.deps.session.signIn(pair(member));
+        await p.show(['(auth)', 'sign-in']);
+        await p.show(HOME_SEGMENTS);
+        expect(p.router.history.includes('/wallet'), `${member} ${fetch ? 'refused' : 'offline'}`).toBe(opened);
+        cleanup();
+      }
+    }
+  });
+
+  it('a tap waits while a consent is owed, and on a sign-up screen', async () => {
+    const p = await phone();
+    p.deps.session.signIn(pair('a'));
+    p.deps.consent.set({ pending: true });
+    await p.show(['(auth)', 'consent']);
+    await p.tap({ template: 'money.payout_failed' });
+    await p.show(HOME_SEGMENTS);
+    expect(p.router.history).not.toContain('/wallet');
+    p.deps.consent.set({ pending: false });
+    await p.show(['(auth)', 'profile']);
+    expect(p.router.history).not.toContain('/wallet');
+    await p.show(HOME_SEGMENTS);
+    expect(p.router.current()).toBe('/wallet');
+    // Opened once: coming back to Home does not open it again.
+    p.router.back();
+    const after = [...p.router.history];
+    await p.show(['wallet']);
+    await p.show(HOME_SEGMENTS);
+    expect(p.router.history).toEqual(after);
+  });
+
+  it('a tap waits until the navigator is mounted and the launch is uncovered', async () => {
+    const p = await phone();
+    p.deps.session.signIn(pair('a'));
+    await p.show(HOME_SEGMENTS, false, false);
+    await p.tap({ template: 'money.payout_failed' });
+    await p.show(HOME_SEGMENTS, true);
+    expect(p.router.history).not.toContain('/wallet');
+    await p.show(HOME_SEGMENTS);
+    expect(p.router.current()).toBe('/wallet');
+  });
+
+  it('a tap waiting on a consent is dropped after a sign-out and another member\'s sign-in', async () => {
+    const p = await phone();
+    p.deps.session.signIn(pair('a'));
+    p.deps.consent.set({ pending: true });
+    await p.show(['(auth)', 'consent']);
+    await p.tap({ template: 'money.payout_failed' });
+    p.deps.session.signOut();
+    await p.show(['(auth)', 'sign-in']);
+    p.deps.consent.set({ pending: false });
+    p.deps.session.signIn(pair('b'));
+    await p.show(HOME_SEGMENTS);
+    expect(p.router.history).not.toContain('/wallet');
+  });
+
+  it('a hidden tab leads Home', async () => {
+    const p = await phone({ reads: {} });
+    p.deps.session.signIn(pair('a'));
+    await p.show(HOME_SEGMENTS);
+    await p.tap({ template: 'esim.low_data' });
+    expect(p.router.current()).toBe('/club/esim/mine');
+    await p.show(['club', 'esim', 'mine']);
+    expect(p.router.current()).toBe(HOME);
+  });
+
+  it('a notice arriving in the open app does not navigate', async () => {
+    const p = await phone();
+    p.deps.session.signIn(pair('a'));
+    await p.show(HOME_SEGMENTS);
+    await p.arrive({ template: 'money.payout_failed' });
+    expect(p.router.history).toEqual(['/']);
+    expect(p.arrivals.size).toBe(0);
+  });
+});
