@@ -10,7 +10,7 @@ const down = () => Promise.reject(Object.assign(new Error('boom'), { status: 500
 type Way = 'on' | 'off' | 'down' | 'waits';
 const answer = <T>(way: Way, value: T): Promise<T> => (way === 'on' ? Promise.resolve(value) : way === 'off' ? featureOff() : way === 'down' ? down() : never<T>());
 
-type Read = 'preferences' | 'displayName' | 'profile' | 'qualification' | 'referral' | 'signInMethods' | 'capabilities' | 'grants';
+type Read = 'preferences' | 'displayName' | 'profile' | 'qualification' | 'referral' | 'signInMethods' | 'capabilities' | 'grants' | 'status';
 interface World {
   ways?: Partial<Record<Read, Way>>;
   receive?: string;
@@ -18,6 +18,8 @@ interface World {
   category?: string | null;
   status?: string | null;
   features?: Record<string, boolean>;
+  /** The payouts capability the status read answers; ok by default. */
+  payouts?: 'ok' | 'degraded' | 'off';
   /** How many assistant grants the member has; none by default. */
   grants?: number;
   calls?: Partial<Record<'capabilities' | 'grants', number>>;
@@ -37,6 +39,7 @@ function deps(world: World = {}, router: Router = memoryRouter()): SettingsDeps 
     signInMethods: { list: () => answer(way('signInMethods'), { methods: [], canLink: true }) },
     capabilities: () => (count('capabilities'), answer(way('capabilities'), { features: world.features ?? { 'wallet.funderLink': true, 'billing.stripe': true } })),
     grants: { listAgentGrants: () => (count('grants'), answer(way('grants'), { items: Array.from({ length: world.grants ?? 0 }, (_, i) => ({ id: `g${i}` })) })) },
+    status: { get: () => answer(way('status'), { capabilities: { wallet: 'ok', card: 'ok', p2p: 'ok', fx: 'ok', payouts: world.payouts ?? 'ok' }, features: {} }) },
     router,
   } as unknown as SettingsDeps;
 }
@@ -53,7 +56,7 @@ const ids = (s: SettingsState) => groups(s).flatMap((g) => g.rows.map((r) => r.i
 const rowOf = (s: SettingsState, id: string, locale: Locale = 'en', theme: 'system' | 'light' | 'dark' = 'light') => groups(s, locale, theme).flatMap((g) => g.rows).find((r) => r.id === id);
 
 const ALL = [
-  'home-receive-in', 'home-funding-links',
+  'home-receive-in', 'home-funding-links', 'home-quick-payout',
   'home-profile', 'home-qualification',
   'home-appearance', 'home-notifications', 'home-sign-in-methods', 'home-passkeys',
   'home-referral', 'home-family', 'home-funder-entry', 'home-legal',
@@ -64,7 +67,7 @@ describe('TST-UX-001 the groups of the Settings page (T-1945)', () => {
   it('has every row in its group and order, with its icon and tint', async () => {
     const s = (await loaded()).store.get();
     expect(groups(s).map((g) => [g.title, g.rows.map((r) => [r.id, r.icon, r.tint])])).toEqual([
-      ['Money', [['home-receive-in', 'arrow-down-left', 'green'], ['home-funding-links', 'link', 'green']]],
+      ['Money', [['home-receive-in', 'arrow-down-left', 'green'], ['home-funding-links', 'link', 'green'], ['home-quick-payout', 'landmark', 'green']]],
       ['About you', [['home-profile', 'user-round', 'blue'], ['home-qualification', 'shield-check', 'blue']]],
       ['App', [['home-appearance', 'moon', 'orange'], ['home-notifications', 'bell', 'orange'], ['home-sign-in-methods', 'link', 'orange'], ['home-passkeys', 'lock', 'orange']]],
       ['More', [['home-referral', 'gift', 'pink'], ['home-family', 'users', 'pink'], ['home-funder-entry', 'heart-handshake', 'pink'], ['home-legal', 'file-text', 'pink']]],
@@ -72,13 +75,13 @@ describe('TST-UX-001 the groups of the Settings page (T-1945)', () => {
   });
 
   it('has the five that always show before any read answers, and when all of them fail', async () => {
-    const waiting = createSettingsModel(deps({ ways: { preferences: 'waits', displayName: 'waits', profile: 'waits', qualification: 'waits', referral: 'waits', signInMethods: 'waits', capabilities: 'waits' } }));
+    const waiting = createSettingsModel(deps({ ways: { preferences: 'waits', displayName: 'waits', profile: 'waits', qualification: 'waits', referral: 'waits', signInMethods: 'waits', capabilities: 'waits', status: 'waits' } }));
     expect(ids(waiting.store.get())).toEqual(ALWAYS);
     waiting.load();
     await flush();
     expect(ids(waiting.store.get())).toEqual(ALWAYS);
     for (const way of ['off', 'down'] as const) {
-      const s = (await loaded({ ways: { preferences: way, displayName: way, profile: way, qualification: way, referral: way, signInMethods: way, capabilities: way } })).store.get();
+      const s = (await loaded({ ways: { preferences: way, displayName: way, profile: way, qualification: way, referral: way, signInMethods: way, capabilities: way, status: way } })).store.get();
       expect(ids(s), way).toEqual(ALWAYS);
       // A group with no row has no title.
       expect(groups(s).map((g) => g.title), way).toEqual(['Money', 'App', 'More']);
@@ -93,6 +96,7 @@ describe('TST-UX-001 the groups of the Settings page (T-1945)', () => {
     ['referral', ['home-referral']],
     ['signInMethods', ['home-sign-in-methods']],
     ['capabilities', ['home-funding-links', 'home-family', 'home-funder-entry']],
+    ['status', ['home-quick-payout']],
   ];
   for (const [read, gone] of CONDITIONAL) {
     for (const way of ['off', 'down', 'waits'] as const) {
@@ -102,6 +106,14 @@ describe('TST-UX-001 the groups of the Settings page (T-1945)', () => {
       });
     }
   }
+
+  it('Pay out shows only while payouts is ok (T-2056)', async () => {
+    for (const payouts of ['ok', 'degraded', 'off'] as const) {
+      const s = (await loaded({ payouts })).store.get();
+      expect(ids(s).includes('home-quick-payout'), payouts).toBe(payouts === 'ok');
+      expect(rowOf(s, 'home-quick-payout', 'he')?.title, payouts).toBe(payouts === 'ok' ? t('home.quick.payout', 'he') : undefined);
+    }
+  });
 
   it('each flag shows its own rows only, and only when it reads true', async () => {
     const links = (await loaded({ features: { 'wallet.funderLink': true } })).store.get();
@@ -195,6 +207,7 @@ describe('TST-UX-001 where the rows lead (T-1945)', () => {
     expect(Object.fromEntries(hrefs)).toEqual({
       'home-receive-in': '/settings/currency',
       'home-funding-links': '/settings/funding-links',
+      'home-quick-payout': '/payout/new',
       'home-profile': '/settings/profile',
       'home-qualification': '/settings/qualification',
       'home-appearance': '/settings/appearance',

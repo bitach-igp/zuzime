@@ -260,7 +260,6 @@ const en = {
 
   'grants.title': 'Assistants',
   'grants.entry.hint': 'See what they can do, and revoke access',
-  'home.quick.title': 'Quick actions',
   'home.quick.add': 'Add money',
   'home.quick.send': 'Send money',
   'home.quick.requests': 'Requests and splits',
@@ -1955,7 +1954,6 @@ const he: Record<CopyKey, string> = {
 
   'grants.title': 'עוזרים',
   'grants.entry.hint': 'לראות מה הם יכולים לעשות, ולבטל גישה',
-  'home.quick.title': 'פעולות מהירות',
   'home.quick.add': 'הוספת כסף',
   'home.quick.send': 'שליחת כסף',
   'home.quick.requests': 'בקשות ופיצול חשבונות',

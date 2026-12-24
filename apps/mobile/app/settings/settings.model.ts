@@ -1,13 +1,13 @@
 // The Settings page (T-1945, REQ-UX-001, REQ-UX-003): the rows Home's settings card had until T-1946, in groups, each with its current
-// value. Its reads are one for each row that depends on one, plus the preferences for the receiving currency; they run side by side, and a read
+// value, and since T-2056 Pay out (the family and membership rows were here already). Its reads are one for each row that depends on one, plus the preferences for the receiving currency; they run side by side, and a read
 // that fails, answers FEATURE_OFF or never answers costs its own row or value only. A new model holds nothing of an earlier one.
-import { surfaceOn, type Capabilities, type DisplayNameApi, type GrantsApi, type PreferencesApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type SignInMethodsApi, type Theme } from '../../src/api.ts';
+import { surfaceOn, type Capabilities, type DisplayNameApi, type GrantsApi, type PreferencesApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type SignInMethodsApi, type StatusApi, type Theme } from '../../src/api.ts';
 import type { IconName, TileTint } from '../../src/components/index.ts';
 import { LEGAL_SETTINGS_HREF } from '../../src/consent.ts';
 import { COPY, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { PROFILE_SETTINGS_HREF } from '../(auth)/profile.model.ts';
-import { NOTIFICATIONS_SETTINGS_HREF, QUALIFICATION_SETTINGS_HREF, REFERRAL_SETTINGS_HREF, SIGN_IN_METHODS_SETTINGS_HREF } from '../(tabs)/home.model.ts';
+import { NOTIFICATIONS_SETTINGS_HREF, QUALIFICATION_SETTINGS_HREF, REFERRAL_SETTINGS_HREF, SIGN_IN_METHODS_SETTINGS_HREF, listActions } from '../(tabs)/home.model.ts';
 import { FUNDER_LINK_FLAG, FUNDING_LINKS_HREF } from './funding-links.model.ts';
 import { PASSKEYS_SETTINGS_HREF } from './passkeys.model.ts';
 
@@ -24,6 +24,8 @@ export interface SettingsState {
   signInMethods: boolean;
   fundingLinks: boolean;
   funder: boolean;
+  /** T-2056: the Pay out row Home had, while the status reads `payouts` ok; unknown or any failure hides it, as on Home. */
+  payout?: { title: CopyKey; href: string } | undefined;
   /** T-1871: while `mcp.enabled` is on, or while the member has a grant, so that a grant can be revoked with the flag off. */
   assistantsAvailable: boolean;
 }
@@ -36,6 +38,8 @@ export interface SettingsDeps {
   referral: Pick<ReferralApi, 'mine'>;
   signInMethods: Pick<SignInMethodsApi, 'list'>;
   capabilities: () => Promise<Pick<Capabilities, 'features'>>;
+  /** As Home takes it: with none the status is unknown and the row is hidden. */
+  status?: Pick<StatusApi, 'get'>;
   /** T-1871: asked only when `mcp.enabled` does not read on; without it the flag alone decides. */
   grants?: Pick<GrantsApi, 'listAgentGrants'>;
 }
@@ -82,6 +86,13 @@ export function createSettingsModel(deps: SettingsDeps): SettingsModel {
       read(
         () => surfaceOn(() => deps.signInMethods.list()),
         (on) => ({ signInMethods: on }),
+      );
+      read(
+        async () => deps.status?.get(),
+        (status) => {
+          const q = listActions(status).find((a) => a.action === 'payout');
+          return { payout: q && { title: q.label, href: q.href } };
+        },
       );
       // Read once for the funder rows and the Assistants row; a read that fails has no features.
       const features = deps.capabilities().then(
@@ -141,6 +152,7 @@ export function settingsGroups(s: SettingsState, theme: Theme, locale: Locale): 
     group('settings.group.money', [
       row('home-receive-in', 'home.receiveIn', 'arrow-down-left', 'green', '/settings/currency', { value: worded('settings.value', s.receive, locale) }),
       s.fundingLinks && row('home-funding-links', 'fundingLinks.title', 'link', 'green', FUNDING_LINKS_HREF),
+      s.payout !== undefined && row('home-quick-payout', s.payout.title, 'landmark', 'green', s.payout.href),
     ]),
     group('settings.group.you', [
       s.profile && row('home-profile', 'profile.entry', 'user-round', 'blue', PROFILE_SETTINGS_HREF, { value: worded('profile.category', s.category, locale), hint: 'profile.entry.hint' }),
