@@ -63,8 +63,8 @@ describe.each(['en', 'he'] as const)('the wallet (%s)', (locale) => {
     const row = screen.getByTestId('wallet-tx-c');
     expect(row.textContent).toContain(`${copy['tx.state.pending']} · 9:12`);
     expect(row.textContent).not.toContain(copy['wallet.day.today']);
-    expect(row.textContent).toContain(locale === 'he' ? '\u2066−18.00 ₪\u2069' : '\u2066−₪18.00\u2069');
-    expect(row.getAttribute('aria-label')).toContain(locale === 'he' ? '−18.00 ₪' : '−₪18.00');
+    expect(row.textContent).toContain(locale === 'he' ? '\u2066−18.00\u00a0₪\u2069' : '\u2066−₪18.00\u2069');
+    expect(row.getAttribute('aria-label')).toContain(locale === 'he' ? '−18.00\u00a0₪' : '−₪18.00');
     expect(row.querySelector('[data-icon="coffee"], svg')).toBeTruthy();
   });
 

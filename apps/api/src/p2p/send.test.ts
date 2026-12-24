@@ -762,7 +762,7 @@ describe('T-1845: the money received text is in the recipient\'s language (REQ-N
 
 describe('T-1848: the money received text carries the amount as text (REQ-NOT-001)', () => {
   let seq = 0;
-  const texts = { en: { ILS: '\u20aa1,234.50', USD: '$1,234.50', converted: '\u20aa367.22' }, he: { ILS: '\u20671,234.50 \u20aa\u2069', USD: '\u20671,234.50 $\u2069', converted: '\u2067367.22 \u20aa\u2069' } } as const;
+  const texts = { en: { ILS: '\u20aa1,234.50', USD: '$1,234.50', converted: '\u20aa367.22' }, he: { ILS: '\u20671,234.50\u00a0\u20aa\u2069', USD: '\u20671,234.50\u00a0$\u2069', converted: '\u2067367.22\u00a0\u20aa\u2069' } } as const;
   /** A settled send as the workflow leaves it, told to its recipient. */
   async function told(language: 'en' | 'he', amount: Money, received?: Money) {
     const [a, b] = [await register(`+97250189${String(1000 + seq++)}`), await register(`+97250189${String(1000 + seq++)}`)];
