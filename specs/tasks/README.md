@@ -1395,4 +1395,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2054](T-2054.md) | FX | A conversion that another request settles at the same moment answers as settled (after T-1970; reviewer-money) | REQ-FX-001 | phase 1 · CODED 2026-12-24 (#1522); the review is owed. |
 | [T-2055](T-2055.md) | WAL | A load that was reversed reads reversed in the activity list (after T-1891; reviewer-money) | REQ-WAL-008 | phase 1 · CODED 2026-12-24 (#1523); the review is owed. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |
+| [T-2109](T-2109.md) | ADM | When the answer to a staff action is lost, the console says that the outcome is not known (after T-1841; reviewer-money) | REQ-AUTH-006 | phase 1 · BUILT 2026-12-24 (#1534). |
 | [T-2106](T-2106.md) | CRD | An activation answered late does not change a card that has moved on (reviewer-money) | REQ-CRD-009 | BUILT 2026-12-24 (#1531). |
