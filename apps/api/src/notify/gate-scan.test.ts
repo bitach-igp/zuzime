@@ -74,7 +74,7 @@ describe('REQ-NOT-001: a notice to a member goes through the gate', () => {
     expect(judge(all, DIRECT)).toEqual({ refused: [], stale: [] });
     expect([...new Set(all.sent.filter((s) => s.gate).map((s) => s.template))].sort()).toEqual([
       'billing.paused', 'billing.payment_failed', 'billing.resumed', 'billing.term_complete', 'esim.expiring', 'esim.low_data', 'money.p2p_received',
-      'money.payout_checking', 'money.payout_failed', 'p2p.invite_claimable', 'p2p.request_declined', 'p2p.request_received',
+      'money.payout_checking', 'money.payout_failed', 'money.per_diem_send_cancelled', 'money.per_diem_send_failed', 'money.per_diem_send_returned', 'p2p.invite_claimable', 'p2p.request_declined', 'p2p.request_received',
     ]);
   }, 60_000);
 

@@ -17,6 +17,7 @@ const SENDERS: Record<string, readonly string[]> = {
   'apps/api/src/payouts/service.ts': ['money.payout_checking', 'money.payout_failed'],
   'apps/api/src/wallet/load-notices.ts': ['wallet.load.failed', 'wallet.load.released', 'wallet.load.returned'],
   'apps/api/src/wallet/per-diem-notices.ts': ['wallet.perdiem.credit', 'wallet.perdiem.debit'],
+  'apps/api/src/wallet/per-diem-send-notices.ts': ['money.per_diem_send_cancelled', 'money.per_diem_send_failed', 'money.per_diem_send_returned'],
 };
 
 describe('REQ-NOT-001: no notice carries raw money', () => {
