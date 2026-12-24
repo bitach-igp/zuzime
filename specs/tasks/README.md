@@ -1387,4 +1387,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2048](T-2048.md) | API | A send from a per-diem that has since ended is still read before a new send (after T-1960; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · SLICED 2026-12-24. |
 | [T-2049](T-2049.md) | APP | The window of a recent send does not depend on the device's clock (after T-1960; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · SLICED 2026-12-24. |
 | [T-2050](T-2050.md) | WAL | The member-account adapter claims a mobile before the first request, and a bound party or enrolment holds its mobile's claim (after T-2044; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · CODED 2026-12-24 (#1499); the review is owed. |
-| [T-2051](T-2051.md) | WAL | Staff release a mobile that a refused open left claimed (after T-2050; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · SLICED 2026-12-24. |
+| [T-2051](T-2051.md) | WAL | The Crowded account adapters release a mobile that a refused open left claimed (after T-2050; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · CODED 2026-12-24 (#PR); the review is owed. |
+| [T-2052](T-2052.md) | WAL | Staff release a claimed mobile from the console API (after T-2051; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · SLICED 2026-12-24. |
