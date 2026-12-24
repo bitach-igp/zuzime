@@ -15,6 +15,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { legMemo } from './per-diem-leg.ts';
+import { insertSend, mintSendIds } from './per-diem-send-store.ts';
 
 const NOW = new Date('2026-12-07T09:00:00Z');
 const PROVIDER = 'sim';
@@ -185,5 +186,24 @@ describe('per-diem report route (T-1227, TST-WAL-008, TST-WAL-009)', () => {
       const text = JSON.stringify(res.body);
       for (const secret of [key, legMemo(key), noa.partyId, 'allowance-run']) expect(text, secret).not.toContain(secret);
     }
+  });
+
+  // T-1737: the wire shape of a row that is the member's own send: the names a purse row uses (`counterparty`, `untrusted.note`) and `sendId`.
+  it('the member gets the name, note and send id on a row of their own send, and the funder none of them', async () => {
+    const w = await enrol(noa.partyId, avi.partyId);
+    await on.services.displayNames.set(dan.partyId, { firstName: 'Dan', lastName: 'Levi' }, NOW);
+    const ids = mintSendIds(NOW);
+    await insertSend(db, ids, { fromPartyId: noa.partyId, idempotencyKey: `key-${ids.id}`, senderEnrolmentId: w.enrolment, recipientEnrolmentId: uuidv7(NOW), toPartyId: dan.partyId, amount: usd(500), note: 'lunch', market: 'IL', state: 'started', now: NOW });
+    const key = `${ids.workflowId}:out`;
+    await new TransferService(db).create({ idempotencyKey: key, kind: 'p2p', fromPartyId: noa.partyId, amount: usd(500) }, NOW);
+    at('2026-11-25T10:00:00Z');
+    await sim.move({ fromRef: w.accountRef, toRef: `h:rep${homes}`, amount: usd(500), memo: key }, `send-${w.enrolment}`);
+    at('2026-12-01T00:00:00.000Z');
+    const m = await report(on, noa, w.enrolment, '2026-11');
+    expect(m.status).toBe(200);
+    expect((m.body as Wire).rows[0]).toEqual({ kind: 'debit', amount: { minor: '500', currency: 'USD' }, postedAt: '2026-11-25T10:00:00.000Z', leg: 'p2p_out', counterparty: 'Dan L.', untrusted: { note: 'lunch' }, sendId: ids.id });
+    for (const secret of [ids.workflowId, noa.partyId, dan.partyId, '+972']) expect(JSON.stringify(m.body), secret).not.toContain(secret);
+    const f = await report(on, avi, w.enrolment, '2026-11');
+    for (const row of (f.body as Wire).rows) expect(Object.keys(row).sort()).toEqual(['amount', 'kind', 'postedAt']);
   });
 });
