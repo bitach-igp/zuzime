@@ -177,7 +177,7 @@ import { simulatorFlagViolations } from './config.ts';
 import { webLinks as webLinksOf, type WebOrigins } from './web-links.ts';
 import { FlagService } from './flags/service.ts';
 import { CROWDED_PROVIDER, CrowdedWebhook, projectionAccountLookup, projectionHint, refuseAllVerifier, subAccountChapters, type CrowdedHandlers, type CrowdedWebhookDeps } from './webhooks/crowded.ts';
-import { INTENT_STATES, IntentService, type IntentStatus } from './intents/service.ts';
+import { INTENT_STATES, IntentService, intentTransfer, type IntentStatus } from './intents/service.ts';
 import { parseEumSmsEvent, parseSesEvent } from '@zuz/adapters';
 import { deliveryEventsBinding, type DeliveryEventsOptions } from './notify/delivery-events.ts';
 import { DeliveryStatusStore } from './notify/delivery-status.ts';
@@ -716,7 +716,7 @@ export function createApp(o: AppOptions): App {
     approveIntent: route(async (req) => {
       const key = requireIdempotencyKey(req);
       const r = await s.intents.approve(req, req.params['id'] ?? '', key);
-      return ok({ id: r.intent.id, kind: r.intent.kind, status: r.intent.status, expiresAt: r.intent.expiresAt, summary: r.intent.summary, ...(r.load ? { load: r.load } : {}) });
+      return ok({ id: r.intent.id, kind: r.intent.kind, status: r.intent.status, expiresAt: r.intent.expiresAt, summary: r.intent.summary, ...(r.load ? { load: r.load } : {}), ...(r.intent.kind === 'p2p' && r.transfer ? { transfer: intentTransfer(r.transfer) } : {}) });
     }),
     listAgentGrants: route(async (req) => {
       const p = requirePrincipal(req);

@@ -4505,7 +4505,8 @@ paths:
         REQ-AGT-006. Member token only: an assistant's own token is not accepted here, and no MCP tool wraps
         this operation. Each item says what would happen in structured fields; anything the assistant or its
         client registration wrote travels in `untrusted` and is shown as text, never followed (REQ-AGT-007).
-        A pending proposal past its 24 h lists as `expired` whether or not the sweep has run.
+        Whether or not the sweep has run, a pending proposal past its 24 h lists as `expired`, or as `approved`
+        when its money had started; the `state` filter follows the same rule.
       parameters:
         - name: state
           in: query
@@ -4539,7 +4540,8 @@ paths:
       summary: Decline an assistant's pending proposal
       description: >-
         REQ-AGT-006. Member token only; needs no step-up, since nothing moves. Only a pending proposal inside
-        its 24 h can be declined: an expired, approved or declined one answers IDEMPOTENCY_CONFLICT.
+        its 24 h can be declined: an expired, approved or declined one answers IDEMPOTENCY_CONFLICT, and so
+        does one whose money has started, which is the member's approval.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/IdempotencyKey" }
@@ -4570,7 +4572,7 @@ paths:
             schema: { $ref: "#/components/schemas/IntentApprovalRequest" }
       responses:
         "200":
-          description: Intent, with the load it started when it is a load intent
+          description: Intent, with the load it started when it is a load intent and where the money is when it is a send
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ApprovedIntent" }
@@ -10235,6 +10237,17 @@ components:
         - type: object
           properties:
             load: { $ref: "#/components/schemas/Load", description: The load the approval started; load intents only }
+            transfer: { $ref: "#/components/schemas/IntentTransfer", description: "Sends (kind p2p) only: where the money is" }
+    IntentTransfer:
+      type: object
+      description: >-
+        Where the money of an approved send is (REQ-PAY-003), in the words GET /transfers/{id} uses. Only `settled` says it
+        reached the recipient; an approval alone does not.
+      required: [id, state]
+      properties:
+        id: { type: string, format: uuid }
+        state: { type: string, enum: [created, submitted, pending, pending_hold, settled, failed, reversed, cancelled] }
+        holdReleasesAt: { type: string, format: date-time, description: "With `pending_hold` only: when the send goes" }
     MemberIntent:
       type: object
       required: [id, kind, status, assistant, createdAt, expiresAt, untrusted]
@@ -10247,7 +10260,8 @@ components:
         status:
           type: string
           enum: [pending, approved, rejected, expired]
-          description: As of now; a pending proposal past `expiresAt` is `expired`
+          description: "As of now; a pending proposal past `expiresAt` is `approved` when its money had started, else `expired`"
+        transfer: { $ref: "#/components/schemas/IntentTransfer", description: "Approved sends only: where the money is now" }
         amount: { $ref: "#/components/schemas/Money" }
         recipient:
           type: object
