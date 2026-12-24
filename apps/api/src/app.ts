@@ -76,6 +76,7 @@ import { memberGrantHandlers } from './oauth/grants.ts';
 import { memberActivityHandlers } from './oauth/activity.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
 import { adminAddonOrderHandlers, AdminAddonOrderReads } from './admin/addon-orders.ts';
+import { adminAddonResolutionHandlers, AddonResolutions } from './admin/addon-resolution.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
 import { dashboardHandlers, InstitutionDashboard } from './institutions/dashboard.ts';
@@ -544,7 +545,7 @@ function buildServices(o: AppOptions) {
   // webhook-replay job never marks an event the job applied as failed.
   const billingMode = o.registry.bindingFor('billing', o.market)?.mode;
   if (billingMode && billingMode !== 'sim') webhooks.bind(BILLING_WEBHOOK_PROVIDER, { verifier: billingWebhookVerifier(billingPort, flags), process: stripeEventProcessor(inbound) });
-  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, memberPasskeys, memberDevices, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, noticeGate, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions, staffOf };
+  return { webLinks, staffAuthServices, staffStepUpGuard, staffTeam, clock, identity, tokens, otp, passkeys, authEvents, authEventDelivery, social, socialLinks, revoker, memberSocialLinks, memberPasskeys, memberDevices, stepUp, ceremonyRate, recovery, ledger, accounts, plans, entitlements, memberships, transfers, approvals, audit, flags, orders, roster, invites, intents, inbound, webhooks, crowdedWebhook, usBanking, usFunding, usCollections, outbound, kyc, cards, jit, provisioning, settlement, physical, loads, autoReload, closure, erasure, p2pLimits, p2p, perDiemSends, lastRecipientContext, requests, fx, payouts, collections, rates, preferences, noticeGate, helpCases, displayNames, fundingDetails, recipientProfile, referral, qualification, evidence, recipients, recipientInvites, phoneOptOuts, requestLinks, oauthConfig, cimd, authorize, consent, tokenEndpoint, institutionCredit, institutionKyb, kybGate, applications, team, deprovision, staffSso, payoutAccounts, deposits, planCatalogue, funderInvites, fundingLinks, fundingLinkInvites, households, transactions, staffOf, pii };
 }
 
 /** T-0043: in prod, the reason a flag cannot be turned on (its port is a simulator), else undefined. */
@@ -665,6 +666,7 @@ export function createApp(o: AppOptions): App {
     ...ledgerReadHandlers(new LedgerReads(o.db)),
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),
     ...adminAddonOrderHandlers(new AdminAddonOrderReads(o.db, o.market)),
+    ...adminAddonResolutionHandlers(new AddonResolutions({ db: o.db, approvals: s.approvals, audit: s.audit, orders: s.orders, pii: s.pii, market: o.market })),
     ...planCatalogueHandlers(s.planCatalogue),
     ...funderInviteHandlers(s.funderInvites),
     ...fundingLinkInviteHandlers(s.fundingLinkInvites),

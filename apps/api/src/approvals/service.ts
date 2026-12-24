@@ -6,7 +6,7 @@ import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zu
 import type { Database, SqlClient } from '../db.ts';
 
 
-export type ApprovalKind = 'allowance_run' | 'payout' | 'flag_flip' | 'provider_binding' | 'ledger_correction' | 'fx_rate' | 'staff_grant' | 'institution_deposit' | 'credit_limit' | 'kyb_decision' | 'price_rule' | 'plan_version' | 'legal_publish' | 'zuz_staff_change' | 'risk_tier_change' | 'fx_conversion_end';
+export type ApprovalKind = 'allowance_run' | 'payout' | 'flag_flip' | 'provider_binding' | 'ledger_correction' | 'fx_rate' | 'staff_grant' | 'institution_deposit' | 'credit_limit' | 'kyb_decision' | 'price_rule' | 'plan_version' | 'legal_publish' | 'zuz_staff_change' | 'risk_tier_change' | 'fx_conversion_end' | 'addon_resolution';
 export type ApprovalStatus = 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
 
 /** ₪5,000 (REQ-INS-004): institution money over this needs a second finance approver. */
@@ -50,7 +50,7 @@ interface Row {
 
 /** How many distinct approvers an action needs. */
 export function approversRequired(kind: ApprovalKind, amount?: Money): number {
-  if (kind === 'flag_flip' || kind === 'provider_binding' || kind === 'ledger_correction' || kind === 'fx_rate' || kind === 'staff_grant' || kind === 'institution_deposit' || kind === 'credit_limit' || kind === 'kyb_decision' || kind === 'price_rule' || kind === 'plan_version' || kind === 'legal_publish' || kind === 'zuz_staff_change' || kind === 'risk_tier_change' || kind === 'fx_conversion_end') return 2;
+  if (kind === 'flag_flip' || kind === 'provider_binding' || kind === 'ledger_correction' || kind === 'fx_rate' || kind === 'staff_grant' || kind === 'institution_deposit' || kind === 'credit_limit' || kind === 'kyb_decision' || kind === 'price_rule' || kind === 'plan_version' || kind === 'legal_publish' || kind === 'zuz_staff_change' || kind === 'risk_tier_change' || kind === 'fx_conversion_end' || kind === 'addon_resolution') return 2;
   if (amount && amount.currency === 'ILS' && amount.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR) return 2;
   if (amount && amount.currency === 'USD' && amount.minor > SECOND_APPROVER_THRESHOLD_ILS_MINOR / 4n) return 2; // ~₪5,000 at 1:4 as a conservative floor
   return 1;
@@ -112,8 +112,9 @@ export class ApprovalService {
     if (opts.tx) await write(opts.tx);
     else await this.db.transaction(write);
     const r = (await this.find(input.kind, input.subject, opts.tx))!;
-    // The requester's intent counts as the first approval for money actions and for a staff change (T-1487); a second person must still approve.
-    if (r.approvals === 0 && (input.kind === 'allowance_run' || input.kind === 'payout' || input.kind === 'zuz_staff_change')) return this.decide(r.id, input.requestedBy, 'approve', now, { expectedKind: input.kind, reason: 'requested', ...(opts.tx ? { tx: opts.tx } : {}) });
+    // The requester's intent counts as the first approval for money actions, a staff change (T-1487) and an eSIM settlement (T-1840); a second
+    // person must still approve.
+    if (r.approvals === 0 && (input.kind === 'allowance_run' || input.kind === 'payout' || input.kind === 'zuz_staff_change' || input.kind === 'addon_resolution')) return this.decide(r.id, input.requestedBy, 'approve', now, { expectedKind: input.kind, reason: 'requested', ...(opts.tx ? { tx: opts.tx } : {}) });
     return r;
   }
 
@@ -154,6 +155,9 @@ export class ApprovalService {
       // T-1970: as a ledger correction: finance decides, and the two approvals are two other people's.
       if (r.kind === 'fx_conversion_end' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance ends a conversion');
       if (r.kind === 'fx_conversion_end' && decision === 'approve' && by.partyId === r.requested_by) throw new DomainError('FORBIDDEN', 'The proposer cannot approve their own request');
+      // T-1840: finance proposes, and a different finance person decides, to approve or to reject.
+      if (r.kind === 'addon_resolution' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance settles an eSIM order');
+      if (r.kind === 'addon_resolution' && by.partyId === r.requested_by && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different finance member decides this proposal');
       if (r.kind === 'fx_rate' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance approves club rates');
       if (r.kind === 'price_rule' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance approves add-on price rules');
       if (r.kind === 'plan_version' && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance approves plan versions');

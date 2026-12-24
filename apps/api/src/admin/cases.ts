@@ -64,7 +64,8 @@ export const OPS_CASE_KINDS = [
   // T-1766: the payout, rate, fee, sub-account, membership and sign-in cases. A decision writes the case and its audit row only. A refused rate
   // offer and a full quota reopen their decided case; only older rows have STRANDED_CASE.
   STRANDED_CASE, RATE_DEVIATION_CASE, FEE_UNCONFIRMED_CASE, QUOTA_FULL_CASE, ORPHAN_SUBSCRIPTION_CASE, APPLE_REVOKE_CASE,
-  // T-1832: an eSIM purchase with no known outcome, and a refund held back from a closed account. A decision writes the case and its audit row only.
+  // T-1832: an eSIM purchase with no known outcome, and a refund held back from a closed account. A decision writes the case and its audit row
+  // only, and none is taken on the first while its order's outcome is unknown: that is settled on the order (T-1840).
   ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE,
 ] as const;
 export type OpsCaseKind = (typeof OPS_CASE_KINDS)[number];
@@ -336,6 +337,15 @@ export class OpsCases {
     });
   }
 
+  /**
+   * Whether the case's order is still `fulfilling`. A late answer from the vendor can finish it, and it never returns to `fulfilling`, so this
+   * needs no lock: the case of a finished order is closed like any other.
+   */
+  private async outcomeStillUnknown(payload: Record<string, unknown>): Promise<boolean> {
+    const orderId = uuidText(payload['orderId']);
+    return orderId !== '' && (await this.db.query(`select 1 from addons.addon_order where id = $1 and state = 'fulfilling'`, [orderId])).rows.length > 0;
+  }
+
   private async clearOwnerMarker(tx: SqlClient, payload: Record<string, unknown>): Promise<boolean> {
     const party = payload['partyId'];
     if (this.ownerProvider === undefined || typeof party !== 'string' || party === '') return false;
@@ -392,6 +402,11 @@ export class OpsCases {
     if (current.status === 'resolved' || current.status === 'dismissed') throw new DomainError('IDEMPOTENCY_CONFLICT', `This case is already ${current.status}`);
     if (current.kind === 'suspense' && decision === 'resolved') {
       throw new DomainError('VALIDATION_FAILED', 'A suspense credit is resolved by recording it against an institution; dismiss it only when the money went back to its sender', { reason: 'resolve_through_deposit' });
+    }
+    // T-1840: while the outcome is unknown neither decision is taken here: the case is closed with its order, by two finance members
+    // (admin/addon-resolution.ts).
+    if (current.kind === ADDON_FULFILMENT_UNKNOWN_CASE && (await this.outcomeStillUnknown(current.payload))) {
+      throw new DomainError('VALIDATION_FAILED', 'An eSIM purchase with no known outcome is settled on its order, by two finance members', { reason: 'settle_on_order' });
     }
     return this.db.transaction(async (tx) => {
       if (version !== undefined) {

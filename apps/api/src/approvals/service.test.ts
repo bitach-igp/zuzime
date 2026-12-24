@@ -351,6 +351,19 @@ describe('a route for one kind given a request of another is refused with nothin
   });
 });
 
+describe('an eSIM order is settled by two finance members (T-1840, REQ-ADM-005)', () => {
+  it('the new kind needs two finance members: the proposal is the first, and a different finance member gives the second', async () => {
+    expect(approversRequired('addon_resolution')).toBe(2);
+    const r = await approvals.request({ kind: 'addon_resolution', subject: 'addon-resolution:t1840', scope: 'platform', requestedBy: finance1, payload: {} }, now);
+    expect(r).toMatchObject({ required: 2, approvals: 1, status: 'awaiting_second_approval' });
+    const decide = (by: { partyId: string; role: string }, decision: 'approve' | 'reject') => approvals.decide(r.id, by, decision, now, { expectedKind: 'addon_resolution' });
+    for (const by of [staff, admin1, finance1, { partyId: finance2.partyId, role: 'ops' }]) {
+      for (const decision of ['approve', 'reject'] as const) await expect(decide(by, decision)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+    expect(await decide(finance2, 'approve')).toMatchObject({ approvals: 2, status: 'approved' });
+  });
+});
+
 describe('a risk level change takes two compliance people, neither of them the member (T-1911, TST-ADM-007)', () => {
   const member = uuidv7();
   const c1 = { partyId: uuidv7(), role: 'compliance' };

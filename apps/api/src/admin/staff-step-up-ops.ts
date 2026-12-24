@@ -30,6 +30,8 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'approveAdminLegalDocument',
   'approveAdminRiskTier',
   'rejectAdminRiskTier',
+  'approveAdminAddonResolution',
+  'rejectAdminAddonResolution',
   // The two-person proposals and the decisions on them.
   'proposeFlagFlip',
   'proposeAdminFxRate',
@@ -45,6 +47,7 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'unlinkAdminInstitutionStaffSso',
   'proposeAdminCreditLimit',
   'proposeAdminRiskTier',
+  'proposeAdminAddonResolution',
   'decideAdminKyb',
   'recordAdminPayoutAccount',
   'decideAdminQualification',

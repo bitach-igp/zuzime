@@ -295,9 +295,12 @@ export class AddonOrderService {
     return (await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [chargeKey(orderId)])).rows[0]?.id;
   }
 
-  /** One step of the state machine, under the lock of the order's row; `guard` runs there before the order is written, and a throw writes nothing, the guard's own writes included. */
-  async transition(orderId: string, to: OrderState, now: Date, extra: { chargeJournalId?: string; refundJournalId?: string; fulfilment?: Record<string, unknown>; failureCode?: string; reason?: string; guard?: (tx: SqlClient, state: OrderState) => Promise<void> } = {}): Promise<AddonOrder> {
-    return this.db.transaction(async (tx) => {
+  /**
+   * One step of the state machine, under the lock of the order's row; `guard` runs there before the order is written, and a throw writes nothing, the
+   * guard's own writes included. With `tx` the step runs on the caller's transaction and commits or rolls back with it (T-1840).
+   */
+  async transition(orderId: string, to: OrderState, now: Date, extra: { chargeJournalId?: string; refundJournalId?: string; fulfilment?: Record<string, unknown>; failureCode?: string; reason?: string; guard?: (tx: SqlClient, state: OrderState) => Promise<void>; tx?: SqlClient } = {}): Promise<AddonOrder> {
+    const step = async (tx: SqlClient): Promise<AddonOrder> => {
       const r = await tx.query<Row>('select * from addons.addon_order where id = $1 for update', [orderId]);
       const o = r.rows[0];
       if (!o) throw new DomainError('NOT_FOUND', 'Order not found');
@@ -310,7 +313,8 @@ export class AddonOrderService {
       await tx.query(`insert into addons.addon_order_event (order_id, from_state, to_state, reason, at) values ($1, $2, $3, $4, $5)`, [orderId, o.state, to, extra.reason ?? null, now]);
       await enqueue(tx, 'addon_order', orderId, `addon_order.${to}`, { from: o.state, ...(extra.failureCode ? { failureCode: extra.failureCode } : {}) });
       return (await this.get(orderId, tx))!;
-    });
+    };
+    return extra.tx ? step(extra.tx) : this.db.transaction(step);
   }
 
   /**
