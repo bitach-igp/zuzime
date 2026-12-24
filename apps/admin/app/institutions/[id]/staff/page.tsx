@@ -1,10 +1,10 @@
 // An institution's staff (T-1801, REQ-ADM-004): who works for it, and the finance and admin roles waiting for a second admin. Admins
-// add, remove and approve; other staff read. Phones are shown as the API masks them. Reasons are staff text, shown as text.
+// add, remove, approve and end a sign-in link (T-1817); other staff read. Phones are shown as the API masks them. Reasons are staff text, shown as text.
 import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
-import { askedBy, canApprove, canManageStaff, isOnlyActiveAdmin, STAFF_ROLES, staffDoneWords, staffErrorWords, staffProblem, staffProblemWords } from '../../../../src/institutions/staff.ts';
+import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, STAFF_ROLES, staffDoneWords, staffErrorWords, staffProblem, staffProblemWords } from '../../../../src/institutions/staff.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 
 export default async function InstitutionStaffPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
@@ -15,7 +15,7 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
   if (!inst) notFound();
   const one = (key: string) => (typeof sp[key] === 'string' ? sp[key] : undefined);
   const error = staffErrorWords(one('error'));
-  const done = staffDoneWords(one('done'));
+  const done = staffDoneWords(one('done'), one('sessions'));
   const problems = (one('problem') ?? '').split(',').map(staffProblem).filter((p) => p !== undefined);
   const base = `/institutions/${encodeURIComponent(inst.id)}`;
   const action = `${base}/staff/actions`;
@@ -92,6 +92,9 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
       {manages ? (
         <p className="muted">Removing ends their access to this institution at once: their next action for it is refused. They stay signed in to Zuz as a member. Removing does not close an open grant for them.</p>
       ) : null}
+      {inst.staff.some((s) => canEndSsoLink(s, actor)) ? (
+        <p className="muted">End the link ends the institution sign-in link, and every session of that person ends, on every device. They can still sign in with their passkey while they are staff.</p>
+      ) : null}
       {inst.staff.length === 0 ? (
         <p className="muted">No staff yet.</p>
       ) : (
@@ -109,7 +112,22 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
               <tr key={s.partyId}>
                 <td>{s.phoneMasked ?? s.partyId}</td>
                 <td>{s.role}</td>
-                <td>{s.active ? <span className="tag green">active</span> : <span className="muted">removed</span>}</td>
+                <td>
+                  {s.active ? <span className="tag green">active</span> : <span className="muted">removed</span>}
+                  {s.ssoLinked ? (
+                    <>
+                      {' '}
+                      <span className="tag">institution sign-in linked</span>
+                    </>
+                  ) : null}
+                  {canEndSsoLink(s, actor) ? (
+                    <form method="post" action={action} className="inline" aria-label={`End the sign-in link of ${s.phoneMasked ?? s.partyId}`}>
+                      <input type="hidden" name="action" value="unlink" />
+                      <input type="hidden" name="partyId" value={s.partyId} />
+                      <input name="reason" dir="auto" maxLength={500} required placeholder="Reason" aria-label="Reason to end the link" /> <button type="submit">End the link</button>
+                    </form>
+                  ) : null}
+                </td>
                 <td>
                   {manages && s.active ? (
                     <form method="post" action={action} className="inline" aria-label={`Remove ${s.phoneMasked ?? s.partyId}`}>
