@@ -542,6 +542,24 @@ const en = {
   'pay.perDiem.other': '{amount} to {name}',
   'pay.perDiem.confirm': 'Yes, this is another payment',
   'pay.perDiem.checkFailed': 'We could not check your earlier payments, so nothing was started. Try again.',
+  'pay.repeat.title': 'You already sent this in the last 24 hours',
+  'pay.repeat.unchecked': 'We could not check all your earlier payments',
+  'pay.repeat.send': '{amount} to {name}: {state}, {when}',
+  'pay.repeat.about': 'This payment: {amount} to {name}',
+  'pay.repeat.state.held': 'waiting',
+  'pay.repeat.state.pending': 'on its way',
+  'pay.repeat.state.in_review': 'being checked',
+  'pay.repeat.state.settled': 'sent',
+  'pay.repeat.state.returned': 'returned',
+  'pay.repeat.state.failed': 'did not go through',
+  'pay.repeat.state.cancelled': 'cancelled',
+  'pay.repeat.unread.per_diems': 'Not checked: payments from your accounts at institutions.',
+  'pay.repeat.unread.per_diem': 'Not checked: payments from your account at {institution}.',
+  'pay.repeat.unread.purses': 'Not checked: payments from your purses.',
+  'pay.repeat.unread.purse.ILS': 'Not checked: payments from your shekel purse.',
+  'pay.repeat.unread.purse.USD': 'Not checked: payments from your dollar purse.',
+  'pay.repeat.keep': "Don't send",
+  'pay.repeat.tryAgain': 'We could not check your earlier payments, so this payment was not sent. Try again.',
   'pay.perDiem.noLocks': 'This browser cannot send from a per-diem account safely. Use the app or another browser.',
   'pay.perDiem.busy': 'Another payment is still being made, here or in another tab. Finish it or close that tab, check your activity, then try again.',
   'pay.perDiem.stillPaying': 'This payment is still being made. If nothing asks for your passkey, you can close the app (or this tab). Check your activity before you send it again.',
@@ -857,7 +875,7 @@ const en = {
   'reload.target.aboveThreshold': 'The target must be above the threshold.',
   'reload.method.label': 'Pay with',
   'reload.method.saved': 'Saved payment method',
-  'reload.method.none': 'Save a card first: auto-reload charges a saved payment method.',
+  'reload.method.none': 'There is no saved payment method, so auto-reload cannot be turned on.',
   'reload.status.on': 'On',
   'reload.status.off': 'Off',
   'reload.last': 'Last top-up attempt {when}.',
@@ -1240,8 +1258,9 @@ const en = {
   'wallet.filter.payout': 'Payouts',
   'wallet.filter.other': 'Other',
   'wallet.empty.title': 'Nothing here yet',
-  'wallet.empty.body': 'Loads, transfers and card spending show up here as they happen.',
+  'wallet.empty.body': 'Money coming in and going out shows up here.',
   'wallet.empty.filtered': 'Nothing matches.',
+  'wallet.unread.title': 'Activity not shown',
   'wallet.day.today': 'Today',
   'wallet.day.yesterday': 'Yesterday',
   'wallet.loadMore': 'Show more',
@@ -2115,6 +2134,42 @@ const he: Record<CopyKey, string> = {
   'pay.perDiem.other': '{amount} אל {name}',
   'pay.perDiem.confirm': 'כן, זה תשלום נוסף',
   'pay.perDiem.checkFailed': 'לא הצלחנו לבדוק את התשלומים הקודמים, ולכן לא התחיל דבר. נסו שוב.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.title': 'כבר שלחת את זה ב-24 השעות האחרונות',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unchecked': 'לא הצלחנו לבדוק את כל התשלומים הקודמים שלך',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.send': '{amount} אל {name}: {state}, {when}',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.about': 'התשלום הזה: {amount} אל {name}',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.held': 'בהמתנה',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.pending': 'בדרך',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.in_review': 'בבדיקה',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.settled': 'נשלח',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.returned': 'הוחזר',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.failed': 'לא עבר',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.cancelled': 'בוטל',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.per_diems': 'לא נבדקו: תשלומים מהחשבונות שלך במוסדות.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.per_diem': 'לא נבדקו: תשלומים מהחשבון שלך ב{institution}.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.purses': 'לא נבדקו: תשלומים מהארנקים שלך.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.purse.ILS': 'לא נבדקו: תשלומים מארנק השקלים שלך.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.purse.USD': 'לא נבדקו: תשלומים מארנק הדולרים שלך.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.keep': 'לא לשלוח',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.tryAgain': 'לא הצלחנו לבדוק את התשלומים הקודמים שלך, ולכן התשלום הזה לא נשלח. אפשר לנסות שוב.',
   'pay.perDiem.noLocks': 'הדפדפן הזה לא יכול לשלוח בבטחה מחשבון פר-דיאם. השתמשו באפליקציה או בדפדפן אחר.',
   'pay.perDiem.busy': 'תשלום אחר עדיין מתבצע, כאן או בלשונית אחרת. סיימו אותו או סגרו את הלשונית, בדקו את הפעילות ואז נסו שוב.',
   'pay.perDiem.stillPaying': 'התשלום הזה עדיין מתבצע. אם לא מתבקש מפתח גישה, אפשר לסגור את האפליקציה (או את הלשונית). בדקו את הפעילות לפני שתשלחו אותו שוב.',
@@ -2446,7 +2501,7 @@ const he: Record<CopyKey, string> = {
   'reload.target.aboveThreshold': 'היעד חייב להיות גבוה מהסף.',
   'reload.method.label': 'אמצעי תשלום',
   'reload.method.saved': 'אמצעי תשלום שמור',
-  'reload.method.none': 'קודם שמרו כרטיס: הטעינה האוטומטית מחייבת אמצעי תשלום שמור.',
+  'reload.method.none': 'אין אמצעי תשלום שמור, ולכן אי אפשר להפעיל טעינה אוטומטית.',
   'reload.status.on': 'פעילה',
   'reload.status.off': 'כבויה',
   'reload.last': 'ניסיון הטעינה האחרון: {when}.',
@@ -2921,8 +2976,9 @@ const he: Record<CopyKey, string> = {
   'wallet.filter.payout': 'משיכות',
   'wallet.filter.other': 'אחר',
   'wallet.empty.title': 'אין כאן כלום עדיין',
-  'wallet.empty.body': 'טעינות, העברות ורכישות בכרטיס יופיעו כאן כשיקרו.',
+  'wallet.empty.body': 'כסף שנכנס ויוצא מופיע כאן.',
   'wallet.empty.filtered': 'אין תוצאות.',
+  'wallet.unread.title': 'הפעילות לא מוצגת',
   'wallet.day.today': 'היום',
   'wallet.day.yesterday': 'אתמול',
   'wallet.loadMore': 'הצגת עוד',

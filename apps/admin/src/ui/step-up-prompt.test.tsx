@@ -166,3 +166,63 @@ describe('StepUpPrompt submitter (TST-AUTH-006 f, T-1628)', () => {
     expect(sent()[0]!.entries).toEqual(expect.arrayContaining([['key', 'form-key-2']]));
   });
 });
+
+// T-2029: a form's method and address are its attributes. In a browser a control takes the place of the form property that shares its name;
+// jsdom leaves the property alone, so the test gives the form that property itself.
+describe('StepUpPrompt form address (TST-AUTH-006, T-2029)', () => {
+  const mountForm = async (form: React.ReactNode) => {
+    const { StepUpPrompt } = await import('../../app/StepUpPrompt.tsx');
+    render(
+      <>
+        <StepUpPrompt />
+        {form}
+      </>,
+    );
+    return screen.getByTestId('target');
+  };
+  const asInABrowser = (form: HTMLElement, name: string) => Object.defineProperty(form, name, { configurable: true, value: form.querySelector(`[name="${name}"]`) });
+
+  it.each(['action', 'method', 'getAttribute'])('a form with a field named %s is sent by POST to the address in its action attribute', async (name) => {
+    fetchMock.mockResolvedValueOnce(Response.json({}, { status: 200 }));
+    const form = await mountForm(
+      <form method="post" action="/ledger/corrections/actions" data-testid="target">
+        <input type="hidden" name={name} value="approve" />
+      </form>,
+    );
+    asInABrowser(form, name);
+    expect(fireEvent.submit(form)).toBe(false);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(fetchMock.mock.calls[0]![1]).toMatchObject({ method: 'POST' });
+    expect(sent()[0]!.url).toBe('http://localhost:3000/ledger/corrections/actions');
+    expect(sent()[0]!.entries).toEqual([[name, 'approve']]);
+  });
+
+  it('a form with no action attribute is sent to the current page, query included', async () => {
+    setLocation('?tab=open');
+    fetchMock.mockResolvedValueOnce(Response.json({}, { status: 200 }));
+    const form = await mountForm(
+      <form method="POST" data-testid="target">
+        <input name="key" defaultValue="form-key-3" />
+      </form>,
+    );
+    fireEvent.submit(form);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(sent()[0]!.url).toBe('http://localhost:3000/institutions/i1?tab=open');
+  });
+
+  it.each([
+    ['method="get"', <form key="g" method="get" action="/ledger" data-testid="target" />],
+    ['no method attribute', <form key="n" action="/ledger" data-testid="target" />],
+    [
+      'method="get" and a field named method',
+      <form key="f" method="get" action="/ledger" data-testid="target">
+        <input type="hidden" name="method" value="post" />
+      </form>,
+    ],
+  ])('a form with %s is left to the browser', async (kind, markup) => {
+    const form = await mountForm(markup);
+    if (kind.endsWith('named method')) asInABrowser(form, 'method');
+    expect(fireEvent.submit(form)).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
