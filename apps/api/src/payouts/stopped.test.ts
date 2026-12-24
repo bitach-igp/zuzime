@@ -14,7 +14,7 @@ import { AccountService } from '../ledger/accounts.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { decideKyb } from '../test-institution.ts';
+import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { TransferService, type Transfer } from '../transfers/service.ts';
 import { CHECKING_TEMPLATE, COOL_OFF_MS, FAILED_TEMPLATE, PayoutService, runPayout, type PayoutInput, type PayoutRun } from './service.ts';
 
@@ -90,6 +90,7 @@ async function start(minor = SMALL, o: { institution?: boolean; known?: boolean 
   if (o.institution) {
     await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
     await decideKyb(db, party);
+    await verifiedPayoutAccount(db, party, IBAN, 'Yeshivat Example');
     await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [finance, party]);
   } else {
     await app.services.identity.createUser({ partyId: party, phone: `+97250200${String(1000 + seq)}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });
@@ -440,9 +441,10 @@ describe('the worker finishes a payout that stopped (T-2005, TST-PO-002)', () =>
     expect(cancelled.asked()).toBe(0);
   });
 
-  it('with payouts off, one whose payout journal is posted is asked for again and recorded, or held', async () => {
+  it('with payouts off, one the rail was asked for is asked again and recorded, or held', async () => {
+    const attempted = async (p: Payout) => (await posted(p)) && (await getMarker(db, 'payout_attempt', (await p.live()).id)) !== undefined;
     for (const mode of ['up', 'down'] as const) {
-      const p = await stopWhen(SMALL, posted);
+      const p = await stopWhen(SMALL, attempted);
       on = false;
       rail.mode = mode;
       advance(31 * MIN);

@@ -1,27 +1,33 @@
 // @vitest-environment jsdom
 // T-1274 (REQ-ESIM-001): the eSIM plans empty state offers Try again, as the error state does. Pressing it reloads the catalogue.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ReactElement } from 'react';
+import type { ComponentType, ReactElement } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type * as ReactNative from 'react-native';
 import { ApiError } from '@zuz/sdk';
-import type { AddonOrder, CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
+import { ApiProvider, type AddonOrder, type AddonOrderDetail, type Api, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
+import { format, fromWire } from '@zuz/domain';
+import { intlLocale } from '../../src/i18n.ts';
+import { DeviceProvider } from '../../src/device.ts';
+import { memorySession, SessionProvider } from '../../src/session.ts';
+import { ParamsProvider } from '../../src/navigation.ts';
 import { fakeDevice } from '../../src/device.ts';
-import { recordingOpener } from '../../src/linking.ts';
+import { OpenerProvider, recordingOpener } from '../../src/linking.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
 import { READ_MS, unansweredAsks } from '../../src/unanswered-asks.ts';
-import { LocaleProvider, t, type Locale } from '../../src/i18n.ts';
-import { EsimInstallView } from './esim/install.tsx';
-import { createEsimModel, forgetEsimPurchase, heldPurchases } from './esim.model.ts';
+import { COPY, LocaleProvider, t, type CopyKey, type Locale } from '../../src/i18n.ts';
+import EsimInstallScreen, { EsimInstallView } from './esim/install.tsx';
+import { createEsimModel, forgetEsimPurchase, heldPurchases, type EsimModel } from './esim.model.ts';
 import { createHubModel } from './hub.model.ts';
 import { ClubHubView } from './index.tsx';
 import { EsimPlansView } from './esim.tsx';
+import { EsimUsageView } from './esim/usage.tsx';
 import { QrCode } from '../../src/components/index.ts';
 
 // The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
-const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[], width: 390, fontScale: 1 }));
+const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[], width: 390, fontScale: 1, app: 'active', appListeners: [] as ((state: string) => void)[] }));
 vi.mock('react-native', async (orig) => {
   const real = await orig<typeof ReactNative>();
   return {
@@ -32,6 +38,15 @@ vi.mock('react-native', async (orig) => {
       ...real.Platform,
       get OS() {
         return phone.os;
+      },
+    },
+    AppState: {
+      get currentState() {
+        return phone.app;
+      },
+      addEventListener: (_: string, l: (state: string) => void) => {
+        phone.appListeners.push(l);
+        return { remove: () => void phone.appListeners.splice(phone.appListeners.indexOf(l), 1) };
       },
     },
     BackHandler: {
@@ -54,6 +69,8 @@ afterEach(() => {
   phone.listeners.length = 0;
   phone.width = 390;
   phone.fontScale = 1;
+  phone.app = 'active';
+  phone.appListeners.length = 0;
 });
 
 const plan: CatalogueItem = { sku: 'esim-il-5gb-30d', kind: 'esim', title: 'Israel 5 GB / 30 days', price: { minor: '1500', currency: 'USD' } };
@@ -77,6 +94,20 @@ function setup(script: Array<CatalogueItem[] | 'down'>) {
   render(<EsimPlansView model={model} />);
   return { calls: () => calls };
 }
+
+/** The one-order read's answer. */
+const detail = (id: string, state: string, over: object = {}): AddonOrderDetail => ({
+  id,
+  sku: plan.sku,
+  kind: 'esim',
+  title: plan.title,
+  price: plan.price,
+  creditApplied: { minor: '0', currency: 'USD' },
+  createdAt: '2026-12-08T09:00:00Z',
+  updatedAt: '2026-12-08T09:00:00Z',
+  ...over,
+  state: state as AddonOrderDetail['state'],
+});
 
 /** What the layout does on a sign-out. */
 const signOut = () => {
@@ -115,6 +146,7 @@ describe('the end of buying an eSIM (T-1958)', () => {
       listCatalogue: async () => ({ items: [plan] }),
       getCapabilities: async () => ({ features: {}, entitlements: {} }),
       createAddonOrder: async () => (orders++, { id: 'o1', state: ready ? 'fulfilled' : 'fulfilling', ...(ready ? { fulfilment: { iccid: '899', installUrl: 'LPA:1$a$b' } } : {}) }),
+      getAddonOrder: async () => detail('o1', ready ? 'fulfilled' : 'fulfilling', ready ? { fulfilment: { iccid: '899', installUrl: 'LPA:1$a$b' } } : {}),
     } as unknown as ClubApi;
     const router = memoryRouter('/club');
     router.push('/club/esim');
@@ -127,7 +159,7 @@ describe('the end of buying an eSIM (T-1958)', () => {
       <LocaleProvider value={locale}>
         <RouterProvider value={router}>
           <FlowEndContext.Provider value={end}>
-            <EsimInstallView model={model} />
+            <EsimInstallView model={model} orderId="o1" />
           </FlowEndContext.Provider>
         </RouterProvider>
       </LocaleProvider>,
@@ -149,7 +181,7 @@ describe('the end of buying an eSIM (T-1958)', () => {
     expect(screen.queryByTestId('flow-done')).toBeNull();
     expect(it.end.get()).toEqual({ href: '/club', blocked: false });
     await act(async () => void fireEvent.click(screen.getByTestId('install-done')));
-    expect(it.router.history).toEqual(['/club', '/club/esim/usage?iccid=899']);
+    expect(it.router.history).toEqual(['/club', '/club/esim/usage?order=o1']);
   });
 
   it.each([true, false])("the phone's back goes to the club (ready: %s)", async (ready) => {
@@ -216,7 +248,7 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
   it('answered while the member waits, it goes on to install as before', async () => {
     const it = await buying();
     await it.answer('fulfilled');
-    expect(it.router.current()).toBe('/club/esim/install');
+    expect(it.router.current()).toBe('/club/esim/install?order=o1');
   });
 
   const orders = [
@@ -237,8 +269,8 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
       expect(it.router.history).toEqual(['/club', '/club/esim']);
       expect(shown()).toContain(t('esim.late.bought', locale));
       await act(async () => void fireEvent.click(screen.getByTestId('esim-held-o1')));
-      expect(it.router.current()).toBe('/club/esim/install');
-      expect(it.create().store.get().install?.lpa).toBe('LPA:1$a$b');
+      expect(it.router.current()).toBe('/club/esim/install?order=o1');
+      expect(heldPurchases.get().orders.map((h) => h.order.installUrl)).toEqual(['LPA:1$a$b']);
       cleanup();
       signOut();
     }
@@ -277,6 +309,9 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
       it.view.unmount();
       await it.answer('fulfilled');
       const model = it.create();
+      // As the install screen of that order does.
+      if (drop !== 'signOut') model.watch('o1');
+      model.unwatch();
       if (drop === 'buy') model.shown();
       if (drop === 'signOut') signOut();
       if (drop === 'installed') model.installed();
@@ -285,13 +320,13 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
         model.select(plan.sku);
         void model.buy();
         // Asked is not bought: what the member had stays until the new order is there.
-        expect(it.create().store.get().order?.id).toBe('o1');
+        expect(heldPurchases.get().orders.map((h) => h.order.id)).toEqual(['o1']);
         await it.answer('fulfilled');
         expect(heldPurchases.get().orders.map((h) => h.order.state)).toEqual(['fulfilled']);
         cleanup();
         continue;
       }
-      expect(it.create().store.get().order).toBeUndefined();
+      expect(heldPurchases.get().orders).toEqual([]);
       cleanup();
     }
   });
@@ -314,6 +349,7 @@ describe('the install details, each screen with its own model as in the app (T-1
   /** A club that holds each purchase until the test answers it, by the order it was asked in (1, 2, ...). */
   function app(locale: Locale = 'en') {
     const waiting: ((state: State) => void)[] = [];
+    const answered = new Map<string, AddonOrderDetail>();
     let clock = 0;
     let keys = 0;
     const club = {
@@ -322,14 +358,22 @@ describe('the install details, each screen with its own model as in the app (T-1
       createAddonOrder: () =>
         new Promise((resolve, reject) => {
           const n = waiting.length + 1;
-          waiting.push((state) =>
-            state === 'lost' ? reject(new TypeError('Network request failed')) : resolve({ id: `o${n}`, state, ...(state === 'fulfilled' ? { fulfilment: { iccid: `89${n}`, installUrl: code(n) } } : {}) }),
-          );
+          waiting.push((state) => {
+            if (state === 'lost') return reject(new TypeError('Network request failed'));
+            const made = { id: `o${n}`, state, ...(state === 'fulfilled' ? { fulfilment: { iccid: `89${n}`, installUrl: code(n) } } : {}) };
+            answered.set(made.id, detail(made.id, state, made));
+            resolve(made);
+          });
         }),
+      getAddonOrder: async (id: string) => {
+        const found = answered.get(id);
+        if (!found) throw Object.assign(new Error('nf'), { code: 'NOT_FOUND', status: 404 });
+        return found;
+      },
     } as unknown as ClubApi;
     const router = memoryRouter('/club');
     const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(clock), newKey: () => `key-${++keys}` });
-    const mount = async (View: typeof EsimPlansView) => {
+    const mount = async (View: ComponentType<{ model: EsimModel }>) => {
       cleanup();
       render(
         <LocaleProvider value={locale}>
@@ -344,7 +388,11 @@ describe('the install details, each screen with its own model as in the app (T-1
       router.push('/club/esim');
       await mount(EsimPlansView);
     };
-    const install = () => mount(EsimInstallView);
+    /** The install screen at the address the app is at. */
+    const install = () => {
+      const orderId = new URLSearchParams(router.current().split('?')[1] ?? '').get('order') ?? undefined;
+      return mount(({ model }) => <EsimInstallView model={model} orderId={orderId} />);
+    };
     const tap = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
     const buy = async (sku = plan.sku) => {
       await plans();
@@ -372,7 +420,7 @@ describe('the install details, each screen with its own model as in the app (T-1
     const it = app();
     await it.buy();
     await it.answer(1, 'fulfilled');
-    expect(it.router.current()).toBe('/club/esim/install');
+    expect(it.router.current()).toBe('/club/esim/install?order=o1');
     await it.install();
     expect(lpa()).toBe(code(1));
     expect(screen.getByTestId('install-done')).toBeTruthy();
@@ -398,8 +446,10 @@ describe('the install details, each screen with its own model as in the app (T-1
     await it.plans();
     expect(screen.queryByTestId('esim-late')).toBeNull();
     expect(screen.getByTestId('esim-held-o1').textContent).toContain(plan.title);
+    // Bought in this run: "My eSIMs" is linked without waiting for the order list, which this club does not answer.
+    expect(screen.getByTestId('esim-mine')).toBeTruthy();
     await it.tap('esim-held-o1');
-    expect(it.router.current()).toBe('/club/esim/install');
+    expect(it.router.current()).toBe('/club/esim/install?order=o1');
     await it.install();
     expect(lpa()).toBe(code(1));
   });
@@ -424,8 +474,16 @@ describe('the install details, each screen with its own model as in the app (T-1
     await it.buy();
     await it.answer(1, 'fulfilled');
     await it.install();
-    if (how === 'installed') await it.tap('install-done');
-    if (how === 'signed out') forgetEsimPurchase();
+    if (how === 'installed') {
+      await it.tap('install-done');
+      // "Installed" leads to the usage of that order; the install screen is then asked for with no order named.
+      expect(it.router.current()).toBe('/club/esim/usage?order=o1');
+      it.router.replace('/club/esim/install');
+    }
+    if (how === 'signed out') {
+      forgetEsimPurchase();
+      it.router.replace('/(auth)/sign-in');
+    }
     if (how === 'a newer purchase') {
       it.leave();
       await it.buy(second.sku);
@@ -438,12 +496,22 @@ describe('the install details, each screen with its own model as in the app (T-1
     expect(screen.queryByTestId('esim-held-o1')).toBeNull();
   });
 
-  it('with nothing held, as after the page is loaded again, it says so with ways out and waits for nothing', async () => {
+  it('with nothing held, as after the page is loaded again, the order of the address is read back', async () => {
+    const it = app();
+    await it.buy();
+    await it.answer(1, 'fulfilled');
+    forgetEsimPurchase();
+    await it.install();
+    expect(lpa()).toBe(code(1));
+    expect(screen.getByTestId('install-done')).toBeTruthy();
+  });
+
+  it('at an address with no order it says so with ways out and waits for nothing', async () => {
     for (const locale of ['en', 'he'] as const) {
       const it = app(locale);
       await it.buy();
       await it.answer(1, 'fulfilled');
-      forgetEsimPurchase();
+      it.router.replace('/club/esim/install');
       await it.install();
       expect(shown()).toContain(t('install.none.title', locale));
       expect(shown()).toContain(t('install.none.body', locale));
@@ -492,6 +560,10 @@ describe('the install details, each screen with its own model as in the app (T-1
     it.leave();
     await it.answer(2, 'fulfilled');
     await it.answer(1, 'fulfilled');
+    await it.plans();
+    // The newest purchase heads the rows, whichever was answered last.
+    expect(heldPurchases.get().orders.map((h) => h.order.id)).toEqual(['o2', 'o1']);
+    await it.tap('esim-held-o2');
     await it.install();
     expect(lpa()).toBe(code(2));
   });
@@ -565,6 +637,8 @@ describe('the install details, each screen with its own model as in the app (T-1
     await it.answer(1, 'fulfilled');
     await it.buy(second.sku);
     it.leave();
+    await it.plans();
+    await it.tap('esim-held-o1');
     await it.install();
     it.leave();
     await it.answer(2, 'fulfilled');
@@ -636,8 +710,9 @@ describe('the install details, each screen with its own model as in the app (T-1
     await it.buy();
     forgetEsimPurchase();
     await it.answer(1, 'fulfilled');
-    await it.install();
-    expect(lpa()).toBeUndefined();
+    await it.plans();
+    expect(heldPurchases.get().orders).toEqual([]);
+    expect(screen.queryByTestId('esim-held-o1')).toBeNull();
   });
 });
 
@@ -714,7 +789,7 @@ describe('an eSIM purchase with no answer (T-1962)', () => {
     await t_.open(plan.sku);
     await t_.press();
     expect(t_.sent).toEqual(['key-1', 'key-1']);
-    expect([t_.orders.size, t_.router.current(), unansweredAsks.open('me', 'esim')]).toEqual([1, '/club/esim/install', false]);
+    expect([t_.orders.size, t_.router.current(), unansweredAsks.open('me', 'esim')]).toEqual([1, '/club/esim/install?order=o1', false]);
     // Back on the same checkout, another press is answered with that order, not a second one.
     await t_.press();
     expect([t_.sent[2], t_.orders.size]).toEqual(['key-1', 1]);
@@ -988,10 +1063,13 @@ describe('an eSIM answer that lands between the line and the press (T-1962)', ()
     await r.press();
     await r.release(0);
     await r.release(1);
-    expect(r.router.current()).toBe('/club/esim/install');
+    const opened = [...r.orders.values()].find((o) => o.sku === plan.sku)!;
+    expect(r.router.current()).toBe(`/club/esim/install?order=${opened.id}`);
     expect(r.sent).toHaveLength(3);
     const install = r.another();
-    expect(install.store.get().install?.lpa).toBe([...r.orders.values()].find((o) => o.sku === plan.sku)!.fulfilment!.installUrl);
+    install.watch(opened.id);
+    install.unwatch();
+    expect(install.store.get().install?.lpa).toBe(opened.fulfilment!.installUrl);
     // "Installed" is about that order only.
     install.installed();
     expect(heldPurchases.get().orders.map((h) => h.sku)).toEqual([second.sku]);
@@ -1004,7 +1082,10 @@ describe('an eSIM answer that lands between the line and the press (T-1962)', ()
     await r.press();
     await r.open(plan.sku);
     await r.press();
-    r.another().installed();
+    const install = r.another();
+    install.watch([...r.orders.values()][0]!.id);
+    install.unwatch();
+    install.installed();
     await r.release(0);
     expect(heldIds()).toEqual([]);
     forgetEsimPurchase();
@@ -1210,6 +1291,7 @@ describe('the receipt of an eSIM order (T-1835, REQ-ESIM-002)', () => {
         await answered;
         return { id: 'o1', sku: plan.sku, state: 'fulfilled', price: usd(charged), creditApplied: usd(credit), fulfilment: { iccid: '899', installUrl } } satisfies AddonOrder;
       },
+      getAddonOrder: async () => detail('o1', 'fulfilled', { price: usd(charged), creditApplied: usd(credit), fulfilment: { iccid: '899', installUrl } }),
     } as unknown as ClubApi;
     const fresh = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
     return { fresh, answer: () => act(async () => answer()) };
@@ -1240,7 +1322,7 @@ describe('the receipt of an eSIM order (T-1835, REQ-ESIM-002)', () => {
     const { fresh, answer } = buying('0', '1500', '0');
     await buy(fresh);
     await answer();
-    on(locale, <EsimInstallView model={fresh()} />);
+    on(locale, <EsimInstallView model={fresh()} orderId="o1" />);
     expect(text()).toContain(`${t('esim.receipt.paid', locale)}${charged}`);
     expect(text()).toContain(`${t('esim.receipt.credit', locale)}${credit}`);
     expect(screen.getByTestId('esim-charge-changed').textContent).toContain(t('esim.receipt.changed', locale, { price: charged }));
@@ -1250,7 +1332,7 @@ describe('the receipt of an eSIM order (T-1835, REQ-ESIM-002)', () => {
     const { fresh, answer } = buying('700', '700', '800');
     await buy(fresh);
     await answer();
-    on('en', <EsimInstallView model={fresh()} />);
+    on('en', <EsimInstallView model={fresh()} orderId="o1" />);
     expect(text()).toContain(`${t('esim.receipt.paid', 'en')}$7.00`);
     expect(text()).toContain(`${t('esim.receipt.credit', 'en')}$8.00`);
     expect(screen.queryByTestId('esim-charge-changed')).toBeNull();
@@ -1283,5 +1365,252 @@ describe('the code under a drawn code wraps (T-2023)', () => {
     phone.width = 320;
     render(<QrCode payload="LPA:1$smdp.example.com$ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" label="code" />);
     expect(getComputedStyle(screen.getByTestId('qr')).alignItems).not.toBe('center');
+  });
+});
+
+describe('the install screen follows the order (T-1836, REQ-ESIM-001)', () => {
+  const code = 'LPA:1$smdp.example$READ-BACK';
+  const ready = { fulfilment: { iccid: '899', lpa: code, installUrl: 'https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA%3A1' } };
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  const amount = (locale: Locale) => format(fromWire(usd('2100')), intlLocale(locale));
+  const text = () => document.body.textContent ?? '';
+  const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+  const back = ['install.notBought.returning', 'install.notBought.returned'] as const;
+
+  beforeEach(() => void vi.useFakeTimers({ now: new Date('2026-12-08T09:00:00Z') }));
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  async function open(first: AddonOrderDetail | Error, locale: Locale = 'en', orderId: string | undefined = 'o1') {
+    const answer = { now: first };
+    let reads = 0;
+    const club = {
+      getAddonOrder: async () => {
+        reads += 1;
+        if (answer.now instanceof Error) throw answer.now;
+        return answer.now;
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim/install');
+    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(), newKey: () => 'key-1' });
+    const view = render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>
+          <EsimInstallView model={model} orderId={orderId} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await pass(0);
+    return { answer, reads: () => reads, router, view };
+  }
+  const noCode = (locale: Locale) => {
+    for (const id of ['install-lpa', 'install-copy', 'install-one-tap', 'install-done']) expect(screen.queryByTestId(id), id).toBeNull();
+    expect(text()).not.toContain(t('install.qr.title', locale));
+    expect(text()).not.toContain('LPA:');
+  };
+
+  describe.each(['en', 'he'] as const)('in %s', (locale) => {
+    it.each(['created', 'charged', 'fulfilling'] as const)('%s: preparing, with no code and no QR, then longer than usual after 2 minutes', async (state) => {
+      await open(detail('o1', state, ready), locale);
+      expect(text()).toContain(t('install.preparing', locale));
+      expect(screen.getByTestId('skeleton')).toBeTruthy();
+      noCode(locale);
+      expect(text()).not.toContain(t('install.slow', locale));
+      await pass(120_000);
+      expect(text()).toContain(t('install.slow', locale));
+      expect(screen.getByTestId('flow-done')).toBeTruthy();
+    });
+
+    it('fulfilled: one tap, the QR and the activation code', async () => {
+      await open(detail('o1', 'fulfilled', ready), locale);
+      expect(screen.getByTestId('install-lpa').textContent).toBe(code);
+      expect(screen.getByTestId('install-one-tap')).toBeTruthy();
+      expect(text()).toContain(t('install.qr.title', locale));
+      expect(text()).not.toContain(t('install.preparing', locale));
+    });
+
+    it.each([
+      ['failed', 'install.notBought.returning'],
+      ['refunded', 'install.notBought.returned'],
+    ] as const)('%s after a charge: says it could not be bought and where the amount is', async (state, word) => {
+      await open(detail('o1', state, { ...ready, charged: usd('2100') }), locale);
+      expect(text()).toContain(t('install.notBought.title', locale));
+      expect(text()).toContain(t(word, locale, { price: amount(locale) }));
+      noCode(locale);
+      expect(screen.queryByTestId('skeleton')).toBeNull();
+      expect(screen.getByTestId('flow-done')).toBeTruthy();
+    });
+
+    it.each([
+      ['failed', {}],
+      ['refunded', {}],
+      ['refunded', { charged: usd('0') }],
+    ] as const)('%s with nothing taken %o: no word of money coming back', async (state, over) => {
+      await open(detail('o1', state, over), locale);
+      expect(text()).toContain(t('install.notBought.title', locale));
+      expect(text()).toContain(t('install.notBought.nothing', locale));
+      for (const word of back) expect(text()).not.toContain(t(word, locale, { price: format(fromWire(plan.price), intlLocale(locale)) }));
+      expect(screen.queryByTestId('esim-receipt')).toBeNull();
+      noCode(locale);
+    });
+
+    it.each(['unknown', 'missing'] as const)('an %s id says so and offers the plans', async (which) => {
+      const it = await open(Object.assign(new Error('nf'), { code: 'NOT_FOUND', status: 404 }), locale, which === 'missing' ? undefined : 'o9');
+      expect(text()).toContain(t('install.none.title', locale));
+      expect(text()).toContain(t('install.none.body', locale));
+      expect(screen.queryByTestId('skeleton')).toBeNull();
+      expect(screen.getByTestId('install-none-help')).toBeTruthy();
+      await act(async () => void fireEvent.click(screen.getByTestId('install-none-plans')));
+      expect(it.router.history).toEqual(['/club', '/club/esim']);
+    });
+
+    it('a failed read keeps what was read and offers a retry', async () => {
+      const it = await open(detail('o1', 'fulfilling'), locale);
+      it.answer.now = new TypeError('Network request failed');
+      await pass(3_000);
+      expect(text()).toContain(t('install.preparing', locale));
+      expect(screen.getByTestId('install-read-failed').textContent).toContain(t('install.read.failed', locale));
+      it.answer.now = detail('o1', 'fulfilled', ready);
+      await act(async () => void fireEvent.click(screen.getByRole('button', { name: t('common.retry', locale) })));
+      expect(screen.getByTestId('install-lpa').textContent).toBe(code);
+      expect(screen.queryByTestId('install-read-failed')).toBeNull();
+    });
+  });
+
+  it('reads only while the app is in front, and stops when the screen closes', async () => {
+    const it = await open(detail('o1', 'fulfilling'));
+    const appIs = (state: string) => act(async () => void ((phone.app = state), phone.appListeners.forEach((l) => l(state))));
+    await appIs('background');
+    await pass(60_000);
+    expect(it.reads()).toBe(1);
+    await appIs('active');
+    await pass(0);
+    expect(it.reads()).toBe(2);
+    it.view.unmount();
+    await pass(60_000);
+    expect(it.reads()).toBe(2);
+    expect(phone.appListeners).toEqual([]);
+  });
+
+  it('a screen opened while the app is away reads on its return', async () => {
+    phone.app = 'background';
+    const it = await open(detail('o1', 'fulfilling'));
+    expect(it.reads()).toBe(0);
+    await act(async () => void phone.appListeners.forEach((l) => l('active')));
+    expect(it.reads()).toBe(1);
+  });
+
+  it('the screen takes the order id from the route', async () => {
+    const asked: string[] = [];
+    const api = { club: { getAddonOrder: async (id: string) => (asked.push(id), detail(id, 'fulfilled', ready)) }, esim: {} } as unknown as Api;
+    render(
+      <ApiProvider value={api}>
+        <SessionProvider value={memorySession('device-1')}>
+          <DeviceProvider value={fakeDevice()}>
+            <OpenerProvider value={recordingOpener()}>
+              <RouterProvider value={memoryRouter('/club/esim/install?order=o7')}>
+                <ParamsProvider value={{ order: 'o7' }}>
+                  <EsimInstallScreen />
+                </ParamsProvider>
+              </RouterProvider>
+            </OpenerProvider>
+          </DeviceProvider>
+        </SessionProvider>
+      </ApiProvider>,
+    );
+    await pass(0);
+    expect(asked).toEqual(['o7']);
+    expect(screen.getByTestId('install-lpa').textContent).toBe(code);
+  });
+});
+
+describe('My eSIMs from the plans, and usage by order (T-1837, REQ-ESIM-001, REQ-ESIM-003)', () => {
+  const on = (locale: Locale, router: ReturnType<typeof memoryRouter>, node: ReactElement) =>
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>{node}</RouterProvider>
+      </LocaleProvider>,
+    );
+  const text = () => document.body.textContent ?? '';
+  const tap = (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
+
+  async function plans(locale: Locale, items: object[]) {
+    const club = { listCatalogue: async () => ({ items: [plan] }), getCapabilities: async () => ({ features: {}, entitlements: {} }), listAddonOrders: async () => ({ items }) } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim');
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(0), newKey: () => 'key-1' });
+    on(locale, router, <EsimPlansView model={model} />);
+    await act(async () => undefined);
+    return router;
+  }
+
+  it.each(['en', 'he'] as const)('the plans link to My eSIMs once the member has an order (%s)', async (locale) => {
+    await plans(locale, []);
+    expect(screen.queryByTestId('esim-mine')).toBeNull();
+    cleanup();
+    const router = await plans(locale, [{ kind: 'esim', state: 'fulfilled' }]);
+    expect(screen.getByTestId('esim-mine').textContent).toContain(t('esim.mine.title', locale));
+    await tap('esim-mine');
+    expect(router.current()).toBe('/club/esim/mine');
+  });
+
+  const polled = { usedMb: 100, totalMb: 1024, leftPct: 90, expiresAt: '2026-12-28T09:00:00Z', polledAt: '2026-12-08T08:00:00Z' };
+  async function usageScreen(locale: Locale, over: object, state = 'fulfilled') {
+    const club = { getAddonOrder: async (id: string) => detail(id, state, over) } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim/usage?order=o1');
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date('2026-12-08T09:00:00Z'), newKey: () => 'key-1' });
+    on(locale, router, <EsimUsageView model={model} orderId="o1" />);
+    await act(async () => undefined);
+    return router;
+  }
+
+  it.each(['en', 'he'] as const)('the usage screen shows the meter, when it was read, the install steps and Buy another plan (%s)', async (locale) => {
+    const router = await usageScreen(locale, { usage: polled });
+    expect(screen.getByTestId('usage-meter')).toBeTruthy();
+    const when = new Date(polled.polledAt).toLocaleString(intlLocale(locale), { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    expect(text()).toContain(t('usage.lastRead', locale, { when }));
+    expect(text()).not.toContain(t('usage.pending', locale));
+    expect(screen.getByTestId('usage-buy-another').textContent).toBe(t('usage.buyAnother', locale));
+    await tap('usage-install');
+    expect(router.current()).toBe('/club/esim/install?order=o1');
+    await tap('usage-buy-another');
+    expect(router.current()).toBe('/club/esim');
+  });
+
+  it.each(['en', 'he'] as const)('an order not polled yet says that usage appears within the hour (%s)', async (locale) => {
+    await usageScreen(locale, {});
+    expect(text()).toContain(t('usage.pending', locale));
+    expect(screen.queryByTestId('usage-meter')).toBeNull();
+    expect(screen.queryByTestId('skeleton')).toBeNull();
+    expect(screen.getByTestId('usage-install')).toBeTruthy();
+    expect(screen.getByTestId('usage-buy-another')).toBeTruthy();
+  });
+
+  it.each([
+    ['fulfilling', 'install.preparing'],
+    ['refunded', 'install.notBought.title'],
+    ['failed', 'install.notBought.title'],
+  ] as const)('an order that is %s says so and promises no usage', async (state, word) => {
+    await usageScreen('en', { usage: polled }, state);
+    expect(text()).toContain(t(word, 'en'));
+    expect(text()).not.toContain(t('usage.pending', 'en'));
+    expect(screen.queryByTestId('usage-meter')).toBeNull();
+  });
+
+  it('no usage.* string in either language offers a top-up', () => {
+    const TOP_UP = /top(ped|ping)?[ -]?up|טענ|טעינ|טעון|טעני/i;
+    const keys = (Object.keys(COPY.en) as CopyKey[]).filter((k) => k.startsWith('usage.'));
+    expect(keys.length).toBeGreaterThan(10);
+    for (const locale of ['en', 'he'] as const) for (const key of keys) expect(COPY[locale][key], `${locale}:${key}`).not.toMatch(TOP_UP);
+    // The scan sees the words it is there for.
+    for (const offer of ['Top up to stay connected.', 'טענו כדי להישאר מחוברים.', 'טעינה']) expect(offer).toMatch(TOP_UP);
+  });
+
+  it.each([
+    ['en', /new eSIM/],
+    ['he', /eSIM חדש/],
+  ] as const)('the offer to buy says that a new plan is a new eSIM (%s)', (locale, said) => {
+    for (const key of ['usage.low.body', 'usage.expiring.body', 'usage.expired.body'] as const) expect(COPY[locale][key], key).toMatch(said);
   });
 });

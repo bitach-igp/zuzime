@@ -17,7 +17,7 @@
 //   was lost is adopted), and our own records say which ENROLMENT a mobile belongs to: a second enrolment asking for it in the same home is
 //   `DUPLICATE_MOBILE` with no request. The mobile's entry is claimed by insert-if-absent before the first request and then read back
 //   (T-2044), so of two enrolments asking at once one holds it, and it stays with that enrolment whatever the vendor answers. A bound
-//   enrolment claims its mobile too, where no claim is held (T-2050). The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
+//   enrolment claims its mobile too, where no claim is held (T-2050). Staff may release a claim the vendor holds no contact for, and a contact has one owner (T-2051). The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
 //   is success. One account per (home, enrolment): a new key for a known enrolment answers its refs and the vendor's CURRENT status.
 // - Keys are bound to a keyed hash. The KeyLedger holds HMAC-SHA256 values under a secret `hmacKey` (32+ characters, per instance, no default)
 //   and vendor ids only: no name, mobile, email, date of birth, memo, amount or ref is stored in clear. Not in an error or a log line either.
@@ -69,11 +69,13 @@ import {
   type MoveStatusView,
   type OpenMemberAccountInput,
   type OpenedMemberAccount,
+  type ReleaseMobileResult,
 } from '@zuz/ports';
 import { bookWireKey, checkingAccountId, getBookPayment, listBookPayments, postBookPayments, type BookAnswer, type BookRow } from './book.ts';
 import { CrowdedApiError, type CrowdedClient } from './client.ts';
 import { callCrowded, chapterPath, createAccount, findOrCreateContact, readAccount, type AccountScope, type ContactErrors, type ContactFailureCode } from './contact-accounts.ts';
 import { guardLedger, InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
+import { claimMobile, contactIsFor, mobileState, ownContact, releaseTurn, vendorHoldsMobile } from './mobile-hold.ts';
 import { E164, EMAIL, fromCents, isRecord, low, macOf, parseHomeRef, parsePerDiemRef, perDiemRef, rowText, text, validDate } from './map.ts';
 
 export interface CrowdedPerDiemAccountsOptions {
@@ -300,12 +302,15 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     const subject = await this.ledger.get(subjectK);
     let binding = subject?.result as Binding | undefined;
     // With the details it was bound with, the call's mobile is the bound one: an enrolment recorded with no claim gets one now (T-2050).
-    if (binding && subject?.body === dataMac) await this.claim(mobileK, { body: '', result: subjectMac });
+    if (binding && subject?.body === dataMac) await claimMobile(this.ledger, mobileK, subjectMac);
     if (!binding) {
-      // The mobile is claimed BEFORE any request, and the entry is read back: the first enrolment to write it keeps it (T-2044).
-      await this.claim(mobileK, { body: '', result: subjectMac });
-      if ((await this.ledger.get(mobileK))?.result !== subjectMac) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
-      const contactId = await this.call(async () => safe(await findOrCreateContact({ client: this.c, chapterId: v.chapter, errors: ERRORS }, v)), { refusal: true });
+      // The mobile is claimed BEFORE any request, and read back: the first enrolment to write it keeps it (T-2044), until staff release it.
+      if ((await claimMobile(this.ledger, mobileK, subjectMac)) !== subjectMac) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      const scope = this.scope(v.chapter);
+      const contactId = await this.call(async () => safe(await findOrCreateContact(scope, v)), { refusal: true });
+      // Read after the contact is in hand (T-2051): once a mobile was released, the contact found with it may be another caller's.
+      if ((await mobileState(this.ledger, mobileK)).released && !(await this.call(() => contactIsFor(scope, contactId, v)))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      if (!(await ownContact(this.ledger, this.contactKey(v.chapter, contactId), subjectMac))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       binding = { contactId };
       await this.ledger.put(subjectK, { body: dataMac, result: binding });
     }
@@ -318,6 +323,25 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     return `perdiem:mobile:${this.mac('mobile', chapter, mobile)}`;
   }
 
+  private contactKey(chapter: string, contactId: string): string {
+    return `perdiem:contact:${chapter}:${contactId}`;
+  }
+
+  // ---- releaseMobile ------------------------------------------------------------------------------------------
+
+  async releaseMobile(input: { subjectId: string; homeRef: string; mobile: string }): Promise<ReleaseMobileResult> {
+    const { subjectId, homeRef, mobile } = input;
+    const chapter = parseHomeRef(homeRef);
+    if (!text(subjectId) || chapter === undefined || typeof mobile !== 'string' || !E164.test(mobile)) return fail('VALIDATION_FAILED', 'subjectId, homeRef and an E.164 mobile are required');
+    const subjectMac = this.mac('subject', chapter, subjectId);
+    const mobileK = this.mobileKey(chapter, mobile);
+    const state = await mobileState(this.ledger, mobileK);
+    if (state.holder !== subjectMac) return { released: false };
+    const binding = (await this.ledger.get(`perdiem:subject:${subjectMac}`))?.result as Binding | undefined;
+    if (await this.call(() => vendorHoldsMobile(this.scope(chapter), binding?.contactId, mobile))) return fail('DUPLICATE_MOBILE', 'The funding provider holds a contact with this mobile');
+    return { released: await releaseTurn(this.ledger, mobileK, state.turn, subjectMac) };
+  }
+
   /** The contact's and account's current state, creating the account when there is none yet. */
   private async resolve(chapter: string, binding: Binding, subjectMac: string): Promise<OpenedMemberAccount> {
     const accountK = `perdiem:account:${subjectMac}`;
@@ -328,7 +352,8 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
       if (!isRecord(contact.data)) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
       // The contact's own mobile is claimed too: a later call may carry other details, so it is the one known to be bound (T-2050).
       const held = contact.data['mobile'];
-      if (typeof held === 'string' && E164.test(held)) await this.claim(this.mobileKey(chapter, held), { body: '', result: subjectMac });
+      if (typeof held === 'string' && E164.test(held)) await claimMobile(this.ledger, this.mobileKey(chapter, held), subjectMac);
+      await ownContact(this.ledger, this.contactKey(chapter, binding.contactId), subjectMac);
       const status = low(contact.data['status']);
       if (status === 'failed') return { ownerRef, status: 'owner_rejected' };
       // An archived contact, or a status we do not know, takes no account: it is the vendor's trouble, not a state of ours.

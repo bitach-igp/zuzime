@@ -188,4 +188,11 @@ describe.each(['en', 'he'] as const)('pay home in the new look (%s, T-1952, TST-
     expect(screen.getByTestId('pay-inbox').getAttribute('aria-label')).toBe(`${COPY[locale]['pay.home.inbox']}. ${waiting}`);
     expect(screen.getByText(waiting)).toBeTruthy();
   });
+
+  it('a request whose payment is on its way is not counted as waiting (T-2101)', async () => {
+    const onItsWay = { id: 'r', requesterPartyId: BOB, payerPartyId: ME, amount: { minor: '700', currency: 'ILS' }, status: 'open', transferId: 't', createdAt: '2026-11-10T09:00:00Z', expiresAt: '2026-11-24T09:00:00Z' };
+    mount(locale, 'home', {}, ON, recordingOpener(), [onItsWay as never]);
+    await act(async () => undefined);
+    expect(screen.getByTestId('pay-inbox').getAttribute('aria-label')).toBe(COPY[locale]['pay.home.inbox']);
+  });
 });

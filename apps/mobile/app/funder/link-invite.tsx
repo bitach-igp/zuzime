@@ -6,6 +6,7 @@ import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, Screen, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { Person } from '../../src/components/Person.tsx';
+import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
@@ -57,7 +58,7 @@ export function LinkInviteView({ model }: { model: LinkInviteModel }) {
           {s.open.map((i) => (
             <View key={i.id} style={{ gap: th.space[2] }}>
               {/* The name is as the funder typed it (untrusted text, rendered literally); the contact comes back masked. */}
-              <Person name={i.memberName} title={t('linkInvite.openRow', locale, { name: i.memberName, contact: i.contact })} subtitle={t('linkInvite.expires', locale, { date: date(i.expiresAt) })} testID={`link-invite-row-${i.id}`} />
+              <Person name={i.memberName} title={t('linkInvite.openRow', locale, { name: isolate(oneLine(i.memberName)), contact: i.contact })} subtitle={t('linkInvite.expires', locale, { date: date(i.expiresAt) })} testID={`link-invite-row-${i.id}`} />
               <Button label={t('linkInvite.cancel', locale)} variant="tertiary" onPress={() => void model.cancel(i.id)} disabled={s.busy} testID={`link-invite-cancel-${i.id}`} />
             </View>
           ))}

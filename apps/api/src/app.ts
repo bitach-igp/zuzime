@@ -75,6 +75,7 @@ import { AssistantClientAdmin, assistantClientHandlers } from './admin/assistant
 import { memberGrantHandlers } from './oauth/grants.ts';
 import { memberActivityHandlers } from './oauth/activity.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
+import { adminAddonOrderHandlers, AdminAddonOrderReads } from './admin/addon-orders.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
 import { dashboardHandlers, InstitutionDashboard } from './institutions/dashboard.ts';
@@ -632,9 +633,11 @@ export function createApp(o: AppOptions): App {
       const p = requirePrincipal(req);
       const items = await s.memberships.forParty(p.partyId);
       const names = await s.displayNames.getMany(items.filter((m) => m.role === 'funder').map((m) => m.memberPartyId));
+      const plans = await s.plans.names(items.map((m) => m.planCode));
       return ok({
         items: items.map((m) => ({
           ...membershipBody(m),
+          ...(plans.has(m.planCode) ? { planName: plans.get(m.planCode) } : {}),
           role: m.role,
           memberPartyId: m.memberPartyId,
           ...(m.role === 'funder' ? { memberName: names.get(m.memberPartyId)?.displayName ?? 'Member' } : {}),
@@ -661,6 +664,7 @@ export function createApp(o: AppOptions): App {
     ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit)),
     ...ledgerReadHandlers(new LedgerReads(o.db)),
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),
+    ...adminAddonOrderHandlers(new AdminAddonOrderReads(o.db, o.market)),
     ...planCatalogueHandlers(s.planCatalogue),
     ...funderInviteHandlers(s.funderInvites),
     ...fundingLinkInviteHandlers(s.fundingLinkInvites),
