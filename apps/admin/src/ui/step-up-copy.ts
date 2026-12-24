@@ -4,5 +4,7 @@ export const STEP_UP_ERROR = 'STEP_UP_REQUIRED';
 export const STEP_UP_PROMPT_HEADER = 'x-zuz-step-up-prompt';
 export const STEP_UP_NEEDED_COPY = 'This action needs a fresh passkey confirmation. Confirm below, then submit it again.';
 export const STEP_UP_CANCELLED_COPY = 'The passkey confirmation did not finish, so nothing was changed. Try again when you are ready.';
+/** For a send with no clear answer: it never says that the action was or was not done. */
+export const STEP_UP_UNKNOWN_COPY = 'No clear answer came back, so this action may or may not have been done. Open this page again and check before you submit it again.';
 export const STEP_UP_CONFIRMED_COPY = 'Confirmed. Submit the action again.';
 export const STEP_UP_FAILED_COPY = 'The action still needs a passkey confirmation, so nothing was changed. Try again.';
