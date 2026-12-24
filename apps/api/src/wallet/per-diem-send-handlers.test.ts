@@ -172,11 +172,12 @@ describe('TST-PAY-001: who may call, and the answer (T-1735)', () => {
     const key = newKey();
     const r = await send(noa, to(avi, 1_000n, { note: '<b>lunch</b>' }), { key });
     expect(r.status).toBe(201);
-    expect(r.body).toStrictEqual({ id: of(r).id, state: 'settled', amount: { minor: '1000', currency: 'USD' }, createdAt: NOW.toISOString(), recipientName: 'Noa E.', untrusted: { note: '<b>lunch</b>' } });
+    expect(r.body).toStrictEqual({ id: of(r).id, toPartyId: avi.partyId, state: 'settled', amount: { minor: '1000', currency: 'USD' }, createdAt: NOW.toISOString(), recipientName: 'Noa E.', untrusted: { note: '<b>lunch</b>' } });
     expect((await get(noa, of(r).id)).body).toStrictEqual(r.body);
     expect((await list(noa)).body).toStrictEqual({ items: [r.body] });
     const workflow = (await db.query<{ workflow_id: string }>('select workflow_id from ops.per_diem_send where id = $1', [of(r).id])).rows[0]!.workflow_id;
-    const all = bytes([r.body, (await list(noa)).body, (await close(noa, key)).body]);
+    // T-1960: the recipient's id is in `toPartyId` (asserted above) and nowhere else.
+    const all = bytes([r.body, (await list(noa)).body, (await close(noa, key)).body]).replaceAll(`"toPartyId":"${avi.partyId}"`, '');
     for (const hidden of [noa.partyId, avi.partyId, noa.enrolment, avi.enrolment, noa.account, avi.account, workflow, key]) expect(all).not.toContain(hidden);
   });
 

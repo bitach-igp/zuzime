@@ -6,7 +6,7 @@
 // for a key with no send, the order of createTransfer: step-up, recovery hold, flags and binding, the service. The consent gate wraps the handler
 // and answers before all of it. Cancel is behind no flag, and closing a key needs only the bearer: neither moves money.
 //
-// The service's `SendView` carries no party, enrolment, leg or workflow id; the answer is still built field by field.
+// The service's `SendView` carries the recipient's party id (T-1960) and no other party, enrolment, leg or workflow id; the answer is still built field by field.
 import { DomainError, toWire } from '@zuz/domain';
 import { isMemberAccountPort } from '@zuz/ports';
 import { assertNotRestricted } from '../auth/recovery.ts';
@@ -36,6 +36,7 @@ export interface PerDiemSendHandlerDeps {
 
 const wire = (s: SendView) => ({
   id: s.id,
+  toPartyId: s.toPartyId,
   state: s.state,
   amount: toWire(s.amount),
   createdAt: s.createdAt.toISOString(),
