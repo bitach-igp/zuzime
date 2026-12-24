@@ -5,11 +5,16 @@
 // that way is told, and fails the test unless ELSEWHERE names it: an opener that is renamed, passed on as a value or reached through a type this tree does
 // not hold, an insert that is not written in its query, a kind that is computed.
 // What it cannot see: a table name put together from parts, and a parameter, or a field of a constant, that is written to before it is used.
+// T-1767: only the files of MAY_INSERT write `insert into ops.case` in their SQL, a kind of a queue that no source opens is named in UNOPENED,
+// and the openers take a `CaseKind`.
 import { readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import ts from 'typescript';
+import type { SqlClient } from '../db.ts';
 import { ROOT, sourceFiles } from '../notify/copy-scan.ts';
+import { openCase } from '../ops/cases.ts';
+import { reopenableCase, upsertPaymentCase } from '../wallet/load-cases.ts';
 import { ALERT_KINDS } from './alerts.ts';
 import { OPS_CASE_KINDS } from './cases.ts';
 
@@ -17,6 +22,8 @@ type Fn = ts.FunctionDeclaration | ts.MethodDeclaration | ts.ArrowFunction | ts.
 interface Scan {
   opened: { file: string; kind: string }[];
   unread: { file: string; text: string }[];
+  /** The files with an `insert into ops.case` in a string. */
+  inserts: Set<string>;
 }
 
 const INSERT = /insert\s+into\s+"?ops"?\."?case"?(?!\w)/gi;
@@ -64,7 +71,7 @@ function scan(sources: ReadonlyMap<string, string>): Scan {
     return s && s.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(s) : s;
   };
 
-  const out: Scan = { opened: [], unread: [] };
+  const out: Scan = { opened: [], unread: [], inserts: new Set() };
   const fileOf = (n: ts.Node) => n.getSourceFile().fileName.slice(1);
   const unread = (n: ts.Node, field?: string) => void out.unread.push({ file: fileOf(n), text: n.getText().replace(/\s+/g, ' ').slice(0, 80) + (field === undefined ? '' : `.${field}`) });
   const followed = new Set<string>();
@@ -136,6 +143,7 @@ function scan(sources: ReadonlyMap<string, string>): Scan {
       if (!ts.isStringLiteralLike(n) && !ts.isTemplateExpression(n)) continue;
       const sql = n.getText().slice(1, -1);
       for (const m of sql.matchAll(INSERT)) {
+        out.inserts.add(fileOf(n));
         const [, columns, values] = ROW.exec(sql.slice(m.index + m[0].length)) ?? [];
         const value = values?.split(',')[columns!.split(',').findIndex((c) => c.trim() === 'kind')]?.trim() ?? '';
         const literal = /^'(\w+)'$/.exec(value)?.[1];
@@ -160,11 +168,43 @@ const ELSEWHERE: Readonly<Record<string, readonly string[]>> = {
   'apps/api/src/help/cases.ts this.d.port.openCase': [],
 };
 
-/** What does not hold, by file and kind; nothing when every kind is in one queue. */
-function problems({ opened, unread }: Scan, later: readonly string[] = [], elsewhere: Readonly<Record<string, readonly string[]>> = {}): string[] {
-  const listed = new Set<string>([...OPS_CASE_KINDS, ...ALERT_KINDS]);
+/** The files whose SQL may insert into ops.case, and why each. Every other file opens a case through them. */
+const MAY_INSERT: Readonly<Record<string, string>> = {
+  'apps/api/src/ops/cases.ts': '`openCase`, the plain opener',
+  'apps/api/src/wallet/load-cases.ts': '`reopenableCase` and the payment-case upsert, which reopen a decided case',
+  'apps/api/src/wallet/sub-accounts.ts': 'the quota case counts each refusal in its payload, in the statement itself',
+  'apps/api/src/fx/rates.ts': 'a refused rate offer replaces the payload of its case and reopens a decided one, in the statement itself',
+};
+/** The kinds a queue lists that no source file opens, and why each keeps its place. */
+const UNOPENED: Readonly<Record<string, string>> = {
+  payout_stranded: 'rows from before T-1907 have it and staff still decide them',
+  sanctions_hit: 'a screening alert: the alerts queue, its contract and the risk tier rule (T-1911) read it',
+  kyc_manual_review: 'an identity review alert: the alerts queue, its contract and the risk tier rule (T-1911) read it',
+};
+
+/** The unread expressions that `elsewhere` names, and every kind opened: by a source it reads or by one of those. */
+function kindsOf({ opened, unread }: Scan, elsewhere: Readonly<Record<string, readonly string[]>>) {
   const named = unread.filter((u) => elsewhere[`${u.file} ${u.text}`]);
-  const kinds = [...opened, ...named.flatMap((u) => elsewhere[`${u.file} ${u.text}`]!.map((kind) => ({ file: u.file, kind })))];
+  return { named, kinds: [...opened, ...named.flatMap((u) => elsewhere[`${u.file} ${u.text}`]!.map((kind) => ({ file: u.file, kind })))] };
+}
+
+/** The files that insert into ops.case and are not in MAY_INSERT. */
+const misplaced = ({ inserts }: Scan): string[] => [...inserts].filter((file) => !MAY_INSERT[file]).map((file) => `${file}: inserts into ops.case and is not in MAY_INSERT`);
+
+/** The kinds of the queues that no source opens and `named` gives no reason for, and the names in `named` that no longer apply. */
+function unopened(s: Scan, named: Readonly<Record<string, string>>, elsewhere: Readonly<Record<string, readonly string[]>> = {}, listed: readonly string[] = [...OPS_CASE_KINDS, ...ALERT_KINDS]): string[] {
+  const opened = new Set(kindsOf(s, elsewhere).kinds.map((o) => o.kind));
+  return [
+    ...listed.filter((k) => !opened.has(k) && !named[k]).map((k) => `${k} is opened by no source and is not in UNOPENED`),
+    ...Object.keys(named).filter((k) => opened.has(k) || !listed.includes(k)).map((k) => `${k} is opened by a source or is in no queue: take it off UNOPENED`),
+  ];
+}
+
+/** What does not hold, by file and kind; nothing when every kind is in one queue. */
+function problems(s: Scan, later: readonly string[] = [], elsewhere: Readonly<Record<string, readonly string[]>> = {}): string[] {
+  const listed = new Set<string>([...OPS_CASE_KINDS, ...ALERT_KINDS]);
+  const { unread } = s;
+  const { named, kinds } = kindsOf(s, elsewhere);
   return [...new Set([
     ...kinds.filter((o) => !listed.has(o.kind) && !later.includes(o.kind)).map((o) => `${o.file}: ${o.kind} is in no queue`),
     ...unread.filter((u) => !named.includes(u)).map((u) => `${u.file}: cannot read ${u.text}`),
@@ -180,9 +220,9 @@ describe('TST-ADM-005 every case kind the source opens is in one queue (T-2003)'
   it('the source tree: each kind is in the ops queue or in the alerts', () => {
     const tree = scan(new Map(sourceFiles(['apps/api/src', 'apps/worker/src']).map((f) => [f, text(f)])));
     expect(problems(tree, LATER, ELSEWHERE)).toEqual([]);
-    // Only older rows have payout_stranded (T-1907): no source opens it, and it keeps its place in the queue.
-    expect(tree.opened.map((o) => o.kind)).not.toContain('payout_stranded');
-    expect(OPS_CASE_KINDS).toContain('payout_stranded');
+    expect(unopened(tree, UNOPENED, ELSEWHERE)).toEqual([]);
+    expect(misplaced(tree)).toEqual([]);
+    expect(Object.keys(MAY_INSERT).filter((f) => !tree.inserts.has(f))).toEqual([]);
     const loads = OPS_CASE_KINDS.filter((k) => k.startsWith('load_'));
     expect(loads).toHaveLength(10);
     expect(tree.opened.map((o) => o.kind)).toEqual(expect.arrayContaining(['us_fee_collection', 'us_funding_failed', 'recon_break', ...loads]));
@@ -192,8 +232,9 @@ describe('TST-ADM-005 every case kind the source opens is in one queue (T-2003)'
   const REOPENER = 'apps/api/src/wallet/load-cases.ts';
   const FIXTURE = 'apps/api/src/billing/fixture.ts';
   const OPEN = "import { openCase } from '../ops/cases.ts';\n";
-  /** What the scan says of some sources beside the two real openers. The kinds of load-cases.ts are all in the queue. */
-  const said = (files: Record<string, string>, later?: readonly string[], elsewhere?: Record<string, readonly string[]>) => problems(scan(new Map([...[OPENER, REOPENER].map((f) => [f, text(f)] as const), ...Object.entries(files)])), later, elsewhere);
+  /** The scan of some sources beside the two real openers. The kinds of load-cases.ts are all in the queue. */
+  const beside = (files: Record<string, string>) => scan(new Map([...[OPENER, REOPENER].map((f) => [f, text(f)] as const), ...Object.entries(files)]));
+  const said = (files: Record<string, string>, later?: readonly string[], elsewhere?: Record<string, readonly string[]>) => problems(beside(files), later, elsewhere);
   const call = (kind: string) => `await openCase(db, { ${kind}, dedupeKey: 'k', severity: 'high', payload: {}, now });`;
 
   it('a kind that is listed says nothing, as a literal, a constant, an alert or through a wrapper', () => {
@@ -236,6 +277,43 @@ describe('TST-ADM-005 every case kind the source opens is in one queue (T-2003)'
     expect(said(files, ['made_up', 'gone', 'suspense'], { 'a.ts x.kind': ['suspense'] })).toEqual([
       'suspense is in a queue: take it off the later list', 'gone is opened by no source: take it off the later list', 'a.ts x.kind is not in the source: take it off ELSEWHERE',
     ]);
+  });
+
+  it('is told, by file, of an insert in a file that is not listed', () => {
+    const found = beside({
+      [FIXTURE]: "export const f = (db) => db.query(`insert into ops.case (id, kind) values ($1, 'suspense')`, [1]);",
+      'apps/worker/src/fixture.ts': `export const f = (db, k) => db.query('INSERT INTO "ops"."case" (id, kind) values ($1, $2)', [1, k]);`,
+      'apps/api/src/reads.ts': "// insert into ops.case\nexport const f = (db) => db.query('select 1 from ops.case');",
+    });
+    expect(misplaced(found)).toEqual([`${FIXTURE}: inserts into ops.case and is not in MAY_INSERT`, 'apps/worker/src/fixture.ts: inserts into ops.case and is not in MAY_INSERT']);
+  });
+
+  it('is told of a kind of a queue that nothing opens and nobody named, and of a name that no longer applies', () => {
+    const found = beside({ [FIXTURE]: `${OPEN}export async function f(db, now, x) { ${call("kind: 'suspense'")} ${call('kind: pick(x)')} }` });
+    const queues = ['suspense', 'velocity', 'sanctions_hit'];
+    const elsewhere = { [`${FIXTURE} pick(x)`]: ['velocity'] };
+    expect(unopened(found, {}, elsewhere, queues)).toEqual(['sanctions_hit is opened by no source and is not in UNOPENED']);
+    expect(unopened(found, { sanctions_hit: 'why' }, elsewhere, queues)).toEqual([]);
+    expect(unopened(found, { sanctions_hit: '' }, elsewhere, queues)).toEqual(['sanctions_hit is opened by no source and is not in UNOPENED']);
+    expect(unopened(found, { sanctions_hit: 'why', suspense: 'why', gone: 'why' }, elsewhere, queues)).toEqual([
+      'suspense is opened by a source or is in no queue: take it off UNOPENED', 'gone is opened by a source or is in no queue: take it off UNOPENED',
+    ]);
+  });
+
+  it('the typed openers take a kind of either queue and no other', () => {
+    const c = { dedupeKey: 'k', severity: 'high', payload: {}, now: new Date(0) } as const;
+    // Never called: `pnpm typecheck` holds it, and fails on a directive that has no error under it.
+    const typed = (db: SqlClient) => [
+      openCase(db, { ...c, kind: 'suspense' }),
+      openCase(db, { ...c, kind: 'recon_break' }),
+      // @ts-expect-error -- a kind outside the union
+      openCase(db, { ...c, kind: 'made_up' }),
+      // @ts-expect-error -- a kind outside the union
+      reopenableCase(db, { ...c, kind: 'made_up' }),
+      // @ts-expect-error -- a kind outside the union
+      upsertPaymentCase(db, { ...c, kind: 'made_up', paymentIds: [] }),
+    ];
+    expect(typed).toBeTypeOf('function');
   });
 
   it('a kind named for an expression the scan cannot read is held to the queues too', () => {

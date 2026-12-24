@@ -230,6 +230,7 @@ const en = {
   'emergency.notReady': 'You can also dial {phone} directly.',
 
   'grants.title': 'Assistants',
+  'grants.entry.hint': 'See what they can do, and revoke access',
   'home.quick.title': 'Quick actions',
   'home.quick.add': 'Add money',
   'home.quick.send': 'Send money',
@@ -1773,6 +1774,7 @@ const he: Record<CopyKey, string> = {
   'emergency.notReady': 'אפשר גם לחייג ישירות {phone}.',
 
   'grants.title': 'עוזרים',
+  'grants.entry.hint': 'לראות מה הם יכולים לעשות, ולבטל גישה',
   'home.quick.title': 'פעולות מהירות',
   'home.quick.add': 'הוספת כסף',
   'home.quick.send': 'שליחת כסף',
