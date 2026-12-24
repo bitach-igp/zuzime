@@ -9,6 +9,7 @@
 // Coming back to the app checks it, and a payment page past its expiry is said to be expired (T-1770); only the server's answer ends a payment.
 // A member the server cannot place is asked which institution the payment is for (T-1781): none is chosen for them, nothing is sent until
 // they pick, a pick is a new request under a new key, and the kept request carries it, so a repeat names the same one.
+// With `wallet.enabled` off there is nothing to add (T-1278): only a payment not yet finished is still shown.
 import { format, fromWire, money, parseMajor, toWire, type Currency, type Money } from '@zuz/domain';
 import { errorIs, problemOf, type FundApi, type FundMember, type FxApi, type Load, type PerDiemApi } from '../../src/api.ts';
 import type { Opener } from '../../src/linking.ts';
@@ -87,6 +88,8 @@ export interface AddMoneyState {
   /** The payment page opened for the attempt in flight; the form is replaced by Check payment while set. */
   pending?: { url: string; expiresAt?: string; expired?: boolean } | undefined;
   achEnabled: boolean;
+  /** `wallet.enabled` is off. */
+  off?: boolean;
   quote?: HeldQuote | undefined;
   secondsLeft: number;
   /** The Idempotency-Key of the attempt in flight or being retried; a changed input starts a new attempt. */
@@ -502,7 +505,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       try {
         const [members, caps] = await Promise.all([deps.fund.members(), deps.capabilities()]);
         const s = store.get();
-        const next = { members: [...members], memberPartyId: s.memberPartyId ?? members[0]?.partyId, achEnabled: caps.features['funding.ach'] === true };
+        const next = { members: [...members], memberPartyId: s.memberPartyId ?? members[0]?.partyId, achEnabled: caps.features['funding.ach'] === true, off: caps.features['wallet.enabled'] === false };
         const me = party();
         const record = !me || kept ? undefined : pending.read(me);
         if (record) {
