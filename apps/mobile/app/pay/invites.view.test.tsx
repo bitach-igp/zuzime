@@ -19,6 +19,12 @@ const ME = '11111111-1111-7111-8111-111111111111';
 const BOB = '22222222-2222-7222-8222-222222222222';
 const LOCALES: Locale[] = ['en', 'he'];
 const invite = (id: string, status: RecipientInvite['status'], over: Partial<RecipientInvite> = {}): RecipientInvite => ({ id, status, createdAt: '2026-12-01T09:00:00Z', expiresAt: '2026-12-15T09:00:00Z', ...over });
+/** The words the card fixes for a row, the claimed one claiming no payment, and the line on telling invites apart. */
+const WORDS = {
+  en: { invited: 'Invited {date}', claimed: 'Joined. Send opened', how: 'Phone numbers are not shown here. Tell your invites apart by date, time and amount.' },
+  he: { invited: 'הוזמנו ב־{date}', claimed: 'הצטרפו. השליחה נפתחה', how: 'מספרי טלפון לא מוצגים כאן. אפשר להבדיל בין ההזמנות לפי התאריך, השעה והסכום.' },
+} as const;
+const when = (iso: string, locale: Locale) => new Date(iso).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 const ALL = [invite('a', 'open'), invite('b', 'claimable', { amountHint: { minor: '12000', currency: 'USD' }, category: 'soldier' }), invite('c', 'claimed'), invite('d', 'expired')];
 
 const payApi = { listAccounts: async () => ({ items: [] }), listRequests: async () => ({ items: [] }) } as unknown as PayApi;
@@ -47,16 +53,28 @@ async function mount(locale: Locale, api: RecipientInvitesApi, capabilities?: ()
 }
 
 describe.each(LOCALES)('the invites screen (%s)', (locale) => {
-  it('lists each invite with its state, its date, and the amount and category where given', async () => {
+  it('lists each invite with its state, its date and time, and the amount and category where given', async () => {
     await mount(locale, invitesApi(ALL));
     for (const i of ALL) expect(screen.getByTestId(`invite-${i.id}`).textContent).toContain(t(`pay.invites.state.${i.status}`, locale));
     const ready = screen.getByTestId('invite-b').textContent ?? '';
     expect(ready).toContain('120.00');
     expect(ready).toContain(t('profile.category.soldier', locale));
-    expect(ready).toContain(new Date('2026-12-01T09:00:00Z').toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', year: 'numeric' }));
-    expect(screen.getByTestId('invites-how').textContent).toBe(t('pay.invites.how', locale));
+    expect(ready).toContain(WORDS[locale].invited.replace('{date}', when('2026-12-01T09:00:00Z', locale)));
+    expect(screen.getByTestId('invite-c').textContent).toContain(WORDS[locale].claimed);
+    expect(screen.getByTestId('invites-how').textContent).toBe(WORDS[locale].how);
     expect(screen.getByTestId('invite-send-b').textContent).toContain(t('pay.invites.send', locale));
     for (const id of ['a', 'c', 'd']) expect(screen.queryByTestId(`invite-send-${id}`)).toBeNull();
+  });
+
+  it('tells two invites of the same day, with no amount, apart by their time', async () => {
+    const times = ['2026-12-01T09:05:00Z', '2026-12-01T14:40:00Z'] as const;
+    await mount(locale, invitesApi([invite('early', 'claimable', { createdAt: times[0] }), invite('late', 'claimable', { createdAt: times[1] })]));
+    const lines = times.map((at) => WORDS[locale].invited.replace('{date}', when(at, locale)));
+    expect(lines[0]).not.toBe(lines[1]);
+    for (const [i, id] of ['early', 'late'].entries()) {
+      expect(screen.getByTestId(`invite-${id}`).textContent).toContain(lines[i]);
+      expect(screen.getByTestId(`invite-send-${id}`).getAttribute('aria-label')).toContain(lines[i]);
+    }
   });
 
   it('says so when there are none', async () => {

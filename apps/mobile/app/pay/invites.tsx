@@ -1,5 +1,5 @@
-// The invites the member sent (T-1757), newest first. The API answers no phone number, so date and amount tell two apart. "Send now"
-// opens the ordinary send; nothing is sent from this screen.
+// The invites the member sent (T-1757), newest first. The API answers no phone number, so date, time and amount tell two apart. "Send
+// now" opens the ordinary send; nothing is sent from this screen.
 import { useContext, useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../src/components/index.ts';
@@ -31,7 +31,7 @@ export function InvitesView({ model, pay }: { model: InvitesModel; pay: PayModel
       pay.leave();
     };
   }, [model, pay]);
-  const date = (iso: string) => new Date(iso).toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'short', year: 'numeric' });
+  const when = (iso: string) => new Date(iso).toLocaleString(intlLocale(locale), { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   return (
     <Screen writing={s.busy} title={t('pay.invites.title', locale)} testID="screen-pay-invites">
       <PerDiemNotice model={pay} />
@@ -45,17 +45,17 @@ export function InvitesView({ model, pay }: { model: InvitesModel; pay: PayModel
         </Txt>
       ) : null}
       {s.items.map((i) => {
-        const sent = t('pay.invites.sentOn', locale, { date: date(i.createdAt) });
+        const invited = t('pay.invites.invitedOn', locale, { date: when(i.createdAt) });
         const amount = i.amountHint ? formatMoney(i.amountHint, locale) : undefined;
         return (
           <Card key={i.id} testID={`invite-${i.id}`}>
             {amount ? <Txt variant="title2">{amount}</Txt> : null}
             <Txt variant="caption" tone="secondary">
-              {sent}
+              {invited}
             </Txt>
             {i.category ? <Txt tone="secondary">{t(`profile.category.${i.category}`, locale)}</Txt> : null}
             <Txt>{t(`pay.invites.state.${i.status}`, locale)}</Txt>
-            {i.status === 'claimable' ? <Button label={t('pay.invites.send', locale)} accessibilityLabel={[t('pay.invites.send', locale), sent, amount].filter(Boolean).join('. ')} onPress={() => void model.sendNow(i.id)} loading={s.busy} testID={`invite-send-${i.id}`} /> : null}
+            {i.status === 'claimable' ? <Button label={t('pay.invites.send', locale)} accessibilityLabel={[t('pay.invites.send', locale), invited, amount].filter(Boolean).join('. ')} onPress={() => void model.sendNow(i.id)} loading={s.busy} testID={`invite-send-${i.id}`} /> : null}
           </Card>
         );
       })}
