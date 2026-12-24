@@ -1137,7 +1137,7 @@ describe('what the plans and the checkout say of the credit (T-1972, T-1835, REQ
 
   it.each([
     ['en', '$15.00', '$9.00'],
-    ['he', '15.00 $', '9.00 $'],
+    ['he', '15.00\u00a0$', '9.00\u00a0$'],
   ] as const)('both prices render, the list price announced as the full price (%s)', async (locale, full, after) => {
     const open = await plans(partly, locale);
     expect(row().textContent).toContain(t('esim.row.fullPrice', locale, { price: full }));
@@ -1163,7 +1163,7 @@ describe('what the plans and the checkout say of the credit (T-1972, T-1835, REQ
   });
 
   it.each(['en', 'he'] as const)('a plan covered in whole is free, beside its full price (%s)', async (locale) => {
-    const full = locale === 'he' ? '15.00 $' : '$15.00';
+    const full = locale === 'he' ? '15.00\u00a0$' : '$15.00';
     const open = await plans(covered, locale);
     expect(text()).toContain(t('esim.credit.badge', locale));
     // The row ends in one short word: the button's phrase squeezes the plan's name with large text.
@@ -1183,7 +1183,7 @@ describe('what the plans and the checkout say of the credit (T-1972, T-1835, REQ
   });
 
   it.each(['en', 'he'] as const)('a plan no credit touches shows one price, the list price (%s)', async (locale) => {
-    const full = locale === 'he' ? '15.00 $' : '$15.00';
+    const full = locale === 'he' ? '15.00\u00a0$' : '$15.00';
     const open = await plans(plan, locale);
     expect(row().textContent).toContain(full);
     expect(text()).not.toContain(t('esim.row.fullPrice', locale, { price: full }));
@@ -1235,7 +1235,7 @@ describe('the receipt of an eSIM order (T-1835, REQ-ESIM-002)', () => {
 
   it.each([
     ['en', '$15.00', '$0.00'],
-    ['he', '15.00 $', '0.00 $'],
+    ['he', '15.00\u00a0$', '0.00\u00a0$'],
   ] as const)('shows what was charged and the credit applied, and says a charge that differs (%s)', async (locale, charged, credit) => {
     const { fresh, answer } = buying('0', '1500', '0');
     await buy(fresh);
