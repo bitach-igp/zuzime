@@ -3,6 +3,7 @@
 // another member is returned under `untrusted`, never inside `data`, and never interpreted.
 import { DomainError, toWire, type Money } from '@zuz/domain';
 import { SCOPES, type ScopeTier, type ToolResult } from '@zuz/ports';
+import type { EsimUsageRow } from '../../addons/esim-usage.ts';
 import type { TransactionKind } from '../../wallet/transactions.ts';
 import type { AgentPrincipal } from '../auth.ts';
 
@@ -40,7 +41,7 @@ export interface ToolContext {
   /** A purse's rows from `since` on, newest first: up to `limit` that pass `match` (all, without one). `more`: further such rows were left out. */
   transactions(accountId: string, memberPartyId: string, since: Date, limit: number, match?: (t: ToolTransaction) => boolean): Promise<{ rows: ToolTransaction[]; more: boolean }>;
   card(memberPartyId: string): Promise<{ id: string; status: string; controls: Record<string, unknown>; last4: string } | undefined>;
-  esimUsage(memberPartyId: string): Promise<{ iccid: string; usedMb: number; totalMb: number; expiresAt: string }[]>;
+  esimUsage(memberPartyId: string): Promise<EsimUsageRow[]>;
   setCardStatus(memberPartyId: string, status: 'frozen' | 'active', principal: AgentPrincipal): Promise<{ id: string; status: string }>;
   proposeIntent(kind: 'p2p' | 'load' | 'limit_change', payload: Record<string, unknown>, principal: AgentPrincipal): Promise<{ intentId: string; expiresAt: string }>;
 }
@@ -173,11 +174,16 @@ export const TOOLS: readonly ToolDefinition[] = [
     tier: 'T0',
     scope: 'esim:read',
     operationId: 'listCatalogue',
-    description: 'Data left and expiry for each eSIM.',
+    description: 'For each eSIM: data used, left and total, its expiry and when the usage was read. usage is not_read_yet, with no numbers, until it has been read.',
     inputSchema: { type: 'object', properties: { memberPartyId: uuid }, additionalProperties: false },
     async run(p, args, ctx) {
       const m = member(p, args);
-      return { data: { memberPartyId: m, esims: (await ctx.esimUsage(m)).map((e) => ({ iccidLast4: e.iccid.slice(-4), usedMb: e.usedMb, totalMb: e.totalMb, expiresAt: e.expiresAt })) } };
+      const esims = (await ctx.esimUsage(m)).map(({ iccid, usedMb, totalMb, expiresAt, polledAt }) => ({
+        iccidLast4: iccid.slice(-4),
+        ...(expiresAt ? { expiresAt } : {}),
+        ...(usedMb !== undefined && totalMb !== undefined && polledAt ? { usedMb, totalMb, leftMb: Math.max(0, totalMb - usedMb), asOf: polledAt } : { usage: 'not_read_yet' }),
+      }));
+      return { data: { memberPartyId: m, esims } };
     },
   },
   {
