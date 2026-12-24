@@ -610,7 +610,7 @@ export class PayoutService implements PayoutActivities {
     return payee?.iban === (await this.d.payoutAccounts.active(institutionId))?.iban;
   }
 
-  /** The rail was asked for this payout (an attempt is recorded before each call) or has it: from then it is followed whatever the checks and the flag say. */
+  /** The rail was asked for this payout (an attempt is recorded before each call) or has it: from then it is followed whatever the checks and the flag say, except that no call goes to an account that is not the verified one. */
   private async asked(transfer: Transfer, db: Pick<SqlClient, 'query'> = this.d.db): Promise<boolean> {
     const r = await db.query<{ asked: boolean }>(
       `select exists (select 1 from ops.workflow_marker where kind = $1 and subject_id = $2) or exists (select 1 from ops.external_ref where entity_type = 'transfer' and entity_id = $3) as asked`,
