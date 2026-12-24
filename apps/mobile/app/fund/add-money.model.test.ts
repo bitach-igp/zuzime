@@ -30,7 +30,7 @@ class Problem extends Error {
 
 const quoteFor = (fromMinor: string, totalMinor: string, expiresInS = 30): FxQuote => ({ quoteId: 'q1', from: { minor: fromMinor, currency: 'USD' }, total: { minor: totalMinor, currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + expiresInS * 1000).toISOString() });
 
-function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void; lists?: (readonly MyPerDiem[] | Error | Promise<unknown>)[] } = {}) {
+function setup(opts: { ach?: boolean; wallet?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void; lists?: (readonly MyPerDiem[] | Error | Promise<unknown>)[] } = {}) {
   const loads: { input: Parameters<FundApi['createLoad']>[0]; key: string }[] = [];
   const quotes: unknown[] = [];
   const sheets: string[] = [];
@@ -75,7 +75,7 @@ function setup(opts: { ach?: boolean; members?: FundMember[]; opener?: Opener & 
         return next;
       },
     },
-    capabilities: async () => ({ features: { 'funding.ach': opts.ach ?? false } }),
+    capabilities: async () => ({ features: { 'funding.ach': opts.ach ?? false, ...(opts.wallet === undefined ? {} : { 'wallet.enabled': opts.wallet }) } }),
     ...(opts.sheet === 'none' ? {} : { paymentSheet }),
     opener,
     newKey: () => `key-${++n}`,
@@ -1925,5 +1925,28 @@ describe('P07 no word about the rate over a payment that was sent (T-2032, TST-W
     await t.model.confirm();
     t.pass();
     expect(t.model.store.get()).toMatchObject({ receipt: { state: 'settled' }, ...silent });
+  });
+});
+
+describe('TST-WAL-002 no dead ends on Add money (T-1278)', () => {
+  it('with the wallet off the model says so', async () => {
+    const { model } = setup({ wallet: false, ach: true });
+    await model.load();
+    expect(model.store.get()).toMatchObject({ mode: 'ready', off: true });
+  });
+
+  it.each([true, undefined])('with the wallet flag %s it does not', async (wallet) => {
+    const { model } = setup(wallet === undefined ? {} : { wallet });
+    await model.load();
+    expect(model.store.get()).toMatchObject({ mode: 'ready', off: false });
+  });
+
+  it('with the wallet off a payment not yet finished is still checked and kept', async () => {
+    const pending = createPendingLoadStore();
+    pending.write(SELF, { partyId: SELF, key: 'earlier-key', body: { memberPartyId: SELF, amount: { minor: '10000', currency: 'USD' }, method: 'card', purseCurrency: 'USD' } });
+    const { model, loads } = setup({ wallet: false, pending, partyId: () => SELF, loads: [new Problem('FEATURE_OFF', 404)] });
+    await model.load();
+    expect(loads.map((l) => l.key)).toEqual(['earlier-key']);
+    expect(model.store.get().held).toMatchObject({ amount: { minor: 10000n, currency: 'USD' } });
   });
 });

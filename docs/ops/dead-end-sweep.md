@@ -105,6 +105,23 @@ Date: 2026-12-24. Every file in `apps/mobile/app/card/*.tsx` and `card.model.ts`
 | `/card/activate` opened by a link with no card id shows the field for the card picked by default, which can be a virtual one (`card.view.test.tsx`, T-1771) | `app/card/activate.tsx` | new card needed |
 | The lost screen of a virtual card with no physical card names a replacement order while `card.physical` is on; card home offers that order only beside an open card (`card.view.test.tsx`, T-1772) | `app/card/lost.tsx` | new card needed |
 
+## Wallet and funding screens (T-1278)
+
+Date: 2026-12-24. Every file in `apps/mobile/app/wallet/*.tsx` and `apps/mobile/app/fund/*.tsx`, with `add-money.model.ts` and `auto-reload.model.ts`, was read in full. Nothing was rendered on a device; the new Hebrew is unreviewed. The tests are the `T-1278` blocks of `wallet.view.test.tsx` and the fund tests.
+
+| Route | File | Buttons and links | What each reaches | Verdict |
+|---|---|---|---|---|
+| `/wallet` | `app/wallet/index.tsx` | Purse control, search, kind filters, rows, Show more, Try again | A row opens `/wallet/transaction`. A purse whose activity could not be read says so, with no search or filters, and with Try again unless the wallet is off. The kind filters stay whatever the flags say: they sort past rows. The empty list names no kind of activity. A further page that fails leaves Show more there to press again | fixed in T-1278 |
+| `/wallet/transaction` | `app/wallet/transaction.tsx` | Contact support, Cancel payment, confirm, keep, Try again, Back | Contact support goes to `/help`. A row that could not be read has Try again and Back; with the wallet off the line says activity is not available, with Back | fixed in T-1278 |
+| `/fund/add-money` | `app/fund/add-money.tsx` | Member, currency, purse, method, institution, consent, quote, confirm, Check payment, open the page again, Done, Add more, Top up automatically, Try again | With `wallet.enabled` off it says so, with no control; a payment not yet finished keeps Check payment. A screen that could not be loaded has Try again and no form. With `funding.ach` off there is no bank transfer and no payment page; no instant bank method is offered whatever `funding.rtp` says. Top up goes to `/fund/auto-reload`. The "contact support" lines carry no link: Back leads to Home, where the Help tab is | fixed in T-1278 |
+| `/fund/auto-reload` | `app/fund/auto-reload.tsx` | Purse, amounts, method, saved methods, Save and turn on, Turn off, Try again | With `wallet.enabled` off it says so, with no form. A rule that could not be read has Try again and no form. With no saved method listed there is no Save: a rule that is on keeps Turn off, and otherwise the line says there is none | fixed in T-1278 |
+
+| What | Where | Verdict |
+|---|---|---|
+| A screen or list that saves a payment method: the app lists saved methods only in a development build, so elsewhere auto-reload cannot be turned on | `app/_layout.tsx` (`paymentMethods`) | new card needed, before `wallet.enabled` turns on |
+| Home and the family view offer Add money while the wallet is `ok` also when no method can be offered (no payment sheet is bound, and `funding.ach` is off); the screen then says adding money is not available here | `app/(tabs)/home.model.ts`, `app/funder/family.tsx` | new card needed, before `wallet.enabled` turns on |
+| Auto-reload offers Apple Pay and Google Pay on every platform, apart from the saved method chosen | `app/fund/auto-reload.tsx` | new card needed, before `wallet.enabled` turns on |
+
 ## Found, not fixed here
 
 | What | Where | Verdict |

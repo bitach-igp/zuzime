@@ -184,7 +184,7 @@ export interface DepositInput {
 }
 
 /** The ops queue (A12, T-0930/T-0931): every ops case that is not a compliance alert. */
-export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched' | 'load_credit_refused' | 'load_unknown' | 'load_returned_after_release' | 'load_paid_twice' | 'load_paid_after_expiry' | 'load_paid_after_failure' | 'load_member_closed' | 'load_member_closed_refund_failed' | 'load_member_closed_returned' | 'load_account_conflict' | 'us_fee_collection' | 'us_funding_failed' | 'payout_stranded' | 'fx_rate_deviation' | 'platform_fee_charge_unconfirmed' | 'subaccount_quota_full' | 'membership_orphan_subscription' | 'apple_revoke_failed';
+export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched' | 'load_credit_refused' | 'load_unknown' | 'load_returned_after_release' | 'load_paid_twice' | 'load_paid_after_expiry' | 'load_paid_after_failure' | 'load_member_closed' | 'load_member_closed_refund_failed' | 'load_member_closed_returned' | 'load_account_conflict' | 'us_fee_collection' | 'us_funding_failed' | 'payout_stranded' | 'fx_rate_deviation' | 'platform_fee_charge_unconfirmed' | 'subaccount_quota_full' | 'membership_orphan_subscription' | 'apple_revoke_failed' | 'addon_fulfilment_unknown' | 'addon_refund_closed';
 export type OpsCaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
 export interface OpsCase {
   id: string;
@@ -872,6 +872,8 @@ export interface LedgerCorrectionRow {
   requestedBy: string;
   expiresAt: string;
   reversal?: { journalId: string; effectiveAt: string } | undefined;
+  /** T-1970: a conversion's settlement was reversed and its reserve is still out: the reserve journal, to correct next. */
+  reserveToCorrect?: string | undefined;
 }
 export interface LedgerCorrectionInput {
   journalId: string;
@@ -901,6 +903,37 @@ export interface AdminData {
   /** The last approval needed also posts. On an approved correction that is not posted it posts, and counts nobody's approval. */
   approveLedgerCorrection(id: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
   rejectLedgerCorrection(id: string, reason: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
+}
+
+// Ending a conversion whose reserve a correction returned (T-1970). One finance person asks, two others approve; the last approval ends it.
+export interface FxConversionEndRow {
+  id: string;
+  transferId: string;
+  /** Staff text, as is the statement reference: shown as text. */
+  reason: string;
+  vendorFilled: boolean;
+  statementReference: string;
+  status: LedgerCorrectionStatus;
+  approvals: number;
+  required: number;
+  requestedBy: string;
+  expiresAt: string;
+  ended?: { state: 'settled' | 'failed'; at: string } | undefined;
+}
+export interface FxConversionEndInput {
+  transferId: string;
+  reason: string;
+  vendorFilled: boolean;
+  statementReference: string;
+  /** The form's attempt key. */
+  key: string;
+}
+/** Zuz finance only. A second decision by one person is SAME_APPROVER; no clear answer to a write is UNAVAILABLE. */
+export interface AdminData {
+  listFxConversionEnds(transferId: string, by: AdminActor): Promise<FxConversionEndRow[]>;
+  proposeFxConversionEnd(input: FxConversionEndInput, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
+  approveFxConversionEnd(id: string, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
+  rejectFxConversionEnd(id: string, reason: string, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
 }
 
 // Outbound webhook deliveries (A16, T-1829, REQ-NOT-002): every institution's messages with the attempts per endpoint, and a replay

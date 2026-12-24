@@ -676,24 +676,26 @@ A member buys an add-on from the club catalogue with their purse.
 |---|---|---|---|
 | SEQ-10 | REQ-MKT-001, REQ-ESIM-002, REQ-INSR-001 | the flag of the item's provider: `esim.airalo`, `esim.holafly`, `insurance.coverGenius` or `concierge.partner` | [REC-16 add-on purchase](https://github.com/bitach-igp/zuzime/releases/download/bank-review-recordings-2026-10-30/REC-16-addon-purchase.webm) |
 
-- The order is keyed by the member's Idempotency-Key (`apps/api/src/addons/orders.ts:135-191`;
+- The order is keyed by the member's Idempotency-Key (`apps/api/src/addons/orders.ts:144-200`;
   `apps/api/src/addons/handlers.ts:22-29`).
 - The catalogue lists, and a new order buys, only an item whose provider's flag is on: one rule for both
-  (`apps/api/src/addons/provider-flag.ts`; `apps/api/src/addons/handlers.ts:14-21`; `apps/api/src/addons/orders.ts:142`).
+  (`apps/api/src/addons/provider-flag.ts`; `apps/api/src/addons/handlers.ts:14-21`; `apps/api/src/addons/orders.ts:151`).
   An order whose flag is off is refused before an order row, a credit use or a journal exists. An order already paid
   is answered, finished and refunded whatever the flag; one not yet charged waits in `created` while the flag is off
-  (`apps/api/src/addons/orders.ts:194-195`).
-- An eSIM order is for one eSIM (`apps/api/src/addons/orders.ts:143`).
-- Insurance is refused unless the member acknowledged the disclosures (`apps/api/src/addons/orders.ts:144`).
-- A fulfilment failure after the charge reverses the charge and restores any data credit
-  (`apps/api/src/addons/orders.ts:308-315`).
+  (`apps/api/src/addons/orders.ts:203-204`).
+- An eSIM order is for one eSIM (`apps/api/src/addons/orders.ts:152`).
+- Insurance is refused unless the member acknowledged the disclosures (`apps/api/src/addons/orders.ts:153`).
+- A fulfilment failure with a known outcome, after the charge, reverses the charge and restores any data credit
+  (`apps/api/src/addons/orders.ts:320-341`). A closed account gets nothing posted: the order stays `failed` and a case is
+  opened for finance. An eSIM purchase with no known outcome is not reversed: the order stays `fulfilling` with a case for
+  staff (`apps/worker/src/addons/fulfil.ts`).
 
 | Journal kind | Key | Postings | Currency |
 |---|---|---|---|
 | `addon` | `addon:{orderId}:charge` | Dr member `wallet` (price); Cr `addon_payable` (cost); Cr `fee_income` (price − cost; a debit when a member credit makes the club pay part of the cost) | price currency |
 | `reversal` (on failure) | `addon:{orderId}:refund` | the charge postings negated | price currency |
 
-Source: `apps/api/src/addons/orders.ts:1-14`, `:239-282`, `:312`. Example: a $25.00 eSIM costing $20.00
+Source: `apps/api/src/addons/orders.ts:1-15`, `:248-291`, `:327`. Example: a $25.00 eSIM costing $20.00
 posts `addon_payable` $20.00 (2,000 cents) and `fee_income` $5.00 (500 cents)
 (`apps/api/src/addons/orders.test.ts:84`).
 

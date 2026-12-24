@@ -10,6 +10,8 @@ import type { AdminActor, DepositRail, OpsCase, OpsCaseFilter, OpsCaseKind, OpsC
 export const KINDS: readonly OpsCaseKind[] = ['suspense', 'deposit_not_on_statement', 'payout_account_mismatch',
   // T-2003: the US fee payments and funding requests a person has to check.
   'us_fee_collection', 'us_funding_failed',
+  // T-1832: an eSIM purchase and its refund that a person has to check.
+  'addon_fulfilment_unknown', 'addon_refund_closed',
   // T-1766: a fee charge and a subscription a person has to check, then the payouts older rows have.
   'platform_fee_charge_unconfirmed', 'membership_orphan_subscription', 'payout_stranded',
   // T-1907: payouts a person has to check.
@@ -77,6 +79,8 @@ export const KIND_WORDS: Record<OpsCaseKind, { label: string; hint: string }> = 
   load_member_closed_returned: { label: 'Closed member load returned', hint: 'The provider reported the payment returned or failed on a load refused for a closed member. The refund state in the payload is where our own refund stood at that report: if it was submitted or settled, the payer may get the money twice. Compare the return and the refund at the provider, with finance. Resolving and dismissing only close this review: no journal is reversed and no refund is cancelled. A new report of a return reopens it; a report that only confirms our own refund does not.' },
   load_account_conflict: { label: 'Funding account conflict', hint: "The provider would not set up a payer's funding account because the details conflict with what it holds. The code in the payload says how: DUPLICATE_MOBILE, the mobile number belongs to another contact; PARTY_CONFLICT or IDEMPOTENCY_CONFLICT, the same person was sent before with different details. The person's loads through the payment page are refused while the conflict stands. Correct the account link with the provider. Resolving and dismissing only close this review and correct nothing. This case is not reopened for the same person, even if a later try is refused, so decide it only once the account link is corrected." },
   subaccount_owner_failed: { label: 'Member owner refused', hint: 'The vendor refused a member sub-account owner, so loads to it wait uncredited. Fix or re-invite the owner at the vendor, then resolve this case: that lets the loads be credited. Dismissing keeps them blocked and the case reopens when the next load is blocked.' },
+  addon_fulfilment_unknown: { label: 'Travel eSIM purchase, outcome unknown', hint: "An eSIM purchase has no known answer. Check the vendor's own order list for the description addon:{orderId}:0, with the order id of this case. Do not buy again." },
+  addon_refund_closed: { label: 'Travel eSIM refund, closed account', hint: "The member's account is closed, so the refund was not posted. Finance decides with the member." },
 };
 
 export const STATUS_WORDS: Record<OpsCaseStatus, string> = { open: 'Open', investigating: 'Being worked', resolved: 'Resolved', dismissed: 'Dismissed' };
@@ -89,8 +93,23 @@ const REASON_WORDS: Record<string, string> = {
   rail_currency: 'The currency is not one this rail carries.',
   amount_differs: 'A deposit recorded by hand for this line has a different amount.',
   kyb_blocked: "The institution's KYB does not allow deposits yet.",
+  reserve_returned: 'The amount set aside for this conversion was returned by a ledger correction, and the conversion has not ended. Finance ends it below with what the vendor\'s statement shows.',
+  settlement_reversed: 'The settlement of this conversion was reversed and its amount is still set aside, so nothing moves by itself. With a ledger correction, correct the reserve journal named below; the conversion then comes back as a returned reserve, which finance ends.',
+  filled_after_end: 'This conversion ended as not converted and the vendor filled it. Nothing is booked for the fill: settle the position with the vendor.',
 };
 export const reasonWords = (reason: unknown): string | undefined => (typeof reason === 'string' ? REASON_WORDS[reason] : undefined);
+
+/** The vendor's fill as a conversion's case carries it (T-1970); anything else is not one. */
+export interface KnownFill {
+  total: Money;
+  rate: string;
+}
+export function knownFill(v: unknown): KnownFill | undefined {
+  const f = v as { total?: { minor?: unknown; currency?: unknown }; rate?: unknown } | null | undefined;
+  const { minor, currency } = f?.total ?? {};
+  if (typeof minor !== 'string' || !/^\d+$/.test(minor) || (currency !== 'ILS' && currency !== 'USD') || typeof f?.rate !== 'string') return undefined;
+  return { total: money(BigInt(minor), currency), rate: f.rate };
+}
 
 const isWorker = (actor: AdminActor): boolean => actor.roles.includes('ops') || actor.roles.includes('finance');
 const isOpen = (c: OpsCase): boolean => c.status === 'open' || c.status === 'investigating';
@@ -167,6 +186,14 @@ export function doneWords(done: string | undefined): string | undefined {
       return 'Resolved.';
     case 'dismissed':
       return 'Dismissed.';
+    case 'fx_asked':
+      return 'Asked. Two other finance people approve it; the second approval ends the conversion.';
+    case 'fx_approved':
+      return 'Approved. One more finance person has to approve.';
+    case 'fx_ended':
+      return 'The conversion has ended and this case is resolved.';
+    case 'fx_rejected':
+      return 'The request is turned down. Nothing changed.';
     case 'recorded':
       return 'Recorded as a deposit. A different finance member approves it; when it posts, this case resolves.';
     default:
@@ -179,6 +206,24 @@ export function errorWords(code: string | undefined): string | undefined {
   switch (code) {
     case undefined:
       return undefined;
+    case 'fx_missing':
+      return 'Say what the statement shows, its reference and why. Nothing was sent.';
+    case 'fx_CONFLICT':
+      return 'Nothing changed: the conversion has ended, its reserve is still held, or this request was already decided. Reload before acting again.';
+    case 'fx_fill_known':
+      return 'Nothing changed: the vendor’s answer on record is a fill, so this cannot be ended as “no fill”.';
+    case 'fx_settlement_in_force':
+      return 'Nothing changed: the member holds both amounts, the settlement and what was set aside. Correct the settlement journal first, with a ledger correction, once the sweep has ended the conversion with it. This case stays open.';
+    case 'fx_FORBIDDEN':
+      return 'Only finance ends a conversion, and someone other than the person who asked approves it.';
+    case 'fx_SAME_APPROVER':
+      return 'You already decided this request.';
+    case 'fx_INVALID':
+      return 'The API refused what was typed. Nothing changed.';
+    case 'fx_NOT_FOUND':
+      return 'There is no such conversion or request.';
+    case 'fx_UNAVAILABLE':
+      return 'No clear answer: it may or may not have been recorded. Reload and read the list before acting again.';
     case 'note_missing':
       return 'Say why in the note.';
     case 'note_too_long':
