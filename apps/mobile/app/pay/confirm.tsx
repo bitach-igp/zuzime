@@ -233,7 +233,7 @@ export function RepeatNotice({ model }: { model: PayModel }) {
       ))}
       {ask.unread.map((u) => (
         <Txt key={unreadKey(u)} tone="secondary">
-          {u.list === 'per_diem' ? t('pay.repeat.unread.per_diem', locale, { institution: `\u2068${u.institutionName}\u2069` }) : u.list === 'purse' ? t(`pay.repeat.unread.purse.${u.currency}`, locale) : t(`pay.repeat.unread.${u.list}`, locale)}
+          {u.list === 'per_diem' ? t('pay.repeat.unread.per_diem', locale, { institution: `\u2068${u.institutionName}\u2069` }) : t(`pay.repeat.unread.${u.list}`, locale)}
         </Txt>
       ))}
       <Button label={t('pay.perDiem.confirm', locale)} variant="secondary" onPress={() => void model.confirmRepeat()} loading={s.busy} testID="repeat-confirm" />

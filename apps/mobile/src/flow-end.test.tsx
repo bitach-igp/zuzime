@@ -71,13 +71,13 @@ function fakeApi(opts: { answer?: Answer; scanOn?: boolean } = {}) {
         if (answer === 'waits') await new Promise<void>((r) => (release = r));
         return { id: 't-1', state: answer === 'held' ? 'pending_hold' : 'settled', amount: i.amount, ...(answer === 'held' ? { holdReleasesAt: '2026-11-11T09:00:00Z' } : {}) };
       },
+      // T-1960: what is read before a send; nothing earlier on it.
+      listSends: async () => ({ items: [] }),
       cancelTransfer: async () => ({ id: 't-1', state: 'cancelled', amount: { minor: '5000', currency: 'ILS' } }),
       createRequest: async (_: unknown, key: string) => (requests.push(key), {}),
       createSplit: async (_: unknown, key: string) => (splits.push(key), { requests: [{}] }),
     },
     club: { getCapabilities: async () => ({ features: opts.scanOn ? { 'p2p.scanCode': true } : {}, entitlements: {} }) },
-    // T-1960: what is read before a send; nothing earlier on it.
-    wallet: { listTransactions: async () => ({ items: [] }) },
     perDiem: { list: async () => ({ items: [] }) },
     requestLinks: { list: async () => Promise.reject(new Error('off')) },
     recipientInvites: { list: async () => Promise.reject(new Error('off')) },
