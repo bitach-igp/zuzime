@@ -564,15 +564,15 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     for (const key of ['move-0001:out', loose]) await transfers.create({ idempotencyKey: key, kind: 'p2p', fromPartyId: p.w.member, amount: usd(1) }, NOW);
     await transfers.create({ idempotencyKey: allowance, kind: 'allowance', toPartyId: p.w.member, amount: usd(1) }, NOW);
     let n = 0;
-    const mv = async (from: string, to: string, cents: number, memo: string) => {
+    const mv = async (from: string, to: string, cents: bigint, memo: string) => {
       p.w.sim.advance(1000);
-      await p.w.sim.move({ fromRef: from, toRef: to, amount: usd(cents), memo }, `plain-${++n}-${randomUUID()}`);
+      await p.w.sim.move({ fromRef: from, toRef: to, amount: money(cents, 'USD'), memo }, `plain-${++n}-${randomUUID()}`);
     };
-    await mv(p.w.accountRef, p.w.home, 11, 'move-0001:out');
-    await mv(p.w.accountRef, p.w.home, 12, loose);
-    await mv(p.w.home, p.w.accountRef, 13, legMemo(allowance));
-    await mv(p.w.accountRef, p.w.home, 14, 'Books');
-    await mv(p.w.accountRef, p.w.home, 15, `${uuidv7(NOW)}:in`);
+    await mv(p.w.accountRef, p.w.home, 11n, 'move-0001:out');
+    await mv(p.w.accountRef, p.w.home, 12n, loose);
+    await mv(p.w.home, p.w.accountRef, 13n, legMemo(allowance));
+    await mv(p.w.accountRef, p.w.home, 14n, 'Books');
+    await mv(p.w.accountRef, p.w.home, 15n, `${uuidv7(NOW)}:in`);
     p.w.sim.advance(1000);
     const sent = await p.send(16n);
     p.calls.sends = 0;
