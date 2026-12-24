@@ -10,7 +10,7 @@ import { parseAdminConfig } from '../config.ts';
 import type { StaffResolver } from './staff-session.ts';
 
 const headers = (h: Record<string, string>) => ({ get: (n: string) => h[n.toLowerCase()] ?? null });
-const req = (path: string, ip: string | undefined, cookie?: string) => ({ path, headers: headers(ip === undefined ? {} : { 'x-forwarded-for': ip }), staffCookie: cookie });
+const req = (path: string, ip: string | undefined, cookie?: string) => ({ method: 'GET', path, headers: headers(ip === undefined ? {} : { 'x-forwarded-for': ip }), staffCookie: cookie });
 
 const STAFF = { sessionId: '01932e5a-0000-7000-8000-0000000000a1', staffId: '01932e5a-0000-7000-8000-0000000000b1', displayName: 'Dana', roles: ['ops', 'finance'], expiresAt: '2026-12-15T17:00:00.000Z' };
 const SECRET = 'staff-secret-value-0123456789';
@@ -32,21 +32,21 @@ describe('admin proxy (TST-AUTH-009)', () => {
     const addresses = ['203.0.113.9', '10.8.3.4', '::ffff:10.8.3.4', 'fd00:1234::7', '203.0.113.9, 10.8.1.1', 'not-an-ip', ''];
     for (const ip of [...addresses, undefined]) {
       for (const path of ['/', '/customers/abc', '/providers']) {
-        expect(await adminProxy(req(path, ip, SECRET), { staff })).toEqual({ kind: 'next', subject: STAFF.staffId, roles: ['ops', 'finance'], sessionId: STAFF.sessionId });
-        expect((await adminProxy(req(path, ip), { staff })).kind).toBe('redirect');
+        expect(await adminProxy(req(path, ip, SECRET), { staff, baseUrl: BASE })).toEqual({ kind: 'next', subject: STAFF.staffId, roles: ['ops', 'finance'], sessionId: STAFF.sessionId });
+        expect((await adminProxy(req(path, ip), { staff, baseUrl: BASE })).kind).toBe('redirect');
       }
     }
     // The 403 problem is gone from the result type: nothing the gate answers carries a status.
-    const results = await Promise.all(addresses.map((ip) => adminProxy(req('/customers/abc', ip), { staff })));
+    const results = await Promise.all(addresses.map((ip) => adminProxy(req('/customers/abc', ip), { staff, baseUrl: BASE })));
     for (const r of results) expect(r).not.toHaveProperty('problem');
   });
 
   it('without a session the return path is kept; the sign-in flow itself passes from any address', async () => {
     const { staff } = resolver(STAFF);
-    const r = await adminProxy({ path: '/customers/abc', search: '?tab=cases', headers: headers({ 'x-forwarded-for': '203.0.113.9' }) }, { staff });
+    const r = await adminProxy({ method: 'GET', path: '/customers/abc', search: '?tab=cases', headers: headers({ 'x-forwarded-for': '203.0.113.9' }) }, { staff, baseUrl: BASE });
     expect(r).toEqual({ kind: 'redirect', reason: 'no_session', location: '/auth/sign-in?reason=no_session&return_to=%2Fcustomers%2Fabc%3Ftab%3Dcases' });
     for (const ip of ['203.0.113.9', '10.8.3.4', undefined]) {
-      for (const path of ['/auth/sign-in', '/auth/enrol', '/auth/sign-out']) expect((await adminProxy(req(path, ip), { staff })).kind).toBe('next');
+      for (const path of ['/auth/sign-in', '/auth/enrol', '/auth/sign-out']) expect((await adminProxy(req(path, ip), { staff, baseUrl: BASE })).kind).toBe('next');
     }
   });
 
@@ -54,10 +54,10 @@ describe('admin proxy (TST-AUTH-009)', () => {
   it('(c) /auth/start and /auth/callback are gated paths: they redirect to sign-in, and their routes no longer exist', async () => {
     const { staff, calls } = resolver('signed_out');
     for (const path of ['/auth/start', '/auth/callback']) {
-      expect(await adminProxy({ path, headers: headers({}) }, { staff })).toMatchObject({ kind: 'redirect', reason: 'no_session', location: `/auth/sign-in?reason=no_session&return_to=${encodeURIComponent(path)}` });
-      expect(await adminProxy({ path, headers: headers({}) }, {})).toMatchObject({ kind: 'redirect', reason: 'no_session' });
+      expect(await adminProxy({ method: 'GET', path, headers: headers({}) }, { staff, baseUrl: BASE })).toMatchObject({ kind: 'redirect', reason: 'no_session', location: `/auth/sign-in?reason=no_session&return_to=${encodeURIComponent(path)}` });
+      expect(await adminProxy({ method: 'GET', path, headers: headers({}) }, { baseUrl: BASE })).toMatchObject({ kind: 'redirect', reason: 'no_session' });
       // A cookie on these paths is resolved (and refused) like on any other gated path.
-      expect(await adminProxy(req(path, undefined, SECRET), { staff })).toMatchObject({ kind: 'redirect', reason: 'expired', clearStaffCookie: true });
+      expect(await adminProxy(req(path, undefined, SECRET), { staff, baseUrl: BASE })).toMatchObject({ kind: 'redirect', reason: 'expired', clearStaffCookie: true });
       expect(fs.existsSync(new URL(`../..${path.replace('/auth', '/app/auth')}/route.ts`, import.meta.url))).toBe(false);
     }
     // Positive control: the same lookup finds a route file that does exist, so the `false` above means the OIDC routes are gone.
@@ -68,7 +68,7 @@ describe('admin proxy (TST-AUTH-009)', () => {
   it('(c) every reason the sign-in page can explain is one the gate produces, and none is left over', async () => {
     const { staff } = resolver('signed_out');
     const produced = new Set<string>();
-    for (const [env, cookie] of [[{ staff }, undefined], [{ staff }, SECRET], [{}, undefined], [{}, SECRET]] as const) {
+    for (const [env, cookie] of [[{ staff, baseUrl: BASE }, undefined], [{ staff, baseUrl: BASE }, SECRET], [{ baseUrl: BASE }, undefined], [{ baseUrl: BASE }, SECRET]] as const) {
       const r = await adminProxy(req('/customers/abc', '203.0.113.9', cookie), env);
       if (r.kind === 'redirect') produced.add(r.reason);
     }
@@ -146,34 +146,34 @@ describe('client-sent identity headers (TST-AUTH-009 d)', () => {
 
 // TST-AUTH-009 (b to e, h, T-1490): the passkey session through the gate and through the real Next proxy.
 describe('staff session in the gate (TST-AUTH-009 c, d, e)', () => {
-  const withCookie = (path: string, headersIn: Record<string, string> = {}) => ({ path, headers: headers(headersIn), staffCookie: SECRET });
+  const withCookie = (path: string, headersIn: Record<string, string> = {}) => ({ method: 'GET', path, headers: headers(headersIn), staffCookie: SECRET });
 
   it('(b) a cookie the API resolves passes with the staff id, roles and session id, and the browser address is the last hop', async () => {
     const { staff, calls } = resolver(STAFF);
-    const r = await adminProxy(withCookie('/customers/abc', { 'x-forwarded-for': '6.6.6.6, 203.0.113.9' }), { staff });
+    const r = await adminProxy(withCookie('/customers/abc', { 'x-forwarded-for': '6.6.6.6, 203.0.113.9' }), { staff, baseUrl: BASE });
     expect(r).toEqual({ kind: 'next', subject: STAFF.staffId, roles: ['ops', 'finance'], sessionId: STAFF.sessionId });
     expect(calls).toEqual([{ secret: SECRET, ip: '203.0.113.9' }]);
   });
 
   it('(c) a 401 redirects to sign-in and clears the cookie; the next request without it just redirects', async () => {
     const { staff } = resolver('signed_out');
-    const r = await adminProxy(withCookie('/customers/abc'), { staff });
+    const r = await adminProxy(withCookie('/customers/abc'), { staff, baseUrl: BASE });
     expect(r).toEqual({ kind: 'redirect', reason: 'expired', clearStaffCookie: true, location: '/auth/sign-in?reason=expired&return_to=%2Fcustomers%2Fabc' });
-    const none = await adminProxy({ path: '/customers/abc', headers: headers({}) }, { staff });
+    const none = await adminProxy({ method: 'GET', path: '/customers/abc', headers: headers({}) }, { staff, baseUrl: BASE });
     expect(none).toEqual({ kind: 'redirect', reason: 'no_session', location: '/auth/sign-in?reason=no_session&return_to=%2Fcustomers%2Fabc' });
   });
 
   it('(c) a 5xx or a network error from the lookup throws: no redirect, no pass', async () => {
     for (const err of [new Error('Staff session lookup failed: HTTP 500'), new TypeError('fetch failed')]) {
       const { staff } = resolver(err);
-      await expect(adminProxy(withCookie('/customers/abc'), { staff })).rejects.toThrow(err.message);
+      await expect(adminProxy(withCookie('/customers/abc'), { staff, baseUrl: BASE })).rejects.toThrow(err.message);
     }
   });
 
   it('(d) exempt paths never call the API, with or without a cookie', async () => {
     const { staff, calls } = resolver(STAFF);
     for (const path of ['/auth/sign-in', '/auth/enrol', '/auth/sign-out']) {
-      expect((await adminProxy(withCookie(path), { staff })).kind).toBe('next');
+      expect((await adminProxy(withCookie(path), { staff, baseUrl: BASE })).kind).toBe('next');
     }
     expect(calls).toEqual([]);
   });
@@ -182,6 +182,74 @@ describe('staff session in the gate (TST-AUTH-009 c, d, e)', () => {
     const re = new RegExp(`^${PROXY_MATCHER[0]}$`);
     for (const p of ['/_next/static/chunk.js', '/_next/image', '/favicon.ico', '/healthz']) expect(re.test(p)).toBe(false);
     for (const p of ['/', '/customers/abc', '/auth/sign-in']) expect(re.test(p)).toBe(true);
+  });
+});
+
+// TST-AUTH-009 and TST-AUTH-006 (REQ-AUTH-009, REQ-AUTH-006, T-2108): a request that writes is taken only from the console's own pages.
+describe('a form post in the gate (TST-AUTH-009, TST-AUTH-006)', () => {
+  const PATHS = ['/', '/providers/p1/flip', '/compliance/alerts/a1', '/institutions/new/actions', '/auth', '/authx'];
+  const send = (method: string, path: string, h: Record<string, string>, cookie: string | undefined = SECRET) => ({ method, path, headers: headers(h), staffCookie: cookie });
+  const PASSED = { kind: 'next', subject: STAFF.staffId, roles: ['ops', 'finance'], sessionId: STAFF.sessionId };
+
+  it('a POST with Sec-Fetch-Site cross-site, same-site or none is refused whatever Origin says, before the session is looked up', async () => {
+    const { staff, calls } = resolver(STAFF);
+    for (const site of ['cross-site', 'same-site', 'none']) {
+      for (const origin of [BASE, 'https://other.example', 'null', undefined]) {
+        const h = { 'sec-fetch-site': site, ...(origin ? { origin } : {}) };
+        for (const path of PATHS) {
+          expect(await adminProxy(send('POST', path, h), { staff, baseUrl: BASE }), `${site} ${origin} ${path}`).toEqual({ kind: 'refuse' });
+          expect(await adminProxy({ method: 'POST', path, headers: headers(h) }, { staff, baseUrl: BASE })).toEqual({ kind: 'refuse' });
+        }
+      }
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it('Sec-Fetch-Site same-origin passes to the session check, also with Origin null', async () => {
+    const { staff, calls } = resolver(STAFF);
+    for (const h of [{ 'sec-fetch-site': 'same-origin' }, { 'sec-fetch-site': 'same-origin', origin: 'null' }, { 'sec-fetch-site': 'same-origin', origin: BASE }] as Record<string, string>[]) {
+      expect(await adminProxy(send('POST', '/providers/p1/flip', h), { staff, baseUrl: BASE })).toEqual(PASSED);
+    }
+    expect(calls).toHaveLength(3);
+    expect(await adminProxy({ method: 'POST', path: '/providers/p1/flip', headers: headers({ 'sec-fetch-site': 'same-origin' }) }, { staff, baseUrl: BASE })).toMatchObject({ kind: 'redirect', reason: 'no_session' });
+  });
+
+  it("without Sec-Fetch-Site the console's own Origin passes; another one, null or none is refused", async () => {
+    const { staff, calls } = resolver(STAFF);
+    for (const h of [{ origin: 'https://other.example' }, { origin: `${BASE}.other.example` }, { origin: 'null' }, {}] as Record<string, string>[]) {
+      expect(await adminProxy(send('POST', '/providers/p1/flip', h), { staff, baseUrl: BASE }), JSON.stringify(h)).toEqual({ kind: 'refuse' });
+    }
+    expect(calls).toEqual([]);
+    expect(await adminProxy(send('POST', '/providers/p1/flip', { origin: BASE }), { staff, baseUrl: `${BASE}/` })).toEqual(PASSED);
+  });
+
+  it('PUT, PATCH and DELETE are as POST', async () => {
+    const { staff, calls } = resolver(STAFF);
+    for (const method of ['PUT', 'PATCH', 'DELETE']) {
+      expect(await adminProxy(send(method, '/providers/p1/flip', { 'sec-fetch-site': 'cross-site' }), { staff, baseUrl: BASE }), method).toEqual({ kind: 'refuse' });
+      expect(await adminProxy(send(method, '/providers/p1/flip', {}), { staff, baseUrl: BASE }), method).toEqual({ kind: 'refuse' });
+    }
+    expect(calls).toEqual([]);
+    for (const method of ['PUT', 'PATCH', 'DELETE']) expect(await adminProxy(send(method, '/providers/p1/flip', { 'sec-fetch-site': 'same-origin' }), { staff, baseUrl: BASE })).toEqual(PASSED);
+  });
+
+  it('GET, HEAD and OPTIONS from another site pass to the session check', async () => {
+    const { staff, calls } = resolver(STAFF);
+    for (const method of ['GET', 'HEAD', 'OPTIONS']) {
+      expect(await adminProxy(send(method, '/customers/abc', { 'sec-fetch-site': 'cross-site', origin: 'https://other.example' }), { staff, baseUrl: BASE }), method).toEqual(PASSED);
+    }
+    expect(calls).toHaveLength(3);
+  });
+
+  it('the three session-exempt paths are left as they are', async () => {
+    const { staff } = resolver(STAFF);
+    for (const path of ['/auth/sign-in', '/auth/enrol', '/auth/sign-out']) {
+      for (const h of [{ 'sec-fetch-site': 'cross-site' }, {}] as Record<string, string>[]) {
+        expect((await adminProxy(send('POST', path, h), { staff, baseUrl: BASE })).kind, path).toBe('next');
+      }
+    }
+    // Any other path under /auth/ is a write like the rest.
+    expect((await adminProxy(send('POST', '/auth/other', { 'sec-fetch-site': 'cross-site' }), { staff, baseUrl: BASE })).kind).toBe('refuse');
   });
 });
 
@@ -216,8 +284,8 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
     });
     const { NextRequest } = await import('next/server');
     const { default: proxy } = await import('../../proxy.ts');
-    const call = (path: string, init: { headers?: Record<string, string>; cookie?: string; base?: string } = {}) =>
-      proxy(new NextRequest(`${init.base ?? BASE}${path}`, { headers: { ...(init.cookie ? { cookie: init.cookie } : {}), ...init.headers } }));
+    const call = (path: string, init: { method?: string; headers?: Record<string, string>; cookie?: string; base?: string } = {}) =>
+      proxy(new NextRequest(`${init.base ?? BASE}${path}`, { method: init.method ?? 'GET', headers: { ...(init.cookie ? { cookie: init.cookie } : {}), ...init.headers } }));
     return { api, call, jwks };
   }
 
@@ -295,6 +363,34 @@ describe('staff session through the Next proxy (TST-AUTH-009 b, c, h)', () => {
     expect(line).toMatch(/^admin proxy: gate failed:/);
     expect(line).toMatch(/CONSOLE_ASSERTION_INVALID/);
     expect(line).not.toContain(SECRET);
+  });
+
+  it('(T-2108) a refused POST is a bare 403 with no-store and the security headers, and makes no API call', async () => {
+    const { api, call } = await boot();
+    const cookie = `__Host-zuz_admin_staff=${SECRET}`;
+    for (const sent of [{ cookie }, {}]) {
+      const res = await call('/providers/p1/flip', { ...sent, method: 'POST', headers: { 'sec-fetch-site': 'cross-site', origin: BASE } });
+      expect(res.status).toBe(403);
+      expect(await res.text()).toBe('');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('content-security-policy')).toMatch(/frame-ancestors 'none'/);
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('strict-transport-security')).toBeTruthy();
+      expect(res.headers.get('location')).toBeNull();
+      expect(res.headers.get('set-cookie')).toBeNull();
+      expect(res.headers.get('x-middleware-next')).toBeNull();
+    }
+    expect(api.calls).toEqual([]);
+    const own = await call('/providers/p1/flip', { cookie, method: 'POST', headers: { 'sec-fetch-site': 'same-origin' } });
+    expect(own.status).toBe(200);
+    expect(own.headers.get('x-middleware-next')).toBe('1');
+    expect(api.calls).toHaveLength(1);
+    // Without Sec-Fetch-Site the Origin to match is ADMIN_BASE_URL's, whatever address the request arrives on (behind a load balancer).
+    const inner = 'https://console.internal.example';
+    const post = (origin: string) => call('/providers/p1/flip', { cookie, base: inner, method: 'POST', headers: { origin } });
+    expect((await post(BASE)).status).toBe(200);
+    expect((await post(inner)).status).toBe(403);
+    expect(api.calls).toHaveLength(2);
   });
 
   it('(c) the cleared cookie is not Secure only for a local console over http', async () => {
