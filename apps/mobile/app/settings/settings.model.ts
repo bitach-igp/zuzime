@@ -1,7 +1,7 @@
 // The Settings page (T-1945, REQ-UX-001, REQ-UX-003): the rows Home's settings card had until T-1946, in groups, each with its current
 // value. Its reads are one for each row that depends on one, plus the preferences for the receiving currency; they run side by side, and a read
 // that fails, answers FEATURE_OFF or never answers costs its own row or value only. A new model holds nothing of an earlier one.
-import { surfaceOn, type Capabilities, type DisplayNameApi, type PreferencesApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type SignInMethodsApi, type Theme } from '../../src/api.ts';
+import { surfaceOn, type Capabilities, type DisplayNameApi, type GrantsApi, type PreferencesApi, type QualificationApi, type RecipientProfileApi, type ReferralApi, type SignInMethodsApi, type Theme } from '../../src/api.ts';
 import type { IconName, TileTint } from '../../src/components/index.ts';
 import { LEGAL_SETTINGS_HREF } from '../../src/consent.ts';
 import { COPY, t, type CopyKey, type Locale } from '../../src/i18n.ts';
@@ -24,6 +24,8 @@ export interface SettingsState {
   signInMethods: boolean;
   fundingLinks: boolean;
   funder: boolean;
+  /** T-1871: while `mcp.enabled` is on, or while the member has a grant, so that a grant can be revoked with the flag off. */
+  assistantsAvailable: boolean;
 }
 
 export interface SettingsDeps {
@@ -34,6 +36,8 @@ export interface SettingsDeps {
   referral: Pick<ReferralApi, 'mine'>;
   signInMethods: Pick<SignInMethodsApi, 'list'>;
   capabilities: () => Promise<Pick<Capabilities, 'features'>>;
+  /** T-1871: asked only when `mcp.enabled` does not read on; without it the flag alone decides. */
+  grants?: Pick<GrantsApi, 'listAgentGrants'>;
 }
 
 export interface SettingsModel {
@@ -43,7 +47,17 @@ export interface SettingsModel {
   closeHref: string;
 }
 
-const UNREAD: SettingsState = { nameRead: false, profile: false, qualification: false, referral: false, signInMethods: false, fundingLinks: false, funder: false };
+/** How long the Assistants row waits for the capabilities before it takes the flag as unknown, as sign-in waits for its flag. */
+export const FLAG_WAIT_MS = 3000;
+
+/** `read`, which never rejects, or undefined once `FLAG_WAIT_MS` has passed without it. */
+const soon = <T,>(read: Promise<T>): Promise<T | undefined> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), FLAG_WAIT_MS);
+    void read.then(resolve).finally(() => clearTimeout(timer));
+  });
+
+const UNREAD: SettingsState = { nameRead: false, profile: false, qualification: false, referral: false, signInMethods: false, fundingLinks: false, funder: false, assistantsAvailable: false };
 
 export function createSettingsModel(deps: SettingsDeps): SettingsModel {
   const store = createStore<SettingsState>(UNREAD);
@@ -69,9 +83,19 @@ export function createSettingsModel(deps: SettingsDeps): SettingsModel {
         () => surfaceOn(() => deps.signInMethods.list()),
         (on) => ({ signInMethods: on }),
       );
+      // Read once for the funder rows and the Assistants row; a read that fails has no features.
+      const features = deps.capabilities().then(
+        (c) => c.features,
+        () => undefined,
+      );
       read(
-        () => deps.capabilities(),
-        (c) => ({ fundingLinks: c.features[FUNDER_LINK_FLAG] === true, funder: c.features['billing.stripe'] === true }),
+        () => features,
+        (f) => ({ fundingLinks: f?.[FUNDER_LINK_FLAG] === true, funder: f?.['billing.stripe'] === true, ...(f?.['mcp.enabled'] === true ? { assistantsAvailable: true } : {}) }),
+      );
+      // The grants are asked unless the flag reads on in time, so capabilities that never answer do not hide a grant.
+      read(
+        async () => (await soon(features))?.['mcp.enabled'] !== true && ((await deps.grants?.listAgentGrants())?.items.length ?? 0) > 0,
+        (held) => (held ? { assistantsAvailable: true } : {}),
       );
     },
   };
@@ -132,6 +156,7 @@ export function settingsGroups(s: SettingsState, theme: Theme, locale: Locale): 
       s.referral && row('home-referral', 'referral.entry', 'gift', 'pink', REFERRAL_SETTINGS_HREF, { hint: 'referral.entry.hint' }),
       s.funder && row('home-family', 'family.entry', 'users', 'pink', '/funder/family'),
       s.funder && row('home-funder-entry', 'funder.entry', 'heart-handshake', 'pink', '/funder/plans'),
+      s.assistantsAvailable && row('home-assistants', 'grants.title', 'shield-check', 'pink', '/settings/assistants', { hint: 'grants.entry.hint' }),
       row('home-legal', 'legal.entry', 'file-text', 'pink', LEGAL_SETTINGS_HREF, { hint: 'legal.entry.hint' }),
     ]),
   ].filter((g) => g.rows.length > 0);
