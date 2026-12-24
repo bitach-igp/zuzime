@@ -382,14 +382,12 @@ export class FxService {
     try {
       await this.settle(t.id, journal.id, now);
     } catch (e) {
-      // Two retries of one key can both reach here (one fill, one journal): the loser finds the transfer settled already.
+      // Ended as not converted by another request: answered as a replay is.
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'failed') throw await this.failedReplay(cur);
-      if (cur?.state !== 'settled') {
-        // The key's journal was there already and a correction has it out of force: finance's.
-        if (e instanceof SettlementReversed) await this.flagUnclear(t.id, 'settlement_reversed', now);
-        throw e;
-      }
+      // The key's journal was there already and a correction has it out of force: finance's.
+      if (e instanceof SettlementReversed) await this.flagUnclear(t.id, 'settlement_reversed', now);
+      throw e;
     }
     return { conversionId: conversion.conversionId, quoteId: q.quoteId, from: toWire(q.from), total: toWire(q.total), status: 'settled' };
   }
@@ -802,14 +800,23 @@ export class FxService {
     }
   }
 
-  /** Settles with `journalId` only while it is in force, read under the transfer's row lock (T-1970). */
-  private settle(transferId: string, journalId: string, now: Date): Promise<Transfer> {
-    return this.d.transfers.apply(transferId, 'settle', now, {
-      journalId,
-      guard: async (tx, cur) => {
-        if (cur.state === 'submitted' && !(await inForce(tx, journalId))) throw new SettlementReversed(transferId);
-      },
-    });
+  /**
+   * Settles with `journalId` only while it is in force, read under the transfer's row lock (T-1970). One that another request settled first is
+   * answered as it is (T-2054).
+   */
+  private async settle(transferId: string, journalId: string, now: Date): Promise<Transfer> {
+    try {
+      return await this.d.transfers.apply(transferId, 'settle', now, {
+        journalId,
+        guard: async (tx, cur) => {
+          if (cur.state === 'submitted' && !(await inForce(tx, journalId))) throw new SettlementReversed(transferId);
+        },
+      });
+    } catch (e) {
+      const cur = await this.d.transfers.get(transferId);
+      if (cur?.state !== 'settled') throw e;
+      return cur;
+    }
   }
 
   /** A settlement reversed before the transfer settled: a case for finance, and the request is refused. Always throws. */
@@ -827,19 +834,9 @@ export class FxService {
    */
   private async close(t: Transfer, code: string, reason: string, now: Date, refusedAttempt: 0 | 1 | 2): Promise<Transfer | undefined> {
     const key = t.idempotencyKey;
-    // Another request may have settled it with that journal by now: then it is answered as it is.
-    const settled = async (journalId: string): Promise<Transfer> => {
-      try {
-        return await this.settle(t.id, journalId, now);
-      } catch (e) {
-        const cur = await this.d.transfers.get(t.id);
-        if (cur?.state !== 'settled') throw e;
-        return cur;
-      }
-    };
     // A conversion whose settle journal already posted has paid out: it is settled, never failed with its reserve returned.
     const posted = await standingSettlement(this.d.db, key);
-    if (posted) return settled(posted);
+    if (posted) return this.settle(t.id, posted, now);
     let failed: Transfer;
     try {
       failed = await this.d.transfers.apply(t.id, 'fail', now, {
@@ -862,7 +859,7 @@ export class FxService {
         if (e.why !== 'settled') return undefined;
         // Reversed since the guard read it (T-1970): the caller goes on and finds it reversed.
         const again = await standingSettlement(this.d.db, key);
-        return again ? settled(again) : undefined;
+        return again ? this.settle(t.id, again, now) : undefined;
       }
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return cur;
