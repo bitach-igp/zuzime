@@ -3,6 +3,7 @@
 // apart as untrusted text. Approve takes the passkey; decline does not; an expired one offers neither.
 // A card change is named with its values, or offers Decline only; a purchase's shop is unchecked text (T-1868).
 // What became of a proposal follows its status, and it is read again when its deadline passes here.
+// An approved send says where its money is only as far as the server said (T-1895).
 import { useContext, useEffect, useMemo, useState } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { fromWire, uuidv7 } from '@zuz/domain';
@@ -16,7 +17,7 @@ import { useParams, useRouter } from '../../../src/navigation.ts';
 import { ConsentGateContext } from '../../../src/consent.ts';
 import { createRefusals } from '../../../src/refusals.ts';
 import { useTheme } from '../../../src/theme.ts';
-import { actionable, canApprove, createProposalModel, fmt, limitNow, nameable, namedChange, recipientText, sentence, stateLine, timeLeft, type ProposalModel } from './proposal.model.ts';
+import { actionable, canApprove, createProposalModel, fmt, limitNow, nameable, namedChange, sendLine, sentence, stateLine, timeLeft, type ProposalModel } from './proposal.model.ts';
 
 export function useProposalModel(): ProposalModel {
   const api = useApi();
@@ -78,7 +79,9 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
   if (s.approved && p) {
     const amount = p.amount ? fmt(fromWire(p.amount), locale) : '';
     const change = namedChange(p);
-    if (p.kind === 'send') done = t('proposal.approved', locale, { amount, to: recipientText(p) });
+    const line = sendLine(p, s.approved.transfer, locale);
+    if (line) done = t(line.key, locale, line.vars);
+    else if (p.kind === 'send') done = t('proposal.approvedOther', locale);
     else if (p.kind === 'load') done = t('proposal.approvedLoad', locale, { amount });
     else if (p.kind === 'card_purchase' && p.approvalValidMinutes !== undefined) done = t('proposal.approvedPurchase', locale, { m: p.approvalValidMinutes });
     else if (change?.action === 'unfreeze') done = t('proposal.doneUnfrozen', locale);

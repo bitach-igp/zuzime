@@ -42,6 +42,17 @@ export interface CustomerRecord extends CustomerSummary {
   restrictedUntil?: string | undefined;
 }
 
+/** One call an assistant made under a grant (T-1877): the tool's catalogue name or `unknown`, how it ended and when. */
+export interface GrantCall {
+  tool: string;
+  outcome: 'done' | 'refused' | 'limited' | 'failed';
+  at: string;
+}
+export interface GrantCallPage {
+  items: GrantCall[];
+  nextCursor?: string | undefined;
+}
+
 export type AlertKind = 'structuring' | 'sanctions_hit' | 'kyc_manual_review' | 'velocity' | 'recon_break';
 export type AlertStatus = 'open' | 'in_review' | 'cleared' | 'escalated';
 export interface Alert {
@@ -483,6 +494,12 @@ export interface AdminData {
    * answers its first `revokedAt`; one that is not that customer's is NOT_FOUND; no clear answer is AgentGrantOutcomeUnknownError.
    */
   revokeCustomerGrant(partyId: string, grantId: string, reason: string, key: string, by: AdminActor, now: Date): Promise<{ id: string; revokedAt: string }>;
+
+  /**
+   * A page of the calls made under one customer's grant, newest first, 90 days back (T-1879). A grant that is not that
+   * customer's is NOT_FOUND; an answer that is not a page of calls is UNAVAILABLE, never an empty page.
+   */
+  grantActivity(partyId: string, grantId: string, cursor?: string): Promise<GrantCallPage>;
 
   listReferrals(cursor?: string): Promise<{ items: ReferralRow[]; nextCursor?: string | undefined }>;
 

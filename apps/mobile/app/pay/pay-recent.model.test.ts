@@ -38,16 +38,21 @@ interface World {
   purse: Bad;
   rows: unknown[];
   diemRows: unknown[];
+  /** The enrolment has ended: the list names it in `alsoSentFrom` only (T-2048). */
+  ended: boolean;
   send: Error | undefined;
   pay: Error | undefined;
 }
 
 function setup(over: Partial<World> = {}) {
-  const world: World = { diemList: undefined, diemSends: undefined, purse: undefined, rows: [], diemRows: [], send: undefined, pay: undefined, ...over };
+  const world: World = { diemList: undefined, diemSends: undefined, purse: undefined, rows: [], diemRows: [], ended: false, send: undefined, pay: undefined, ...over };
   const calls: string[] = [];
   const answer = <T>(bad: Bad, ok: T): Promise<T> => (bad === undefined ? Promise.resolve(ok) : bad instanceof Error ? Promise.reject(bad) : Promise.resolve('<html>' as T));
   const perDiemApi = {
-    list: async () => answer(world.diemList, { items: [{ enrolmentId: E1, institutionId: 'i', institutionName: 'School 1', hasCard: false }] }),
+    list: async () => {
+      const mine = [{ enrolmentId: E1, institutionId: 'i', institutionName: 'School 1', hasCard: false }];
+      return answer(world.diemList, world.ended ? { items: [], alsoSentFrom: mine } : { items: mine, alsoSentFrom: [] });
+    },
     sends: async () => answer(world.diemSends, { items: world.diemRows }),
     resolveRecipient: async () => ({ partyId: BOB }),
     send: async (_: string, __: unknown, key: string) => {
@@ -112,6 +117,16 @@ const flows = [
 
 describe.each(flows)('$name asks before its call (TST-PAY-005)', ({ open, press, call }) => {
   const made = (calls: string[]) => calls.filter((c) => call.test(c)).length;
+
+  // A per-diem send cannot start from an ended enrolment, so here it is another, current one that pays.
+  it('a send from a per-diem that has since ended is shown and confirmed first', async () => {
+    const w = await open({ diemRows: [diemPaid('gone')] });
+    w.world.ended = true;
+    await press(w.m);
+    expect([made(w.calls), shown(w.m.store.get())]).toEqual([0, ['gone']]);
+    await w.m.confirmRepeat();
+    expect(made(w.calls)).toBe(1);
+  });
 
   it('with nothing alike on the lists, it goes at once', async () => {
     const w = await open({ rows: [paid('p', { amount: usd('900') })], diemRows: [diemPaid('d', { toPartyId: ME })] });

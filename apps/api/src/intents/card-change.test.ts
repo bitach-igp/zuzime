@@ -14,7 +14,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { makeRequest } from '../test-http.ts';
 import { runLoad } from '../wallet/loads.ts';
-import { INTENT_TTL_MS, IntentService, intentKey } from './service.ts';
+import { CARD_CHANGE_WINDOW_MS, INTENT_TTL_MS, IntentService, intentKey, type IntentMoney } from './service.ts';
 import type { Database } from '../db.ts';
 import { expectMemberIntent } from './test-contract.ts';
 
@@ -436,5 +436,115 @@ describe('the member\'s view says what a card proposal would change (TST-AGT-006
     const items = await service.listForMember(m.principal.partyId, undefined, clock.now());
     expect(items.map((x) => expectMemberIntent(x).change?.cardLast4)).toEqual(Array(10).fill(c.last4));
     expect(cardQueries).toHaveLength(1);
+  });
+});
+
+describe('a card change being applied holds its intent (T-2100)', () => {
+  const conflict = { code: 'IDEMPOTENCY_CONFLICT' };
+  const after = (ms: number) => new Date(clock.now().getTime() + ms);
+  const approveWith = async (svc: IntentService, m: Member, id: string) => svc.approve(makeRequest({ method: 'POST', path: '/x', headers: { 'X-Step-Up': await freshStepUp(m) }, principal: m.principal, now: clock.now() }), id, `k-${uuidv7()}`);
+
+  /** A service whose card change stops before it is applied, until released; released with an error, it applies nothing. */
+  function held() {
+    let entered!: () => void;
+    let release!: (fail?: Error) => void;
+    let calls = 0;
+    const reached = new Promise<void>((r) => (entered = r));
+    const gate = new Promise<Error | undefined>((r) => (release = r));
+    const s = app.services;
+    const cards: IntentMoney['cards'] = {
+      forParty: (p) => s.cards.forParty(p),
+      updateControls: (...a) => s.cards.updateControls(...a),
+      setStatus: async (...a) => {
+        calls += 1;
+        entered();
+        const fail = await gate;
+        if (fail) throw fail;
+        return s.cards.setStatus(...a);
+      },
+    };
+    return { svc: new IntentService(db, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards }, new StaticFlags()), reached, release, calls: () => calls };
+  }
+  async function frozen() {
+    const m = await register();
+    const c = await card(m);
+    await freeze(m, c.id);
+    return { m, c, id: await proposeUnfreeze(m) };
+  }
+
+  it('a decline, a sweep and a second approval wait their turn: the first approval ends approved with one change', async () => {
+    const { m, c, id } = await frozen();
+    const h = held();
+    const approval = approveWith(h.svc, m, id);
+    await h.reached;
+    await expect(app.services.intents.reject(m.principal, id, clock.now())).rejects.toMatchObject(conflict);
+    await app.services.intents.expire(after(CARD_CHANGE_WINDOW_MS - 1));
+    await expect(approveWith(h.svc, m, id)).rejects.toMatchObject(conflict);
+    expect((await intent(id)).status).toBe('pending');
+    h.release();
+    expect((await approval).intent.status).toBe('approved');
+    expect(h.calls()).toBe(1);
+    expect((await row(c.id)).status).toBe('active');
+  });
+
+  it('an approval that finds the intent approved by another meanwhile does not apply the change again', async () => {
+    const { m, c, id } = await frozen();
+    const s = app.services;
+    let first = true;
+    const spies: ReturnType<typeof processorSpies>[] = [];
+    const racing: Database = {
+      query: async (text, params) => {
+        if (first && /set applying_until = \$2/.test(text)) {
+          first = false;
+          expect((await approve(m, id)).status).toBe(200);
+          await freeze(m, c.id);
+          spies.push(processorSpies());
+        }
+        return db.query(text, params);
+      },
+      transaction: (fn) => db.transaction(fn),
+    };
+    const svc = new IntentService(racing, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, new StaticFlags());
+    expect((await approveWith(svc, m, id)).intent.status).toBe('approved');
+    for (const spy of spies[0]!) expect(spy).not.toHaveBeenCalled();
+    expect((await row(c.id)).status).toBe('frozen');
+  });
+
+  it('a sweep past the deadline leaves an intent whose card change is being applied', async () => {
+    const { m, id } = await frozen();
+    clock.advance(INTENT_TTL_MS - 1000);
+    const h = held();
+    const approval = approveWith(h.svc, m, id);
+    await h.reached;
+    await app.services.intents.expire(after(2000));
+    await expect(app.services.intents.reject(m.principal, id, after(2000))).rejects.toMatchObject(conflict);
+    expect((await intent(id)).status).toBe('pending');
+    h.release();
+    expect((await approval).intent.status).toBe('approved');
+  });
+
+  it('a refused card change frees the intent at once: it can be declined', async () => {
+    const { m, c, id } = await frozen();
+    const h = held();
+    const approval = approveWith(h.svc, m, id);
+    approval.catch(() => undefined);
+    await h.reached;
+    h.release(new Error('refused'));
+    await expect(approval).rejects.toThrow('refused');
+    expect((await app.services.intents.reject(m.principal, id, clock.now())).status).toBe('rejected');
+    expect((await row(c.id)).status).toBe('frozen');
+  });
+
+  it('an approval that never answered holds its intent for the window only', async () => {
+    const { m, id } = await frozen();
+    const h = held();
+    const approval = approveWith(h.svc, m, id);
+    approval.catch(() => undefined);
+    await h.reached;
+    await expect(app.services.intents.reject(m.principal, id, after(CARD_CHANGE_WINDOW_MS - 1))).rejects.toMatchObject(conflict);
+    expect((await app.services.intents.reject(m.principal, id, after(CARD_CHANGE_WINDOW_MS))).status).toBe('rejected');
+    h.release(new Error('gone'));
+    await expect(approval).rejects.toThrow('gone');
+    expect((await intent(id)).status).toBe('rejected');
   });
 });

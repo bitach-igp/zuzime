@@ -119,8 +119,9 @@ describe('TST-UX-001 the redesign holds in every screen and component (T-1956)',
     expect(sources).toContain('src/components/Button.tsx');
   });
 
-  it('takes colours, text sizes and corners from the theme, with no capitals and no character for an icon', () => {
-    const problems = sources.flatMap((file) => broken(file, read(file)).filter((b) => !excepted(file, b)).map((b) => `${file}: ${b.rule}: ${b.at}`));
+  // One test per file: parsing the whole tree in one outgrows the default time limit as screens are added.
+  it.each(sources)('%s takes colours, text sizes and corners from the theme, with no capitals and no character for an icon', (file) => {
+    const problems = broken(file, read(file)).filter((b) => !excepted(file, b)).map((b) => `${file}: ${b.rule}: ${b.at}`);
     expect(problems).toEqual([]);
   });
 

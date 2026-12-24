@@ -11,7 +11,8 @@ export interface BillingRow {
   id: string;
   /** The member's display name, shown as written; absent when the API has none. */
   name?: string | undefined;
-  planCode: string;
+  /** The plan's name as finance wrote it; the code is never shown. */
+  planName?: string | undefined;
   price: Money;
   status: MembershipRow['status'];
   /** The line under the price: renews, ends, ended or past due, with its date when it has one. */
@@ -51,7 +52,7 @@ export function billingRow(m: MembershipRow): BillingRow {
   return {
     id: m.id,
     ...(m.memberName ? { name: m.memberName } : {}),
-    planCode: m.planCode,
+    ...(m.planName ? { planName: m.planName } : {}),
     price: fromWire(m.price),
     status: m.status,
     line: lineOf(m),

@@ -58,6 +58,12 @@ export class PlanService {
     await db.query('insert into billing.plan (code, name) values ($1, $2) on conflict (code) do nothing', [code, name]);
   }
 
+  /** The name of each plan among these codes. */
+  async names(codes: readonly string[]): Promise<Map<string, string>> {
+    const r = await this.db.query<{ code: string; name: string }>('select code, name from billing.plan where code = any($1::text[])', [[...codes]]);
+    return new Map(r.rows.map((x) => [x.code, x.name]));
+  }
+
   /**
    * Appends the next version. Never updates an existing one. Writers of one plan take turns on its first version, held to the end of
    * the transaction (proposals of a new plan on the insert of the plan itself), so each reads the number the one before committed.

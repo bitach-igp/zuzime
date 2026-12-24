@@ -125,5 +125,7 @@ export const requireRole = (req: HttpRequest, ...roles: string[]): Principal => 
 export const requireIdempotencyKey = (req: HttpRequest): string => {
   const k = req.headers['idempotency-key'];
   if (!k || k.length < 8 || k.length > 128) throw new DomainError('VALIDATION_FAILED', 'Idempotency-Key header (8–128 chars) required');
+  // T-2100: the keys under `intent:` are the server's, for the money of an approved intent. No caller names one.
+  if (k.startsWith('intent:')) throw new DomainError('VALIDATION_FAILED', 'Idempotency-Key must not begin with intent:');
   return k;
 };

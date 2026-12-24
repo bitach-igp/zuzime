@@ -328,7 +328,7 @@ describe('TST-UX-001 the switch takes its colours from the tokens (T-1949)', () 
       return [css(track!).backgroundColor, css(knob!).backgroundColor];
     };
     const on = [rgb(th.color.action.primary), rgb(th.color.text.onAction)];
-    const off = [rgb(th.color.border.strong), rgb(th.color.bg.surface)];
+    const off = [rgb(th.color.border.strong), rgb(th.color.switch.thumbOff)];
     expect(['on', 'off', 'on-disabled', 'off-disabled'].map(colours)).toEqual([on, off, on, off]);
   });
 });
