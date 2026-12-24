@@ -319,6 +319,8 @@ export const ROUTES: readonly Route[] = [
   { method: 'POST', path: '/admin/price-rules', operationId: 'proposeAdminPriceRule' },
   { method: 'POST', path: '/admin/price-rules/{id}/approve', operationId: 'approveAdminPriceRule' },
   { method: 'POST', path: '/admin/price-rules/{id}/reject', operationId: 'rejectAdminPriceRule' },
+  { method: 'GET', path: '/admin/addon-orders', operationId: 'listAdminAddonOrders' },
+  { method: 'GET', path: '/admin/addon-orders/{id}', operationId: 'getAdminAddonOrder' },
   { method: 'GET', path: '/admin/plans', operationId: 'listAdminPlans' },
   { method: 'POST', path: '/admin/plans', operationId: 'proposeAdminPlanVersion' },
   { method: 'POST', path: '/admin/plans/{code}/versions/{version}/approve', operationId: 'approveAdminPlanVersion' },
