@@ -246,6 +246,10 @@ function summaryOf(r: Row): string {
         return ['subscription with no membership', codeText(p['reason']), named('subscription', codeText(p['subscriptionId'])), named('member', uuidText(p['memberPartyId']))];
       case APPLE_REVOKE_CASE:
         return ['Apple sign-in link end not confirmed', codeText(p['failure']), named('party', uuidText(p['partyId']))];
+      case ADDON_FULFILMENT_UNKNOWN_CASE:
+        return ['eSIM purchase with no known outcome', named('order', uuidText(p['orderId'])), codeText(p['provider']), named('attempted', isoText(p['attemptedAt']))];
+      case ADDON_REFUND_CLOSED_CASE:
+        return ['eSIM refund held, closed account', named('order', uuidText(p['orderId'])), codeText(p['provider'])];
       default:
         return [str(p['summary']) || str(p['reason']).replace(/_/g, ' ')];
     }

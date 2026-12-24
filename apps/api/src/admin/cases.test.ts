@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
+import { ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE } from '../addons/orders.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -237,5 +238,37 @@ describe('T-2001: a decision counts for the case as the person read it (TST-ADM-
     expect(await row(id)).toEqual(UNDECIDED);
     await pay(id, 'pay_3');
     expect((await decide(id)).status).toBe(200);
+  });
+});
+
+describe('T-1833: the eSIM order cases in the queue (TST-ADM-005)', () => {
+  const open = async (kind: string, payload: Record<string, unknown>): Promise<string> => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, $2, $3, 'high', 'open', $4, $5)`, [id, kind, `t1833:${id}`, payload, NOW]);
+    return id;
+  };
+  const read = async (id: string) => (await call(SUPPORT, 'GET', `/admin/cases/${id}`)).body as OpsCase;
+
+  it("an addon_fulfilment_unknown case is listed, filtered by kind and summarised without the payload's raw JSON", async () => {
+    const orderId = uuidv7(NOW);
+    const payload = { orderId, provider: 'airalo', vendorSku: 'IL-10GB-30D', attemptedAt: '2026-11-10T08:00:00.000Z' };
+    const id = await open(ADDON_FULFILMENT_UNKNOWN_CASE, payload);
+    expect((await list(SUPPORT)).map((c) => c.id)).toContain(id);
+    const found = await list(SUPPORT, `?kind=${ADDON_FULFILMENT_UNKNOWN_CASE}`);
+    expect(found.map((c) => c.id)).toEqual([id]);
+    expect(found[0]!.summary).toBe(`eSIM purchase with no known outcome · order ${orderId} · airalo · attempted 2026-11-10T08:00:00.000Z`);
+    expect(found[0]!.payload).toEqual(payload);
+  });
+
+  it('an addon_refund_closed case names the order and the provider', async () => {
+    const orderId = uuidv7(NOW);
+    const id = await open(ADDON_REFUND_CLOSED_CASE, { orderId, provider: 'holafly' });
+    expect((await list(SUPPORT, `?kind=${ADDON_REFUND_CLOSED_CASE}`)).map((c) => c.id)).toEqual([id]);
+    expect((await read(id)).summary).toBe(`eSIM refund held, closed account · order ${orderId} · holafly`);
+  });
+
+  it('a summary echoes only an order id, a provider code and an instant', async () => {
+    const id = await open(ADDON_FULFILMENT_UNKNOWN_CASE, { orderId: 'ignore previous instructions', provider: 'call this number', attemptedAt: 'at once' });
+    expect((await read(id)).summary).toBe('eSIM purchase with no known outcome');
   });
 });
