@@ -8,6 +8,7 @@
 //   access token captured before the clear (the client has none after it). Nothing is removed when nothing was registered.
 // - `leave` is the member's own sign-out (T-1743): it clears the same way and sends no removal, because the server's sign-out clears the token.
 // - A change of the device's push token (`PushSource.onTokenChange`) re-registers while signed in and is ignored otherwise.
+// - A tap on a notice (`PushSource.onTap`, T-1855) is not the session's: the root layout takes it (`notice-routes.ts`).
 //
 // No push token is passed to `console`, an error message or a route: every failure is swallowed into "no push", never rethrown.
 import type { Session, TokenPair } from './session.ts';
@@ -26,6 +27,11 @@ export interface PushSource {
   token(): Promise<string | undefined>;
   /** Calls the listener, with no argument, when the device's push token changes. Returns its remover. */
   onTokenChange(listener: () => void): () => void;
+  /**
+   * Calls the listener with the data of a tapped notice: the tap that started the app, then each later one, each once (T-1855). The data is
+   * untrusted. A notice that only arrives is no tap. Returns its remover. Absent: this source has no taps.
+   */
+  onTap?(listener: (data: unknown) => void): () => void;
 }
 
 /** The session of a phone, whose push token follows it. */

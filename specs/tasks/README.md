@@ -1236,7 +1236,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1852](T-1852.md) | NOT | The worker releases queued notices every minute (after T-1851; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-23 (#1380). |
 | [T-1853](T-1853.md) | NOT | The payment, payout and invite-ready notices go through the gate (after T-1852; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-23 (#1413). |
 | [T-1854](T-1854.md) | NOT | The eSIM usage and billing notices go through the gate, and a scan keeps every member notice behind it (after T-1853; reviewer-money) | REQ-NOT-001, REQ-ESIM-003 | phase 1 · BUILT 2026-12-23 (#1451). |
-| [T-1855](T-1855.md) | NOT | Tapping a notice opens the screen it is about (after T-1255, T-1256, T-1837; reviewer-money) | REQ-NOT-001 | phase 1 · READY 2026-12-22 (build-ready). |
+| [T-1855](T-1855.md) | NOT | Tapping a notice opens the screen it is about (after T-1255, T-1256, T-1837; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-24 (#1528). |
 | [T-1856](T-1856.md) | MKT | The emergency screen offers only what works: the call, with no case, location or funder option (after T-1267; reviewer) | — | phase 1 · BUILT 2026-12-22 (#1274). |
 | [T-1857](T-1857.md) | MKT | Help cases: a member's case and its messages, kept through the concierge port on the simulator (after T-0730; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1283). |
 | [T-1858](T-1858.md) | MKT | The help case operations: open, list, read and reply (after T-1857; reviewer-money) | REQ-MKT-001 | later · BUILT 2026-12-22 (#1332). |
@@ -1389,6 +1389,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2050](T-2050.md) | WAL | The member-account adapter claims a mobile before the first request, and a bound party or enrolment holds its mobile's claim (after T-2044; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · CODED 2026-12-24 (#1499); the review is owed. |
 | [T-2051](T-2051.md) | WAL | The Crowded account adapters release a mobile that a refused open left claimed (after T-2050; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · CODED 2026-12-24 (#1505); the review is owed. |
 | [T-2052](T-2052.md) | WAL | Staff release a claimed mobile from the console API (after T-2051; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · SLICED 2026-12-24. |
+| [T-2100](T-2100.md) | AGT | One decision per pending approval: approve, decline and expiry take turns (after T-1895; reviewer-money) | REQ-AGT-006, REQ-PAY-003 | phase 1 · BUILT 2026-12-24 (#1526). |
 | [T-2101](T-2101.md) | PAY | A money request reads paid only when its money has reached the payee (after T-1281; reviewer-money) | REQ-PAY-003 | phase 1 · BUILT 2026-12-24 (#1516). |
 | [T-2053](T-2053.md) | UX | The amount reads with two decimals, an off switch shows in dark mode, names keep their period in Hebrew, billing names the plan (after T-1956) | REQ-UX-001 | phase 1 · CODED 2026-12-24 (#1515); the review is owed. |
 | [T-2054](T-2054.md) | FX | A conversion that another request settles at the same moment answers as settled (after T-1970; reviewer-money) | REQ-FX-001 | phase 1 · CODED 2026-12-24 (#1522); the review is owed. |

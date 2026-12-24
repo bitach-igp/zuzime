@@ -1,0 +1,167 @@
+// T-2100 (TST-AGT-006): a decline, an expiry and the transfer of an approval on two real connections as `club_app`. PGlite is
+// one connection and cannot show them taking turns. Runs only when TEST_PG_URL and TEST_PG_URL_APP name a migrated
+// Postgres 16 (CI's `postgres` job).
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { money, uuidv7 } from '@zuz/domain';
+import { StaticFlags } from '../billing/capabilities.ts';
+import type { Database, QueryResult, SqlClient } from '../db.ts';
+import { createPgDatabase, type PgDatabase } from '../pg.ts';
+import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
+import { TransferService } from '../transfers/service.ts';
+import { IntentService, intentKey } from './service.ts';
+
+const url = process.env['TEST_PG_URL'];
+const appUrl = process.env['TEST_PG_URL_APP'];
+const run = url && appUrl ? describe : describe.skip;
+
+const NOW = new Date('2026-11-10T09:00:00Z');
+const PAST = new Date(NOW.getTime() + 3_600_001);
+
+const deferred = () => {
+  let release!: () => void;
+  const p = new Promise<void>((r) => (release = r));
+  return { p, release };
+};
+
+run('one decision per intent on two connections (T-2100)', () => {
+  let admin: PgDatabase;
+  let a: PgDatabase;
+  let b: PgDatabase;
+  const parties: string[] = [];
+
+  beforeAll(() => {
+    admin = createPgDatabase(url!);
+    a = createPgDatabase(appUrl!);
+    b = createPgDatabase(appUrl!);
+  });
+  // Nothing pending stays behind for another file's sweep or notice.
+  afterAll(async () => {
+    await admin.query(`update agent.pending_intent set status = 'rejected' where status = 'pending' and party_id = any($1::uuid[])`, [parties]);
+    await Promise.all([admin.close(), a.close(), b.close()]);
+  });
+
+  async function pending(): Promise<{ id: string; partyId: string }> {
+    const id = uuidv7();
+    const partyId = uuidv7();
+    parties.push(partyId);
+    await admin.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, 'p2p', '{}', 'pending', $4)`, [id, uuidv7(), partyId, new Date(NOW.getTime() + 3_600_000)]);
+    return { id, partyId };
+  }
+  const status = async (id: string) => (await admin.query<{ status: string }>('select status from agent.pending_intent where id = $1', [id])).rows[0]!.status;
+  const transfers = async (id: string) => (await admin.query('select 1 from ops.transfer where idempotency_key = $1', [intentKey(id)])).rows.length;
+
+  const service = (db: Database) => new IntentService(db, new TransferService(db), undefined as never, undefined as never, new StaticFlags());
+
+  /** The send's transfer under the intent key; `inside` runs in the insert's transaction, after the insert. */
+  const make = (db: Database, i: { id: string; partyId: string }, name: string, inside: () => Promise<void> = async () => undefined) =>
+    new TransferService(db).create(
+      { idempotencyKey: intentKey(i.id), kind: 'p2p', fromPartyId: i.partyId, toPartyId: uuidv7(), amount: money(100n, 'ILS') },
+      NOW,
+      async (tx) => void (await tagTransaction(tx, name)),
+      inside,
+    );
+
+  /** A database whose transactions carry `name` and, when `hold`, stop after their last statement until released. */
+  const side = (base: PgDatabase, name: string, hold = false) => {
+    const entered = deferred();
+    const gate = deferred();
+    const db: Database = {
+      query: (t, p) => base.query(t, p),
+      transaction: <T,>(fn: (tx: SqlClient) => Promise<T>) =>
+        base.transaction(async (raw) => {
+          await tagTransaction(raw, name);
+          const out = await fn({ query: <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => raw.query<R>(t, p) });
+          if (hold) {
+            entered.release();
+            await gate.p;
+          }
+          return out;
+        }),
+    };
+    return { db, entered: entered.p, release: gate.release };
+  };
+  const waits = (like: string, waiter: string, holder: string) =>
+    waitForLockWait(admin, { like, waiter, holder }).then(
+      () => true,
+      () => false,
+    );
+
+  it('a transfer under the key waits for a decline in progress and is then refused', async () => {
+    const i = await pending();
+    const names = roundNames('t2100', 'decline', 'send');
+    const first = side(a, names.decline, true);
+    const declining = service(first.db).reject({ partyId: i.partyId } as never, i.id, NOW);
+    await first.entered;
+    const sending = make(b, i, names.send).then(
+      () => 'made',
+      (e: Error) => e.message,
+    );
+    const waited = await waits('%insert into ops.transfer%', names.send, names.decline);
+    first.release();
+    await declining;
+    expect(await sending).toContain('the intent is rejected');
+    expect(waited).toBe(true);
+    expect(await status(i.id)).toBe('rejected');
+    expect(await transfers(i.id)).toBe(0);
+  }, 20_000);
+
+  it('a decline waits for a transfer being made under the key and then answers the state conflict', async () => {
+    const i = await pending();
+    const names = roundNames('t2100', 'send', 'decline');
+    const entered = deferred();
+    const gate = deferred();
+    const sending = make(a, i, names.send, async () => {
+      entered.release();
+      await gate.p;
+    });
+    await entered.p;
+    const declining = service(side(b, names.decline).db)
+      .reject({ partyId: i.partyId } as never, i.id, NOW)
+      .then(
+        () => 'declined',
+        (e: { code: string }) => e.code,
+      );
+    const waited = await waits('%agent.pending_intent where id = $1 for update%', names.decline, names.send);
+    gate.release();
+    await sending;
+    expect(await declining).toBe('IDEMPOTENCY_CONFLICT');
+    expect(waited).toBe(true);
+    expect(await status(i.id)).toBe('pending');
+  }, 20_000);
+
+  it('a sweep leaves an intent whose transfer is being made, and the next one approves it', async () => {
+    const i = await pending();
+    const entered = deferred();
+    const gate = deferred();
+    const sending = make(a, i, roundNames('t2100', 'send').send, async () => {
+      entered.release();
+      await gate.p;
+    });
+    await entered.p;
+    await service(b).expire(PAST);
+    const during = await status(i.id);
+    gate.release();
+    await sending;
+    expect(during).toBe('pending');
+    await service(b).expire(PAST);
+    expect(await status(i.id)).toBe('approved');
+  }, 20_000);
+
+  it('a transfer under the key waits for a sweep in progress and is then refused', async () => {
+    const i = await pending();
+    const names = roundNames('t2100', 'sweep', 'send');
+    const first = side(a, names.sweep, true);
+    const sweeping = service(first.db).expire(PAST);
+    await first.entered;
+    const sending = make(b, i, names.send).then(
+      () => 'made',
+      (e: Error) => e.message,
+    );
+    const waited = await waits('%insert into ops.transfer%', names.send, names.sweep);
+    first.release();
+    await sweeping;
+    expect(await sending).toContain('the intent is expired');
+    expect(waited).toBe(true);
+    expect(await transfers(i.id)).toBe(0);
+  }, 20_000);
+});
