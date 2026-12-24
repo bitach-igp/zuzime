@@ -19,7 +19,7 @@ export default function SettingsScreen() {
   const account = partyIdOf(useSession().accessToken());
   // Another member gets a new model, so nothing read for the one before is drawn.
   const model = useMemo(
-    () => createSettingsModel({ preferences: api.preferences, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, referral: api.referral, signInMethods: api.signInMethods, capabilities: () => api.club.getCapabilities(), grants: api.grants }),
+    () => createSettingsModel({ preferences: api.preferences, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, referral: api.referral, signInMethods: api.signInMethods, capabilities: () => api.club.getCapabilities(), grants: api.grants, status: api.status }),
     [api, account],
   );
   return <SettingsView model={model} />;

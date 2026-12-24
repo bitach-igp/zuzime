@@ -10,6 +10,8 @@
 // The journal takes only what the purse holds (T-2012) for a fee that is still due and has no payment page, under an attempt that is still
 // submitted: all of it is read under locks, in the posting transaction. A payment refused there posts nothing and ends its transfer `failed`
 // before the member is answered; the fee can be paid again.
+// A payment that stopped part way, with no one to call `pay` again, is finished by the worker's `finishStopped` (T-2104): with its journal as
+// above, with none as a `failed` transfer.
 // Lock order (T-2103): the wallet's advisory `wallet:{id}` lock, the transfer's row, the fee's row, the balance rows in account-id order.
 // `collect` and `record` in `us-collections.ts` take the fee's row and none of the others after it.
 // Staff list a month's collections for their institution. Descriptions and roster names are data.
@@ -24,11 +26,21 @@ import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { enqueue } from '../transfers/outbox.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
+import { errorClassOf } from '../events/store.ts';
 import { MONTH } from './export.ts';
 
 export const COLLECTIONS_FLAG = 'institutions.money';
 export const FEE_JOURNAL_KIND = 'fee';
 export const feeKey = (feeItemId: string): string => `fee:${feeItemId}`;
+/** A payment whose transfer has not moved for this long has stopped. */
+const STOPPED_AFTER_MS = 5 * 60_000;
+
+/** What one `finishStopped` run did: counts only. `errors` counts the rows that failed, by error class. */
+export interface StoppedFees {
+  paid: number;
+  stopped: number;
+  errors: Record<string, number>;
+}
 
 /** `collection.paid` (T-1818): called in the transaction that marked the fee paid, and only when its update moved the row. */
 export const feePaidEvent = (tx: SqlClient, institutionId: string, feeItemId: string): Promise<void> => enqueue(tx, 'fee_item', feeItemId, 'collection.paid', { institutionId, feeItemId, status: 'paid' });
@@ -239,6 +251,32 @@ export class CollectionsService {
   }
 
   /**
+   * This market's fee transfers still `created` or `submitted` that have not moved for five minutes, oldest first. One whose journal is posted
+   * is finished as `pay` finishes it; one with none ends `failed` with `PAYMENT_STOPPED`, and the fee can be paid again. It posts no journal,
+   * so it reads no flag.
+   */
+  async finishStopped(now: Date, limit = 100): Promise<StoppedFees> {
+    const rows = await this.db.query<{ id: string }>(
+      `select id from ops.transfer where market = $1 and kind = 'fee' and state in ('created', 'submitted') and updated_at <= $2 order by updated_at, id limit $3`,
+      [this.transfers.market, new Date(now.getTime() - STOPPED_AFTER_MS), limit],
+    );
+    const out: StoppedFees = { paid: 0, stopped: 0, errors: {} };
+    for (const { id } of rows.rows) {
+      try {
+        const posted = await this.journalOf(id);
+        if (posted) {
+          await this.finish((await this.fee(posted.feeItemId))!, posted, now);
+          out.paid += 1;
+        } else if (await this.endStopped(id, now)) out.stopped += 1;
+      } catch (e) {
+        const cls = errorClassOf(e);
+        out.errors[cls] = (out.errors[cls] ?? 0) + 1;
+      }
+    }
+    return out;
+  }
+
+  /**
    * The transfer of this payment: the first attempt that is not `failed`, created and submitted once, found again on a replay.
    * A transfer under an attempt's key that is not this member's fee payment is not used.
    */
@@ -274,6 +312,23 @@ export class CollectionsService {
   }
 
   /**
+   * Ends a stopped attempt under its row's lock, while it is `created` or `submitted` and no journal names it. A posting holds that lock until it
+   * commits, so its journal is seen here. Answers whether this call ended it.
+   */
+  private async endStopped(transferId: string, now: Date): Promise<boolean> {
+    const guard = async (tx: SqlClient, t: Transfer): Promise<void> => {
+      if ((t.state !== 'created' && t.state !== 'submitted') || (await this.journalOf(t.id, tx))) throw LEAVE;
+    };
+    try {
+      await this.transfers.apply(transferId, 'fail', now, { failureCode: 'PAYMENT_STOPPED', reason: 'fee payment stopped', guard });
+      return true;
+    } catch (e) {
+      if (e !== LEAVE) throw e;
+      return false;
+    }
+  }
+
+  /**
    * After the journal exists: settle the transfer it names, mark the fee paid and write `collection.paid`, in one transaction, whatever a crash
    * left undone, then the receipt. A journal with no transfer, or whose transfer is not open, marks the fee all the same.
    */
@@ -305,6 +360,13 @@ export class CollectionsService {
     const j = await db.query<{ id: string; effective_at: string | Date; transfer_id: string | null }>('select id, effective_at, transfer_id from ledger.journal where idempotency_key = $1', [feeKey(feeItemId)]);
     const row = j.rows[0];
     return row ? { id: row.id, effectiveAt: row.effective_at, ...(row.transfer_id ? { transferId: row.transfer_id } : {}) } : undefined;
+  }
+
+  /** The fee journal that names this transfer, and the fee it paid (its key is `fee:{feeItemId}`). */
+  private async journalOf(transferId: string, db: SqlClient = this.db): Promise<(JournalRef & { feeItemId: string }) | undefined> {
+    const j = await db.query<{ id: string; effective_at: string | Date; idempotency_key: string }>('select id, effective_at, idempotency_key from ledger.journal where transfer_id = $1 and reverses_id is null', [transferId]);
+    const row = j.rows[0];
+    return row ? { id: row.id, effectiveAt: row.effective_at, transferId, feeItemId: row.idempotency_key.slice(feeKey('').length) } : undefined;
   }
 
   /** Collected on the provider's payment page (T-0652): the purse does not pay it too. */

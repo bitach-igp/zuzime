@@ -550,3 +550,131 @@ describe('a returned payment of a US fee (T-2018)', () => {
     }
   });
 });
+
+// TST-INS-023, REQ-INS-023: a provider payment is recorded for one fee. Named for a second fee, it marks nothing there, and a person settles it.
+describe('a US payment reference counts for one fee (T-2114)', () => {
+  const elsewhere = (p: Payment, intentRef: string): Payment => ({ ...p, intentRef });
+  const rowsOf = async (ref: string) => (await db.query<{ row: string }>(`select kind || ' ' || fee_item_id::text as row from org.fee_external_payment where provider_payment_ref = $1 order by seq`, [ref])).rows.map((r) => r.row);
+  const casesOf = async (ref: string) => (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.case where kind = 'us_fee_collection' and payload->>'paymentRef' = $1`, [ref])).rows.map((r) => r.payload);
+  const paidEvents = async (...fees: string[]) => (await db.query<{ fee: string }>(`select payload->>'feeItemId' as fee from ops.outbox where type = 'collection.paid' and payload->>'feeItemId' = any($1::text[])`, [fees])).rows.map((r) => r.fee);
+  const theCase = (fee: string, other: string, paymentRef: string) => ({ feeItemId: fee, otherFeeItemId: other, institutionId: INST, paymentRef, reason: 'recorded_for_another_fee' });
+
+  describe.each(WAYS)('%s', (_way, record) => {
+    it.each([['one provider name', 0], ['two provider names', 1]] as const)('one reference for fee A and then fee B, under %s: A is paid, B stays due, one row, one case, one event; told again, nothing more', async (_name, provider) => {
+      const [one, two] = [await newFee(), await newFee()];
+      const a = paid(one.pages[0]);
+      const b = elsewhere(a, two.pages[provider]);
+      expect(await record([a])).toEqual({ marked: 1, cases: 0 });
+      expect(await record([b])).toEqual({ marked: 0, cases: 1 });
+      const after = async () => {
+        expect(await of(one.fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`], cases: [] });
+        expect(await of(two.fee)).toEqual({ status: 'due', rows: [], cases: [`recorded_for_another_fee ${a.paymentRef}`] });
+        expect(await casesOf(a.paymentRef)).toEqual([theCase(two.fee, one.fee, a.paymentRef)]);
+        expect(await paidEvents(one.fee, two.fee)).toEqual([one.fee]);
+      };
+      await after();
+      expect(await record([a, b])).toEqual({ marked: 0, cases: 0 });
+      expect(await record([b, a])).toEqual({ marked: 0, cases: 0 });
+      await after();
+    });
+
+    it('a refund for fee B of a payment recorded for fee A writes no row and opens the case once', async () => {
+      const [one, two] = [await newFee(), await newFee()];
+      const a = paid(one.pages[0]);
+      const b = elsewhere(a, two.pages[0]);
+      await record([a]);
+      expect(await record([refunded(b)])).toEqual({ marked: 0, cases: 1 });
+      expect(await record([refunded(b)])).toEqual({ marked: 0, cases: 0 });
+      expect(await record([b])).toEqual({ marked: 0, cases: 0 });
+      expect(await rowsOf(a.paymentRef)).toEqual([`payment ${one.fee}`]);
+      expect(await of(two.fee)).toEqual({ status: 'due', rows: [], cases: [`recorded_for_another_fee ${a.paymentRef}`] });
+      expect(await casesOf(a.paymentRef)).toEqual([theCase(two.fee, one.fee, a.paymentRef)]);
+      expect((await of(one.fee)).status).toBe('paid');
+    });
+
+    it('a reference recorded for fee A as a refund alone marks nothing on fee B', async () => {
+      const [one, two] = [await newFee(), await newFee()];
+      const a = paid(one.pages[0]);
+      await record([refunded(a)]);
+      expect(await record([elsewhere(a, two.pages[0])])).toEqual({ marked: 0, cases: 1 });
+      expect(await rowsOf(a.paymentRef)).toEqual([`refund ${one.fee}`]);
+      expect(await of(two.fee)).toEqual({ status: 'due', rows: [], cases: [`recorded_for_another_fee ${a.paymentRef}`] });
+      expect(await paidEvents(one.fee, two.fee)).toEqual([]);
+    });
+
+    it.each([
+      ['is waived', (fee: string): Promise<unknown> => db.query(`update org.fee_item set status = 'waived' where id = $1`, [fee]), 'waived'],
+      ['has another amount', (fee: string): Promise<unknown> => db.query('update org.fee_item set amount_minor = 26000 where id = $1', [fee]), 'due'],
+      ['was paid by the purse', (fee: string): Promise<unknown> => db.query(`insert into ledger.journal (id, idempotency_key, kind, effective_at, created_at) values ($1, $2, 'fee', $3, $3)`, [uuidv7(NOW), `fee:${fee}`, NOW]), 'due'],
+    ] as const)('when fee B %s, the reason is still that the reference is recorded for another fee', async (_name, change, status) => {
+      const [one, two] = [await newFee(), await newFee()];
+      const a = paid(one.pages[0]);
+      await record([a]);
+      await change(two.fee);
+      expect(await record([elsewhere(a, two.pages[0])])).toEqual({ marked: 0, cases: 1 });
+      expect(await of(two.fee)).toEqual({ status, rows: [], cases: [`recorded_for_another_fee ${a.paymentRef}`] });
+    });
+
+    it('when fee B is already paid by another payment, its row stays and the case says the reference is recorded for another fee', async () => {
+      const [one, two] = [await newFee(), await newFee()];
+      const [a, c] = [paid(one.pages[0]), paid(two.pages[0])];
+      await record([a, c]);
+      expect(await record([elsewhere(a, two.pages[0])])).toEqual({ marked: 0, cases: 1 });
+      expect(await of(two.fee)).toEqual({ status: 'paid', rows: [`payment ${c.paymentRef}`], cases: [`recorded_for_another_fee ${a.paymentRef}`] });
+    });
+
+    it('a fee that has the payment\'s row and is still due becomes paid on a repeat, with one event', async () => {
+      const { fee, pages } = await newFee();
+      const a = paid(pages[0]);
+      await db.query(`insert into org.fee_external_payment (id, fee_item_id, kind, provider_payment_ref, amount_minor, currency, at) values ($1, $2, 'payment', $3, 25000, 'USD', $4)`, [uuidv7(NOW), fee, a.paymentRef, NOW]);
+      for (let i = 0; i < 2; i++) expect(await record([a])).toEqual({ marked: 0, cases: 0 });
+      expect(await of(fee)).toEqual({ status: 'paid', rows: [`payment ${a.paymentRef}`], cases: [] });
+      expect(await paidEvents(fee)).toEqual([fee]);
+    });
+  });
+
+  it('two transactions at once with one reference and two fees: one fee is paid, one case', async () => {
+    const two = [await newFee(), await newFee()];
+    const a = paid(two[0]!.pages[0]);
+    const r = await Promise.all([a, elsewhere(a, two[1]!.pages[0])].map((p) => main.services.usCollections.applyPayment(p, undefined, NOW)));
+    expect(r.map((x) => x.marked).sort()).toEqual([0, 1]);
+    expect(r.map((x) => x.cases).sort()).toEqual([0, 1]);
+    const winner = r.findIndex((x) => x.marked === 1);
+    const [won, lost] = [two[winner]!.fee, two[1 - winner]!.fee];
+    expect(await rowsOf(a.paymentRef)).toEqual([`payment ${won}`]);
+    expect((await of(won)).status).toBe('paid');
+    expect((await of(lost)).status).toBe('due');
+    expect(await casesOf(a.paymentRef)).toEqual([theCase(lost, won, a.paymentRef)]);
+    expect(await paidEvents(won, lost)).toEqual([won]);
+  });
+
+  // PGlite runs one transaction at a time, so what keeps two apart on Postgres is checked here: the reference's lock, held before its rows are read or written.
+  it.each(['paid', 'refunded'] as const)('a %s payment takes the lock of its reference after the fee\'s row and before any row of the reference', async (status_) => {
+    const { pages } = await newFee();
+    const p = paid(pages[0], status_);
+    const seen: { sql: string; args: unknown[]; held: number }[] = [];
+    const real = db.transaction.bind(db);
+    const spy = vi.spyOn(db, 'transaction').mockImplementation((fn) =>
+      real((tx) =>
+        fn({
+          query: async (sql, args) => {
+            const r = await tx.query(sql, args);
+            const entry = { sql, args: [...(args ?? [])], held: 0 };
+            seen.push(entry);
+            if (sql.includes('pg_advisory_xact_lock')) entry.held = Number((await tx.query<{ n: string }>(`select count(*) as n from pg_locks where locktype = 'advisory' and pid = pg_backend_pid() and granted`)).rows[0]!.n);
+            return r as never;
+          },
+        }),
+      ),
+    );
+    try {
+      await main.services.usCollections.applyPayment(p, undefined, NOW);
+    } finally {
+      spy.mockRestore();
+    }
+    const lockAt = seen.findIndex((e) => e.sql.includes(`hashtextextended('us-fee-payment:'`));
+    expect(seen[lockAt]).toMatchObject({ args: [p.paymentRef], held: 1 });
+    expect(seen.findIndex((e) => /from org\.fee_item .*for update/.test(e.sql))).toBeLessThan(lockAt);
+    expect(seen.findIndex((e) => e.sql.includes('org.fee_external_payment'))).toBeGreaterThan(lockAt);
+  });
+});

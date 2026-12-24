@@ -67,7 +67,7 @@ const off = () =>
     }),
   );
 
-async function mount(locale: Locale, opts: { features?: Record<string, boolean>; statusFails?: boolean; capsOff?: boolean; perDiems?: string[]; funded?: { institutionName: string; memberName?: string }[]; qualification?: 'on' | 'off' } = {}) {
+async function mount(locale: Locale, opts: { statusFails?: boolean; perDiems?: string[]; funded?: { institutionName: string; memberName?: string }[]; qualification?: 'on' | 'off' } = {}) {
   const router = memoryRouter();
   const status = opts.statusFails ? ({ get: () => Promise.reject(new Error('down')) } as unknown as StatusApi) : undefined;
   const model = createHomeModel({
@@ -79,8 +79,6 @@ async function mount(locale: Locale, opts: { features?: Record<string, boolean>;
     ...(opts.perDiems || opts.funded
       ? { perDiem: { list: async () => ({ items: (opts.perDiems ?? []).map((n, i) => ({ enrolmentId: `e${i}`, institutionId: `i${i}`, institutionName: n, hasCard: false })) }), funded: async () => ({ items: (opts.funded ?? []).map((f, i) => ({ enrolmentId: `f${i}`, ...f })) }) } }
       : {}),
-    ...(opts.capsOff ? { capabilities: off as never } : {}),
-    ...(opts.features ? { capabilities: async () => ({ features: opts.features! }) } : {}),
     router,
     now: () => new Date('2026-11-10T09:00:00Z'),
     locale,
@@ -362,7 +360,7 @@ const flush = async () => {
 async function home(w: World = {}, locale: Locale = 'en') {
   const router = memoryRouter('/(tabs)/home');
   const api = fakeApi(w);
-  const model = createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), router, now: () => new Date('2026-11-10T09:00:00Z'), locale });
+  const model = createHomeModel({ wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, perDiem: api.perDiem, router, now: () => new Date('2026-11-10T09:00:00Z'), locale });
   const view = render(
     <RouterProvider value={router}>
       <LocaleProvider value={locale}>
@@ -421,6 +419,15 @@ const onSettings = (w: World, id: string, to: string) => async () => {
   await click(at(id));
   expect(router.current()).toBe(to);
 };
+/** T-2056: `id` is not on Home; it is on Settings, and a press goes to `to`. */
+const moved = (w: World, id: string, to: string) => async () => {
+  await home(w);
+  expect(gone(id)).toBeNull();
+  cleanup();
+  const { router } = await settings(w);
+  await click(at(id));
+  expect(router.current()).toBe(to);
+};
 /** The identity banner's words, and "Verify now" where it was. */
 const identity = (kyc: object, body: CopyKey, verify: boolean) => async () => {
   const { router } = await home({ kyc });
@@ -467,18 +474,16 @@ const NOTHING_IS_DROPPED: Case[] = [
   ['Requests and splits (home-quick-requests), now "Request"', onHome({}, 'home-quick-requests', 'home.action.requests', '/pay/request')],
   ['Convert (home-quick-convert)', onHome({}, 'home-quick-convert', 'home.action.convert', '/convert')],
   ['Card (home-quick-card): the Card tab, for ok and degraded', async () => { await home(); expect(gone('home-quick-card')).toBeNull(); for (const card of ['ok', 'degraded'] as const) expect(visibleTabs({ status: { capabilities: { ...NONE, card } } as never, features: undefined, requestLinkOn: false, inviteOn: false }).map((tab) => tab.key)).toContain('card'); }],
-  ['the "Quick actions" card (home-quick)', onHome({}, 'home-quick', 'home.quick.title')],
-  ['Pay out (home-quick-payout)', onHome({}, 'home-quick-payout', 'home.quick.payout', '/payout/new')],
+  ['the "Quick actions" card (home-quick) is gone', async () => { await home({ funder: true }); expect(gone('home-quick')).toBeNull(); }],
+  ['Pay out (home-quick-payout) on Settings', moved({}, 'home-quick-payout', '/payout/new')],
+  ['the funder card (home-funder) is gone', async () => { await home({ funder: true }); expect(gone('home-funder')).toBeNull(); }],
+  ['Family (home-family) on Settings', moved({ funder: true }, 'home-family', '/funder/family')],
+  ['paying for a membership (home-funder-entry) on Settings', moved({ funder: true }, 'home-funder-entry', '/funder/plans')],
   ['the per-diem card (home-per-diem)', onHome({ perDiems: true }, 'home-per-diem', 'Beit Midrash Alef')],
   ['a per-diem row (home-per-diem-0)', onHome({ perDiems: true }, 'home-per-diem-0', 'perDiem.entry.hint', '/per-diem?enrolment=e0')],
   ['the funded per-diem card (home-funded-per-diem)', onHome({ funded: 'named' }, 'home-funded-per-diem', 'Dan Cohen')],
   ['a funded per-diem row with a name', onHome({ funded: 'named' }, 'home-funded-per-diem-0', 'Dan Cohen', '/per-diem?enrolment=f0&as=funder')],
   ['a funded per-diem row without a name', onHome({ funded: 'unnamed' }, 'home-funded-per-diem-0', 'Beit Midrash Bet', '/per-diem?enrolment=f0&as=funder')],
-  ['the funder card (home-funder)', onHome({ funder: true }, 'home-funder', 'family.entry')],
-  ['Family (home-family) on Home', onHome({ funder: true }, 'home-family', 'family.entry', '/funder/family')],
-  ['Family on Settings', async () => { const { router } = await settings({ funder: true }); await click(at('home-family')); expect(router.current()).toBe('/funder/family'); }],
-  ['paying for a membership (home-funder-entry) on Home', onHome({ funder: true }, 'home-funder-entry', 'funder.entry', '/funder/plans')],
-  ['paying for a membership on Settings', async () => { const { router } = await settings({ funder: true }); await click(at('home-funder-entry')); expect(router.current()).toBe('/funder/plans'); }],
   ['the settings card (home-settings) is gone', async () => { await home({ funder: true, perDiems: true }); expect(gone('home-settings')).toBeNull(); }],
   ['Receive money in (home-receive-in)', onSettings({}, 'home-receive-in', '/settings/currency')],
   ['Appearance (home-appearance)', onSettings({}, 'home-appearance', '/settings/appearance')],
@@ -679,9 +684,9 @@ const SECTIONS = ['home-incident', 'home-kyc', 'home-frozen', 'home-proposals', 
 const order = () => Array.from(at('screen-home').querySelectorAll('[data-testid]')).map((e) => e.getAttribute('data-testid')!).filter((id) => SECTIONS.includes(id));
 
 describe('TST-UX-001 the order, and Home with nothing to show (T-1946)', () => {
-  it('runs banners, balance, add money, actions, per-diems, funder, pay out, activity', async () => {
+  it('runs banners, balance, add money, actions, per-diems, activity', async () => {
     await home({ incident: true, caps: { card: 'degraded' }, kyc: { status: 'pending' }, frozen: true, proposals: 1, accounts: [purse('ILS', '0')], perDiems: true, funded: 'named', funder: true });
-    expect(order()).toEqual(SECTIONS.filter((id) => id !== 'home-about'));
+    expect(order()).toEqual(SECTIONS.filter((id) => !['home-about', 'home-funder', 'home-quick'].includes(id)));
   });
 
   const BARE: World = { caps: NONE, accounts: [], activity: [] };
@@ -704,15 +709,59 @@ describe('TST-UX-001 the order, and Home with nothing to show (T-1946)', () => {
   it.each([
     ['a balance card', { accounts: [purse('ILS', '100')] }],
     ['an action', { caps: { ...NONE, fx: 'ok' } }],
-    ['pay out', { caps: { ...NONE, payouts: 'ok' } }],
     ['a per-diem', { perDiems: true }],
     ['a funded per-diem', { funded: 'named' }],
-    ['the funder card', { funder: true }],
     ['activity', { activity: [coffee], accounts: [purse('ILS', '0')] }],
   ] as [string, World][])('not with %s', async (_what, w) => {
     await home({ ...BARE, ...w });
     expect(gone('home-about')).toBeNull();
     expect(gone('home-profile')).toBeNull();
+  });
+});
+
+describe('TST-UX-001 the buttons are followed by recent activity; the three rows are on Settings (T-2056)', () => {
+  const MOVED = [
+    ['home-quick-payout', 'home.quick.payout', '/payout/new'],
+    ['home-family', 'family.entry', '/funder/family'],
+    ['home-funder-entry', 'funder.entry', '/funder/plans'],
+  ] as const;
+  const STATES = (['ok', 'degraded', 'off', 'unknown'] as const).flatMap((payouts) => [true, false].map((funder) => [payouts, funder] as const));
+
+  it.each(STATES)('payouts %s, membership billing %s', async (payouts, funder) => {
+    const w: World = { caps: payouts === 'unknown' ? 'unknown' : { payouts }, funder };
+    const shown = { 'home-quick-payout': payouts === 'ok', 'home-family': funder, 'home-funder-entry': funder };
+    for (const locale of ['en', 'he'] as const) {
+      await home(w, locale);
+      for (const [id, key] of MOVED) {
+        expect(gone(id), id).toBeNull();
+        expect(said('screen-home'), id).not.toContain(t(key, locale));
+      }
+      for (const id of ['home-funder', 'home-quick']) expect(gone(id), id).toBeNull();
+      cleanup();
+      for (const [id, key, to] of MOVED) {
+        const { router } = await settings(w, locale);
+        expect(gone(id) !== null, id).toBe(shown[id]);
+        if (shown[id]) {
+          expect(said(id)).toContain(t(key, locale));
+          await click(at(id));
+          expect(router.current()).toBe(to);
+        }
+        cleanup();
+      }
+    }
+  });
+
+  it('with the usual services on, the four buttons are followed by recent activity', async () => {
+    await home({ funder: true });
+    expect(order()).toEqual(['home-hero', 'home-quick-row', 'home-recent']);
+  });
+
+  it.each([
+    ['pay out', { caps: { ...NONE, payouts: 'ok' } }],
+    ['membership billing', { funder: true }],
+  ] as [string, World][])('with only %s on, Home still has the profile and qualification card', async (_what, w) => {
+    await home({ caps: NONE, accounts: [], activity: [], ...w });
+    expect(order()).toEqual(['home-about']);
   });
 });
 

@@ -7,6 +7,7 @@
 // balance and credit limit cover what it owes (T-0616, REQ-INS-008), checked under the institution's lock.
 import { DomainError, type Currency, type Money } from '@zuz/domain';
 import { isMemberAccountPort } from '@zuz/ports';
+import { inTx } from '../../admin/institutions.ts';
 import type { ApprovalService } from '../../approvals/service.ts';
 import type { Database, SqlClient } from '../../db.ts';
 import type { FeatureFlags } from '../../billing/capabilities.ts';
@@ -14,8 +15,10 @@ import type { AccountService } from '../../ledger/accounts.ts';
 import type { PostgresLedger } from '../../ledger/post.ts';
 import { getMarker, putMarker } from '../../ops/workflow-marker.ts';
 import { enqueue } from '../../transfers/outbox.ts';
-import type { TransferService } from '../../transfers/service.ts';
+import { TransferService, type CreateTransferInput, type Transfer } from '../../transfers/service.ts';
+import { TERMINAL_STATES, type TransferEvent } from '../../transfers/state-machine.ts';
 import { openCase } from '../../ops/cases.ts';
+import { MEMBER_CLOSED } from '../../wallet/member-closed.ts';
 import { creditPerDiem } from '../../wallet/per-diem-credit.ts';
 import { owedByRun, type InstitutionCredit } from '../credit.ts';
 import type { KybGate } from '../kyb-gate.ts';
@@ -38,10 +41,13 @@ export const ALLOWANCE_ATTEMPT_STALE_MS = 60 * 60_000;
 /** The case a leg that reached the bank after its run closed opens (T-1292): finance reconciles the closed run's summary. */
 export const LATE_LEG_CASE = 'allowance_late_leg';
 export const lateLegKey = (wf: string, attempt: number | undefined): string => `allowance-late-leg:${wf}:${attempt ?? 0}`;
-/** The note `creditPerDiem` (T-1285) puts on its transfer: a transfer with it was started at the bank. */
+/** The note `creditPerDiem` (T-1285) puts on its transfer, a per-diem leg: past `created` it may have been started at the bank. */
 export const PER_DIEM_NOTE = 'pda1:';
 /** `pda1:{enrolmentId}:h={digest}`, the shape T-1285 writes. */
 export const STORED_NOTE = /^pda1:([^:]+):h=[0-9a-f]{16}$/;
+/** The failure code of a transfer ended because its schedule was stopped (T-2112). */
+export const SCHEDULE_STOPPED = 'SCHEDULE_STOPPED';
+const STOPPED_END = { failureCode: SCHEDULE_STOPPED, reason: 'schedule stopped' };
 
 /** The per-diem dependencies; without them (every ledger-only caller) a run is always on the ledger rail. */
 export interface AllowanceRailOptions {
@@ -65,6 +71,38 @@ export const lockRun = async (tx: SqlClient, workflowId: string): Promise<void> 
  */
 export const lockSchedule = async (tx: SqlClient, scheduleId: string): Promise<boolean | undefined> =>
   (await tx.query<{ active: boolean }>('select active from org.allowance_schedule where id = $1 for no key update', [scheduleId])).rows[0]?.active;
+/** The same row, shared: `active` of the run's schedule, held to the end of `tx`, so a stop waits for what `tx` writes, or `tx` sees the stop. */
+const shareSchedule = async (tx: SqlClient, workflowId: string): Promise<boolean> =>
+  (await tx.query<{ active: boolean }>('select s.active from org.allowance_run r join org.allowance_schedule s on s.id = r.schedule_id where r.workflow_id = $1 for share of s', [workflowId])).rows[0]?.active === true;
+const journalOf = async (tx: SqlClient, transferKey: string): Promise<string | undefined> => (await tx.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [`${transferKey}:settle`])).rows[0]?.id;
+const anotherPayment = () => new DomainError('IDEMPOTENCY_CONFLICT', 'This transfer key or member belongs to another payment');
+
+/**
+ * Ends every transfer of the schedule that is still open (T-2112), in the stop's own transaction and under the rows' locks, taken in id order.
+ * A per-diem leg past `created` is a payment at the bank: the stop answers 409. A `created` one never started, since its submit precedes the
+ * bank call: it ends here, and a submit that waited finds it `failed`. A ledger transfer is `settled` with its journal when one is posted, else
+ * `failed`. No journal is posted here. The payment rows follow; a `paid` row, and what an earlier refusal wrote on a `failed` one, stay. The
+ * caller holds the schedule's row.
+ */
+export async function endOpenPayments(tx: SqlClient, scheduleId: string, now: Date): Promise<void> {
+  // `ilike`: an older key may carry the schedule id in upper case.
+  const open = await tx.query<{ id: string; idempotency_key: string; to_party_id: string; state: string; note: string | null }>(
+    `select id, idempotency_key, to_party_id, state, note from ops.transfer where kind = 'allowance' and idempotency_key ilike $1 and not (state = any($2::text[])) order by id for update`,
+    [`allowance:${scheduleId}:%`, [...TERMINAL_STATES]],
+  );
+  // Decided on the rows as locked: a submit that was first is seen here as `submitted`.
+  if (open.rows.some((t) => t.state !== 'created' && t.note?.startsWith(PER_DIEM_NOTE))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A run of this schedule is in progress', { reason: 'run_in_progress' });
+  const transfers = new TransferService(inTx(tx));
+  for (const t of open.rows) {
+    const journalId = await journalOf(tx, t.idempotency_key);
+    if (journalId) await transfers.apply(t.id, 'settle', now, { journalId, reason: STOPPED_END.reason });
+    else await transfers.apply(t.id, 'fail', now, STOPPED_END);
+    const key = t.idempotency_key;
+    const row = [key.slice(0, key.lastIndexOf(':')), t.to_party_id, key, journalId ? 'paid' : 'failed', journalId ? null : 'schedule_stopped', journalId ?? null, now];
+    await tx.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, journal_id, updated_at) values ($1, $2, $3, $4, 0, $5, $6, $7) on conflict do nothing`, row);
+    await tx.query(`update org.allowance_payment set status = $4, error = $5, journal_id = coalesce($6, journal_id), updated_at = $7 where workflow_id = $1 and member_party_id = $2 and transfer_key = $3 and status <> $4 and status <> 'paid'`, row);
+  }
+}
 const railSeq = (runDate: string): number => Math.floor(Date.parse(`${runDate}T00:00:00Z`) / 86_400_000);
 
 export class PostgresAllowanceActivities implements AllowanceActivities {
@@ -259,19 +297,33 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     return row ? { scheduleId: row.schedule_id, runDate: row.run_date.slice(0, 10) } : undefined;
   }
 
+  /**
+   * One row per workflow id, and per schedule and date (T-2112). `do nothing` names no index, so a second writer waits on either of the two
+   * and then meets the row; the update takes it only under its own id, schedule and date. A key or a date of another run is a conflict.
+   */
   private async writeRun(client: SqlClient, p: Preview, status: 'preview' | 'awaiting_second_approval' | 'running' | 'completed' | 'failed', extra: { failures?: number }) {
     const now = this.clock();
-    await client.query(
+    const run = [p.workflowId, p.scheduleId, p.runDate];
+    const inserted = await client.query(
       `insert into org.allowance_run (workflow_id, schedule_id, run_date, status, member_count, total_minor, currency, failures, started_at, completed_at)
        values ($1, $2, $3, $4, $5, $6, $7, coalesce($8, 0), case when $4 = 'running' then $9::timestamptz else null end, case when $4 in ('completed','failed') then $9::timestamptz else null end)
-       on conflict (workflow_id) do update set status = excluded.status, member_count = excluded.member_count, total_minor = excluded.total_minor,
-         failures = coalesce($8, org.allowance_run.failures), started_at = coalesce(org.allowance_run.started_at, excluded.started_at), completed_at = excluded.completed_at
+       on conflict do nothing`,
+      [...run, status, p.memberCount, p.total.minor.toString(), p.total.currency, extra.failures ?? null, now],
+    );
+    if (inserted.rowCount > 0) return;
+    const updated = await client.query(
+      `update org.allowance_run set status = $4, member_count = $5, total_minor = $6, failures = coalesce($7, failures),
+         started_at = coalesce(started_at, case when $4 = 'running' then $8::timestamptz else null end), completed_at = case when $4 in ('completed','failed') then $8::timestamptz else null end
+       where workflow_id = $1 and schedule_id = $2 and run_date = $3
          -- A preview of a date that already ran (or waits for approval) reads; it never turns that run back into a preview.
          -- A request that still waits for its second approval never takes \`running\` off a run that started meanwhile (T-1811).
-         where (excluded.status <> 'preview' or org.allowance_run.status = 'preview')
-           and (excluded.status <> 'awaiting_second_approval' or org.allowance_run.status <> 'running')`,
-      [p.workflowId, p.scheduleId, p.runDate, status, p.memberCount, p.total.minor.toString(), p.total.currency, extra.failures ?? null, now],
+         and ($4 <> 'preview' or status = 'preview')
+         and ($4 <> 'awaiting_second_approval' or status <> 'running')`,
+      [...run, status, p.memberCount, p.total.minor.toString(), extra.failures ?? null, now],
     );
+    if (updated.rowCount > 0) return;
+    const own = await client.query('select 1 from org.allowance_run where workflow_id = $1 and schedule_id = $2 and run_date = $3', run);
+    if (own.rowCount === 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This workflow id or date belongs to another run');
   }
 
   async isApproved(wf: string, total: Money, requestedBy: string) {
@@ -293,40 +345,104 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
       return this.payPerDiem(wf, key, memberPartyId, amount);
     }
     const now = this.clock();
-    let t = await this.transfers.create({ idempotencyKey: key, kind: 'allowance', toPartyId: memberPartyId, amount }, now);
+    const t = await this.transfers.create({ idempotencyKey: key, kind: 'allowance', toPartyId: memberPartyId, amount }, now);
     // A payment started at the bank (`creditPerDiem`'s note) is never finished on the ledger: no journal, final for this key (T-1287).
     if (t.note?.startsWith(PER_DIEM_NOTE)) throw new PaymentRejected('rail_conflict');
     if (t.state === 'settled' && t.journalId) return { status: 'paid' as const, journalId: t.journalId };
-    if (t.state === 'created') t = await this.transfers.apply(t.id, 'submit', now, { reason: 'allowance run' });
+    // A transfer the stop of the schedule ended meanwhile goes on to the posting guard, which refuses it (T-2112).
+    if (t.state === 'created') await this.advance(t.id, 'submit', now, { reason: 'allowance run' });
     const institutionId = await this.institutionOf(wf);
     if (!institutionId) throw new DomainError('NOT_FOUND', 'The run names no institution');
     const master = await this.accounts.institutionAccount(institutionId, amount.currency);
     const wallet = await this.accounts.memberAccount(memberPartyId, 'wallet', amount.currency);
     // `startRun` checked the headroom once; money may have left since (a payout reserve, another run, a P2P). The master is locked and
     // re-read here, so a payment never takes it past what it holds plus its approved credit (T-0661).
-    const j = await this.ledger.postNoOverdraft(
-      {
-        idempotencyKey: `${key}:settle`,
-        kind: ALLOWANCE_JOURNAL_KIND,
-        transferId: t.id,
-        effectiveAt: now,
-        postings: [
-          { accountId: master, currency: amount.currency, amountMinor: amount.minor },
-          { accountId: wallet, currency: amount.currency, amountMinor: -amount.minor },
-        ],
-        metadata: { institutionId, workflowId: wf },
-      },
-      async (tx) => {
-        // A schedule stops only while none of its runs is `running`, so this ends an attempt that another attempt's end closed the run over
-        // (T-1811). The share lock is held to the commit: the stop waits for this payment, or this payment sees the stop.
-        const s = await tx.query<{ active: boolean }>('select s.active from org.allowance_run r join org.allowance_schedule s on s.id = r.schedule_id where r.workflow_id = $1 for share of s', [wf]);
-        if (!s.rows[0]?.active) throw new PaymentRejected('schedule_stopped');
-        const h = await this.credit.headroom(institutionId, amount.currency, wf, tx);
-        if (amount.minor > h.balance.minor + h.limit.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the institution account (with its credit) for this payment');
-      },
-    );
-    await this.transfers.apply(t.id, 'settle', now, { journalId: j.id });
+    const j = await this.ledger
+      .postNoOverdraft(
+        {
+          idempotencyKey: `${key}:settle`,
+          kind: ALLOWANCE_JOURNAL_KIND,
+          transferId: t.id,
+          effectiveAt: now,
+          postings: [
+            { accountId: master, currency: amount.currency, amountMinor: amount.minor },
+            { accountId: wallet, currency: amount.currency, amountMinor: -amount.minor },
+          ],
+          metadata: { institutionId, workflowId: wf },
+        },
+        async (tx) => {
+          // A schedule stops only while none of its runs is `running`, so this ends an attempt that another attempt's end closed the run over
+          // (T-1811). The share lock is held to the commit: the stop waits for this payment, or this payment sees the stop.
+          if (!(await shareSchedule(tx, wf))) throw new PaymentRejected('schedule_stopped');
+          const h = await this.credit.headroom(institutionId, amount.currency, wf, tx);
+          if (amount.minor > h.balance.minor + h.limit.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the institution account (with its credit) for this payment');
+        },
+      )
+      .catch(async (e: unknown) => {
+        if (e instanceof PaymentRejected) await this.failStopped(t.id, key, now);
+        throw e;
+      });
+    await this.advance(t.id, 'settle', now, { journalId: j.id });
     return { status: 'paid' as const, journalId: j.id };
+  }
+
+  /** A payment refused because its schedule is stopped ends its transfer `failed` (T-2112): under the row's lock, and only while no journal is posted for it. */
+  private async failStopped(id: string, key: string, now: Date): Promise<void> {
+    await this.advance(id, 'fail', now, {
+      ...STOPPED_END,
+      guard: async (tx) => {
+        if ((await journalOf(tx, key)) !== undefined) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This payment is already posted');
+      },
+    });
+  }
+
+  /** One event of a payment's transfer. A stop of the schedule may have ended the row first (T-2112): then the row as it now is. */
+  private async advance(id: string, event: TransferEvent, now: Date, extra: Parameters<TransferService['apply']>[3]): Promise<Transfer> {
+    try {
+      return await this.transfers.apply(id, event, now, extra);
+    } catch (e) {
+      const cur = e instanceof DomainError && e.code === 'IDEMPOTENCY_CONFLICT' ? await this.transfers.get(id) : undefined;
+      // A settle accepts only a settled row: a posted payment is never read off a failed one.
+      if (cur?.state === 'settled' || (event !== 'settle' && cur?.failureCode === SCHEDULE_STOPPED)) return cur;
+      throw e;
+    }
+  }
+
+  /**
+   * The transfers a per-diem payment of `wf` starts (T-2112): the insert holds the schedule's row `for share`, so it commits before a stop
+   * reads, or it follows the stop and is born `failed`, for which the bank is never called.
+   */
+  private startsFor(wf: string): TransferService {
+    const create = (input: CreateTransferInput, now: Date): Promise<Transfer> => {
+      let active = false;
+      return this.transfers.create(
+        input,
+        now,
+        async (tx) => {
+          active = await shareSchedule(tx, wf);
+        },
+        async (tx, id) => {
+          if (!active) await new TransferService(inTx(tx)).apply(id, 'fail', now, STOPPED_END);
+        },
+      );
+    };
+    return Object.create(this.transfers, { create: { value: create } }) as TransferService;
+  }
+
+  /** A closed member's leg still `created` ends `failed`, under its row lock: the bank was never asked (T-2112). Any other state stays. */
+  private async endUnsent(id: string, now: Date): Promise<void> {
+    const stays = new Error('the leg is past created');
+    await this.transfers
+      .apply(id, 'fail', now, {
+        failureCode: MEMBER_CLOSED,
+        reason: 'member closed',
+        guard: async (_tx, current) => {
+          if (current.state !== 'created') throw stays;
+        },
+      })
+      .catch((e: unknown) => {
+        if (e !== stays) throw e;
+      });
   }
 
   /**
@@ -354,12 +470,14 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     const now = this.clock();
     try {
       const o = await creditPerDiem(
-        { db: this.db, flags: r.flags, transfers: this.transfers, port: isMemberAccountPort(r.port) ? r.port : undefined, provider: r.provider, homeOf: r.homeOf },
+        { db: this.db, flags: r.flags, transfers: this.startsFor(wf), port: isMemberAccountPort(r.port) ? r.port : undefined, provider: r.provider, homeOf: r.homeOf },
         { key, enrolmentId, amount },
         now,
       );
       if (o.status === 'settled') return { status: 'paid' };
-      if (o.status === 'rejected') throw new PaymentRejected(o.reason ?? 'rejected');
+      // This answer can leave the leg `created`: it ends here, so the payment row follows it and the run can end (T-2112).
+      if (o.reason === MEMBER_CLOSED && o.transferId) await this.endUnsent(o.transferId, now);
+      if (o.status === 'rejected') throw new PaymentRejected(o.reason === SCHEDULE_STOPPED ? 'schedule_stopped' : (o.reason ?? 'rejected'));
       return { status: 'pending' }; // pending, or stuck (a case is open and a person owns the leg)
     } catch (e) {
       if (!(e instanceof DomainError)) throw e;
@@ -379,11 +497,18 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
       await this.recordPerDiemPayment(wf, memberPartyId, key, status, attempts, error, attempt);
       return;
     }
-    await this.db.query(
-      `insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, journal_id, updated_at) values ($1, $2, $3, $4, $5, $6, $7, $8)
-       on conflict (workflow_id, member_party_id) do update set status = excluded.status, attempts = excluded.attempts, error = excluded.error, journal_id = coalesce(excluded.journal_id, org.allowance_payment.journal_id), updated_at = excluded.updated_at`,
-      [wf, memberPartyId, key, status, attempts, error ?? null, journalId ?? null, this.clock()],
+    // One row per run and member and per transfer key (T-2112): a second writer meets the row. A `paid` row stays paid.
+    const row = [wf, memberPartyId, key, status, attempts, error ?? null, journalId ?? null, this.clock()];
+    const inserted = await this.db.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, journal_id, updated_at) values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict do nothing`, row);
+    if (inserted.rowCount > 0) return;
+    const updated = await this.db.query(
+      `update org.allowance_payment set status = $4, attempts = $5, error = $6, journal_id = coalesce($7, journal_id), updated_at = $8
+        where workflow_id = $1 and member_party_id = $2 and transfer_key = $3 and (status <> 'paid' or $4 = 'paid')`,
+      row,
     );
+    if (updated.rowCount > 0) return;
+    const own = await this.db.query('select 1 from org.allowance_payment where workflow_id = $1 and member_party_id = $2 and transfer_key = $3', row.slice(0, 3));
+    if (own.rowCount === 0) throw anotherPayment();
   }
 
   /**
@@ -406,16 +531,17 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
       const t = leg.rows[0];
       const status: 'paid' | 'failed' | 'pending' = t ? (t.state === 'settled' ? 'paid' : t.state === 'failed' ? 'failed' : 'pending') : passed;
       const error = status !== 'failed' ? null : t ? (t.failure_code ?? passedError ?? 'failed') : (passedError ?? 'failed');
-      const row = await tx.query<{ status: string }>('select status from org.allowance_payment where workflow_id = $1 and member_party_id = $2', [wf, memberPartyId]);
-      const cur = row.rows[0]?.status;
-      // What may be written over the current row. A pending row turns failed only on a failed transfer (T-1289's locked `not_sent` is its own write).
-      const raises = status === 'paid' || (status === 'pending' && cur === 'failed');
-      const sameOrFinal = cur === 'pending' ? (status === 'pending' || (status === 'failed' && t !== undefined)) && !superseded : !superseded || status !== 'failed';
-      const write: 'insert' | 'update' | 'none' = cur === undefined ? 'insert' : cur === 'paid' ? 'none' : raises || sameOrFinal ? 'update' : 'none';
-      if (write === 'none') return;
-      if (write === 'insert') {
-        await tx.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, journal_id, updated_at) values ($1, $2, $3, $4, $5, $6, null, $7)`, [wf, memberPartyId, key, status, attempts, error, now]);
-      } else {
+      // The insert first: a row already there is this payment's own (under this member and key), or the write belongs to another (T-2112).
+      const inserted = await tx.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, journal_id, updated_at) values ($1, $2, $3, $4, $5, $6, null, $7) on conflict do nothing`, [wf, memberPartyId, key, status, attempts, error, now]);
+      let cur: string | undefined;
+      if (inserted.rowCount === 0) {
+        const row = await tx.query<{ status: string }>('select status from org.allowance_payment where workflow_id = $1 and member_party_id = $2 and transfer_key = $3 for update', [wf, memberPartyId, key]);
+        cur = row.rows[0]?.status;
+        if (cur === undefined) throw anotherPayment();
+        // What may be written over the current row. A pending row turns failed only on a failed transfer (T-1289's locked `not_sent` is its own write).
+        const raises = status === 'paid' || (status === 'pending' && cur === 'failed');
+        const sameOrFinal = cur === 'pending' ? (status === 'pending' || (status === 'failed' && t !== undefined)) && !superseded : !superseded || status !== 'failed';
+        if (cur === 'paid' || !(raises || sameOrFinal)) return;
         await tx.query(`update org.allowance_payment set status = $3, attempts = $4, error = $5, updated_at = $6 where workflow_id = $1 and member_party_id = $2`, [wf, memberPartyId, status, attempts, error, now]);
       }
       // A row inserted or raised (to pending or paid) under a closed run: the run and its event stay; finance reconciles through the case.

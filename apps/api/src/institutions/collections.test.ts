@@ -2,7 +2,7 @@
 // one settled transfer of kind fee (paid twice is the same receipt); a journal left without its row by a
 // crash is caught up on the next read and the next pay; the institution's month lists it with the roster
 // name as data; the export over HTTP carries the same totals; staff of another institution are refused.
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -12,8 +12,9 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { TransferService } from '../transfers/service.ts';
 import { runLoad } from '../wallet/loads.ts';
-import { feeKey, receiptNumber, type FeeItemView, type Receipt } from './collections.ts';
+import { CollectionsService, feeKey, receiptNumber, type FeeItemView, type Receipt } from './collections.ts';
 import { sheetCells, unzipStored, type ExportFile } from './export.ts';
 import { signedUp } from '../test-accounts.ts';
 import { decideKyb } from '../test-institution.ts';
@@ -416,6 +417,191 @@ describe('TST-INS-006: a fee is paid only from what the purse holds (T-2012)', (
     expect(await r.pay()).toEqual(receipt);
     expect((await transfers.get(made.id))!.state).toBe('submitted');
     expect(await r.read()).toMatchObject({ fee: 'paid', journals: 1, events: 1, purse: 0n });
+  });
+});
+
+describe('TST-INS-006: a fee payment that stopped part way is finished by the sweep (T-2104)', () => {
+  const T = new Date('2027-05-01T09:00:00Z');
+  const at = (seconds: number) => new Date(T.getTime() + seconds * 1000);
+  /** Five minutes after the payment stopped. */
+  const DUE = at(300);
+  /** Past every row a test leaves behind. */
+  const MUCH_LATER = new Date('2030-01-01T00:00:00Z');
+  const NONE = { paid: 0, stopped: 0, errors: {} };
+  const inst = uuidv7(T);
+  let sdb: TestDatabase;
+  let swept: App;
+  beforeAll(async () => {
+    sdb = await createTestDatabase();
+    swept = createApp({ db: sdb, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T, flags: new StaticFlags(undefined, { 'institutions.money': true }) });
+    await sdb.query(`insert into org.institution (id, name, market) values ($1, 'Seminar Example', 'IL')`, [inst]);
+  }, 60_000);
+  afterAll(async () => sdb.close());
+  beforeEach(async () => void (await swept.services.collections.finishStopped(MUCH_LATER)));
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A member holding exactly their one fee of 50 shekels. */
+  async function round() {
+    const s = swept.services;
+    const [party, fee] = [uuidv7(T), uuidv7(T)];
+    await s.accounts.provisionMember(party);
+    await sdb.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at) values ($1, $2, $3, 'Trip', 5000, 'ILS', 'due', '2027-05-31')`, [fee, inst, party]);
+    const wallet = await s.accounts.memberAccount(party, 'wallet', 'ILS');
+    const partner = await s.accounts.systemAccount('partner_settlement', 'ILS');
+    await s.ledger.post({ idempotencyKey: `t2104:${fee}`, kind: 'load', postings: [{ accountId: partner, currency: 'ILS', amountMinor: 5_000n }, { accountId: wallet, currency: 'ILS', amountMinor: -5_000n }] });
+    const read = async () => ({
+      fee: (await sdb.query<{ status: string }>('select status from org.fee_item where id = $1', [fee])).rows[0]!.status,
+      transfers: (await sdb.query<{ state: string; failure_code: string | null }>('select state, failure_code from ops.transfer where from_party_id = $1 order by idempotency_key', [party])).rows.map((x) => (x.failure_code ? `${x.state}:${x.failure_code}` : x.state)),
+      journals: (await sdb.query('select 1 from ledger.journal where idempotency_key = $1', [feeKey(fee)])).rows.length,
+      events: (await sdb.query(`select 1 from ops.outbox where type = 'collection.paid' and aggregate_id = $1`, [fee])).rows.length,
+      purse: -(await s.ledger.balance(wallet, 'ILS')),
+    });
+    return { party, fee, wallet, read, pay: (now: Date = T) => s.collections.pay(party, fee, now) };
+  }
+  type Round = Awaited<ReturnType<typeof round>>;
+  /** The payment stops at one step, as with a process that ends there. */
+  async function stoppedAt(r: Round, step: 'submit' | 'journal' | 'settle', now: Date = T) {
+    const { transfers, ledger } = swept.services;
+    if (step === 'journal') vi.spyOn(ledger, 'postNoOverdraft').mockRejectedValueOnce(new Error('stopped'));
+    else {
+      const real = transfers.apply.bind(transfers);
+      vi.spyOn(transfers, 'apply').mockImplementation(async (id, event, when, extra) => {
+        if (event === step) throw new Error('stopped');
+        return real(id, event, when, extra);
+      });
+    }
+    await expect(r.pay(now)).rejects.toThrow('stopped');
+    vi.restoreAllMocks();
+  }
+  /** Runs `then` where the sweep is about to end an attempt: past its read of the rows. */
+  function beforeEnd(then: (id: string) => Promise<unknown>) {
+    const { transfers } = swept.services;
+    const real = transfers.apply.bind(transfers);
+    let done = false;
+    vi.spyOn(transfers, 'apply').mockImplementation(async (id, event, when, extra) => {
+      if (event === 'fail' && !done) {
+        done = true;
+        await then(id);
+      }
+      return real(id, event, when, extra);
+    });
+  }
+  const sweep = (now: Date, limit?: number) => swept.services.collections.finishStopped(now, limit);
+  const UNTOUCHED = { fee: 'due', journals: 0, events: 0, purse: 5_000n };
+
+  it('a stop after the journal: left alone until five minutes, then the transfer settles, the fee is paid and one event is written; a second run changes nothing', async () => {
+    const r = await round();
+    await stoppedAt(r, 'settle');
+    const stopped = { fee: 'due', transfers: ['submitted'], journals: 1, events: 0, purse: 0n };
+    expect(await r.read()).toEqual(stopped);
+    expect(await sweep(at(299))).toEqual(NONE);
+    expect(await r.read()).toEqual(stopped);
+    expect(await sweep(DUE)).toEqual({ ...NONE, paid: 1 });
+    const paid = { ...stopped, fee: 'paid', transfers: ['settled'], events: 1 };
+    expect(await r.read()).toEqual(paid);
+    expect(await sweep(MUCH_LATER)).toEqual(NONE);
+    expect(await r.read()).toEqual(paid);
+  });
+
+  it.each([
+    ['between create and submit', 'submit', 'created'],
+    ['between submit and the journal', 'journal', 'submitted'],
+  ] as const)('a stop %s: the transfer ends failed, the fee stays due, and the next pay pays once on the next attempt', async (_where, step, state) => {
+    const r = await round();
+    const { transfers } = swept.services;
+    await stoppedAt(r, step);
+    expect(await r.read()).toEqual({ ...UNTOUCHED, transfers: [state] });
+    expect(await sweep(at(299))).toEqual(NONE);
+    expect((await transfers.reportStuck(DUE)).map((x) => x.state)).toContain(state);
+    expect(await sweep(DUE)).toEqual({ ...NONE, stopped: 1 });
+    expect(await r.read()).toEqual({ ...UNTOUCHED, transfers: ['failed:PAYMENT_STOPPED'] });
+    expect((await transfers.reportStuck(DUE)).map((x) => x.state)).not.toContain(state);
+    await r.pay(at(301));
+    expect(await r.read()).toEqual({ fee: 'paid', transfers: ['failed:PAYMENT_STOPPED', 'settled'], journals: 1, events: 1, purse: 0n });
+  });
+
+  it('a stopped payment whose fee then got a payment page: the transfer ends failed with nothing posted, and the purse does not pay the fee', async () => {
+    const r = await round();
+    await stoppedAt(r, 'journal');
+    const batch = uuidv7(T);
+    await sdb.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, $2, $3, 'Trip', 5000, 'ILS', '2027-05-31', 1, 'h', $4, $5)`, [batch, `batch-${batch}`, inst, uuidv7(T), T]);
+    await sdb.query('insert into org.fee_us_collect (fee_item_id, institution_id, batch_id, requested_by, created_at) values ($1, $2, $3, $4, $5)', [r.fee, inst, batch, uuidv7(T), T]);
+    expect(await sweep(DUE)).toEqual({ ...NONE, stopped: 1 });
+    const ended = { ...UNTOUCHED, transfers: ['failed:PAYMENT_STOPPED'] };
+    expect(await r.read()).toEqual(ended);
+    await expect(r.pay(at(301))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'This fee is collected through its payment page' });
+    expect(await r.read()).toEqual(ended);
+  });
+
+  it('with institutions.money off, a payment already taken is finished and one that took nothing ends', async () => {
+    const [taken, empty] = [await round(), await round()];
+    await stoppedAt(taken, 'settle');
+    await stoppedAt(empty, 'journal');
+    const s = swept.services;
+    const off = new CollectionsService(sdb, s.ledger, s.accounts, s.transfers, new StaticFlags());
+    await expect(off.pay(empty.party, empty.fee, DUE)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    expect(await off.finishStopped(DUE)).toEqual({ ...NONE, paid: 1, stopped: 1 });
+    expect(await taken.read()).toEqual({ fee: 'paid', transfers: ['settled'], journals: 1, events: 1, purse: 0n });
+    expect(await empty.read()).toEqual({ ...UNTOUCHED, transfers: ['failed:PAYMENT_STOPPED'] });
+  });
+
+  it('a journal posted after the sweep read the rows: the transfer is not failed, and the next run finishes it', async () => {
+    const r = await round();
+    const { ledger, accounts } = swept.services;
+    await stoppedAt(r, 'journal');
+    const master = await accounts.institutionAccount(inst, 'ILS');
+    beforeEnd((id) => ledger.post({ idempotencyKey: feeKey(r.fee), kind: 'fee', effectiveAt: T, transferId: id, postings: [{ accountId: r.wallet, currency: 'ILS', amountMinor: 5_000n }, { accountId: master, currency: 'ILS', amountMinor: -5_000n }] }));
+    expect(await sweep(DUE)).toEqual(NONE);
+    expect(await r.read()).toEqual({ fee: 'due', transfers: ['submitted'], journals: 1, events: 0, purse: 0n });
+    expect(await sweep(DUE)).toEqual({ ...NONE, paid: 1 });
+    expect(await r.read()).toEqual({ fee: 'paid', transfers: ['settled'], journals: 1, events: 1, purse: 0n });
+  });
+
+  it.each([
+    ['hold', 'pending_hold'],
+    ['fail', 'failed:ENDED'],
+  ] as const)('a transfer that moved after the sweep read it (%s) is left as it is', async (event, state) => {
+    const r = await round();
+    const { transfers } = swept.services;
+    await stoppedAt(r, 'journal');
+    const real = transfers.apply.bind(transfers);
+    beforeEnd((id) => real(id, event, DUE, event === 'fail' ? { failureCode: 'ENDED' } : { holdReleasesAt: MUCH_LATER }));
+    expect(await sweep(DUE)).toEqual(NONE);
+    expect(await r.read()).toEqual({ ...UNTOUCHED, transfers: [state] });
+  });
+
+  it('takes the oldest first, up to the limit', async () => {
+    const [later, older] = [await round(), await round()];
+    await stoppedAt(later, 'journal', at(10));
+    await stoppedAt(older, 'journal', T);
+    expect(await sweep(at(600), 1)).toEqual({ ...NONE, stopped: 1 });
+    expect((await older.read()).transfers).toEqual(['failed:PAYMENT_STOPPED']);
+    expect((await later.read()).transfers).toEqual(['submitted']);
+  });
+
+  it('a row that fails is counted by its error class and the rest go on', async () => {
+    const [first, second] = [await round(), await round()];
+    await stoppedAt(first, 'journal', T);
+    await stoppedAt(second, 'journal', at(1));
+    beforeEnd(async () => {
+      throw new TypeError('connection lost');
+    });
+    expect(await sweep(at(600))).toEqual({ paid: 0, stopped: 1, errors: { TypeError: 1 } });
+    expect((await first.read()).transfers).toEqual(['submitted']);
+    expect((await second.read()).transfers).toEqual(['failed:PAYMENT_STOPPED']);
+  });
+
+  it('a fee transfer of another market and a transfer of another kind are left as they are', async () => {
+    const { transfers } = swept.services;
+    const abroad = new TransferService(sdb, 'US');
+    const made = [];
+    for (const [service, kind] of [[abroad, 'fee'], [transfers, 'p2p']] as const) {
+      const id = uuidv7(T);
+      const t = await service.create({ idempotencyKey: `${feeKey(id)}`, kind, fromPartyId: uuidv7(T), amount: money(5_000n, 'ILS') }, T);
+      made.push((await service.apply(t.id, 'submit', T)).id);
+    }
+    expect(await sweep(MUCH_LATER)).toEqual(NONE);
+    expect((await transfers.getMany(made)).map((t) => t.state)).toEqual(['submitted', 'submitted']);
   });
 });
 

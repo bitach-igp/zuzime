@@ -260,7 +260,6 @@ const en = {
 
   'grants.title': 'Assistants',
   'grants.entry.hint': 'See what they can do, and revoke access',
-  'home.quick.title': 'Quick actions',
   'home.quick.add': 'Add money',
   'home.quick.send': 'Send money',
   'home.quick.requests': 'Requests and splits',
@@ -998,6 +997,8 @@ const en = {
   'proposal.loadOnHoldUntil': 'Approved. {amount} is on hold until {date}.',
   'proposal.off': 'This cannot be approved here. You can decline it.',
   'proposal.approvedOther': 'Approved.',
+  'proposal.sendFailed': 'Approved, but the send did not go through.',
+  'proposal.sendEnded': 'This proposal can no longer be sent. You can ask your assistant for a new one.',
   'proposal.declined': 'Declined.',
   'proposal.unconfirmed': 'We could not confirm what became of this proposal. Please try again.',
   'proposal.gone': 'That proposal is not there any more.',
@@ -1955,7 +1956,6 @@ const he: Record<CopyKey, string> = {
 
   'grants.title': 'עוזרים',
   'grants.entry.hint': 'לראות מה הם יכולים לעשות, ולבטל גישה',
-  'home.quick.title': 'פעולות מהירות',
   'home.quick.add': 'הוספת כסף',
   'home.quick.send': 'שליחת כסף',
   'home.quick.requests': 'בקשות ופיצול חשבונות',
@@ -2747,6 +2747,8 @@ const he: Record<CopyKey, string> = {
   'proposal.loadOnHoldUntil': 'אושר. {amount} בהמתנה עד {date}.',
   'proposal.off': 'אי אפשר לאשר את זה כאן. אפשר לדחות.',
   'proposal.approvedOther': 'אושר.',
+  'proposal.sendFailed': 'אושר, אבל השליחה לא עברה.',
+  'proposal.sendEnded': 'אי אפשר יותר לשלוח את ההצעה הזו. אפשר לבקש מהעוזר הצעה חדשה.',
   'proposal.declined': 'נדחה.',
   'proposal.unconfirmed': 'לא הצלחנו לוודא מה קרה עם ההצעה. נסו שוב.',
   'proposal.gone': 'ההצעה הזו כבר לא קיימת.',
