@@ -14,7 +14,7 @@ const ME = '11111111-1111-7111-8111-111111111111';
 const BOB = '22222222-2222-7222-8222-222222222222';
 const row = (id: string, requester: string, status: PaymentRequest['status'] = 'open'): PaymentRequest => ({ id, requesterPartyId: requester, payerPartyId: requester === ME ? BOB : ME, amount: { minor: '700', currency: 'ILS' }, status, createdAt: '2026-11-10T09:00:00Z', expiresAt: '2026-11-24T09:00:00Z' });
 
-async function mount(locale: Locale, requests: PaymentRequest[] = [row('asked', ME), row('owed', BOB), row('old', ME, 'paid')]) {
+async function mount(locale: Locale, requests: PaymentRequest[] = [row('asked', ME), row('owed', BOB), row('old', ME, 'paid')], over: Partial<PayApi> = {}) {
   const calls: string[] = [];
   const unused = async () => {
     throw new Error('not used');
@@ -36,6 +36,7 @@ async function mount(locale: Locale, requests: PaymentRequest[] = [row('asked', 
       calls.push(`${id}:${key}`);
       return row(id, ME, 'cancelled');
     },
+    ...over,
   };
   const model = createPayModel({ pay: api, router: memoryRouter('/pay/inbox'), newKey: () => 'k', now: () => new Date(), me: ME, locale });
   render(
@@ -153,5 +154,41 @@ describe.each(['en', 'he'] as const)('accept and decline say who and how much (%
       expect(screen.getByTestId(`inbox-decline-${id}`).textContent).toBe(COPY[locale]['pay.inbox.decline']);
     }
     expect(screen.getByRole('heading', { name: COPY[locale]['pay.inbox.owed'] })).toBeTruthy();
+  });
+});
+
+describe.each(['en', 'he'] as const)('InboxView a request whose payment is on its way (T-2101, REQ-PAY-004) (%s)', (locale) => {
+  const onItsWay = (id: string, requester: string): PaymentRequest => ({ ...row(id, requester), transferId: 't' });
+
+  it('tells the payer, and offers neither pay nor decline', async () => {
+    await mount(locale, [onItsWay('owed', BOB)]);
+    expect(screen.getByTestId('inbox-owed-owed').textContent).toContain(COPY[locale]['pay.inbox.onItsWay.owed']);
+    expect(screen.queryByTestId('inbox-pay-owed')).toBeNull();
+    expect(screen.queryByTestId('inbox-decline-owed')).toBeNull();
+    expect(screen.queryByTestId('inbox-history')).toBeNull();
+    expect(screen.queryByText(COPY[locale]['pay.inbox.status.paid'])).toBeNull();
+  });
+
+  it('tells the requester, and offers no cancel', async () => {
+    await mount(locale, [onItsWay('asked', ME)]);
+    expect(screen.getByTestId('inbox-asked-asked').textContent).toContain(COPY[locale]['pay.inbox.onItsWay.asked']);
+    expect(screen.queryByTestId('inbox-cancel-asked')).toBeNull();
+    expect(screen.queryByTestId('inbox-history')).toBeNull();
+  });
+
+  it.each(['cancel', 'decline'] as const)('a %s refused because the payment is on its way says that, not that the request is gone', async (verb) => {
+    const requester = verb === 'cancel' ? ME : BOB;
+    let items = [row('r', requester)];
+    const refuse = async (): Promise<never> => {
+      items = [onItsWay('r', requester)];
+      throw Object.assign(new Error('refused'), { status: 409, problem: { status: 409, code: 'IDEMPOTENCY_CONFLICT', requestStatus: 'open' } });
+    };
+    await mount(locale, items, { listRequests: async () => ({ items }), cancelRequest: refuse, declineRequest: refuse });
+    if (verb === 'cancel') {
+      fireEvent.click(screen.getByTestId('inbox-cancel-r'));
+      await act(async () => void fireEvent.click(screen.getByTestId('inbox-cancel-yes-r')));
+    } else await act(async () => void fireEvent.click(screen.getByTestId('inbox-decline-r')));
+    expect(screen.getByTestId(`inbox-${verb === 'cancel' ? 'asked' : 'owed'}-r`).textContent).toContain(COPY[locale][`pay.inbox.onItsWay.${verb === 'cancel' ? 'asked' : 'owed'}`]);
+    expect(screen.queryByTestId('inbox-error')).toBeNull();
   });
 });
