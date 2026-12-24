@@ -1,9 +1,9 @@
 // T-0313 on real Postgres (REQ-BIL-002, REQ-BIL-003): the race PGlite cannot show. Several requests for one member under different keys
 // run on separate connections; the partial unique index lets exactly one request in, before the vendor is asked (T-2025). It runs
 // only when TEST_PG_URL names a migrated Postgres 16 (the desktop checker does this, see handoff/desktop/T-0313-one-membership-per-member.md).
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import type { BillingPort } from '@zuz/ports';
+import { BillingError, type BillingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
@@ -33,6 +33,7 @@ run('one open membership per member on real Postgres', () => {
     await plans.createVersion({ planCode: code, price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
   });
   afterAll(async () => db.close());
+  afterEach(() => vi.restoreAllMocks());
 
   const rowsOf = async (member: string) =>
     (await db.query<{ id: string; status: string; external_id: string | null }>(
@@ -106,7 +107,45 @@ run('one open membership per member on real Postgres', () => {
     expect(invite).toBe(holder === 'cancel' ? 'cancelled' : 'accepted');
     expect(await rowsOf(member)).toMatchObject(holder === 'cancel' ? [] : [{ status: 'active' }]);
     expect(await rowsOf(member)).toHaveLength(holder === 'cancel' ? 0 : 1);
-    vi.restoreAllMocks();
+  });
+
+  it('a delayed second accept holding the invite while the request is being finished: both get the one membership', async () => {
+    const invites = new FunderInvites({ db, plans: new PlanService(db), memberships, flags: { isOn: async () => true } } as never);
+    const [id, member, funder] = [uuidv7(), uuidv7(), uuidv7()];
+    const token = `pg-invite-${id}`;
+    await db.query(
+      `insert into billing.funder_invite (id, idempotency_key, funder_party_id, member_name, contact_kind, contact, plan_code, plan_version, token_hash, status, expires_at, last_sent_at, created_at)
+       values ($1, $2, $3, 'Member', 'phone', '+15555550100', $4, 1, $5, 'open', $6, $7, $7)`,
+      [id, `pg-inv-${id}`, funder, code, sha256Url(token), new Date(NOW.getTime() + 86_400_000), NOW],
+    );
+    await memberships.ensureCustomer(funder, 'f@example.com');
+    const accept = () => invites.accept(token, member, NOW);
+    let finisher: Promise<PromiseSettledResult<unknown>[]> | undefined;
+    const looking = memberships as unknown as { isLostKey(k: string): Promise<boolean> };
+    const locking = invites as unknown as { lockOpen(tx: unknown, i: string): Promise<void> };
+    const look = looking.isLostKey.bind(memberships);
+    const lock = locking.lockOpen.bind(invites);
+    // The second accept has seen no request yet; the first then records one and its answer is lost.
+    vi.spyOn(looking, 'isLostKey').mockImplementationOnce(async (k) => {
+      const real = billing.createSubscription.bind(billing);
+      vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (input, key) => {
+        await real(input, key);
+        throw new BillingError('PROVIDER_UNAVAILABLE', 'no answer');
+      });
+      await expect(accept()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      // Once the second holds the invite, a third call finishes the request.
+      vi.spyOn(locking, 'lockOpen').mockImplementationOnce(async (tx, i) => {
+        await lock(tx, i);
+        finisher = Promise.allSettled([accept()]);
+        await new Promise((r) => setTimeout(r, 300));
+      });
+      return look(k);
+    });
+    const second = await Promise.allSettled([accept()]);
+    // A rejection shows its reason: neither side may be ended by the other's locks.
+    expect([second[0]!, (await finisher!)[0]!].map((r) => (r.status === 'rejected' ? String(r.reason) : r.status))).toEqual(['fulfilled', 'fulfilled']);
+    expect(await rowsOf(member)).toMatchObject([{ status: 'active' }]);
+    expect((await db.query<{ status: string }>('select status from billing.funder_invite where id = $1', [id])).rows[0]!.status).toBe('accepted');
   });
 
   it('five simultaneous creates for one member under different keys leave exactly one membership and ask the vendor for one subscription', async () => {

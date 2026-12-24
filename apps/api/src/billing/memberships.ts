@@ -152,15 +152,16 @@ export class MembershipService {
       throw mapBillingError(e);
     }
 
+    // A request made by accepting a funder's invite (T-0307) leaves it accepted, whoever finishes it.
+    const named = /^funder-invite:([^:]+)/.exec(row.idempotency_key)?.[1];
+    const inviteId = named && isUuidShape(named) ? named : undefined;
     await this.db.transaction(async (tx) => {
+      // The invite before the membership, the order an acceptance takes them in (its hold, then its insert), so neither waits on the other.
+      if (inviteId) await tx.query('select 1 from billing.funder_invite where id = $1 and funder_party_id = $2 for update', [inviteId, row.funder_party_id]);
       const made = await tx.query(`update billing.membership set status = 'active', updated_at = $2 where id = $1 and status = 'incomplete'`, [row.id, now]);
       if (!made.rowCount) return;
       await tx.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('membership', $1, 'stripe', $2)`, [row.id, subscriptionId]);
-      // A request made by accepting a funder's invite (T-0307) leaves it accepted, whoever finishes it.
-      const inviteId = /^funder-invite:([^:]+)/.exec(row.idempotency_key)?.[1];
-      if (inviteId && isUuidShape(inviteId)) {
-        await tx.query(`update billing.funder_invite set status = 'accepted', member_party_id = $3, membership_id = $4, decided_at = $5 where id = $1 and funder_party_id = $2 and status = 'open'`, [inviteId, row.funder_party_id, row.member_party_id, row.id, now]);
-      }
+      if (inviteId) await tx.query(`update billing.funder_invite set status = 'accepted', member_party_id = $3, membership_id = $4, decided_at = $5 where id = $1 and funder_party_id = $2 and status = 'open'`, [inviteId, row.funder_party_id, row.member_party_id, row.id, now]);
     });
     const done = (await this.rowByKey(row.idempotency_key))!;
     // Another call under this key was refused meanwhile: there is no membership for the subscription this one was answered.
