@@ -1119,7 +1119,7 @@ function built(reply: (path: string, signal: AbortSignal) => Reply | Promise<Rep
   }) as typeof globalThis.fetch;
   const clientFor = (accessToken: string, stepUpToken?: string) =>
     createClient({ baseUrl: 'http://localhost:3000', getAccessToken: () => accessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}), fetch });
-  const api = sdkApi(clientFor(jwt(MEMBER)), session, { esim: { getUsage: async () => ({}) as never }, clientFor, stepUp: o.stepUp ?? (async () => 'su'), ...(o.renew ? { renew: () => o.renew!(session) } : {}) });
+  const api = sdkApi(clientFor(jwt(MEMBER)), session, { clientFor, stepUp: o.stepUp ?? (async () => 'su'), ...(o.renew ? { renew: () => o.renew!(session) } : {}) });
   const openSends = createOpenSends(d.store);
   const sends = createPerDiemSends({ api: api.perDiem, openSends, session, locks: 'one_screen' });
   return { d, session, sends, sent, openSends };

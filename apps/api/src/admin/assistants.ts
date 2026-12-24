@@ -1,13 +1,17 @@
 // Assistant clients for staff (T-1873, REQ-AGT-003, REQ-AGT-008, REQ-ADM-001): the registered clients as a list, and block or
 // unblock one. A block is one transaction: the client row, every active grant of that client, the audit row. Lock order: client
 // row, grants, audit chain. A member's approval takes the client row (shared) before the grant, so the two cannot pass each
-// other. An unblock gives no grant back: a member connects again through the consent screen. No member is named here.
-import { DomainError } from '@zuz/domain';
+// other. An unblock gives no grant back: a member connects again through the consent screen. The list and these two name no member.
+// Staff also end one member's grant (T-1874, REQ-AGT-009): `oauth/grants.ts` writes it and its audit row.
+// Staff read what one member's grant did (T-1877): the member's own page, from `oauth/activity.ts`.
+import { DomainError, isUuidShape } from '@zuz/domain';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { iso } from '../dates.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import type { CimdRegistry } from '../mcp/cimd.ts';
+import { grantActivity, type ActivityPage } from '../oauth/activity.ts';
+import { revokeGrant } from '../oauth/grants.ts';
 import { requireStaff, staffActor } from './staff-token.ts';
 
 const READ_ROLES = ['support', 'ops', 'finance', 'compliance', 'admin'] as const;
@@ -113,6 +117,23 @@ export class AssistantClientAdmin {
     return this.one(clientId, now);
   }
 
+  /** Ends one member's grant; an already revoked one is answered with its first `revokedAt`, and another member's is NOT_FOUND. */
+  async revokeGrant(partyId: string, grantId: string, reason: string, by: Actor, now: Date): Promise<{ id: string; revokedAt: string }> {
+    await revokeGrant(this.db, this.audit, { grantId, partyId, by, reason }, now);
+    const r =
+      isUuidShape(grantId) && isUuidShape(partyId)
+        ? await this.db.query<{ id: string; revoked_at: string | Date }>(`select id, revoked_at from agent.grant where id = $1 and party_id = $2`, [grantId, partyId])
+        : undefined;
+    const g = r?.rows[0];
+    if (!g) throw new DomainError('NOT_FOUND', 'Grant not found');
+    return { id: g.id, revokedAt: iso(g.revoked_at) };
+  }
+
+  /** The calls of one member's grant, as the member reads them; another member's grant is NOT_FOUND. */
+  activity(partyId: string, grantId: string, query: Record<string, string>, now: Date): Promise<ActivityPage> {
+    return grantActivity(this.db, partyId, grantId, query, now);
+  }
+
   /** The client row, held until the commit. */
   private async lock(tx: SqlClient, clientId: string): Promise<ClientStatus> {
     const r = await tx.query<{ status: ClientStatus }>('select status from agent.client where client_id = $1 for update', [clientId]);
@@ -125,19 +146,26 @@ export class AssistantClientAdmin {
   }
 }
 
-/** The body of a block or an unblock: the client id is a URL, so it travels here and not in the path. */
-function decision(req: HttpRequest): { clientId: string; reason: string } {
+/** Every write here takes a key and the staff member's reason. */
+function reasonOf(req: HttpRequest): string {
   requireIdempotencyKey(req);
-  const b = (req.body ?? {}) as { clientId?: unknown; reason?: unknown };
-  const clientId = typeof b.clientId === 'string' ? b.clientId : '';
-  if (!clientId || clientId.length > MAX_CLIENT_ID) throw new DomainError('VALIDATION_FAILED', 'clientId is required');
+  const b = (req.body ?? {}) as { reason?: unknown };
   const reason = typeof b.reason === 'string' ? b.reason.trim() : '';
   if (!reason || reason.length > MAX_REASON) throw new DomainError('VALIDATION_FAILED', `reason must be 1 to ${MAX_REASON} characters`);
+  return reason;
+}
+
+/** The body of a block or an unblock: the client id is a URL, so it travels here and not in the path. */
+function decision(req: HttpRequest): { clientId: string; reason: string } {
+  const reason = reasonOf(req);
+  const b = (req.body ?? {}) as { clientId?: unknown };
+  const clientId = typeof b.clientId === 'string' ? b.clientId : '';
+  if (!clientId || clientId.length > MAX_CLIENT_ID) throw new DomainError('VALIDATION_FAILED', 'clientId is required');
   return { clientId, reason };
 }
 
-/** Staff only. The two writes are also in STAFF_STEP_UP_OPS; no flag gates them, so staff can block whatever `mcp.enabled` says. */
-export function assistantClientHandlers(admin: AssistantClientAdmin): Record<'listAdminAssistantClients' | 'blockAdminAssistantClient' | 'unblockAdminAssistantClient', Handler> {
+/** Staff only. The writes are also in STAFF_STEP_UP_OPS; no flag gates them, so staff can block or revoke whatever `mcp.enabled` says. */
+export function assistantClientHandlers(admin: AssistantClientAdmin): Record<'listAdminAssistantClients' | 'blockAdminAssistantClient' | 'unblockAdminAssistantClient' | 'listAdminAgentGrantActivity' | 'revokeAdminAgentGrant', Handler> {
   return {
     listAdminAssistantClients: route(async (req) => {
       requireStaff(req, ...READ_ROLES);
@@ -154,6 +182,14 @@ export function assistantClientHandlers(admin: AssistantClientAdmin): Record<'li
       const p = requireStaff(req, ...WRITE_ROLES);
       const { clientId, reason } = decision(req);
       return ok(await admin.unblock(clientId, reason, staffActor(p), req.now));
+    }),
+    listAdminAgentGrantActivity: route(async (req) => {
+      requireStaff(req, ...READ_ROLES);
+      return ok(await admin.activity(req.params['id'] ?? '', req.params['grantId'] ?? '', req.query, req.now));
+    }),
+    revokeAdminAgentGrant: route(async (req) => {
+      const p = requireStaff(req, ...WRITE_ROLES);
+      return ok(await admin.revokeGrant(req.params['id'] ?? '', req.params['grantId'] ?? '', reasonOf(req), staffActor(p), req.now));
     }),
   };
 }

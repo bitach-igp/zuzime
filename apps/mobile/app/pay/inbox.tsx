@@ -1,7 +1,7 @@
 // M18 request inbox: what the member owes (pay or decline) and what they asked for, then history.
 // Names and notes are other members' text: shown as written.
 // T-1960: paying like an earlier send asks first; a screen that was left while the lists were read pays nothing.
-import { useEffect } from 'react';
+import { Fragment, useEffect } from 'react';
 import { View } from 'react-native';
 import { Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
@@ -34,6 +34,8 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
     );
   }
   const v = inboxView(s.requests, me);
+  // T-1281 (REQ-PAY-003): a paid request can end held, and this screen is where it was sent from.
+  const held = s.result?.state === 'pending_hold' && s.holdOver !== s.result.id ? s.result : undefined;
   const date = (iso: string) => new Date(iso).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US');
   // To a screen reader each button says who asks and how much, after the words that are seen.
   const named = (action: string, r: (typeof v.owed)[number]) => `${action}. ${askLine(r, locale)}`;
@@ -43,8 +45,16 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
       <RepeatNotice model={model} />
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="inbox-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="inbox-error" /> : null}
+      {s.mode === 'error' ? <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.load()} testID="inbox-retry" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="inbox-notice" /> : null}
-      {s.requests.length === 0 ? <EmptyState title={t('pay.inbox.empty.title', locale)} body={t('pay.inbox.empty.body', locale)} /> : null}
+      {held ? (
+        <Card testID="inbox-hold">
+          <Txt variant="title2">{formatMoney(held.amount, locale)}</Txt>
+          {held.holdReleasesAt ? <Banner tone="warning" body={t('pay.hold.banner', locale, { until: new Date(held.holdReleasesAt).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US') })} /> : null}
+          <Button label={t('pay.hold.cancel', locale)} variant="destructive" onPress={() => void model.cancelHold()} loading={s.busy} testID="inbox-cancel-hold" />
+        </Card>
+      ) : null}
+      {s.mode === 'ready' && s.requests.length === 0 ? <EmptyState title={t('pay.inbox.empty.title', locale)} body={t('pay.inbox.empty.body', locale)} /> : null}
       {v.owed.length ? (
         <View testID="inbox-owed" style={{ gap: th.space[3] }}>
           <SectionTitle title={t('pay.inbox.owed', locale)} />
@@ -83,9 +93,17 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
       {v.history.length ? (
         <Card testID="inbox-history">
           {v.history.map((r, i) => {
-            // Who asked and the note, each on its own line.
-            const subtitle = [askedByLine(r, locale), r.note].filter(Boolean).join('\n');
-            return <ListRow key={r.id} title={formatMoney(r.amount, locale)} {...(subtitle ? { subtitle } : {})} trailing={t(`pay.inbox.status.${r.status}`, locale)} last={i === v.history.length - 1} />;
+            // T-1281 (REQ-PAY-004): an expired request has a way on. Who asked can ask again; the other is told to have them ask.
+            const expired = r.status === 'expired';
+            const mine = r.requesterPartyId === me;
+            // Who asked, the note and that line, each on its own line.
+            const subtitle = [askedByLine(r, locale), r.note, expired && !mine ? t('pay.inbox.expired.theirs', locale) : undefined].filter(Boolean).join('\n');
+            return (
+              <Fragment key={r.id}>
+                <ListRow title={formatMoney(r.amount, locale)} {...(subtitle ? { subtitle } : {})} trailing={t(`pay.inbox.status.${r.status}`, locale)} last={i === v.history.length - 1} />
+                {expired && mine ? <Button label={t('pay.inbox.askAgain', locale)} variant="tertiary" accessibilityLabel={t('pay.inbox.askAgain.label', locale, { amount: formatMoney(r.amount, locale) })} onPress={() => model.askAgain(r.id)} testID={`inbox-again-${r.id}`} /> : null}
+              </Fragment>
+            );
           })}
         </Card>
       ) : null}

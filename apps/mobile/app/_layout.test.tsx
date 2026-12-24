@@ -434,9 +434,15 @@ describe('the app binds no emergency case operation (T-1856)', () => {
 });
 
 describe('the built app binds the eSIM usage read (T-1972, TST-ESIM-001)', () => {
-  it('has getUsage, which answers as unavailable while there is no usage read', async () => {
+  it('the deps carry no unbound eSIM entry: the usage read asks the API for the orders (T-1836)', async () => {
     const { createRootDeps } = await layoutFor('preview');
-    await expect(createRootDeps(config).api.esim.getUsage('8997200000012345678')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', status: 503 });
+    const asked: string[] = [];
+    const fetch = (async (url: URL) => {
+      asked.push(new URL(url).pathname + new URL(url).search);
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    await expect(createRootDeps(config, { fetch }).api.esim.getUsage('8997200000012345678')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
+    expect(asked).toEqual(['/addon-orders?kind=esim']);
   });
 
   it('no cast stands between the layout and the type of what sdkApi is given', () => {
@@ -2718,7 +2724,7 @@ const HELD: [route: string, at: string, screen: Held][] = [
   ['settings/funding-links', '/settings/funding-links', { view: view(() => import('./settings/funding-links.tsx'), 'FundingLinksView'), ready: { mode: 'ready', funders: [], funded: [] }, writes: { 'ending a link': { busy: 'l' } } }],
   ['settings/sign-in-methods', '/settings/sign-in-methods', { view: view(() => import('./settings/sign-in-methods.tsx'), 'SignInMethodsView'), ready: { mode: 'ready', methods: [], busy: false, hasBrowser: true }, writes: { 'adding or removing a method': { busy: true } }, reads: { 'the provider\'s page open, which leaving ends': { adding: 'google', methods: [{ provider: 'google', linked: false }] } } }],
   ['settings/passkeys', '/settings/passkeys', { view: view(() => import('./settings/passkeys.tsx'), 'PasskeysView'), ready: { passkeys: { mode: 'ready', items: [] }, devices: { mode: 'ready', items: [] }, canAdd: true, adding: false, busy: false, reading: false }, writes: { 'removing a passkey or signing a device out': { busy: true }, 'adding a passkey': { adding: true } }, reads: { 'the lists read again': { reading: true } } }],
-  ['settings/assistants/index', '/settings/assistants', { view: view(() => import('./settings/assistants/index.tsx'), 'AssistantsView'), ready: { status: 'ready', grants: [] }, writes: { 'revoking a grant': { grants: [{ id: 'g', clientName: 'c', clientId: 'x', scopes: [], createdAt: '2026-11-01T00:00:00Z', revoking: true }] } } }],
+  ['settings/assistants/index', '/settings/assistants', { view: view(() => import('./settings/assistants/index.tsx'), 'AssistantsView'), ready: { status: 'ready', grants: [], activity: {} }, writes: { 'revoking a grant': { grants: [{ id: 'g', clientName: 'c', clientId: 'x', scopes: [], createdAt: '2026-11-01T00:00:00Z', revoking: true }] } } }],
   ['settings/assistants/proposal', '/settings/assistants/proposal', { view: view(() => import('./settings/assistants/proposal.tsx'), 'ProposalView'), ready: { mode: 'ready', items: [], busy: false, needsStepUp: false }, extra: () => ({ load: async () => undefined }), writes: { 'approving or declining': { busy: true } } }],
   ['connect/[id]', '/connect/x', { view: view(() => import('./connect/[id].tsx'), 'ConnectView'), ready: { mode: 'ready', busy: false, needsStepUp: false, kept: [], request: { client: { name: 'n' }, scopes: [] } }, writes: { 'connecting or declining': { busy: true } } }],
 ];
@@ -3012,12 +3018,12 @@ describe('TST-PAY-001 a consent owed on a pay step, and back (T-1754, REQ-AUTH-0
       ...deps.api,
       club: { getCapabilities: async () => ({ entitlements: {}, features: {} }) },
       // T-1960: what is read before a send; nothing earlier on it.
-      perDiem: { ...deps.api.perDiem, list: async () => ({ items: [] }) },
-      wallet: { ...deps.api.wallet, listTransactions: async () => ({ items: [] }) },
+      perDiem: { ...deps.api.perDiem, list: async () => ({ items: [], alsoSentFrom: [] }) },
       legal: { documents: async () => ({ items: [doc] }), mine: async () => ({ accepted: [], pending: accepted ? [] : [{ ...doc, reason: 'material_change' }] }), record: async () => void (accepted = true) },
       pay: {
         listAccounts: async () => ({ items: [{ id: 'a', currency: 'ILS', settled: balance, holds: { minor: '0', currency: 'ILS' }, available: balance }] }),
         listRequests: async () => ({ items: [] }),
+        listSends: async () => ({ items: [] }),
         resolveRecipient: async () => ({ partyId: BOB, displayName: 'Bob E.', canReceive: true }),
         preview: async (i: { amount: unknown }) => ({ amount: i.amount, received: i.amount }),
         send: async (i: { amount: unknown }) => {

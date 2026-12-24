@@ -174,11 +174,19 @@ describe('TST-PAY-001: who may call, and the answer (T-1735)', () => {
     expect(r.status).toBe(201);
     expect(r.body).toStrictEqual({ id: of(r).id, toPartyId: avi.partyId, state: 'settled', amount: { minor: '1000', currency: 'USD' }, createdAt: NOW.toISOString(), recipientName: 'Noa E.', untrusted: { note: '<b>lunch</b>' } });
     expect((await get(noa, of(r).id)).body).toStrictEqual(r.body);
-    expect((await list(noa)).body).toStrictEqual({ items: [r.body] });
+    expect((await list(noa)).body).toStrictEqual({ items: [r.body], serverTime: NOW.toISOString() });
     const workflow = (await db.query<{ workflow_id: string }>('select workflow_id from ops.per_diem_send where id = $1', [of(r).id])).rows[0]!.workflow_id;
     // T-1960: the recipient's id is in `toPartyId` (asserted above) and nowhere else.
     const all = bytes([r.body, (await list(noa)).body, (await close(noa, key)).body]).replaceAll(`"toPartyId":"${avi.partyId}"`, '');
     for (const hidden of [noa.partyId, avi.partyId, noa.enrolment, avi.enrolment, noa.account, avi.account, workflow, key]) expect(all).not.toContain(hidden);
+  });
+
+  // T-2049: the app judges how long ago a send was by this, never by the device's clock.
+  it('the list carries the time of the request by the server\'s clock, beside what the sends record', async () => {
+    const noa = await student();
+    await send(noa, to(await student()));
+    const later = new Date(NOW.getTime() + 60_000);
+    expect((await list(noa, { now: later })).body).toMatchObject({ serverTime: later.toISOString(), items: [{ createdAt: NOW.toISOString() }] });
   });
 
   it('a held send says when it releases and that nothing is set aside', async () => {
@@ -267,7 +275,7 @@ describe('TST-PAY-001: who may call, and the answer (T-1735)', () => {
     }
     expect(bytes(await cancel(noa, 'not-an-id'))).toBe(bytes(none));
     for (const enrolment of [dan.enrolment, 'not-an-id', uuidv7(NOW)]) expect(bytes(await list(noa, { enrolment }))).toBe(bytes(none));
-    expect((await list(noa, { enrolment: second })).body).toStrictEqual({ items: [] });
+    expect((await list(noa, { enrolment: second })).body).toStrictEqual({ items: [], serverTime: NOW.toISOString() });
     expect(of(await get(noa, id)).state).toBe('held');
     // The start: another member's enrolment is refused by the sender's rule, with a new key.
     expect(refused(await send(dan, to(avi), { enrolment: noa.enrolment }))).toEqual([404, 'NOT_FOUND']);

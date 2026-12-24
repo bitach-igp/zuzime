@@ -4,7 +4,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type GrantCall, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -32,7 +32,7 @@ const seedCustomers = (): CustomerRecord[] => [
       { document: 'terms', version: '2026-09-01', acceptedAt: T0 },
       { document: 'privacy', version: '2026-09-01', acceptedAt: T0 },
     ],
-    grants: [{ id: 'grant-1', clientName: 'Trip Planner', scopes: ['balances:read', 'esim:read'], lastUsedAt: '2026-10-31T20:00:00Z' }],
+    grants: [{ id: 'grant-1', clientName: 'Trip Planner', scopes: ['balances:read', 'esim:read'], createdAt: T0, lastUsedAt: '2026-10-31T20:00:00Z' }],
     feeAuthorizations: [],
     audit: [
       { at: T0, actor: 'system', action: 'account.created' },
@@ -61,6 +61,14 @@ const seedCustomers = (): CustomerRecord[] => [
   },
 ];
 
+// The seeded grant's calls, newest first, one an hour: more than a page, so the demo shows its Next link.
+const CALL_PAGE = 50;
+const DEMO_CALLS: readonly (readonly [string, GrantCall['outcome']])[] = [['get_balances', 'done'], ['get_esim_usage', 'done'], ['unknown', 'refused'], ['get_balances', 'limited'], ['get_esim_usage', 'failed']];
+const seedCalls = (): GrantCall[] =>
+  Array.from({ length: 60 }, (_, i) => {
+    const [tool, outcome] = DEMO_CALLS[i % DEMO_CALLS.length]!;
+    return { tool, outcome, at: new Date(Date.parse('2026-10-31T20:00:00Z') - i * 3_600_000).toISOString() };
+  });
 const seedAlerts = (customers: readonly CustomerRecord[]): Alert[] => [
   { id: 'alert-1', kind: 'structuring', severity: 'high', status: 'open', partyId: customers[0]!.partyId, summary: '10 sends of ₪490 within one hour', openedAt: '2026-10-31T11:00:00Z' },
   { id: 'alert-2', kind: 'kyc_manual_review', severity: 'medium', status: 'open', summary: 'Document name differs from roster name', openedAt: '2026-10-30T09:30:00Z' },
@@ -251,6 +259,28 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     async getCustomer(partyId) {
       const c = customers.find((x) => x.partyId === partyId);
       return c ? { ...structuredClone(c), ...(flag(RISK_FLAG).on ? { riskTier: tierOf(partyId) } : {}) } : undefined;
+    },
+    // As the API (T-1874): compliance or admin; only that customer's grant; an already revoked one keeps its date and adds no row.
+    async revokeCustomerGrant(partyId, grantId, reason, key, by, now) {
+      if (!by.roles.includes('compliance') && !by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Needs one of: compliance, admin');
+      const why = reason.trim();
+      if (key.length < 8 || key.length > 128 || !why || why.length > 500) throw new AdminDataError('INVALID', 'An idempotency key and a reason of 1 to 500 characters are required');
+      const c = customers.find((x) => x.partyId === partyId);
+      const g = c?.grants.find((x) => x.id === grantId);
+      if (!c || !g) throw new AdminDataError('NOT_FOUND', 'Grant not found');
+      if (!g.revokedAt) {
+        g.revokedAt = now.toISOString();
+        c.audit.push({ at: g.revokedAt, actor: by.subject, action: 'agent.grant.revoke', detail: why });
+        log(by, 'agent.grant.revoke', partyId, now, why);
+      }
+      return { id: g.id, revokedAt: g.revokedAt };
+    },
+    async grantActivity(partyId, grantId, cursor) {
+      if (!customers.find((c) => c.partyId === partyId)?.grants.some((g) => g.id === grantId)) throw new AdminDataError('NOT_FOUND', 'Grant not found');
+      if (cursor !== undefined && cursor !== String(CALL_PAGE)) throw new AdminDataError('INVALID', 'cursor is not one this API gave', 'cursor');
+      const calls = grantId === 'grant-1' ? seedCalls() : [];
+      const end = Number(cursor ?? 0) + CALL_PAGE;
+      return { items: calls.slice(end - CALL_PAGE, end), ...(calls.length > end ? { nextCursor: String(end) } : {}) };
     },
     ...memoryRiskTiers(() => flag(RISK_FLAG).on, (id) => customers.some((c) => c.partyId === id), riskTiers, log),
     async listAlerts() {
