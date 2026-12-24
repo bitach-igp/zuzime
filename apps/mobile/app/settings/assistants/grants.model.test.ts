@@ -272,18 +272,43 @@ describe('T-1878 the words for a call', () => {
   const yaml = readFileSync(new URL('../../../../../contracts/openapi.yaml', import.meta.url), 'utf8');
   const names = /\n {4}AgentToolName:\n(?: {6}.*\n)*? {6}enum: \[([^\]]+)\]/.exec(yaml)![1]!.split(',').map((n) => n.trim());
 
-  it('every tool name of the contract has its own phrase in both languages', () => {
+  const deeds = names.filter((n) => n !== 'unknown');
+  /** Every outcome but done, with one a newer server may send. */
+  const notDone = ['refused', 'limited', 'failed', 'pending'];
+
+  it('every tool name of the contract has its own done phrase and tried phrase in both languages', () => {
     expect(names).toContain('get_balances');
     expect(names).toContain('unknown');
-    for (const name of names) {
-      expect(toolCopy(name), name).toBe(`grants.activity.tool.${name}`);
-      for (const locale of ['en', 'he'] as const) expect(COPY[locale][toolCopy(name)], `${locale} ${name}`).toBeTruthy();
+    for (const name of deeds) {
+      expect(toolCopy(name, 'done'), name).toBe(`grants.activity.tool.${name}`);
+      expect(toolCopy(name, 'failed'), name).toBe(`grants.activity.tried.${name}`);
     }
-    for (const locale of ['en', 'he'] as const) expect(new Set(names.map((n) => COPY[locale][toolCopy(n)])).size).toBe(names.length);
+    for (const outcome of ['done', ...notDone]) expect(toolCopy('unknown', outcome), outcome).toBe('grants.activity.tool.unknown');
+    for (const locale of ['en', 'he'] as const) {
+      const phrases = [...deeds.flatMap((n) => [toolCopy(n, 'done'), toolCopy(n, 'failed')]), toolCopy('unknown', 'done')].map((key) => COPY[locale][key]);
+      expect(phrases.every(Boolean), locale).toBe(true);
+      expect(new Set(phrases).size, locale).toBe(phrases.length);
+    }
+  });
+
+  it.each([
+    ['reads', { get_balances: 'Tried to look at your balances', list_transactions: 'Tried to look at your transactions', spending_summary: 'Tried to look at a summary of your spending', get_card_status: 'Tried to check whether your card is frozen', get_esim_usage: 'Tried to look at your eSIM usage' }],
+    ['card actions', { freeze_card: 'Tried to freeze your card', unfreeze_card: 'Tried to unfreeze your card' }],
+    ['proposals', { propose_limit_change: 'Tried to propose a limit change', propose_p2p: 'Tried to propose a payment', propose_load: 'Tried to propose adding money' }],
+  ])('%s: a call that was not done reads as tried, never as done', (_family, tried) => {
+    for (const [name, words] of Object.entries(tried)) {
+      for (const outcome of notDone) {
+        expect(COPY.en[toolCopy(name, outcome)], `${name} ${outcome}`).toBe(words);
+        for (const locale of ['en', 'he'] as const) expect(COPY[locale][toolCopy(name, outcome)], `${locale} ${name} ${outcome}`).not.toBe(COPY[locale][toolCopy(name, 'done')]);
+        expect(COPY.he[toolCopy(name, outcome)], name).toMatch(/^ניסה /);
+      }
+    }
   });
 
   it('a name that is not listed reads as the general phrase', () => {
-    for (const name of ['send_everything', 'constructor', 'toString', '']) expect(toolCopy(name), name).toBe('grants.activity.tool.unknown');
+    for (const name of ['send_everything', 'constructor', 'toString', '']) {
+      for (const outcome of ['done', 'refused']) expect(toolCopy(name, outcome), name).toBe('grants.activity.tool.unknown');
+    }
   });
 
   it('an outcome is said only when the call was not done, and an unlisted one reads as not gone through', () => {

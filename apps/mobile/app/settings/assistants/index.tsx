@@ -88,7 +88,7 @@ function Activity({ id, list, onMore }: { id: string; list: GrantActivity; onMor
         return (
           // Calls have no id of their own, and the list only grows at its end.
           <View key={i} testID={`grant-${id}-call-${i}`}>
-            <Txt variant="body">{t(toolCopy(call.tool), locale)}</Txt>
+            <Txt variant="body">{t(toolCopy(call.tool, call.outcome), locale)}</Txt>
             <Txt variant="caption" tone="secondary">
               {outcome ? `${t(outcome, locale)} · ` : ''}
               {t(when.key, locale, when.vars)}

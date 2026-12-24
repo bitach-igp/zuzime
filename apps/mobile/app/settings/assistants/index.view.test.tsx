@@ -47,9 +47,9 @@ describe('assistants screen activity (T-1878)', () => {
     await press('activity-g1');
     expect(rows()).toEqual([
       ['Looked at your balances', '30 min ago'],
-      ['Proposed a payment', 'Refused · 2 h ago'],
-      ['Froze your card', 'Stopped: too many requests · 2 days ago'],
-      ['Asked to unfreeze your card', 'Did not go through · 3 days ago'],
+      ['Tried to propose a payment', 'Refused · 2 h ago'],
+      ['Tried to freeze your card', 'Stopped: too many requests · 2 days ago'],
+      ['Tried to unfreeze your card', 'Did not go through · 3 days ago'],
       ['Tried something it cannot do here', 'Refused · 4 days ago'],
       ['Tried something it cannot do here', '5 days ago'],
     ]);
@@ -65,9 +65,20 @@ describe('assistants screen activity (T-1878)', () => {
     expect(rows()).toHaveLength(calls.length);
     for (const c of calls.filter((x) => x.tool !== 'unknown')) expect(document.body.innerHTML).not.toContain(c.tool);
     expect(document.body.textContent).not.toMatch(/\b(unknown|done|refused|limited|failed)\b/);
-    expect(rows()[1]![0]).toBe(t('grants.activity.tool.propose_p2p', locale));
+    expect(rows()[1]![0]).toBe(t('grants.activity.tried.propose_p2p', locale));
     expect(rows()[1]![1]).toContain(t('grants.activity.outcome.refused', locale));
     expect(rows()[1]![1]).toContain(t('time.hoursAgo', locale, { n: 2 }));
+  });
+
+  it.each(['en', 'he'] as const)('%s: a row that was not done never states the deed as done', async (locale) => {
+    const deeds = ['get_balances', 'list_transactions', 'spending_summary', 'get_card_status', 'get_esim_usage', 'freeze_card', 'unfreeze_card', 'propose_limit_change', 'propose_p2p', 'propose_load'] as const;
+    const notDone = ['refused', 'limited', 'failed', 'pending' as AgentActivity['outcome']] as const;
+    const items = deeds.flatMap((tool) => notDone.map((outcome): AgentActivity => ({ tool, outcome, at: '2026-11-01T08:30:00Z' })));
+    await mount(async () => ({ items }), locale);
+    await press('activity-g1');
+    expect(rows().map((r) => r[0])).toEqual(items.map((c) => t(`grants.activity.tried.${c.tool as (typeof deeds)[number]}`, locale)));
+    const done = new Set<string>(deeds.map((tool) => t(`grants.activity.tool.${tool}`, locale)));
+    expect(rows().filter((r) => done.has(r[0]!))).toEqual([]);
   });
 
   it('"Show more" is there while there is a next page and gone after it', async () => {

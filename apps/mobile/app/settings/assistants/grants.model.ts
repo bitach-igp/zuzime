@@ -34,20 +34,20 @@ export interface GrantsState {
   activity: Readonly<Record<string, GrantActivity>>;
 }
 
-const TOOL_COPY = new Map<string, CopyKey>(
-  Object.entries({
-    get_balances: 'grants.activity.tool.get_balances',
-    list_transactions: 'grants.activity.tool.list_transactions',
-    spending_summary: 'grants.activity.tool.spending_summary',
-    get_card_status: 'grants.activity.tool.get_card_status',
-    get_esim_usage: 'grants.activity.tool.get_esim_usage',
-    freeze_card: 'grants.activity.tool.freeze_card',
-    unfreeze_card: 'grants.activity.tool.unfreeze_card',
-    propose_limit_change: 'grants.activity.tool.propose_limit_change',
-    propose_p2p: 'grants.activity.tool.propose_p2p',
-    propose_load: 'grants.activity.tool.propose_load',
-    unknown: 'grants.activity.tool.unknown',
-  } satisfies Record<AgentActivity['tool'], CopyKey>),
+/** The tools with a phrase of their own: `grants.activity.tool.*` says it was done, `grants.activity.tried.*` that it was tried. */
+const TOOLS = new Set<string>(
+  Object.keys({
+    get_balances: true,
+    list_transactions: true,
+    spending_summary: true,
+    get_card_status: true,
+    get_esim_usage: true,
+    freeze_card: true,
+    unfreeze_card: true,
+    propose_limit_change: true,
+    propose_p2p: true,
+    propose_load: true,
+  } satisfies Record<Exclude<AgentActivity['tool'], 'unknown'>, true>),
 );
 
 const OUTCOME_COPY = new Map<string, CopyKey>(
@@ -58,8 +58,8 @@ const OUTCOME_COPY = new Map<string, CopyKey>(
   } satisfies Record<Exclude<AgentActivity['outcome'], 'done'>, CopyKey>),
 );
 
-/** What a call did, in the member's words; a name this version does not list gets the general phrase. */
-export const toolCopy = (tool: string): CopyKey => TOOL_COPY.get(tool) ?? 'grants.activity.tool.unknown';
+/** A call in the member's words: the deed only for one that was done. A name this version does not list gets the general phrase. */
+export const toolCopy = (tool: string, outcome: string): CopyKey => (TOOLS.has(tool) ? (`grants.activity.${outcome === 'done' ? 'tool' : 'tried'}.${tool}` as CopyKey) : 'grants.activity.tool.unknown');
 
 /** Said beside a call that was not done; nothing for one that was. */
 export const outcomeCopy = (outcome: string): CopyKey | undefined => (outcome === 'done' ? undefined : (OUTCOME_COPY.get(outcome) ?? 'grants.activity.outcome.failed'));
