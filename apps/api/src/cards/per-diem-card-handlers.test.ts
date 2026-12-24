@@ -229,3 +229,61 @@ describe('GET /per-diem refused: recentPerDiemSends (TST-PAY-005, T-1960)', () =
     expect(r.body).not.toHaveProperty('recentPerDiemSends');
   });
 });
+
+// T-2048: the list names each other enrolment the caller sent from inside 24 hours, so that the app reads those sends too.
+describe('GET /per-diem: alsoSentFrom (TST-PAY-005, T-2048)', () => {
+  const HOURS_24 = 24 * 3_600_000;
+  type Listed = { items: { enrolmentId: string }[]; alsoSentFrom: { enrolmentId: string; institutionName: string }[] };
+  const listOf = async (who: Person) => (await call(on, who, 'GET', '/v1/per-diem')).body as Listed;
+  const elsewhere = async (who: Person) => (await listOf(who)).alsoSentFrom.map((e) => e.enrolmentId).sort();
+  const sendFrom = (from: Person, enrolment: string, age = 60_000) => {
+    const at = new Date(NOW.getTime() - age);
+    return db.transaction((tx) =>
+      insertSend(tx, mintSendIds(at), { fromPartyId: from.partyId, idempotencyKey: `ended-${uuidv7()}`, senderEnrolmentId: enrolment, recipientEnrolmentId: uuidv7(), toPartyId: uuidv7(), amount: money(100n, 'USD'), market: 'IL', state: 'started', now: at }),
+    );
+  };
+  const end = (enrolment: string, status = 'removed') => db.query('update org.member set status = $2 where id = $1', [enrolment, status]);
+
+  it.each(['removed', 'declined', 'invited'])('names an enrolment that has since ended (%s), and its send is read', async (status) => {
+    const caller = await person(on, `+9725012223${['removed', 'declined', 'invited'].indexOf(status)}1`);
+    const w = await enrol(caller.partyId, { card: false });
+    const send = await sendFrom(caller, w.enrolment);
+    await end(w.enrolment, status);
+    const listed = await listOf(caller);
+    expect([listed.items, listed.alsoSentFrom]).toEqual([[], [{ enrolmentId: w.enrolment, institutionName: 'Yeshivat Example' }]]);
+    const read = await call(on, caller, 'GET', `/v1/per-diem/${w.enrolment}/sends`);
+    expect([read.status, (read.body as { items: { id: string }[] }).items.map((s) => s.id)]).toEqual([200, [send.id]]);
+  });
+
+  it('names a current enrolment that holds no account any more, once however many sends; one in items is not named again', async () => {
+    const caller = await person(on, '+972501222341');
+    const listed = await enrol(caller.partyId, { card: false });
+    const unheld = await enrol(caller.partyId, { card: false, account: false });
+    for (const e of [listed, unheld, unheld]) await sendFrom(caller, e.enrolment);
+    const body = await listOf(caller);
+    expect([body.items.map((i) => i.enrolmentId), body.alsoSentFrom.map((e) => e.enrolmentId)]).toEqual([[listed.enrolment], [unheld.enrolment]]);
+  });
+
+  it('takes both edges of the 24 hours and nothing older', async () => {
+    const caller = await person(on, '+972501222342');
+    const old = await enrol(caller.partyId, { card: false });
+    const edge = await enrol(caller.partyId, { card: false });
+    const now = await enrol(caller.partyId, { card: false });
+    await sendFrom(caller, old.enrolment, HOURS_24 + 1);
+    await sendFrom(caller, edge.enrolment, HOURS_24);
+    await sendFrom(caller, now.enrolment, 0);
+    for (const e of [old, edge, now]) await end(e.enrolment);
+    expect(await elsewhere(caller)).toEqual([edge.enrolment, now.enrolment].sort());
+  });
+
+  it("names none of another member's, and theirs cannot be read", async () => {
+    const caller = await person(on, '+972501222343');
+    const other = await person(on, '+972501222344');
+    const w = await enrol(other.partyId, { card: false });
+    await sendFrom(other, w.enrolment);
+    await end(w.enrolment);
+    expect(await elsewhere(caller)).toEqual([]);
+    expect((await call(on, caller, 'GET', `/v1/per-diem/${w.enrolment}/sends`)).status).toBe(404);
+    expect(await elsewhere(other)).toEqual([w.enrolment]);
+  });
+});

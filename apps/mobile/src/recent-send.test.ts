@@ -22,7 +22,7 @@ interface World {
   pages: unknown[];
 }
 function lists(over: Partial<World> = {}) {
-  const world: World = { perDiems: { items: [] }, sends: {}, serverTime: NOW.toISOString(), pages: [{ items: [] }], ...over };
+  const world: World = { perDiems: { items: [], alsoSentFrom: [] }, sends: {}, serverTime: NOW.toISOString(), pages: [{ items: [] }], ...over };
   const timed = (v: unknown) => (v instanceof Error || typeof v !== 'object' || v === null || world.serverTime === undefined ? v : { serverTime: world.serverTime, ...v });
   const calls: string[] = [];
   const answer = (v: unknown) => (v instanceof Error ? Promise.reject(v) : v === 'never' ? new Promise<never>(() => undefined) : Promise.resolve(v));
@@ -37,7 +37,7 @@ function lists(over: Partial<World> = {}) {
 }
 const read = (api: RecentLists, amount = usd('5000'), toPartyId = BOB) => readRecentSends(api, { toPartyId, amount });
 const ids = async (api: RecentLists, amount = usd('5000'), toPartyId = BOB) => (await read(api, amount, toPartyId)).sends.map((s) => s.id);
-const two = { items: [{ enrolmentId: 'e1', institutionName: 'School 1' }, { enrolmentId: 'e2', institutionName: 'School 2' }] };
+const two = { items: [{ enrolmentId: 'e1', institutionName: 'School 1' }, { enrolmentId: 'e2', institutionName: 'School 2' }], alsoSentFrom: [] };
 
 afterEach(() => vi.useRealTimers());
 
@@ -119,6 +119,39 @@ describe('what matches (TST-PAY-005)', () => {
     const { api, calls } = lists({ pages: [{ items: [row('one', { createdAt: ago(1) })], nextCursor: '1' }, { items: [], nextCursor: '2' }, { items: [row('two')] }] });
     expect((await ids(api)).sort()).toEqual(['one', 'two']);
     expect(calls.filter((c) => c.startsWith('page'))).toEqual(['page 0', 'page 1', 'page 2']);
+  });
+});
+
+// T-2048: an enrolment that has since ended is not in `items`; the list names it in `alsoSentFrom`.
+describe('a send from an enrolment that has since ended (TST-PAY-005)', () => {
+  const past = { enrolmentId: 'e9', institutionName: 'Old School' };
+
+  it('is read and matched', async () => {
+    const { api, calls } = lists({ perDiems: { items: [], alsoSentFrom: [past] }, sends: { e9: { items: [diem('gone'), diem('other', { toPartyId: CAL })] } } });
+    const got = await read(api);
+    expect([got.sends.map((s) => [s.id, s.source]), got.unread]).toEqual([[['gone', 'per_diem']], []]);
+    expect(calls).toContain('sends e9');
+  });
+
+  it('a read of its sends that fails is named as not checked', async () => {
+    const { api } = lists({ perDiems: { items: [], alsoSentFrom: [past] }, sends: { e9: new Error('lost') } });
+    expect((await read(api)).unread).toEqual([{ list: 'per_diem', ...past }]);
+  });
+
+  it('one that is in both is read once', async () => {
+    const { api, calls } = lists({ perDiems: { ...two, alsoSentFrom: [two.items[0]] } });
+    await read(api);
+    expect(calls.filter((c) => c === 'sends e1')).toHaveLength(1);
+  });
+
+  it.each([
+    ['absent', {}],
+    ['no list', { alsoSentFrom: 'none' }],
+    ['an entry with no id', { alsoSentFrom: [{}] }],
+  ])('with `alsoSentFrom` %s the per-diems were not checked, and those listed are still read', async (_name, extra) => {
+    const { api } = lists({ perDiems: { items: two.items, ...extra }, sends: { e1: { items: [diem('d')] } } });
+    const got = await read(api);
+    expect([got.sends.map((s) => s.id), got.unread]).toEqual([['d'], [{ list: 'per_diems' }]]);
   });
 });
 
