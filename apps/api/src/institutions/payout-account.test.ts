@@ -110,4 +110,35 @@ describe('own-name payout accounts (T-0623, TST-INS-012)', () => {
     // The audit names who recorded and who approved each account.
     expect((await app.services.audit.list(inst, 20)).map((e) => e.action).filter((a) => a.startsWith('institution.payout_account'))).toEqual(expect.arrayContaining(['institution.payout_account.record', 'institution.payout_account.approve']));
   });
+
+  it('approving a record that a newer one replaced is a state conflict and changes nothing, whether the newer one waits or is approved (T-2102)', async () => {
+    const inst = await institution();
+    const first = (await record(inst, OWN, 'Yeshivat Example', `acct-${inst}-1`)).body as PayoutAccount;
+    const next = (await record(inst, OTHER, 'Yeshivat Example', `acct-${inst}-2`)).body as PayoutAccount;
+    const approvals = async () => (await db.query<{ account_id: string }>('select p.account_id from org.payout_account_approval p join org.payout_account a on a.id = p.account_id where a.institution_id = $1', [inst])).rows.map((r) => r.account_id);
+    const approved = async () => (await app.services.audit.list(inst, 20)).filter((e) => e.action === 'institution.payout_account.approve').length;
+    const approve = (id: string) => call(CARL, 'POST', `/v1/admin/payout-accounts/${id}/approve`);
+    expect(await approve(first.id)).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT', reason: 'replaced' } });
+    expect([await approvals(), await approved()]).toEqual([[], 0]);
+    expect((await approve(next.id)).body).toMatchObject({ status: 'active' });
+    expect((await approve(first.id)).status).toBe(409);
+    expect([await approvals(), await approved()]).toEqual([[next.id], 1]);
+    // A repeat of an approval that was given answers the record as it stands.
+    await record(inst, OWN, 'Yeshivat Example', `acct-${inst}-3`);
+    expect(await approve(next.id)).toMatchObject({ status: 200, body: { status: 'superseded' } });
+    expect([await approvals(), await approved()]).toEqual([[next.id], 1]);
+  });
+
+  it('the finance summary answers the latest record: no account while it waits, its account once approved (T-2102)', async () => {
+    const inst = await institution();
+    const summary = () => app.services.payoutAccounts.summary(inst);
+    const first = (await record(inst, OWN, 'Yeshivat Example', `acct-${inst}-1`)).body as PayoutAccount;
+    expect(await summary()).toEqual({ changePending: true });
+    await call(CARL, 'POST', `/v1/admin/payout-accounts/${first.id}/approve`);
+    expect(await summary()).toEqual({ account: { ibanMasked: expect.stringMatching(/9999$/), holderName: 'Yeshivat Example' }, changePending: false });
+    const next = (await record(inst, OTHER, 'Yeshivat Example', `acct-${inst}-2`)).body as PayoutAccount;
+    expect(await summary()).toEqual({ changePending: true });
+    await call(CARL, 'POST', `/v1/admin/payout-accounts/${next.id}/approve`);
+    expect(await summary()).toEqual({ account: { ibanMasked: expect.stringMatching(/5678$/), holderName: 'Yeshivat Example' }, changePending: false });
+  });
 });
