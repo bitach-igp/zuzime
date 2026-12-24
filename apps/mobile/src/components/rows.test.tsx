@@ -19,7 +19,7 @@ import { Banner, type BannerTone } from './Banner.tsx';
 import { IconTile, type TileTint } from './IconTile.tsx';
 import * as index from './index.ts';
 import { Button } from './Button.tsx';
-import { ListRow } from './ListRow.tsx';
+import { ListRow, Words } from './ListRow.tsx';
 import { SectionTitle } from './SectionTitle.tsx';
 import { Toggle } from './Toggle.tsx';
 import { Txt } from './Txt.tsx';
@@ -472,6 +472,54 @@ describe('TST-UX-001 a large amount beside an icon (T-1947)', () => {
     phone.width = 320;
     show(row(AMOUNTS[0]!));
     expect(css(screen.getByText(AMOUNTS[0]!)).fontSize).toBe('15px');
+  });
+});
+
+describe('TST-UX-001 money is sized by the widest glyphs of the bundled fonts (T-2042)', () => {
+  /** The widest advance of any weight of Inter or Rubik, as a share of the size (tabular figures), the space included. */
+  const widest = (text: string) =>
+    [...text.replace(/[\u200e\u200f\u2066-\u2069]/g, '')].reduce((sum, ch) => sum + (ch === '₪' ? 0.971 : ch === ',' || ch === '.' ? 0.284 : /\s/.test(ch) ? 0.281 : 0.668), 0);
+  /** As Hebrew writes it: direction marks, and a space that does not break before the symbol. */
+  const AMOUNT = '\u200f\u200e+1,240.50\u00a0\u200f₪';
+  const fits = (el: Element, text: string, fontScale: number, room: number) => expect(parseFloat(css(el).fontSize) * fontScale * widest(text)).toBeLessThanOrEqual(room);
+  /** As written: the default matcher turns a no-break space into a plain one. */
+  const drawnText = (text: string) => screen.getByText(text, { normalizer: (t) => t });
+  const card = 320 - 2 * light.layout.gutter.mobile;
+  const beside = card - 2 * light.space[4] - light.size.tile - light.space[3] - light.icon.size.sm - light.space[3];
+
+  it.each([AMOUNT, '+1,240.50\u00a0₪'])('an amount alone on a screen fits one line at 320 and twice the text size: %s', (amount) => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    show(<Words text={amount} room={card} whole variant="title1" tabular />, 'light', 'he');
+    fits(drawnText(amount), amount, 2, card);
+  });
+
+  it.each([
+    [AMOUNT, 2],
+    ['\u2066−99,999,999.99\u00a0₪\u2069', 2],
+    ['\u2066−99,999,999.99\u00a0₪\u2069', 1.3],
+  ])('an amount under the title beside an icon fits: %s at %f', (amount, fontScale) => {
+    phone.width = 320;
+    phone.fontScale = fontScale;
+    show(<ListRow title="a" icon={{ name: 'gift', tint: 'blue' }} trailing={amount} onPress={nothing} />, 'light', 'he');
+    fits(drawnText(amount), amount, fontScale, beside);
+  });
+
+  it('a sentence gets the size at which the amount in it, symbol and all, is not broken', () => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    const amount = '+1,240.50\u00a0₪';
+    const text = `Back to you: ${amount}`;
+    show(<Words text={text} room={150} variant="title2" />);
+    fits(drawnText(text), amount, 2, 150);
+  });
+
+  it('a button keeps the symbol with its number when it sizes the label', () => {
+    phone.width = 320;
+    phone.fontScale = 2;
+    const amount = '\u200f99,999,999.99\u00a0\u200f₪';
+    show(<Button label={`שליחת ${amount}`} onPress={nothing} wholeNumbers />, 'light', 'he');
+    fits(drawnText(`שליחת ${amount}`), amount, 2, card - 2 * light.space[5]);
   });
 });
 

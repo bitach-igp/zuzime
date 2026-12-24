@@ -13,12 +13,12 @@ import { computeCrowdedSignature } from '@zuz/adapters';
 import { ConfigError, uuidv7 } from '@zuz/domain';
 import { fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { exportJWK, exportPKCS8, generateKeyPair } from 'jose';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from './app.ts';
 import { generateSigningKey } from './auth/tokens.ts';
 import { loadApiConfig, wireOrgSso } from './config.ts';
 import { StaffIdpLinks } from './institutions/staff-idp-link.ts';
-import { drain, main } from './main.ts';
+import { drain, main, withSsoAddresses } from './main.ts';
 import { createRegistry, overridesFromConfig } from './registry.ts';
 import { dispatch } from './server.ts';
 import { createPgDatabase } from './pg.ts';
@@ -328,6 +328,58 @@ describe('org SSO wiring (T-1118)', () => {
     expect(result).toBeUndefined();
     expect(out).toContain('"event":"listening"');
     for (const s of [BEARER, WHSEC, 'sk_t1118_do_not_print', 'org_01A', 'directory_01A', 'staff-alerts@zuz.example']) expect(out).not.toContain(s);
+  });
+
+  // T-1814 (TST-AUTH-008): the console relays both ends of a staff sign-in, so both addresses are its own origin.
+  describe('the sign-in addresses (T-1814)', () => {
+    const SSO_INST = '0192f3a0-0000-7000-8000-000000000001';
+    beforeAll(async () => {
+      await lite.exec(`set session_replication_role = replica;
+        insert into ops.flag_state (key, value, changed_at, approval_id, audit_id) values ('auth.orgSso', true, now(), gen_random_uuid(), gen_random_uuid());
+        reset session_replication_role;`);
+    });
+    afterAll(async () => {
+      await lite.exec(`delete from ops.flag_state where key = 'auth.orgSso'`);
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    /** Boots with one institution directory, then asks for a start and for a callback that holds nothing. */
+    const addresses = async (extra: Record<string, string>) => {
+      await new Promise((r) => setTimeout(r, 250)); // the wire server serves one client at a time; let the closed one go
+      const real = globalThis.fetch;
+      // WorkOS is asked whether the connection is active before a start; this process's own requests go through.
+      vi.stubGlobal('fetch', (async (input, init) => (String(input).startsWith('https://api.workos.com/') ? new Response(JSON.stringify({ data: [{ state: 'active' }] })) : real(input, init))) as typeof fetch);
+      const api = await main({ ...ssoEnv({ [SSO_INST]: rec('org_01A', 'directory_01A', BEARER) }), ...extra, PORT: String(await freePort()) });
+      try {
+        const base = `http://127.0.0.1:${api.port}/v1`;
+        const start = await fetch(`${base}/institutions/${SSO_INST}/sso/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ deviceId: 'd-1', challenge: 'c'.repeat(43) }) });
+        const callback = await fetch(`${base}/sso/callback`, { redirect: 'manual' });
+        return { start: { status: start.status, ...((await start.json()) as { url?: string; code?: string }) }, callback: { status: callback.status, location: callback.headers.get('location') } };
+      } finally {
+        await api.shutdown();
+      }
+    };
+
+    it('are given only with an institution directory and the origin', () => {
+      const origin = 'https://console.example.com';
+      const none = { orgs: {}, staffAlertEmail: 'staff-alerts@zuz.example' };
+      expect(withSsoAddresses(none, origin)).toEqual(none);
+      expect(withSsoAddresses({ orgs: { [SSO_INST]: {} } }, undefined)).toEqual({ orgs: { [SSO_INST]: {} } });
+      expect(withSsoAddresses({ orgs: { [SSO_INST]: {} } }, origin)).toEqual({ orgs: { [SSO_INST]: {} }, consoleUrl: `${origin}/sso/return`, callbackUrl: `${origin}/v1/sso/callback` });
+    });
+
+    it('are both derived from CONSOLE_WEB_ORIGIN', async () => {
+      const { start, callback } = await addresses({ CONSOLE_WEB_ORIGIN: 'https://console.example.com' });
+      expect(start.status).toBe(200);
+      expect(new URL(start.url!).searchParams.get('redirect_uri')).toBe('https://console.example.com/v1/sso/callback');
+      expect(callback).toEqual({ status: 302, location: 'https://console.example.com/sso/return#error=refused' });
+    });
+
+    it('are absent with the origin unset: the app boots and startStaffSso answers FEATURE_OFF', async () => {
+      const { start, callback } = await addresses({});
+      expect(start).toMatchObject({ status: 404, code: 'FEATURE_OFF' });
+      expect(callback.status).toBe(404);
+    });
   });
 });
 
