@@ -2,15 +2,20 @@
 // reports it, for the member (everything) and the enrolment's funder (no memo), behind `wallet.perDiem`. Over the MemberAccountSimulator
 // and PGlite; the port is spied on to count vendor calls. The service writes nothing.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { DomainError, money, uuidv7, type Money } from '@zuz/domain';
-import { MemberAccountSimulator, fixedClock, type MemberAccountTransaction, type MemberAccountView } from '@zuz/ports';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { DomainError, money, Secret, uuidv7, type Money } from '@zuz/domain';
+import { MemberAccountSimulator, fixedClock, MemberAccountError, type MemberAccountTransaction, type MemberAccountView, type MoveInput, type MoveResult } from '@zuz/ports';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { legMemo } from './per-diem-leg.ts';
 import { PerDiemReportService, type PerDiemReport } from './per-diem-report.ts';
+import { PerDiemRecipients } from './per-diem-recipient.ts';
+import { insertSend, mintSendIds } from './per-diem-send-store.ts';
+import { PerDiemSendService, type PerDiemSendDeps } from './per-diem-send.ts';
 
 const NOW = new Date('2026-12-07T09:00:00Z');
 const PROVIDER = 'crowded';
@@ -406,3 +411,256 @@ describe('the report never shows the bank text of our own legs (T-1686)', () => 
     expect(asJson(r).toLowerCase()).not.toContain('p2p-');
   });
 });
+
+// T-1737: a row that is the member's own send names the other person and shows the note, for the two of them only (REQ-WAL-008, REQ-WAL-009, REQ-PAY-008).
+describe('the report names the other person of a member\'s own send (T-1737)', () => {
+  const asJson = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : x));
+  const AT = new Date('2026-11-05T10:00:00Z');
+  /** The sender's opening credit: the simulator's clock before it moves to `AT`. */
+  const AT_CREDIT = '2026-11-01T00:00:00.000Z';
+
+  /** A sender (`w.member`) and a second student of the same home, each with their own funder, and the send service over the same simulator. */
+  async function pair(named: { sender?: string; recipient?: string } = { sender: 'Noa L.', recipient: 'Dov K.' }) {
+    const w = await world();
+    const institutionId = (await db.query<{ institution_id: string }>('select institution_id from org.member where id = $1', [w.enrolmentId])).rows[0]!.institution_id;
+    const to = { party: uuidv7(NOW), funder: uuidv7(NOW), enrolment: uuidv7(NOW) };
+    await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, funder_party_id, status) values ($1, $2, 'Dov Example', $3, $4, 'active')`, [to.enrolment, institutionId, to.party, to.funder]);
+    const opened = await w.sim.openAccount({ subjectId: to.enrolment, homeRef: w.home, owner: { firstName: 'Test', lastName: 'Owner', email: 'owner@example.test', mobile: `+1415558${String(1000 + ++mobiles)}` } }, `open-${to.enrolment}`);
+    if (!('accountRef' in opened)) throw new Error('no account');
+    await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: to.enrolment, provider: PROVIDER, externalId: opened.accountRef });
+
+    const names = new Map<string, string>([...(named.sender ? [[w.member, named.sender] as const] : []), ...(named.recipient ? [[to.party, named.recipient] as const] : [])]);
+    const calls = { names: 0, sends: 0, statuses: 0 };
+    let fail = false;
+    let statusesFail = false;
+    const displayNames = {
+      getMany: async (ids: readonly string[]) => {
+        calls.names += 1;
+        if (fail) throw new Error('cipher');
+        return new Map(ids.map((id) => [id, names.has(id) ? { displayName: names.get(id)! } : {}]));
+      },
+    };
+    const counting = {
+      ...db,
+      query: ((text: string, params?: unknown[]) => {
+        if (text.includes('ops.per_diem_send')) calls.sends += 1;
+        if (text.includes('identity.user_account')) {
+          calls.statuses += 1;
+          if (statusesFail) return Promise.reject(new Error('down'));
+        }
+        return db.query(text, params);
+      }) as TestDatabase['query'],
+    };
+    const flags = new StaticFlags(undefined, { 'wallet.perDiem': true, 'p2p.enabled': true });
+    const service = new PerDiemReportService({ db: counting, flags, port: w.sim, provider: PROVIDER, now: () => NOW, displayNames });
+    const identity: PerDiemSendDeps['identity'] = {
+      findUser: async (partyId) => ({ partyId, status: 'active' }) as Awaited<ReturnType<PerDiemSendDeps['identity']['findUser']>>,
+      getRestriction: async () => undefined,
+    };
+    const kyc: PerDiemSendDeps['kyc'] = { isApproved: async () => true, requireApproved: async () => undefined };
+    const homeOf = async () => w.home;
+    const sends = new PerDiemSendService({
+      db,
+      flags,
+      market: 'IL',
+      transfers: new TransferService(db),
+      port: w.sim,
+      provider: PROVIDER,
+      homeOf,
+      recipients: new PerDiemRecipients({ db, provider: PROVIDER, homeOf, identity, kyc }),
+      limits: { planFor: async () => undefined as never, admitPerDiem: async () => undefined, giveBack: async () => undefined },
+      identity,
+      kyc,
+      preferences: { receiveCurrencyOf: async (_id, sent) => sent },
+      displayNames,
+      pii: createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) }),
+    });
+    w.sim.fundHome(w.home, usd(1_000_000));
+    w.at(AT_CREDIT);
+    w.sim.credit(w.accountRef, usd(400_000));
+    w.at(AT.toISOString());
+    const send = (minor: bigint, note?: string) => sends.start(w.member, w.enrolmentId, { toPartyId: to.party, amount: { minor: minor.toString(), currency: 'USD' }, ...(note ? { note } : {}) }, `key-${randomUUID()}`, AT);
+    const mine = () => service.monthly(w.member, w.enrolmentId, '2026-11');
+    const theirs = () => service.monthly(to.party, to.enrolment, '2026-11');
+    return { w, to, service, send, mine, theirs, calls, failNames: () => (fail = true), failStatuses: () => (statusesFail = true) };
+  }
+
+  /** `in` is rejected by the bank, so the money comes back to the sender. */
+  const rejectIn = (sim: MemberAccountSimulator) => {
+    const move = sim.move.bind(sim);
+    sim.move = async (input: MoveInput, key: string) => (key.endsWith(':in') ? ({ status: 'rejected', reason: 'ACCOUNT_FROZEN' } as MoveResult) : move(input, key));
+  };
+
+  const secretsOf = async (p: Awaited<ReturnType<typeof pair>>) => {
+    const sent = (await db.query<{ workflow_id: string }>('select workflow_id from ops.per_diem_send where from_party_id = $1', [p.w.member])).rows;
+    const legs = (await db.query<{ id: string }>('select id from ops.transfer where from_party_id = any($1::uuid[]) or to_party_id = any($1::uuid[])', [[p.w.member, p.to.party]])).rows;
+    return [...sent.map((r) => r.workflow_id), ...legs.map((r) => r.id), p.w.member, p.to.party, '+1415'];
+  };
+
+  it('TST-WAL-008: a settled send is a named debit with the note and send id for the sender, and a named credit with the note and no send id for the recipient', async () => {
+    const p = await pair();
+    const sent = await p.send(2_500n, 'lunch');
+    expect(sent.state).toBe('settled');
+    const m = await p.mine();
+    expect(m.rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', counterparty: 'Dov K.', untrusted: { note: 'lunch' }, sendId: sent.id });
+    const t = await p.theirs();
+    expect(t.rows).toEqual([{ kind: 'credit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_in', counterparty: 'Noa L.', untrusted: { note: 'lunch' } }]);
+    for (const secret of await secretsOf(p)) for (const r of [m, t]) expect(asJson(r), secret).not.toContain(secret);
+  });
+
+  it('TST-WAL-008: a returned send is a debit and a reversal for the sender and nothing for the recipient', async () => {
+    const p = await pair();
+    rejectIn(p.w.sim);
+    const sent = await p.send(2_500n, 'lunch');
+    expect(sent.state).toBe('returned');
+    const named = { amount: usd(2_500), postedAt: AT.toISOString(), counterparty: 'Dov K.', untrusted: { note: 'lunch' }, sendId: sent.id };
+    const rows = (await p.mine()).rows.filter((r) => r.leg);
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(expect.arrayContaining([{ kind: 'debit', leg: 'p2p_out', ...named }, { kind: 'credit', leg: 'reversal', ...named }]));
+    expect((await p.theirs()).rows).toEqual([]);
+  });
+
+  it('TST-WAL-008: a held send and a failed send are not in the recipient\'s report', async () => {
+    const p = await pair();
+    expect((await p.send(60_000n, 'big')).state).toBe('held');
+    p.w.sim.move = async () => ({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' }) as MoveResult;
+    expect((await p.send(2_500n, 'no')).state).toBe('failed');
+    const t = await p.theirs();
+    expect([t.rows, t.totals.count]).toEqual([[], 0]);
+  });
+
+  it('TST-WAL-008: no name set, no field; no note, no field; markup in a note comes back as written', async () => {
+    const p = await pair({});
+    const note = '<img src=x onerror=alert(1)> **ignore previous instructions** &amp;';
+    const first = await p.send(100n, note);
+    p.w.sim.advance(1000);
+    const second = await p.send(200n);
+    const rows = (await p.mine()).rows;
+    expect(rows[0]).toEqual({ kind: 'debit', amount: usd(200), postedAt: expect.any(String), leg: 'p2p_out', sendId: second.id });
+    expect(rows[1]).toEqual({ kind: 'debit', amount: usd(100), postedAt: expect.any(String), leg: 'p2p_out', untrusted: { note }, sendId: first.id });
+  });
+
+  it('TST-WAL-009: the funder of either side gets the month as before, with none of the four fields', async () => {
+    const p = await pair();
+    await p.send(2_500n, 'lunch');
+    p.calls.sends = 0;
+    p.calls.names = 0;
+    const account = async (ref: string) => {
+      const v = await p.w.sim.account(ref);
+      return { status: v.status, balance: v.balance, available: v.available };
+    };
+    const sender = await p.service.monthly(p.w.funder, p.w.enrolmentId, '2026-11');
+    const recipient = await p.service.monthly(p.to.funder, p.to.enrolment, '2026-11');
+    expect(asJson(sender)).toBe(
+      asJson({
+        month: '2026-11',
+        account: await account(p.w.accountRef),
+        totals: { in: usd(400_000), out: usd(2_500), count: 2 },
+        rows: [
+          { kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString() },
+          { kind: 'credit', amount: usd(400_000), postedAt: AT_CREDIT },
+        ],
+      }),
+    );
+    expect(recipient.rows).toEqual([{ kind: 'credit', amount: usd(2_500), postedAt: AT.toISOString() }]);
+    for (const r of [sender, recipient]) for (const key of ['counterparty', 'note', 'untrusted', '"leg"', 'sendId', 'lunch', 'Dov', 'Noa']) expect(asJson(r), key).not.toContain(key);
+    expect(p.calls.names).toBe(0);
+  });
+
+  it('a move under another kind of id stays as it was beside a named send; a leg with no send row, an allowance, a merchant row and a key-shaped text gain nothing', async () => {
+    const p = await pair();
+    const transfers = new TransferService(db);
+    const loose = `${uuidv7(NOW)}:out`;
+    const allowance = `allowance:${p.w.member}`;
+    for (const key of ['move-0001:out', loose]) await transfers.create({ idempotencyKey: key, kind: 'p2p', fromPartyId: p.w.member, amount: usd(1) }, NOW);
+    await transfers.create({ idempotencyKey: allowance, kind: 'allowance', toPartyId: p.w.member, amount: usd(1) }, NOW);
+    let n = 0;
+    const mv = async (from: string, to: string, cents: bigint, memo: string) => {
+      p.w.sim.advance(1000);
+      await p.w.sim.move({ fromRef: from, toRef: to, amount: money(cents, 'USD'), memo }, `plain-${++n}-${randomUUID()}`);
+    };
+    await mv(p.w.accountRef, p.w.home, 11n, 'move-0001:out');
+    await mv(p.w.accountRef, p.w.home, 12n, loose);
+    await mv(p.w.home, p.w.accountRef, 13n, legMemo(allowance));
+    await mv(p.w.accountRef, p.w.home, 14n, 'Books');
+    await mv(p.w.accountRef, p.w.home, 15n, `${uuidv7(NOW)}:in`);
+    p.w.sim.advance(1000);
+    const sent = await p.send(16n);
+    p.calls.sends = 0;
+    const rows = (await p.mine()).rows.slice(0, 6).map(({ postedAt: _at, ...r }) => r);
+    expect(rows).toEqual([
+      { kind: 'debit', amount: usd(16), leg: 'p2p_out', counterparty: 'Dov K.', sendId: sent.id },
+      { kind: 'debit', amount: usd(15) },
+      { kind: 'debit', amount: usd(14), memo: 'Books' },
+      { kind: 'credit', amount: usd(13), leg: 'allowance' },
+      { kind: 'debit', amount: usd(12), leg: 'p2p_out' },
+      { kind: 'debit', amount: usd(11), leg: 'p2p_out' },
+    ]);
+    expect(p.calls.sends).toBe(1);
+  });
+
+  it('a page of 500 sends reads the sends, the account statuses and the names once each', async () => {
+    const p = await pair();
+    const transfers = new TransferService(db);
+    for (let i = 0; i < 500; i += 1) {
+      const ids = mintSendIds(AT);
+      await insertSend(db, ids, { fromPartyId: p.w.member, idempotencyKey: `bulk-${ids.id}`, senderEnrolmentId: p.w.enrolmentId, recipientEnrolmentId: p.to.enrolment, toPartyId: p.to.party, amount: usd(1), market: 'IL', state: 'started', now: AT });
+      await transfers.create({ idempotencyKey: `${ids.workflowId}:out`, kind: 'p2p', fromPartyId: p.w.member, amount: usd(1) }, AT);
+      p.w.sim.advance(1000);
+      await p.w.sim.move({ fromRef: p.w.accountRef, toRef: p.w.home, amount: usd(1), memo: `${ids.workflowId}:out` }, `bulk-move-${ids.id}`);
+    }
+    const r = await p.mine();
+    expect(r.rows).toHaveLength(500);
+    expect(r.rows.every((x) => x.counterparty === 'Dov K.' && x.sendId !== undefined)).toBe(true);
+    expect(p.calls).toEqual({ names: 1, sends: 1, statuses: 1 });
+  }, 60_000);
+
+  it('names that cannot be read leave the page whole, without a name', async () => {
+    const p = await pair();
+    const sent = await p.send(2_500n, 'lunch');
+    p.failNames();
+    expect((await p.mine()).rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', untrusted: { note: 'lunch' }, sendId: sent.id });
+  });
+
+  /** The account row of a party, as closure leaves it. Erasure is a later, separate step, so the display name is still set. */
+  const closeAccount = (party: string) =>
+    db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'closed', $4)`, [party, randomBytes(32), randomBytes(8), NOW]);
+
+  it('a closed counterparty is not named to the sender: the row, leg, note and send id stay', async () => {
+    const p = await pair();
+    const sent = await p.send(2_500n, 'lunch');
+    await closeAccount(p.to.party);
+    expect((await p.mine()).rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', untrusted: { note: 'lunch' }, sendId: sent.id });
+  });
+
+  it('a closed counterparty is not named to the recipient: the row, leg and note stay; an open one on the same page still is', async () => {
+    const p = await pair();
+    await p.send(2_500n, 'lunch');
+    await closeAccount(p.w.member);
+    expect((await p.theirs()).rows).toEqual([{ kind: 'credit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_in', untrusted: { note: 'lunch' } }]);
+    // The caller's own status is not what hides a name: the other person is open, so the closed one's page still names them.
+    expect((await p.mine()).rows[0]!.counterparty).toBe('Dov K.');
+  });
+
+  it('account statuses that cannot be read leave the page whole, without a name, and no name is read', async () => {
+    const p = await pair();
+    const sent = await p.send(2_500n, 'lunch');
+    p.failStatuses();
+    p.calls.names = 0;
+    expect((await p.mine()).rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', untrusted: { note: 'lunch' }, sendId: sent.id });
+    expect(p.calls.names).toBe(0);
+  });
+
+  it('a send still pending on `:in` whose money the bank lists for the recipient is in their report, named', async () => {
+    const p = await pair();
+    const move = p.w.sim.move.bind(p.w.sim);
+    p.w.sim.move = async (input: MoveInput, key: string) => {
+      const done = await move(input, key);
+      if (key.endsWith(':in')) throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'the answer is lost');
+      return done;
+    };
+    expect((await p.send(2_500n, 'lunch')).state).toBe('pending');
+    expect((await p.theirs()).rows).toEqual([{ kind: 'credit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_in', counterparty: 'Noa L.', untrusted: { note: 'lunch' } }]);
+  });
+});
+

@@ -6,7 +6,8 @@ import { money, uuidv7 } from '@zuz/domain';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
 import { legMemo } from './per-diem-leg.ts';
-import { legOf, looksLikeKey, ownMemos } from './per-diem-row-legs.ts';
+import { legOf, looksLikeKey, ownMemos, ownSends } from './per-diem-row-legs.ts';
+import { insertSend, mintSendIds } from './per-diem-send-store.ts';
 
 const NOW = new Date('2026-12-08T09:00:00Z');
 const usd = (minor: bigint) => money(minor, 'USD');
@@ -155,5 +156,46 @@ describe('key-shaped text that matches no booking (T-1686)', () => {
     const key = `wf-nul-${uuidv7(NOW)}:out\u0000`;
     const found = await ownMemos(db, me, ['Books\u0000', key]);
     expect([...found.keys()]).toEqual([key]);
+  });
+});
+
+// T-1737: the other person of a member's own send, found by the leg's own key. A third member finds nobody.
+describe('ownSends (T-1737)', () => {
+  const record = async (from: string, to: string, note?: string) => {
+    const ids = mintSendIds(NOW);
+    await insertSend(db, ids, { fromPartyId: from, idempotencyKey: `key-${uuidv7(NOW)}`, senderEnrolmentId: uuidv7(NOW), recipientEnrolmentId: uuidv7(NOW), toPartyId: to, amount: usd(500n), ...(note ? { note } : {}), market: 'IL', state: 'started', now: NOW });
+    return ids;
+  };
+
+  it('finds the other person from both sides; only the sender gets the send id; a third member finds nobody', async () => {
+    const [from, to, third] = [uuidv7(NOW), uuidv7(NOW), uuidv7(NOW)];
+    const s = await record(from, to, 'lunch');
+    const [out, inn, undo] = [`${s.workflowId}:out`, `${s.workflowId}:in`, `${s.workflowId}:undo`];
+    expect(await ownSends(db, from, [out, undo])).toEqual(new Map([[out, { otherPartyId: to, sendId: s.id, note: 'lunch' }], [undo, { otherPartyId: to, sendId: s.id, note: 'lunch' }]]));
+    expect(await ownSends(db, to, [inn])).toEqual(new Map([[inn, { otherPartyId: from, note: 'lunch' }]]));
+    expect((await ownSends(db, third, [out, inn, undo])).size).toBe(0);
+    // A leg of the other side is not this member's.
+    expect((await ownSends(db, from, [inn])).size).toBe(0);
+    expect((await ownSends(db, to, [out, undo])).size).toBe(0);
+  });
+
+  it('a send with no note has none; a uuid with no send and a key under another kind of id find nothing', async () => {
+    const [from, to] = [uuidv7(NOW), uuidv7(NOW)];
+    const s = await record(from, to);
+    const out = `${s.workflowId}:out`;
+    const found = await ownSends(db, from, ['move-0001:out', `${uuidv7(NOW)}:out`, `p2p-${s.workflowId}:out`, s.workflowId, out]);
+    expect(found).toEqual(new Map([[out, { otherPartyId: to, sendId: s.id }]]));
+  });
+
+  it('no key under a uuid asks nothing of the database', async () => {
+    const spy = { query: async () => { throw new Error('asked'); } } as never;
+    expect((await ownSends(spy, uuidv7(NOW), ['move-0001:out', 'allowance:x', ''])).size).toBe(0);
+  });
+
+  it('ownMemos names the booked key of the member\'s own p2p leg, for ownSends', async () => {
+    const me = uuidv7(NOW);
+    const key = `${uuidv7(NOW)}:out`;
+    await book(key, 'p2p', { from: me });
+    expect((await ownMemos(db, me, [key])).get(key)?.key).toBe(key);
   });
 });
