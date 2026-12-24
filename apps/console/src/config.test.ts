@@ -103,3 +103,49 @@ describe('/healthz (T-0047)', () => {
     expect(re.test('/staff-invite')).toBe(true);
   });
 });
+
+// T-1814: the two institution sign-in paths answer someone signed out, with the headers every other page has.
+describe('the institution sign-in paths (T-1814)', () => {
+  const matcher = () => new RegExp(`^${/matcher: \['([^']+)'\]/.exec(fs.readFileSync(path.join(APP, 'proxy.ts'), 'utf8'))![1]!}$`);
+  const headersOf = (res: Response) => Object.fromEntries(['cache-control', 'x-frame-options', 'referrer-policy'].map((k) => [k, res.headers.get(k)]));
+
+  async function visit(pathname: string, init: { method?: string; headers?: Record<string, string> } = {}) {
+    vi.resetModules();
+    vi.stubEnv('CONSOLE_ENVIRONMENT', 'local');
+    vi.stubEnv('CONSOLE_API_URL', 'http://localhost:3000/v1');
+    const fetched = vi.fn(async () => new Response('{}', { status: 500 }));
+    vi.stubGlobal('fetch', fetched);
+    const { NextRequest } = await import('next/server');
+    const proxy = (await import('../proxy.ts')).default;
+    const res = await proxy(new NextRequest(`http://localhost:3200${pathname}`, init));
+    vi.unstubAllGlobals();
+    return { res, fetched };
+  }
+
+  it('the matcher skips the callback path and nothing beside it', () => {
+    const re = matcher();
+    expect(re.test('/v1/sso/callback')).toBe(false);
+    for (const p of ['/v1/sso/callbackx', '/v1/sso/callback/x', '/v1/sso', '/v1/other', '/sso/return', '/roster/v1/sso/callback']) expect(re.test(p), p).toBe(true);
+  });
+
+  it('/sso/return goes through signed out, reading no session, with the three headers of every other page', async () => {
+    const other = await visit('/roster');
+    expect(other.res.headers.get('location')).toBe('http://localhost:3200/sign-in');
+    for (const method of ['GET', 'POST']) {
+      const { res, fetched } = await visit('/sso/return', { method, headers: { cookie: 'zuz_console_access=a; zuz_console_refresh=r; zuz_console_device=d', 'x-zuz-console-landing': 'x', 'x-zuz-console-access': 'y' } });
+      expect(res.headers.get('x-middleware-next')).toBe('1');
+      expect(headersOf(res)).toEqual(headersOf(other.res));
+      expect(headersOf(res)).toEqual({ 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer' });
+      expect(res.headers.getSetCookie()).toEqual([]);
+      expect(fetched).not.toHaveBeenCalled();
+      // What a client sent on the headers only the proxy writes does not reach the page.
+      const passed = res.headers.get('x-middleware-override-headers')!.split(',');
+      expect(passed).not.toContain('x-zuz-console-landing');
+      expect(passed).not.toContain('x-zuz-console-access');
+    }
+  });
+
+  it.each(['/sso/returnx', '/sso/return/x', '/sso'])('%s is still sent to sign-in', async (p) => {
+    expect((await visit(p)).res.headers.get('location')).toBe('http://localhost:3200/sign-in');
+  });
+});
