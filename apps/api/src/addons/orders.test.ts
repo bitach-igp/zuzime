@@ -18,7 +18,7 @@ import { PostgresLedger } from '../ledger/post.ts';
 import { isPgError } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { CreditService } from './credit.ts';
-import { AddonOrderService } from './orders.ts';
+import { ADDON_REFUND_CLOSED_CASE, AddonOrderService } from './orders.ts';
 import { applyRule, pickRule, type PriceRule } from './pricing.ts';
 
 let db: TestDatabase;
@@ -626,6 +626,39 @@ describe('a new order follows the flag of its item, and an eSIM order is for one
       expect(await orders.create({ idempotencyKey: 't1830-old-two', memberPartyId: m.memberPartyId, membership: m.membership, sku, quantity: 2 }, now)).toMatchObject({ id, state: 'charged', quantity: 2 });
     }
     expect(await read(m)).toEqual({ ...untouched, orders: ['charged'] });
+  });
+});
+
+describe('a refund to a closed account posts nothing (T-1832)', () => {
+  const sku = 'esim:airalo:IL-10GB-30D';
+  const close = (partyId: string) => db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'closed', $4)`, [partyId, Buffer.from(partyId), Buffer.from(partyId), now]);
+  const casesOf = async (id: string) => (await db.query<{ kind: string }>(`select kind from ops.case where payload->>'orderId' = $1`, [id])).rows.map((r) => r.kind);
+  async function failed(key: string) {
+    const m = await member();
+    const o = await orders.create({ idempotencyKey: key, memberPartyId: m.memberPartyId, membership: m.membership, sku }, now);
+    await orders.transition(o.id, 'failed', now, { failureCode: 'PROVIDER_UNAVAILABLE' });
+    return { ...m, id: o.id };
+  }
+
+  it('the order stays failed, the credit stays used and one case is opened', async () => {
+    const r = await failed('t1832-closed');
+    await close(r.memberPartyId);
+    for (let i = 0; i < 2; i += 1) expect(await orders.refund(r.id, now, 'vendor refused')).toMatchObject({ id: r.id, state: 'failed' });
+    expect((await db.query(`select 1 from ledger.journal where idempotency_key = $1`, [`addon:${r.id}:refund`])).rows).toHaveLength(0);
+    expect(-(await ledger.balance(r.wallet, 'USD'))).toBe(8_000n);
+    expect((await entitlements.can(r.membership!, 'esim.dataGb', 1n, now)).remaining).toBe(0n);
+    expect(await casesOf(r.id)).toEqual([ADDON_REFUND_CLOSED_CASE]);
+  });
+
+  it('a reversal posted before the account closed is finished, with no case', async () => {
+    const r = await failed('t1832-closed-late');
+    vi.spyOn(orders, 'transition').mockRejectedValueOnce(new Error('stopped after the reversal'));
+    await expect(orders.refund(r.id, now, 'vendor refused')).rejects.toThrow('stopped');
+    vi.restoreAllMocks();
+    await close(r.memberPartyId);
+    expect(await orders.refund(r.id, now, 'vendor refused')).toMatchObject({ state: 'refunded' });
+    expect(-(await ledger.balance(r.wallet, 'USD'))).toBe(10_000n);
+    expect(await casesOf(r.id)).toEqual([]);
   });
 });
 

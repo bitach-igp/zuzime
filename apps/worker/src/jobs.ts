@@ -465,4 +465,5 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
 /** Job-like modules the table leaves out, each with the reason. A path is relative to `apps/worker/src`. */
 export const JOB_EXCLUSIONS: Readonly<Record<string, string>> = {
   'cards/issue-workflow.ts': 'started by a KYC approval, not on a cycle',
+  'addons/fulfil.ts': 'T-1833 puts it in the table with its alarm; until then no schedule runs it',
 };
