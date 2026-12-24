@@ -5,6 +5,7 @@
 // expired or decided proposal offers neither. A limit change is approvable only when the server's `change`
 // names it and the funder has not locked it (T-1868); an approval with no answer reads as unknown. What an
 // opened proposal says follows the status the server gave; after no answer or a conflict it is read once.
+// An approved send is said to be sent only when its transfer settled (T-1895); an approval alone says no more.
 import { format, fromWire, type Money } from '@zuz/domain';
 import { errorIs, type ApprovedIntent, type MemberIntent, type PayApi, type ProposalsApi, type TransferPreview } from '../../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../../src/i18n.ts';
@@ -112,9 +113,24 @@ export function timeLeft(p: MemberIntent, now: Date): { h: number; m: number } |
   return { h: Math.floor(minutes / 60), m: minutes % 60 };
 }
 
+/**
+ * Where an approved send's money is, as far as the server said: sent once settled, or held until the time it goes.
+ * Anything else, or nobody or no amount to name, gives no line and the general words stand.
+ */
+export function sendLine(p: MemberIntent, transfer: MemberIntent['transfer'], locale: Locale): { key: CopyKey; vars: Record<string, string> } | undefined {
+  const amount = amountOf(p);
+  const to = recipientText(p);
+  if (p.kind !== 'send' || !amount || !to) return undefined;
+  if (transfer?.state === 'settled') return { key: 'proposal.sent', vars: { amount: fmt(amount, locale), to } };
+  if (transfer?.state === 'pending_hold' && transfer.holdReleasesAt) return { key: 'proposal.sentWaiting', vars: { amount: fmt(amount, locale), to, until: new Date(transfer.holdReleasesAt).toLocaleString(intlLocale(locale)) } };
+  return undefined;
+}
+
 /** What became of the opened proposal. Only the server's status says expired or declined; a device deadline does not. */
 export function stateLine(p: MemberIntent, now: Date, locale: Locale): { key: CopyKey; vars: Record<string, string> } | undefined {
   if (p.status === 'approved') {
+    const money = sendLine(p, p.transfer, locale);
+    if (money) return money;
     return p.decidedAt ? { key: 'proposal.wasApprovedAt', vars: { when: new Date(p.decidedAt).toLocaleString(intlLocale(locale)) } } : { key: 'proposal.wasApproved', vars: {} };
   }
   if (p.status === 'rejected') return { key: 'proposal.wasDeclined', vars: {} };
