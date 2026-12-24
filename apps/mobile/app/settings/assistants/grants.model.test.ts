@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { AgentActivity, AgentGrant, GrantsApi } from '../../../src/api.ts';
-import { COPY } from '../../../src/i18n.ts';
+import { COPY, t } from '../../../src/i18n.ts';
 import { createGrantsModel, outcomeCopy, relativeTime, scopeCopy, toolCopy } from './grants.model.ts';
 
 const grants: AgentGrant[] = [
@@ -317,5 +317,19 @@ describe('T-1878 the words for a call', () => {
     expect(outcomeCopy('limited')).toBe('grants.activity.outcome.limited');
     expect(outcomeCopy('failed')).toBe('grants.activity.outcome.failed');
     for (const o of ['pending', 'constructor']) expect(outcomeCopy(o), o).toBe('grants.activity.outcome.failed');
+  });
+});
+
+// T-1276 (REQ-AGT-008): the screen prints no scope name and says nothing about a connection to come.
+describe('assistants screen, no dead ends (T-1276)', () => {
+  it.each(['en', 'he'] as const)('%s: a scope with no words is described without its name', (locale) => {
+    const c = scopeCopy('mystery:scope');
+    expect(t(c.key, locale, c.vars)).not.toContain('mystery');
+    expect(t(c.key, locale, c.vars)).not.toContain('{');
+  });
+
+  it('the empty list holds with assistants off: it promises no connection', () => {
+    expect(COPY.en['grants.empty.body']).not.toMatch(/when you|will/i);
+    expect(COPY.he['grants.empty.body']).not.toContain('כשתחברו');
   });
 });

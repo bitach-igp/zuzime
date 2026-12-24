@@ -2,6 +2,8 @@
 // expired one offers neither button; a declined one leaves the list; approving twice is one approval; the
 // assistant's note and name stay text, never parsed.
 import { describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { ERROR_CODES } from '@zuz/domain';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { ApprovedIntent, MemberIntent, ProposalsApi } from '../../../src/api.ts';
@@ -10,7 +12,8 @@ import { t } from '../../../src/i18n.ts';
 import { memoryRouter } from '../../../src/navigation.ts';
 import { createRefusals, type Refusals } from '../../../src/refusals.ts';
 import { NoPasskey, PasskeyCancelled } from '../../../src/passkeys.ts';
-import { actionable, canApprove, createProposalModel, limitNow, recipientText, sendLine, sentence, stateLine, timeLeft } from './proposal.model.ts';
+import { actionable, canApprove, createProposalModel, limitNow, recipientText, sendLine, sentence, stateLine, timeLeft, type ProposalDeps } from './proposal.model.ts';
+import { ProposalView } from './proposal.tsx';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const at = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
@@ -716,5 +719,154 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     const w = await opened({ approveErrors: [gatedBy(code)] });
     await w.model.approve();
     expect(w.model.store.get()).toMatchObject({ busy: false, error: { key: 'common.error.generic' } });
+  });
+});
+
+// T-1276 (REQ-AGT-006): the proposal screen offers Approve only where it can be answered, and says what a load came to.
+describe('proposal screen, no dead ends (T-1276)', () => {
+  const view = (model: ReturnType<typeof createProposalModel>) => renderToStaticMarkup(createElement(ProposalView, { model }));
+  const written = (words: string) => renderToStaticMarkup(createElement('i', null, words)).slice(3, -4);
+  const has = (html: string, id: string) => html.includes(`data-testid="${id}"`);
+  // The view reads the clock of the app, so the proposals here are far from their deadline.
+  const later = '2099-01-01T00:00:00Z';
+  const of = (kind: MemberIntent['kind']) => (kind === 'send' ? send({ expiresAt: later }) : noRecipient(send({ kind, expiresAt: later, ...(kind === 'card_purchase' ? { approvalValidMinutes: 10 } : {}) })));
+  function server(p: MemberIntent, over: Partial<ProposalsApi> = {}, deps: Partial<ProposalDeps> = {}) {
+    const calls: string[] = [];
+    const proposals: ProposalsApi = {
+      list: async () => ({ items: [p] }),
+      get: async () => p,
+      approve: async (id) => (calls.push('approve'), { id, kind: 'p2p', status: 'approved', expiresAt: p.expiresAt, summary: '' } as ApprovedIntent),
+      decline: async () => (calls.push('decline'), { ...p, status: 'rejected' }),
+      ...over,
+    };
+    return { model: createProposalModel({ proposals, newKey: () => 'key-1', now: () => NOW, ...deps }), calls };
+  }
+
+  type Load = NonNullable<ApprovedIntent['load']>;
+  const amount = { minor: '5000', currency: 'USD' } as const;
+  it.each([
+    ['settled', {}, 'proposal.loadAdded'],
+    ['processing', {}, 'proposal.approvedLoad'],
+    ['created', {}, 'proposal.approvedLoad'],
+    ['failed', {}, 'proposal.loadFailed'],
+    ['requires_action', {}, 'proposal.loadNeedsStep'],
+    ['on_hold', {}, 'proposal.loadOnHold'],
+    ['on_hold', { holdUntil: '2026-11-06' }, 'proposal.loadOnHoldUntil'],
+  ] as const)('an approved load that is %s %o says just that', async (state, over, key) => {
+    const load: Load = { id: 'l-1', state, amount, ...over };
+    const w = server(of('load'), { approve: async (id) => ({ id, kind: 'load', status: 'approved', expiresAt: later, summary: '', load }) as ApprovedIntent });
+    await w.model.open('i-send');
+    await w.model.approve();
+    const date = new Date('2026-11-06T00:00:00Z').toLocaleDateString('en-US', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+    const html = view(w.model);
+    expect(has(html, 'proposal-done')).toBe(true);
+    expect(html).toContain(written(t(key, 'en', { amount: '$50.00', date })));
+    if (state !== 'processing' && state !== 'created') expect(html).not.toContain('is being added');
+    if (state !== 'settled' && state !== 'processing' && state !== 'created') expect(html).not.toContain('Done.');
+    expect(t(key, 'he', { amount: '$50.00', date })).not.toBe(t(key, 'en', { amount: '$50.00', date }));
+  });
+
+  const flag = { send: 'p2p.enabled', load: 'wallet.enabled', card_purchase: 'card.agentic' } as const;
+  it.each(['send', 'load', 'card_purchase'] as const)('a %s whose flag is off is Decline only', async (kind) => {
+    const w = server(of(kind), {}, { capabilities: async () => ({ features: { [flag[kind]]: false } }) });
+    await w.model.open('i-send');
+    const html = view(w.model);
+    expect([has(html, 'proposal-approve'), has(html, 'proposal-decline'), has(html, 'proposal-off'), has(html, 'proposal-minutes')]).toEqual([false, true, true, false]);
+    await w.model.approve();
+    await w.model.decline();
+    expect(w.calls).toEqual(['decline']);
+  });
+
+  it.each([
+    ['on', async () => ({ features: { 'p2p.enabled': true } })],
+    ['not readable', async () => Promise.reject(new Error('boom'))],
+  ])('with the flags %s Approve is there', async (_name, capabilities) => {
+    const w = server(of('send'), {}, { capabilities });
+    await w.model.open('i-send');
+    const html = view(w.model);
+    expect([has(html, 'proposal-approve'), has(html, 'proposal-off')]).toEqual([true, false]);
+  });
+
+  it.each([
+    ['FEATURE_OFF', 404, 'proposal-off'],
+    ['AGENT_NOT_ALLOWED', 403, 'proposal-error'],
+  ])('after %s only Decline is left, with the reason', async (code, status, reason) => {
+    const w = server(of('send'), { approve: async () => Promise.reject(new Problem(code, status)) });
+    await w.model.open('i-send');
+    await w.model.approve();
+    const html = view(w.model);
+    expect([has(html, 'proposal-approve'), has(html, 'proposal-decline'), has(html, reason)]).toEqual([false, true, true]);
+    expect(html).not.toContain(written(t('common.error.unavailable', 'en')));
+    await w.model.decline();
+    expect(w.calls).toEqual(['decline']);
+  });
+
+  it('a refusal for a flag that is off, after an approval with no answer, shows what the server has', async () => {
+    const errors: Error[] = [noAnswer(), new Problem('FEATURE_OFF', 404)];
+    let reads = 0;
+    const p = of('send');
+    const w = server(p, {
+      // Opening reads it; the read after the unanswered attempt fails; the next one finds it approved.
+      get: async () => ((reads += 1) === 1 ? p : reads === 2 ? Promise.reject(noAnswer()) : { ...p, status: 'approved' }),
+      approve: async () => Promise.reject(errors.shift()),
+    });
+    await w.model.open('i-send');
+    await w.model.approve();
+    await w.model.approve();
+    expect(w.model.store.get().current?.status).toBe('approved');
+    expect(has(view(w.model), 'proposal-off')).toBe(false);
+  });
+
+  it('a flag read that answers after a refresh still closes Approve', async () => {
+    let answer!: () => void;
+    const w = server(of('send'), {}, { capabilities: () => new Promise((r) => (answer = () => r({ features: { 'p2p.enabled': false } }))) });
+    const opening = w.model.open('i-send');
+    await Promise.resolve();
+    await w.model.refresh();
+    answer();
+    await opening;
+    expect(has(view(w.model), 'proposal-approve')).toBe(false);
+  });
+
+  it('an assistant that lost its access is said to have lost it, with no word on who removed it', () => {
+    expect(t('proposal.revoked', 'en')).toBe("This assistant's access was removed, so its proposal can no longer be approved.");
+    expect(t('proposal.revoked', 'he')).toBe('הגישה של העוזר הזה הוסרה, ולכן אי אפשר לאשר את ההצעה שלו.');
+  });
+
+  it('what closed Approve on one proposal does not follow to the next', async () => {
+    let off = true;
+    const w = server(of('send'), {}, { capabilities: async () => ({ features: { 'p2p.enabled': !off } }) });
+    await w.model.open('i-send');
+    off = false;
+    await w.model.open('i-send');
+    expect(has(view(w.model), 'proposal-approve')).toBe(true);
+  });
+
+  it.each([
+    ['the list', undefined],
+    ['the list and the linked proposal', 'i-send'],
+  ])('when %s could not be read, the screen offers Try again and does not say nothing is waiting', async (_name, id) => {
+    let down = true;
+    const read = async <T,>(value: T) => (down ? Promise.reject(noAnswer()) : value);
+    const p = of('send');
+    const w = server(p, { list: () => read({ items: [p] }), get: () => read(p) });
+    await w.model.load();
+    if (id) await w.model.open(id);
+    const html = view(w.model);
+    expect(html).toContain(t('common.retry', 'en'));
+    expect(has(html, 'proposal-none')).toBe(false);
+    down = false;
+    await w.model.load();
+    expect(view(w.model)).not.toContain(t('common.retry', 'en'));
+    expect(has(view(w.model), 'proposal-row-i-send')).toBe(true);
+  });
+
+  it('a linked proposal that could not be read, with nothing listed, offers Try again too', async () => {
+    const w = server(of('send'), { list: async () => ({ items: [] }), get: async () => Promise.reject(noAnswer()) });
+    await w.model.load();
+    await w.model.open('i-send');
+    const html = view(w.model);
+    expect(html).toContain(t('common.retry', 'en'));
+    expect(has(html, 'proposal-none')).toBe(false);
   });
 });

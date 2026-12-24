@@ -21,6 +21,7 @@ import { nativeContactPicker } from './native-contact-picker.ts';
 import { nativeDevice } from './native-device.ts';
 import { nativePush } from './native-push.ts';
 import { createScanner } from './scanner.ts';
+import { secureInstallIdStore } from './secure-session.ts';
 
 export type { NativeBindings } from './native-bindings.ts';
 
@@ -32,7 +33,7 @@ export function nativeBindings(): NativeBindings | undefined {
   const scanSheet = () => createElement(ScannerSheet, { scanner, CameraView });
   const contacts = nativeContactPicker(contactPicker, os === 'android' ? AppState : undefined);
   const device = nativeDevice({ device: deviceFacts, location, clipboard, camera: scanner, contacts }, os);
-  const push = nativePush({ notifications, constants }, os);
+  const push = nativePush({ notifications, constants, store: secureInstallIdStore(secureStore) }, os);
   const browserSignIn = createBrowserSignIn(webBrowser, crypto);
   const language = deviceLanguage(os, { I18nManager, Settings });
   return { secureStore, passkey, device, push, scanSheet, browserSignIn, ...(language ? { language } : {}) };
