@@ -228,6 +228,58 @@ describe('a repeated issuing key with other input (T-1927)', () => {
   });
 });
 
+describe("a refusal of the issuer is in our own words (TST-CRD-009)", () => {
+  const WORDS = 'card ending 4321 cannot ship to 48 Vantablack Terrace';
+  const HOME = { name: 'Noa Example', line1: 'Herzl 12', city: 'Jerusalem', postalCode: '9100000', country: 'IL' as const };
+  const flags = new StaticFlags(undefined, { 'card.virtual': true, 'card.physical': true });
+
+  it.each(['VALIDATION_FAILED', 'INVALID_STATE'] as const)("%s: the issuer's text is in no answer, for a physical and a virtual card, and the log has its code only", async (code) => {
+    const sim = host.registry.resolve<CardIssuingPort>('card-issuing', 'IL') as CardIssuingSimulator;
+    let refusing = false;
+    const refusable = new Set<string | symbol>(['issueCard', 'setStatus', 'updateControls', 'activate', 'showDetailsToken']);
+    const port = new Proxy(sim, {
+      get: (t, name) => {
+        const real = Reflect.get(t, name) as unknown;
+        if (typeof real !== 'function') return real;
+        return async (...args: unknown[]) => {
+          if (refusing && refusable.has(name)) throw new CardIssuingError(code, WORDS);
+          return (real as (...a: unknown[]) => unknown).apply(t, args);
+        };
+      },
+    });
+    const cards = new CardService(db, port, app.services.kyc, flags);
+    const physical = new PhysicalCardService(db, port, app.services.kyc, cards, flags);
+    const party = uuidv7(NOW);
+    await approveT2(party);
+    const virtual = (await cards.forParty(party))[0]!;
+    const ordered = await physical.order(party, HOME, `words-order-${code}`, NOW);
+    const other = uuidv7(NOW);
+    await approveT2(other);
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    refusing = true;
+    const changes: [string, () => Promise<unknown>][] = [
+      ['virtual freeze', () => cards.setStatus(party, virtual.id, 'frozen', `words-freeze-${code}`, NOW)],
+      ['virtual controls', () => cards.updateControls(party, virtual.id, { online: false }, `words-controls-${code}`, NOW)],
+      ['virtual details', () => cards.detailsToken(party, virtual.id)],
+      ['virtual close', () => physical.close(party, virtual.id, 'lost', `words-close-v-${code}`, NOW)],
+      ['physical activation', () => physical.activate(party, ordered.id, ordered.last4, `words-activate-${code}`, NOW)],
+      ['physical close', () => physical.close(party, ordered.id, 'lost', `words-close-p-${code}`, NOW)],
+      ['physical order', () => physical.order(other, HOME, `words-order-other-${code}`, NOW)],
+    ];
+    for (const [name, change] of changes) {
+      const refused = (await change().then(() => undefined, (e: unknown) => e)) as DomainError;
+      expect(refused, name).toBeInstanceOf(DomainError);
+      expect(refused, name).toMatchObject({ code: 'VALIDATION_FAILED', message: 'The card processor refused this request' });
+      expect(`${refused.message} ${JSON.stringify(refused)}`, name).not.toMatch(/Vantablack|4321/);
+    }
+    const lines = warn.mock.calls.map((a) => a.join(' '));
+    warn.mockRestore();
+    expect(lines).toHaveLength(changes.length);
+    for (const line of lines) expect(JSON.parse(line)).toEqual({ level: 'warn', event: 'card_issuer_refused', code });
+  });
+});
+
 describe('replacing a closed virtual card (T-1777, TST-CRD-001)', () => {
   const later = (seconds: number) => new Date(NOW.getTime() + seconds * 1_000);
   const flags = new StaticFlags(undefined, { 'card.virtual': true });
