@@ -13,7 +13,7 @@ import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, 
 import { memoryAdminData } from './memory.ts';
 import { loadGrantActivity } from '../customers/grant-activity.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError } from './types.ts';
+import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, AddonResolutionOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -1954,6 +1954,144 @@ describe('the grant activity read (T-1879, TST-AGT-009)', () => {
     ]) {
       answer = a;
       await expect(data.grantActivity(NOA, GRANT)).rejects.toMatchObject({ name: 'AdminDataError', code: 'UNAVAILABLE' });
+    }
+  });
+});
+
+describe('the add-on order calls (T-1841)', () => {
+  const WHO = { subject: 'fin-1', roles: ['finance'] };
+  const NOW = new Date('2026-12-24T09:00:00Z');
+  const ID = '01932e5a-0000-7000-8000-00000000ad01';
+  const PROPOSAL = '01932e5a-0000-7000-8000-00000000ab01';
+  const LPA = 'LPA:1$smdp.example.com$SECRET-MATCHING-ID';
+  const money = { minor: '9007199254740993', currency: 'ILS' };
+  const wire = { id: ID, memberPartyId: NOA, sku: 'IL-10GB', kind: 'esim', provider: 'airalo', quantity: 1, state: 'fulfilling', price: money, creditApplied: money, cost: money, createdAt: '2026-12-24T08:00:00Z', updatedAt: '2026-12-24T08:00:00Z' };
+  const proposal = { id: PROPOSAL, outcome: 'purchased', note: 'n', vendorOrderId: 'V-1', iccidLast4: '0123', requestedBy: 'fin-2', requestedAt: '2026-12-24T08:30:00Z', expiresAt: '2026-12-31T08:30:00Z' };
+  const detail = { ...wire, events: [{ to: 'created', at: '2026-12-24T08:00:00Z' }, { from: 'charged', to: 'fulfilling', reason: 'asked', at: '2026-12-24T08:00:01Z' }], attemptedAt: '2026-12-24T08:00:01Z', caseId: ID, chargeJournalId: ID, vendorOrderId: 'V-1', proposal, lpa: LPA };
+  const resolution = { id: PROPOSAL, orderId: ID, outcome: 'purchased', note: 'n', status: 'awaiting_second_approval', approvals: 1, required: 2, requestedBy: 'fin-1', expiresAt: '2026-12-31T08:30:00Z', orderState: 'fulfilling' };
+  const base = { orderId: ID, market: 'US' as const, key: 'form-key-1' };
+  const purchased = { ...base, outcome: 'purchased' as const, note: 'n', vendorOrderId: 'V-1', iccid: '8997201234567890123', lpa: LPA };
+  const calls: { method: string; host: string; path: string; body: unknown; idem: string | null; stepUp: string | null; timed: boolean }[] = [];
+  let answer: (host: string) => Promise<Response>;
+  const make = async () => {
+    calls.length = 0;
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    return httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1', US: 'https://api-us.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su',
+      fetch: async (url, init) => {
+        const h = new Headers(init?.headers);
+        const u = new URL(String(url));
+        calls.push({ method: init?.method ?? 'GET', host: u.host.slice(0, 6), path: u.pathname.replace(/^\/v1/, '') + u.search, body: init?.body ? JSON.parse(String(init.body)) : undefined, idem: h.get('idempotency-key'), stepUp: h.get('x-step-up'), timed: init?.signal instanceof AbortSignal });
+        return answer(u.host.slice(0, 6));
+      },
+    });
+  };
+  const writes = (data: AdminData) => [() => data.proposeAddonResolution(purchased, WHO, NOW), () => data.approveAddonResolution({ ...base, proposalId: PROPOSAL }, WHO, NOW), () => data.rejectAddonResolution({ ...base, proposalId: PROPOSAL, reason: 'r' }, WHO, NOW)];
+
+  it('reads the list from the chosen market and one order from the market that holds it, field by field', async () => {
+    const data = await make();
+    answer = async () => Response.json({ items: [{ ...wire, lpa: LPA }], nextCursor: 'c2' });
+    const amount = { minor: 9007199254740993n, currency: 'ILS' };
+    const row = { ...wire, price: amount, creditApplied: amount, cost: amount };
+    expect(await data.listAddonOrders({ state: 'fulfilling', kind: 'esim', memberPartyId: NOA }, 'c1', WHO)).toEqual({ items: [row], nextCursor: 'c2', market: 'IL', markets: ['IL', 'US'] });
+    expect((await data.listAddonOrders({ market: 'US' }, undefined, WHO)).market).toBe('US');
+    answer = async (host) => (host === 'api-il' ? problemOf(404, 'NOT_FOUND', 'Order not found') : Response.json(detail));
+    const got = await data.getAddonOrder(ID, WHO);
+    const { lpa: _never, ...shown } = detail;
+    expect(got).toEqual({ ...shown, price: amount, creditApplied: amount, cost: amount, market: 'US' });
+    expect(JSON.stringify(got, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))).not.toContain('SECRET');
+    expect(calls.map((c) => [c.method, c.host, c.path])).toEqual([
+      ['GET', 'api-il', `/admin/addon-orders?state=fulfilling&kind=esim&memberPartyId=${NOA}&cursor=c1`],
+      ['GET', 'api-us', '/admin/addon-orders'],
+      ['GET', 'api-il', `/admin/addon-orders/${ID}`],
+      ['GET', 'api-us', `/admin/addon-orders/${ID}`],
+    ]);
+    answer = async () => problemOf(404, 'NOT_FOUND', 'Order not found');
+    expect(await data.getAddonOrder(ID, WHO)).toBeUndefined();
+    // A market that does not answer hides no other market's order, and it is never read as "no such order".
+    answer = async (host) => (host === 'api-il' ? new Response('gateway', { status: 502 }) : Response.json(detail));
+    expect((await data.getAddonOrder(ID, WHO))?.market).toBe('US');
+    answer = async (host) => (host === 'api-il' ? new Response('gateway', { status: 502 }) : problemOf(404, 'NOT_FOUND', 'x'));
+    await expect(data.getAddonOrder(ID, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
+  it('writes to the order’s market with the form key and the step-up, a decision naming its proposal', async () => {
+    const data = await make();
+    answer = async () => Response.json(resolution, { status: 201 });
+    expect(await data.proposeAddonResolution(purchased, WHO, NOW)).toEqual({ id: PROPOSAL, status: 'awaiting_second_approval', outcome: 'purchased', orderState: 'fulfilling' });
+    answer = async () => Response.json({ ...resolution, outcome: 'not_purchased' }, { status: 201 });
+    await data.proposeAddonResolution({ ...base, outcome: 'not_purchased', note: 'n' }, WHO, NOW);
+    answer = async () => Response.json({ ...resolution, status: 'approved', orderState: 'fulfilled' });
+    expect((await data.approveAddonResolution({ ...base, proposalId: PROPOSAL }, WHO, NOW)).orderState).toBe('fulfilled');
+    answer = async () => Response.json({ ...resolution, status: 'rejected' });
+    expect((await data.rejectAddonResolution({ ...base, proposalId: PROPOSAL, reason: 'r' }, WHO, NOW)).status).toBe('rejected');
+    const at = `/admin/addon-orders/${ID}/resolution`;
+    expect(calls.map((c) => [c.method, c.host, c.path, c.idem, c.stepUp, c.timed, c.body])).toEqual([
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'purchased', note: 'n', vendorOrderId: 'V-1', iccid: purchased.iccid, lpa: LPA }],
+      ['POST', 'api-us', at, 'form-key-1', 'su', true, { outcome: 'not_purchased', note: 'n' }],
+      ['POST', 'api-us', `${at}/approve`, 'form-key-1', 'su', true, { proposalId: PROPOSAL }],
+      ['POST', 'api-us', `${at}/reject`, 'form-key-1', 'su', true, { proposalId: PROPOSAL, reason: 'r' }],
+    ]);
+  });
+
+  it('a write with no clear answer, or an answer that is not the one asked for, has an unknown outcome', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 404 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ ...resolution, orderId: PROPOSAL, status: 'approved' })]) {
+      answer = a;
+      for (const call of writes(data)) await expect(call()).rejects.toBeInstanceOf(AddonResolutionOutcomeUnknownError);
+    }
+    // Another proposal, or another state than the one asked for, does not say it was done.
+    for (const other of [{ ...resolution, id: ID, status: 'approved' }, resolution]) {
+      answer = async () => Response.json(other);
+      for (const call of writes(data).slice(1)) await expect(call()).rejects.toBeInstanceOf(AddonResolutionOutcomeUnknownError);
+    }
+    answer = async () => Response.json({ ...resolution, outcome: 'not_purchased' });
+    await expect(writes(data)[0]!()).rejects.toBeInstanceOf(AddonResolutionOutcomeUnknownError);
+  });
+
+  it('the API’s refusals are told apart, each by a text the API has', async () => {
+    const data = await make();
+    const api = fs.readFileSync(new URL('../../../api/src/admin/addon-resolution.ts', import.meta.url), 'utf8') + fs.readFileSync(new URL('../../../api/src/approvals/service.ts', import.meta.url), 'utf8');
+    for (const [status, code, detailText, mapped] of [
+      [409, 'IDEMPOTENCY_CONFLICT', 'A proposal for this order is open: it is approved or rejected first', { code: 'CONFLICT', field: 'open' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This vendor order id belongs to another order', { code: 'CONFLICT', field: 'vendor_id_used' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This vendor order id cannot be linked to this order', { code: 'CONFLICT', field: 'vendor_id_used' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This ICCID belongs to another order', { code: 'CONFLICT', field: 'iccid_used' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Only an eSIM order whose purchase outcome is unknown is settled here', { code: 'CONFLICT', field: 'not_unknown' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for another proposal', { code: 'CONFLICT', field: 'key_used' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request already rejected', { code: 'CONFLICT', field: 'decided' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'Request expired', { code: 'CONFLICT', field: 'decided' }],
+      [403, 'FORBIDDEN', 'A different finance member decides this proposal', { code: 'FORBIDDEN', field: 'own' }],
+      [409, 'IDEMPOTENCY_CONFLICT', 'This person already decided', { code: 'SAME_APPROVER' }],
+    ] as const) {
+      // `Request already ${r.status}` is a template in the service.
+      expect(api, detailText).toContain(detailText.replace('already rejected', 'already ${r.status}'));
+      answer = async () => problemOf(status, code, detailText);
+      for (const call of writes(data)) await expect(call()).rejects.toMatchObject(mapped);
+    }
+    for (const [status, code, mapped] of [
+      [401, 'UNAUTHENTICATED', { code: 'FORBIDDEN', field: 'session' }],
+      [403, 'FORBIDDEN', { code: 'FORBIDDEN' }],
+      [404, 'NOT_FOUND', { code: 'NOT_FOUND' }],
+      [422, 'VALIDATION_FAILED', { code: 'INVALID' }],
+      [429, 'RATE_LIMITED', { code: 'CONFLICT', field: 'rate' }],
+    ] as const) {
+      answer = async () => problemOf(status, code, 'x');
+      for (const call of writes(data)) {
+        const e = await call().catch((x: unknown) => x);
+        expect(e, code).toMatchObject(mapped);
+        expect(e, code).not.toBeInstanceOf(AddonResolutionOutcomeUnknownError);
+      }
+    }
+    answer = async () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    for (const call of writes(data)) await expect(call()).rejects.toBeInstanceOf(StepUpRequiredError);
+    for (const a of [async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Promise.reject(new TypeError('x'))]) {
+      answer = a;
+      await expect(data.listAddonOrders({}, undefined, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+      await expect(data.getAddonOrder(ID, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
     }
   });
 });
