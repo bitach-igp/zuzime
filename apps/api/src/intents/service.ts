@@ -11,6 +11,8 @@
 // A refusal leaves the intent pending. Expiry (T-1010): past 24 h a pending intent is hidden, refused and
 // swept to expired, unless its money already started under its key (an approval that crashed before its
 // status write): that one is the member's approval, finished as such by a late approval or by the sweep.
+// The member's view reads it as approved past the deadline, swept or not, a decline of it is refused at any
+// time, and an approved send answers where its money is (T-1895).
 import { createHash } from 'node:crypto';
 import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
 import type { Database } from '../db.ts';
@@ -24,6 +26,7 @@ import type { CardService } from '../cards/service.ts';
 import { P2P_FLAG } from '../p2p/handlers.ts';
 import type { P2pSendService } from '../p2p/send.ts';
 import type { TransferService, Transfer } from '../transfers/service.ts';
+import type { TransferState } from '../transfers/state-machine.ts';
 import { requireWalletOn } from '../wallet/flag.ts';
 import type { LoadService, LoadView } from '../wallet/loads.ts';
 
@@ -48,6 +51,16 @@ export interface ApprovalResult {
   /** Load intents: the load the approval started, as POST /loads answers it. */
   load?: LoadView;
 }
+
+/** Where an approved send's money is, in the words GET /transfers/{id} uses. */
+export interface IntentTransferView {
+  id: string;
+  state: TransferState;
+  /** While it waits: when it goes. */
+  holdReleasesAt?: string;
+}
+
+export const intentTransfer = (t: Pick<Transfer, 'id' | 'state' | 'holdReleasesAt'>): IntentTransferView => ({ id: t.id, state: t.state, ...(t.state === 'pending_hold' && t.holdReleasesAt ? { holdReleasesAt: t.holdReleasesAt } : {}) });
 
 /** How the member pays for an approved load; stored on the intent under `approval`. */
 type LoadChoice = Record<string, unknown>;
@@ -99,8 +112,10 @@ export type MemberIntentKind = 'send' | 'load' | 'card_purchase' | 'limit_change
 export interface MemberIntentView {
   id: string;
   kind: MemberIntentKind;
-  /** As of now: a pending intent past its deadline is `expired`, swept or not. */
+  /** As of now, swept or not: a pending intent past its deadline is `approved` when its money started under its key, else `expired`. */
   status: IntentStatus;
+  /** Approved sends only: where the money is now. */
+  transfer?: IntentTransferView;
   amount?: { minor: string; currency: string };
   recipient?: { partyId: string; phoneMasked?: string };
   assistant: { grantId: string; clientId?: string; host?: string };
@@ -204,7 +219,9 @@ export class IntentService {
     if (intent.status === 'approved') return { intent, ...(await this.execute(intent, (intent.payload['approval'] as LoadChoice | undefined) ?? loadChoice(req.body), req.now)) };
     if (intent.status !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Intent is ${intent.status}`);
     // Money already under the key is this approval resuming: finish it, whatever the clock or the grant says now.
-    const started = intent.kind !== 'limit_change' && (await this.transfers.byKey(intentKey(intent.id))) !== undefined;
+    const started = await this.startedTransfer(intent);
+    // Past the deadline it was already the member's approval, as of the transfer's creation (the sweep's rule).
+    const decidedAt = started && Date.parse(intent.expiresAt) <= req.now.getTime() ? new Date(started.createdAt) : req.now;
     if (!started) {
       if (Date.parse(intent.expiresAt) <= req.now.getTime()) {
         await this.setStatus(intentId, 'expired', req.now);
@@ -218,7 +235,7 @@ export class IntentService {
     if (isCardChange(intent)) await this.changeCard(intent, idempotencyKey, req.now);
     // The intent id is the money key; the HTTP key only dedupes the approval call and, for a card, its processor call.
     const executed = await this.execute(intent, choice, req.now);
-    await this.db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3, payload = payload || $4::jsonb where id = $1`, [intentId, req.now, principal.partyId, JSON.stringify(choice ? { approval: choice } : {})]);
+    await this.db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3, payload = payload || $4::jsonb where id = $1`, [intentId, decidedAt, principal.partyId, JSON.stringify(choice ? { approval: choice } : {})]);
     return { intent: (await this.get(intentId))!, ...executed };
   }
 
@@ -226,6 +243,8 @@ export class IntentService {
     const intent = await this.get(intentId);
     if (!intent || intent.partyId !== principal.partyId) throw new DomainError('NOT_FOUND', 'Intent not found');
     if (intent.status !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Intent is ${intent.status}`);
+    // Money under its key makes it the member's approval, inside the deadline or past it: there is nothing to decline.
+    if (await this.startedTransfer(intent)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent is approved');
     // Past its 24 h there is nothing left to decline: it expired, as approve would also find (T-1011).
     if (Date.parse(intent.expiresAt) <= now.getTime()) {
       await this.setStatus(intentId, 'expired', now);
@@ -333,16 +352,14 @@ export class IntentService {
 
   /** GET /intents (T-1011): the member's own intents, newest first, optionally in one state as of now. */
   async listForMember(partyId: string, state: IntentStatus | undefined, now: Date, limit = 50): Promise<MemberIntentView[]> {
+    // The state asked for is the state as of now, by the rule `view` and the sweep use.
     const r = await this.db.query<ViewRow>(
-      `select i.*, g.client_id, c.name as client_name
-         from agent.pending_intent i
-         left join agent.grant g on g.id = i.grant_id
-         left join agent.client c on c.client_id = g.client_id
-        where i.party_id = $1
-          and ($2::text is null or (case when i.status = 'pending' and i.expires_at <= $3 then 'expired' else i.status end) = $2)
+      `${VIEW_ROWS}
+        where i.party_id = $2
+          and ($3::text is null or (case when i.status = 'pending' and i.expires_at <= $4 then (case when t.id is null then 'expired' else 'approved' end) else i.status end) = $3)
         order by i.expires_at desc
-        limit $4`,
-      [partyId, state ?? null, now, limit],
+        limit $5`,
+      [INTENT_KEY_PREFIX, partyId, state ?? null, now, limit],
     );
     const cards = await this.proposedCards(partyId, r.rows);
     return Promise.all(r.rows.map((row) => this.view(row, now, cards)));
@@ -350,14 +367,7 @@ export class IntentService {
 
   /** GET /intents/{id} (T-1011): another member's intent does not exist for this one. */
   async getForMember(partyId: string, intentId: string, now: Date): Promise<MemberIntentView> {
-    const r = await this.db.query<ViewRow>(
-      `select i.*, g.client_id, c.name as client_name
-         from agent.pending_intent i
-         left join agent.grant g on g.id = i.grant_id
-         left join agent.client c on c.client_id = g.client_id
-        where i.id = $1 and i.party_id = $2`,
-      [intentId, partyId],
-    );
+    const r = await this.db.query<ViewRow>(`${VIEW_ROWS} where i.id = $2 and i.party_id = $3`, [INTENT_KEY_PREFIX, intentId, partyId]);
     if (!r.rows[0]) throw new DomainError('NOT_FOUND', 'Intent not found');
     return this.view(r.rows[0], now, await this.proposedCards(partyId, r.rows));
   }
@@ -389,7 +399,11 @@ export class IntentService {
       recipient = { partyId: to, ...(user ? { phoneMasked: `•••• ${user.phone.slice(-4)}` } : {}) };
       if (roster.rows[0]) untrusted.recipientName = roster.rows[0].member_name;
     }
-    const status = r.status === 'pending' && expiresAt.getTime() <= now.getTime() ? 'expired' : r.status;
+    // The sweep's rule (`expire`): past the deadline, money under the key makes it the member's approval, as of the transfer's creation.
+    const lapsed = r.status === 'pending' && expiresAt.getTime() <= now.getTime();
+    const status = !lapsed ? r.status : r.transfer_id ? 'approved' : 'expired';
+    const decidedAt = lapsed ? r.transfer_created_at : r.decided_at;
+    const transfer = kind === 'send' && status === 'approved' && r.transfer_id ? intentTransfer({ id: r.transfer_id, state: r.transfer_state!, ...(r.hold_releases_at ? { holdReleasesAt: new Date(r.hold_releases_at).toISOString() } : {}) }) : undefined;
     const change = kind === 'limit_change' ? changeView(p, status, cards) : undefined;
     return {
       id: r.id,
@@ -402,7 +416,8 @@ export class IntentService {
       assistant: { grantId: r.grant_id, ...(r.client_id ? { clientId: r.client_id, ...(clientHost(r.client_id) ? { host: clientHost(r.client_id)! } : {}) } : {}) },
       createdAt: new Date(expiresAt.getTime() - INTENT_TTL_MS).toISOString(),
       expiresAt: expiresAt.toISOString(),
-      ...(r.decided_at ? { decidedAt: new Date(r.decided_at).toISOString() } : {}),
+      ...(decidedAt ? { decidedAt: new Date(decidedAt).toISOString() } : {}),
+      ...(transfer ? { transfer } : {}),
       untrusted,
     };
   }
@@ -447,6 +462,11 @@ export class IntentService {
     if (typeof cardId === 'string' && action === 'unfreeze') await this.money.cards.setStatus(intent.partyId, cardId, 'active', key, now);
     else if (typeof cardId === 'string' && action === 'set_daily_limit') await this.money.cards.updateControls(intent.partyId, cardId, { dailyLimit: dailyLimit as { minor: string; currency: string } }, key, now);
     else throw new DomainError('VALIDATION_FAILED', 'This proposal does not name a card; ask your assistant to propose it again');
+  }
+
+  /** The transfer under the intent's key, if its money started. */
+  private async startedTransfer(intent: PendingIntent): Promise<Transfer | undefined> {
+    return intent.kind === 'limit_change' ? undefined : this.transfers.byKey(intentKey(intent.id));
   }
 
   private async grantAllows(grantId: string): Promise<void> {
@@ -507,7 +527,14 @@ function parseMoney(v: unknown): Money {
   }
 }
 
-type ViewRow = Row & { client_id: string | null; client_name: string | null };
+type ViewRow = Row & { client_id: string | null; client_name: string | null; transfer_id: string | null; transfer_state: TransferState | null; hold_releases_at: string | Date | null; transfer_created_at: string | Date | null };
+
+/** A proposal with its assistant and, when money started under its key, that transfer. $1 is the key prefix. */
+const VIEW_ROWS = `select i.*, g.client_id, c.name as client_name, t.id as transfer_id, t.state as transfer_state, t.hold_releases_at, t.created_at as transfer_created_at
+   from agent.pending_intent i
+   left join agent.grant g on g.id = i.grant_id
+   left join agent.client c on c.client_id = g.client_id
+   left join ops.transfer t on t.idempotency_key = $1 || i.id::text`;
 
 function toIntent(r: Row): PendingIntent {
   const p = r.payload;
