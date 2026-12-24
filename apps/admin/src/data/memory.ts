@@ -32,7 +32,7 @@ const seedCustomers = (): CustomerRecord[] => [
       { document: 'terms', version: '2026-09-01', acceptedAt: T0 },
       { document: 'privacy', version: '2026-09-01', acceptedAt: T0 },
     ],
-    grants: [{ id: 'grant-1', clientName: 'Trip Planner', scopes: ['balances:read', 'esim:read'], lastUsedAt: '2026-10-31T20:00:00Z' }],
+    grants: [{ id: 'grant-1', clientName: 'Trip Planner', scopes: ['balances:read', 'esim:read'], createdAt: T0, lastUsedAt: '2026-10-31T20:00:00Z' }],
     feeAuthorizations: [],
     audit: [
       { at: T0, actor: 'system', action: 'account.created' },
@@ -251,6 +251,21 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     async getCustomer(partyId) {
       const c = customers.find((x) => x.partyId === partyId);
       return c ? { ...structuredClone(c), ...(flag(RISK_FLAG).on ? { riskTier: tierOf(partyId) } : {}) } : undefined;
+    },
+    // As the API (T-1874): compliance or admin; only that customer's grant; an already revoked one keeps its date and adds no row.
+    async revokeCustomerGrant(partyId, grantId, reason, key, by, now) {
+      if (!by.roles.includes('compliance') && !by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Needs one of: compliance, admin');
+      const why = reason.trim();
+      if (key.length < 8 || key.length > 128 || !why || why.length > 500) throw new AdminDataError('INVALID', 'An idempotency key and a reason of 1 to 500 characters are required');
+      const c = customers.find((x) => x.partyId === partyId);
+      const g = c?.grants.find((x) => x.id === grantId);
+      if (!c || !g) throw new AdminDataError('NOT_FOUND', 'Grant not found');
+      if (!g.revokedAt) {
+        g.revokedAt = now.toISOString();
+        c.audit.push({ at: g.revokedAt, actor: by.subject, action: 'agent.grant.revoke', detail: why });
+        log(by, 'agent.grant.revoke', partyId, now, why);
+      }
+      return { id: g.id, revokedAt: g.revokedAt };
     },
     ...memoryRiskTiers(() => flag(RISK_FLAG).on, (id) => customers.some((c) => c.partyId === id), riskTiers, log),
     async listAlerts() {

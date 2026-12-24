@@ -46,6 +46,7 @@ export type PaidPaymentRequest = Schemas['PaidPaymentRequest'];
 export type Split = Schemas['Split'];
 export type MoneyWire = Schemas['Money'];
 export type Transaction = Schemas['Transaction'];
+export type SentTransferPage = Schemas['SentTransferPage'];
 export type TransactionPage = Schemas['TransactionPage'];
 export type FxQuote = Schemas['FxQuote'];
 export type Load = Schemas['Load'];
@@ -267,6 +268,11 @@ export interface PayApi {
   declineRequest(id: string, idempotencyKey: string): Promise<PaymentRequest>;
   /** T-1750: the requester withdraws their own open request. */
   cancelRequest(id: string, idempotencyKey: string): Promise<PaymentRequest>;
+}
+
+/** T-2047 (`GET /transfers`): the member's own purse sends of the last 24 hours, newest first, in any state. A read: no key, no step-up. */
+export interface OwnSendsApi {
+  listSends(cursor?: string): Promise<SentTransferPage>;
 }
 
 /** The public status of each money capability and the incident while one is switched off (T-0911). */
@@ -747,7 +753,7 @@ export interface Api {
   help: HelpApi;
   kyc: KycApi;
   cards: CardsApi & FunderCardsApi;
-  pay: PayApi;
+  pay: PayApi & OwnSendsApi;
   preferences: PreferencesApi;
   notificationPreferences: NotificationPreferencesApi;
   displayName: DisplayNameApi;
@@ -896,6 +902,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
       preview: (input) => client.post('/transfers/preview', { body: input }),
       cancelTransfer: (id, idempotencyKey) => client.post('/transfers/{id}/cancel', { path: { id }, idempotencyKey }),
       listRequests: () => client.get('/requests'),
+      listSends: (cursor) => client.get('/transfers', cursor ? { query: { cursor } } : {}),
       createRequest: (input, idempotencyKey) => client.post('/requests', { body: input, idempotencyKey }),
       createSplit: (input, idempotencyKey) => client.post('/splits', { body: input, idempotencyKey }),
       payRequest: (id, idempotencyKey) => client.post('/requests/{id}/pay', { path: { id }, idempotencyKey }),
