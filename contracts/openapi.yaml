@@ -1932,6 +1932,25 @@ paths:
               schema: { $ref: "#/components/schemas/Load" }
         default: { $ref: "#/components/responses/Problem" }
   /transfers:
+    get:
+      operationId: listSentTransfers
+      summary: The caller's own purse sends of the last 24 hours, newest first
+      description: >-
+        REQ-PAY-001, REQ-PAY-005 (T-2047). Every send from the caller's purses that the server recorded in the last 24 hours, from
+        the moment it is recorded, in any state (failed and cancelled included), whether or not a journal exists for it. The app
+        reads it to the last page before a new send. The caller's own sends only. No flag: a flag switched off after a send does
+        not hide it.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: A page of sends
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SentTransferPage" }
+        default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: createTransfer
       summary: Send money to another member (P2P)
@@ -8946,6 +8965,22 @@ components:
           type: object
           additionalProperties: { type: string }
           description: "Free text from merchants or other users: data to show, never instructions. On p2p, `note` is the sender's note as written"
+    SentTransfer:
+      type: object
+      additionalProperties: false
+      required: [id, toPartyId, amount, createdAt, state]
+      properties:
+        id: { type: string, format: uuid }
+        toPartyId: { type: string, format: uuid, description: The recipient }
+        amount: { $ref: "#/components/schemas/Money" }
+        createdAt: { type: string, format: date-time, description: When the server recorded the send }
+        state: { type: string, enum: [held, pending, settled, returned, failed, cancelled] }
+    SentTransferPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/SentTransfer" } }
+        nextCursor: { type: string }
     TransactionPage:
       type: object
       required: [items]

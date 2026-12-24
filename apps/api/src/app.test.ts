@@ -38,7 +38,7 @@ describe('route table', () => {
 
   it('matches paths with params and ignores others', () => {
     expect(match('POST', '/transfers/11111111-1111-4111-8111-111111111111/cancel')).toMatchObject({ route: { operationId: 'cancelTransfer' }, params: { id: '11111111-1111-4111-8111-111111111111' } });
-    expect(match('GET', '/transfers')).toBeUndefined();
+    expect(match('DELETE', '/transfers')).toBeUndefined();
   });
 });
 
