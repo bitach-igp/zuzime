@@ -37,7 +37,8 @@ export interface BillingPort {
   /**
    * `startedAt` (ISO 8601) is when the request was recorded; the term ends `termMonths` after it. Every call under one key MUST send
    * the vendor the same parameters, whenever and from whichever process it is made. CARD_DECLINED, UNKNOWN_CUSTOMER, UNKNOWN_PLAN
-   * and INVALID_REQUEST say that nothing was made; any other failure does not say.
+   * and INVALID_REQUEST say that this call made nothing; any other failure does not say. UNKNOWN_PLAN may be answered without
+   * asking the vendor, so it says nothing about an earlier call under the key.
    */
   createSubscription(input: { customerId: string; planCode: string; price: Money; termMonths: number; startedAt: string }, idempotencyKey: string): Promise<Subscription>;
   pause(subscriptionId: string, idempotencyKey: string): Promise<Subscription>;

@@ -14,7 +14,7 @@ import { sha256Url } from '../crypto/hash.ts';
 import { DomainError, isUuidShape, toWire, uuidv7 } from '@zuz/domain';
 import type { BillingPort, NotifyPort, PaymentSheet } from '@zuz/ports';
 import type { FeatureFlags } from './capabilities.ts';
-import { isPgError, PG, type Database } from '../db.ts';
+import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
 import type { KycService } from '../kyc/service.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
@@ -182,10 +182,21 @@ export class FunderInvites {
     return view((await this.row(id))!, now);
   }
 
+  /** While an acceptance's membership request is unfinished it can still charge the funder, so the invite cannot be cancelled (409). */
   async cancel(funderPartyId: string, id: string, now: Date): Promise<FunderInvite> {
     await this.ownOpen(funderPartyId, id, now);
-    await this.d.db.query(`update billing.funder_invite set status = 'cancelled', decided_at = $2 where id = $1 and status = 'open'`, [id, now]);
+    await this.d.db.transaction(async (tx) => {
+      await this.lockOpen(tx, id);
+      if (await this.d.memberships.hasUnfinished(`funder-invite:${id}`, tx)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This invite is being accepted: it cannot be cancelled now');
+      await tx.query(`update billing.funder_invite set status = 'cancelled', decided_at = $2 where id = $1`, [id, now]);
+    });
     return view((await this.row(id))!, now);
+  }
+
+  /** Holds the invite to the end of the transaction, so cancelling it and recording its membership request take turns. */
+  private async lockOpen(tx: SqlClient, id: string): Promise<void> {
+    const status = (await tx.query<{ status: InviteStatus }>('select status from billing.funder_invite where id = $1 for update', [id])).rows[0]?.status;
+    if (status !== 'open') throw new DomainError('IDEMPOTENCY_CONFLICT', `This invite is ${status}`);
   }
 
   /** The invite as M04 shows it; an unknown or rotated link answers 404. */
@@ -211,10 +222,7 @@ export class FunderInvites {
     if (status !== 'open') throw new DomainError('IDEMPOTENCY_CONFLICT', `This invite is ${status}`);
     // A declined card throws here (422) and leaves no membership: the invite stays open, and the next try is a new request (T-2025).
     const key = await this.d.memberships.keyFor(`funder-invite:${r.id}`);
-    // A request still unfinished, or finished with the invite still open, is its own member's.
-    const held = await this.d.memberships.byKey(key);
-    if (held && held.memberPartyId !== memberPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This invite was already accepted');
-    const membership = await this.d.memberships.create({ idempotencyKey: key, memberPartyId, funderPartyId: r.funder_party_id, funderEmail: payerEmail(r.funder_party_id), planCode: r.plan_code, planVersion: r.plan_version }, now);
+    const membership = await this.d.memberships.create({ idempotencyKey: key, memberPartyId, funderPartyId: r.funder_party_id, funderEmail: payerEmail(r.funder_party_id), planCode: r.plan_code, planVersion: r.plan_version, onRecord: (tx) => this.lockOpen(tx, r.id) }, now);
     await this.d.db.query(`update billing.funder_invite set status = 'accepted', member_party_id = $2, membership_id = $3, decided_at = $4 where id = $1 and status = 'open'`, [r.id, memberPartyId, membership.id, now]);
     return { invite: view((await this.row(r.id))!, now), membership };
   }

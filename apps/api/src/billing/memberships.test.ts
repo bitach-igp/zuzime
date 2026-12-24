@@ -404,6 +404,30 @@ describe('one subscription per request, also after an answer that never came (T-
     expect((await make(key, member, funder, at(MINUTE))).status).toBe('active');
   });
 
+  it('an unknown plan on a request already on record keeps it open: that answer comes without the vendor being asked', async () => {
+    await sweep(at(HOUR));
+    const key = 't2025-noplan-01';
+    const u = await unfinished(key);
+    u.spy.mockRejectedValueOnce(new BillingError('UNKNOWN_PLAN', 'demo-club-us'));
+    await expect(make(key, u.member, u.funder, at(MINUTE))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    u.spy.mockRejectedValueOnce(new BillingError('UNKNOWN_PLAN', 'demo-club-us'));
+    expect(await sweep(at(3 * MINUTE))).toEqual({ finished: 0, failed: 1, cased: 0 });
+    expect(await rows(u.member)).toMatchObject([{ status: 'incomplete' }]);
+    await expect(make('t2025-noplan-02', u.member, u.funder, at(HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await make(key, u.member, u.funder, at(HOUR))).status).toBe('active');
+    expect(await refs(u.member)).toEqual(u.made);
+  });
+
+  it('a key is its member\'s too: the same funder sending it for another member is 409, finished or not', async () => {
+    const [member, funder, other] = [party(), party(), party()];
+    await make('t2025-whose-001', member, funder);
+    await expect(make('t2025-whose-001', other, funder)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    const u = await unfinished('t2025-whose-002');
+    await expect(make('t2025-whose-002', other, u.funder, at(MINUTE))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(u.spy).toHaveBeenCalledTimes(1);
+    expect(await rows(other)).toEqual([]);
+  });
+
   it('an unfinished request grants nothing: no current membership, list entry, staff view or cancel', async () => {
     const [member, funder] = [party(), party()];
     const earlier = await make('t2025-earlier-01', member, funder, at(-HOUR));
@@ -583,6 +607,76 @@ describe('one subscription per request, also after an answer that never came (T-
       await sweep(at(3 * MINUTE));
       const [m] = await rows(people['ira']!.partyId);
       expect(await state(id)).toEqual({ status: 'accepted', member_party_id: people['ira']!.partyId, membership_id: m!.id });
+    });
+
+    const invites = () => app.services.funderInvites;
+    const cancelInvite = (id: string) => invites().cancel(people['ben']!.partyId, id, NOW);
+    /** Runs `between` after the next acceptance has read the invite and before it records its request. */
+    const during = (between: () => Promise<unknown>) => {
+      const service = app.services.memberships as unknown as { isLostKey(k: string): Promise<boolean> };
+      const real = service.isLostKey.bind(service);
+      vi.spyOn(service, 'isLostKey').mockImplementationOnce(async (k) => {
+        await between();
+        return real(k);
+      });
+    };
+
+    it('cancelling while the request is unfinished is 409 and the invite stays open; finished, it reads accepted', async () => {
+      const token = 'token-t2025-0000004';
+      const id = await invite(token);
+      const member = party();
+      loseAnswer();
+      await expect(invites().accept(token, member, NOW)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      await expect(cancelInvite(id)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await state(id)).toMatchObject({ status: 'open' });
+      await sweep(at(3 * MINUTE));
+      expect(await state(id)).toMatchObject({ status: 'accepted', member_party_id: member });
+      await expect(cancelInvite(id)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    });
+
+    it('a request the vendor refused no longer keeps the funder from cancelling', async () => {
+      const token = 'token-t2025-0000005';
+      const id = await invite(token);
+      vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(new BillingError('CARD_DECLINED', 'refused'));
+      await expect(invites().accept(token, party(), NOW)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect((await cancelInvite(id)).status).toBe('cancelled');
+    });
+
+    it('an invite cancelled while its acceptance is on the way records no request and asks the vendor for nothing', async () => {
+      const token = 'token-t2025-0000006';
+      const id = await invite(token);
+      const member = party();
+      const create = vi.spyOn(billing, 'createSubscription');
+      during(() => cancelInvite(id));
+      await expect(invites().accept(token, member, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(create).not.toHaveBeenCalled();
+      expect(await rows(member)).toEqual([]);
+      expect(await state(id)).toMatchObject({ status: 'cancelled' });
+    });
+
+    it.each([
+      ['finished', '7'],
+      ['unfinished', '8'],
+    ])('a second member accepting at once, the first request %s, is 409 and gets no membership', async (kind, n) => {
+      const token = `token-t2025-000000${n}`;
+      const id = await invite(token);
+      const [first, second] = [party(), party()];
+      if (kind === 'unfinished') loseAnswer();
+      during(() => invites().accept(token, first, NOW).catch(() => undefined));
+      await expect(invites().accept(token, second, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await rows(second)).toEqual([]);
+      expect(await rows(first)).toMatchObject([{ status: kind === 'finished' ? 'active' : 'incomplete' }]);
+      expect((await state(id)).member_party_id).toBe(kind === 'finished' ? first : null);
+    });
+
+    it('the same member accepting twice at once gets the one membership both times', async () => {
+      const token = 'token-t2025-0000009';
+      await invite(token);
+      const member = party();
+      let inner = '';
+      during(async () => void (inner = (await invites().accept(token, member, NOW)).membership.id));
+      expect((await invites().accept(token, member, NOW)).membership.id).toBe(inner);
+      expect(await refs(member)).toHaveLength(1);
     });
 
     it('a declined card leaves the invite open and the next acceptance is a new request', async () => {

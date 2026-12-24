@@ -1106,4 +1106,36 @@ describe('billing-events finishes unfinished membership requests (T-2025)', () =
       await udb.close();
     }
   }, 60_000);
+
+  it('finishes the requests before it applies the stored events, so a cancellation that waited out a long stop still lands', async () => {
+    const udb = await createTestDatabase();
+    try {
+      let now = START;
+      const { registry } = createRegistry('sim', fixedClock(START.toISOString()) as AdvanceableClock);
+      const billing = new BillingSimulator();
+      registry.register('billing', 't2025-billing', () => billing);
+      registry.bind({ capability: 'billing', market: 'IL', provider: 't2025-billing', mode: 'sandbox' });
+      const flags = new StaticFlags(undefined, { 'billing.stripe': true });
+      const app = createApp({ db: udb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
+      const job = buildJobs({ app, db: udb, registry, market: 'IL', clock: () => now, runs: pgRunLog(udb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'billing-events')!;
+      await app.services.plans.ensurePlan('club', 'Club');
+      await app.services.plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+      const real = billing.createSubscription.bind(billing);
+      let subscriptionId = '';
+      vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (input, key) => {
+        subscriptionId = (await real(input, key)).subscriptionId;
+        throw new BillingError('PROVIDER_UNAVAILABLE', 'no answer');
+      });
+      const memberPartyId = uuidv7();
+      await expect(app.services.memberships.create({ idempotencyKey: 'm-t2025-order', memberPartyId, funderPartyId: uuidv7(), funderEmail: 'f@example.com', planCode: 'club' }, START)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      // The vendor ended the subscription and said so; the worker was stopped for twenty hours from then.
+      const price = { minor: '4900', currency: 'USD' };
+      await app.services.inbound.record({ provider: 'stripe', eventId: 'evt_t2025_ended', signatureOk: true, payload: { event: { eventId: 'evt_t2025_ended', type: 'subscription.updated', subscription: { subscriptionId, customerId: 'cus', planCode: 'club', status: 'cancelled', price, termMonths: 10, currentPeriodEnd: START.toISOString() } } }, receivedAt: START });
+      now = new Date(START.getTime() + 20 * 3_600_000);
+      expect(await job.run()).toMatchObject({ active: true, applied: 1, skipped: 0, failed: [], requests: { finished: 1 } });
+      expect(await app.services.memberships.forMember(memberPartyId)).toMatchObject({ status: 'cancelled' });
+    } finally {
+      await udb.close();
+    }
+  }, 60_000);
 });
