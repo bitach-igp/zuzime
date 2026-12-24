@@ -11,6 +11,7 @@ import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
+import { loadGrantActivity } from '../customers/grant-activity.ts';
 import { gatesFor } from '../providers/release-gates.ts';
 import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError } from './types.ts';
 
@@ -1874,6 +1875,72 @@ describe('the grant revoke call (T-1876, TST-AGT-008)', () => {
     for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 504 }), async () => new Response('<html></html>', { status: 404 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ id: GRANT }), async () => Response.json({ ...wire, id: 'another' }), async () => new Response(null, { status: 204 })]) {
       answer = a;
       await expect(revoke()).rejects.toBeInstanceOf(AgentGrantOutcomeUnknownError);
+    }
+  });
+});
+
+describe('the grant activity read (T-1879, TST-AGT-009)', () => {
+  const WHO = { subject: 'zvi', roles: ['support'] };
+  const GRANT = '01932e5a-0000-7000-8000-00000000a901';
+  const path = `/admin/customers/${NOA}/agent-grants/${GRANT}/activity`;
+  const call = { tool: 'get_balances', outcome: 'done', at: '2026-12-24T09:00:00.000Z' };
+  let answer: () => Promise<Response>;
+  let calls: { method: string; url: string }[] = [];
+  const make = async () => {
+    calls = [];
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const at = url.pathname.replace(/^\/v1/, '');
+      if (at === `/admin/customers/${NOA}`) return Response.json({ ...noa360, grants: [{ id: GRANT, clientName: 'Trip Planner', scopes: ['balances:read'], createdAt: '2026-12-01T09:00:00Z' }] });
+      calls.push({ method: init?.method ?? 'GET', url: at + url.search });
+      return answer();
+    };
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer: await staffSigner(await exportJWK(privateKey), 'admin-1'), actor: async () => WHO, fetch: fetchImpl });
+  };
+
+  it('asks for the grant’s calls, with the cursor only when there is one', async () => {
+    const data = await make();
+    answer = async () => Response.json({ items: [call], nextCursor: 'abc' });
+    expect(await data.grantActivity(NOA, GRANT)).toEqual({ items: [call], nextCursor: 'abc' });
+    answer = async () => Response.json({ items: [] });
+    expect(await data.grantActivity(NOA, GRANT, 'abc')).toEqual({ items: [] });
+    expect(calls).toEqual([
+      { method: 'GET', url: path },
+      { method: 'GET', url: `${path}?cursor=abc` },
+    ]);
+  });
+
+  it('NOT_FOUND becomes the not-found page and FORBIDDEN the refused state', async () => {
+    const data = await make();
+    answer = async () => problemOf(404, 'NOT_FOUND', 'Grant not found');
+    expect(await loadGrantActivity(data, NOA, GRANT)).toEqual({ kind: 'notfound' });
+    answer = async () => problemOf(403, 'FORBIDDEN', 'x');
+    expect(await loadGrantActivity(data, NOA, GRANT)).toMatchObject({ kind: 'refused', copy: 'Your role cannot see what an assistant did.' });
+    answer = async () => problemOf(401, 'UNAUTHENTICATED', 'x');
+    expect(await loadGrantActivity(data, NOA, GRANT)).toMatchObject({ kind: 'refused', copy: 'Your session has ended. Sign in again.' });
+  });
+
+  it('anything else that is not a page of calls is unavailable, never an empty list', async () => {
+    const data = await make();
+    for (const a of [
+      async () => Promise.reject(new TypeError('fetch failed')),
+      async () => problemOf(500, 'INTERNAL', 'x'),
+      async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'),
+      async () => new Response('<html></html>', { status: 404 }),
+      async () => new Response('<html></html>', { status: 403 }),
+      async () => new Response('<html>', { status: 200 }),
+      async () => new Response(null, { status: 204 }),
+      async () => Response.json({}),
+      async () => Response.json({ items: null }),
+      async () => Response.json({ items: [null] }),
+      async () => Response.json({ items: [{ ...call, tool: 1 }] }),
+      async () => Response.json({ items: [{ ...call, outcome: undefined }] }),
+      async () => Response.json({ items: [{ ...call, at: undefined }] }),
+      async () => Response.json({ items: [], nextCursor: 7 }),
+    ]) {
+      answer = a;
+      await expect(data.grantActivity(NOA, GRANT)).rejects.toMatchObject({ name: 'AdminDataError', code: 'UNAVAILABLE' });
     }
   });
 });

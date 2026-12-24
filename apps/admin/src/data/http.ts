@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -619,6 +619,18 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       } catch (e) {
         if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new AgentGrantOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
         if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+        if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+        return mapError(e);
+      }
+    },
+    async grantActivity(partyId, grantId, cursor) {
+      try {
+        const r = await client.get('/admin/customers/{id}/agent-grants/{grantId}/activity', { path: { id: partyId, grantId }, query: cursor ? { cursor } : {} });
+        const isCall = (c: Partial<GrantCall> | null) => typeof c?.tool === 'string' && typeof c.outcome === 'string' && typeof c.at === 'string';
+        if (!Array.isArray(r?.items) || !r.items.every(isCall) || (r.nextCursor !== undefined && typeof r.nextCursor !== 'string')) throw new Error('The answer was not a page of calls');
+        return { items: r.items.map((c) => ({ tool: c.tool, outcome: c.outcome, at: c.at })), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new AdminDataError('UNAVAILABLE', 'The calls could not be read');
         if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
         return mapError(e);
       }
