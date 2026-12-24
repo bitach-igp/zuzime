@@ -33,12 +33,13 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
   try {
     result = await adminProxy(
       {
+        method: request.method,
         path: request.nextUrl.pathname,
         search: request.nextUrl.search,
         headers: request.headers,
         staffCookie: request.cookies.get(STAFF_COOKIE)?.value,
       },
-      { staff },
+      { staff, baseUrl: cfg.ADMIN_BASE_URL },
     );
   } catch (e) {
     // The gate failed (the session lookup: CONSOLE_ASSERTION_INVALID, the console's own key or clock, T-1624; a 5xx, a network error, a body that is not a session; or anything else it throws): a bare 500, never a redirect (not a silent sign-out) and
@@ -51,6 +52,12 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
     return res;
   }
   switch (result.kind) {
+    case 'refuse': {
+      const res = new NextResponse(null, { status: 403 });
+      res.headers.set('cache-control', 'no-store');
+      applySecurityHeaders(res.headers, security);
+      return res;
+    }
     case 'redirect': {
       const res = NextResponse.redirect(new URL(result.location, request.nextUrl.origin), { status: 303 });
       // A cookie that no longer resolves is cleared on the way to sign-in.

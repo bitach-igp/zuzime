@@ -4,7 +4,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ONE_SHOT_EVENT, ONE_SHOT_HEADER, ONE_SHOT_LOST_COPY } from './one-shot.ts';
-import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER } from './step-up-copy.ts';
+import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER, STEP_UP_UNKNOWN_COPY } from './step-up-copy.ts';
 
 const passkeyStepUp = vi.fn<() => Promise<boolean>>();
 vi.mock('../auth/passkey.ts', () => ({ passkeyStepUp: () => passkeyStepUp() }));
@@ -223,6 +223,87 @@ describe('StepUpPrompt form address (TST-AUTH-006, T-2029)', () => {
     const form = await mountForm(markup);
     if (kind.endsWith('named method')) asInABrowser(form, 'method');
     expect(fireEvent.submit(form)).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// T-2109: without a clear answer the outcome of an action is not known, and the console says so. Nothing is sent again, nothing is reloaded
+// and the form keeps what was typed.
+describe('StepUpPrompt lost answer (TST-AUTH-006, T-2109)', () => {
+  const line = () => screen.getByTestId('step-up-message').textContent;
+  const amount = () => document.querySelector<HTMLInputElement>('[name="amount"]')!;
+  const sendTyped = async () => {
+    await mount();
+    fireEvent.change(amount(), { target: { value: '250.00' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Record' }));
+    await waitFor(() => expect(screen.getByTestId('step-up-message')).toBeTruthy());
+  };
+  const saysUnknown = () => {
+    expect(line()).toBe(STEP_UP_UNKNOWN_COPY);
+    expect(line()).not.toMatch(/did not go through|nothing was changed/i);
+    expect(amount().value).toBe('250.00');
+    expect(reload).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+  };
+
+  it('the line says that the action may or may not have been done, and to check before submitting again', () => {
+    expect(STEP_UP_UNKNOWN_COPY).toBe('No clear answer came back, so this action may or may not have been done. Open this page again and check before you submit it again.');
+  });
+
+  it('a first send that gets no answer: that line, one post, no ceremony', async () => {
+    fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await sendTyped();
+    saysUnknown();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(passkeyStepUp).not.toHaveBeenCalled();
+  });
+
+  it('a send after the passkey that gets no answer: that line, two posts', async () => {
+    fetchMock.mockResolvedValueOnce(stepUpRefusal()).mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    passkeyStepUp.mockResolvedValue(true);
+    await sendTyped();
+    saysUnknown();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['a 500 with an empty body', () => new Response(null, { status: 500 })],
+    ['a 502 with HTML', () => new Response('<html><body>Bad gateway</body></html>', { status: 502, headers: { 'content-type': 'text/html' } })],
+    ['a 503 problem with a detail', () => Response.json({ code: 'UNAVAILABLE', detail: 'The API is unavailable' }, { status: 503 })],
+    ['a 403 with an empty body', () => new Response(null, { status: 403 })],
+  ])('%s: that line, one post', async (_kind, answer) => {
+    fetchMock.mockResolvedValueOnce(answer());
+    await sendTyped();
+    saysUnknown();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['a detail', { code: 'IDEMPOTENCY_CONFLICT', detail: 'Already decided' }, 'Already decided'],
+    ['a code alone', { code: 'IDEMPOTENCY_CONFLICT' }, 'IDEMPOTENCY_CONFLICT'],
+  ])('a 409 with %s shows it', async (_kind, body, shown) => {
+    fetchMock.mockResolvedValueOnce(Response.json(body, { status: 409 }));
+    await sendTyped();
+    expect(line()).toBe(shown);
+  });
+
+  it('a passkey step that throws after a refusal: the cancelled line, and no second post', async () => {
+    fetchMock.mockResolvedValueOnce(stepUpRefusal());
+    passkeyStepUp.mockRejectedValue(new Error('ceremony'));
+    await sendTyped();
+    expect(line()).toBe(STEP_UP_CANCELLED_COPY);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(amount().value).toBe('250.00');
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('a passkey step that throws from the confirm button: the cancelled line, nothing sent, and the button can be pressed again', async () => {
+    setLocation(`?error=${STEP_UP_ERROR}`);
+    passkeyStepUp.mockRejectedValue(new Error('ceremony'));
+    await mount();
+    fireEvent.click(await screen.findByTestId('step-up-confirm'));
+    await waitFor(() => expect(line()).toContain(STEP_UP_CANCELLED_COPY));
+    expect(screen.getByTestId<HTMLButtonElement>('step-up-confirm').disabled).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

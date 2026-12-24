@@ -167,7 +167,7 @@ run('a conversion, an order and a fee take only money that is there, on real Pos
             transfer: (await seed.services.transfers.byKey(feeKey(fee)))?.state,
             journals: await journalsOf(feeKey(fee)),
           });
-          return { key: feeKey(fee), go: (db) => appOn(db).services.collections.pay(party, fee, NOW), end, took: { fee: 'paid', transfer: 'settled', journals: [0] }, refused: { fee: 'due', transfer: 'submitted', journals: [] } };
+          return { key: feeKey(fee), go: (db) => appOn(db).services.collections.pay(party, fee, NOW), end, took: { fee: 'paid', transfer: 'settled', journals: [0] }, refused: { fee: 'due', transfer: 'failed', journals: [] } };
         }
         case 'transfer':
           return { key, go: (db) => appOn(db).services.p2p.send(party, { toPartyId: other, amount: { minor: PRICE.toString(), currency: 'USD' } }, key, NOW), end: async () => (await seed.services.transfers.byKey(key))!.state, took: 'settled', refused: 'failed' };

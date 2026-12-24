@@ -322,7 +322,7 @@ describe.sequential('2. fee: billed in the US, paid on the simulator, delivered 
     expect(body.items.every((x) => x.paymentUrl.startsWith('https://'))).toBe(true);
     const again = await call('ohrFin1', 'POST', `/institutions/${OHR}/fee-batches/${BATCH}/us-collection`, { funders: [funder(0), funder(1)] }, { key: 'collect-key-0002', stepUp: false });
     expect((again.body as typeof body).items.map((x) => x.paymentUrl)).toEqual(body.items.map((x) => x.paymentUrl));
-    expect(fake.count('collections')).toBe(1);
+    expect(fake.count('collections')).toBe(2); // one for each fee
   });
 
   it('the funder pays on the simulator: the webhook batch marks the fee paid once, whether it is delivered once or twice', async () => {
