@@ -17,7 +17,7 @@ import { useStore } from '../../src/model.ts';
 import { unreadKey } from '../../src/recent-send.ts';
 import { useTheme } from '../../src/theme.ts';
 import { PerDiemNotice, usePayModel } from './index.tsx';
-import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, fromPerDiem, oneStop, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
+import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, fromPerDiem, oneStop, orgProblemKey, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
 
 /** When a send still on its way is read again, counted from when the sheet first shows it. */
 export const ASK_AGAIN_MS = [3000, 10_000, 30_000] as const;
@@ -48,12 +48,12 @@ export function ConfirmView({ model }: { model: PayModel }) {
   const orgName = s.who.organizations.items.find((o) => o.id === s.who.organizationId)?.name;
   const summary = s.who.enabled && s.who.collected && s.context.category !== undefined && s.who.basis !== undefined ? [s.who.name.trim(), t(`profile.category.${s.context.category}`, locale), t(`pay.basis.${s.who.basis}`, locale), orgName, amount].filter((x): x is string => !!x) : undefined;
   const orgs = s.who.organizations;
-  const orgBlocked = s.who.enabled && s.who.collected && !done && !held && (orgs.status === 'failed' || (orgs.status === 'ready' && orgs.items.length === 0));
   const account = fromPerDiem(s);
   const row = account ? s.perDiems?.find((r) => r.enrolmentId.toLowerCase() === s.source!.toLowerCase()) : undefined;
   const kept = s.lock && s.lock.state !== 'signed_out' ? s.lock.kept : undefined;
   /** This sheet's per-diem send is out: nothing more is sent from it. */
   const over = account && s.diemOver === true;
+  const orgBlocked = s.who.enabled && s.who.collected && !done && !held && !over && (orgs.status === 'failed' || (orgs.status === 'ready' && orgs.items.length === 0));
   /** The kept outcome is this sheet's own answer. */
   const own = account && kept !== undefined && kept.outcome === s.diemMine ? kept : undefined;
   // A refused field of the form is filled on this sheet, so Send stays; the wizard's is filled a step back.
@@ -162,7 +162,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
       {s.error?.key === 'pay.who.refused' ? <Button label={t('pay.who.back', locale)} variant="secondary" onPress={model.backToWho} testID="confirm-back-to-who" /> : null}
       {orgBlocked ? (
         <>
-          <Banner tone="warning" body={t(orgs.status === 'failed' ? 'pay.org.failed' : 'pay.org.empty', locale)} testID="confirm-org-unavailable" />
+          <Banner tone="warning" body={t(orgProblemKey(s), locale)} testID="confirm-org-unavailable" />
           <Button label={t('pay.org.retry', locale)} variant="secondary" onPress={() => void model.loadOrganizations()} testID="confirm-org-retry" />
         </>
       ) : null}
