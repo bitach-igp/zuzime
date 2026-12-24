@@ -265,9 +265,11 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
         if (definiteRefusal(e)) await readSends(id);
         return;
       }
-      // No longer held: it left, or was cancelled already. The list says which; unread, it can only be said that it left.
-      const now = (await readSends(id))?.find((x) => x.id === sendId)?.state;
-      const notice = now === 'cancelled' ? 'pay.perDiem.cancelled' : now === 'failed' || now === 'returned' ? undefined : 'pay.perDiem.onWay.left';
+      // No longer held. The list says where it is; in review, or with the list unread, it cannot be said to be on its way.
+      const read = await readSends(id);
+      const now = read?.find((x) => x.id === sendId)?.state;
+      const notice =
+        now === 'cancelled' ? 'pay.perDiem.cancelled' : now === 'failed' || now === 'returned' ? undefined : !read || now === 'in_review' ? 'pay.perDiem.onWay.tooLate' : 'pay.perDiem.onWay.left';
       store.patch({ cancelling: undefined, sendsNotice: notice });
       return;
     }

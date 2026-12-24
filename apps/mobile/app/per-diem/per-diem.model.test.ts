@@ -961,6 +961,24 @@ describe('TST-PAY-003 cancel a held send from the account screen (T-1739)', () =
     expect([t.shown(), t.model.store.get().sendsNotice]).toEqual([[], 'pay.perDiem.cancelled']);
   });
 
+  it('a 409 about a send that reads in review does not say it is on its way (T-2057)', async () => {
+    const t = withSends();
+    await t.model.load();
+    t.f.cancel = refusal('IDEMPOTENCY_CONFLICT', 409);
+    t.f.after = [sendOf('s1', 'in_review')];
+    await t.model.cancelSend('s1');
+    expect([t.shown(), t.model.store.get().sendsNotice]).toEqual([['s1'], 'pay.perDiem.onWay.tooLate']);
+  });
+
+  it('a 409 with the list unreadable does not say it is on its way (T-2057)', async () => {
+    const t = withSends();
+    await t.model.load();
+    t.f.cancel = refusal('IDEMPOTENCY_CONFLICT', 409);
+    t.f.list = new Error('lost');
+    await t.model.cancelSend('s1');
+    expect([t.shown(), t.model.store.get().sendsNotice, t.model.store.get().cancelling]).toEqual(['failed', 'pay.perDiem.onWay.tooLate', undefined]);
+  });
+
   it('only a held send of the list is cancelled', async () => {
     const t = withSends([sendOf('s1', 'pending')]);
     await t.model.load();
