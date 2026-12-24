@@ -57,7 +57,7 @@ function toolContext(at: Date): ToolContext {
       ] };
     },
     card: async () => ({ id: 'c1', status: 'active', controls: { atm: false }, last4: '0001' }),
-    esimUsage: async () => [{ iccid: '8997200000000000001', usedMb: 100, totalMb: 5120, expiresAt: '2026-11-20T00:00:00Z' }],
+    esimUsage: async () => [{ iccid: '8997200000000000001', usedMb: 100, totalMb: 5120, expiresAt: '2026-11-20T00:00:00Z', polledAt: '2026-11-01T08:00:00Z' }],
     setCardStatus: async (_m, status) => ({ id: 'c1', status }),
     proposeIntent: async (kind, payload, p) => {
       const i = await intents.propose({ grantId: p.grantId, partyId: p.partyId, kind, payload }, at);
@@ -189,6 +189,22 @@ describe('CIMD registration with SSRF guard (TST-AGT-003)', () => {
     expect((await reg.register(url)).client_name).toBe('Assistant');
     await reg.register(url);
     expect(fetches).toBe(1);
+  });
+
+  it('a block is written with the caller\'s transaction, and refuses registration until it is unblocked (T-1873)', async () => {
+    const url = 'https://blockable.example/.well-known/oauth-client';
+    const reg = new CimdRegistry(db, async () => ['93.184.216.34'], fetcher({ [url]: { body: doc(url) } }), () => now);
+    await reg.register(url);
+    await expect(db.transaction(async (tx) => {
+      await reg.block(tx, url, 'Reported');
+      throw new Error('rolled back');
+    })).rejects.toThrow('rolled back');
+    await expect(reg.register(url)).resolves.toMatchObject({ client_id: url });
+    await db.transaction((tx) => reg.block(tx, url, 'Reported'));
+    await expect(reg.register(url)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+    await db.transaction((tx) => reg.unblock(tx, url));
+    await expect(reg.register(url)).resolves.toMatchObject({ client_id: url });
+    expect((await db.query('select status, blocked_reason from agent.client where client_id = $1', [url])).rows).toEqual([{ status: 'active', blocked_reason: null }]);
   });
 
   it('refuses a CIMD URL resolving to 10.0.0.1, IPv6 ULA, link-local metadata, http, IP literals, redirects, oversize, mismatched client_id', async () => {

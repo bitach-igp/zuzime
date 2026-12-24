@@ -31,6 +31,7 @@ import { TokenEndpoint, tokenHandler } from './oauth/token.ts';
 import { McpTokenValidator } from './mcp/auth.ts';
 import { McpGateway } from './mcp/gateway.ts';
 import { McpHttp, toolContext } from './mcp/http.ts';
+import { esimUsageFor } from './addons/esim-usage.ts';
 import { lookup } from 'node:dns/promises';
 import { PreferenceService, preferenceHandlers } from './me/preferences.ts';
 import { notificationPreferenceHandlers } from './notify/preference-handlers.ts';
@@ -69,6 +70,7 @@ import { KycService, kycAvailable } from './kyc/service.ts';
 import { CustomerReadModel } from './admin/customers.ts';
 import { ComplaintService } from './admin/complaints.ts';
 import { AlertService } from './admin/alerts.ts';
+import { AssistantClientAdmin, assistantClientHandlers } from './admin/assistants.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
@@ -728,6 +730,7 @@ export function createApp(o: AppOptions): App {
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffPasskeyHandlers(s.staffAuthServices.passkeys) : {}),
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
     ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
+    ...assistantClientHandlers(new AssistantClientAdmin(o.db, s.cimd, s.audit)),
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
   withConsentGate(handlers, CONSENT_GATED_OPERATIONS, { flags: s.flags, pending: (partyId, at) => legalService.pending(partyId, at) });
@@ -751,7 +754,7 @@ export function createApp(o: AppOptions): App {
   // The MCP resource server (T-1013): the gateway checks tokens this API's authorization server issued (ADR-009).
   const mcpConfig = { resource: s.oauthConfig.resource, authorizationServers: [s.oauthConfig.issuer.replace(/\/$/, '')] };
   const mcpValidator = new McpTokenValidator(o.db, { key: o.signingKey.publicKey, issuer: mcpConfig.authorizationServers[0]! }, mcpConfig.resource);
-  const gateway = new McpGateway(mcpConfig, o.db, mcpValidator, (now) => toolContext({ accounts: s.accounts, cards: s.cards, intents: s.intents, transactions: s.transactions }, now));
+  const gateway = new McpGateway(mcpConfig, o.db, mcpValidator, (now) => toolContext({ accounts: s.accounts, cards: s.cards, intents: s.intents, transactions: s.transactions, esimUsage: (partyId) => esimUsageFor(o.db, partyId) }, now));
   const mcp = new McpHttp(mcpConfig, gateway, mcpValidator, s.flags);
   return { handlers, authenticate, services: s, mcp, appEnv: o.appEnv ?? 'test' };
 }

@@ -5,11 +5,14 @@
 //   token is refused by the validator (audience binding, REQ-AGT-002);
 // - refresh rotates; a replayed refresh token revokes the grant, and the validator then refuses its access token;
 // - a grant revoked from the grants screen refreshes nothing; the endpoint takes a form body and answers OAuth's
-//   own JSON errors; with mcp.enabled off, 404.
+//   own JSON errors; with mcp.enabled off, 404;
+// - a blocked client's code and refresh token trade for nothing (T-1873).
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
+import { uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
+import { AssistantClientAdmin } from '../admin/assistants.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -153,6 +156,32 @@ describe('TST-AGT-011: the token endpoint (T-1016)', () => {
     }
     // The attempt used the code up, whatever the account reads afterwards.
     expect((await trade(pending)).body).toMatchObject({ error: 'invalid_grant' });
+  });
+
+  it.each(['the client row alone', 'a staff block'])('a blocked client\'s code and refresh token answer invalid_grant and issue nothing: %s (TST-AGT-011, T-1873)', async (how) => {
+    const pending = await approvedCode();
+    const t = (await trade(await approvedCode())).body as { refresh_token: string };
+    const tokens = async () => (await db.query<{ n: number }>('select count(*)::int as n from agent.refresh_token')).rows[0]!.n;
+    const refresh = (token: string) => form({ grant_type: 'refresh_token', refresh_token: token, client_id: CLIENT });
+    const staff = { partyId: uuidv7(NOW), role: 'compliance' };
+    const clients = new AssistantClientAdmin(db, app.services.cimd, app.services.audit);
+    // The row alone leaves the grants active: the exchange reads the client's status itself.
+    if (how === 'a staff block') await clients.block(CLIENT, 'Reported', staff, NOW);
+    else await db.query(`update agent.client set status = 'blocked' where client_id = $1`, [CLIENT]);
+    try {
+      const before = await tokens();
+      const code = await trade(pending);
+      expect(code.body).toEqual((await trade({ code: 'unknown', verifier: pending.verifier })).body);
+      expect(code).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+      const refreshed = await refresh(t.refresh_token);
+      expect(refreshed.body).toEqual((await refresh(randomBytes(32).toString('base64url'))).body);
+      expect(refreshed).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+      expect(await tokens()).toBe(before);
+      const row = await db.query<{ rotated_at: unknown }>('select rotated_at from agent.refresh_token where token_hash = $1', [createHash('sha256').update(t.refresh_token).digest()]);
+      expect(row.rows).toEqual([{ rotated_at: null }]);
+    } finally {
+      await clients.unblock(CLIENT, 'Cleared', staff, NOW);
+    }
   });
 
   it('answers OAuth errors for a bad request, and 404 with the flag off', async () => {

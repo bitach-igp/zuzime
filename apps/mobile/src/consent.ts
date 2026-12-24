@@ -5,8 +5,7 @@
 // its web page, and needs its own tap: nothing starts ticked and there is no "accept all". One POST then records
 // exactly the versions shown, in the language the app is in. A failure records nothing and offers the same
 // button again. A returning member is found by the same `pending` list right after sign-in (`routeIfPending`);
-// the server-side `consent_required` gate that would refuse their calls is T-0066 and is not built, so the app
-// does not wait for one.
+// an action the server refuses with `CONSENT_REQUIRED` (T-0066) comes here through `src/refusals.ts` (T-1754).
 import { createContext, useContext } from 'react';
 import { errorIs, type LegalApi, type LegalDocKey, type LegalDocument, type PendingLegalDocument } from './api.ts';
 import type { CopyKey, Locale } from './i18n.ts';
@@ -58,10 +57,11 @@ export const legalBuild = (): { webBaseUrl: string | undefined } => ({ webBaseUr
 /**
  * Whether this member still owes a consent, held at the root so the route guard can keep them on the consent screen
  * (T-0062). Set when `GET /me/consents` lists anything pending, or when that check itself fails; cleared only after a
- * successful POST (or when nothing is pending, or on sign-out).
+ * successful POST (or when nothing is pending, or on sign-out). `returnTo` (T-1754) is the step a refused action was on, with
+ * its parameters: the guard sends the member back there and not to the bare route.
  */
-export type ConsentGate = Store<{ pending: boolean }>;
-export const createConsentGate = (): ConsentGate => createStore<{ pending: boolean }>({ pending: false });
+export type ConsentGate = Store<{ pending: boolean; returnTo?: string | undefined }>;
+export const createConsentGate = (): ConsentGate => createStore<{ pending: boolean; returnTo?: string | undefined }>({ pending: false });
 export const ConsentGateContext = createContext<ConsentGate | undefined>(undefined);
 export const ConsentGateProvider = ConsentGateContext.Provider;
 export function useConsentGate(): ConsentGate {

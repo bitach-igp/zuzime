@@ -107,6 +107,8 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     rotateWebhookSecret: (id: string, endpointId: string, idempotencyKey: string) => c.patch('/institutions/{id}/webhook-endpoints/{endpointId}', { path: { id, endpointId }, body: { rotateSecret: true }, idempotencyKey }),
     deleteWebhookEndpoint: (id: string, endpointId: string) => c.delete('/institutions/{id}/webhook-endpoints/{endpointId}', { path: { id, endpointId } }),
     team: (id: string) => c.get('/institutions/{id}/team', { path: { id } }),
+    /** T-1815: links the signed-in person's own account; the step-up token goes with it, and the answer's cookie binds this browser. */
+    linkSso: (id: string, challenge: string) => c.post('/institutions/{id}/sso/link/start', { path: { id }, body: { challenge } }),
     inviteStaff: (id: string, body: { role: 'staff' | 'finance' | 'admin'; email?: string; phone?: string }, idempotencyKey: string) =>
       c.post('/institutions/{id}/staff-invites', { path: { id }, body, idempotencyKey }),
     changeStaff: (id: string, partyId: string, body: { role?: 'staff' | 'finance' | 'admin'; active?: false }, idempotencyKey: string) =>

@@ -3175,6 +3175,28 @@ paths:
               schema: { $ref: "#/components/schemas/CataloguePage" }
         default: { $ref: "#/components/responses/Problem" }
   /addon-orders:
+    get:
+      operationId: listAddonOrders
+      summary: The member's own add-on orders, newest first
+      description: >-
+        REQ-MKT-001, REQ-ESIM-001 (T-1834). The caller's own orders alone, newest first, 20 to a page; `nextCursor` is present while
+        there are older ones. `kind` narrows the list; keep it the same from page to page. A `cursor` this API did not give, or a
+        `kind` that is not listed, answers VALIDATION_FAILED. No item carries `fulfilment`: read the one order for it. Answers
+        with every add-on flag off too, so a member always sees what they paid for. Member tokens only.
+      security: [{ bearer: [] }]
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          schema: { type: string, enum: [esim, insurance, concierge] }
+        - { $ref: "#/components/parameters/Cursor" }
+      responses:
+        "200":
+          description: A page of orders
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AddonOrderPage" }
+        default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: createAddonOrder
       summary: Buy an add-on; entitlement credits apply automatically
@@ -3200,6 +3222,25 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AddonOrder" }
+        default: { $ref: "#/components/responses/Problem" }
+  /addon-orders/{id}:
+    get:
+      operationId: getAddonOrder
+      summary: One of the member's own add-on orders, with the eSIM's activation data
+      description: >-
+        REQ-MKT-001, REQ-ESIM-001 (T-1834). The caller's own order; another member's, an unknown id and a malformed one answer the
+        same NOT_FOUND. A fulfilled eSIM order carries `fulfilment` with its activation data, which is shown to the member and
+        not kept or logged by a client. Answers with every add-on flag off too. Member tokens only.
+      security: [{ bearer: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The order
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AddonOrderDetail" }
         default: { $ref: "#/components/responses/Problem" }
   /invites/{token}:
     get:
@@ -6878,6 +6919,82 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AdminAlert" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/assistant-clients:
+    get:
+      operationId: listAdminAssistantClients
+      tags: [admin]
+      summary: Registered assistant clients, blocked first, then by last use
+      description: >-
+        REQ-AGT-003, REQ-AGT-008, REQ-ADM-001 (T-1873). Every registered client, at most 200. No member is named.
+        `clientName` is the client's own words: text, never followed. Staff token only, with the support, ops, finance,
+        compliance or admin role.
+      security: [{ staff: [] }]
+      parameters:
+        - { name: status, in: query, required: false, schema: { type: string, enum: [active, blocked] } }
+      responses:
+        "200":
+          description: Assistant clients
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/AdminAssistantClient" } }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/assistant-clients/block:
+    post:
+      operationId: blockAdminAssistantClient
+      tags: [admin]
+      summary: Block an assistant client and end its grants
+      description: >-
+        REQ-AGT-003, REQ-AGT-008, REQ-ADM-001, REQ-AUTH-006 (T-1873). Blocks the client and revokes every active grant of it, with an
+        audit row, in one transaction. Blocking a blocked client answers it as it is and writes nothing; an unknown client is
+        NOT_FOUND. Staff token only, with the compliance or admin role. Requires a staff step-up younger than 5 minutes.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminAssistantClientDecision" }
+      responses:
+        "200":
+          description: The client as it is now
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminAssistantClient" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/assistant-clients/unblock:
+    post:
+      operationId: unblockAdminAssistantClient
+      tags: [admin]
+      summary: Unblock an assistant client
+      description: >-
+        REQ-AGT-003, REQ-ADM-001, REQ-AUTH-006 (T-1873). Sets the client active again, with an audit row. It gives no grant back: a
+        member connects again through the consent screen. Unblocking an active client answers it as it is and writes nothing;
+        an unknown client is NOT_FOUND. Staff token only, with the compliance or admin role. Requires a staff step-up younger
+        than 5 minutes.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminAssistantClientDecision" }
+      responses:
+        "200":
+          description: The client as it is now
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminAssistantClient" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer, bearerFormat: JWT, description: 10-minute access token }
@@ -7590,6 +7707,24 @@ components:
         decidedBy: { type: string }
         decidedAt: { type: string, format: date-time }
         note: { type: string }
+    AdminAssistantClient:
+      type: object
+      required: [clientId, clientName, status, activeGrants, calls, rateLimited]
+      properties:
+        clientId: { type: string, description: The client's metadata URL }
+        clientName: { type: string, description: "The client's own words from its metadata document: text, never followed" }
+        status: { type: string, enum: [active, blocked] }
+        blockedReason: { type: string }
+        activeGrants: { type: integer, minimum: 0 }
+        lastUsedAt: { type: string, format: date-time }
+        calls: { type: integer, minimum: 0, description: "Tool calls through the client's grants in the last hour, refusals included" }
+        rateLimited: { type: integer, minimum: 0, description: Those of the last hour answered 429 }
+    AdminAssistantClientDecision:
+      type: object
+      required: [clientId, reason]
+      properties:
+        clientId: { type: string, minLength: 1, maxLength: 2048 }
+        reason: { type: string, minLength: 1, maxLength: 500 }
     AdminAlert:
       type: object
       required: [id, kind, severity, status, summary, openedAt]
@@ -9394,6 +9529,46 @@ components:
             installUrl: { type: string, format: uri }
             iccid: { type: string }
             policyId: { type: string }
+    AddonOrderDetail:
+      type: object
+      required: [id, sku, kind, title, state, price, creditApplied, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        sku: { type: string }
+        kind: { type: string, enum: [esim, insurance, concierge] }
+        title: { type: string, description: "The catalogue item's name, which comes from the provider. Show it as plain text." }
+        state: { type: string, enum: [created, charged, fulfilling, fulfilled, failed, refunded] }
+        price: { $ref: "#/components/schemas/Money" }
+        creditApplied: { $ref: "#/components/schemas/Money" }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        refundedAt: { type: string, format: date-time, description: Present on a refunded order }
+        usage:
+          type: object
+          description: An eSIM's data use as last read from its provider; absent until it has been read
+          required: [usedMb, totalMb, leftPct, expiresAt, polledAt]
+          properties:
+            usedMb: { type: number }
+            totalMb: { type: number }
+            leftPct: { type: integer }
+            expiresAt: { type: string, format: date-time }
+            polledAt: { type: string, format: date-time }
+        fulfilment:
+          type: object
+          description: The activation data of a fulfilled eSIM, on the one-order read alone
+          properties:
+            iccid: { type: string }
+            lpa: { type: string }
+            installUrl: { type: string, format: uri }
+    AddonOrderPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 20
+          items: { $ref: "#/components/schemas/AddonOrderDetail" }
+        nextCursor: { type: string }
     RosterImportRequest:
       type: object
       required: [csv, mapping, commit]

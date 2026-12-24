@@ -30,6 +30,16 @@ export interface RunningApi {
   shutdown(): Promise<void>;
 }
 
+/**
+ * The staff SSO addresses (T-1814, REQ-AUTH-008), for both processes: with an institution directory and CONSOLE_WEB_ORIGIN, both are the
+ * console's own, which relays the browser binding at each end. Otherwise both stay absent and the SSO operations answer FEATURE_OFF.
+ * `createApp` checks them at boot (`validateOrgIdpConfig`).
+ */
+export function withSsoAddresses<T extends { orgs: Readonly<Record<string, unknown>> }>(orgIdp: T, consoleOrigin: string | undefined): T & { consoleUrl?: string; callbackUrl?: string } {
+  if (!consoleOrigin || Object.keys(orgIdp.orgs).length === 0) return orgIdp;
+  return { ...orgIdp, consoleUrl: `${consoleOrigin}/sso/return`, callbackUrl: `${consoleOrigin}/v1/sso/callback` };
+}
+
 /** The process logger before the config is known (boot failures, signals); once it is, `main` logs with its market. */
 export const log = createLogger({ service: 'api' });
 
@@ -72,7 +82,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
       identity: new PostgresIdentityRepository(db, pii),
       pii,
       ...(config.DOCUMENT_KEK ? { documentKek: config.DOCUMENT_KEK } : {}),
-      ...(sso.orgIdp ? { orgIdp: sso.orgIdp } : {}),
+      ...(sso.orgIdp ? { orgIdp: withSsoAddresses(sso.orgIdp, config.CONSOLE_WEB_ORIGIN) } : {}),
       staffJwks: config.STAFF_JWKS,
       // The receiver at /webhooks/crowded verifies with these; with none (the simulator) it refuses every delivery.
       crowdedWebhookSecrets: crowdedWebhookSecrets(registry, config.MARKET),
