@@ -3,7 +3,9 @@
 // `<base>/r#<token>` and claims it, sending the member to the inbox; a dead link reads as one plain message; limits and the flag
 // read as copy.
 import { describe, expect, it } from 'vitest';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { PaymentRequest } from '../../src/api.ts';
+import { createConsentGate } from '../../src/consent.ts';
 import { COPY } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { createLinkEntry, createRequestLinkModel, parseRequestLinkUrl, requestLinkUrl, type RequestLinkApi, type RequestLinkItem } from './request-link.model.ts';
@@ -43,9 +45,11 @@ function fake(opts: { createFails?: unknown; claimFails?: unknown; cancelFails?:
     },
   };
   const router = memoryRouter('/pay/request-link');
+  const gate = createConsentGate();
   const model = createRequestLinkModel({
     links: api,
     router,
+    gate,
     linkBase: BASE,
     share: async (m) => {
       shared.push(m);
@@ -53,7 +57,7 @@ function fake(opts: { createFails?: unknown; claimFails?: unknown; cancelFails?:
       return { action: 'sharedAction' };
     },
   });
-  return { model, created, claimed, cancelled, shared, router };
+  return { model, created, claimed, cancelled, shared, router, gate };
 }
 
 describe('the share link', () => {
@@ -436,5 +440,115 @@ describe('TST-PAY-001 the typed amount (T-1892)', () => {
       await f.model.create();
     }
     expect(f.created.map((c) => c.amount)).toEqual([{ minor: '150000', currency: 'ILS' }, { minor: '150050', currency: 'ILS' }]);
+  });
+});
+
+// T-1754: both refusals come before the server touches the link, so a claim keeps it for the next try.
+describe('TST-PAY-004 gated refusals on request links (T-1754, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-25T09:00:00Z';
+  const gated = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(403, { type: 'about:blank', title: code, status: 403, code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const holdWords = { key: 'common.recoveryHold', vars: { until: new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) } };
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  const approved = { status: async () => ({ status: 'approved' }) as never };
+  const URL_ = `${BASE}/r#${TOKEN}`;
+
+  it('making a link with a consent owed goes to the consent screen and back, the amount kept and nothing shared', async () => {
+    const opts: Parameters<typeof fake>[0] = { createFails: gated('CONSENT_REQUIRED') };
+    const f = fake(opts);
+    f.model.setAmount('5');
+    await f.model.create();
+    expect(f.model.store.get()).toMatchObject({ busy: false, error: undefined, amountText: '5', off: false });
+    expect([f.created, f.shared]).toEqual([[], []]);
+    expect(f.router.current()).toBe(consentAt('/pay/request-link'));
+    expect(f.gate.get()).toEqual({ pending: true, returnTo: '/pay/request-link' });
+  });
+
+  it('making a link under a recovery hold shows its sentence', async () => {
+    const f = fake({ createFails: gated('RECOVERY_HOLD') });
+    f.model.setAmount('5');
+    await f.model.create();
+    expect(f.model.store.get()).toMatchObject({ busy: false, error: holdWords, amountText: '5' });
+    expect([f.shared, f.router.current(), f.gate.get().pending]).toEqual([[], '/pay/request-link', false]);
+  });
+
+  it('a claim with a consent owed keeps the link, and claims it once after the consent', async () => {
+    const opts: Parameters<typeof fake>[0] = { claimFails: gated('CONSENT_REQUIRED') };
+    const f = fake(opts);
+    let scrubbed = 0;
+    const entry = createLinkEntry({ model: f.model, kyc: approved, base: BASE, scrub: () => void scrubbed++ });
+    entry.receive(URL_, 'acct-a');
+    await entry.settle('acct-a');
+    expect(entry.held()).toBe(true);
+    expect(entry.store.get()).toEqual({ waiting: false });
+    expect(f.model.store.get()).toMatchObject({ busy: false, error: undefined });
+    expect(f.router.current()).toBe(consentAt('/(tabs)/home'));
+    expect(scrubbed).toBe(1);
+    opts.claimFails = undefined;
+    f.gate.set({ pending: false });
+    await entry.settle('acct-a');
+    expect(f.claimed).toEqual([TOKEN]);
+    expect(entry.held()).toBe(false);
+    expect(entry.store.get()).toEqual({ waiting: false, message: { key: 'pay.link.claimed' } });
+    await entry.settle('acct-a');
+    expect(f.claimed).toEqual([TOKEN]);
+  });
+
+  it('a claim under a recovery hold keeps the link and shows the sentence', async () => {
+    const opts: Parameters<typeof fake>[0] = { claimFails: gated('RECOVERY_HOLD') };
+    const f = fake(opts);
+    let tries = 0;
+    const entry = createLinkEntry({ model: { store: f.model.store, claimFromUrl: (u) => (tries++, f.model.claimFromUrl(u)) }, kyc: approved, base: BASE });
+    entry.receive(URL_, 'acct-a');
+    // A second call while the claim is out tries the kept link no sooner.
+    await Promise.all([entry.settle('acct-a'), entry.settle('acct-a')]);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(tries).toBe(1);
+    expect([entry.held(), entry.store.get(), f.router.current()]).toEqual([true, { waiting: false, message: holdWords }, '/pay/request-link']);
+    opts.claimFails = undefined;
+    await entry.settle('acct-a');
+    expect(f.claimed).toEqual([TOKEN]);
+  });
+
+  it('sign-out still drops a kept link, also one whose claim is still out', async () => {
+    for (const code of ['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const) {
+      const opts: Parameters<typeof fake>[0] = { claimFails: gated(code) };
+      const f = fake(opts);
+      const entry = createLinkEntry({ model: f.model, kyc: approved, base: BASE });
+      entry.receive(URL_, 'acct-a');
+      await entry.settle('acct-a');
+      entry.dismiss();
+      expect([entry.held(), entry.store.get()]).toEqual([false, { waiting: false }]);
+      const out = createLinkEntry({ model: { store: f.model.store, claimFromUrl: async (u) => (out.dismiss(), f.model.claimFromUrl(u)) }, kyc: approved, base: BASE });
+      out.receive(URL_, 'acct-a');
+      await out.settle('acct-a');
+      expect([out.held(), out.store.get()], code).toEqual([false, { waiting: false }]);
+    }
+  });
+
+  it('a newer link that arrives while a claim is refused is the one kept', async () => {
+    const OTHER = 'ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkj';
+    const opts: Parameters<typeof fake>[0] = { claimFails: gated('CONSENT_REQUIRED') };
+    const f = fake(opts);
+    let first = true;
+    const entry = createLinkEntry({
+      model: {
+        store: f.model.store,
+        claimFromUrl: async (u) => {
+          if (first) {
+            first = false;
+            entry.receive(`${BASE}/r#${OTHER}`, 'acct-a');
+          }
+          return f.model.claimFromUrl(u);
+        },
+      },
+      kyc: approved,
+      base: BASE,
+    });
+    entry.receive(URL_, 'acct-a');
+    await entry.settle('acct-a');
+    opts.claimFails = undefined;
+    await entry.settle('acct-a');
+    await entry.settle('acct-a');
+    expect(f.claimed).toEqual([OTHER]);
   });
 });
