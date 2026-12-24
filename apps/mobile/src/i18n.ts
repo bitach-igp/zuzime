@@ -134,6 +134,11 @@ const en = {
   'esim.receipt.paid': 'You paid',
   'esim.receipt.credit': 'Credit applied',
   'esim.receipt.changed': 'You were charged {price}. This is not the price shown before you bought.',
+  'esim.mine.title': 'My eSIMs',
+  'esim.mine.ready': 'Ready',
+  'esim.mine.preparing': 'Being prepared',
+  'esim.mine.empty.title': 'No eSIMs yet',
+  'esim.mine.empty.body': 'Your eSIMs show here once you buy a plan.',
 
   'checkout.title': 'Confirm your eSIM',
   'checkout.price': 'Price',
@@ -179,13 +184,14 @@ const en = {
   'usage.expiresToday': 'Expires today',
   'usage.expired': 'Expired',
   'usage.low.title': 'Running low on data',
-  'usage.low.body': 'Less than 20% left. Top up to stay connected.',
+  'usage.low.body': 'Less than 20% left. Buy another plan to stay connected. A new plan is a new eSIM.',
   'usage.expiring.title': 'Your plan is about to end',
-  'usage.expiring.body': 'Ends in {days} days. Top up to keep your number live.',
+  'usage.expiring.body': 'Ends in {days} days. Buy another plan to stay connected. A new plan is a new eSIM.',
   'usage.expired.title': 'This plan has ended',
-  'usage.expired.body': 'Buy a new plan to get back online.',
-  'usage.topUp': 'Top up',
-  'usage.buyNew': 'Buy a new plan',
+  'usage.expired.body': 'Buy another plan to get back online. A new plan is a new eSIM.',
+  'usage.buyAnother': 'Buy another plan',
+  'usage.pending': 'Usage appears within the hour.',
+  'usage.lastRead': 'Last read {when}',
   'usage.meter': 'Data meter',
 
   'help.title': 'Help',
@@ -1735,6 +1741,16 @@ const he: Record<CopyKey, string> = {
   'esim.receipt.credit': 'זיכוי שהופעל',
   // DRAFT, unreviewed (T-1835): joins the open Hebrew copy review.
   'esim.receipt.changed': 'חויבתם ב־\u2068{price}\u2069. זה לא המחיר שהוצג לפני הקנייה.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.title': 'ה־eSIM שלי',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.ready': 'מוכן',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.preparing': 'בהכנה',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.empty.title': 'אין עדיין eSIM',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.empty.body': 'ה־eSIM שתקנו יופיעו כאן.',
 
   'checkout.title': 'אישור ה־eSIM',
   'checkout.price': 'מחיר',
@@ -1791,13 +1807,20 @@ const he: Record<CopyKey, string> = {
   'usage.expiresToday': 'פג היום',
   'usage.expired': 'פג תוקף',
   'usage.low.title': 'הנתונים עומדים להיגמר',
-  'usage.low.body': 'נותרו פחות מ־20%. טענו כדי להישאר מחוברים.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.low.body': 'נותרו פחות מ־20%. כדי להישאר מחוברים קנו חבילה נוספת. חבילה חדשה היא eSIM חדש.',
   'usage.expiring.title': 'החבילה עומדת להסתיים',
-  'usage.expiring.body': 'מסתיימת בעוד {days} ימים. טענו כדי להישאר מחוברים.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.expiring.body': 'מסתיימת בעוד {days} ימים. כדי להישאר מחוברים קנו חבילה נוספת. חבילה חדשה היא eSIM חדש.',
   'usage.expired.title': 'החבילה הסתיימה',
-  'usage.expired.body': 'קנו חבילה חדשה כדי לחזור לרשת.',
-  'usage.topUp': 'טעינה',
-  'usage.buyNew': 'קניית חבילה חדשה',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.expired.body': 'קנו חבילה נוספת כדי לחזור לרשת. חבילה חדשה היא eSIM חדש.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.buyAnother': 'קניית חבילה נוספת',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.pending': 'נתוני השימוש יופיעו תוך שעה.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.lastRead': 'נקרא לאחרונה: \u2068{when}\u2069',
   'usage.meter': 'מד נתונים',
 
   'help.title': 'עזרה',
