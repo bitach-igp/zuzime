@@ -574,8 +574,6 @@ const en = {
   'pay.repeat.unread.per_diems': 'Not checked: payments from your accounts at institutions.',
   'pay.repeat.unread.per_diem': 'Not checked: payments from your account at {institution}.',
   'pay.repeat.unread.purses': 'Not checked: payments from your purses.',
-  'pay.repeat.unread.purse.ILS': 'Not checked: payments from your shekel purse.',
-  'pay.repeat.unread.purse.USD': 'Not checked: payments from your dollar purse.',
   'pay.repeat.keep': "Don't send",
   'pay.repeat.tryAgain': 'We could not check your earlier payments, so this payment was not sent. Try again.',
   'pay.perDiem.noLocks': 'This browser cannot send from a per-diem account safely. Use the app or another browser.',
@@ -2202,9 +2200,7 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
   'pay.repeat.unread.purses': 'לא נבדקו: תשלומים מהארנקים שלך.',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
-  'pay.repeat.unread.purse.ILS': 'לא נבדקו: תשלומים מארנק השקלים שלך.',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
-  'pay.repeat.unread.purse.USD': 'לא נבדקו: תשלומים מארנק הדולרים שלך.',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
   'pay.repeat.keep': 'לא לשלוח',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.

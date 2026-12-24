@@ -11,17 +11,16 @@ const ago = (ms: number) => new Date(NOW.getTime() - ms).toISOString();
 const usd = (minor: string) => ({ minor, currency: 'USD' as const });
 const refusal = (code: ApiProblem['code'], status: number, extra: Record<string, unknown> = {}) => new ApiError(status, { type: 'about:blank', title: code, status, code, ...extra } as ApiProblem);
 const diem = (id: string, extra: Record<string, unknown> = {}) => ({ id, state: 'settled', toPartyId: BOB, amount: usd('5000'), createdAt: ago(60_000), ...extra });
-const row = (id: string, extra: Record<string, unknown> = {}) => ({ id, kind: 'p2p', direction: 'out', amount: usd('5000'), at: ago(60_000), state: 'settled', sendState: 'settled', counterpartyPartyId: BOB, ...extra });
+const row = (id: string, extra: Record<string, unknown> = {}) => ({ id, state: 'settled', toPartyId: BOB, amount: usd('5000'), createdAt: ago(60_000), ...extra });
 
 interface World {
   perDiems: unknown;
   sends: Record<string, unknown>;
-  accounts: unknown;
-  /** By account id, the pages in order. */
-  pages: Record<string, unknown[]>;
+  /** The pages of the caller's own purse sends, in order. */
+  pages: unknown[];
 }
 function lists(over: Partial<World> = {}) {
-  const world: World = { perDiems: { items: [] }, sends: {}, accounts: { items: [{ id: 'usd', currency: 'USD' }] }, pages: { usd: [{ items: [] }] }, ...over };
+  const world: World = { perDiems: { items: [] }, sends: {}, pages: [{ items: [] }], ...over };
   const calls: string[] = [];
   const answer = (v: unknown) => (v instanceof Error ? Promise.reject(v) : v === 'never' ? new Promise<never>(() => undefined) : Promise.resolve(v));
   const api = {
@@ -29,8 +28,7 @@ function lists(over: Partial<World> = {}) {
       list: () => (calls.push('per-diem'), answer(world.perDiems)),
       sends: (id: string) => (calls.push(`sends ${id}`), answer(world.sends[id] ?? { items: [] })),
     },
-    pay: { listAccounts: () => (calls.push('accounts'), answer(world.accounts)) },
-    wallet: { listTransactions: (id: string, cursor?: string) => (calls.push(`page ${id} ${cursor ?? 0}`), answer(world.pages[id]![Number(cursor ?? 0)])) },
+    pay: { listSends: (cursor?: string) => (calls.push(`page ${cursor ?? 0}`), answer(world.pages[Number(cursor ?? 0)])) },
   } as unknown as RecentLists;
   return { api, calls };
 }
@@ -43,11 +41,17 @@ afterEach(() => vi.useRealTimers());
 describe('the window (TST-PAY-005)', () => {
   it('is 24 hours', () => expect(RECENT_SEND_WINDOW_MS).toBe(24 * 3_600_000));
 
-  it('takes a send at both edges and none older, on either list', async () => {
-    const at = (id: string, age: number) => [diem(`d-${id}`, { createdAt: ago(age) }), row(`p-${id}`, { at: ago(age) })] as const;
+  it('takes a per-diem send at both edges and none older', async () => {
+    const at = (id: string, age: number) => diem(id, { createdAt: ago(age) });
     const all = [at('now', 0), at('edge', RECENT_SEND_WINDOW_MS), at('old', RECENT_SEND_WINDOW_MS + 1), at('ahead', -60_000)];
-    const { api } = lists({ perDiems: two, sends: { e1: { items: all.map((x) => x[0]) } }, pages: { usd: [{ items: all.map((x) => x[1]) }] } });
-    expect((await ids(api)).sort()).toEqual(['d-ahead', 'd-edge', 'd-now', 'p-ahead', 'p-edge', 'p-now']);
+    const { api } = lists({ perDiems: two, sends: { e1: { items: all } } });
+    expect((await ids(api)).sort()).toEqual(['ahead', 'edge', 'now']);
+  });
+
+  // T-2047: the server holds the window of this list by its own clock, so a device clock set ahead leaves none out.
+  it('takes every purse send the server answers, whatever the device clock says', async () => {
+    const { api } = lists({ pages: [{ items: [row('p', { createdAt: ago(RECENT_SEND_WINDOW_MS * 2) })] }] });
+    expect(await ids(api)).toEqual(['p']);
   });
 });
 
@@ -56,38 +60,31 @@ describe('what matches (TST-PAY-005)', () => {
     const { api } = lists({
       perDiems: two,
       sends: { e1: { items: [diem('d-same', { toPartyId: BOB.toUpperCase() }), diem('d-person', { toPartyId: CAL, recipientName: 'Bob E.' }), diem('d-amount', { amount: usd('5001') })] } },
-      pages: { usd: [{ items: [row('p-same'), row('p-person', { counterpartyPartyId: CAL }), row('p-amount', { amount: usd('500') }), row('p-currency', { amount: { minor: '5000', currency: 'ILS' } })] }] },
+      pages: [{ items: [row('p-same'), row('p-person', { toPartyId: CAL }), row('p-amount', { amount: usd('500') }), row('p-currency', { amount: { minor: '5000', currency: 'ILS' } })] }],
     });
     expect((await ids(api)).sort()).toEqual(['d-same', 'p-same']);
-    expect(await ids(api, usd('5000'), CAL)).toEqual(['d-person', 'p-person']);
+    expect((await ids(api, usd('5000'), CAL)).sort()).toEqual(['d-person', 'p-person']);
     expect(await ids(api, { minor: '5000', currency: 'ILS' } as never)).toEqual(['p-currency']);
   });
 
-  it('only an outgoing p2p row of a purse', async () => {
-    const other = (id: string, extra: Record<string, unknown>) => ({ id, direction: 'out', amount: usd('5000'), at: ago(1), state: 'settled', ...extra });
-    const { api } = lists({ pages: { usd: [{ items: [other('card', { kind: 'card' }), other('in', { kind: 'p2p', direction: 'in' }), other('back', { kind: 'reversal', direction: 'in' }), row('mine')] }] } });
-    expect(await read(api)).toMatchObject({ unread: [], sends: [{ id: 'mine', source: 'purse' }] });
-  });
-
   it.each(['held', 'pending', 'in_review', 'settled', 'returned', 'failed', 'cancelled', 'something_new'])('a send in any state: %s', async (state) => {
-    const { api } = lists({ perDiems: two, sends: { e1: { items: [diem('d', { state })] } }, pages: { usd: [{ items: [row('p', { sendState: state, state: 'reversed' })] }] } });
-    expect((await read(api)).sends.map((s) => [s.id, s.state])).toEqual([['d', state], ['p', state]]);
+    const { api } = lists({ perDiems: two, sends: { e1: { items: [diem('d', { state })] } }, pages: [{ items: [row('p', { state })] }] });
+    expect((await read(api)).sends.map((s) => [s.id, s.source, s.state]).sort()).toEqual([['d', 'per_diem', state], ['p', 'purse', state]]);
   });
 
-  it('in every per-diem and every purse, newest first', async () => {
+  it('per-diem and purse sends together, newest first', async () => {
     const { api } = lists({
       perDiems: two,
       sends: { e1: { items: [diem('d1', { createdAt: ago(3000) })] }, e2: { items: [diem('d2', { createdAt: ago(1000) })] } },
-      accounts: { items: [{ id: 'usd', currency: 'USD' }, { id: 'ils', currency: 'ILS' }] },
-      pages: { usd: [{ items: [] }], ils: [{ items: [row('p', { at: ago(2000) })] }] },
+      pages: [{ items: [row('p', { createdAt: ago(2000) })] }],
     });
     expect(await ids(api)).toEqual(['d2', 'p', 'd1']);
   });
 
-  it('reads page after page until a row older than the window, and no further', async () => {
-    const { api, calls } = lists({ pages: { usd: [{ items: [row('one')], nextCursor: '1' }, { items: [row('two')], nextCursor: '2' }, { items: [row('old', { at: ago(RECENT_SEND_WINDOW_MS + 1) })], nextCursor: '3' }, { items: [] }] } });
-    expect(await ids(api)).toEqual(['one', 'two']);
-    expect(calls.filter((c) => c.startsWith('page'))).toEqual(['page usd 0', 'page usd 1', 'page usd 2']);
+  it('reads the purse sends to the last page', async () => {
+    const { api, calls } = lists({ pages: [{ items: [row('one', { createdAt: ago(1) })], nextCursor: '1' }, { items: [], nextCursor: '2' }, { items: [row('two')] }] });
+    expect((await ids(api)).sort()).toEqual(['one', 'two']);
+    expect(calls.filter((c) => c.startsWith('page'))).toEqual(['page 0', 'page 1', 'page 2']);
   });
 });
 
@@ -119,7 +116,7 @@ describe('a list that cannot be read (TST-PAY-005)', () => {
 
   describe.each(Object.entries(failures))('%s', (_name, bad) => {
     it('on the list of per-diems', async () => {
-      const { api } = lists({ perDiems: bad, pages: { usd: [{ items: [row('p')] }] } });
+      const { api } = lists({ perDiems: bad, pages: [{ items: [row('p')] }] });
       const got = await read(api);
       expect([got.unread, got.sends.map((s) => s.id)]).toEqual([[{ list: 'per_diems' }], ['p']]);
     });
@@ -128,34 +125,29 @@ describe('a list that cannot be read (TST-PAY-005)', () => {
       const got = await read(api);
       expect([got.unread, got.sends.map((s) => s.id)]).toEqual([[{ list: 'per_diem', enrolmentId: 'e1', institutionName: 'School 1' }], ['d']]);
     });
-    it('on a purse, keeping the pages before it', async () => {
-      const { api } = lists({ pages: { usd: [{ items: [row('p')], nextCursor: '1' }, bad] } });
+    it('on the purse sends, keeping the pages before it', async () => {
+      const { api } = lists({ pages: [{ items: [row('p')], nextCursor: '1' }, bad], perDiems: two, sends: { e1: { items: [diem('d', { createdAt: ago(120_000) })] } } });
       const got = await read(api);
-      expect([got.unread, got.sends.map((s) => s.id)]).toEqual([[{ list: 'purse', currency: 'USD' }], ['p']]);
-    });
-    it('on the purses themselves', async () => {
-      const { api } = lists({ accounts: bad, perDiems: two, sends: { e1: { items: [diem('d')] } } });
-      const got = await read(api);
-      expect([got.unread, got.sends.map((s) => s.id)]).toEqual([[{ list: 'purses' }], ['d']]);
+      expect([got.unread, got.sends.map((s) => s.id)]).toEqual([[{ list: 'purses' }], ['p', 'd']]);
     });
   });
 
   it('a read that never answers is no answer after the time limit', async () => {
     vi.useFakeTimers();
-    const { api } = lists({ perDiems: 'never', accounts: 'never' });
+    const { api } = lists({ perDiems: 'never', pages: ['never'] });
     const got = read(api);
     await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS);
     expect((await got).unread.map(unreadKey)).toEqual(['per_diems', 'purses']);
   });
 
   it('a cursor that comes round again is not followed for ever', async () => {
-    const { api } = lists({ pages: { usd: [{ items: [row('p')], nextCursor: '0' }] } });
-    expect((await read(api)).unread).toEqual([{ list: 'purse', currency: 'USD' }]);
+    const { api } = lists({ pages: [{ items: [row('p')], nextCursor: '0' }] });
+    expect((await read(api)).unread).toEqual([{ list: 'purses' }]);
   });
 
   it('a recent send that does not say to whom cannot be matched, so its list was not checked', async () => {
-    const { api } = lists({ perDiems: two, sends: { e1: { items: [diem('d', { toPartyId: undefined })] } }, pages: { usd: [{ items: [row('p', { counterpartyPartyId: undefined })] }] } });
-    expect((await read(api)).unread.map(unreadKey)).toEqual(['per_diem e1', 'purse USD']);
+    const { api } = lists({ perDiems: two, sends: { e1: { items: [diem('d', { toPartyId: undefined })] } }, pages: [{ items: [row('p', { toPartyId: undefined })] }] });
+    expect((await read(api)).unread.map(unreadKey)).toEqual(['per_diem e1', 'purses']);
   });
 
   it('FEATURE_OFF on the per-diems is an empty list only when the server says nothing recent was sent', async () => {

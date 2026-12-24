@@ -1,7 +1,7 @@
 // What the server lists of the member's own sends to one person for one amount in the last 24 hours (T-1960, REQ-PAY-001,
 // REQ-PAY-005), read before every new send. The device's record of a payment (T-1937) lives on one device and, in part, in one
 // run; this does not. A list that cannot be read is named, never taken as empty.
-import { errorIs, problemOf, SEND_CALL_TIMEOUT_MS, type Account, type MoneyWire, type PayApi, type PerDiemApi, type PerDiemSendApi, type WalletApi } from './api.ts';
+import { errorIs, problemOf, SEND_CALL_TIMEOUT_MS, type MoneyWire, type OwnSendsApi, type PerDiemApi, type PerDiemSendApi } from './api.ts';
 
 /** How far back a send of the same amount to the same person is shown before another is made. */
 export const RECENT_SEND_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -10,22 +10,21 @@ const SENDS_READ_MAX = 50;
 
 export interface RecentLists {
   perDiem: Pick<PerDiemApi & PerDiemSendApi, 'list' | 'sends'>;
-  pay: Pick<PayApi, 'listAccounts'>;
-  wallet: Pick<WalletApi, 'listTransactions'>;
+  pay: OwnSendsApi;
 }
 
 export interface RecentSend {
   id: string;
   source: 'per_diem' | 'purse';
-  /** The send's own state; `unknown` when a purse row gives none. */
+  /** The send's own state. */
   state: string;
   at: string;
   amount: MoneyWire;
 }
 
 /** A list that could not be read, or not to the end of the window. */
-export type Unread = { list: 'per_diems' } | { list: 'per_diem'; enrolmentId: string; institutionName: string } | { list: 'purses' } | { list: 'purse'; currency: Account['currency'] };
-export const unreadKey = (u: Unread): string => (u.list === 'per_diem' ? `per_diem ${u.enrolmentId}` : u.list === 'purse' ? `purse ${u.currency}` : u.list);
+export type Unread = { list: 'per_diems' } | { list: 'per_diem'; enrolmentId: string; institutionName: string } | { list: 'purses' };
+export const unreadKey = (u: Unread): string => (u.list === 'per_diem' ? `per_diem ${u.enrolmentId}` : u.list);
 
 /** The sends that could be read, newest first, and the lists that could not. */
 export interface RecentSends {
@@ -118,35 +117,29 @@ export async function readRecentSends(lists: RecentLists, query: RecentQuery, no
     );
   };
 
-  /** Newest first, page after page, until a row older than the window. */
-  const fromPurse = async (accountId: string): Promise<void> => {
-    const seen = new Set<string>();
-    for (let cursor: string | undefined; ; ) {
-      const page = await inTime(lists.wallet.listTransactions(accountId, cursor));
-      let older = false;
-      for (const row of itemsOf(page)) {
-        const at = text(row['at']);
-        if (ageOf(at, now) > RECENT_SEND_WINDOW_MS) older = true;
-        else if (text(row['kind']) === 'p2p' && text(row['direction']) === 'out') {
-          match({ id: text(row['id']), source: 'purse', state: typeof row['sendState'] === 'string' ? row['sendState'] : 'unknown', at }, row['counterpartyPartyId'], row['amount']);
-        }
-      }
-      const next = fields(page)['nextCursor'];
-      if (older || next === undefined) return;
-      cursor = text(next);
-      if (seen.has(cursor)) throw unreadable();
-      seen.add(cursor);
-    }
-  };
+  /**
+   * Every send from the caller's purses, as recorded (T-2047): a journal or none, any state. The server holds the window by its
+   * own clock, so what it answers counts, whatever the device's clock says. Read to the last page.
+   */
   const fromPurses = async (): Promise<void> => {
-    let purses: { id: string; currency: Account['currency'] }[];
+    const seen = new Set<string>();
     try {
-      purses = itemsOf(await inTime(lists.pay.listAccounts())).map((a) => ({ id: text(a['id']), currency: text(a['currency']) as Account['currency'] }));
+      for (let cursor: string | undefined; ; ) {
+        const page = await inTime(lists.pay.listSends(cursor));
+        for (const s of itemsOf(page)) {
+          const at = text(s['createdAt']);
+          if (Number.isNaN(Date.parse(at))) throw unreadable();
+          match({ id: text(s['id']), source: 'purse', state: text(s['state']), at }, s['toPartyId'], s['amount']);
+        }
+        const next = fields(page)['nextCursor'];
+        if (next === undefined) return;
+        cursor = text(next);
+        if (seen.has(cursor)) throw unreadable();
+        seen.add(cursor);
+      }
     } catch {
       unread.push({ list: 'purses' });
-      return;
     }
-    await Promise.all(purses.map((p) => fromPurse(p.id).catch(() => void unread.push({ list: 'purse', currency: p.currency }))));
   };
 
   await Promise.all([fromPerDiems(), fromPurses()]);
