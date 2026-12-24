@@ -2,20 +2,23 @@
 // its tier; approve without a fresh step-up answers STEP_UP_REQUIRED; approving two of three scopes creates a grant
 // with those two and a one-time code stored only as a hash; a second approval for the same client updates that
 // grant; an expired or decided request answers 409; another member's request answers 404; deny returns
-// access_denied with the state; with mcp.enabled off, 404.
+// access_denied with the state; with mcp.enabled off, 404. A blocked client (T-1873) is neither shown nor approved, and a block
+// and an approval cannot pass each other.
 import { createHash, randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { AssistantClientAdmin } from '../admin/assistants.ts';
 import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import type { Database, SqlClient } from '../db.ts';
 import type { Fetcher, Resolver } from '../mcp/cimd.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { codeHash } from './consent.ts';
+import { codeHash, ConsentService } from './consent.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -238,5 +241,62 @@ describe('an approval is decided against the account and the session as they are
     expect(await written(s.id)).toEqual(s.untouched);
     await app.services.identity.setRestriction(s.who.partyId, NOW.toISOString(), 'otp_recovery');
     await expect(s.approve()).resolves.toHaveProperty('redirect');
+  });
+});
+
+describe('TST-AGT-010: a blocked client (T-1873)', () => {
+  const staff = { partyId: uuidv7(NOW), role: 'compliance' };
+  const clients = () => new AssistantClientAdmin(db, app.services.cimd, app.services.audit);
+  const block = () => clients().block(CLIENT, 'Reported', staff, NOW);
+  const active = async (partyId: string) => (await db.query(`select id from agent.grant where party_id = $1 and status = 'active'`, [partyId])).rows;
+  let gil: Awaited<ReturnType<typeof person>>;
+  beforeAll(async () => {
+    gil = await person('+972501250010');
+  });
+  afterEach(async () => {
+    await clients().unblock(CLIENT, 'Cleared', staff, NOW);
+  });
+
+  it('a request stored before the block is refused on view and approve, no grant appears, and it can still be denied', async () => {
+    const id = await requested();
+    expect((await call(gil, 'GET', `/oauth/requests/${id}`)).status).toBe(200);
+    await block();
+    const untouched = await written(id);
+    for (const r of [await call(gil, 'GET', `/oauth/requests/${id}`), await call(gil, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] })]) {
+      expect(r.body).toMatchObject({ code: 'AGENT_NOT_ALLOWED', status: 403 });
+    }
+    expect(await written(id)).toEqual(untouched);
+    expect((await call(gil, 'POST', `/oauth/requests/${id}/deny`)).status).toBe(200);
+  });
+
+  it('an approval then a block: the block ends the grant the approval made', async () => {
+    const id = await requested();
+    expect((await call(gil, 'POST', `/oauth/requests/${id}/approve`, { scopes: ['balances:read'] })).status).toBe(200);
+    expect(await active(gil.partyId)).toHaveLength(1);
+    await block();
+    expect(await active(gil.partyId)).toEqual([]);
+  });
+
+  it('a block that commits after the approval passed its first checks: the approval sees it and makes no grant', async () => {
+    const id = await requested();
+    const { sessionId } = await app.services.tokens.verifyAccess(gil.access);
+    const identity: ConstructorParameters<typeof ConsentService>[3] = { withTransaction: async (fn) => (await block(), app.services.identity.withTransaction(fn)) };
+    const racing = new ConsentService(db, app.services.audit, { issuer: ISSUER }, identity);
+    expect((await call(gil, 'GET', `/oauth/requests/${id}`)).status).toBe(200); // the first open claims the request
+    const untouched = await written(id);
+    await expect(racing.approve(id, { partyId: gil.partyId, sessionId }, ['balances:read'], NOW)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+    expect(await written(id)).toEqual(untouched);
+    expect(await active(gil.partyId)).toEqual([]);
+  });
+
+  it('the approval holds the client row for share, in its transaction, before it touches a grant', async () => {
+    const id = await requested();
+    const { sessionId } = await app.services.tokens.verifyAccess(gil.access);
+    const statements: string[] = [];
+    const recorded = (tx: SqlClient): SqlClient => ({ query: (text, params) => (statements.push(text), tx.query(text, params)) });
+    const spy: Database = { query: db.query, transaction: (fn) => db.transaction((tx) => fn(recorded(tx))) };
+    await new ConsentService(spy, app.services.audit, { issuer: ISSUER }, app.services.identity).approve(id, { partyId: gil.partyId, sessionId }, ['balances:read'], NOW);
+    expect(statements[0]).toMatch(/from agent\.client where client_id = \$1 for share$/);
+    expect(statements.slice(1).some((s) => s.includes('agent.grant'))).toBe(true);
   });
 });

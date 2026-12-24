@@ -172,6 +172,66 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/assistant-clients": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Registered assistant clients, blocked first, then by last use
+         * @description REQ-AGT-003, REQ-AGT-008, REQ-ADM-001 (T-1873). Every registered client, at most 200. No member is named. `clientName` is the client's own words: text, never followed. Staff token only, with the support, ops, finance, compliance or admin role.
+         */
+        readonly get: operations["listAdminAssistantClients"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/assistant-clients/block": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Block an assistant client and end its grants
+         * @description REQ-AGT-003, REQ-AGT-008, REQ-ADM-001, REQ-AUTH-006 (T-1873). Blocks the client and revokes every active grant of it, with an audit row, in one transaction. Blocking a blocked client answers it as it is and writes nothing; an unknown client is NOT_FOUND. Staff token only, with the compliance or admin role. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["blockAdminAssistantClient"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/assistant-clients/unblock": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Unblock an assistant client
+         * @description REQ-AGT-003, REQ-ADM-001, REQ-AUTH-006 (T-1873). Sets the client active again, with an audit row. It gives no grant back: a member connects again through the consent screen. Unblocking an active client answers it as it is and writes nothing; an unknown client is NOT_FOUND. Staff token only, with the compliance or admin role. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["unblockAdminAssistantClient"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/audit": {
         readonly parameters: {
             readonly query?: never;
@@ -5427,6 +5487,26 @@ export interface components {
             /** @description May quote member or merchant text; render as text */
             readonly summary: string;
         };
+        readonly AdminAssistantClient: {
+            readonly activeGrants: number;
+            readonly blockedReason?: string;
+            /** @description Tool calls through the client's grants in the last hour, refusals included */
+            readonly calls: number;
+            /** @description The client's metadata URL */
+            readonly clientId: string;
+            /** @description The client's own words from its metadata document: text, never followed */
+            readonly clientName: string;
+            /** Format: date-time */
+            readonly lastUsedAt?: string;
+            /** @description Those of the last hour answered 429 */
+            readonly rateLimited: number;
+            /** @enum {string} */
+            readonly status: "active" | "blocked";
+        };
+        readonly AdminAssistantClientDecision: {
+            readonly clientId: string;
+            readonly reason: string;
+        };
         readonly AdminComplaint: {
             /** Format: date-time */
             readonly acknowledgedAt?: string;
@@ -8770,6 +8850,93 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AdminAlert"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminAssistantClients: {
+        readonly parameters: {
+            readonly query?: {
+                readonly status?: "active" | "blocked";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Assistant clients */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["AdminAssistantClient"][];
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly blockAdminAssistantClient: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["AdminAssistantClientDecision"];
+            };
+        };
+        readonly responses: {
+            /** @description The client as it is now */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAssistantClient"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly unblockAdminAssistantClient: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["AdminAssistantClientDecision"];
+            };
+        };
+        readonly responses: {
+            /** @description The client as it is now */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAssistantClient"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
