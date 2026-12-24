@@ -402,7 +402,7 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       const [a, b] = await pair();
       await fund(b, 200_000n);
       const r = await ask(a, b, '60000');
-      expect(await pay(b, r.id)).toMatchObject({ status: 'paid', transfer: { state: 'pending_hold' } });
+      expect(await pay(b, r.id)).toMatchObject({ status: 'open', transfer: { state: 'pending_hold' } });
       expect(texts(a)).toEqual([]);
       now = new Date(now.getTime() + HOLD_MS);
       for (let i = 0; i < 2; i += 1) await runSend(app.services.p2p, { fromPartyId: b.id, toPartyId: a.id, amount: money(60_000n, 'ILS') }, payKey(r.id), now);

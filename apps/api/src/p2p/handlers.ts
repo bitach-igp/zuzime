@@ -41,8 +41,7 @@ export function p2pHandlers(send: P2pSendService, stepUp: StepUpService, flags: 
       await requireStepUp(stepUp, req);
       assertNotRestricted(p, 'p2p_send', req.now);
       await gate();
-      requireIdempotencyKey(req);
-      return ok(await requests.pay(p.partyId, req.params['id'] ?? '', req.now));
+      return ok(await requests.pay(p.partyId, req.params['id'] ?? '', req.now, requireIdempotencyKey(req)));
     }),
     declinePaymentRequest: route(async (req) => {
       const p = requirePrincipal(req);
