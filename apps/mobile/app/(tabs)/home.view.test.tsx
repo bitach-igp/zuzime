@@ -744,17 +744,15 @@ describe('TST-UX-001 the buttons are followed by recent activity; the three rows
 
   it.each(CASES)('Settings shows each as Home did: payouts %s, membership billing %s, %s', async (payouts, funder, locale) => {
     const shown = shownIn(payouts, funder);
-    await settings(world(payouts, funder), locale);
-    for (const [id, key] of MOVED) {
+    const { router } = await settings(world(payouts, funder), locale);
+    for (const [id, key, to] of MOVED) {
       expect(gone(id) !== null, id).toBe(shown[id]);
-      if (shown[id]) expect(said(id)).toContain(t(key, locale));
+      if (shown[id]) {
+        expect(said(id)).toContain(t(key, locale));
+        await click(at(id));
+        expect(router.current()).toBe(to);
+      }
     }
-  });
-
-  it.each(MOVED.flatMap(([id, , to]) => (['en', 'he'] as const).map((locale) => [id, to, locale] as const)))('%s on Settings opens %s, %s', async (id, to, locale) => {
-    const { router } = await settings(world('ok', true), locale);
-    await click(at(id));
-    expect(router.current()).toBe(to);
   });
 
   it('with the usual services on, the four buttons are followed by recent activity', async () => {
