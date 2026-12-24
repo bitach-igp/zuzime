@@ -160,3 +160,145 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     expect(m.store.get()).toMatchObject({ mode: 'ready', busy: false, error: 'common.error.generic' });
   });
 });
+
+// T-1276 (REQ-AGT-006, REQ-AGT-010): every state of the consent screen says what it is and offers only what it can do.
+describe('consent screen, no dead ends (T-1276)', () => {
+  const view = (m: ReturnType<typeof createConnectModel>) => renderToStaticMarkup(createElement(ConnectView, { model: m }));
+  const written = (key: Parameters<typeof t>[0]) => renderToStaticMarkup(createElement('i', null, t(key, 'en'))).slice(3, -4);
+  const connectAnswers = (e: unknown): AgentApi => ({ ...fake().agent, approveConsent: async () => Promise.reject(e) });
+  async function loaded(deps: Partial<Parameters<typeof createConnectModel>[0]> = {}) {
+    const f = fake();
+    const m = createConnectModel({ agent: f.agent, id: 'req-1', open: f.open, ...deps });
+    await m.load();
+    return { m, f };
+  }
+
+  it('with assistants off, a request link ends on a not-available line with nothing to press', async () => {
+    const { m } = await loaded({ agent: fake({ consent: problem(404, 'FEATURE_OFF') }).agent });
+    expect([m.store.get().mode, m.store.get().error]).toEqual(['off', undefined]);
+    const html = view(m);
+    expect(html).toContain(written('connect.off'));
+    for (const id of ['connect-approve', 'connect-decline', 'connect-error', 'skeleton']) expect(html).not.toContain(`data-testid="${id}"`);
+    expect(t('connect.off', 'he')).not.toBe(t('connect.off', 'en'));
+  });
+
+  it.each(['connect', 'decline'] as const)('assistants turned off while the request is up: %s ends on the same line', async (act) => {
+    const off = async () => Promise.reject(problem(404, 'FEATURE_OFF'));
+    const { m } = await loaded({ agent: { ...fake().agent, approveConsent: off, denyConsent: off } });
+    await m[act]();
+    expect(m.store.get()).toMatchObject({ mode: 'off', busy: false });
+    expect(m.store.get().error).toBeUndefined();
+  });
+
+  it('a request that could not be read offers Try again, which reads it', async () => {
+    let reads = 0;
+    const { m } = await loaded({ agent: { ...fake().agent, consent: async () => ((reads += 1) === 1 ? Promise.reject(new Error('boom')) : REQ) } });
+    expect(view(m)).toContain(t('common.retry', 'en'));
+    await m.load();
+    expect(m.store.get()).toMatchObject({ mode: 'ready', request: REQ });
+    expect(view(m)).not.toContain(t('common.retry', 'en'));
+  });
+
+  it('a Connect refused for the assistant itself leaves only Not now', async () => {
+    const { m } = await loaded({ agent: connectAnswers(problem(403, 'AGENT_NOT_ALLOWED')) });
+    await m.connect();
+    expect(m.store.get()).toMatchObject({ mode: 'unshowable', busy: false });
+    const html = view(m);
+    expect(html).toContain('connect-decline');
+    expect(html).not.toContain('connect-approve');
+  });
+
+  it('an assistant that cannot be connected is said to be just that, with no reason guessed', () => {
+    expect(t('connect.unshowable', 'en')).toBe('This assistant cannot be connected. Choose "Not now" to turn down its request.');
+    expect(t('connect.unshowable', 'he')).toBe('אי אפשר לחבר את העוזר הזה. לדחיית הבקשה בוחרים "לא עכשיו".');
+  });
+
+  it.each([
+    ['assistants are off', 404, 'FEATURE_OFF', 'off'],
+    ['the request is gone', 409, 'IDEMPOTENCY_CONFLICT', 'gone'],
+  ])('Not now after a passkey was asked for drops that line: %s', async (_name, status, code, mode) => {
+    const { m } = await loaded({ agent: { ...connectAnswers(problem(401, 'STEP_UP_REQUIRED')), denyConsent: async () => Promise.reject(problem(status, code)) } });
+    await m.connect();
+    expect(view(m)).toContain('data-testid="connect-stepup"');
+    await m.decline();
+    expect(m.store.get()).toMatchObject({ mode, needsStepUp: false, busy: false });
+    expect(view(m)).not.toContain('data-testid="connect-stepup"');
+  });
+
+  it.each([
+    ['connect', 'connected', 'connect.connected'],
+    ['decline', 'declined', 'connect.declined'],
+  ] as const)('after %s is answered the screen says so and offers neither button again', async (act, mode, key) => {
+    const { m, f } = await loaded();
+    await m[act]();
+    expect(m.store.get().mode).toBe(mode);
+    expect(f.opened).toHaveLength(1);
+    const html = view(m);
+    expect(html).toContain(written(key));
+    expect(html).not.toContain('data-testid="connect-approve"');
+    expect(html).not.toContain('data-testid="connect-decline"');
+    await m[act]();
+    await m.decline();
+    expect(f.opened).toHaveLength(1);
+    expect(t(key, 'he')).not.toBe(t(key, 'en'));
+  });
+
+  it.each(['connect', 'decline'] as const)('the answer to %s that arrives after the screen was left opens nothing', async (act) => {
+    const f = fake();
+    let leave = () => {};
+    const agent: AgentApi = { ...f.agent, approveConsent: (id, scopes) => (leave(), f.agent.approveConsent(id, scopes)), denyConsent: (id) => (leave(), f.agent.denyConsent(id)) };
+    const m = createConnectModel({ agent, id: 'req-1', open: f.open });
+    await m.load();
+    leave = m.attach();
+    await m[act]();
+    expect(f.opened).toEqual([]);
+    expect(m.store.get().busy).toBe(false);
+  });
+
+  const MORE: AgentConsent = { ...REQ, scopes: [...REQ.scopes, { scope: 'mystery:scope', tier: 'T0' }] };
+  it('a scope with no words is never named, never offered and never sent', async () => {
+    const f = fake();
+    const { m } = await loaded({ agent: { ...f.agent, consent: async () => MORE } });
+    expect(m.store.get().kept).not.toContain('mystery:scope');
+    m.toggle('mystery:scope');
+    expect(m.store.get().kept).not.toContain('mystery:scope');
+    const html = view(m);
+    expect(html).not.toContain('mystery');
+    expect(html).toContain(written('connect.notOffered'));
+    expect(html).toContain('connect-approve');
+    await m.connect();
+    expect(f.calls.approve).toEqual([['balances:read', 'transactions:read', 'card:freeze']]);
+  });
+
+  it('a request with nothing that can be offered has no Connect', async () => {
+    const f = fake();
+    const agent: AgentApi = { ...f.agent, consent: async () => ({ ...REQ, scopes: [{ scope: 'mystery:scope', tier: 'T0' }] }) };
+    const { m } = await loaded({ agent });
+    const html = view(m);
+    expect(html).not.toContain('connect-approve');
+    expect(html).not.toContain('connect-tier-');
+    expect(html).toContain('connect-decline');
+    expect(html).not.toContain(written('connect.revokeLater'));
+    await m.connect();
+    expect(f.calls.approve).toEqual([]);
+  });
+
+  const flags = (write: boolean, money: boolean) => async () => ({ features: { 'mcp.enabled': true, 'mcp.write.enabled': write, 'mcp.money.propose': money } });
+  it.each([
+    ['both on', flags(true, true), ['balances:read', 'transactions:read', 'card:freeze', 'p2p:propose'], false],
+    ['acting off', flags(false, true), ['balances:read', 'transactions:read', 'p2p:propose'], true],
+    ['proposing off', flags(true, false), ['balances:read', 'transactions:read', 'card:freeze'], true],
+    ['both off', flags(false, false), ['balances:read', 'transactions:read'], true],
+    ['flags that could not be read', async () => Promise.reject(new Error('boom')), ['balances:read', 'transactions:read'], true],
+  ])('offers a tier only while its flag is on: %s', async (_name, capabilities, offered, says) => {
+    const f = fake();
+    const m = createConnectModel({ agent: f.agent, id: 'req-1', open: f.open, capabilities });
+    await m.load();
+    const html = view(m);
+    for (const { scope } of REQ.scopes) expect(html.includes(`connect-scope-${scope}"`), scope).toBe(offered.includes(scope));
+    expect(html.includes('connect-not-offered')).toBe(says);
+    for (const { scope } of REQ.scopes) if (!m.store.get().kept.includes(scope)) m.toggle(scope);
+    await m.connect();
+    expect([...f.calls.approve[0]!].sort()).toEqual([...offered].sort());
+  });
+});
