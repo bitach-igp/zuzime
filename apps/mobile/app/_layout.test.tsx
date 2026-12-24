@@ -434,9 +434,15 @@ describe('the app binds no emergency case operation (T-1856)', () => {
 });
 
 describe('the built app binds the eSIM usage read (T-1972, TST-ESIM-001)', () => {
-  it('has getUsage, which answers as unavailable while there is no usage read', async () => {
+  it('the deps carry no unbound eSIM entry: the usage read asks the API for the orders (T-1836)', async () => {
     const { createRootDeps } = await layoutFor('preview');
-    await expect(createRootDeps(config).api.esim.getUsage('8997200000012345678')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', status: 503 });
+    const asked: string[] = [];
+    const fetch = (async (url: URL) => {
+      asked.push(new URL(url).pathname + new URL(url).search);
+      return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    await expect(createRootDeps(config, { fetch }).api.esim.getUsage('8997200000012345678')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
+    expect(asked).toEqual(['/addon-orders?kind=esim']);
   });
 
   it('no cast stands between the layout and the type of what sdkApi is given', () => {
@@ -2319,7 +2325,7 @@ const WAYS: Record<string, WayOut> = {
   '(tabs)/home': 'tab', 'card/index': 'tab', 'club/index': 'tab', 'pay/index': 'tab', 'help/index': 'tab',
   '(auth)/kyc': 'back',
   'card/activate': 'back', 'card/controls': 'back', 'card/lost': 'back', 'card/physical': 'back',
-  'club/esim': 'back', 'club/esim/install': 'back', 'club/esim/usage': 'back',
+  'club/esim': 'back', 'club/esim/install': 'back', 'club/esim/mine': 'back', 'club/esim/usage': 'back',
   'connect/[id]': 'back', 'convert/index': 'back', 'fund/add-money': 'back', 'fund/auto-reload': 'back',
   'funder/billing': 'back', 'funder/controls': 'back', 'funder/family': 'back', 'funder/invite': 'back', 'funder/link-invite': 'back', 'funder/member': 'back', 'funder/plans': 'back',
   'help/case': 'back', 'help/cases': 'back', 'help/emergency': 'back',

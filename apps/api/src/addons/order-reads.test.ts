@@ -6,8 +6,14 @@ import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import { EntitlementService } from '../billing/entitlements.ts';
+import { PlanService } from '../billing/plans.ts';
+import { AccountService } from '../ledger/accounts.ts';
+import { PostgresLedger } from '../ledger/post.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { CreditService } from './credit.ts';
+import { AddonOrderService } from './orders.ts';
 
 const T = new Date('2026-11-10T09:00:00Z');
 // Opaque on purpose: a sku is the catalogue's own name, returned as the catalogue and purchase answers return it.
@@ -223,6 +229,44 @@ describe('reading own add-on orders (T-1834)', () => {
     expect((await get(`/addon-orders/${id}`)).body).toEqual(expected);
     expect((await page()).items[1]).toEqual(expected);
     expect((await get(`/addon-orders/${failed}`)).body).not.toHaveProperty('refundedAt');
+  });
+
+  it('the one-order read and the list say what was taken from the wallet, and nothing where nothing was taken (T-1836)', async () => {
+    const ledger = new PostgresLedger(db);
+    const accounts = new AccountService(db, ledger);
+    const credit = new CreditService(new EntitlementService(db, new PlanService(db)));
+    const orders = new AddonOrderService(db, ledger, accounts, credit, { isOn: async () => true });
+    await accounts.provisionMember(noa.partyId);
+    const wallet = await accounts.memberAccount(noa.partyId, 'wallet', 'USD');
+    const partner = await accounts.systemAccount('partner_settlement', 'USD');
+    await ledger.post({ idempotencyKey: 't1836-fund', kind: 'load', postings: [{ accountId: partner, currency: 'USD', amountMinor: 5_000n }, { accountId: wallet, currency: 'USD', amountMinor: -5_000n }] });
+
+    const paid = (await orders.create({ idempotencyKey: 't1836-paid-order', memberPartyId: noa.partyId, sku: SKU }, T)).id;
+    const returned = (await orders.create({ idempotencyKey: 't1836-returned-order', memberPartyId: noa.partyId, sku: SKU }, T)).id;
+    await orders.transition(returned, 'failed', T, { failureCode: 'VENDOR_REFUSED_ZZZ' });
+    // Failed with the money still to be returned: the amount is the same one.
+    const returning = (await get(`/addon-orders/${returned}`)).body as Body;
+    expect(returning).toMatchObject({ state: 'failed', charged: { minor: '2500', currency: 'USD' } });
+    await orders.refund(returned, T, 'not delivered');
+    // Orders with no charge journal: they carry a price, and nothing left the wallet for them.
+    const unpaid = [await seed(noa, { state: 'refunded', failureCode: 'INSUFFICIENT_FUNDS' }), await seed(noa, { state: 'failed', failureCode: 'INSUFFICIENT_FUNDS' }), await seed(noa, { state: 'created' })];
+
+    // Covered by credit in full: its charge journal moves the cost and the commission, and nothing of the member's.
+    const covered = await seed(noa, { state: 'fulfilled', price: 0n, credit: 2500n });
+    const payable = await accounts.systemAccount('addon_payable', 'USD');
+    const feeIncome = await accounts.systemAccount('fee_income', 'USD');
+    await ledger.post({ idempotencyKey: `addon:${covered}:charge`, kind: 'addon', postings: [{ accountId: payable, currency: 'USD', amountMinor: -1_973n }, { accountId: feeIncome, currency: 'USD', amountMinor: 1_973n }] });
+    expect((await get(`/addon-orders/${covered}`)).body).not.toHaveProperty('charged');
+
+    const listed = (await page()).items;
+    for (const id of [paid, returned, ...unpaid]) {
+      const one = (await get(`/addon-orders/${id}`)).body as Body;
+      expect(listed.find((i) => i['id'] === id), id).toMatchObject({ id, price: { minor: '2500' } });
+      for (const body of [one, listed.find((i) => i['id'] === id)!]) {
+        if (unpaid.includes(id)) expect(body, id).not.toHaveProperty('charged');
+        else expect(body['charged'], id).toEqual({ minor: '2500', currency: 'USD' });
+      }
+    }
   });
 
   it('cost, provider, failure code and vendor ids never appear, asserted over the whole body', async () => {

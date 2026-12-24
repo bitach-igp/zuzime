@@ -27,7 +27,7 @@ export function useEsimModel(): EsimModel {
   const gate = useContext(ConsentGateContext);
   const locale = useLocale();
   return useMemo(
-    () => createEsimModel({ refusals: createRefusals({ gate, router, locale }), club: api.club, esim: api.esim, device, opener, router, now, newKey: uuidv7, member: () => subjectOf(session.accessToken()) ?? '' }),
+    () => createEsimModel({ refusals: createRefusals({ gate, router, locale }), club: api.club, device, opener, router, now, newKey: uuidv7, member: () => subjectOf(session.accessToken()) ?? '' }),
     [api, device, opener, router, now, session, gate, locale],
   );
 }
@@ -60,6 +60,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
   const locale = useLocale();
   useEffect(() => void model.loadPlans(), [model]);
   useEffect(() => model.attach(), [model]);
+  useEffect(() => void model.findMine(), [model]);
   // While the purchase is out, back waits for its answer (T-1958).
   useFlowEnd(s.busy ? { href: '/club', blocked: true } : {});
   const held = useStore(heldPurchases);
@@ -122,6 +123,11 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
   return (
     <Screen title={t('esim.title', locale)} subtitle={t('esim.subtitle', locale)} testID="screen-esim-plans">
       {bought}
+      {s.hasEsims || held.orders.length ? (
+        <Card>
+          <ListRow title={t('esim.mine.title', locale)} icon={{ name: 'smartphone', tint: 'green' }} onPress={model.openMine} testID="esim-mine" last />
+        </Card>
+      ) : null}
       {s.status === 'loading' ? <Skeleton /> : null}
       {s.notCapable ? <Banner tone="warning" title={t('esim.notCapable.title', locale)} body={t('esim.notCapable.body', locale)} testID="esim-not-capable" /> : null}
       {s.status === 'empty' ? (

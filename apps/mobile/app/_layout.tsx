@@ -568,8 +568,6 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   // The passes through the pay flow that left the phone (T-1957): this device only, kept through sign-out.
   spentFlows.bind(secure ? secureInstallIdStore(secure) : platform.storage, platform.now);
   const stored = secure ? secureSession(secure, installId(secureInstallIdStore(secure), () => uuidv7())) : memorySession(installId(platform.storage, () => uuidv7()));
-  // The contract has no eSIM usage read yet: the usage screen is told it is unavailable (T-1972).
-  const unbound = () => Promise.reject(Object.assign(new Error('Not available in this build yet'), { code: 'PROVIDER_UNAVAILABLE', status: 503 }));
   // On a phone the push token follows the session (T-1255): registered after sign-in and a restored session, removed on sign-out. Never on web.
   // The wrapper is the session everything else sees (the refresh, the client, the screens), so no sign-in or sign-out goes around it.
   // The registrar is the API's (T-1258), read through `api` once it exists: the client below reads the session, and the session wraps the registrar.
@@ -622,7 +620,7 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   const clientFor = (accessToken: string, stepUpToken?: string) =>
     createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}), ...(platform.fetch ? { fetch: platform.fetch } : {}) });
   // A per-diem send takes its step-up before it pins the token (T-1738), and a step-up that never answers must not hold the send for ever.
-  const api = sdkApi(client, session, { esim: { getUsage: unbound }, clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) });
+  const api = sdkApi(client, session, { clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) });
   const consent = createConsentGate();
   // The listeners re-render the layout, which drops what the session held and sends the member to sign-in, as when a refresh is refused.
   const signOut = createSignOut({
