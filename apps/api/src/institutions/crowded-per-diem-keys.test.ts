@@ -88,4 +88,13 @@ describe('CrowdedPerDiemAccounts over the database key ledger (T-2040)', () => {
     expect(w.fake.calls.length).toBe(before);
     expect(w.fake.checkingBalance(chapter)).toBe(9_500n);
   });
+
+  it('two processes opening two enrolments with one mobile at once: one account, and DUPLICATE_MOBILE for the other (T-2044)', async () => {
+    const w = world();
+    const open = (n: number) => w.adapter().openAccount({ subjectId: `enrol-${n}`, homeRef: `h:${w.chapters[0]}`, owner: { firstName: 'Dovid', lastName: 'Levi', email: `s${n}@example.test`, mobile: '+14155551001' } }, `open-key-000${n}`);
+    const got = await Promise.allSettled([open(1), open(2)]);
+    expect(got.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(got.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: 'DUPLICATE_MOBILE' } });
+    expect([w.fake.count('contacts'), w.fake.count('perdiem')]).toEqual([1, 1]);
+  });
 });
