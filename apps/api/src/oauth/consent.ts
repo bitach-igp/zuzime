@@ -3,7 +3,8 @@
 // - approve, after a fresh passkey step-up, with the scopes they kept (a subset of those asked). That creates the
 //   grant, or replaces the scopes of their active grant for that client, so the grants screen shows one row per
 //   assistant. It answers the client's redirect URI with a one-time code, valid 60 seconds and stored only as a
-//   hash, plus the state and the issuer (RFC 9207).
+//   hash, plus the state and the issuer (RFC 9207). The grant and its `agent.grant.approve` audit row are one
+//   transaction (T-2030), and the row's reason is our own text.
 // - deny, which answers the redirect URI with access_denied.
 // The first member to open a request claims it, so a forwarded link is not someone else's to approve. A request
 // is decided once: a second tap finds it decided. While staff block a client (T-1873) its requests are neither shown nor
@@ -48,6 +49,10 @@ interface RequestRow {
   client_status: string;
 }
 
+const inTx = (tx: SqlClient): Database => ({ query: tx.query.bind(tx), transaction: async (fn) => fn(tx) });
+/** Ours, never the client's: the client is named by its id in the row's payload. */
+const APPROVE_REASON = 'Approved an assistant';
+
 const clientBlocked = () => new DomainError('AGENT_NOT_ALLOWED', 'This assistant is blocked, so it cannot be connected');
 
 /** T-1971: a request stored before the bounds on an assistant's name and address is not shown or approved outside them; it can be denied. */
@@ -82,7 +87,7 @@ export class ConsentService {
     const scopes = Array.isArray(kept) ? [...new Set(kept.filter((s): s is string => typeof s === 'string'))] : [];
     if (!scopes.length || !scopes.every((s) => r.scopes.includes(s))) throw new DomainError('VALIDATION_FAILED', 'Keep one or more of the scopes the assistant asked for', { asked: r.scopes });
     const code = randomBytes(32).toString('base64url');
-    const write = async (tx: SqlClient): Promise<string> => {
+    const write = async (tx: SqlClient): Promise<void> => {
       // The client row first, shared until the commit (T-1873): a block commits either before this read, which then refuses, or
       // after the grant, which it then ends.
       const client = await tx.query<{ status: string }>('select status from agent.client where client_id = $1 for share', [r.client_id]);
@@ -97,11 +102,12 @@ export class ConsentService {
         [id, partyId, gid, scopes, codeHash(code), new Date(now.getTime() + CODE_TTL_MS), now],
       );
       if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This request was already decided');
-      return gid;
+      // Last (T-2030): the grant and its row commit together, and the audit chain's lock comes after the rows' locks.
+      await this.audit.record({ actorId: partyId, actorRole: 'member', action: 'agent.grant.approve', subject: partyId, reason: APPROVE_REASON, payload: { grantId: gid, clientId: r.client_id, scopes } }, now, inTx(tx));
     };
     // The account row first, shared until the commit (T-1889): a closure or a recovery commits either before these reads or after the
     // grant. What the handler checked is read again under it, with the handler's answers.
-    const grantId = await this.identity.withTransaction(async (account, sql) => {
+    await this.identity.withTransaction(async (account, sql) => {
       const user = await account.shareUser(partyId);
       if (!user || user.status === 'closed') throw new DomainError('UNAUTHENTICATED', 'Account unavailable');
       const session = await account.findSession(sessionId);
@@ -111,7 +117,6 @@ export class ConsentService {
       // In memory the identity repository has no SQL client, so the grant takes a transaction of its own.
       return sql ? write(sql) : this.db.transaction(write);
     });
-    await this.audit.record({ actorId: partyId, actorRole: 'member', action: 'agent.grant.approve', subject: partyId, reason: r.client_name, payload: { grantId, clientId: r.client_id, scopes } }, now);
     return { redirect: this.back(r, { code }) };
   }
 
