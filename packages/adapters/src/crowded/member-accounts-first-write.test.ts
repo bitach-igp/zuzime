@@ -97,3 +97,109 @@ describe('CrowdedMemberAccounts where the first write wins (T-2044)', () => {
     expect(h.fake.calls.slice(before).filter((c) => c.method !== 'GET')).toEqual([]);
   });
 });
+
+// ---- the mobile of a party (T-2050) ----------------------------------------------------------------------------
+
+type Fetch = typeof globalThis.fetch;
+
+/** The store, dead from its `n`th write on (0 is the first): that write and every later one throws, as for a process that stopped there. */
+function diesAtWrite(inner: KeyLedger, n: number) {
+  const state = { writes: 0 };
+  const live = () => {
+    if (state.writes++ >= n) throw new Error('stopped');
+  };
+  const ledger: KeyLedger = {
+    get: (k) => inner.get(k),
+    put: async (k, e) => (live(), inner.put(k, e)),
+    putIfAbsent: async (k, e) => (live(), inner.putIfAbsent!(k, e)),
+  };
+  return { ledger, state };
+}
+
+describe('CrowdedMemberAccounts, the mobile of a party where the first write wins (T-2050)', () => {
+  function chapter() {
+    const fake = new FakeCrowded({ token: TOKEN });
+    const chapterId = fake.seedChapter();
+    const store = firstWrite();
+    const adapter = (ledger: KeyLedger = store.ledger, fetch: Fetch = fake.fetch) => new CrowdedMemberAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch }), chapterId, hmacKey: MAC_KEY, ledger });
+    const person = (n: number): EnsureAccountInput => ({ ...SARAH, partyId: `p-${n}`, lastName: `Cohen${n}`, email: `p${n}@example.test` });
+    const ensure = (a: CrowdedMemberAccounts, n: number, key = `ensure-key-000${n}`) => a.ensureAccount(person(n), key);
+    const parties = () => [...store.rows.keys()].filter((k) => k.startsWith('member:party:')).length;
+    const mobileKey = () => [...store.rows.keys()].find((k) => k.startsWith('member:mobile:'));
+    const made = () => [fake.count('contacts'), fake.count('accounts'), parties()];
+    return { fake, store, adapter, person, ensure, parties, mobileKey, made };
+  }
+  const code = (p: Promise<unknown>) =>
+    p.then(
+      () => 'opened',
+      (e: unknown) => (e as { code?: string }).code,
+    );
+
+  it('M1 two processes, two parties, one mobile at once: one gets the account, the other DUPLICATE_MOBILE', async () => {
+    const h = chapter();
+    const got = await Promise.allSettled([h.ensure(h.adapter(), 1), h.ensure(h.adapter(), 2)]);
+    expect(got.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(got.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: 'DUPLICATE_MOBILE' } });
+    expect(h.made()).toEqual([1, 1, 1]);
+  });
+
+  it('M2 one party asked for twice at once under two keys answers both with the same account', async () => {
+    const h = chapter();
+    const [a, b] = await Promise.all([h.ensure(h.adapter(), 1, 'ensure-key-000a'), h.ensure(h.adapter(), 1, 'ensure-key-000b')]);
+    expect(a).toEqual(b);
+    expect(h.made()).toEqual([1, 1, 1]);
+  });
+
+  it('M3 a call that stops at any ledger write leaves the mobile with at most one party', async () => {
+    const clean = chapter();
+    const counted = diesAtWrite(clean.store.ledger, Number.MAX_SAFE_INTEGER);
+    await clean.ensure(clean.adapter(counted.ledger), 1);
+    expect(counted.state.writes).toBeGreaterThan(2);
+    for (let n = 0; n < counted.state.writes; n++) {
+      const h = chapter();
+      await expect(h.ensure(h.adapter(diesAtWrite(h.store.ledger, n).ledger), 1), `write ${n}`).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      const reached = h.fake.count('contacts') > 0;
+      const calls = h.fake.calls.length;
+      const other = await code(h.ensure(h.adapter(), 2));
+      // Once the vendor holds a contact for the first party, no other party takes its mobile, and none is asked about it.
+      if (reached) expect([other, h.fake.calls.length], `write ${n}`).toEqual(['DUPLICATE_MOBILE', calls]);
+      const first = await code(h.ensure(h.adapter(), 1));
+      expect([first, other].sort(), `write ${n}`).toEqual(['DUPLICATE_MOBILE', 'opened']);
+      expect(h.made(), `write ${n}`).toEqual([1, 1, 1]);
+    }
+  });
+
+  it('M4 the mobile stays with the party that asked first when the vendor did not answer', async () => {
+    const h = chapter();
+    const down: Fetch = async () => {
+      throw new TypeError('network');
+    };
+    expect(await code(h.ensure(h.adapter(h.store.ledger, down), 1))).toBe('PROVIDER_UNAVAILABLE');
+    expect(await code(h.ensure(h.adapter(), 2))).toBe('DUPLICATE_MOBILE');
+    expect(await h.ensure(h.adapter(), 1)).toMatchObject({ status: 'open' });
+  });
+
+  it('M5 the mobile stays with a party whose details the vendor refused with a 422, and that party may ask again', async () => {
+    const h = chapter();
+    const refusing: Fetch = async (input, init) => (init?.method === 'POST' && String(input).endsWith('/contacts') ? new Response('{"message":"Refused"}', { status: 422 }) : h.fake.fetch(input, init));
+    expect(await code(h.ensure(h.adapter(h.store.ledger, refusing), 1))).toBe('VALIDATION_FAILED');
+    expect(h.made()).toEqual([0, 0, 0]);
+    const calls = h.fake.calls.length;
+    expect([await code(h.ensure(h.adapter(), 2)), h.fake.calls.length]).toEqual(['DUPLICATE_MOBILE', calls]);
+    expect(await h.adapter().ensureAccount({ ...h.person(1), lastName: 'Levi' }, 'ensure-key-000c')).toMatchObject({ status: 'open' });
+  });
+
+  it('M6 a party already bound with no claim on its mobile claims it on its next call, before any request', async () => {
+    for (const key of ['ensure-key-0001', 'ensure-key-000d']) {
+      const h = chapter();
+      await h.ensure(h.adapter(), 1);
+      h.store.rows.delete(h.mobileKey()!);
+      const down: Fetch = async () => {
+        throw new TypeError('network');
+      };
+      expect(await code(h.ensure(h.adapter(h.store.ledger, down), 1, key))).toBe('PROVIDER_UNAVAILABLE');
+      const calls = h.fake.calls.length;
+      expect([await code(h.ensure(h.adapter(), 2)), h.fake.calls.length], key).toEqual(['DUPLICATE_MOBILE', calls]);
+    }
+  });
+});

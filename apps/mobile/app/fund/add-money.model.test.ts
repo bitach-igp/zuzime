@@ -2,11 +2,15 @@
 // TST-WAL-006 the other purse at the club rate). Money is compared as bigint.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { ERROR_CODES } from '@zuz/domain';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { FundApi, FundMember, FxQuote, Load, MyPerDiem } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createPendingLoadStore, type PendingLoad, type PendingLoadStore } from '../../src/pending-load.ts';
+import { createConsentGate } from '../../src/consent.ts';
+import { createRefusals, type Refusals } from '../../src/refusals.ts';
+import { memoryRouter } from '../../src/navigation.ts';
 import { recordingOpener, type Opener } from '../../src/linking.ts';
 import { createAddMoneyModel, HOSTED_DETAILS, REQUEST_TIMEOUT_MS, RETURN_GAP_MS, METHODS, methodsFor, type PaymentSheet, parseAmount, type AddMoneyModel } from './add-money.model.ts';
 
@@ -30,7 +34,7 @@ class Problem extends Error {
 
 const quoteFor = (fromMinor: string, totalMinor: string, expiresInS = 30): FxQuote => ({ quoteId: 'q1', from: { minor: fromMinor, currency: 'USD' }, total: { minor: totalMinor, currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + expiresInS * 1000).toISOString() });
 
-function setup(opts: { ach?: boolean; wallet?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void; lists?: (readonly MyPerDiem[] | Error | Promise<unknown>)[] } = {}) {
+function setup(opts: { ach?: boolean; wallet?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void; lists?: (readonly MyPerDiem[] | Error | Promise<unknown>)[]; refusals?: Refusals } = {}) {
   const loads: { input: Parameters<FundApi['createLoad']>[0]; key: string }[] = [];
   const quotes: unknown[] = [];
   const sheets: string[] = [];
@@ -83,6 +87,7 @@ function setup(opts: { ach?: boolean; wallet?: boolean; members?: FundMember[]; 
     ...(opts.pending ? { pending: opts.pending } : {}),
     ...(opts.partyId ? { partyId: opts.partyId } : {}),
     ...(opts.onActive ? { onActive: opts.onActive } : {}),
+    ...(opts.refusals ? { refusals: opts.refusals } : {}),
   });
   return { model, loads, quotes, sheets, opener, reads };
 }
@@ -1948,5 +1953,126 @@ describe('TST-WAL-002 no dead ends on Add money (T-1278)', () => {
     await model.load();
     expect(loads.map((l) => l.key)).toEqual(['earlier-key']);
     expect(model.store.get().held).toMatchObject({ amount: { minor: 10000n, currency: 'USD' } });
+  });
+});
+
+describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const gatedBy = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  function helper() {
+    const gate = createConsentGate();
+    const router = memoryRouter('/here');
+    return { gate, router, refusals: createRefusals({ gate, router, locale: 'en' }) };
+  }
+  const BACK = `/fund/add-money?member=${SELF}`;
+  afterEach(() => vi.useRealTimers());
+
+  async function form(method: 'card' | 'hosted', code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD', over: Parameters<typeof setup>[0] = {}) {
+    const h = helper();
+    const pending = createPendingLoadStore();
+    const s = setup({ ach: true, refusals: h.refusals, pending, partyId: () => SELF, loads: [gatedBy(code)], ...over });
+    await s.model.load();
+    s.model.setAmount('100');
+    s.model.setMethod(method);
+    if (method === 'hosted') s.model.setConsent(true);
+    const kept = () => {
+      const x = s.model.store.get();
+      return [x.memberPartyId, x.amountText, x.currency, x.purse, x.method, x.consent, x.quote?.quoteId, x.held, x.receipt, x.busy, x.sending ?? false];
+    };
+    return { ...s, ...h, pending, kept };
+  }
+
+  it.each(['card', 'hosted'] as const)('a %s load with a consent owed goes to the consent screen once and keeps the form', async (method) => {
+    const w = await form(method, 'CONSENT_REQUIRED');
+    const before = w.kept();
+    await w.model.confirm();
+    expect(w.kept()).toEqual(before);
+    expect([w.model.store.get().error, w.model.store.get().notice, w.model.store.get().needsStepUp]).toEqual([undefined, undefined, false]);
+    expect(w.loads).toHaveLength(1);
+    expect(w.pending.read(SELF)).toBeUndefined();
+    expect(w.gate.get()).toEqual({ pending: true, returnTo: BACK });
+    expect(w.router.history).toEqual([consentAt(BACK)]);
+  });
+
+  it.each(['card', 'hosted'] as const)('a %s load in a recovery hold reads as the hold sentence and keeps the form', async (method) => {
+    const w = await form(method, 'RECOVERY_HOLD');
+    const before = w.kept();
+    await w.model.confirm();
+    expect(w.kept()).toEqual(before);
+    expect(w.model.store.get().error).toEqual({ key: 'common.recoveryHold', vars: { until } });
+    expect(w.loads).toHaveLength(1);
+    expect([w.gate.get().pending, w.router.history]).toEqual([false, ['/here']]);
+  });
+
+  it('nothing is sent again until the member presses, and then once, under the same key', async () => {
+    const w = await form('card', 'CONSENT_REQUIRED');
+    await w.model.confirm();
+    w.gate.set({ pending: false });
+    const reopened = setup({ pending: w.pending, partyId: () => SELF, refusals: w.refusals });
+    await reopened.model.load();
+    expect([reopened.loads, w.loads.length]).toEqual([[], 1]);
+    await w.model.confirm();
+    expect(w.loads.map((l) => l.key)).toEqual(['key-1', 'key-1']);
+    expect(w.model.store.get().receipt).toMatchObject({ state: 'settled' });
+  });
+
+  it('a quote that ran out meanwhile is asked for again, and nothing is sent with the old one', async () => {
+    let now = NOW;
+    const w = await form('card', 'CONSENT_REQUIRED', { now: () => now });
+    await w.model.setPurse('ILS');
+    await w.model.confirm();
+    now = new Date(NOW.getTime() + 31_000);
+    await w.model.confirm();
+    expect([w.loads.length, w.quotes.length]).toEqual([1, 2]);
+    expect(w.model.store.get().notice).toEqual({ key: 'fund.quote.expired' });
+  });
+
+  it.each([
+    ['CONSENT_REQUIRED', undefined, [consentAt(BACK)]],
+    ['RECOVERY_HOLD', { key: 'common.recoveryHold', vars: { until } }, ['/here']],
+  ] as const)('the check of an unfinished payment answered %s keeps the payment', async (code, error, history) => {
+    const h = helper();
+    const pending = createPendingLoadStore();
+    pending.write(SELF, { partyId: SELF, key: 'earlier-key', body: { memberPartyId: SELF, amount: { minor: '10000', currency: 'USD' }, method: 'card', purseCurrency: 'USD' } });
+    const s = setup({ refusals: h.refusals, pending, partyId: () => SELF, loads: [gatedBy(code)] });
+    await s.model.load();
+    expect(s.loads.map((l) => l.key)).toEqual(['earlier-key']);
+    expect(s.model.store.get()).toMatchObject({ busy: false, held: { amount: { minor: 10000n, currency: 'USD' } } });
+    expect([s.model.store.get().error, pending.read(SELF)?.key, h.router.history]).toEqual([error, 'earlier-key', history]);
+  });
+
+  it.each([
+    ['CONSENT_REQUIRED', undefined, [consentAt(BACK)]],
+    ['RECOVERY_HOLD', { key: 'common.recoveryHold', vars: { until } }, ['/here']],
+  ] as const)('%s that arrives past the time bound has the same next step', async (code, error, history) => {
+    vi.useFakeTimers();
+    let answer!: () => void;
+    const wait = new Promise<void>((r) => (answer = r));
+    const w = await form('card', code, { onPost: () => wait });
+    const sent = w.model.confirm();
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    await sent;
+    expect(w.router.history).toEqual(['/here']);
+    answer();
+    await vi.advanceTimersByTimeAsync(0);
+    expect([w.model.store.get().error, w.model.store.get().held, w.router.history]).toEqual([error, undefined, history]);
+  });
+
+  it('an answer that arrives after the screen closed moves nobody', async () => {
+    let leave = () => {};
+    const w = await form('card', 'CONSENT_REQUIRED', { onPost: () => leave() });
+    leave = w.model.watch();
+    await w.model.confirm();
+    expect([w.gate.get(), w.router.history]).toEqual([{ pending: false }, ['/here']]);
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('without the helper %s is answered in the screen\'s own words', async (code) => {
+    const s = setup({ loads: [gatedBy(code)] });
+    await s.model.load();
+    s.model.setAmount('100');
+    await s.model.confirm();
+    expect(s.model.store.get()).toMatchObject({ busy: false, error: { key: 'common.error.generic' } });
   });
 });

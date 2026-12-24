@@ -99,7 +99,7 @@ describe('NoticeGate.send (REQ-NOT-001)', () => {
     expect(await gate.send(he, n, 'k-he', DAY)).toEqual({ action: 'sent' });
     expect(port.sent).toEqual([
       { channel: 'sms', to: await phoneOf(en), template: 'money.p2p_received', locale: 'en', data: { ...n.data, amount: '$1,234.50' }, category: 'money', key: 'k-en' },
-      { channel: 'sms', to: await phoneOf(he), template: 'money.p2p_received', locale: 'he', data: { ...n.data, amount: '\u20671,234.50 $\u2069' }, category: 'money', key: 'k-he' },
+      { channel: 'sms', to: await phoneOf(he), template: 'money.p2p_received', locale: 'he', data: { ...n.data, amount: '\u20671,234.50\u00a0$\u2069' }, category: 'money', key: 'k-he' },
     ]);
   });
 
@@ -359,7 +359,7 @@ describe('NoticeGate.release (REQ-NOT-001)', () => {
     await queue(p);
     await prefs.set(p, { language: 'he' }, THREE);
     await outcomes(MORNING);
-    expect(port.sent).toMatchObject([{ locale: 'he', data: { amount: '\u20671,234.50 $\u2069' } }]);
+    expect(port.sent).toMatchObject([{ locale: 'he', data: { amount: '\u20671,234.50\u00a0$\u2069' } }]);
   });
 
   it('a notice that falls in new quiet hours is moved to their end, and the move is not a try', async () => {

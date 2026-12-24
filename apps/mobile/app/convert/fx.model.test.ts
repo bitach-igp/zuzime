@@ -2,10 +2,13 @@
 // counts down from 30 s; confirming an expired quote answers QUOTE_EXPIRED and the screen fetches a
 // fresh one; a step-up keeps the quote's key; a fresh quote is a fresh key.
 import { beforeEach, describe, expect, it } from 'vitest';
-import { money, format } from '@zuz/domain';
-import { ApiError, createClient } from '@zuz/sdk';
+import { ERROR_CODES, money, format } from '@zuz/domain';
+import { ApiError, createClient, type ApiProblem } from '@zuz/sdk';
 import type { Account, ClosedFxKey, FxApi, FxCloseApi, FxConversion, FxListApi, FxListItem, FxQuote } from '../../src/api.ts';
 import { intlLocale } from '../../src/i18n.ts';
+import { createConsentGate } from '../../src/consent.ts';
+import { createRefusals, type Refusals } from '../../src/refusals.ts';
+import { memoryRouter } from '../../src/navigation.ts';
 import { createUnansweredAsks, READ_MS, unansweredAsks } from '../../src/unanswered-asks.ts';
 import { createFxModel, markupPercent, other, parseAmount, problemFor } from './fx.model.ts';
 
@@ -1176,5 +1179,94 @@ describe('M11 dead ends: fx.enabled off and on (T-1279)', () => {
     down = false;
     await t.m.getQuote();
     expect(t.m.store.get().quote).toBeDefined();
+  });
+});
+
+describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const gatedBy = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  function helper() {
+    const gate = createConsentGate();
+    const router = memoryRouter('/here');
+    return { gate, router, refusals: createRefusals({ gate, router, locale: 'en' }) };
+  }
+
+  /** A quote for $100 on the screen; the first convert is refused with `code`. */
+  async function quoted(code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD', refusals: Refusals | undefined, onConvert: () => void = () => {}) {
+    const f = fakeFx();
+    const sent: string[] = [];
+    let k = 0;
+    const api = {
+      ...f.api,
+      convert: async (quoteId: string, key: string) => {
+        sent.push(key);
+        onConvert();
+        if (sent.length === 1) throw gatedBy(code);
+        return f.api.convert(quoteId, key);
+      },
+    };
+    const m = createFxModel({ fx: api, accounts: f.accounts, asks: createUnansweredAsks(), newKey: () => `key-000000${++k}`, now: f.nowRef, ...(refusals ? { refusals } : {}) });
+    await m.load();
+    m.setAmount('100');
+    await m.getQuote();
+    const kept = () => {
+      const x = m.store.get();
+      return [x.from, x.amountText, x.quote, x.convertKey, x.busy, x.converting ?? false, x.needsStepUp, x.result, m.openLine()];
+    };
+    return { m, f, sent, kept };
+  }
+
+  it('a consent owed goes to the consent screen once and keeps the quote; pressed again after, it converts once', async () => {
+    const h = helper();
+    const w = await quoted('CONSENT_REQUIRED', h.refusals);
+    const before = w.kept();
+    await w.m.confirm();
+    expect(w.kept()).toEqual(before);
+    expect([w.m.store.get().error, w.m.store.get().notice, w.sent.length]).toEqual([undefined, undefined, 1]);
+    expect(h.gate.get()).toEqual({ pending: true, returnTo: '/convert' });
+    expect(h.router.history).toEqual([consentAt('/convert')]);
+    h.gate.set({ pending: false });
+    await w.m.confirm();
+    expect([w.sent.length, w.f.converts.length]).toEqual([2, 1]);
+  });
+
+  it('a recovery hold reads as the hold sentence with its end and keeps the quote', async () => {
+    const h = helper();
+    const w = await quoted('RECOVERY_HOLD', h.refusals);
+    const before = w.kept();
+    await w.m.confirm();
+    expect(w.kept()).toEqual(before);
+    expect(w.m.store.get().error).toEqual({ key: 'common.recoveryHold', vars: { until } });
+    expect([w.sent.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
+  });
+
+  it('a quote that ran out meanwhile is asked for again, and nothing is converted with the old one', async () => {
+    const h = helper();
+    const w = await quoted('CONSENT_REQUIRED', h.refusals);
+    await w.m.confirm();
+    w.f.setNow(new Date(T0.getTime() + 31_000));
+    await w.m.confirm();
+    expect([w.sent.length, w.f.quotes.length]).toEqual([1, 2]);
+    expect(w.m.store.get().notice).toEqual({ key: 'fx.expired' });
+  });
+
+  it('an answer that arrives after the screen was left moves nobody', async () => {
+    const h = helper();
+    let leave = () => {};
+    const w = await quoted('CONSENT_REQUIRED', h.refusals, () => leave());
+    leave = w.m.attach();
+    await w.m.confirm();
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
+  });
+
+  it.each([
+    ['CONSENT_REQUIRED', 'common.error.generic'],
+    ['RECOVERY_HOLD', 'fx.recoveryHold'],
+  ] as const)('without the helper %s is answered in the screen\'s own words', async (code, key) => {
+    const w = await quoted(code, undefined);
+    await w.m.confirm();
+    expect(w.m.store.get()).toMatchObject({ busy: false, error: { key } });
   });
 });

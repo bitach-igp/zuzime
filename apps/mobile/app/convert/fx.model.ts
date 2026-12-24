@@ -8,6 +8,7 @@ import { format, fromWire, money, parseMajor, toWire, type Currency, type Money 
 import { definiteRefusal, errorIs, isConversion, problemMoney, type Account, type FxApi, type FxCloseApi, type FxConversion, type FxListApi, type FxListItem } from '../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
+import type { Refusals } from '../../src/refusals.ts';
 import { createAskGate, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 import { hold, secondsLeft, type HeldQuote } from '../../src/quote-lock.ts';
 
@@ -50,6 +51,8 @@ export interface FxDeps {
   /** The signed-in party, whose keys these are. */
   member?: () => string;
   asks?: UnansweredAsks;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals | undefined;
 }
 
 /** Settles a conversion whatever other tries are out: its transfer failed, or the key was closed. */
@@ -347,6 +350,8 @@ export function createFxModel(deps: FxDeps): FxModel {
         void loadConversions();
         // A screen that was left asks for nothing more: the next one reads the key.
         if (!current()) return;
+        const next = deps.refusals?.handle(e, '/convert');
+        if (next !== undefined) return store.patch({ error: next === 'routed' ? undefined : next });
         const p = problemFor(e, locale);
         if (p === 'stepUp') return store.patch({ needsStepUp: true });
         if (errorIs(e, { code: 'FEATURE_OFF' })) return goOff();

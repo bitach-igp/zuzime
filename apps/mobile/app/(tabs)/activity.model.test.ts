@@ -99,8 +99,8 @@ describe('the amount', () => {
   it.each([
     ['en', 'in', 'USD', '25000', '+$250.00'],
     ['en', 'out', 'ILS', '1800', '−₪18.00'],
-    ['he', 'in', 'USD', '25000', '+250.00 $'],
-    ['he', 'out', 'ILS', '1800', '−18.00 ₪'],
+    ['he', 'in', 'USD', '25000', '+250.00\u00a0$'],
+    ['he', 'out', 'ILS', '1800', '−18.00\u00a0₪'],
   ] as const)('%s %s: the sign is part of the text, held in front by its isolate', (locale, direction, currency, minor, text) => {
     expect(amountText(tx({ direction, amount: { minor, currency } }), locale)).toBe(signed(text));
   });

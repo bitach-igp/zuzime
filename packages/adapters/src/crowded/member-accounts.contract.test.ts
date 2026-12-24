@@ -307,7 +307,8 @@ describe('CrowdedMemberAccounts over the fake (T-0699)', () => {
     expect(() => new CrowdedMemberAccounts({ client, chapterId: '', hmacKey: MAC_KEY })).toThrow();
     const stored = async (key: string) => {
       const entries: string[] = [];
-      const ledger: KeyLedger = { get: async () => undefined, put: async (k, e) => void entries.push(JSON.stringify([k, e])) };
+      const inner = new InMemoryKeyLedger();
+      const ledger: KeyLedger = { get: (k) => inner.get(k), put: async (k, e) => (entries.push(JSON.stringify([k, e])), inner.put(k, e)) };
       const f = new FakeCrowded({ token: TOKEN });
       const c = new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: f.fetch });
       await new CrowdedMemberAccounts({ client: c, chapterId: f.seedChapter(), hmacKey: key, ledger }).ensureAccount(SARAH, 'ensure-key-0001');
@@ -344,7 +345,8 @@ describe('ledger failures (T-0735, TST-INS-006)', () => {
   });
 
   it('a contact made before the ledger write failed is not made again on the replay', async () => {
-    const { ledger, state } = flaky('put');
+    // The first write is the mobile's claim, made before any request (T-2050); the one that fails is the party's.
+    const { ledger, state } = flaky('put', 1);
     const h = harness({ ledger });
     state.armed = true;
     await expect(h.adapter.ensureAccount(SARAH, 'key-ledger-0002')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });

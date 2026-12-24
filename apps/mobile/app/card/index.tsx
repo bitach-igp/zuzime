@@ -1,15 +1,16 @@
 // M20 card home: status, last four digits, wallets, freeze or unfreeze, lost or stolen, controls
 // and physical ordering or activation. Nothing on this screen is card data.
-import { useEffect, useMemo } from 'react';
+import { useContext, useEffect, useMemo } from 'react';
 import { Platform, StyleSheet, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
 import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
-import { CONSENT_HREF } from '../../src/consent.ts';
+import { CONSENT_HREF, ConsentGateContext } from '../../src/consent.ts';
 import { useDevice } from '../../src/device.ts';
 import { isRtl, t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { href, useRouter } from '../../src/navigation.ts';
+import { createRefusals } from '../../src/refusals.ts';
 import { useSession } from '../../src/session.ts';
 import { useTheme, useThemeMode } from '../../src/theme.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
@@ -20,7 +21,9 @@ export function useCardModel(): CardModel {
   const router = useRouter();
   const device = useDevice();
   const session = useSession();
-  return useMemo(() => createCardModel({ cards: api.cards, me: partyIdOf(session.accessToken()) ?? '', capabilities: () => api.club.getCapabilities(), router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}`, platform: device.info.platform }), [api, router, device, session]);
+  const gate = useContext(ConsentGateContext);
+  const locale = useLocale();
+  return useMemo(() => createCardModel({ refusals: createRefusals({ gate, router, locale }), cards: api.cards, me: partyIdOf(session.accessToken()) ?? '', capabilities: () => api.club.getCapabilities(), router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}`, platform: device.info.platform }), [api, router, device, session, gate, locale]);
 }
 
 /** Selects the card named by the `card` route param once the cards have loaded; any other value leaves the default. */
@@ -80,7 +83,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
   const said = (
     <>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="card-stepup" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
       {landed && !s.notice && s.cards.some((c) => c.type === 'virtual' && c.status !== 'closed') ? <Banner tone="success" body={t('card.new.done', locale)} testID="card-new-landed" /> : null}
       {lateBanner}

@@ -547,7 +547,7 @@ describe('T-1845: a load notice is in the language of the person it goes to (REQ
 describe('T-1848: a load notice carries the amount as text (REQ-NOT-001)', () => {
   const texts = {
     en: { released: '\u20aa4,533.39', returned: '$1,234.50', failed: '$0.07' },
-    he: { released: '\u20674,533.39 \u20aa\u2069', returned: '\u20671,234.50 $\u2069', failed: '\u20670.07 $\u2069' },
+    he: { released: '\u20674,533.39\u00a0\u20aa\u2069', returned: '\u20671,234.50\u00a0$\u2069', failed: '\u20670.07\u00a0$\u2069' },
   } as const;
 
   it.each(['en', 'he'] as const)('the text carries the formatted amount and no minor units; a converted load that is released shows what reached the purse (%s)', async (language) => {
