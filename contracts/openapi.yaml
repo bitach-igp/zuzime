@@ -3811,10 +3811,12 @@ paths:
       description: |
         REQ-INS-023 (T-0652). Finance staff and admins of the institution; the US account must be approved and open in KYB. Each listed fee item
         of the batch gets a payment page for its funder; the money lands in the institution's own US account and nothing posts to Zuz's ledger.
-        Safe to repeat with the same contacts: the provider's keys are the item and the batch. The funder's contact is sent to the provider and
-        not stored. An item is marked paid only when the provider says so (never from a webhook body). A 409 IDEMPOTENCY_CONFLICT about one fee
-        names it in `feeItemId`: with `reason: other_contact` a page was already made for it with another contact, without a `reason` it is no
-        longer due.
+        Each fee item has a provider collection of its own, so two fees of one payer get two pages. Safe to repeat with the same contacts: the
+        provider's key is the fee item. The funder's contact is sent to the provider and not stored. An item is marked paid only when the
+        provider says so (never from a webhook body). A 409 IDEMPOTENCY_CONFLICT about one fee names it in `feeItemId`: with
+        `reason: other_contact` a page was already made for it with another contact, without a `reason` it is no longer due. A long request
+        stops between two fees and answers 503 PROVIDER_UNAVAILABLE with the first fee without a page in `feeItemId` and the number of fees
+        it answered a page for in `linked`; a repeat goes on with the rest.
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { name: batchId, in: path, required: true, schema: { type: string, format: uuid } }
