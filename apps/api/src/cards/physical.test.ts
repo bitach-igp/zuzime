@@ -214,6 +214,146 @@ describe('an activation answered late (TST-CRD-009)', () => {
   });
 });
 
+describe('a change the issuer already holds (TST-CRD-009)', () => {
+  let cards = 0;
+  const sim = () => host.simulators['card-issuing'];
+  const asMember = (url: string, body: unknown, key: string) => call('POST', url, body, { 'idempotency-key': key, 'x-step-up': stepUpToken });
+  const activate = (c: CardBody, key: string, last4 = c.last4) => asMember(`/v1/cards/${c.id}/activate`, { last4 }, key);
+  const status = (id: string, body: unknown, key: string) => asMember(`/v1/cards/${id}/status`, body, key);
+  const close = (id: string, key: string) => status(id, { status: 'closed', reason: 'lost' }, key);
+  const other = (last4: string) => (last4 === '0001' ? '0002' : '0001');
+  const outage = () => new CardIssuingError('PROVIDER_UNAVAILABLE', 'answer lost');
+  const stored = async (id: string) => (await db.query<{ status: string; updated_at: Date }>(`select status, updated_at from cards.card where id = $1`, [id])).rows[0]!;
+  const tokens = async (id: string) => (await db.query<{ status: string; last_event_id: string | null }>(`select status, last_event_id from cards.card_token where card_id = $1`, [id])).rows;
+  const addToken = (id: string) => db.query(`insert into cards.card_token (token_id, card_id, wallet, device_id, status) values ($1, $2, 'apple', 'iphone-1', 'active')`, [`held:${id}`, id]);
+
+  /** A new physical card on its way, the only open one. */
+  const onItsWay = async (): Promise<CardBody> => {
+    const n = ++cards;
+    await db.query(`update cards.card set status = 'closed' where party_id = $1 and type = 'physical'`, [member]);
+    const ordered = await order(IL, `held-order-${n}`);
+    expect(ordered).toMatchObject({ status: 201, body: { status: 'inactive' } });
+    return ordered.body as CardBody;
+  };
+
+  /** The issuer makes the next change of this kind, and its answer is lost. */
+  const losingAnswer = (method: 'setStatus' | 'activate') => {
+    const s = sim();
+    const real = (s[method] as (...a: unknown[]) => Promise<Card>).bind(s);
+    vi.spyOn(s, method).mockImplementationOnce((async (...args: unknown[]) => {
+      await real(...args);
+      throw outage();
+    }) as never);
+  };
+
+  /** Runs `meanwhile` inside the issuer's answer to the next read of a card. */
+  const inTheRead = (meanwhile: () => Promise<void>) => {
+    const s = sim();
+    const real = s.getCard.bind(s);
+    vi.spyOn(s, 'getCard').mockImplementationOnce(async (id) => {
+      const answer = await real(id);
+      await meanwhile();
+      return answer;
+    });
+  };
+  afterEach(() => void vi.restoreAllMocks());
+
+  it('a close whose answer was lost is finished under a new key: closed here, tokens deleted, a replacement can be ordered', async () => {
+    const card = await onItsWay();
+    await addToken(card.id);
+    losingAnswer('setStatus');
+    expect(await close(card.id, 'held-close-1a')).toMatchObject({ status: 503, body: { code: 'PROVIDER_UNAVAILABLE' } });
+    expect((await stored(card.id)).status).toBe('inactive');
+    expect(await tokens(card.id)).toEqual([{ status: 'active', last_event_id: null }]);
+    expect(await close(card.id, 'held-close-1b')).toMatchObject({ status: 200, body: { id: card.id, status: 'closed', tokens: [{ status: 'deleted' }] } });
+    expect((await stored(card.id)).status).toBe('closed');
+    expect(await tokens(card.id)).toEqual([{ status: 'deleted', last_event_id: 'card.closed:lost' }]);
+    expect((await order(IL, 'held-replacement-1')).status).toBe(201);
+  });
+
+  it('an activation whose answer was lost is finished under a new key: active here, the PIN recorded as set', async () => {
+    const card = await onItsWay();
+    losingAnswer('activate');
+    expect((await activate(card, 'held-activate-2a')).status).toBe(503);
+    expect((await stored(card.id)).status).toBe('inactive');
+    expect(await activate(card, 'held-activate-2b')).toMatchObject({ status: 200, body: { status: 'active', shipping: { pinSet: true, activatedAt: NOW.toISOString() } } });
+    expect((await stored(card.id)).status).toBe('active');
+  });
+
+  it('other last four digits than those of the card are refused and change nothing', async () => {
+    const card = await onItsWay();
+    losingAnswer('activate');
+    expect((await activate(card, 'held-activate-3a')).status).toBe(503);
+    const before = await stored(card.id);
+    expect(await activate(card, 'held-activate-3b', other(card.last4))).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(await stored(card.id)).toEqual(before);
+    expect((await activate(card, 'held-activate-3c')).body).toMatchObject({ status: 'active' });
+  });
+
+  it('a card closed here meanwhile stays closed', async () => {
+    const card = await onItsWay();
+    losingAnswer('activate');
+    expect((await activate(card, 'held-activate-4a')).status).toBe(503);
+    inTheRead(async () => expect((await close(card.id, 'held-close-4')).status).toBe(200));
+    expect(await activate(card, 'held-activate-4b')).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', detail: 'Card is closed' } });
+    expect((await stored(card.id)).status).toBe('closed');
+  });
+
+  it('a card frozen here meanwhile stays frozen', async () => {
+    const card = await onItsWay();
+    losingAnswer('activate');
+    expect((await activate(card, 'held-activate-5a')).status).toBe(503);
+    inTheRead(async () => {
+      expect((await activate(card, 'held-activate-5b')).body).toMatchObject({ status: 'active' });
+      expect((await status(card.id, { status: 'frozen' }, 'held-freeze-5')).status).toBe(200);
+    });
+    expect(await activate(card, 'held-activate-5c')).toMatchObject({ status: 200, body: { status: 'frozen' } });
+    expect((await stored(card.id)).status).toBe('frozen');
+  });
+
+  it.each(['close', 'activation'])('a refused %s of a card that reads otherwise, or cannot be read, changes nothing', async (which) => {
+    const card = await onItsWay();
+    await addToken(card.id);
+    const method = which === 'close' ? 'setStatus' : 'activate';
+    const change = (key: string) => (which === 'close' ? close(card.id, key) : activate(card, key));
+    const refuse = () => vi.spyOn(sim(), method).mockRejectedValueOnce(new CardIssuingError('INVALID_STATE', 'refused'));
+    const unchanged = { card: await stored(card.id), tokens: await tokens(card.id) };
+    const now = async () => ({ card: await stored(card.id), tokens: await tokens(card.id) });
+
+    refuse();
+    expect(await change(`held-${which}-open`)).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', detail: 'The card processor refused this request' } });
+    expect(await now()).toEqual(unchanged);
+
+    refuse();
+    vi.spyOn(sim(), 'getCard').mockRejectedValueOnce(outage());
+    expect(await change(`held-${which}-unread`)).toMatchObject({ status: 503, body: { code: 'PROVIDER_UNAVAILABLE' } });
+    expect(await now()).toEqual(unchanged);
+
+    refuse();
+    vi.spyOn(sim(), 'getCard').mockRejectedValueOnce(new CardIssuingError('UNKNOWN_CARD', 'no such card'));
+    expect(await change(`held-${which}-unfound`)).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(await now()).toEqual(unchanged);
+  });
+
+  it('an activation of a card the issuer reads as closed is refused and changes nothing here', async () => {
+    const card = await onItsWay();
+    losingAnswer('setStatus');
+    expect((await close(card.id, 'held-close-6')).status).toBe(503);
+    const before = await stored(card.id);
+    expect(await activate(card, 'held-activate-6')).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED' } });
+    expect(await stored(card.id)).toEqual(before);
+  });
+
+  it('a close repeated for a card closed here deletes the tokens not deleted yet and calls no issuer', async () => {
+    await db.query(`update cards.card set status = 'closed' where id = $1`, [virtualCardId]);
+    await addToken(virtualCardId);
+    const calls = [vi.spyOn(sim(), 'setStatus'), vi.spyOn(sim(), 'getCard')];
+    expect(await close(virtualCardId, 'held-close-7')).toMatchObject({ status: 200, body: { status: 'closed', tokens: [{ status: 'deleted' }] } });
+    expect(await tokens(virtualCardId)).toEqual([{ status: 'deleted', last_event_id: 'card.closed:lost' }]);
+    for (const c of calls) expect(c).not.toHaveBeenCalled();
+  });
+});
+
 describe('ship-to countries come from the issuer (TST-CRD-010, REQ-CRD-010)', () => {
   // Its own database, host, app and member, so nothing here depends on the other describes' cards.
   let db2: TestDatabase;

@@ -2,7 +2,8 @@
 // verification is unfinished, the frozen-card banner, and recent activity. Merchant text is data.
 // T-0911: the incident banner while a money capability is degraded (text only) and the quick actions
 // for capabilities that are ok. T-1946: the greeting is the title, the member's initial beside it opens Settings, and
-// Add, Send, Request and Convert stand in one row under the balance.
+// Add, Send, Request and Convert stand in one row under the balance. T-2056: Pay out and the family and membership rows are
+// on Settings only.
 import { useEffect, useMemo, useState } from 'react';
 import { useApi } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
@@ -18,7 +19,7 @@ import { createIntentGate, createProfileGate } from '../intent.model.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { activityRow, recentRows, whenText } from './activity.model.ts';
-import { createHomeModel, fmt, frozenCard, greeting, heroActions, heroOf, incidentBanner, kycCard, listActions, moneyOn, purseRows, showBalanceHero, showRecentActivity, walletOn, type HomeModel, type QuickAction } from './home.model.ts';
+import { createHomeModel, fmt, frozenCard, greeting, heroActions, heroOf, incidentBanner, kycCard, moneyOn, purseRows, showBalanceHero, showRecentActivity, walletOn, type HomeModel, type QuickAction } from './home.model.ts';
 
 /** The short word and the icon of each action in the row; its spoken name is the long one. */
 const FACE: Partial<Record<QuickAction, { word: CopyKey; icon: IconName }>> = {
@@ -39,7 +40,7 @@ export function useHomeModel(): HomeModel {
   // Asked when a read answers, not on a render: a signed-out member's model is not made again (T-1954).
   const signedIn = session.accessToken() !== undefined;
   const current = () => (session.accessToken() !== undefined) === signedIn && partyIdOf(session.accessToken()) === account;
-  return useMemo(() => createHomeModel({ current, wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, perDiem: api.perDiem, capabilities: () => api.club.getCapabilities(), intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, session, account, signedIn, seen]);
+  return useMemo(() => createHomeModel({ current, wallet: api.wallet, kyc: api.kyc, cards: api.cards, status: api.status, proposals: api.proposals, displayName: api.displayName, recipientProfile: api.recipientProfile, qualification: api.qualification, perDiem: api.perDiem, intent: createIntentGate({ store: seen, accountId: account }), profilePrompt: createProfileGate({ store: seen, accountId: account }), router, now, locale }), [api, router, now, locale, session, account, signedIn, seen]);
 }
 
 export default function HomeScreen() {
@@ -83,14 +84,13 @@ export function HomeView({ model }: { model: HomeModel }) {
   const recent = recentRows(s.accounts, s.transactions, 5);
   const firstPurse = purseRows(s.accounts)[0]?.accountId;
   const incident = incidentBanner(s.service);
-  const actions = listActions(s.service);
   const row = heroActions(s.service);
   const hero = heroOf(s.accounts);
   const purses = purseRows(s.accounts);
   const balance = showBalanceHero(s.service, s.accounts);
   const activity = showRecentActivity(s.service, recent.length);
   // Every money service off and nothing to show: the two rows about the member keep the page from being a title alone.
-  const bare = !balance && !row.length && !actions.length && !activity && !s.perDiems.length && !s.fundedPerDiems.length && !s.funderAvailable;
+  const bare = !balance && !row.length && !activity && !s.perDiems.length && !s.fundedPerDiems.length;
   return (
     <Screen {...header} testID="screen-home">
       {/* Staff-written incident copy, shown as text: no action, no link. */}
@@ -152,21 +152,6 @@ export function HomeView({ model }: { model: HomeModel }) {
         <Card testID="home-about">
           {s.profileAvailable ? <ListRow title={t('profile.entry', locale)} subtitle={t('profile.entry.hint', locale)} onPress={model.goProfile} testID="home-profile" /> : null}
           {s.qualificationAvailable ? <ListRow title={t('qualification.entry', locale)} subtitle={t('qualification.entry.hint', locale)} onPress={model.goQualification} testID="home-qualification" /> : null}
-        </Card>
-      ) : null}
-      {/* Funder mode (decision 1): any signed-in adult may pay for someone's membership (T-0308). */}
-      {s.funderAvailable ? (
-        <Card testID="home-funder">
-          <ListRow title={t('family.entry', locale)} onPress={() => router.push('/funder/family')} testID="home-family" />
-          <ListRow title={t('funder.entry', locale)} onPress={() => router.push('/funder/plans')} last testID="home-funder-entry" />
-        </Card>
-      ) : null}
-      {actions.length ? (
-        <Card testID="home-quick">
-          <Txt variant="headline">{t('home.quick.title', locale)}</Txt>
-          {actions.map((q, i) => (
-            <ListRow key={q.action} title={t(q.label, locale)} onPress={() => router.push(q.href)} last={i === actions.length - 1} testID={`home-quick-${q.action}`} />
-          ))}
         </Card>
       ) : null}
       {activity ? (

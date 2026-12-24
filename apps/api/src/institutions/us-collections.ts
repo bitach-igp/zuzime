@@ -22,7 +22,8 @@
 //
 // Paid comes from the provider, never from an event body: the T-0649 `collected` hint (and the nightly sweep, T-0654) re-read the entity's
 // payments through the port, and `reconcileEntity` records each one. `org.fee_external_payment` is insert-only and unique on the provider's
-// payment ref per kind, so a payment marks its item paid exactly once however often it is told. A payment of another amount, one for an item
+// payment ref per kind, so a payment marks its item paid exactly once however often it is told. A payment reference counts for one fee (T-2114): named
+// for a fee while it is recorded for another, it marks and writes nothing and opens a case naming both. A payment of another amount, one for an item
 // Zuz's purse already paid, a further payment of a paid item (T-2015; its row is written) and a refund are not marked: each opens a case for a person. A recorded payment
 // that the provider answers `declined` for was returned (T-2018): a `refund` row and a case, and the next payment counts. The provider's ids live in ops.external_ref.
 import { DomainError, isUuidShape, money, toWire, uuidv7, type Money } from '@zuz/domain';
@@ -340,6 +341,10 @@ export class UsCollections {
       const item = (await tx.query<ItemRow>('select id, institution_id, batch_id, amount_minor::text, currency, status from org.fee_item where id = $1 for update', [ref.entity_id])).rows[0];
       if (!item) return { marked: 0, cases: 0 };
       if (p.status === 'declined') return { marked: 0, cases: await this.returned(tx, item, p.paymentRef, now) };
+      // The reference's lock, after the fee's row: two fees named for one reference are read one after the other, so its rows are all of one fee (T-2114).
+      await tx.query(`select pg_advisory_xact_lock(hashtextextended('us-fee-payment:' || $1::text, 0))`, [p.paymentRef]);
+      const other = (await tx.query<{ fee_item_id: string }>('select fee_item_id from org.fee_external_payment where provider_payment_ref = $1 and fee_item_id <> $2 limit 1', [p.paymentRef, item.id])).rows[0];
+      if (other) return { marked: 0, cases: await this.openCaseIn(tx, item, p.paymentRef, 'recorded_for_another_fee', { otherFeeItemId: other.fee_item_id }, now) };
       const matches = p.amount.currency === 'USD' && item.currency === 'USD' && p.amount.minor === BigInt(item.amount_minor);
       if (!matches) return { marked: 0, cases: await this.openCaseIn(tx, item, p.paymentRef, 'amount_mismatch', { paid: toWire(p.amount), owed: { minor: item.amount_minor, currency: item.currency } }, now) };
       // The purse already paid this fee: the funder paid twice, which a person must settle.
@@ -385,7 +390,7 @@ export class UsCollections {
   }
 
   private async openCaseIn(db: Pick<Database, 'query'>, item: ItemRow, paymentRef: string, reason: string, extra: Record<string, unknown>, now: Date): Promise<number> {
-    const inserted = await openCase(db, { kind: US_FEE_CASE, dedupeKey: `us-fee-case:${paymentRef}:${reason}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, paymentRef, reason, ...extra }, now });
+    const inserted = await openCase(db, { kind: US_FEE_CASE, dedupeKey: `us-fee-case:${paymentRef}:${reason}${reason === 'recorded_for_another_fee' ? `:${item.id}` : ''}`, severity: 'medium', payload: { feeItemId: item.id, institutionId: item.institution_id, paymentRef, reason, ...extra }, now });
     return inserted ? 1 : 0;
   }
 }
