@@ -25,7 +25,7 @@ export interface CustomerRecord extends CustomerSummary {
   cards: { id: string; last4: string; type: 'virtual' | 'physical'; status: 'inactive' | 'active' | 'frozen' | 'closed'; tokens: number }[];
   cases: { id: string; kind: string; severity: 'low' | 'medium' | 'high' | 'critical'; status: 'open' | 'investigating' | 'resolved' | 'dismissed'; openedAt: string }[];
   consents: { document: string; version: string; acceptedAt: string }[];
-  grants: { id: string; clientName: string; scopes: string[]; lastUsedAt?: string | undefined; revokedAt?: string | undefined }[];
+  grants: { id: string; clientName: string; scopes: string[]; createdAt: string; lastUsedAt?: string | undefined; revokedAt?: string | undefined }[];
   /** Fee authorizations and their revocations, newest first (T-1529). The IP and device are never carried to the console. */
   feeAuthorizations: {
     id: string;
@@ -478,6 +478,11 @@ export interface AdminData {
 
   searchCustomers(query: string): Promise<CustomerSummary[]>;
   getCustomer(partyId: string): Promise<CustomerRecord | undefined>;
+  /**
+   * Compliance or admin ends one assistant grant of one customer, with a reason (T-1876, REQ-AGT-008). A grant already revoked
+   * answers its first `revokedAt`; one that is not that customer's is NOT_FOUND; no clear answer is AgentGrantOutcomeUnknownError.
+   */
+  revokeCustomerGrant(partyId: string, grantId: string, reason: string, key: string, by: AdminActor, now: Date): Promise<{ id: string; revokedAt: string }>;
 
   listReferrals(cursor?: string): Promise<{ items: ReferralRow[]; nextCursor?: string | undefined }>;
 
@@ -1010,6 +1015,12 @@ export interface AssistantClientDecision {
 }
 /** A block or an unblock the API gave no clear answer to: it may or may not have been made. */
 export class AssistantClientOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/** A grant revoke with no clear answer (T-1876): the grant may or may not have ended. */
+export class AgentGrantOutcomeUnknownError extends AdminDataError {
   constructor(message: string) {
     super('UNAVAILABLE', message);
   }

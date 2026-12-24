@@ -3,6 +3,7 @@
 // (REQ-AUTH-006). Not consent-gated: freezing and unfreezing move no money. The flag is checked first on every route, so FEATURE_OFF answers
 // before a missing step-up. Answers carry no vendor id, no card ref and no balance.
 // T-1960: the refusal of the list says whether the member sent from a per-diem lately, so that switching per-diem off makes no repeat silent.
+// T-2048: the list names the other enrolments the member sent from lately, so that the sends of one that has ended are still read.
 import { DomainError } from '@zuz/domain';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -36,6 +37,19 @@ export function perDiemCardHandlers(d: PerDiemCardHandlerDeps): Record<string, H
       .then((r) => r.rows.length > 0, () => undefined);
     return new DomainError('FEATURE_OFF', detail, recent === undefined ? {} : { recentPerDiemSends: recent });
   };
+  /** T-2048: the caller's enrolments left out of `items`, one that has ended included, that recorded a send of theirs lately. */
+  const sentFromElsewhere = async (partyId: string, now: Date, listed: ReadonlySet<string>) =>
+    (
+      await d.db.query<{ id: string; name: string }>(
+        `select m.id, i.name from org.member m join org.institution i on i.id = m.institution_id
+          where m.member_party_id = $1
+            and exists (select 1 from ops.per_diem_send s where s.from_party_id = $1 and s.sender_enrolment_id = m.id and s.created_at >= $2)
+          order by i.name, m.id`,
+        [partyId, new Date(now.getTime() - RECENT_SEND_MS)],
+      )
+    ).rows
+      .filter((r) => !listed.has(r.id))
+      .map((r) => ({ enrolmentId: r.id, institutionName: r.name }));
   return {
     listMyPerDiems: route(async (req) => {
       const p = requirePrincipal(req);
@@ -53,7 +67,7 @@ export function perDiemCardHandlers(d: PerDiemCardHandlerDeps): Record<string, H
         if (!(await perDiemAccountOf(d.db, r.id, d.accountProvider))) continue;
         items.push({ enrolmentId: r.id, institutionId: r.institution_id, institutionName: r.name, hasCard: (await d.cardOf(r.id)) !== undefined });
       }
-      return ok({ items });
+      return ok({ items, alsoSentFrom: await sentFromElsewhere(p.partyId, req.now, new Set(items.map((i) => i.enrolmentId))) });
     }),
     getPerDiemCard: route(async (req) => {
       const p = requirePrincipal(req);
