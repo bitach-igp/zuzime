@@ -6,7 +6,8 @@
 //   hash, plus the state and the issuer (RFC 9207).
 // - deny, which answers the redirect URI with access_denied.
 // The first member to open a request claims it, so a forwarded link is not someone else's to approve. A request
-// is decided once: a second tap finds it decided.
+// is decided once: a second tap finds it decided. While staff block a client (T-1873) its requests are neither shown nor
+// approved; they can still be denied.
 import { randomBytes } from 'node:crypto';
 import { sha256Buf } from '../crypto/hash.ts';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
@@ -44,7 +45,10 @@ interface RequestRow {
   status: string;
   party_id: string | null;
   expires_at: string | Date;
+  client_status: string;
 }
+
+const clientBlocked = () => new DomainError('AGENT_NOT_ALLOWED', 'This assistant is blocked, so it cannot be connected');
 
 /** T-1971: a request stored before the bounds on an assistant's name and address is not shown or approved outside them; it can be denied. */
 function mustBeShowable(r: RequestRow): void {
@@ -66,6 +70,7 @@ export class ConsentService {
 
   async view(id: string, partyId: string, now: Date): Promise<ConsentView> {
     const r = await this.open(id, partyId, now);
+    if (r.client_status !== 'active') throw clientBlocked();
     mustBeShowable(r);
     return { id: r.id, client: { id: r.client_id, name: r.client_name, ...(r.client_uri ? { uri: r.client_uri } : {}), host: new URL(r.client_id).host }, scopes: r.scopes.map((scope) => ({ scope, tier: SCOPES[scope]! })), expiresAt: new Date(r.expires_at).toISOString() };
   }
@@ -78,6 +83,10 @@ export class ConsentService {
     if (!scopes.length || !scopes.every((s) => r.scopes.includes(s))) throw new DomainError('VALIDATION_FAILED', 'Keep one or more of the scopes the assistant asked for', { asked: r.scopes });
     const code = randomBytes(32).toString('base64url');
     const write = async (tx: SqlClient): Promise<string> => {
+      // The client row first, shared until the commit (T-1873): a block commits either before this read, which then refuses, or
+      // after the grant, which it then ends.
+      const client = await tx.query<{ status: string }>('select status from agent.client where client_id = $1 for share', [r.client_id]);
+      if (client.rows[0]?.status !== 'active') throw clientBlocked();
       const existing = await tx.query<{ id: string }>(`select id from agent.grant where party_id = $1 and client_id = $2 and status = 'active' order by created_at desc limit 1 for update`, [partyId, r.client_id]);
       const gid = existing.rows[0]?.id ?? uuidv7(now);
       if (existing.rows[0]) await tx.query('update agent.grant set scopes = $2 where id = $1', [gid, scopes]);
@@ -119,7 +128,7 @@ export class ConsentService {
     await this.db.query(`update agent.authorization_request set party_id = $2 where id = $1 and party_id is null and status = 'pending'`, [id, partyId]);
     const r = (
       await this.db.query<RequestRow>(
-        `select r.id, r.client_id, c.name as client_name, c.metadata->>'client_uri' as client_uri, r.redirect_uri, r.scopes, r.state, r.status, r.party_id, r.expires_at
+        `select r.id, r.client_id, c.name as client_name, c.metadata->>'client_uri' as client_uri, r.redirect_uri, r.scopes, r.state, r.status, r.party_id, r.expires_at, c.status as client_status
            from agent.authorization_request r join agent.client c on c.client_id = r.client_id where r.id = $1`,
         [id],
       )

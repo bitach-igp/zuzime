@@ -71,6 +71,7 @@ import { KycService, kycAvailable } from './kyc/service.ts';
 import { CustomerReadModel } from './admin/customers.ts';
 import { ComplaintService } from './admin/complaints.ts';
 import { AlertService } from './admin/alerts.ts';
+import { AssistantClientAdmin, assistantClientHandlers } from './admin/assistants.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
@@ -731,6 +732,7 @@ export function createApp(o: AppOptions): App {
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffPasskeyHandlers(s.staffAuthServices.passkeys) : {}),
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
     ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
+    ...assistantClientHandlers(new AssistantClientAdmin(o.db, s.cimd, s.audit)),
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
   withConsentGate(handlers, CONSENT_GATED_OPERATIONS, { flags: s.flags, pending: (partyId, at) => legalService.pending(partyId, at) });

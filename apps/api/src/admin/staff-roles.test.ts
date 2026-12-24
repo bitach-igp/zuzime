@@ -1,7 +1,8 @@
 // The complaint, alert, customer and audit routes ask for the roles that use them (T-1623, REQ-AUTH-009, ADR-020 section 1).
 // TST-AUTH-009 (a) to (c): one row per operation, each role in its set is allowed and each role outside it is 403; a member
 // token is 403 and no token is 401; a staff member with one role inside and one outside is allowed; the audit row of a
-// complaint opened or an alert decided still names the staff id and a live role.
+// complaint opened or an alert decided still names the staff id and a live role. The assistant client routes (T-1873) have rows
+// too; their two writes also take a staff step-up.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
@@ -10,7 +11,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { staffFor } from '../test-staff.ts';
+import { staffFor, stepUpHeaders } from '../test-staff.ts';
 import { signedUp } from '../test-accounts.ts';
 
 let db: TestDatabase;
@@ -23,14 +24,18 @@ const unknown = uuidv7(NOW);
 const alertId = uuidv7(NOW);
 
 const tokenFor = (label: string, roles: readonly string[]) => staffFor(db, label, roles, { key: privateKey, now: NOW }).then((s) => s.token(NOW));
-const call = (method: string, url: string, body?: unknown, token?: string) =>
-  dispatch(app, { method, url, headers: token ? { authorization: `Bearer ${token}` } : {}, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+let calls = 0;
+const call = async (method: string, url: string, body?: unknown, token?: string) =>
+  dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, token ? { authorization: `Bearer ${token}`, 'idempotency-key': `roles-${++calls}-key` } : {}, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 
 interface Row { op: string; method: string; url: string; body?: unknown; roles: readonly string[]; status: number }
 const COMPLAINT = ['support', 'ops', 'finance', 'compliance', 'admin'];
 const ALERT = ['finance', 'compliance', 'admin'];
 const CUSTOMER = ['support', 'ops', 'finance', 'compliance', 'admin'];
 const AUDIT = ['admin', 'compliance'];
+const ASSISTANTS = ['support', 'ops', 'finance', 'compliance', 'admin'];
+const ASSISTANT_WRITE = ['compliance', 'admin'];
+const assistant = { clientId: 'https://nobody.example/client.json', reason: 'x' };
 const complaint = { partyId: noa, channel: 'phone', category: 'card_decline', summary: 'Card declined' };
 // "status" is the normal answer for a role that is let in; ids that name no row answer 404, which is behind the role check.
 const ROWS: Row[] = [
@@ -44,6 +49,9 @@ const ROWS: Row[] = [
   { op: 'resolveAdminComplaint', method: 'POST', url: `/v1/admin/complaints/${unknown}/resolve`, roles: COMPLAINT, status: 404 },
   { op: 'listAdminAlerts', method: 'GET', url: '/v1/admin/alerts', roles: ALERT, status: 200 },
   { op: 'decideAdminAlert', method: 'POST', url: `/v1/admin/alerts/${unknown}/decisions`, body: { decision: 'cleared', note: 'x' }, roles: ALERT, status: 404 },
+  { op: 'listAdminAssistantClients', method: 'GET', url: '/v1/admin/assistant-clients', roles: ASSISTANTS, status: 200 },
+  { op: 'blockAdminAssistantClient', method: 'POST', url: '/v1/admin/assistant-clients/block', body: assistant, roles: ASSISTANT_WRITE, status: 404 },
+  { op: 'unblockAdminAssistantClient', method: 'POST', url: '/v1/admin/assistant-clients/unblock', body: assistant, roles: ASSISTANT_WRITE, status: 404 },
 ];
 
 beforeAll(async () => {

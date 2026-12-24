@@ -368,15 +368,15 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
       const k = key('held');
       const sentAt = now;
       const { transfer } = await send(from, to, 60_000n, 'ILS', k);
-      const row = { id: await journalId(`${k}:hold`), kind: 'p2p', direction: 'out', amount: { minor: '60000', currency: 'ILS' }, at: sentAt.toISOString(), transferId: transfer.id };
-      expect(await p2p(from)).toEqual([{ ...row, state: 'pending', holdReleasesAt: new Date(sentAt.getTime() + 2 * HOURS).toISOString() }]);
+      const row = { id: await journalId(`${k}:hold`), kind: 'p2p', direction: 'out', amount: { minor: '60000', currency: 'ILS' }, at: sentAt.toISOString(), transferId: transfer.id, counterpartyPartyId: to.partyId };
+      expect(await p2p(from)).toEqual([{ ...row, state: 'pending', sendState: 'held', holdReleasesAt: new Date(sentAt.getTime() + 2 * HOURS).toISOString() }]);
       expect([(await own(to)).items, (await own(to, 'USD')).items]).toEqual([[], []]);
 
       tick(3 * HOURS);
       expect((await send(from, to, 60_000n, 'ILS', k)).transfer.state).toBe('settled');
       const received = (await il.services.transfers.byKey(k))!.conversion?.received ?? money(60_000n, 'ILS');
       expect(received.currency).toBe(receives);
-      expect(await p2p(from)).toEqual([{ ...row, state: 'settled' }]);
+      expect(await p2p(from)).toEqual([{ ...row, state: 'settled', sendState: 'settled' }]);
       expect((await own(to, receives)).items).toEqual([{ id: await journalId(`${k}:release`), kind: 'p2p', direction: 'in', amount: { minor: received.minor.toString(), currency: receives }, at: now.toISOString(), state: 'settled', transferId: transfer.id }]);
       expect((await own(to, receives === 'ILS' ? 'USD' : 'ILS')).items).toEqual([]);
       expect((await own(from, 'USD')).items).toEqual([]);
@@ -406,7 +406,7 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
       const [from, to] = await pair();
       const { transfer } = await send(from, to, 4_000n, 'ILS');
       const same = { kind: 'p2p', amount: { minor: '4000', currency: 'ILS' }, state: 'settled', transferId: transfer.id };
-      expect(await p2p(from)).toEqual([{ ...same, id: expect.any(String), at: now.toISOString(), direction: 'out' }]);
+      expect(await p2p(from)).toEqual([{ ...same, id: expect.any(String), at: now.toISOString(), direction: 'out', counterpartyPartyId: to.partyId, sendState: 'settled' }]);
       expect(await p2p(to)).toEqual([{ ...same, id: expect.any(String), at: now.toISOString(), direction: 'in' }]);
 
       const abroad = await person();
@@ -437,6 +437,33 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
       expect((await p2p(from))[0]).toEqual({ id: expect.any(String), kind: 'p2p', direction: 'out', amount: { minor: '100', currency: 'ILS' }, at: now.toISOString(), state: 'settled' });
     });
 
+    it("names the recipient and the send's state on the sender's outgoing row only, in every state (T-1960)", async () => {
+      const [from, to] = await pair();
+      const { transfer } = await send(from, to, 4_000n, 'ILS');
+      const states: Record<string, string> = { created: 'pending', submitted: 'pending', pending: 'pending', pending_hold: 'held', settled: 'settled', cancelled: 'cancelled', failed: 'failed', reversed: 'returned' };
+      for (const [state, expected] of Object.entries(states)) {
+        await store.query('update ops.transfer set state = $2 where id = $1', [transfer.id, state]);
+        const [sent] = await p2p(from);
+        expect([state, sent!.counterpartyPartyId, sent!.sendState]).toEqual([state, to.partyId, expected]);
+        const [received] = await p2p(to);
+        expect([received!.direction, 'counterpartyPartyId' in received!, 'sendState' in received!]).toEqual(['in', false, false]);
+        // A funder's and an assistant's rows carry neither.
+        for (const who of [from, to]) for (const r of await rows(who)) expect(['counterpartyPartyId' in r, 'sendState' in r]).toEqual([false, false]);
+      }
+      // The money a cancel gives back is a row of its own, and names nobody.
+      tick();
+      const k = key('held');
+      const held = await send(from, to, 60_000n, 'ILS', k);
+      await store.query(`update ops.transfer set state = 'pending_hold' where id = $1`, [held.transfer.id]);
+      tick();
+      const [other, third] = await pair();
+      const again = await send(other, third, 60_000n, 'ILS');
+      await il.services.p2p.cancel(other.partyId, again.transfer.id, now);
+      const [back, gone] = (await own(other)).items;
+      expect([back!.kind, 'counterpartyPartyId' in back!, 'sendState' in back!]).toEqual(['reversal', false, false]);
+      expect(gone).toMatchObject({ counterpartyPartyId: third.partyId, sendState: 'cancelled' });
+    });
+
     it('each side reads the name the other set and the note byte for byte, and no party id or phone; a member who set no name has none', async () => {
       const [from, to] = await pair();
       await named(from, 'Dana', 'Example');
@@ -451,7 +478,9 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
       await named(to, '\u05E0\u05D5\u05E2\u05D4', '\u05DB\u05D4\u05DF');
       expect((await p2p(from))[0]!.counterparty).toBe('\u05E0\u05D5\u05E2\u05D4 \u05DB.');
       const phones = await Promise.all([from, to].map(async (w) => (await il.services.identity.findUser(w.partyId))!.phone));
-      const text = JSON.stringify([await own(from), await own(to)]);
+      // T-1960: the recipient's id is on the sender's own row as `counterpartyPartyId`, and nowhere else.
+      expect((await p2p(from))[0]!.counterpartyPartyId).toBe(to.partyId);
+      const text = JSON.stringify([await own(from), await own(to)], (k, v: unknown) => (k === 'counterpartyPartyId' ? undefined : v));
       for (const secret of [from.partyId, to.partyId, ...phones]) expect(text).not.toContain(secret);
       expect(Object.keys((await p2p(to))[0]!).sort()).toEqual(['amount', 'at', 'counterparty', 'direction', 'id', 'kind', 'state', 'transferId', 'untrusted']);
       expect(text).toContain(transfer.id);

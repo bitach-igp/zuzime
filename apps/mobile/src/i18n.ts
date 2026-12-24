@@ -19,6 +19,8 @@ const en = {
   'common.offline': 'You are offline. Showing what we had last time.',
   'common.error.generic': 'Something went wrong. Please try again.',
   'common.error.unavailable': 'This is unavailable right now. Our team is on it.',
+  'common.recoveryHold': 'Your account was recovered, so money actions are paused until {until}. Your balance is safe, and you can still freeze your card.',
+  'common.recoveryHold.noTime': 'Your account was recovered, so money actions are paused for now. Your balance is safe, and you can still freeze your card.',
   'common.support': 'Contact support',
 
   'dev.persona.label': 'Development build: sign in as',
@@ -332,6 +334,8 @@ const en = {
   'card.tokens.active': 'Active',
   'card.tokens.suspended': 'Paused',
   'card.tokens.deleted': 'Removed',
+  'card.tokens.apple': 'Apple Wallet',
+  'card.tokens.google': 'Google Pay',
   'card.stepUp': 'Confirm with your passkey to continue.',
   'card.controls.closed.title': 'Your card is closed',
   'card.controls.closed.body': 'A closed card has no controls to change.',
@@ -344,6 +348,9 @@ const en = {
   'card.controls.allowedCountries': 'Allowed countries',
   'card.controls.agentPurchases': 'Assistant purchases',
   'card.controls.noLimit': 'No limit',
+  'card.controls.agent.off': 'Off',
+  'card.controls.agent.with_approval': 'With approval',
+  'card.controls.agent.under_amount': 'Under {amount}',
   'card.locked.hint': 'Set by your funder. Ask them to change it.',
   'card.locked.refused': 'Your funder set this control; only they can change it.',
   'card.controls.saved': 'Saved',
@@ -371,11 +378,11 @@ const en = {
   'card.lost.body.noReplacement': 'We will close this card immediately and remove it from every wallet.',
   'card.physical.exists': 'A physical card is already on its way or in use. Report it lost to order a replacement.',
   'card.activate.title': 'Activate your card',
-  'card.activate.body': 'Enter the last four digits printed on the card. You will set your PIN in the next step with our card partner.',
+  'card.activate.body': 'Enter the last four digits printed on the card.',
   'card.activate.last4': 'Last four digits',
   'card.activate.action': 'Activate',
   'card.activate.wrong': 'Those digits do not match this card. Check the card and try again.',
-  'card.activate.done': 'Your card is active and your PIN is set.',
+  'card.activate.done': 'Your card is active.',
   'card.lost.title': 'Lost or stolen card',
   'card.lost.body': 'We will close this card immediately, remove it from every wallet, and you can order a replacement.',
   'card.lost.reason.lost': 'I lost it',
@@ -535,6 +542,24 @@ const en = {
   'pay.perDiem.other': '{amount} to {name}',
   'pay.perDiem.confirm': 'Yes, this is another payment',
   'pay.perDiem.checkFailed': 'We could not check your earlier payments, so nothing was started. Try again.',
+  'pay.repeat.title': 'You already sent this in the last 24 hours',
+  'pay.repeat.unchecked': 'We could not check all your earlier payments',
+  'pay.repeat.send': '{amount} to {name}: {state}, {when}',
+  'pay.repeat.about': 'This payment: {amount} to {name}',
+  'pay.repeat.state.held': 'waiting',
+  'pay.repeat.state.pending': 'on its way',
+  'pay.repeat.state.in_review': 'being checked',
+  'pay.repeat.state.settled': 'sent',
+  'pay.repeat.state.returned': 'returned',
+  'pay.repeat.state.failed': 'did not go through',
+  'pay.repeat.state.cancelled': 'cancelled',
+  'pay.repeat.unread.per_diems': 'Not checked: payments from your accounts at institutions.',
+  'pay.repeat.unread.per_diem': 'Not checked: payments from your account at {institution}.',
+  'pay.repeat.unread.purses': 'Not checked: payments from your purses.',
+  'pay.repeat.unread.purse.ILS': 'Not checked: payments from your shekel purse.',
+  'pay.repeat.unread.purse.USD': 'Not checked: payments from your dollar purse.',
+  'pay.repeat.keep': "Don't send",
+  'pay.repeat.tryAgain': 'We could not check your earlier payments, so this payment was not sent. Try again.',
   'pay.perDiem.noLocks': 'This browser cannot send from a per-diem account safely. Use the app or another browser.',
   'pay.perDiem.busy': 'Another payment is still being made, here or in another tab. Finish it or close that tab, check your activity, then try again.',
   'pay.perDiem.stillPaying': 'This payment is still being made. If nothing asks for your passkey, you can close the app (or this tab). Check your activity before you send it again.',
@@ -1516,6 +1541,8 @@ const he: Record<CopyKey, string> = {
   'common.offline': 'אין חיבור. מוצג המידע האחרון שנשמר.',
   'common.error.generic': 'משהו השתבש. נסו שוב.',
   'common.error.unavailable': 'השירות לא זמין כרגע. הצוות שלנו מטפל בזה.',
+  'common.recoveryHold': 'החשבון שוחזר, ולכן פעולות כספיות מושהות עד {until}. היתרה שלך בטוחה, ואפשר עדיין להקפיא את הכרטיס.',
+  'common.recoveryHold.noTime': 'החשבון שוחזר, ולכן פעולות כספיות מושהות כרגע. היתרה שלך בטוחה, ואפשר עדיין להקפיא את הכרטיס.',
   'common.support': 'פנייה לתמיכה',
 
   'dev.persona.label': 'גרסת פיתוח: התחברות בתור',
@@ -1878,6 +1905,8 @@ const he: Record<CopyKey, string> = {
   'card.tokens.active': 'פעיל',
   'card.tokens.suspended': 'מושהה',
   'card.tokens.deleted': 'הוסר',
+  'card.tokens.apple': 'ארנק Apple',
+  'card.tokens.google': 'ארנק Google Pay',
   'card.stepUp': 'אשרו עם מפתח הגישה כדי להמשיך.',
   // DRAFT, unreviewed (T-1950): joins the open Hebrew copy review.
   'card.controls.closed.title': 'הכרטיס שלכם סגור',
@@ -1892,6 +1921,9 @@ const he: Record<CopyKey, string> = {
   'card.controls.allowedCountries': 'מדינות מותרות',
   'card.controls.agentPurchases': 'קניות של העוזר',
   'card.controls.noLimit': 'ללא מגבלה',
+  'card.controls.agent.off': 'כבוי',
+  'card.controls.agent.with_approval': 'באישור',
+  'card.controls.agent.under_amount': 'מתחת ל־{amount}',
   'card.locked.hint': 'נקבע על ידי המממן. בקשו ממנו לשנות.',
   'card.locked.refused': 'המממן קבע את ההגדרה הזו; רק הוא יכול לשנות אותה.',
   'card.controls.saved': 'נשמר',
@@ -1921,11 +1953,11 @@ const he: Record<CopyKey, string> = {
   'card.lost.body.noReplacement': 'נסגור את הכרטיס מיד ונסיר אותו מכל הארנקים.',
   'card.physical.exists': 'כרטיס פיזי כבר בדרך או בשימוש. דווחו עליו כאבוד כדי להזמין חלופה.',
   'card.activate.title': 'הפעלת הכרטיס',
-  'card.activate.body': 'הקלידו את ארבע הספרות האחרונות המודפסות על הכרטיס. את הקוד הסודי תקבעו בשלב הבא מול שותף הכרטיסים.',
+  'card.activate.body': 'הקלידו את ארבע הספרות האחרונות המודפסות על הכרטיס.',
   'card.activate.last4': 'ארבע ספרות אחרונות',
   'card.activate.action': 'הפעלה',
   'card.activate.wrong': 'הספרות לא תואמות לכרטיס הזה. בדקו ונסו שוב.',
-  'card.activate.done': 'הכרטיס פעיל והקוד הסודי נקבע.',
+  'card.activate.done': 'הכרטיס פעיל.',
   'card.lost.title': 'כרטיס אבוד או גנוב',
   'card.lost.body': 'נסגור את הכרטיס מיד, נסיר אותו מכל הארנקים, ותוכלו להזמין חלופה.',
   'card.lost.reason.lost': 'איבדתי אותו',
@@ -2101,6 +2133,42 @@ const he: Record<CopyKey, string> = {
   'pay.perDiem.other': '{amount} אל {name}',
   'pay.perDiem.confirm': 'כן, זה תשלום נוסף',
   'pay.perDiem.checkFailed': 'לא הצלחנו לבדוק את התשלומים הקודמים, ולכן לא התחיל דבר. נסו שוב.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.title': 'כבר שלחת את זה ב-24 השעות האחרונות',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unchecked': 'לא הצלחנו לבדוק את כל התשלומים הקודמים שלך',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.send': '{amount} אל {name}: {state}, {when}',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.about': 'התשלום הזה: {amount} אל {name}',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.held': 'בהמתנה',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.pending': 'בדרך',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.in_review': 'בבדיקה',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.settled': 'נשלח',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.returned': 'הוחזר',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.failed': 'לא עבר',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.state.cancelled': 'בוטל',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.per_diems': 'לא נבדקו: תשלומים מהחשבונות שלך במוסדות.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.per_diem': 'לא נבדקו: תשלומים מהחשבון שלך ב{institution}.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.purses': 'לא נבדקו: תשלומים מהארנקים שלך.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.purse.ILS': 'לא נבדקו: תשלומים מארנק השקלים שלך.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.unread.purse.USD': 'לא נבדקו: תשלומים מארנק הדולרים שלך.',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.keep': 'לא לשלוח',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.tryAgain': 'לא הצלחנו לבדוק את התשלומים הקודמים שלך, ולכן התשלום הזה לא נשלח. אפשר לנסות שוב.',
   'pay.perDiem.noLocks': 'הדפדפן הזה לא יכול לשלוח בבטחה מחשבון פר-דיאם. השתמשו באפליקציה או בדפדפן אחר.',
   'pay.perDiem.busy': 'תשלום אחר עדיין מתבצע, כאן או בלשונית אחרת. סיימו אותו או סגרו את הלשונית, בדקו את הפעילות ואז נסו שוב.',
   'pay.perDiem.stillPaying': 'התשלום הזה עדיין מתבצע. אם לא מתבקש מפתח גישה, אפשר לסגור את האפליקציה (או את הלשונית). בדקו את הפעילות לפני שתשלחו אותו שוב.',

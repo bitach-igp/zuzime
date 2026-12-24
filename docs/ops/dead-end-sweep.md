@@ -85,6 +85,26 @@ Date: 2026-12-10. The three keys T-1273 allowlisted are reworded to what is true
 
 The allowlist is empty. The English problem `detail` strings in `apps/api` that still say "not available yet" are not shown by the app and are out of scope. Gating the invite preview on `billing.stripe` server-side is a billing API change and would need its own card.
 
+## Card screens (T-1277)
+
+Date: 2026-12-24. Every file in `apps/mobile/app/card/*.tsx` and `card.model.ts` was read in full. Nothing was rendered on a device; the Hebrew is unreviewed. Flags are read from `GET /me/capabilities`; a failed read counts as off. The tests are the `T-1277` block of `app/card/card.model.test.ts`.
+
+| Route | File | Buttons and links | What each reaches | Verdict |
+|---|---|---|---|---|
+| `/card` | `app/card/index.tsx` | Verify identity, Freeze, Unfreeze, Get a new card, Activate, Order a physical card, Controls, Lost or stolen, Add to wallet, Try again | Add to wallet shows for an active card while `card.pushProvisioning` is on: Apple Wallet on an iPhone, Google Pay on Android, none on the web. The Wallets list shows with a button or a token, and names the wallet. There is no card details row: no part of the app opens the details token. A closed card has no Controls or Lost rows. An unread card list gives the error and Try again. The tracking address shows as text | fixed in T-1277 |
+| `/card/controls` | `app/card/controls.tsx` | ATM and online toggles, Back, Try again | A toggle the funder locked is disabled. The assistant purchases row shows only while `card.agentic` is on, in words | fixed in T-1277 |
+| `/card/physical` | `app/card/physical.tsx` | Country, Order card, Review documents, Try again, Back | With `card.physical` off it says so, with Back and no form | ok |
+| `/card/lost` | `app/card/lost.tsx` | Three reasons, Freeze, Get a new card, Done, Try again, Back | Freeze shows for an active card only. A replacement order is named only while `card.physical` is on and no other physical card is held. After a failed read there is Try again; with no card, the no-card words and Back | fixed in T-1277 |
+| `/card/activate` | `app/card/activate.tsx` | Last four digits, Activate, Done, Try again, Back | No field for a closed card, with no card, or while the card list is unread. The copy names no PIN step | fixed in T-1277 |
+
+| What | Where | Verdict |
+|---|---|---|
+| A card details view (REQ-CRD-002): the row returns with a component that opens the details token | `app/card/index.tsx` | new card needed |
+| With `card.pushProvisioning` on, the Zuz card's payload has no OS wallet sheet to take it, and `card.wallet.added` follows the server's answer (T-1679 and T-1680 cover the per-diem card) | `app/card/card.model.ts` | new card needed, before that flag is on |
+| The order form offers the US and Israel; a country the issuer does not mail to (REQ-CRD-010) is answered with the general error | `app/card/physical.tsx` | new card needed, before an issuer with fewer countries is used |
+| `/card/activate` opened by a link with no card id shows the field for the card picked by default, which can be a virtual one (`card.view.test.tsx`, T-1771) | `app/card/activate.tsx` | new card needed |
+| The lost screen of a virtual card with no physical card names a replacement order while `card.physical` is on; card home offers that order only beside an open card (`card.view.test.tsx`, T-1772) | `app/card/lost.tsx` | new card needed |
+
 ## Found, not fixed here
 
 | What | Where | Verdict |
@@ -94,4 +114,4 @@ The allowlist is empty. The English problem `detail` strings in `apps/api` that 
 | The eSIM screen has an empty state but no retry action there (the error state has one) | `app/club/esim.tsx` (not a T-1268 file; screen is dark in phase 1) | fixed in T-1274 |
 | `ADDON_ROUTES.insurance` points at `/club/insurance`, and no such screen exists under `app/club/`. The tile is hidden while `insurance.coverGenius` is off, but it would lead nowhere if the flag turned on (concierge points at `/help`, which exists) | `app/club/hub.model.ts` | new card needed: T-1272 (needs owner) |
 | Entitlement keys other than `esim.dataGb` and `concierge.calls` (for example `p2p.monthlyLimitMinor` in plan templates) are dropped from the hub by design: they have no member copy. A new member-visible entitlement needs a copy key in `ENTITLEMENT_COPY` and both locales | `app/club/hub.model.ts` | ok (by design) |
-| Not walked: card, wallet, fund, pay (send, split, inbox, QR), funder and assistant screens. They are off in phase 1 or gated by money flags and belong to the sweep of the card that turns them on | `app/card`, `app/wallet`, `app/fund`, `app/pay`, `app/funder`, `app/settings/assistants` | new card needed (when each flag is approved): T-1276 assistants, T-1277 card, T-1278 wallet and fund, T-1281 pay; funder in T-1273, convert in T-1279. The Pay tab's home with p2p off, only reachable if the request-link or invite flag order is broken, is T-1280 (defensive) |
+| Not walked: wallet, fund, pay (send, split, inbox, QR), funder and assistant screens. They are off in phase 1 or gated by money flags and belong to the sweep of the card that turns them on | `app/wallet`, `app/fund`, `app/pay`, `app/funder`, `app/settings/assistants` | new card needed (when each flag is approved): T-1276 assistants, T-1278 wallet and fund, T-1281 pay; funder in T-1273, card in T-1277, convert in T-1279. The Pay tab's home with p2p off, only reachable if the request-link or invite flag order is broken, is T-1280 (defensive) |

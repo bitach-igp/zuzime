@@ -2,13 +2,19 @@
 // physical card with tracking, activation, and freeze-and-replace for a lost card. KYC paths live in
 // (auth)/kyc.model.test.ts.
 import { beforeEach, describe, expect, it } from 'vitest';
+import { createElement, type FunctionComponent } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { Card, CardsApi, ShipTo } from '../../src/api.ts';
-import { t } from '../../src/i18n.ts';
-import { memoryRouter } from '../../src/navigation.ts';
+import { t, type CopyKey } from '../../src/i18n.ts';
+import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
-import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, forgetUnsettledOrder, lockedReasons, newCardOffered, orderRowShown, primaryCard, shippingView, statusBanner, unsettledOrder } from './card.model.ts';
+import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, forgetUnsettledOrder, lockedReasons, newCardOffered, orderRowShown, primaryCard, shippingView, statusBanner, unsettledOrder, walletOffered, type CardModel } from './card.model.ts';
+import { ActivateCardView } from './activate.tsx';
+import { CardControlsView } from './controls.tsx';
+import { CardHomeView } from './index.tsx';
+import { LostCardView } from './lost.tsx';
 
 const problem = (code: string, status: number, extra: Record<string, unknown> = {}) => Object.assign(new Error(code), { code, status, ...extra });
 const controls = (over: Partial<Card['controls']> = {}): Card['controls'] => ({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' }, ...over });
@@ -1113,5 +1119,178 @@ describe('a change answered without the shipment (T-1976)', () => {
     await f.model.load();
     await f.model.freeze();
     expect(f.model.selected()).toMatchObject({ status: 'frozen', shipping: { trackingUrl: 'https://track.example/p1', pinSet: false } });
+  });
+});
+
+describe('no dead ends on the card screens (T-1277)', () => {
+  type Platform = 'ios' | 'android' | 'web';
+  function at(initial: Card[], flags: string[] = [], platform?: Platform) {
+    const f = fakeCards(initial);
+    const capabilities = async () => ({ features: Object.fromEntries(flags.map((flag) => [flag, true])) });
+    const model = createCardModel({ cards: f.api, router: memoryRouter('/card'), me: 'm1', asks: createUnansweredAsks(), newKey: () => `k${++minted}`, deviceId: () => 'd', capabilities, ...(platform ? { platform } : {}) });
+    return { ...f, model };
+  }
+  async function loaded(initial: Card[], flags: string[] = [], platform?: Platform) {
+    const f = at(initial, flags, platform);
+    await f.model.load();
+    return f;
+  }
+  async function unread(initial: Card[] = []) {
+    const f = at(initial);
+    f.api.listCards = async () => Promise.reject(new Error('down'));
+    await f.model.load();
+    return f;
+  }
+  const html = (View: FunctionComponent<{ model: CardModel }>, model: CardModel) => renderToStaticMarkup(createElement(RouterProvider, { value: memoryRouter('/card') }, createElement(View, { model })));
+  const has = (markup: string, id: string) => markup.includes(`data-testid="${id}"`);
+  const says = (markup: string, key: CopyKey) => markup.includes(`>${t(key, 'en')}<`);
+  const PUSH = ['card.pushProvisioning'];
+
+  it.each([
+    [PUSH, 'ios', 'active', 'apple'],
+    [PUSH, 'android', 'active', 'google'],
+    [PUSH, 'web', 'active', undefined],
+    [PUSH, undefined, 'active', undefined],
+    [PUSH, 'ios', 'frozen', undefined],
+    [PUSH, 'android', 'closed', undefined],
+    [[], 'ios', 'active', undefined],
+    [[], 'android', 'active', undefined],
+  ] as const)('with flags %j on %s, a %s card offers the wallet %s and no other', async (flags, platform, status, wallet) => {
+    const { model } = await loaded([virtual({ status })], [...flags], platform);
+    expect(walletOffered(model.store.get(), model.selected()!)).toBe(wallet);
+    const home = html(CardHomeView, model);
+    expect(has(home, 'card-wallet-apple')).toBe(wallet === 'apple');
+    expect(has(home, 'card-wallet-google')).toBe(wallet === 'google');
+    expect(says(home, 'card.tokens.title')).toBe(wallet !== undefined);
+    expect(says(home, 'card.tokens.none')).toBe(wallet !== undefined);
+  });
+
+  it('a wallet the server says is off stops being offered', async () => {
+    const { model, api } = await loaded([virtual()], PUSH, 'ios');
+    api.startProvisioning = async () => Promise.reject(problem('FEATURE_OFF', 404));
+    await model.addToWallet('apple');
+    expect(walletOffered(model.store.get(), model.selected()!)).toBeUndefined();
+    expect(model.store.get().error).toBe('common.error.unavailable');
+  });
+
+  it('a wallet that holds the card is listed by its name, never by a device id, also with the flag off', async () => {
+    const { model } = await loaded([virtual({ tokens: [{ wallet: 'apple', status: 'active', deviceId: 'ios:17.4-a1' }, { wallet: 'google', status: 'suspended', deviceId: 'android:15-b2' }] })]);
+    const home = html(CardHomeView, model);
+    expect(says(home, 'card.tokens.title')).toBe(true);
+    expect(says(home, 'card.tokens.apple')).toBe(true);
+    expect(says(home, 'card.tokens.google')).toBe(true);
+    expect(home).not.toContain('ios:17.4-a1');
+    expect(home).not.toContain('android:15-b2');
+  });
+
+  it('card home has no row for card details, which nothing on the screen can show', async () => {
+    const { model } = await loaded([virtual()]);
+    expect(says(html(CardHomeView, model), 'card.details')).toBe(false);
+  });
+
+  it.each([
+    ['active', true],
+    ['inactive', true],
+    ['frozen', true],
+    ['closed', false],
+  ] as const)('a %s card on card home has the controls and lost rows: %s', async (status, shown) => {
+    // Beside an open card, so that a closed one can be the card shown.
+    const { model } = await loaded([virtual(), physical({ status })]);
+    model.select('p1');
+    const home = html(CardHomeView, model);
+    expect(says(home, 'card.controls')).toBe(shown);
+    expect(says(home, 'card.lost')).toBe(shown);
+  });
+
+  it('an unread card list on card home offers to read again and says nothing about having no card', async () => {
+    const { model } = await unread();
+    const home = html(CardHomeView, model);
+    expect(says(home, 'common.error.generic')).toBe(true);
+    expect(says(home, 'common.retry')).toBe(true);
+    expect(says(home, 'card.none.title')).toBe(false);
+    expect(has(home, 'card-verify')).toBe(false);
+  });
+
+  it('the assistant purchases row shows only while assistant purchases are on', async () => {
+    const off = await loaded([virtual()]);
+    expect(has(html(CardControlsView, off.model), 'control-agentPurchases')).toBe(false);
+    const on = await loaded([virtual()], ['card.agentic']);
+    expect(has(html(CardControlsView, on.model), 'control-agentPurchases')).toBe(true);
+  });
+
+  it.each([
+    [{ mode: 'off' }, 'card.controls.agent.off', {}],
+    [{ mode: 'with_approval' }, 'card.controls.agent.with_approval', {}],
+    [{ mode: 'under_amount', underAmount: { minor: '5000', currency: 'ILS' } }, 'card.controls.agent.under_amount', { amount: '₪50.00' }],
+  ] as const)('assistant purchases %j read as words in both languages, never as the stored value', async (agentPurchases, key, params) => {
+    const card = virtual({ controls: controls({ agentPurchases: agentPurchases as Card['controls']['agentPurchases'] }) });
+    for (const locale of ['en', 'he'] as const) {
+      const row = controlRows(card, locale).find((r) => r.key === 'agentPurchases')!;
+      expect(row.text?.key).toBe(key);
+    }
+    const { model } = await loaded([card], ['card.agentic']);
+    const screen = html(CardControlsView, model);
+    expect(screen).toContain(`>${t(key, 'en', params)}<`);
+    expect(screen).not.toMatch(/>(off|with_approval|under_amount[^<]*)</);
+  });
+
+  it('a toggle the funder locked is disabled; the others are not', async () => {
+    const { model } = await loaded([virtual({ lockedByFunder: ['atm'] })]);
+    const screen = html(CardControlsView, model);
+    const tag = (id: string) => screen.match(new RegExp(`<[^>]*data-testid="${id}"[^>]*>`))![0];
+    expect(tag('control-atm')).toContain('aria-disabled="true"');
+    expect(tag('control-online')).not.toContain('aria-disabled="true"');
+  });
+
+  it.each([
+    ['active', true],
+    ['inactive', false],
+    ['frozen', false],
+  ] as const)('the lost screen of a %s card offers to freeze it: %s', async (status, offered) => {
+    const { model } = await loaded([physical({ status })]);
+    expect(has(html(LostCardView, model), 'lost-freeze')).toBe(offered);
+  });
+
+  it('a virtual card beside an open physical card is told of no replacement order', async () => {
+    const { model } = await loaded([virtual(), physical({ status: 'active' })], ['card.physical']);
+    model.select('v1');
+    const screen = html(LostCardView, model);
+    expect(says(screen, 'card.lost.body.noReplacement')).toBe(true);
+    expect(says(screen, 'card.lost.body')).toBe(false);
+    model.select('p1');
+    expect(says(html(LostCardView, model), 'card.lost.body')).toBe(true);
+  });
+
+  it('the lost screen offers to read again after a failed read, and says so when there is no card', async () => {
+    const failed = html(LostCardView, (await unread()).model);
+    expect(says(failed, 'common.retry')).toBe(true);
+    const none = html(LostCardView, (await loaded([])).model);
+    expect(says(none, 'card.none.title')).toBe(true);
+    expect(has(none, 'lost-lost')).toBe(false);
+  });
+
+  it('the activation screen has no field without a card to activate', async () => {
+    const failed = html(ActivateCardView, (await unread()).model);
+    expect(says(failed, 'common.error.generic')).toBe(true);
+    expect(says(failed, 'common.retry')).toBe(true);
+    const none = html(ActivateCardView, (await loaded([])).model);
+    expect(says(none, 'card.none.title')).toBe(true);
+    const closed = html(ActivateCardView, (await loaded([virtual({ status: 'closed' })])).model);
+    expect(says(closed, 'card.banner.closed')).toBe(true);
+    expect(has(closed, 'flow-done')).toBe(true);
+    for (const screen of [failed, none, closed]) {
+      expect(has(screen, 'activate-last4')).toBe(false);
+      expect(has(screen, 'activate-submit')).toBe(false);
+    }
+    const waiting = html(ActivateCardView, (await loaded([physical()])).model);
+    expect(has(waiting, 'activate-last4')).toBe(true);
+    expect(has(waiting, 'activate-submit')).toBe(true);
+  });
+
+  it('the activation copy promises no later step and claims no PIN', () => {
+    for (const key of ['card.activate.body', 'card.activate.done'] as const) {
+      expect(t(key, 'en')).not.toMatch(/PIN|next step|partner/i);
+      expect(t(key, 'he')).not.toMatch(/קוד סודי|בשלב הבא|שותף/);
+    }
   });
 });

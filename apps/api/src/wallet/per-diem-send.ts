@@ -55,9 +55,11 @@ export interface PerDiemSendDeps {
   wizardOrganizations?: readonly SendWizardOrganization[];
 }
 
-/** What the sender is told about one send: no party, enrolment, leg or workflow id. `note` is member text. */
+/** What the sender is told about one send: of the ids only the recipient's, and no enrolment, leg or workflow id. `note` is member text. */
 export interface SendView {
   id: string;
+  /** The recipient by id (T-1960): the sender's own send, so the sender's app can tell a repeat. A name may be shared or absent. */
+  toPartyId: string;
   state: SendStandingState;
   amount: Money;
   createdAt: Date;
@@ -314,6 +316,7 @@ export class PerDiemSendService {
     const failureCode = standing.state === 'cancelled' ? send.failureCode : standing.failureCode;
     return {
       id: send.id,
+      toPartyId: send.toPartyId,
       state: standing.state,
       amount: send.amount,
       createdAt: send.createdAt,
