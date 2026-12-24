@@ -5425,7 +5425,11 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * The caller's own purse sends of the last 24 hours, newest first
+         * @description REQ-PAY-001, REQ-PAY-005 (T-2047). Every send from the caller's purses that the server recorded in the last 24 hours, from the moment it is recorded, in any state (failed and cancelled included), whether or not a journal exists for it. The app reads it to the last page before a new send. The caller's own sends only. No flag: a flag switched off after a send does not hide it.
+         */
+        readonly get: operations["listSentTransfers"];
         readonly put?: never;
         /**
          * Send money to another member (P2P)
@@ -8209,6 +8213,27 @@ export interface components {
             readonly planCode?: string;
             /** @enum {string} */
             readonly status: "invited" | "verified" | "active" | "declined" | "removed";
+        };
+        readonly SentTransfer: {
+            readonly amount: components["schemas"]["Money"];
+            /**
+             * Format: date-time
+             * @description When the server recorded the send
+             */
+            readonly createdAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly state: "held" | "pending" | "settled" | "returned" | "failed" | "cancelled";
+            /**
+             * Format: uuid
+             * @description The recipient
+             */
+            readonly toPartyId: string;
+        };
+        readonly SentTransferPage: {
+            readonly items: readonly components["schemas"]["SentTransfer"][];
+            readonly nextCursor?: string;
         };
         readonly ServiceStatus: {
             readonly capabilities: {
@@ -17540,6 +17565,30 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["ServiceStatus"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listSentTransfers: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly limit?: components["parameters"]["Limit"];
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of sends */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SentTransferPage"];
                 };
             };
             readonly default: components["responses"]["Problem"];
