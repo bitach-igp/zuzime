@@ -1,8 +1,8 @@
 // eSIM view model for M26 plans, M27 install and M28 usage (T-0713, REQ-ESIM-001). Buying is an
 // add-on order (T-0711) charged to the wallet or covered by the monthly credit (REQ-ESIM-002). The install screen follows its order by
-// the id in its address (T-1836): the activation code is held in memory only, never logged and never put in a route.
+// the id in its address (T-1836): the activation code is held in memory only, never logged and never put in a route. Usage is read
+// from the order, by its id (T-1837).
 import { fromWire, type Money } from '@zuz/domain';
-import type { EsimUsage } from '@zuz/ports';
 import { definiteRefusal, errorIs, within, type AddonOrder, type AddonOrderDetail, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
 import { unitName, type CopyKey } from '../../src/i18n.ts';
@@ -11,6 +11,9 @@ import { createStore, type Store } from '../../src/model.ts';
 import { finish, href, type Router } from '../../src/navigation.ts';
 import type { Refusals } from '../../src/refusals.ts';
 import { createAskGate, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
+import { isMine, usageView, type UsageView } from './esim/mine.model.ts';
+
+export { usageView, type UsageView };
 
 export interface PlanRow {
   sku: string;
@@ -57,17 +60,6 @@ export interface InstallView {
   steps: 'install.steps.ios' | 'install.steps.android';
 }
 
-export interface UsageView {
-  iccid: string;
-  remainingGb: number;
-  totalGb: number;
-  pctLeft: number;
-  daysLeft: number;
-  low: boolean;
-  expiring: boolean;
-  expired: boolean;
-}
-
 export type EsimStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error';
 
 export interface EsimState {
@@ -90,6 +82,10 @@ export interface EsimState {
   /** The order is still on its way after SLOW_AFTER_MS. */
   slow?: boolean | undefined;
   usage?: UsageView | undefined;
+  /** The order the usage screen has read. `usage` is absent until its provider has been asked. */
+  usageOrder?: { id: string; state: AddonOrder['state'] } | undefined;
+  /** The member has an eSIM, or one on its way: the plans link to "My eSIMs". */
+  hasEsims?: boolean | undefined;
   copied: boolean;
   error?: CopyKey | undefined;
   /** The values of `error`'s sentence, where it has any: the end of a recovery hold. */
@@ -98,7 +94,8 @@ export interface EsimState {
 
 export interface EsimDeps {
   club: ClubApi;
-  esim: EsimUsageApi;
+  /** Read by ICCID. No screen calls it since usage is read from the order (T-1837). */
+  esim?: EsimUsageApi;
   device: Device;
   opener: Opener;
   router: Router;
@@ -147,18 +144,6 @@ export function lpaFromInstallUrl(url: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-const DAY_MS = 86_400_000;
-const round1 = (n: number) => Math.round(n * 10) / 10;
-
-export function usageView(u: EsimUsage, now: Date): UsageView {
-  const remainingMb = Math.max(0, u.totalMb - u.usedMb);
-  const pctLeft = u.totalMb > 0 ? Math.round((remainingMb / u.totalMb) * 100) : 0;
-  const msLeft = Date.parse(u.expiresAt) - now.getTime();
-  const daysLeft = msLeft <= 0 ? 0 : Math.ceil(msLeft / DAY_MS);
-  const expired = msLeft <= 0 || remainingMb === 0;
-  return { iccid: u.iccid, remainingGb: round1(remainingMb / 1024), totalGb: round1(u.totalMb / 1024), pctLeft, daysLeft, low: !expired && pctLeft < 20, expiring: !expired && daysLeft <= 3, expired };
 }
 
 /** A purchased order: `n` counts the purchases as they were asked, `unseen` is one answered after its screen had closed. */
@@ -229,8 +214,13 @@ export interface EsimModel {
   seePlans(): void;
   /** The install screen showed its order. */
   shown(): void;
-  loadUsage(iccid: string): Promise<void>;
-  topUp(): void;
+  /** Asks whether there is anything for "My eSIMs" to show. */
+  findMine(): Promise<void>;
+  openMine(): void;
+  /** Reads the order and shows its usage. */
+  loadUsage(orderId: string): Promise<void>;
+  /** A new plan is a new eSIM: this opens the plans. */
+  buyAnother(): void;
 }
 
 export function createEsimModel(deps: EsimDeps): EsimModel {
@@ -535,33 +525,51 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
 
     installed() {
       tellBought(store.get().order?.id);
-      const iccid = store.get().order?.iccid;
-      // Where the member lands: the usage screen, or the club. Nothing of the purchase stays behind it (T-1958).
-      const to = iccid ? href('/club/esim/usage', { iccid }) : '/club';
       const id = store.get().order?.id;
+      const order = store.get().order?.state === 'fulfilled' ? id : undefined;
+      // Where the member lands: the usage screen, or the club. Nothing of the purchase stays behind it (T-1958).
+      const to = order ? href('/club/esim/usage', { order }) : '/club';
       if (id) installedOrders.add(id);
       heldPurchases.set({ ...heldPurchases.get(), orders: heldPurchases.get().orders.filter((h) => h.order.id !== id), open: undefined });
       finish(deps.router, '/club');
       if (to !== '/club') deps.router.push(to);
     },
 
-    async loadUsage(iccid) {
-      const read = ++usageRead;
-      // The meter of another number goes before this one is asked for (T-1972).
-      store.patch({ status: 'loading', error: undefined, ...(store.get().usage?.iccid === iccid ? {} : { usage: undefined }) });
+    async findMine() {
       try {
-        const u = await deps.esim.getUsage(iccid);
+        const page = await within((signal) => deps.club.listAddonOrders({ kind: 'esim' }, signal));
+        // A further page may hold one.
+        store.patch({ hasEsims: page.items.some(isMine) || page.nextCursor !== undefined });
+      } catch {
+        // The plans do not depend on it.
+      }
+    },
+
+    openMine() {
+      deps.router.push('/club/esim/mine');
+    },
+
+    async loadUsage(orderId) {
+      const read = ++usageRead;
+      // The meter of another order goes before this one is asked for (T-1972).
+      store.patch({ status: 'loading', error: undefined, ...(store.get().usageOrder?.id === orderId ? {} : { usage: undefined, usageOrder: undefined }) });
+      const none = () => store.patch({ status: 'error', error: 'install.none.title', usage: undefined, usageOrder: undefined });
+      if (!ORDER_ID.test(orderId)) return none();
+      try {
+        const o = await within((signal) => deps.club.getAddonOrder(orderId, signal));
         if (read !== usageRead) return;
-        store.patch({ status: 'ready', usage: usageView(u, deps.now()) });
+        if (o.kind !== 'esim') return none();
+        const usage = o.state === 'fulfilled' && o.usage ? usageView(o.usage, deps.now()) : undefined;
+        store.patch({ status: 'ready', usage, usageOrder: { id: o.id, state: o.state } });
       } catch (e) {
         if (read !== usageRead) return;
+        if (errorIs(e, { code: 'NOT_FOUND' })) return none();
         store.patch({ status: 'error', error: failure(e) });
       }
     },
 
-    topUp() {
-      const iccid = store.get().usage?.iccid;
-      deps.router.push(href('/club/esim', iccid ? { iccid } : {}));
+    buyAnother() {
+      deps.router.push('/club/esim');
     },
   };
 }
