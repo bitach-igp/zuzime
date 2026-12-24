@@ -4,6 +4,7 @@
 // STEP_UP_REQUIRED answer surfaces as `needsStepUp` for the passkey sheet. Nothing here ever holds card data: the details token opens the processor's component.
 import { format } from '@zuz/domain';
 import { errorIs, type Card, type CardControlsPatch, type CardsApi, type ProvisioningPayload, type ShipTo } from '../../src/api.ts';
+import type { DeviceInfo } from '../../src/device.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { intlLocale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
@@ -19,6 +20,8 @@ export interface ControlRow {
   label: CopyKey;
   value: string | boolean;
   locked: boolean;
+  /** The words for a stored value the member must not read as it is; absent when `value` is shown. */
+  text?: { key: CopyKey; params?: Record<string, string> };
 }
 
 export interface ShippingView {
@@ -55,6 +58,10 @@ export interface CardState {
   physicalOn: boolean;
   /** `card.virtual` for this member, read the same way. */
   virtualOn: boolean;
+  /** `card.agentic` for this member, read the same way. */
+  agenticOn: boolean;
+  /** The phone wallet this device can add a card to while `card.pushProvisioning` is on; none on the web. */
+  wallet?: Wallet | undefined;
   /** The key of an order that is on its way or whose answer was lost: the address stays as sent until it is settled. */
   orderKey?: string | undefined;
   /** An order sent before this form was filled is not confirmed: its key is used again, and the card may go to the address given then. */
@@ -72,6 +79,8 @@ export interface CardDeps {
   asks?: UnansweredAsks | undefined;
   newKey: () => string;
   deviceId: () => string;
+  /** What the app runs on; absent counts as the web. */
+  platform?: DeviceInfo['platform'];
   capabilities: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
   kycHref?: string;
   physicalHref?: string;
@@ -155,6 +164,15 @@ const closedVirtual = (cards: readonly Card[]): Card | undefined => cards.find((
 /** T-1778: a new virtual card is offered to a member whose cards are read, with the flag on, a virtual card closed and none open. */
 export const newCardOffered = (s: CardState): boolean => s.virtualOn && (s.mode === 'ready' || s.mode === 'none') && closedVirtual(s.cards) !== undefined && !liveVirtual(s.cards);
 
+/** Each phone has its own wallet; adding a card from the web is another flag (`card.webPushProvisioning`). */
+const walletFor = (platform: DeviceInfo['platform'] | undefined): Wallet | undefined => (platform === 'ios' ? 'apple' : platform === 'android' ? 'google' : undefined);
+
+/** The wallet button an active card gets, if any. */
+export const walletOffered = (s: CardState, card: Card): Wallet | undefined => (card.status === 'active' ? s.wallet : undefined);
+
+/** What the lost screen says will follow: an order is named only while physical cards are on and no other physical card is held. */
+export const lostBody = (s: CardState, card: Card): CopyKey => (s.physicalOn && !holdsPhysical(s.cards.filter((c) => c.id !== card.id)) ? 'card.lost.body' : 'card.lost.body.noReplacement');
+
 const NEW_CARD = 'new-card';
 
 /**
@@ -173,7 +191,9 @@ function orderOutcome(e: unknown, repeat: boolean, earlier: boolean): 'unknown' 
 export function controlRows(card: Card, locale: Locale): ControlRow[] {
   const c = card.controls;
   const locked = new Set(card.lockedByFunder);
-  const agent = c.agentPurchases.mode === 'under_amount' ? `${c.agentPurchases.mode}:${money(c.agentPurchases.underAmount, locale) ?? ''}` : c.agentPurchases.mode;
+  const under = money(c.agentPurchases.underAmount, locale) ?? '';
+  const agent = c.agentPurchases.mode === 'under_amount' ? `${c.agentPurchases.mode}:${under}` : c.agentPurchases.mode;
+  const agentText = { key: `card.controls.agent.${c.agentPurchases.mode}` as CopyKey, ...(c.agentPurchases.mode === 'under_amount' ? { params: { amount: under } } : {}) };
   const rows: ControlRow[] = [
     { key: 'atm', label: 'card.controls.atm', value: c.atm, locked: locked.has('atm') },
     { key: 'online', label: 'card.controls.online', value: c.online, locked: locked.has('online') },
@@ -181,7 +201,7 @@ export function controlRows(card: Card, locale: Locale): ControlRow[] {
     { key: 'monthlyLimit', label: 'card.controls.monthlyLimit', value: money(c.monthlyLimit, locale) ?? '', locked: locked.has('monthlyLimit') },
     { key: 'blockedMccs', label: 'card.controls.blockedMccs', value: c.blockedMccs.join(', '), locked: locked.has('blockedMccs') },
     { key: 'allowedCountries', label: 'card.controls.allowedCountries', value: (c.allowedCountries ?? []).join(', '), locked: locked.has('allowedCountries') },
-    { key: 'agentPurchases', label: 'card.controls.agentPurchases', value: agent, locked: true }, // the funder's alone (REQ-CRD-008)
+    { key: 'agentPurchases', label: 'card.controls.agentPurchases', value: agent, locked: true, text: agentText }, // the funder's alone (REQ-CRD-008)
   ];
   return rows;
 }
@@ -236,7 +256,7 @@ export interface CardModel {
 }
 
 export function createCardModel(deps: CardDeps): CardModel {
-  const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, physicalOn: false, virtualOn: false, earlier: false, last4: '' });
+  const store = createStore<CardState>({ mode: 'loading', cards: [], busy: false, needsStepUp: false, address: EMPTY_ADDRESS, physicalOn: false, virtualOn: false, agenticOn: false, earlier: false, last4: '' });
   const asks = deps.asks ?? unansweredAsks;
   /** Moves on each close: an answer asked for before it is dropped. */
   let screen = 0;
@@ -325,7 +345,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         // A physical card that is there ends any order still waiting.
         if (holdsPhysical(items)) clearKey();
         const earlier = unsettledOrder.get().key !== undefined && store.get().orderKey === undefined;
-        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn: features['card.physical'] === true, virtualOn: features['card.virtual'] === true, earlier });
+        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn: features['card.physical'] === true, virtualOn: features['card.virtual'] === true, agenticOn: features['card.agentic'] === true, wallet: features['card.pushProvisioning'] === true ? walletFor(deps.platform) : undefined, earlier });
       } catch (e) {
         if (asked !== screen || read !== reads) return;
         store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
@@ -481,6 +501,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         store.patch({ busy: false, payload, notice: 'card.wallet.added' });
       } catch (e) {
         if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' })) return store.patch({ busy: false, notice: 'card.wallet.already' });
+        if (errorIs(e, { code: 'FEATURE_OFF' })) store.patch({ wallet: undefined });
         fail(e);
       }
     },
