@@ -122,6 +122,18 @@ describe('the institution sign-in paths (T-1814)', () => {
     return { res, fetched };
   }
 
+  it('the development server writes no request line for the callback, and still writes the others', async () => {
+    const { logging } = (await import('../next.config.ts')).default;
+    // Next's own rule for a request line, on the configured logging.
+    const { ignoreLoggingIncomingRequests } = await import('next/dist/server/dev/log-requests.js');
+    const silent = (url: string) => ignoreLoggingIncomingRequests({ url } as Parameters<typeof ignoreLoggingIncomingRequests>[0], logging || undefined);
+    expect(silent('/v1/sso/callback?code=c&state=s')).toBe(true);
+    expect(silent('/v1/sso/callback')).toBe(true);
+    for (const url of ['/roster', '/sso/return', '/sign-in?institution=x']) expect(silent(url), url).toBe(false);
+    // Server action arguments stay unprinted.
+    expect(logging && logging.serverFunctions).toBe(false);
+  });
+
   it('the matcher skips the callback path and nothing beside it', () => {
     const re = matcher();
     expect(re.test('/v1/sso/callback')).toBe(false);
