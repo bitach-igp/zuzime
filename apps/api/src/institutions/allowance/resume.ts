@@ -6,6 +6,8 @@
 // The row is then written by `recordPayment` (T-1292 rule 4: the row follows the transfer, a `paid` row never changes). A pending row
 // with NO transfer under its key sent nothing to the bank and is recorded `failed` with `not_sent`, in one transaction under the LEG
 // lock the T-1284 driver takes on the key, after checking again that no transfer exists. A leg that may still land is never `failed`.
+// A leg still `created` that can no longer start (the member closed, or the institution's home changed) ends `failed` unsent (T-2118), so its
+// row is final and its run can close. With `wallet.perDiem` off nothing is ended.
 //
 // Locks: the leg lock and the run lock are never held together, and `creditPerDiem` never runs while the run lock is held. The run is
 // closed in its own transaction under the run lock `recordRun` takes (`allowance-run:{workflowId}`), only when the latest attempt's
@@ -14,9 +16,11 @@ import { DomainError, type Money } from '@zuz/domain';
 import type { SqlClient } from '../../db.ts';
 import { openCase } from '../../ops/cases.ts';
 import { enqueue } from '../../transfers/outbox.ts';
-import { creditPerDiem, type PerDiemCreditDeps } from '../../wallet/per-diem-credit.ts';
+import { PER_DIEM_FLAG } from '../../wallet/member-accounts.ts';
+import { anyClosed } from '../../wallet/member-closed.ts';
+import { creditNote, creditPerDiem, type PerDiemCreditDeps } from '../../wallet/per-diem-credit.ts';
 import { lockLeg } from '../../wallet/per-diem-leg.ts';
-import { ENDED_KIND, lockRun, RAIL_KIND, STARTED_KIND, STORED_NOTE } from './activities.ts';
+import { CLOSED_END, ENDED_KIND, endUnsent, lockRun, RAIL_KIND, STARTED_KIND, STORED_NOTE } from './activities.ts';
 import type { AllowanceActivities } from './workflow.ts';
 
 export interface ResumeDeps extends PerDiemCreditDeps {
@@ -27,7 +31,7 @@ export interface ResumeDeps extends PerDiemCreditDeps {
 export interface ResumeResult {
   /** Rows that were `pending` and are now `paid`. */
   paid: number;
-  /** Rows now `failed` with the bank's reason (a final refusal). */
+  /** Rows now `failed`: the bank's final refusal, or a payment ended before the bank was asked. */
   failed: number;
   /** Rows recorded `failed` with `not_sent` (no transfer existed under the key). */
   notSent: number;
@@ -38,6 +42,8 @@ export interface ResumeResult {
 }
 
 export const NOT_SENT = 'not_sent';
+/** The failure code of a leg ended unsent because the institution's per-diem home is another one than it was made against (T-2118). */
+export const HOME_CHANGED = 'home_changed';
 /** The case a pending row opens when this worker cannot drive it (never a failure of the payment): finance or engineering looks at the key. */
 export const RESUME_BLOCKED_CASE = 'allowance_resume_blocked';
 export const resumeBlockedKey = (transferKey: string): string => `allowance-resume:${transferKey}`;
@@ -113,6 +119,11 @@ async function resumeRow(deps: ResumeDeps, row: PendingRow, now: Date): Promise<
     await block(deps, row, now, 'ledger_transfer');
     return 'pending';
   }
+  // The end is read back below: `creditPerDiem` answers a failed leg with its code and no bank call.
+  if (t.state === 'created' && (await deps.flags.isOn(PER_DIEM_FLAG))) {
+    const end = await cannotStart(deps, stored[1]!, member, t.note!);
+    if (end) await endUnsent(deps.transfers, t.id, end, now);
+  }
   let status: 'paid' | 'failed' | 'pending' = 'pending';
   let reason: string | undefined;
   try {
@@ -134,6 +145,18 @@ async function resumeRow(deps: ResumeDeps, row: PendingRow, now: Date): Promise<
   const after = await deps.db.query<{ status: string }>('select status from org.allowance_payment where workflow_id = $1 and member_party_id = $2', [wf, member]);
   const written = after.rows[0]?.status;
   return written === 'paid' ? 'paid' : written === 'failed' ? 'failed' : 'pending';
+}
+
+/**
+ * Why a `created` leg can no longer start, the first that holds, or `undefined`. A home that reads `undefined` is not a changed one. A read that
+ * fails throws, so nothing is ended on it.
+ */
+async function cannotStart(deps: ResumeDeps, enrolmentId: string, memberPartyId: string, note: string): Promise<{ failureCode: string; reason: string } | undefined> {
+  if (await anyClosed(deps.db, [memberPartyId])) return CLOSED_END;
+  const m = await deps.db.query<{ institution_id: string }>('select institution_id from org.member where id = $1', [enrolmentId]);
+  const institutionId = m.rows[0]?.institution_id;
+  const home = institutionId ? await deps.homeOf(institutionId) : undefined;
+  return home !== undefined && creditNote(enrolmentId, home) !== note ? { failureCode: HOME_CHANGED, reason: 'home changed' } : undefined;
 }
 
 /**

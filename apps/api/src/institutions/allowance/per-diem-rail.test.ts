@@ -52,6 +52,8 @@ let acts: PostgresAllowanceActivities;
 let transfers: TransferService;
 let sim: SpySim;
 let flagOn = true;
+/** An institution whose home answers another chapter from here on. */
+const movedHomes = new Map<string, string>();
 let clock = NOW;
 let n = 0;
 /** The finance stop of a school's schedule: `stopped`, or the refusal's status and reason. */
@@ -75,7 +77,8 @@ beforeAll(async () => {
   sim = new SpySim();
   const flags = { isOn: async (k: string) => k === 'wallet.perDiem' && flagOn, keys: () => ['wallet.perDiem'] } as unknown as StaticFlags;
   const credit = new InstitutionCredit(db, approvals, audit, kyb);
-  const homeOf = perDiemHome({ banking, kyb, provider: PROVIDER });
+  const realHome = perDiemHome({ banking, kyb, provider: PROVIDER });
+  const homeOf: typeof realHome = async (institutionId, client) => movedHomes.get(institutionId) ?? realHome(institutionId, client);
   acts = new PostgresAllowanceActivities(db, ledger, accounts, approvals, transfers, credit, () => clock, {
     flags,
     port: sim,
@@ -526,6 +529,32 @@ describe('a stop and the per-diem rail (T-2112, TST-INS-029, REQ-INS-029)', () =
     expect(await runRow(s)).toMatchObject({ status: 'failed' });
     expect(await stop(s)).toBe('stopped');
     await resume();
+    expect(movesFor(s)).toHaveLength(0);
+    expect(await bal(a.account!)).toBe(0n);
+  });
+
+  it.each(['MEMBER_CLOSED', 'home_changed'] as const)('%s (T-2118): a leg left `created` holds the stop until the resume pass ends it; a rerun of the date answers that reason and the bank is never asked', async (cause) => {
+    const s = await school();
+    const a = await student(s);
+    sim.moves = [];
+    const spy = vi.spyOn(transfers, 'apply').mockRejectedValue(new Error('the process ended'));
+    try {
+      expect(await go(s)).toMatchObject({ status: 'running', pending: 1 });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await leg(keyOf(s, a))).toEqual({ state: 'created', failure_code: null });
+    if (cause === 'MEMBER_CLOSED') await close(a.party);
+    else movedHomes.set(s.id, 'h:another-home');
+    expect(await stop(s)).toBe(inProgress);
+    await resume();
+    expect(await leg(keyOf(s, a))).toEqual({ state: 'failed', failure_code: cause });
+    expect(await payment(s, a)).toMatchObject({ status: 'failed', error: cause });
+    expect(await runRow(s)).toMatchObject({ status: 'failed', failures: 1 });
+    expect(await go(s)).toMatchObject({ status: 'failed', paid: 0, pending: 0, failures: 1 });
+    await expect(acts.payMember(s.wf, keyOf(s, a), a.party, amount, 1)).rejects.toMatchObject({ name: 'PaymentRejected', reason: cause });
+    expect(await payment(s, a)).toMatchObject({ status: 'failed', error: cause });
+    expect(await stop(s)).toBe('stopped');
     expect(movesFor(s)).toHaveLength(0);
     expect(await bal(a.account!)).toBe(0n);
   });
