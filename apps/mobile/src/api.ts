@@ -595,8 +595,8 @@ export interface PerDiemSendApi {
    * otherwise, only `definiteRefusal` is an answer.
    */
   send(enrolmentId: string, input: Schemas['TransferRequest'], idempotencyKey: string, partyId: string): Promise<PerDiemSend>;
-  /** The newest 50 sends of one enrolment. */
-  sends(enrolmentId: string): Promise<{ items: readonly PerDiemSend[] }>;
+  /** The newest 50 sends of one enrolment, and the server's time of the answer (T-2049); an older API sends no time. */
+  sends(enrolmentId: string): Promise<{ items: readonly PerDiemSend[]; serverTime?: string }>;
   getSend(enrolmentId: string, sendId: string): Promise<PerDiemSend>;
   cancelSend(enrolmentId: string, sendId: string, idempotencyKey: string): Promise<PerDiemSend>;
 }
