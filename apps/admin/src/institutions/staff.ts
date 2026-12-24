@@ -1,4 +1,4 @@
-// An institution's staff (T-1801, REQ-ADM-004): what the staff page and its route decide, apart from rendering. The API holds every
+// An institution's staff (T-1801, T-1817, REQ-ADM-004, REQ-AUTH-008): what the staff page and its route decide, apart from rendering. The API holds every
 // rule; the role and asker checks here only choose which forms to show. Lengths are counted as the API counts them: trimmed, in UTF-16 units.
 import { isUuidShape } from '@zuz/domain';
 import type { AddStaffInput, AdminActor, AdminDataError, InstitutionStaffRole, InstitutionStaffRow, StaffGrantRow } from '../data/types.ts';
@@ -6,6 +6,9 @@ import type { AddStaffInput, AdminActor, AdminDataError, InstitutionStaffRole, I
 export const STAFF_ROLES: readonly InstitutionStaffRole[] = ['staff', 'finance', 'admin'];
 
 export const canManageStaff = (actor: AdminActor): boolean => actor.roles.includes('admin');
+
+/** Ending an institution sign-in link is for an admin, on a row that says it has one (T-1817). */
+export const canEndSsoLink = (m: InstitutionStaffRow, actor: AdminActor): boolean => canManageStaff(actor) && m.ssoLinked === true;
 
 const sameId = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
@@ -76,7 +79,20 @@ const DONE_WORDS: Record<string, string> = {
   approved: 'Approved. The role applies now; it reaches their sign-in at the next one.',
   approval_recorded: 'Your approval is recorded. The grant still needs another admin.',
 };
-export const staffDoneWords = (code: string | undefined): string | undefined => (code && Object.hasOwn(DONE_WORDS, code) ? DONE_WORDS[code] : undefined);
+/** The two answers to ending a sign-in link (T-1817); each is followed by the count of sessions the press ended. */
+const SSO_DONE_WORDS: Record<string, string> = {
+  sso_unlinked: 'The institution sign-in link has ended.',
+  sso_already_ended: 'The link had already ended; sessions were ended again.',
+};
+/** `sessions` travels in the address, so only a plain number is printed. */
+export function staffDoneWords(code: string | undefined, sessions?: string): string | undefined {
+  if (!code) return undefined;
+  if (Object.hasOwn(SSO_DONE_WORDS, code)) return /^\d{1,9}$/.test(sessions ?? '') ? `${SSO_DONE_WORDS[code]} Sessions ended: ${sessions}.` : SSO_DONE_WORDS[code];
+  return Object.hasOwn(DONE_WORDS, code) ? DONE_WORDS[code] : undefined;
+}
+
+export const UNLINK_UNKNOWN_WORDS =
+  'No clear answer came back, so the link may or may not have ended and their sessions may still be open. Press End the link again: it is safe to repeat.';
 
 export const ADD_UNKNOWN_WORDS =
   'No clear answer came back, so this person may or may not have been added or the approval asked for. Press Add staff again without changing anything: the same press cannot ask twice. Or look at the staff list and the open grants first.';
@@ -120,4 +136,12 @@ export function addStaffRetryPage(back: string, typed: AddStaffTyped, words: str
   const v = (s: string | undefined) => escapeHtml(s ?? '');
   const options = STAFF_ROLES.map((r) => `<option value="${r}"${typed.role === r ? ' selected' : ''}>${r}</option>`).join('');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Add staff</title></head><body><main><h1>Add staff</h1><p role="alert">${escapeHtml(words)}</p><form method="post" action="${v(back)}/actions"><input type="hidden" name="action" value="add"><input type="hidden" name="key" value="${v(typed.key)}"><p><label>Party id<br><input name="partyId" maxlength="36" required value="${v(typed.partyId)}"></label></p><p><label>Role<br><select name="role">${options}</select></label></p><p><label>Reason<br><input name="reason" dir="auto" maxlength="500" required value="${v(typed.reason)}"></label></p><p><button type="submit">Add staff</button></p></form><p><a href="${v(back)}">Back to staff</a></p></main></body></html>`;
+}
+
+/**
+ * The press to end a sign-in link given back after no clear answer (T-1817): the list may already show no link while sessions are still
+ * open, so the same press must stay reachable. In the answer's body, never in an address. `back` is the staff page's path.
+ */
+export function endLinkRetryPage(back: string, partyId: string, reason: string, words: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>End the link</title></head><body><main><h1>End the link</h1><p role="alert">${escapeHtml(words)}</p><form method="post" action="${escapeHtml(back)}/actions"><input type="hidden" name="action" value="unlink"><input type="hidden" name="partyId" value="${escapeHtml(partyId)}"><p><label>Reason<br><input name="reason" dir="auto" maxlength="500" required value="${escapeHtml(reason)}"></label></p><p><button type="submit">End the link</button></p></form><p><a href="${escapeHtml(back)}">Back to staff</a></p></main></body></html>`;
 }

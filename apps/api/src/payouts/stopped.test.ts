@@ -14,6 +14,7 @@ import { AccountService } from '../ledger/accounts.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { decideKyb } from '../test-institution.ts';
 import { TransferService, type Transfer } from '../transfers/service.ts';
 import { CHECKING_TEMPLATE, COOL_OFF_MS, FAILED_TEMPLATE, PayoutService, runPayout, type PayoutInput, type PayoutRun } from './service.ts';
 
@@ -75,7 +76,7 @@ function service(stopAfter = 0): { payouts: PayoutService; approvals: ApprovalSe
   const ledger = new PostgresLedger(base);
   const [approvals, accounts, transfers] = [new ApprovalService(base), new AccountService(base, ledger), new TransferService(base, 'IL')];
   const noticeGate = { send: ((...a) => (stopped ? Promise.reject(new Error('process stopped')) : s.noticeGate.send(...a))) as typeof s.noticeGate.send };
-  return { approvals, accounts, transfers, stopped: () => stopped, payouts: new PayoutService({ db: base, port, ledger, accounts, transfers, approvals, noticeGate, flags, provider: 'simulator', kyb: s.kybGate, payoutAccounts: s.payoutAccounts }) };
+  return { approvals, accounts, transfers, stopped: () => stopped, payouts: new PayoutService({ db: base, port, ledger, accounts, transfers, approvals, noticeGate, flags, provider: 'simulator', kyb: s.kybGate, payoutAccounts: s.payoutAccounts, identity: s.identity, staffOf: s.staffOf }) };
 }
 
 const rows = async <T,>(sql: string, args: unknown[]) => (await db.query<T>(sql, args)).rows;
@@ -85,8 +86,12 @@ async function start(minor = SMALL, o: { institution?: boolean; known?: boolean 
   const party = uuidv7();
   const key = `t2005-${++seq}-payout`;
   const accounts = app.services.accounts;
-  if (o.institution) await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
-  else {
+  const finance = uuidv7();
+  if (o.institution) {
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
+    await decideKyb(db, party);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [finance, party]);
+  } else {
     await app.services.identity.createUser({ partyId: party, phone: `+97250200${String(1000 + seq)}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });
     await app.services.identity.upsertDevice({ partyId: party, deviceId: `d-${seq}`, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: `ExponentPushToken[t2005-${seq}]` });
   }
@@ -96,7 +101,7 @@ async function start(minor = SMALL, o: { institution?: boolean; known?: boolean 
   const payeeId = uuidv7();
   await db.query(`insert into ops.payee (id, party_id, iban, iban_last4, name, bank_code, validated_at, created_at, first_settled_at) values ($1, $2, $3, '9999', 'Yeshivat Example', null, $4, $4, $5)`, [payeeId, party, IBAN, now, o.known ? now : null]);
   const body = { payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: toWire(money(minor, 'ILS')), reference: 'tuition' };
-  const input: PayoutInput = { partyId: party, source: o.institution ? { kind: 'institution', requestedBy: uuidv7(), requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(minor, 'ILS'), reference: 'tuition' };
+  const input: PayoutInput = { partyId: party, source: o.institution ? { kind: 'institution', requestedBy: finance, requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(minor, 'ILS'), reference: 'tuition' };
   const row = () => app.services.transfers.byKey(key);
   const live = async () => (await row())!;
   const listed = async (at = now) => (await service().payouts.resumable(at, 100_000)).some((t) => t.idempotencyKey === key);
@@ -297,16 +302,18 @@ describe('the worker finishes a payout that stopped (T-2005, TST-PO-002)', () =>
     expect(await p.told()).toEqual(['PAYOUT_FAILED']);
   });
 
-  it('an institution\'s payout with no approval request, and one that waits for a second person, are not taken', async () => {
+  it('an institution\'s payout with no approval request is taken once it has not changed for 5 minutes; one that waits for a second person is not', async () => {
     const [unnamed, waiting] = [await start(SMALL, { institution: true }), await start(600_000n, { institution: true, known: true })];
     const t = await app.services.transfers.create({ idempotencyKey: unnamed.key, kind: 'payout', fromPartyId: unnamed.party, amount: unnamed.input.amount, note: 'tuition' }, now);
     expect((await runPayout(service().payouts, waiting.input, waiting.key, now)).waiting).toBe('approval');
+    advance(4 * MIN);
+    expect(await unnamed.listed()).toBe(false);
     advance(2 * DAY);
-    expect([await unnamed.listed(), await waiting.listed()]).toEqual([false, false]);
+    expect([await unnamed.listed(), await waiting.listed()]).toEqual([true, false]);
     // The same between the two steps of a cool-off.
     await app.services.transfers.apply(t.id, 'submit', now);
     advance(2 * DAY);
-    expect(await unnamed.listed()).toBe(false);
+    expect(await unnamed.listed()).toBe(true);
   });
 
   /** An institution's payout whose request stopped between its approval request and the requester's own approval. */

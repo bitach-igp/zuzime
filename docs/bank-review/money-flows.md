@@ -551,6 +551,12 @@ the API's member payout, which no recording shows.
   once. The rail is asked again under the same key only within 12 hours of the `payout` journal and never once it has given a
   reference; after that a person asks the bank, with the money still on the journal. A payout that still fails with an error a day after
   its last step is put in front of a person. With `payouts.nium` off the sweep sends no payout that was not sent before.
+- The person who asked is recorded with the payout's transfer and stays its requester, whoever repeats the request (T-2026). A payout
+  with no `payout` journal yet is sent only while the checks of its request hold, read again by the run that would send it
+  (`PayoutService.blocked`): the requester is under no account recovery hold and, for an institution's, is still its finance staff and
+  its KYB decision opens payouts. While one does not hold nothing is posted to the rail: one with nothing set aside fails after 24
+  hours, one with money set aside keeps it there and, 24 hours after it was set aside, is put in front of a person once. An approval
+  needs `payouts.nium` on; a rejection does not.
 - A payout the bank has is also read by the worker until it ends, when no message tells its end (T-2020,
   `apps/api/src/payouts/follow.ts`), with the flag off too. A final status of this payout, amount and currency books as a message's
   does: settled posts nothing more, failed posts the two reversals below. No other answer posts or returns anything. One not
@@ -580,7 +586,8 @@ Tests: TST-PO-001 (`apps/api/src/payouts/service.test.ts:75`; `apps/api/src/payo
 TST-PO-002 (`apps/api/src/payouts/service.test.ts:90`, `:129`, `:150`, `:175`;
 `apps/worker/src/payouts/payout-workflow.test.ts:51`, `:88`), a payout that stopped
 (`apps/api/src/payouts/stopped.test.ts`, `apps/api/src/payouts/stopped.pg.test.ts`), a payout read to its end
-(`apps/api/src/payouts/follow.test.ts`, `apps/api/src/payouts/follow.pg.test.ts`), institution payouts
+(`apps/api/src/payouts/follow.test.ts`, `apps/api/src/payouts/follow.pg.test.ts`), the requester and the checks before sending
+(`apps/api/src/payouts/requester.test.ts`), institution payouts
 (`apps/api/src/payouts/handlers.test.ts:85`, `:99`, `:116`, `:128`, `:146`), and the recording's own asserts
 (`apps/demo/src/record/rec-13-14.spec.ts`).
 

@@ -5,6 +5,7 @@
 import { DomainError, uuidv7 } from '@zuz/domain';
 import type { Load as VendorLoad } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
+import type { CaseKind } from '../ops/cases.ts';
 import type { Transfer } from '../transfers/service.ts';
 
 /** The kinds this file opens (T-1765), one constant each: the ops queue lists them by these names. */
@@ -36,7 +37,7 @@ export const paidAfterFailureKey = (transferId: string): string => `load-paid-af
 export const paidTwiceKey = (transferId: string): string => `load-paid-twice:${transferId}`;
 
 export interface ReopenableCase {
-  kind: string;
+  kind: CaseKind;
   dedupeKey: string;
   severity: 'low' | 'medium' | 'high' | 'critical';
   payload: Record<string, unknown>;

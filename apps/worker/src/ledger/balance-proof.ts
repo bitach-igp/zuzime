@@ -4,7 +4,7 @@
 // It never "fixes" anything: corrections are reversing journals with two-person approval.
 import type { Currency } from '@zuz/domain';
 import type { Database, SqlClient } from '@zuz/api/db';
-import { openCase } from '@zuz/api/ops/cases';
+import { openCase, type CaseKind } from '@zuz/api/ops/cases';
 
 export interface BalanceBreak {
   accountId: string;
@@ -77,7 +77,7 @@ export class BalanceProof {
   }
 
   /** One case per dedupe key; re-runs the same night do not duplicate. */
-  private async openCase(now: Date, kind: string, dedupeKey: string, payload: Record<string, string>): Promise<void> {
+  private async openCase(now: Date, kind: CaseKind, dedupeKey: string, payload: Record<string, string>): Promise<void> {
     await openCase(this.db, { kind, dedupeKey, severity: 'high', payload, now });
   }
 }

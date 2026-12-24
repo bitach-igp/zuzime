@@ -86,8 +86,11 @@ export class TransferService {
     this.metrics = guarded(metrics);
   }
 
-  /** Idempotent by key: a replayed create returns the existing transfer unchanged (REQ-PAY-005). */
-  async create(input: CreateTransferInput, now: Date, guard?: (tx: SqlClient) => Promise<void>): Promise<Transfer> {
+  /**
+   * Idempotent by key: a replayed create returns the existing transfer unchanged (REQ-PAY-005). `record` (T-2026) writes what belongs to the new
+   * row in the same transaction, with its id; a create that answers an existing transfer does not run it.
+   */
+  async create(input: CreateTransferInput, now: Date, guard?: (tx: SqlClient) => Promise<void>, record?: (tx: SqlClient, id: string) => Promise<void>): Promise<Transfer> {
     if (input.amount.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'Amount must be positive');
     const c = input.conversion;
     if (c && (c.received.minor <= 0n || c.received.currency === input.amount.currency || c.markupBps < 0n || c.rateScaled <= 0n)) throw new DomainError('VALIDATION_FAILED', 'A conversion receives a positive amount in the other currency');
@@ -105,6 +108,7 @@ export class TransferService {
         );
         await tx.query('insert into ops.transfer_event (transfer_id, from_state, to_state, at) values ($1, null, $2, $3)', [id, 'created', now]);
         await enqueue(tx, 'transfer', id, 'transfer.created', { kind: input.kind, amount: input.amount, fromPartyId: input.fromPartyId, toPartyId: input.toPartyId, ...(c ? { received: c.received, rateVersion: c.rateVersion } : {}) });
+        if (record) await record(tx, id);
       });
     } catch (e) {
       if (isPgError(e, PG.UNIQUE_VIOLATION)) return (await this.byKey(input.idempotencyKey))!;
