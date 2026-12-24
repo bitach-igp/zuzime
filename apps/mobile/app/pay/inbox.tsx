@@ -1,5 +1,6 @@
 // M18 request inbox: what the member owes (pay or decline) and what they asked for, then history.
 // Names and notes are other members' text: shown as written.
+// T-1960: paying like an earlier send asks first; a screen that was left while the lists were read pays nothing.
 import { useEffect } from 'react';
 import { View } from 'react-native';
 import { Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
@@ -7,6 +8,7 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useTheme } from '../../src/theme.ts';
 import { useSession } from '../../src/session.ts';
+import { RepeatNotice } from './confirm.tsx';
 import { PerDiemNotice, usePayModel } from './index.tsx';
 import { askedByLine, askLine, formatMoney, inboxView, partyIdOf, type PayModel } from './pay.model.ts';
 
@@ -19,7 +21,10 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const th = useTheme();
-  useEffect(() => void model.load(), [model]);
+  useEffect(() => {
+    void model.load();
+    return () => model.leave();
+  }, [model]);
   if (s.mode === 'loading') {
     return (
       <Screen title={t('pay.inbox.title', locale)} testID="screen-pay-inbox">
@@ -35,6 +40,7 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
   return (
     <Screen writing={s.busy} title={t('pay.inbox.title', locale)} testID="screen-pay-inbox">
       <PerDiemNotice model={model} />
+      <RepeatNotice model={model} />
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="inbox-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="inbox-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="inbox-notice" /> : null}
