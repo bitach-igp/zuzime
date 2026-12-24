@@ -7,7 +7,8 @@
 //   create whose answer was lost). Our own records (the KeyLedger) say which PARTY a mobile belongs to: a different party
 //   asking for it is DUPLICATE_MOBILE with no request sent. The mobile's entry is claimed by insert-if-absent before the first request
 //   and then read back (T-2050), so of two parties asking at once one holds it, and it stays with that party whatever the vendor answers.
-//   A party already bound claims it on its next call. A store may keep the first write of a key only, so the account id, learnt
+//   A party already bound claims it on its next call. Staff may release a claim the vendor holds no contact for (T-2051, `mobile-hold.ts`), and a contact has one owner.
+//   A store may keep the first write of a key only, so the account id, learnt
 //   after the party is bound, has an entry of its own: `member:account:<party>` (T-2044). One held inside the party entry is read too. If the ledger is lost, a contact found by mobile is adopted
 //   whoever it was made for: the vendor holds no party, so that case cannot be told apart.
 // - An account create takes a body `idempotencyKey` (a UUID v4, `uuidFromKey` of the contact id, so a retry sends the same one)
@@ -32,10 +33,12 @@ import {
   type FundingAccountView,
   type FundingChapterView,
   type FundingTransaction,
+  type ReleaseMobileResult,
 } from '@zuz/ports';
 import type { CrowdedClient } from './client.ts';
 import { guardLedger, InMemoryKeyLedger, type KeyLedger } from './institution-banking.ts';
 import { callCrowded, chapterPath, createAccount, findOrCreateContact, readAccount, type AccountScope, type ContactErrors, type ContactFailureCode } from './contact-accounts.ts';
+import { claimMobile, contactIsFor, mobileState, ownContact, releaseTurn, vendorHoldsMobile } from './mobile-hold.ts';
 import { E164, EMAIL, fromCents, fundingRef, isRecord, low, macOf, parseFundingRef, rowText, str, text, validDate } from './map.ts';
 
 export interface CrowdedMemberAccountsOptions {
@@ -112,7 +115,7 @@ export class CrowdedMemberAccounts implements FundingAccountPort {
     const inputMac = this.mac('input', v.partyId, dataMac);
     const keyK = `member:key:${idempotencyKey}`;
     const partyK = `member:party:${v.partyId}`;
-    const mobileK = `member:mobile:${this.mac('mobile', v.mobile)}`;
+    const mobileK = this.mobileKey(v.mobile);
 
     const bound = await this.ledger.get(keyK);
     if (bound && bound.body !== inputMac) return fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
@@ -121,26 +124,45 @@ export class CrowdedMemberAccounts implements FundingAccountPort {
 
     let binding = party?.result as Binding | undefined;
     if (!binding) {
-      // The mobile is claimed BEFORE any request, and the entry is read back: the first party to write it keeps it (T-2050).
-      await this.claim(mobileK, { body: '', result: v.partyId });
-      if ((await this.ledger.get(mobileK))?.result !== v.partyId) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      // The mobile is claimed BEFORE any request, and read back: the first party to write it keeps it (T-2050), until staff release it.
+      if ((await claimMobile(this.ledger, mobileK, v.partyId)) !== v.partyId) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       const contactId = await this.call(() => findOrCreateContact(this.scope, v), { refusal: true });
+      // Read after the contact is in hand (T-2051): once a mobile was released, the contact found with it may be another caller's.
+      if ((await mobileState(this.ledger, mobileK)).released && !(await this.call(() => contactIsFor(this.scope, contactId, v)))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      if (!(await ownContact(this.ledger, this.contactKey(contactId), v.partyId))) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       binding = { contactId };
       await this.ledger.put(partyK, { body: dataMac, result: binding });
     } else {
-      // A bound party's mobile is the one in this call (its details matched above). A party recorded with no claim gets one (T-2050).
-      await this.claim(mobileK, { body: '', result: v.partyId });
+      await ownContact(this.ledger, this.contactKey(binding.contactId), v.partyId);
     }
+    // A bound party's mobile is the one in this call (its details matched above). It is held again where a claim is missing (T-2050)
+    // or was released while this call was in flight (T-2051).
+    await claimMobile(this.ledger, mobileK, v.partyId);
 
     const result = await this.call(() => this.resolve(binding!, `member:account:${v.partyId}`));
     if (!bound) await this.ledger.put(keyK, { body: inputMac, result: null });
     return result;
   }
 
-  /** Insert if absent; a ledger without the atomic form reads, then writes. */
-  private async claim(k: string, entry: { body: string; result: unknown }): Promise<void> {
-    if (this.ledger.putIfAbsent) await this.ledger.putIfAbsent(k, entry);
-    else if (!(await this.ledger.get(k))) await this.ledger.put(k, entry);
+  private mobileKey(mobile: string): string {
+    return `member:mobile:${this.mac('mobile', mobile)}`;
+  }
+
+  private contactKey(contactId: string): string {
+    return `member:contact:${this.chapterId}:${contactId}`;
+  }
+
+  // ---- releaseMobile ------------------------------------------------------------------------------------------
+
+  async releaseMobile(input: { partyId: string; mobile: string }): Promise<ReleaseMobileResult> {
+    const { partyId, mobile } = input;
+    if (!text(partyId) || typeof mobile !== 'string' || !E164.test(mobile)) return fail('VALIDATION_FAILED', 'partyId and an E.164 mobile are required');
+    const mobileK = this.mobileKey(mobile);
+    const state = await mobileState(this.ledger, mobileK);
+    if (state.holder !== partyId) return { released: false };
+    const binding = (await this.ledger.get(`member:party:${partyId}`))?.result as Binding | undefined;
+    if (await this.call(() => vendorHoldsMobile(this.scope, binding?.contactId, mobile))) return fail('DUPLICATE_MOBILE', 'The funding provider holds a contact with this mobile');
+    return { released: await releaseTurn(this.ledger, mobileK, state.turn, partyId) };
   }
 
   private validate(input: EnsureAccountInput, key: string): Required<Omit<EnsureAccountInput, 'dateOfBirth'>> & { dateOfBirth?: string } {

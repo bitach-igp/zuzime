@@ -28,6 +28,7 @@
 //   UNKNOWN_ACCOUNT                                     -> a bug or a stale ref: NOT_FOUND to a caller
 //   pending                                             -> a state, not an error
 import type { Money } from '@zuz/domain';
+import type { ReleaseMobileResult } from './funding-account.ts';
 
 /** Mapped directly from the vendor's Open, Frozen and Closed. Only `open` is usable. */
 export type MemberAccountStatus = 'open' | 'frozen' | 'closed';
@@ -99,13 +100,15 @@ export interface MemberAccountPort {
   /**
    * Opens the per-diem account for an enrolment in a home. Validation comes before the key, and a call refused by validation stores
    * nothing. A refusal that comes later (the vendor refuses the details, or does not answer) binds no key, but the mobile may already
-   * be held for the subject: that subject may ask again, and a second one gets `DUPLICATE_MOBILE`.
+   * be held for the subject: that subject may ask again, and a second one gets `DUPLICATE_MOBILE` until it is released.
    * - The same key with the same input replays; the same key with different input is `IDEMPOTENCY_CONFLICT` and returns no refs.
    * - A new key for the same subject answers the same refs and the current status (one account per enrolment, not per call).
    * - A second subject whose owner mobile is already used in the same home is `DUPLICATE_MOBILE` and makes nothing; the same
    *   mobile in another home is allowed.
    */
   openAccount(input: OpenMemberAccountInput, idempotencyKey: string): Promise<OpenedMemberAccount>;
+  /** For staff (T-2051): releases a mobile held for an enrolment in a home, by the rules of `FundingAccountPort.releaseMobile`. */
+  releaseMobile?(input: { subjectId: string; homeRef: string; mobile: string }): Promise<ReleaseMobileResult>;
   /** `UNKNOWN_ACCOUNT` for any ref that is not exactly an account ref of this port. */
   account(accountRef: string): Promise<MemberAccountView>;
   /**
