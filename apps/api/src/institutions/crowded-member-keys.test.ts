@@ -29,4 +29,18 @@ describe('CrowdedMemberAccounts over the database key ledger (T-2044)', () => {
     expect(fake.calls.slice(before).filter((c) => c.method !== 'GET')).toEqual([]);
     expect((await ledger.get('member:account:p-1'))?.result).toEqual(expect.any(String));
   });
+
+  it('two processes asking for two parties with one mobile at once: one account, and DUPLICATE_MOBILE for the other (T-2050)', async () => {
+    const fake = new FakeCrowded({ token: TOKEN });
+    const chapterId = fake.seedChapter();
+    const ensure = (n: number) =>
+      new CrowdedMemberAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: fake.fetch }), chapterId, hmacKey: MAC_KEY, ledger: new PostgresVendorKeyLedger(db, 'member-mobile') }).ensureAccount(
+        { partyId: `p-${n}`, firstName: 'Sarah', lastName: 'Cohen', email: `p${n}@example.test`, mobile: '+14155550123' },
+        `ensure-key-000${n}`,
+      );
+    const got = await Promise.allSettled([ensure(1), ensure(2)]);
+    expect(got.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(got.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: 'DUPLICATE_MOBILE' } });
+    expect([fake.count('contacts'), fake.count('accounts')]).toEqual([1, 1]);
+  });
 });
