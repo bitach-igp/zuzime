@@ -70,7 +70,9 @@ export function perDiemSendHandlers(d: PerDiemSendHandlerDeps): Record<'createPe
     listPerDiemSends: route(async (req) => {
       const p = requirePrincipal(req);
       await readsOn();
-      return ok({ items: (await d.service.list(p.partyId, req.params['id'] ?? '')).map(wire) });
+      const items = (await d.service.list(p.partyId, req.params['id'] ?? '')).map(wire);
+      // The clock that stamps `createdAt`, so that a reader never needs its own (T-2049).
+      return ok({ items, serverTime: req.now.toISOString() });
     }),
     getPerDiemSend: route(async (req) => {
       const p = requirePrincipal(req);
