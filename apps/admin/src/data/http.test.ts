@@ -1496,6 +1496,37 @@ describe('the ledger corrections (T-1810)', () => {
   };
   const writes = (data: AdminData) => [() => data.proposeLedgerCorrection(input, WHO, NOW), () => data.approveLedgerCorrection(ID, WHO, NOW), () => data.rejectLedgerCorrection(ID, 'No', WHO, NOW)];
 
+  it('T-1970: keeps the reserve journal to correct next, and ends a conversion with the four calls', async () => {
+    const data = await make();
+    answer = async () => Response.json({ ...executed, reserveToCorrect: ANOTHER });
+    expect((await data.approveLedgerCorrection(ID, WHO, NOW)).reserveToCorrect).toBe(ANOTHER);
+    calls.length = 0;
+    const end = { id: ID, transferId: ANOTHER, reason: 'No fill', vendorFilled: false, statementReference: 'ST-9', status: 'awaiting_second_approval', approvals: 0, required: 2, requestedBy: 'fin-1', expiresAt: '2026-12-30T09:00:00Z' };
+    answer = async () => Response.json({ items: [end] });
+    expect(await data.listFxConversionEnds(ANOTHER, WHO)).toEqual([end]);
+    answer = async () => Response.json(end, { status: 201 });
+    expect(await data.proposeFxConversionEnd({ transferId: ANOTHER, reason: 'No fill', vendorFilled: false, statementReference: 'ST-9', key: 'form-key-1' }, WHO, NOW)).toEqual(end);
+    const ended = { state: 'failed', at: '2026-12-23T09:00:00Z' };
+    answer = async () => Response.json({ ...end, status: 'approved', approvals: 2, ended });
+    expect((await data.approveFxConversionEnd(ID, WHO, NOW)).ended).toEqual(ended);
+    answer = async () => Response.json({ ...end, status: 'rejected' });
+    expect((await data.rejectFxConversionEnd(ID, 'No', WHO, NOW)).status).toBe('rejected');
+    expect(calls.map((c) => [c.method, c.path, c.idem, c.stepUp, c.body])).toEqual([
+      ['GET', `/admin/fx/conversion-ends?transferId=${ANOTHER}`, null, null, undefined],
+      ['POST', '/admin/fx/conversion-ends', 'form-key-1', 'su', { transferId: ANOTHER, reason: 'No fill', vendorFilled: false, statementReference: 'ST-9' }],
+      ['POST', `/admin/fx/conversion-ends/${ID}/approve`, null, 'su', undefined],
+      ['POST', `/admin/fx/conversion-ends/${ID}/reject`, null, 'su', { reason: 'No' }],
+    ]);
+    answer = async () => Response.json({ type: 'about:blank', title: 'Conflict', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'This person already decided' }, { status: 409, headers: { 'content-type': 'application/problem+json' } });
+    await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    for (const reason of ['fill_known', 'settlement_in_force']) {
+      answer = async () => Response.json({ type: 'about:blank', title: 'Conflict', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'Refused', reason }, { status: 409, headers: { 'content-type': 'application/problem+json' } });
+      await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: reason });
+    }
+    answer = async () => new Response('gateway', { status: 502 });
+    await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
   it('lists, proposes with the attempt key, approves and rejects, each write with the step-up', async () => {
     const data = await make();
     answer = async () => Response.json({ items: [row, executed], nextCursor: 'c1' });

@@ -93,8 +93,23 @@ const REASON_WORDS: Record<string, string> = {
   rail_currency: 'The currency is not one this rail carries.',
   amount_differs: 'A deposit recorded by hand for this line has a different amount.',
   kyb_blocked: "The institution's KYB does not allow deposits yet.",
+  reserve_returned: 'The amount set aside for this conversion was returned by a ledger correction, and the conversion has not ended. Finance ends it below with what the vendor\'s statement shows.',
+  settlement_reversed: 'The settlement of this conversion was reversed and its amount is still set aside, so nothing moves by itself. With a ledger correction, correct the reserve journal named below; the conversion then comes back as a returned reserve, which finance ends.',
+  filled_after_end: 'This conversion ended as not converted and the vendor filled it. Nothing is booked for the fill: settle the position with the vendor.',
 };
 export const reasonWords = (reason: unknown): string | undefined => (typeof reason === 'string' ? REASON_WORDS[reason] : undefined);
+
+/** The vendor's fill as a conversion's case carries it (T-1970); anything else is not one. */
+export interface KnownFill {
+  total: Money;
+  rate: string;
+}
+export function knownFill(v: unknown): KnownFill | undefined {
+  const f = v as { total?: { minor?: unknown; currency?: unknown }; rate?: unknown } | null | undefined;
+  const { minor, currency } = f?.total ?? {};
+  if (typeof minor !== 'string' || !/^\d+$/.test(minor) || (currency !== 'ILS' && currency !== 'USD') || typeof f?.rate !== 'string') return undefined;
+  return { total: money(BigInt(minor), currency), rate: f.rate };
+}
 
 const isWorker = (actor: AdminActor): boolean => actor.roles.includes('ops') || actor.roles.includes('finance');
 const isOpen = (c: OpsCase): boolean => c.status === 'open' || c.status === 'investigating';
@@ -171,6 +186,14 @@ export function doneWords(done: string | undefined): string | undefined {
       return 'Resolved.';
     case 'dismissed':
       return 'Dismissed.';
+    case 'fx_asked':
+      return 'Asked. Two other finance people approve it; the second approval ends the conversion.';
+    case 'fx_approved':
+      return 'Approved. One more finance person has to approve.';
+    case 'fx_ended':
+      return 'The conversion has ended and this case is resolved.';
+    case 'fx_rejected':
+      return 'The request is turned down. Nothing changed.';
     case 'recorded':
       return 'Recorded as a deposit. A different finance member approves it; when it posts, this case resolves.';
     default:
@@ -183,6 +206,24 @@ export function errorWords(code: string | undefined): string | undefined {
   switch (code) {
     case undefined:
       return undefined;
+    case 'fx_missing':
+      return 'Say what the statement shows, its reference and why. Nothing was sent.';
+    case 'fx_CONFLICT':
+      return 'Nothing changed: the conversion has ended, its reserve is still held, or this request was already decided. Reload before acting again.';
+    case 'fx_fill_known':
+      return 'Nothing changed: the vendor’s answer on record is a fill, so this cannot be ended as “no fill”.';
+    case 'fx_settlement_in_force':
+      return 'Nothing changed: the member holds both amounts, the settlement and what was set aside. Correct the settlement journal first, with a ledger correction, once the sweep has ended the conversion with it. This case stays open.';
+    case 'fx_FORBIDDEN':
+      return 'Only finance ends a conversion, and someone other than the person who asked approves it.';
+    case 'fx_SAME_APPROVER':
+      return 'You already decided this request.';
+    case 'fx_INVALID':
+      return 'The API refused what was typed. Nothing changed.';
+    case 'fx_NOT_FOUND':
+      return 'There is no such conversion or request.';
+    case 'fx_UNAVAILABLE':
+      return 'No clear answer: it may or may not have been recorded. Reload and read the list before acting again.';
     case 'note_missing':
       return 'Say why in the note.';
     case 'note_too_long':
