@@ -10,6 +10,7 @@
 import { DatabaseUnavailableError } from '../db.ts';
 import { DomainError, fromWire, uuidv7, type Money } from '@zuz/domain';
 import type { ToolCall } from '@zuz/ports';
+import type { EsimUsageRow } from '../addons/esim-usage.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { CardService } from '../cards/service.ts';
 import type { HttpResponse } from '../http.ts';
@@ -26,13 +27,10 @@ const FLAG_FOR_TIER = { T0: 'mcp.enabled', T1: 'mcp.write.enabled', T2: 'mcp.mon
 
 /**
  * The gateway's tools over the app's services. Transactions are the rows of the member's own purse, through its ownership
- * check and the wallet flag, without what the member's page says of the other side of a send (T-1748). The API has no eSIM usage endpoint yet, so that tool answers "not available"
- * rather than an empty list an assistant would read as "nothing happened".
+ * check and the wallet flag, without what the member's page says of the other side of a send (T-1748). eSIM usage is what the
+ * database holds of the member's orders (T-1870).
  */
-export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBody'>; cards: Pick<CardService, 'forParty' | 'setStatus'>; intents: Pick<IntentService, 'propose'>; transactions: Pick<TransactionService, 'page' | 'reversedAmong'> }, now: Date): ToolContext {
-  const unavailable = (what: string): never => {
-    throw new DomainError('PROVIDER_UNAVAILABLE', `${what} is not available to assistants`);
-  };
+export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBody'>; cards: Pick<CardService, 'forParty' | 'setStatus'>; intents: Pick<IntentService, 'propose'>; transactions: Pick<TransactionService, 'page' | 'reversedAmong'>; esimUsage: (partyId: string) => Promise<EsimUsageRow[]> }, now: Date): ToolContext {
   const liveCard = async (partyId: string) => (await d.cards.forParty(partyId)).find((c) => c.status !== 'closed');
   return {
     now,
@@ -54,7 +52,7 @@ export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBod
       const c = await liveCard(partyId);
       return c ? { id: c.id, status: c.status, controls: c.controls as unknown as Record<string, unknown>, last4: c.last4 } : undefined;
     },
-    esimUsage: async () => unavailable('eSIM usage'),
+    esimUsage: d.esimUsage,
     setCardStatus: async (partyId, status, principal) => {
       const c = await liveCard(partyId);
       if (!c) throw new DomainError('NOT_FOUND', 'No card to change');

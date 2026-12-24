@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { TextInput, View, type TextInputProps } from 'react-native';
 import { useTheme } from '../theme.ts';
+import { fontStack } from '../font-stack.ts';
 import { isRtl, useLocale } from '../i18n.ts';
 import { Txt } from './Txt.tsx';
 
@@ -57,7 +58,7 @@ export function TextField({ label, helper, error, testID, onFocus, onBlur, ...in
           padding: th.space[4] - (borderWidth - REST_BORDER),
           color: th.color.text.primary,
           fontSize: th.typography.body.fontSize,
-          fontFamily: locale === 'he' ? th.font.family.hebrew : th.typography.body.fontFamily,
+          fontFamily: fontStack(locale === 'he' ? th.font.family.hebrew : th.typography.body.fontFamily),
           writingDirection: isRtl(locale) ? 'rtl' : 'ltr',
         }}
         {...input}

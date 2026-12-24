@@ -6,6 +6,7 @@ import { useEffect, useRef, type ComponentRef } from 'react';
 import { AccessibilityInfo, Platform, Pressable, StyleSheet, TextInput, useWindowDimensions, View } from 'react-native';
 import type { Currency } from '@zuz/domain';
 import { fitFontSize } from '../fit-text.ts';
+import { fontStack } from '../font-stack.ts';
 import { t, useLocale, type CopyKey, type Locale } from '../i18n.ts';
 import { useTheme } from '../theme.ts';
 import { SegmentedControl } from './SegmentedControl.tsx';
@@ -128,7 +129,7 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
                 color: th.color.text.primary,
                 fontSize: size,
                 letterSpacing: digits.letterSpacing,
-                fontFamily: locale === 'he' ? th.font.family.hebrew : type.fontFamily,
+                fontFamily: fontStack(locale === 'he' ? th.font.family.hebrew : type.fontFamily),
                 fontWeight: type.fontWeight as '700',
                 fontVariant: ['tabular-nums'],
               },
