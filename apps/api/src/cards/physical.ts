@@ -135,7 +135,10 @@ export class PhysicalCardService {
     return this.view(r.rows[0].id, partyId, card);
   }
 
-  /** Activation on delivery: owner only, the last four digits must match, a fresh step-up is the handler's check. */
+  /**
+   * Activation on delivery: owner only, the last four digits must match, a fresh step-up is the handler's check. The issuer's
+   * answer moves only an inactive card. A card that has moved on by then is refused if closed, and otherwise answered as it stands.
+   */
   async activate(partyId: string, cardId: string, last4: string, idempotencyKey: string, now: Date): Promise<PhysicalCardView> {
     if (!LAST4.test(last4)) throw new DomainError('VALIDATION_FAILED', 'last4 must be four digits');
     const r = await this.db.query<Row>(`select * from cards.card where id = $1 and party_id = $2`, [cardId, partyId]);
@@ -145,7 +148,8 @@ export class PhysicalCardService {
     if (row.status === 'active') return this.view(cardId, partyId, undefined, true);
     if (row.status !== 'inactive') throw new DomainError('VALIDATION_FAILED', `A ${row.status} card cannot be activated`);
     const card = await this.provider(() => this.port.activate(row.processor_card_id, { last4 }, idempotencyKey));
-    await this.db.query(`update cards.card set status = $2, updated_at = $3 where id = $1`, [cardId, card.status, now]);
+    const moved = await this.db.query(`update cards.card set status = $2, updated_at = $3 where id = $1 and status = 'inactive' returning id`, [cardId, card.status, now]);
+    if (!moved.rows[0] && (await this.db.query<Row>(`select * from cards.card where id = $1`, [cardId])).rows[0]!.status === 'closed') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
     return this.view(cardId, partyId, card);
   }
 
