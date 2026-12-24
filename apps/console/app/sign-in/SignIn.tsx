@@ -5,14 +5,17 @@
 import { useEffect, useState } from 'react';
 import { t, type Locale } from '../../src/i18n.ts';
 import { loadPersonas, personaAssert, rememberPersona, webAuthnAssert } from '../../src/passkey.ts';
+import { beginSso, type SsoError } from '../../src/sso.ts';
+import { startSso } from '../sso/actions.ts';
 import { beginSignIn, finishSignIn } from './actions.ts';
 
 type Persona = { key: string; name: string };
 type Assert = (options: unknown) => Promise<unknown>;
 
-export function SignIn({ demo, locale }: { demo: boolean; locale: Locale }) {
+export function SignIn({ demo, locale, institution }: { demo: boolean; locale: Locale; institution?: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<'rejected' | 'unavailable' | 'cancelled' | undefined>();
+  const [ssoError, setSsoError] = useState<SsoError | undefined>();
   const [personas, setPersonas] = useState<Persona[]>([]);
 
   useEffect(() => {
@@ -21,9 +24,19 @@ export function SignIn({ demo, locale }: { demo: boolean; locale: Locale }) {
     }
   }, [demo]);
 
+  const viaInstitution = async (id: string) => {
+    setBusy(true);
+    setError(undefined);
+    setSsoError(undefined);
+    const failed = await beginSso(id, startSso, window.sessionStorage, (url) => window.location.assign(url));
+    setSsoError(failed);
+    if (failed) setBusy(false);
+  };
+
   const run = async (assert: Assert) => {
     setBusy(true);
     setError(undefined);
+    setSsoError(undefined);
     try {
       const begun = await beginSignIn();
       if (!begun.ok) return setError(begun.error);
@@ -56,10 +69,20 @@ export function SignIn({ demo, locale }: { demo: boolean; locale: Locale }) {
           }} data-testid="sign-in-passkey">
           {t('signin.passkey', locale)}
         </button>
+        {institution ? (
+          <button type="button" disabled={busy} onClick={() => void viaInstitution(institution)} data-testid="sign-in-sso">
+            {t('signin.sso', locale)}
+          </button>
+        ) : null}
       </div>
       {error ? (
         <p className="error" role="alert" data-testid="sign-in-error">
           {t(`signin.error.${error}`, locale)}
+        </p>
+      ) : null}
+      {ssoError ? (
+        <p className="error" role="alert" data-testid="sign-in-sso-error">
+          {t(`sso.${ssoError}`, locale)}
         </p>
       ) : null}
       {personas.length ? (

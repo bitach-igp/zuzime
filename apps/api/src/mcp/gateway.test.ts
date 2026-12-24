@@ -57,7 +57,7 @@ function toolContext(at: Date): ToolContext {
       ] };
     },
     card: async () => ({ id: 'c1', status: 'active', controls: { atm: false }, last4: '0001' }),
-    esimUsage: async () => [{ iccid: '8997200000000000001', usedMb: 100, totalMb: 5120, expiresAt: '2026-11-20T00:00:00Z' }],
+    esimUsage: async () => [{ iccid: '8997200000000000001', usedMb: 100, totalMb: 5120, expiresAt: '2026-11-20T00:00:00Z', polledAt: '2026-11-01T08:00:00Z' }],
     setCardStatus: async (_m, status) => ({ id: 'c1', status }),
     proposeIntent: async (kind, payload, p) => {
       const i = await intents.propose({ grantId: p.grantId, partyId: p.partyId, kind, payload }, at);

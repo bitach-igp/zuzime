@@ -95,13 +95,37 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * The member's own add-on orders, newest first
+         * @description REQ-MKT-001, REQ-ESIM-001 (T-1834). The caller's own orders alone, newest first, 20 to a page; `nextCursor` is present while there are older ones. `kind` narrows the list; keep it the same from page to page. A `cursor` this API did not give, or a `kind` that is not listed, answers VALIDATION_FAILED. No item carries `fulfilment`: read the one order for it. Answers with every add-on flag off too, so a member always sees what they paid for. Member tokens only.
+         */
+        readonly get: operations["listAddonOrders"];
         readonly put?: never;
         /**
          * Buy an add-on; entitlement credits apply automatically
          * @description REQ-MKT-001, REQ-ESIM-001/002, REQ-INSR-001 (T-0542). Needs a fresh step-up (STEP_UP_REQUIRED, 401). Idempotent; starts the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it charges nothing, so an order not yet charged is answered as created.
          */
         readonly post: operations["createAddonOrder"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/addon-orders/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One of the member's own add-on orders, with the eSIM's activation data
+         * @description REQ-MKT-001, REQ-ESIM-001 (T-1834). The caller's own order; another member's, an unknown id and a malformed one answer the same NOT_FOUND. A fulfilled eSIM order carries `fulfilment` with its activation data, which is shown to the member and not kept or logged by a client. Answers with every add-on flag off too. Member tokens only.
+         */
+        readonly get: operations["getAddonOrder"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5393,6 +5417,49 @@ export interface components {
             /** @enum {string} */
             readonly state: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
         };
+        readonly AddonOrderDetail: {
+            /** Format: date-time */
+            readonly createdAt: string;
+            readonly creditApplied: components["schemas"]["Money"];
+            /** @description The activation data of a fulfilled eSIM, on the one-order read alone */
+            readonly fulfilment?: {
+                readonly iccid?: string;
+                /** Format: uri */
+                readonly installUrl?: string;
+                readonly lpa?: string;
+            };
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly kind: "esim" | "insurance" | "concierge";
+            readonly price: components["schemas"]["Money"];
+            /**
+             * Format: date-time
+             * @description Present on a refunded order
+             */
+            readonly refundedAt?: string;
+            readonly sku: string;
+            /** @enum {string} */
+            readonly state: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+            /** @description The catalogue item's name, which comes from the provider. Show it as plain text. */
+            readonly title: string;
+            /** Format: date-time */
+            readonly updatedAt: string;
+            /** @description An eSIM's data use as last read from its provider; absent until it has been read */
+            readonly usage?: {
+                /** Format: date-time */
+                readonly expiresAt: string;
+                readonly leftPct: number;
+                /** Format: date-time */
+                readonly polledAt: string;
+                readonly totalMb: number;
+                readonly usedMb: number;
+            };
+        };
+        readonly AddonOrderPage: {
+            readonly items: readonly components["schemas"]["AddonOrderDetail"][];
+            readonly nextCursor?: string;
+        };
         readonly AddonOrderRequest: {
             /** @description Required for insurance (REQ-INSR-001) */
             readonly disclosuresAcknowledged?: boolean;
@@ -8637,6 +8704,30 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listAddonOrders: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly kind?: "esim" | "insurance" | "concierge";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of orders */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AddonOrderPage"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly createAddonOrder: {
         readonly parameters: {
             readonly query?: never;
@@ -8662,6 +8753,30 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["AddonOrder"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getAddonOrder: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The order */
+            readonly 200: {
+                headers: {
+                    readonly "Cache-Control"?: "no-store";
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AddonOrderDetail"];
                 };
             };
             readonly default: components["responses"]["Problem"];
