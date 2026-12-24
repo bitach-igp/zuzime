@@ -1,8 +1,8 @@
 // T-1945 (REQ-UX-001, REQ-UX-003, TST-UX-001): the Settings page's reads and its rows.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, type Router } from '../../src/navigation.ts';
-import { createSettingsModel, settingsGroups, type SettingsDeps, type SettingsState } from './settings.model.ts';
+import { createSettingsModel, FLAG_WAIT_MS, settingsGroups, type SettingsDeps, type SettingsState } from './settings.model.ts';
 
 const never = <T>() => new Promise<T>(() => undefined);
 const featureOff = () => Promise.reject(Object.assign(new Error('FEATURE_OFF'), { code: 'FEATURE_OFF', status: 404 }));
@@ -10,7 +10,7 @@ const down = () => Promise.reject(Object.assign(new Error('boom'), { status: 500
 type Way = 'on' | 'off' | 'down' | 'waits';
 const answer = <T>(way: Way, value: T): Promise<T> => (way === 'on' ? Promise.resolve(value) : way === 'off' ? featureOff() : way === 'down' ? down() : never<T>());
 
-type Read = 'preferences' | 'displayName' | 'profile' | 'qualification' | 'referral' | 'signInMethods' | 'capabilities';
+type Read = 'preferences' | 'displayName' | 'profile' | 'qualification' | 'referral' | 'signInMethods' | 'capabilities' | 'grants';
 interface World {
   ways?: Partial<Record<Read, Way>>;
   receive?: string;
@@ -18,10 +18,16 @@ interface World {
   category?: string | null;
   status?: string | null;
   features?: Record<string, boolean>;
+  /** How many assistant grants the member has; none by default. */
+  grants?: number;
+  calls?: Partial<Record<'capabilities' | 'grants', number>>;
 }
 
 function deps(world: World = {}, router: Router = memoryRouter()): SettingsDeps {
   const way = (r: Read) => world.ways?.[r] ?? 'on';
+  const count = (r: 'capabilities' | 'grants') => {
+    if (world.calls) world.calls[r] = (world.calls[r] ?? 0) + 1;
+  };
   return {
     preferences: { get: () => answer(way('preferences'), { receiveCurrency: world.receive ?? 'USD', theme: 'light' }) },
     displayName: { get: () => answer(way('displayName'), world.name === null ? {} : { displayName: world.name ?? 'Dana E.' }) },
@@ -29,7 +35,8 @@ function deps(world: World = {}, router: Router = memoryRouter()): SettingsDeps 
     qualification: { mine: () => answer(way('qualification'), { status: world.status === undefined ? 'verified' : world.status, reason: null }) },
     referral: { mine: () => answer(way('referral'), { code: null }) },
     signInMethods: { list: () => answer(way('signInMethods'), { methods: [], canLink: true }) },
-    capabilities: () => answer(way('capabilities'), { features: world.features ?? { 'wallet.funderLink': true, 'billing.stripe': true } }),
+    capabilities: () => (count('capabilities'), answer(way('capabilities'), { features: world.features ?? { 'wallet.funderLink': true, 'billing.stripe': true } })),
+    grants: { listAgentGrants: () => (count('grants'), answer(way('grants'), { items: Array.from({ length: world.grants ?? 0 }, (_, i) => ({ id: `g${i}` })) })) },
     router,
   } as unknown as SettingsDeps;
 }
@@ -201,5 +208,121 @@ describe('TST-UX-001 where the rows lead (T-1945)', () => {
       'home-your-name': '/settings/name',
       'home-close': '/settings/close',
     });
+  });
+});
+
+describe('TST-AGT-008 the Assistants row (T-1871, REQ-AGT-008)', () => {
+  const FUNDER = { 'wallet.funderLink': true, 'billing.stripe': true };
+  const ON = { ...FUNDER, 'mcp.enabled': true };
+  afterEach(() => void vi.useRealTimers());
+  /** A model loaded with the clock moved on past the longest wait for the capabilities. */
+  async function settled(world: World) {
+    vi.useFakeTimers();
+    const model = createSettingsModel(deps(world));
+    model.load();
+    await vi.advanceTimersByTimeAsync(FLAG_WAIT_MS);
+    return model;
+  }
+  const OFF = { ...FUNDER, 'mcp.enabled': false };
+  const CASES: readonly [string, World, boolean, number][] = [
+    ['flag on, no grants', { features: ON, grants: 0 }, true, 0],
+    ['flag off, one grant', { features: OFF, grants: 1 }, true, 1],
+    ['flag off, no grant', { features: OFF, grants: 0 }, false, 1],
+    ['flag not answered, one grant', { features: FUNDER, grants: 1 }, true, 1],
+    ['capabilities fail, one grant', { ways: { capabilities: 'down' }, grants: 1 }, true, 1],
+    ['capabilities FEATURE_OFF, one grant', { ways: { capabilities: 'off' }, grants: 1 }, true, 1],
+    ['capabilities never answer, one grant', { ways: { capabilities: 'waits' }, grants: 1 }, true, 1],
+    ['capabilities never answer, no grant', { ways: { capabilities: 'waits' }, grants: 0 }, false, 1],
+    ['both fail', { ways: { capabilities: 'down', grants: 'down' }, grants: 1 }, false, 1],
+    ['neither answers', { ways: { capabilities: 'waits', grants: 'waits' }, grants: 1 }, false, 1],
+    ['flag off, grants fail', { features: OFF, ways: { grants: 'down' }, grants: 1 }, false, 1],
+    ['flag off, grants wait', { features: OFF, ways: { grants: 'waits' }, grants: 1 }, false, 1],
+  ];
+  for (const [name, world, shown, reads] of CASES) {
+    it(`${name}: ${shown ? 'shown' : 'hidden'}`, async () => {
+      const calls = {};
+      const s = (await settled({ ...world, calls })).store.get();
+      expect(ids(s).includes('home-assistants')).toBe(shown);
+      expect((calls as NonNullable<World['calls']>).grants ?? 0).toBe(reads);
+      // The other rows are the ones this world has without it.
+      const funder = world.ways?.capabilities ? ['home-funding-links', 'home-family', 'home-funder-entry'] : [];
+      expect(ids(s).filter((id) => id !== 'home-assistants')).toEqual(ALL.filter((id) => !funder.includes(id)));
+    });
+  }
+
+  it('waits three seconds for the capabilities before it reads the grants', async () => {
+    expect(FLAG_WAIT_MS).toBe(3000);
+    vi.useFakeTimers();
+    const calls: NonNullable<World['calls']> = {};
+    const model = createSettingsModel(deps({ ways: { capabilities: 'waits' }, grants: 1, calls }));
+    model.load();
+    await vi.advanceTimersByTimeAsync(FLAG_WAIT_MS - 1);
+    expect(calls.grants).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls.grants).toBe(1);
+    expect(ids(model.store.get())).toContain('home-assistants');
+  });
+
+  const LATE: readonly [string, Record<string, boolean>, number, boolean][] = [
+    ['flag on, no grant', ON, 0, true],
+    ['flag off, one grant', OFF, 1, true],
+    ['flag off, no grant', OFF, 0, false],
+  ];
+  for (const [name, features, grants, shown] of LATE) {
+    it(`capabilities that answer late still fill the funder rows: ${name}`, async () => {
+      vi.useFakeTimers();
+      let answered: (c: { features: Record<string, boolean> }) => void = () => undefined;
+      const model = createSettingsModel({ ...deps({ grants }), capabilities: () => new Promise((r) => (answered = r)) });
+      model.load();
+      await vi.advanceTimersByTimeAsync(FLAG_WAIT_MS);
+      expect(ids(model.store.get())).not.toContain('home-family');
+      answered({ features });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ids(model.store.get())).toEqual(expect.arrayContaining(['home-funding-links', 'home-family', 'home-funder-entry']));
+      expect(ids(model.store.get()).includes('home-assistants')).toBe(shown);
+    });
+  }
+
+  it('with no grants read given, the flag alone decides', async () => {
+    for (const [features, shown] of [[ON, true], [OFF, false]] as const) {
+      const { grants: _, ...without } = deps({ features, grants: 1 });
+      const model = createSettingsModel(without);
+      model.load();
+      await flush();
+      expect(ids(model.store.get()).includes('home-assistants')).toBe(shown);
+      expect(ids(model.store.get())).toContain('home-family');
+    }
+  });
+
+  it('the capabilities are read once a load, for this row and the funder rows alike', async () => {
+    for (const billing of [true, false]) {
+      const calls: NonNullable<World['calls']> = {};
+      const model = createSettingsModel(deps({ features: { 'billing.stripe': billing }, grants: 1, calls }));
+      model.load();
+      await flush();
+      expect(calls.capabilities).toBe(1);
+      expect(ids(model.store.get()).includes('home-family')).toBe(billing);
+      expect(ids(model.store.get())).toContain('home-assistants');
+      model.load();
+      await flush();
+      expect(calls.capabilities).toBe(2);
+    }
+  });
+
+  it('a page read again drops the row until the new reads answer', async () => {
+    const model = await loaded({ grants: 1 });
+    expect(ids(model.store.get())).toContain('home-assistants');
+    model.load();
+    expect(ids(model.store.get())).not.toContain('home-assistants');
+  });
+
+  it('stands in More before Legal, with its words in both languages, and opens the assistants screen', async () => {
+    const s = (await loaded({ grants: 1 })).store.get();
+    for (const locale of ['en', 'he'] as const) {
+      expect(groups(s, locale).at(-1)?.rows.map((r) => r.id)).toEqual(['home-referral', 'home-family', 'home-funder-entry', 'home-assistants', 'home-legal']);
+      expect(rowOf(s, 'home-assistants', locale)).toEqual({ id: 'home-assistants', title: t('grants.title', locale), hint: t('grants.entry.hint', locale), icon: 'shield-check', tint: 'pink', href: '/settings/assistants' });
+    }
+    expect(t('grants.entry.hint', 'en')).toBe('See what they can do, and revoke access');
+    expect(t('grants.entry.hint', 'he')).not.toBe(t('grants.entry.hint', 'en'));
   });
 });

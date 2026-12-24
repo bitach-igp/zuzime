@@ -13,6 +13,7 @@ import type { Database } from '../db.ts';
 import { AccountService } from '../ledger/accounts.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { decideKyb } from '../test-institution.ts';
 import { TransferService } from '../transfers/service.ts';
 import { followPayouts } from './follow.ts';
 import { COOL_OFF_MS, FAILED_TEMPLATE, PayoutService, runPayout, type PayoutInput } from './service.ts';
@@ -85,7 +86,7 @@ function service(o: { stopAfter?: number; provider?: string; market?: 'IL' | 'US
   const ledger = new PostgresLedger(base);
   const [approvals, accounts, transfers] = [new ApprovalService(base), new AccountService(base, ledger), new TransferService(base, o.market ?? 'IL')];
   const noticeGate = { send: ((...a) => (stopped ? Promise.reject(new Error('process stopped')) : s.noticeGate.send(...a))) as typeof s.noticeGate.send };
-  return { stopped: () => stopped, payouts: new PayoutService({ db: base, port: rail, ledger, accounts, transfers, approvals, noticeGate, flags, provider: o.provider ?? 'simulator', kyb: s.kybGate, payoutAccounts: s.payoutAccounts }) };
+  return { stopped: () => stopped, payouts: new PayoutService({ db: base, port: rail, ledger, accounts, transfers, approvals, noticeGate, flags, provider: o.provider ?? 'simulator', kyb: s.kybGate, payoutAccounts: s.payoutAccounts, identity: s.identity, staffOf: s.staffOf }) };
 }
 const follow = (s = service(), outages = 0, limit?: number) => followPayouts(s.payouts, now, outages, limit);
 
@@ -96,8 +97,12 @@ async function start(minor = SMALL, o: { institution?: boolean } = {}) {
   const party = uuidv7();
   const key = `t2020-${++seq}-payout`;
   const accounts = app.services.accounts;
-  if (o.institution) await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
-  else {
+  const finance = uuidv7();
+  if (o.institution) {
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
+    await decideKyb(db, party);
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [finance, party]);
+  } else {
     await app.services.identity.createUser({ partyId: party, phone: `+97250200${String(1000 + seq)}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });
     await app.services.identity.upsertDevice({ partyId: party, deviceId: `d-${seq}`, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: `ExponentPushToken[t2020-${seq}]` });
   }
@@ -106,7 +111,7 @@ async function start(minor = SMALL, o: { institution?: boolean } = {}) {
   await app.services.ledger.post({ idempotencyKey: `t2020-fund-${party}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: FUNDS }, { accountId: own, currency: 'ILS', amountMinor: -FUNDS }] });
   const payeeId = uuidv7();
   await db.query(`insert into ops.payee (id, party_id, iban, iban_last4, name, bank_code, validated_at, created_at, first_settled_at) values ($1, $2, $3, '9999', 'Yeshivat Example', null, $4, $4, $5)`, [payeeId, party, IBAN, now, o.institution ? now : null]);
-  const input: PayoutInput = { partyId: party, source: o.institution ? { kind: 'institution', requestedBy: uuidv7(), requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(minor, 'ILS'), reference: 'tuition' };
+  const input: PayoutInput = { partyId: party, source: o.institution ? { kind: 'institution', requestedBy: finance, requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(minor, 'ILS'), reference: 'tuition' };
   const live = async () => (await app.services.transfers.byKey(key))!;
   const p = {
     party, key, input, live,

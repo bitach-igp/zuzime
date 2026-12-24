@@ -133,7 +133,7 @@ run('a payout that stopped, taken up by two at once on real Postgres (T-2005)', 
       const l = new PostgresLedger(db);
       const transfers = new TransferService(db, 'IL');
       const approvals = new ApprovalService(db);
-      return { transfers, payouts: new PayoutService({ db, port, ledger: l, accounts: new AccountService(db, l), transfers, approvals, noticeGate, flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts }) };
+      return { transfers, payouts: new PayoutService({ db, port, ledger: l, accounts: new AccountService(db, l), transfers, approvals, noticeGate, flags, provider: 'simulator', kyb: base.kybGate, payoutAccounts: base.payoutAccounts, identity: base.identity, staffOf: base.staffOf }) };
     };
     const row = async () => (await new TransferService(owner, 'IL').byKey(key))!;
     const s = service(owner);

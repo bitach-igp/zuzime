@@ -1,12 +1,14 @@
-// The staff page's actions (T-1801, REQ-ADM-004): add, remove, approve. Admins only; the API holds every rule. Each takes a step-up.
+// The staff page's actions (T-1801, REQ-ADM-004): add, remove, approve, and end a sign-in link (T-1817, REQ-AUTH-008). Admins only; the
+// API holds every rule. Each takes a step-up.
 // Remove and approve answer 303 back to the page with a closed code: a second remove answers the same and a second approve is refused,
 // so the person looks at the list and presses again if it still shows. An add that did not go through is answered in place, so the
 // attempt key and what was typed stay: problem+json for the page's script (the form is still on screen), the form itself for a plain post.
+// Ending a link with no clear answer is answered in place the same way, so it can be pressed again.
 // It lives under /actions because Next.js serves a page or a route handler at one path, not both.
 import { isUuidShape } from '@zuz/domain';
 import { getAdminData } from '../../../../../src/data/index.ts';
 import { AdminDataError, StaffOutcomeUnknownError, type AdminActor, type AdminData } from '../../../../../src/data/types.ts';
-import { ADD_UNKNOWN_WORDS, addStaffRetryPage, parseAddStaff, parseRemoveStaff, STAFF_REFUSAL_STATUS, staffErrorWords, staffProblemWords, staffRefusal } from '../../../../../src/institutions/staff.ts';
+import { ADD_UNKNOWN_WORDS, addStaffRetryPage, endLinkRetryPage, parseAddStaff, parseRemoveStaff, STAFF_REFUSAL_STATUS, staffErrorWords, staffProblemWords, staffRefusal, UNLINK_UNKNOWN_WORDS } from '../../../../../src/institutions/staff.ts';
 import { currentActor, problem } from '../../../../../src/ui/actor.ts';
 import { STEP_UP_PROMPT_HEADER } from '../../../../../src/ui/step-up-copy.ts';
 import { withStepUpRoute } from '../../../../../src/ui/step-up-route.ts';
@@ -14,13 +16,16 @@ import { withStepUpRoute } from '../../../../../src/ui/step-up-route.ts';
 const pageOf = (id: string) => `/institutions/${encodeURIComponent(id)}/staff`;
 const to = (location: string) => new Response(null, { status: 303, headers: { location } });
 
+/** An answer that keeps what was typed: problem+json for the page's script, `page` for a plain post. */
+const inPlace = (request: Request, status: number, code: string, words: string, page: () => string): Response =>
+  request.headers.get(STEP_UP_PROMPT_HEADER)
+    ? problem(status, code, words)
+    : new Response(page(), { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+
 async function addStaff(request: Request, id: string, form: (name: string) => string | undefined, data: AdminData, by: AdminActor): Promise<Response> {
   const back = pageOf(id);
   const typed = { partyId: form('partyId'), role: form('role'), reason: form('reason'), key: form('key') };
-  const stay = (status: number, code: string, words: string): Response =>
-    request.headers.get(STEP_UP_PROMPT_HEADER)
-      ? problem(status, code, words)
-      : new Response(addStaffRetryPage(back, typed, words), { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
+  const stay = (status: number, code: string, words: string): Response => inPlace(request, status, code, words, () => addStaffRetryPage(back, typed, words));
   const parsed = parseAddStaff(typed);
   if (!parsed.ok) return stay(422, 'VALIDATION_FAILED', parsed.problems.map(staffProblemWords).join(' '));
   try {
@@ -38,6 +43,20 @@ async function addStaff(request: Request, id: string, form: (name: string) => st
   }
 }
 
+async function endSsoLink(request: Request, id: string, form: (name: string) => string | undefined, data: AdminData, by: AdminActor): Promise<Response> {
+  const back = pageOf(id);
+  const parsed = parseRemoveStaff({ partyId: form('partyId'), reason: form('reason') });
+  if (!parsed.ok) return to(`${back}?problem=${parsed.problems.join(',')}`);
+  try {
+    const { unlinked, sessionsRevoked } = await data.unlinkInstitutionStaffSso(id, parsed.partyId, parsed.reason, by, new Date());
+    return to(`${back}?done=${unlinked ? 'sso_unlinked' : 'sso_already_ended'}&sessions=${sessionsRevoked}`);
+  } catch (e) {
+    if (!(e instanceof AdminDataError)) throw e;
+    if (e instanceof StaffOutcomeUnknownError) return inPlace(request, 503, 'OUTCOME_UNKNOWN', UNLINK_UNKNOWN_WORDS, () => endLinkRetryPage(back, parsed.partyId, parsed.reason, UNLINK_UNKNOWN_WORDS));
+    return to(`${back}?error=${staffRefusal(e.code, e.field)}`);
+  }
+}
+
 async function post(request: Request, ctx: { params: Promise<{ id: string }> }): Promise<Response> {
   const { id } = await ctx.params;
   const back = pageOf(id);
@@ -50,6 +69,7 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
   const data = await getAdminData();
   const action = form('action');
   if (action === 'add') return addStaff(request, id, form, data, by);
+  if (action === 'unlink') return endSsoLink(request, id, form, data, by);
   try {
     if (action === 'remove') {
       const parsed = parseRemoveStaff({ partyId: form('partyId'), reason: form('reason') });
