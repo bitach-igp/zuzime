@@ -122,6 +122,9 @@ async function market(o: { bound?: boolean }) {
   return { on, bank, app, job, jobs, built, payments, homeOf, school, student, leg, row, balance, PROVIDER, flags };
 }
 
+/** The reads of the allowance pass: the job's fee pass (T-2104) reads this market's stopped fee transfers whatever the flag and the binding say. */
+const allowanceReads = (calls: readonly (readonly unknown[])[]) => calls.filter(([sql]) => !String(sql).includes("kind = 'fee'"));
+
 describe('the allowance-pending job in the table (T-1294)', () => {
   it('is a `market` job on the module\'s own 5-minute cycle', async () => {
     const m = await market({});
@@ -143,7 +146,7 @@ describe('the allowance-pending job in the table (T-1294)', () => {
     for (let i = 0; i < 3; i++) await expect(m.job!.run()).resolves.toEqual(ZERO);
     expect(resolved).not.toHaveBeenCalled();
     expect(bound).not.toHaveBeenCalled();
-    expect(queries).not.toHaveBeenCalled();
+    expect(allowanceReads(queries.mock.calls)).toEqual([]);
     expect(m.bank.calls).toBe(calls);
     expect((await m.row(sc.wf, st.party))?.status).toBe('pending');
     vi.restoreAllMocks();
@@ -154,7 +157,7 @@ describe('the allowance-pending job in the table (T-1294)', () => {
     expect(m.built.registry.bindingFor('member-account', 'IL')).toBeUndefined();
     const queries = vi.spyOn(db, 'query');
     await expect(m.job!.run()).resolves.toEqual(ZERO);
-    expect(queries).not.toHaveBeenCalled();
+    expect(allowanceReads(queries.mock.calls)).toEqual([]);
     vi.restoreAllMocks();
   });
 });

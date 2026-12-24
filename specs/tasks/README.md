@@ -1400,3 +1400,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2108](T-2108.md) | ADM | The admin console takes a form post only from its own pages, checked once in the proxy (after T-1841; reviewer-money) | REQ-AUTH-006, REQ-AUTH-009 | phase 1 · BUILT 2026-12-24 (#1535). |
 | [T-2109](T-2109.md) | ADM | When the answer to a staff action is lost, the console says that the outcome is not known (after T-1841; reviewer-money) | REQ-AUTH-006 | phase 1 · BUILT 2026-12-24 (#1534). |
 | [T-2106](T-2106.md) | CRD | An activation answered late does not change a card that has moved on (reviewer-money) | REQ-CRD-009 | BUILT 2026-12-24 (#1531). |
+| [T-2104](T-2104.md) | INS | The worker finishes a fee payment that stopped part way (after T-2103; reviewer-money) | REQ-INS-006, REQ-NOT-002, REQ-LED-001 | phase 1 · READY 2026-12-24 (build-ready). |

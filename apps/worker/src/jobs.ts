@@ -380,6 +380,17 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     record: (job, day, startedAt, finishedAt) => runs.record(`${market}:${job}`, day, startedAt, finishedAt),
   };
 
+  // The allowance pass, then the fee payments that stopped part way (T-2104), under one job. Each runs whatever the other did; the first error is
+  // rethrown once both are done. The fee pass moves no money and reads no flag. Its counts are in the answer when it took up a row.
+  const allowanceAndFees = async () => {
+    const [allowance] = await Promise.allSettled([allowancePending.run()]);
+    const [fees] = await Promise.allSettled([s.collections.finishStopped(clock())]);
+    if (allowance.status === 'rejected') throw allowance.reason;
+    if (fees.status === 'rejected') throw fees.reason;
+    const { paid, stopped, errors } = fees.value;
+    return { ...allowance.value, ...(paid + stopped + Object.keys(errors).length > 0 ? { fees: fees.value } : {}) };
+  };
+
   return [
     // The periodic gauges the runbooks alert on (T-0053): webhook lag and stuck transfers per market, reconciliation breaks for the club.
     { name: 'metrics-market', scope: 'market', everyMs: METRICS_SWEEP_CYCLE_MS, run: async () => ({ lagMs: await s.inbound.reportLag(clock()), stuck: (await s.transfers.reportStuck(clock())).length }) },
@@ -426,7 +437,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'sso-marker-purge', scope: 'club', everyMs: SSO_PURGE_CYCLE_MS, run: () => ssoPurge.run() },
     { name: 'closure-mend', scope: 'club', everyMs: CLOSURE_MEND_CYCLE_MS, run: () => closureMend.run() },
     { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => perDiemNotices.run() },
-    { name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS, run: () => allowancePending.run() },
+    { name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS, run: allowanceAndFees },
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },
     // Once per 6-hour bucket across the club (T-1465), not once per worker timer: the club lock only keeps two runs from going at once.
     cycle({ name: 'projection-card-sweep', scope: 'club', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run(), recorded: cardSweepRecorded }, pgCycleLog(db), clock),
