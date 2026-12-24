@@ -1374,3 +1374,23 @@ describe('add-on order reads (T-1836, REQ-ESIM-001)', () => {
     await expect(o.api.esim.getUsage('900')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
   });
 });
+
+describe('funding details binding (T-1759, REQ-WAL-002)', () => {
+  it('reads and saves on /me/funding-details with no step-up and no idempotency key', async () => {
+    const seen: { method: string; path: string; body: unknown; headers: Headers }[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      seen.push({ method: init?.method ?? 'GET', path: new URL(url).pathname + new URL(url).search, body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: new Headers(init?.headers) });
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => 'su' });
+    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const body = { firstName: 'Avi', lastName: 'Example', email: 'avi@example.test' };
+    await api.fundingDetails.get();
+    await api.fundingDetails.set(body);
+    expect(seen.map(({ method, path, body }) => ({ method, path, body }))).toEqual([
+      { method: 'GET', path: '/v1/me/funding-details', body: undefined },
+      { method: 'PATCH', path: '/v1/me/funding-details', body },
+    ]);
+    for (const { headers } of seen) for (const h of ['x-step-up', 'idempotency-key']) expect(headers.has(h), h).toBe(false);
+  });
+});
