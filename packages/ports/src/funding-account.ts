@@ -73,6 +73,11 @@ export interface FundingTransaction {
   // No payment id: the vendor's wallet transaction rows carry none. Only a statement or reconciliation join can supply one.
 }
 
+/** False when the named holder does not hold the mobile (never claimed, held by another, or released already): nothing is written. */
+export interface ReleaseMobileResult {
+  released: boolean;
+}
+
 export interface FundingAccountPort {
   /**
    * Ensures the contact and wallet account for a mobile.
@@ -84,10 +89,17 @@ export interface FundingAccountPort {
    * - A different party whose mobile already belongs to an existing contact is `DUPLICATE_MOBILE` (the caller shows the member a
    *   generic message, not which mobile or party).
    * - A call refused after validation (the vendor refuses the details, or does not answer) binds no key, but the mobile may already
-   *   be held for the party: that party may ask again, and a different one gets `DUPLICATE_MOBILE`.
+   *   be held for the party: that party may ask again, and a different one gets `DUPLICATE_MOBILE` until it is released.
    * `rejected` and `archived` are returned, not thrown.
    */
   ensureAccount(input: EnsureAccountInput, idempotencyKey: string): Promise<EnsuredAccount>;
+  /**
+   * For staff (T-2051): releases a mobile held for this party. `DUPLICATE_MOBILE` while the vendor holds a contact with it, so never for
+   * the number the party is bound with; another number the party claimed is released. `PROVIDER_UNAVAILABLE` when the vendor cannot be
+   * asked. After it one party at most claims the mobile, and no two are bound to one contact. Optional: not every binding holds claims.
+   * The caller authorises and audits it.
+   */
+  releaseMobile?(input: { partyId: string; mobile: string }): Promise<ReleaseMobileResult>;
   /** `UNKNOWN_ACCOUNT` for a ref that is not a wallet account, including the contactRef of a rejected contact. */
   account(accountRef: string): Promise<FundingAccountView>;
   /** The platform chapter's checking balance, for reconciliation (T-0708, which will source held collection funds itself). */
