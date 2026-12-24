@@ -19,6 +19,8 @@ export const AREAS: readonly Area[] = [
   // getAdminLedgerJournal and listAdminLedgerJournals ask requireStaff(req, 'finance') (T-1808, T-1809).
   { code: 'A04', label: 'Ledger explorer', href: '/ledger', roles: ['finance'] },
   { code: 'A05', label: 'Catalogue and pricing', href: '/catalogue' },
+  // listAdminAddonOrders and getAdminAddonOrder read for these (T-1839, T-1841); the settlement forms are for finance.
+  { code: 'A05.1', label: 'Add-on orders', href: '/addon-orders', roles: ['support', 'ops', 'finance'] },
   { code: 'A06', label: 'Plans and niches', href: '/plans' },
   { code: 'A07', label: 'Providers and flags', href: '/providers' },
   // listAdminLegalProposals asks requireStaff(req, 'admin') (T-1621).

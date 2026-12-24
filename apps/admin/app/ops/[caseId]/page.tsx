@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { Fragment } from 'react';
 import { notFound } from 'next/navigation';
+import { canReadOrders, orderHref, settledOnOrder } from '../../../src/addons/view.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { money$ } from '../../../src/institutions/view.ts';
 import { actionsFor, depositPrefill, knownFill, doneWords, errorWords, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
@@ -25,7 +26,10 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
   const data = await getAdminData();
   const c = await data.getOpsCase(caseId);
   if (!c) notFound();
-  const can = actionsFor(c, actor);
+  // T-1841: while an eSIM order's outcome is unknown the API takes no decision on the case: it is settled on the order (T-1840).
+  const onOrder = canReadOrders(actor) ? await settledOnOrder(c, (id) => data.getAddonOrder(id, actor)) : undefined;
+  const offered = actionsFor(c, actor);
+  const can = onOrder ? { ...offered, resolve: false, dismiss: false } : offered;
   const prefill = depositPrefill(c);
   const institutions = can.record ? await data.listInstitutions() : [];
   // T-1970: the one case from which finance ends a conversion.
@@ -154,6 +158,12 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
       {/* A case closed by hand keeps the form until the conversion has ended: asking opens the case again. */}
       {transferId ? <ConversionEnd action={action} transferId={transferId} open={c.status === 'open' || c.status === 'investigating' || !ends.some((e) => e.ended)} ends={ends} actor={actor} fill={knownFill(c.payload['vendorFill'])} /> : null}
 
+      {onOrder ? (
+        <p>
+          <a href={orderHref(onOrder.orderId)}>Open the order</a>.{' '}
+          {onOrder.unread ? 'The order could not be read, so no decision is offered here. Reload before acting.' : 'Its outcome is unknown: two finance members settle it there, and this case closes with it.'}
+        </p>
+      ) : null}
       <KeepNote caseId={c.id} subject={actor.subject} />
       {can.resolve || can.dismiss ? (
         <form method="post" action={action} className="card" aria-label="Decide">
@@ -174,7 +184,7 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
             Dismiss
           </button>
         </form>
-      ) : c.status === 'open' || c.status === 'investigating' ? (
+      ) : !onOrder && (c.status === 'open' || c.status === 'investigating') ? (
         <p className="muted">Only Zuz ops or finance work cases.</p>
       ) : null}
     </>

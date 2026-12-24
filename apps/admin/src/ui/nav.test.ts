@@ -22,7 +22,7 @@ describe('admin navigation (T-0677)', () => {
   it('lists the areas once, each with a unique code, a label and an absolute href', () => {
     // T-1496 adds A14 (Team, admins only) after A12; A13 is the plans screen's own code in the spec (T-0933).
     // T-1139 deliberately adds A10 (referral codes) and A11 (qualification review), the two unused codes between A09 and A12; every other code and its order is unchanged.
-    expect(AREAS.map((a) => a.code)).toEqual(['A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07', 'A08', 'A09', 'A10', 'A11', 'A12', 'A14', 'A15', 'A16', 'A17']);
+    expect(AREAS.map((a) => a.code)).toEqual(['A01', 'A02', 'A03', 'A04', 'A05', 'A05.1', 'A06', 'A07', 'A08', 'A09', 'A10', 'A11', 'A12', 'A14', 'A15', 'A16', 'A17']);
     expect(new Set(AREAS.map((a) => a.href)).size).toBe(AREAS.length);
     for (const a of AREAS) {
       expect(a.label.length).toBeGreaterThan(2);
@@ -31,6 +31,7 @@ describe('admin navigation (T-0677)', () => {
     expect(AREAS.filter((a) => a.href === '/rates')).toEqual([{ code: 'A15', label: 'Club FX rates', href: '/rates' }]); // T-1804
     expect(AREAS.filter((a) => a.href === '/webhooks')).toEqual([{ code: 'A16', label: 'Webhooks', href: '/webhooks', roles: ['admin'] }]); // T-1829
     expect(AREAS.filter((a) => a.href === '/assistants')).toEqual([{ code: 'A17', label: 'Assistant clients', href: '/assistants', roles: ['support', 'ops', 'finance', 'compliance', 'admin'] }]); // T-1875
+    expect(AREAS.filter((a) => a.href === '/addon-orders')).toEqual([{ code: 'A05.1', label: 'Add-on orders', href: '/addon-orders', roles: ['support', 'ops', 'finance'] }]); // T-1841
     expect(areaLabel('A01')).toBe('Customer 360');
     expect(areaLabel('A99')).toBeUndefined();
     expect(areaLabel('A10')).toBe('Referral codes');
@@ -82,6 +83,14 @@ describe('admin navigation by staff role (T-1139)', () => {
     expect(areaLabel('A16')).toBe('Webhooks');
   });
 
+  it('shows the add-on orders entry, after the catalogue, to the roles the API reads them for (T-1841)', () => {
+    for (const role of ['support', 'ops', 'finance']) expect(hrefs([role]).indexOf('/addon-orders'), role).toBe(hrefs([role]).indexOf('/catalogue') + 1);
+    for (const roles of [[], ['compliance'], ['admin']]) expect(hrefs(roles), roles.join(',')).not.toContain('/addon-orders');
+    const readers = /const READERS = \[([^\]]*)\] as const;/.exec(read('../../../api/src/admin/addon-orders.ts'))![1]!;
+    expect(AREAS.find((a) => a.href === '/addon-orders')?.roles).toEqual([...readers.matchAll(/'([a-z]+)'/g)].map((x) => x[1]!));
+    expect(fs.existsSync(path.resolve(here, '../../app/addon-orders/page.tsx'))).toBe(true);
+  });
+
   it('does not mutate the area list', () => {
     const before = AREAS.map((a) => a.code).join();
     visibleAreas([]);
@@ -96,9 +105,9 @@ describe('admin navigation names the roles the API asks for (T-1636)', () => {
   const customerSide = ['/customers', '/compliance/complaints'];
 
   it('(a) lists exactly the hrefs each role sees, in the pinned order', () => {
-    expect(hrefs(['support'])).toEqual(['/customers', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates', '/assistants']);
-    expect(hrefs(['ops'])).toEqual(['/customers', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates', '/assistants']);
-    expect(hrefs(['finance'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/ledger', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates', '/assistants']);
+    expect(hrefs(['support'])).toEqual(['/customers', '/compliance/complaints', '/catalogue', '/addon-orders', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates', '/assistants']);
+    expect(hrefs(['ops'])).toEqual(['/customers', '/compliance/complaints', '/catalogue', '/addon-orders', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates', '/assistants']);
+    expect(hrefs(['finance'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/ledger', '/catalogue', '/addon-orders', '/plans', '/providers', '/institutions', '/referrals', '/ops', '/rates', '/assistants']);
     expect(hrefs(['compliance'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/institutions', '/referrals', '/qualification', '/ops', '/rates', '/assistants']);
     expect(hrefs(['admin'])).toEqual(['/customers', '/compliance', '/compliance/complaints', '/catalogue', '/plans', '/providers', '/legal', '/institutions', '/referrals', '/ops', '/team', '/rates', '/webhooks', '/assistants']);
     expect(hrefs([])).toEqual(shared);
