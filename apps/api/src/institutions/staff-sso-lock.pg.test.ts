@@ -3,14 +3,24 @@
 // row, and the staff path the link row before the audit lock: 40P01 on some rounds. PGlite is one connection and cannot show it. Runs only when
 // TEST_PG_URL names a migrated Postgres 16 (CI's pg suite; see handoff/desktop/T-1131-sso-lock-order.md); elsewhere it is skipped.
 // It also measures how long a link transaction holds the audit chain lock while link completions and sign-ins run concurrently (item 3).
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createMetrics, uuidv7 } from '@zuz/domain';
-import type { OrgIdPPort } from '@zuz/ports';
+import { createMetrics, Secret, uuidv7 } from '@zuz/domain';
+import { fixedClock, OrgIdPSimulator, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type OrgIdPPort } from '@zuz/ports';
+import { SimulatorHost } from '@zuz/simulators';
+import { createApp, type App } from '../app.ts';
 import { AuditService } from '../audit/service.ts';
 import { MemoryAuthEvents } from '../auth/auth-events.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import type { IdentityRepository } from '../auth/repository.ts';
+import { generateSigningKey } from '../auth/tokens.ts';
+import { StaticFlags } from '../billing/capabilities.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
+import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
+import { freshSimulatorIds } from '../test-sim-ids.ts';
+import { signUpPhone } from '../test-social.ts';
 import { StaffIdpLinks } from './staff-idp-link.ts';
 import { StaffSso, type StaffSsoDeps } from './staff-sso.ts';
 import { InstitutionTeam, type TeamDeps } from './team.ts';
@@ -69,12 +79,15 @@ run('staff SSO link completion on real Postgres: one lock order, no deadlock (T-
     },
   });
 
-  const identity: StaffSsoDeps['identity'] & TeamDeps['identity'] = {
+  const identity: StaffSsoDeps['identity'] & TeamDeps['identity'] & Pick<IdentityRepository, 'shareUser'> = {
     findSession: async (id) => (sessions.has(id) ? ({ sessionId: id, partyId: sessions.get(id)!, revokedAt: undefined } as never) : undefined),
     findUser: async (partyId) => ({ partyId, status: 'active', roles: roles.get(partyId) ?? ['member'] }) as never,
     setUserRoles: async (partyId, r) => void roles.set(partyId, [...r]),
     listDevices: async () => [],
     upsertDevice: async () => ({ isNew: false }),
+    shareUser: async (partyId: string) => identity.findUser(partyId),
+    getRestriction: async () => undefined,
+    withTransaction: async (fn) => fn(identity as unknown as IdentityRepository, undefined),
   };
   // A stand-in IdP: the code is the subject, always of this institution.
   const port = {
@@ -192,5 +205,219 @@ run('staff SSO link completion on real Postgres: one lock order, no deadlock (T-
     expect(await liveLinks(subject)).toEqual([]);
     expect((await pool.query('select 1 from org.staff where party_id = $1', [inv.party])).rowCount).toBe(0);
     expect((await pool.query('select 1 from org.staff_invite_acceptance where party_id = $1', [inv.party])).rowCount).toBe(0);
+  });
+});
+
+// T-2110: the completion of a link, and a sign-in through one, against what ends a session, closes an account or removes the person, on two
+// real connections as `club_app`. The first side is held behind its own write and the second is seen to wait on it.
+const appUrl = process.env['TEST_PG_URL_APP'];
+const runAsApp = url && appUrl ? describe : describe.skip;
+const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+
+const deferred = () => {
+  let release!: () => void;
+  const p = new Promise<void>((r) => (release = r));
+  return { p, release };
+};
+
+runAsApp('a staff SSO link and sign-in take turns with a sign-out, a recovery, a closure and a directory removal (T-2110, TST-AUTH-008)', { timeout: 30_000 }, () => {
+  let pool: PgDatabase;
+  let admin: PgDatabase;
+  beforeAll(() => void ((pool = createPgDatabase(appUrl!, { max: 8 })), (admin = createPgDatabase(url!, { max: 2 }))));
+  afterAll(async () => {
+    await pool.close();
+    await admin.close();
+  });
+
+  /** The pool, each transaction tagged `name`; `after` runs behind every statement inside it (the barrier). */
+  const side = (name: string, after?: (sql: string) => Promise<void>): Database => ({
+    query: (t, p) => pool.query(t, p),
+    transaction: <T,>(fn: (tx: SqlClient) => Promise<T>): Promise<T> =>
+      pool.transaction(async (raw) => {
+        await tagTransaction(raw, name);
+        return fn({
+          query: async <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => {
+            const r = await raw.query<R>(t, p);
+            await after?.(t);
+            return r;
+          },
+        });
+      }),
+  });
+
+  // The statement the first side stops behind: its own write is made and not yet committed.
+  const LINK_WRITTEN = 'insert into org.staff_idp_link';
+  const HOLD_SET = 'insert into identity.restriction';
+  const CLOSED = "update identity.user_account set status = 'closed'";
+  const SESSION_ENDED = 'update identity.session set revoked_at';
+  const SESSION_WRITTEN = 'insert into identity.session ';
+  // The statement the second side waits in.
+  const USER_SHARE = 'identity.user_account%for share';
+  const USER_LOCK = 'identity.user_account%for update';
+  const SESSION_SHARE = 'identity.session%for share';
+  const LINK_KEY = 'pg_advisory_xact_lock($1::bigint)';
+
+  /** Two instances of the app, `holder` stopping behind `marker`, and one institution. */
+  async function world(marker: string) {
+    const [entered, gate] = [deferred(), deferred()];
+    let armed = false;
+    const names = roundNames('t2110', 'holder', 'waiter');
+    const clock = fixedClock();
+    const host = new SimulatorHost(clock as AdvanceableClock);
+    freshSimulatorIds([host]);
+    const inst = uuidv7();
+    host.simulators['org-idp'] = new OrgIdPSimulator(host.clock, [inst]);
+    const signingKey = await generateSigningKey();
+    const boot = (db: Database): App =>
+      createApp({ db, registry: host.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => clock.now(), flags: new StaticFlags(undefined, { 'auth.orgSso': true }), pii, identity: new PostgresIdentityRepository(db, pii), orgIdp: { orgs: { [inst]: { scimBearer: 'scim' } }, consoleUrl: 'https://console.zuz.example/sso', callbackUrl: 'https://api.zuz.example/v1/sso/callback', callbackFloorMs: 0 } });
+    const holder = boot(side(names.holder, async (sql) => (armed && sql.includes(marker) ? ((armed = false), entered.release(), gate.p) : undefined)));
+    const waiter = boot(side(names.waiter));
+    const { identity, tokens } = waiter.services;
+    await admin.query(`insert into org.institution (id, name, market) values ($1, 'T-2110 Yeshiva', 'IL')`, [inst]);
+
+    /** A new member who is active staff here, with a session whose refresh token and id the test holds. */
+    const staffMember = async () => {
+      const phone = `+97250${randomInt(1_000_000, 9_999_999)}`;
+      const { partyId } = await signUpPhone(waiter, phone, 'phone-1');
+      await admin.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', true)`, [partyId, inst]);
+      await identity.setUserRoles(partyId, ['member', 'org_staff']);
+      const pair = await tokens.issue({ partyId, deviceId: 'console' });
+      const { sessionId } = await tokens.verifyAccess(pair.accessToken);
+      return { partyId, phone, sessionId, refreshToken: pair.refreshToken };
+    };
+    type Member = Awaited<ReturnType<typeof staffMember>>;
+    const subject = `idp-t2110-${randomBytes(6).toString('hex')}`;
+    const idpCode = `ok:${subject}:staff@example.com`;
+    const challengeOf = (verifier: string) => createHash('sha256').update(verifier).digest('base64url');
+
+    /** A link start of `m`, and its completion on `app`: the fragment the console gets. */
+    const completion = async (app: App, m: Member) => {
+      const s = await waiter.services.staffSso.startLink({ partyId: m.partyId, sessionId: m.sessionId, deviceId: 'console' }, inst, { challenge: challengeOf(randomBytes(32).toString('base64url')) }, clock.now());
+      return async () => (await app.services.staffSso.callback({ code: idpCode, state: s.body.state }, s.setCookie.split(';')[0], clock.now())).location.split('#')[1]!;
+    };
+    /** A linked member's sign-in on `app`, up to its one-time code: what redeems it. */
+    const signIn = async (app: App) => {
+      const verifier = randomBytes(32).toString('base64url');
+      const s = await waiter.services.staffSso.startSignIn(inst, { deviceId: 'console-sso', challenge: challengeOf(verifier) }, clock.now());
+      const code = (await waiter.services.staffSso.callback({ code: idpCode, state: s.body.state }, s.setCookie.split(';')[0], clock.now())).location.split('#code=')[1]!;
+      return () => app.services.staffSso.exchange({ code, verifier }, clock.now());
+    };
+    const link = (m: Member) => new StaffIdpLinks({ db: pool, audit: waiter.services.audit }).link(inst, subject, m.partyId, { actorId: m.partyId, actorRole: 'org_staff' }, clock.now());
+    const removal = (app: App) => () => app.services.deprovision!.remove(inst, subject, `evt-${subject}`, clock.now(), { reason: 'Directory event' });
+
+    type End = (app: App, m: Member) => Promise<() => Promise<unknown>>;
+    const ends: Record<'signOut' | 'recovery' | 'closure' | 'sessionEnd', End> = {
+      signOut: async (app: App, m: Member) => () => app.services.tokens.signOut(m.refreshToken),
+      recovery: async (app: App, m: Member) => {
+        const { otpId } = await app.services.otp.start({ phone: m.phone, locale: 'en' });
+        const input = { otpSessionToken: (await app.services.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'recovery' })).otpSessionToken!, deviceId: 'phone-new', deviceName: 'new' };
+        const response = await new SimPasskeyDevice().register((await app.services.recovery.recover(input)).options!);
+        return () => app.services.recovery.recover({ ...input, response });
+      },
+      closure: async (app: App, m: Member) => () => app.services.closure.close(m.partyId, clock.now()),
+      sessionEnd: async (app: App, m: Member) => () => app.services.identity.withTransaction((tx) => tx.revokeSession(m.sessionId, 'revoked', clock.now().toISOString())),
+    };
+
+    /** Starts `x`, waits until it is behind the marker, starts `y`, waits until it queues behind `x` in `like`; then both run out. */
+    async function race<X, Y>(x: () => Promise<X>, y: () => Promise<Y>, like: string): Promise<[PromiseSettledResult<X>, PromiseSettledResult<Y>]> {
+      armed = true;
+      const a = x();
+      a.catch(() => undefined);
+      let b: Promise<Y> | undefined;
+      try {
+        await Promise.race([entered.p, a]);
+        b = y();
+        b.catch(() => undefined);
+        await waitForLockWait(admin, { like: `%${like}%`, waiter: names.waiter, holder: names.holder });
+      } finally {
+        gate.release();
+      }
+      return Promise.allSettled([a, b!]);
+    }
+    const liveLinks = async (partyId: string) => (await admin.query('select 1 from org.staff_idp_link where party_id = $1 and unlinked_at is null', [partyId])).rowCount;
+    const liveSessions = async (partyId: string) => (await identity.listSessions(partyId)).filter((s) => !s.revokedAt).length;
+    return { holder, waiter, inst, subject, staffMember, completion, signIn, link, removal, ends, race, liveLinks, liveSessions };
+  }
+
+  const done = { status: 'fulfilled' };
+  const refused = { status: 'fulfilled', value: 'error=refused' };
+  const coded = { status: 'fulfilled', value: expect.stringMatching(/^code=/) as string };
+
+  it.each([
+    ['a sign-out', SESSION_ENDED, 'signOut', USER_SHARE],
+    ['a recovery', HOLD_SET, 'recovery', USER_SHARE],
+    ['a closure', CLOSED, 'closure', USER_SHARE],
+    ['the end of the session alone', SESSION_ENDED, 'sessionEnd', SESSION_SHARE],
+  ] as const)('%s first: the completion waits for it and links nothing', async (_name, marker, change, like) => {
+    const w = await world(marker);
+    const m = await w.staffMember();
+    const complete = await w.completion(w.waiter, m);
+    expect(await w.race(await w.ends[change](w.holder, m), complete, like)).toMatchObject([done, refused]);
+    expect(await w.liveLinks(m.partyId)).toBe(0);
+  });
+
+  it.each([
+    ['a sign-out', 'signOut', USER_LOCK],
+    ['a recovery', 'recovery', USER_LOCK],
+    ['a closure', 'closure', USER_LOCK],
+    ['the end of the session alone', 'sessionEnd', SESSION_ENDED],
+  ] as const)('a completion first: %s waits for the link, and then runs', async (_name, change, like) => {
+    const w = await world(LINK_WRITTEN);
+    const m = await w.staffMember();
+    const complete = await w.completion(w.holder, m);
+    expect(await w.race(complete, await w.ends[change](w.waiter, m), like)).toMatchObject([coded, done]);
+    expect(await w.liveLinks(m.partyId)).toBe(1);
+  });
+
+  it('two completions of one subject take turns: one links, the other is the uniform refusal, with no deadlock', async () => {
+    const w = await world(LINK_WRITTEN);
+    const [a, b] = [await w.staffMember(), await w.staffMember()];
+    const [first, second] = [await w.completion(w.holder, a), await w.completion(w.waiter, b)];
+    expect(await w.race(first, second, LINK_KEY)).toMatchObject([coded, refused]);
+    expect([await w.liveLinks(a.partyId), await w.liveLinks(b.partyId)]).toEqual([1, 0]);
+  });
+
+  it('a directory removal that arrives while the link is being written waits for it and removes the person', async () => {
+    const w = await world(LINK_WRITTEN);
+    const m = await w.staffMember();
+    const complete = await w.completion(w.holder, m);
+    expect(await w.race(complete, w.removal(w.waiter), LINK_KEY)).toMatchObject([coded, { status: 'fulfilled', value: true }]);
+    expect([await w.liveLinks(m.partyId), await w.liveSessions(m.partyId)]).toEqual([0, 0]);
+  });
+
+  it('a sign-in first, its session written and not committed: the directory removal waits for it and ends that session too', async () => {
+    const w = await world(SESSION_WRITTEN);
+    const m = await w.staffMember();
+    await w.link(m);
+    // The token role is already off the account when the session is written, so the removal has nothing to write on the account row.
+    const issue = w.holder.services.tokens.issue.bind(w.holder.services.tokens);
+    w.holder.services.tokens.issue = async (input, confirm) => {
+      await w.waiter.services.identity.setUserRoles(m.partyId, ['member']);
+      return issue(input, confirm);
+    };
+    const signIn = await w.signIn(w.holder);
+    expect(await w.race(signIn, w.removal(w.waiter), USER_LOCK)).toMatchObject([done, { status: 'fulfilled', value: true }]);
+    expect(await w.liveSessions(m.partyId)).toBe(0);
+  });
+
+  it('a directory removal first, its revocation written and not committed: a sign-in that had read the live link waits, reads the ended one and is refused', async () => {
+    const w = await world(SESSION_ENDED);
+    const m = await w.staffMember();
+    await w.link(m);
+    const [at, go] = [deferred(), deferred()];
+    const issue = w.waiter.services.tokens.issue.bind(w.waiter.services.tokens);
+    const signIn = await w.signIn(w.waiter);
+    w.waiter.services.tokens.issue = async (input, confirm) => {
+      at.release();
+      await go.p;
+      return issue(input, confirm);
+    };
+    const started = signIn();
+    started.catch(() => undefined);
+    await Promise.race([at.p, started]);
+    const [removed, signedIn] = await w.race(w.removal(w.holder), () => (go.release(), started), USER_SHARE);
+    expect(removed).toMatchObject({ status: 'fulfilled', value: true });
+    expect(signedIn).toMatchObject({ status: 'rejected', reason: { code: 'UNAUTHENTICATED' } });
+    expect(await w.liveSessions(m.partyId)).toBe(0);
   });
 });
