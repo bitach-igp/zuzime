@@ -1666,7 +1666,7 @@ describe('T-1846: a per-diem notice is in the member\'s language (REQ-NOT-001)',
 
 describe('T-1848: a per-diem notice carries the amount as text (REQ-NOT-001)', () => {
   const chose = (partyId: string, language: 'en' | 'he') => new PostgresPreferenceStore(db).set(partyId, { language }, new Date());
-  const text = { en: ['$1,234.50', '$12.34'], he: ['\u20671,234.50 $\u2069', '\u206712.34 $\u2069'] } as const;
+  const text = { en: ['$1,234.50', '$12.34'], he: ['\u20671,234.50\u00a0$\u2069', '\u206712.34\u00a0$\u2069'] } as const;
   const told = (w: ReturnType<typeof world>, to: string) => w.sms.sent.filter((n) => n.to === to).map((n) => [n.template, n.data]).sort();
 
   describe.each([{ source: 'the bank listing', projection: false }, { source: 'the projection', projection: true }])('on $source', ({ projection }) => {

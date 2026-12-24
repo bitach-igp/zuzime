@@ -212,7 +212,7 @@ describe('pure helpers', () => {
   it('P1-P3, P5: the SDK-built refusals read as copy with the server\'s amount, or without one', async () => {
     const r = sdkRefusal;
     expect(problemFor(await r(422, { code: 'LIMIT_EXCEEDED', remaining: '100000', currency: 'ILS', limitedBy: 'risk' }), 'en')).toEqual({ key: 'pay.amount.overLimit', vars: { remaining: '₪1,000.00' } });
-    expect(problemFor(await r(422, { code: 'LIMIT_EXCEEDED', remaining: '2500', currency: 'ILS', limitedBy: 'entitlement' }), 'he')).toEqual({ key: 'pay.amount.overLimitPlan', vars: { remaining: '25.00 ₪' } });
+    expect(problemFor(await r(422, { code: 'LIMIT_EXCEEDED', remaining: '2500', currency: 'ILS', limitedBy: 'entitlement' }), 'he')).toEqual({ key: 'pay.amount.overLimitPlan', vars: { remaining: '25.00\u00a0₪' } });
     expect(problemFor(await r(422, { code: 'INSUFFICIENT_FUNDS', available: '900', currency: 'ILS' }), 'en')).toEqual({ key: 'pay.amount.insufficient', vars: { available: '₪9.00' } });
     expect(problemFor(await r(422, { code: 'INSUFFICIENT_FUNDS', available: '1234', currency: 'USD' }), 'en')).toEqual({ key: 'pay.amount.insufficient', vars: { available: '$12.34' } });
     // P2
