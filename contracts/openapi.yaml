@@ -2694,7 +2694,7 @@ paths:
     get:
       operationId: listMyPerDiems
       summary: List my per-diem accounts
-      description: REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued.
+      description: REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued. `alsoSentFrom` (T-2048) names the caller's enrolments that are not in `items`, one that has ended included, with a per-diem send of the caller, in any state, created in the last 24 hours; their sends are read with listPerDiemSends.
       responses:
         "200":
           description: My per-diems
@@ -2702,7 +2702,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [items, alsoSentFrom]
                 properties:
                   items:
                     type: array
@@ -2714,6 +2714,14 @@ paths:
                         institutionId: { type: string, format: uuid }
                         institutionName: { type: string }
                         hasCard: { type: boolean }
+                  alsoSentFrom:
+                    type: array
+                    items:
+                      type: object
+                      required: [enrolmentId, institutionName]
+                      properties:
+                        enrolmentId: { type: string, format: uuid }
+                        institutionName: { type: string }
         default: { $ref: "#/components/responses/Problem" }
   /funded-per-diems:
     get:
@@ -9794,6 +9802,11 @@ components:
         state: { type: string, enum: [created, charged, fulfilling, fulfilled, failed, refunded] }
         price: { $ref: "#/components/schemas/Money" }
         creditApplied: { $ref: "#/components/schemas/Money" }
+        charged:
+          $ref: "#/components/schemas/Money"
+          description: >-
+            What was taken from the member's wallet for this order; absent when nothing was taken. `price` alone does not say that
+            money moved. On a failed order this is the amount to be returned, on a refunded one the amount that was returned.
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
         refundedAt: { type: string, format: date-time, description: Present on a refunded order }

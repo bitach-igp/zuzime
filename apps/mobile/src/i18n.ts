@@ -158,8 +158,15 @@ const en = {
   'install.steps.ios': 'Settings > Cellular > Add eSIM > Use QR code > Enter details manually',
   'install.steps.android': 'Settings > Network & internet > SIMs > Add eSIM > Scan QR code',
   'install.preparing': 'Preparing your eSIM. This can take a minute.',
-  'install.none.title': 'No install details here',
-  'install.none.body': 'The app does not keep them after it is closed or the page is loaded again. If your eSIM is not installed yet, contact help before you buy another one.',
+  'install.none.title': 'We could not find this order',
+  'install.none.body': 'Choose a plan to get an eSIM. If you already paid for one, open help before you buy another.',
+  'install.none.plans': 'See the plans',
+  'install.read.failed': 'We could not check your order just now.',
+  'install.slow': 'Your eSIM is taking longer than usual. You can close this screen and find it in My eSIMs. You are not charged twice.',
+  'install.notBought.title': 'We could not buy your eSIM',
+  'install.notBought.returning': '{price} is on its way back to your wallet.',
+  'install.notBought.returned': '{price} is back in your wallet.',
+  'install.notBought.nothing': 'Nothing was taken from your wallet.',
   'install.failed.link': 'Did it not install?',
   'install.failed.title': 'Install help',
   'install.failed.body': 'Make sure Wi-Fi is on, then try the code instead of the link. If it still fails, our help line can install it with you.',
@@ -1727,8 +1734,24 @@ const he: Record<CopyKey, string> = {
   'install.steps.ios': 'הגדרות > סלולרי > הוספת eSIM > שימוש בקוד QR > הזנה ידנית',
   'install.steps.android': 'הגדרות > רשת ואינטרנט > כרטיסי SIM > הוספת eSIM > סריקת QR',
   'install.preparing': 'מכינים את ה־eSIM. זה יכול לקחת דקה.',
-  'install.none.title': 'אין כאן פרטי התקנה',
-  'install.none.body': 'האפליקציה לא שומרת אותם אחרי שהיא נסגרת או שהדף נטען מחדש. אם ה-eSIM עדיין לא מותקן, פנו לעזרה לפני שקונים עוד אחד.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.none.title': 'לא מצאנו את ההזמנה הזו',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.none.body': 'בחרו חבילה כדי לקבל eSIM. אם כבר שילמתם על אחת, פתחו עזרה לפני שקונים עוד אחת.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.none.plans': 'לחבילות',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.read.failed': 'לא הצלחנו לבדוק את ההזמנה כרגע.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.slow': 'זה לוקח יותר מהרגיל. אפשר לסגור את המסך ולמצוא את ה־eSIM תחת ״ה־eSIM שלי״. לא תחויבו פעמיים.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.notBought.title': 'לא הצלחנו לקנות את ה־eSIM',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.notBought.returning': '\u2068{price}\u2069 בדרך חזרה לארנק שלכם.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.notBought.returned': '\u2068{price}\u2069 חזרו לארנק שלכם.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.notBought.nothing': 'לא ירד כסף מהארנק שלכם.',
   'install.failed.link': 'ההתקנה לא הצליחה?',
   'install.failed.title': 'עזרה בהתקנה',
   'install.failed.body': 'ודאו ש־Wi-Fi דולק ונסו את הקוד במקום הקישור. אם זה עדיין לא עובד, קו העזרה יתקין אתכם יחד.',

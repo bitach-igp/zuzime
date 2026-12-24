@@ -4943,7 +4943,7 @@ export interface paths {
         };
         /**
          * List my per-diem accounts
-         * @description REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued.
+         * @description REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued. `alsoSentFrom` (T-2048) names the caller's enrolments that are not in `items`, one that has ended included, with a per-diem send of the caller, in any state, created in the last 24 hours; their sends are read with listPerDiemSends.
          */
         readonly get: operations["listMyPerDiems"];
         readonly put?: never;
@@ -5546,6 +5546,8 @@ export interface components {
             readonly state: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
         };
         readonly AddonOrderDetail: {
+            /** @description What was taken from the member's wallet for this order; absent when nothing was taken. `price` alone does not say that money moved. On a failed order this is the amount to be returned, on a refunded one the amount that was returned. */
+            readonly charged?: components["schemas"]["Money"];
             /** Format: date-time */
             readonly createdAt: string;
             readonly creditApplied: components["schemas"]["Money"];
@@ -16743,6 +16745,11 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": {
+                        readonly alsoSentFrom: readonly {
+                            /** Format: uuid */
+                            readonly enrolmentId: string;
+                            readonly institutionName: string;
+                        }[];
                         readonly items: readonly {
                             /** Format: uuid */
                             readonly enrolmentId: string;
