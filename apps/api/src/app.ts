@@ -72,6 +72,7 @@ import { ComplaintService } from './admin/complaints.ts';
 import { AlertService } from './admin/alerts.ts';
 import { AssistantClientAdmin, assistantClientHandlers } from './admin/assistants.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
+import { adminAddonOrderHandlers, AdminAddonOrderReads } from './admin/addon-orders.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
 import { dashboardHandlers, InstitutionDashboard } from './institutions/dashboard.ts';
@@ -657,6 +658,7 @@ export function createApp(o: AppOptions): App {
     ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit)),
     ...ledgerReadHandlers(new LedgerReads(o.db)),
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),
+    ...adminAddonOrderHandlers(new AdminAddonOrderReads(o.db, o.market)),
     ...planCatalogueHandlers(s.planCatalogue),
     ...funderInviteHandlers(s.funderInvites),
     ...fundingLinkInviteHandlers(s.fundingLinkInvites),

@@ -132,6 +132,46 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/addon-orders": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * This market's add-on orders, newest first
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1839). Staff token with the `support`, `ops` or `finance` role. The orders of this API's market, newest first, 50 to a page; `nextCursor` is present while there are older ones. The filters combine; keep them the same from page to page. A filter value that is not listed or not a party id, or a `cursor` this API did not give, answers VALIDATION_FAILED. The member is named by party id alone. `cost` is answered to `finance` only. An eSIM shows as the last 4 digits of its ICCID; its activation data is not part of any staff answer. Answers with every add-on flag off too.
+         */
+        readonly get: operations["listAdminAddonOrders"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/addon-orders/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One add-on order with its history
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1839). Staff token with the `support`, `ops` or `finance` role. The list's fields plus the order's events in order, the ids of its charge and refund journals, its failure code, the time of its purchase attempt and the id of its open case. `vendorOrderId` is answered to `ops` and `finance`, who search the vendor's own list by it, and `cost` to `finance` only. An order of another market, an unknown id and a malformed one answer the same NOT_FOUND.
+         */
+        readonly get: operations["getAdminAddonOrder"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/alerts": {
         readonly parameters: {
             readonly query?: never;
@@ -5467,6 +5507,66 @@ export interface components {
             readonly quantity: number;
             readonly sku: string;
         };
+        /** @description An add-on order as staff see it */
+        readonly AdminAddonOrder: {
+            /** @description Answered to the finance role only */
+            readonly cost?: components["schemas"]["Money"];
+            /** Format: date-time */
+            readonly createdAt: string;
+            readonly creditApplied: components["schemas"]["Money"];
+            /** @description The last 4 digits of a delivered eSIM's ICCID */
+            readonly iccidLast4?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly kind: "esim" | "insurance" | "concierge";
+            /**
+             * Format: uuid
+             * @description Open Customer 360 for the person
+             */
+            readonly memberPartyId: string;
+            readonly price: components["schemas"]["Money"];
+            readonly provider: string;
+            readonly quantity: number;
+            readonly sku: string;
+            /** @enum {string} */
+            readonly state: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+            /** Format: date-time */
+            readonly updatedAt: string;
+        };
+        readonly AdminAddonOrderDetail: components["schemas"]["AdminAddonOrder"] & {
+            /**
+             * Format: date-time
+             * @description When the vendor purchase was claimed
+             */
+            readonly attemptedAt?: string;
+            /**
+             * Format: uuid
+             * @description The order's open ops case
+             */
+            readonly caseId?: string;
+            /** Format: uuid */
+            readonly chargeJournalId?: string;
+            /** @description Every state the order has taken, in order */
+            readonly events: readonly {
+                /** Format: date-time */
+                readonly at: string;
+                /** @enum {string} */
+                readonly from?: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+                readonly reason?: string;
+                /** @enum {string} */
+                readonly to: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+            }[];
+            readonly failureCode?: string;
+            /** Format: uuid */
+            readonly refundJournalId?: string;
+            /** @description The provider's own order id */
+            readonly vendorOrderId?: string;
+        };
+        readonly AdminAddonOrderPage: {
+            readonly items: readonly components["schemas"]["AdminAddonOrder"][];
+            readonly nextCursor?: string;
+        };
         readonly AdminAlert: {
             /** Format: date-time */
             readonly decidedAt?: string;
@@ -8794,6 +8894,55 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["AddonOrderDetail"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminAddonOrders: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly kind?: "esim" | "insurance" | "concierge";
+                readonly memberPartyId?: string;
+                readonly state?: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of orders */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAddonOrderPage"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getAdminAddonOrder: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The order */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAddonOrderDetail"];
                 };
             };
             readonly default: components["responses"]["Problem"];
