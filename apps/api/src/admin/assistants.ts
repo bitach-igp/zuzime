@@ -1,17 +1,20 @@
 // Assistant clients for staff (T-1873, REQ-AGT-003, REQ-AGT-008, REQ-ADM-001): the registered clients as a list, and block or
-// unblock one. A block is one transaction: the client row, every active grant of that client, the audit row. Lock order: client
-// row, grants, audit chain. A member's approval takes the client row (shared) before the grant, so the two cannot pass each
+// unblock one. A block is one transaction: the client row, every active grant of that client, the audit row. Lock order: the
+// request's key, client row, grants, audit chain. A member's approval takes the client row (shared) before the grant, so the two cannot pass each
 // other. An unblock gives no grant back: a member connects again through the consent screen. The list and these two name no member.
 // Staff also end one member's grant (T-1874, REQ-AGT-009): `oauth/grants.ts` writes it and its audit row.
 // Staff read what one member's grant did (T-1877): the member's own page, from `oauth/activity.ts`.
-import { DomainError, isUuidShape } from '@zuz/domain';
-import type { AuditService } from '../audit/service.ts';
+// The Idempotency-Key of a block or an unblock names one decision (T-2117): action, client, reason and staff member, bound in the transaction
+// that decides. A repeat changes nothing and answers the client as it is now; another request under the key is IDEMPOTENCY_CONFLICT.
+import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
+import { hashState, type AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { iso } from '../dates.ts';
-import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
+import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
 import type { CimdRegistry } from '../mcp/cimd.ts';
 import { grantActivity, type ActivityPage } from '../oauth/activity.ts';
 import { revokeGrant } from '../oauth/grants.ts';
+import { findByClaim, getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { requireStaff, staffActor } from './staff-token.ts';
 
 const READ_ROLES = ['support', 'ops', 'finance', 'compliance', 'admin'] as const;
@@ -22,6 +25,8 @@ const LIST_MAX = 200;
 const MAX_REASON = 500;
 const MAX_CLIENT_ID = 2048;
 const HOUR_MS = 3_600_000;
+/** `ops.workflow_marker`: the claim is the key's hash, the value the hash of the request it first named. */
+const DECISION_KIND = 'assistant_client_decision';
 
 export interface AssistantClient {
   /** The client's metadata URL. */
@@ -96,9 +101,10 @@ export class AssistantClientAdmin {
     }));
   }
 
-  /** Blocks the client and ends its grants; a blocked one is answered as it is. */
-  async block(clientId: string, reason: string, by: Actor, now: Date): Promise<AssistantClient> {
+  /** Blocks the client and ends its grants; a blocked one, or a repeat of the key, is answered as it is. */
+  async block(clientId: string, reason: string, by: Actor, key: string, now: Date): Promise<AssistantClient> {
     await this.db.transaction(async (tx) => {
+      if (!(await this.bind(tx, key, ['block', clientId, reason, by.partyId], now))) return;
       if ((await this.lock(tx, clientId)) === 'blocked') return;
       await this.cimd.block(tx, clientId, reason);
       const ended = await tx.query(`update agent.grant set status = 'revoked', revoked_at = $2 where client_id = $1 and status = 'active' returning id`, [clientId, now]);
@@ -107,9 +113,10 @@ export class AssistantClientAdmin {
     return this.one(clientId, now);
   }
 
-  /** Sets the client active again; its ended grants stay ended. An active one is answered as it is. */
-  async unblock(clientId: string, reason: string, by: Actor, now: Date): Promise<AssistantClient> {
+  /** Sets the client active again; its ended grants stay ended. An active one, or a repeat of the key, is answered as it is. */
+  async unblock(clientId: string, reason: string, by: Actor, key: string, now: Date): Promise<AssistantClient> {
     await this.db.transaction(async (tx) => {
+      if (!(await this.bind(tx, key, ['unblock', clientId, reason, by.partyId], now))) return;
       if ((await this.lock(tx, clientId)) === 'active') return;
       await this.cimd.unblock(tx, clientId);
       await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'agent.client.unblock', subject: clientId, reason }, now, inTx(tx));
@@ -134,6 +141,19 @@ export class AssistantClientAdmin {
     return grantActivity(this.db, partyId, grantId, query, now);
   }
 
+  /**
+   * Binds the key to this request until the caller's transaction commits: true the first time, false for a repeat. A second request
+   * under the key waits here for the first to commit, holding no other lock.
+   */
+  private async bind(tx: SqlClient, key: string, request: readonly string[], now: Date): Promise<boolean> {
+    const claim = hashState(key);
+    const value = hashState(request);
+    if (await putMarker(tx, { kind: DECISION_KIND, subjectId: uuidv7(now), value, claim })) return true;
+    const first = await findByClaim(tx, DECISION_KIND, claim);
+    if (first !== undefined && (await getMarker(tx, DECISION_KIND, first)) === value) return false;
+    throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key made a different decision');
+  }
+
   /** The client row, held until the commit. */
   private async lock(tx: SqlClient, clientId: string): Promise<ClientStatus> {
     const r = await tx.query<{ status: ClientStatus }>('select status from agent.client where client_id = $1 for update', [clientId]);
@@ -155,13 +175,16 @@ function reasonOf(req: HttpRequest): string {
   return reason;
 }
 
-/** The body of a block or an unblock: the client id is a URL, so it travels here and not in the path. */
-function decision(req: HttpRequest): { clientId: string; reason: string } {
+/** The staff member, under the role that allows a block or an unblock. */
+const decider = (p: Principal): Actor => ({ partyId: p.partyId, role: p.roles.includes('compliance') ? 'compliance' : 'admin' });
+
+/** The key and the body of a block or an unblock: the client id is a URL, so it travels in the body and not in the path. */
+function decision(req: HttpRequest): { clientId: string; reason: string; key: string } {
   const reason = reasonOf(req);
   const b = (req.body ?? {}) as { clientId?: unknown };
   const clientId = typeof b.clientId === 'string' ? b.clientId : '';
   if (!clientId || clientId.length > MAX_CLIENT_ID) throw new DomainError('VALIDATION_FAILED', 'clientId is required');
-  return { clientId, reason };
+  return { clientId, reason, key: requireIdempotencyKey(req) };
 }
 
 /** Staff only. The writes are also in STAFF_STEP_UP_OPS; no flag gates them, so staff can block or revoke whatever `mcp.enabled` says. */
@@ -175,13 +198,13 @@ export function assistantClientHandlers(admin: AssistantClientAdmin): Record<'li
     }),
     blockAdminAssistantClient: route(async (req) => {
       const p = requireStaff(req, ...WRITE_ROLES);
-      const { clientId, reason } = decision(req);
-      return ok(await admin.block(clientId, reason, staffActor(p), req.now));
+      const { clientId, reason, key } = decision(req);
+      return ok(await admin.block(clientId, reason, decider(p), key, req.now));
     }),
     unblockAdminAssistantClient: route(async (req) => {
       const p = requireStaff(req, ...WRITE_ROLES);
-      const { clientId, reason } = decision(req);
-      return ok(await admin.unblock(clientId, reason, staffActor(p), req.now));
+      const { clientId, reason, key } = decision(req);
+      return ok(await admin.unblock(clientId, reason, decider(p), key, req.now));
     }),
     listAdminAgentGrantActivity: route(async (req) => {
       requireStaff(req, ...READ_ROLES);
