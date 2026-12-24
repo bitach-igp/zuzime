@@ -25,6 +25,14 @@ export interface PostedJournal {
   effectiveAt: string;
 }
 
+/**
+ * The optional last step of a posting transaction (T-2113): it runs after the journal, its postings and the balances are written, and
+ * gets the transaction and the journal's id. It runs only in the transaction that wrote the journal, never for a replayed key, and a
+ * throw in it writes nothing at all. Like the guard, it calls no vendor. What it locks is taken after the balance rows.
+ * As with the guard, a unique violation thrown here answers as an idempotency conflict.
+ */
+export type LastStep = (tx: SqlClient, journalId: string) => Promise<void>;
+
 interface JournalRow {
   id: string;
   idempotency_key: string;
@@ -57,14 +65,18 @@ export class PostgresLedger {
    * that the winner's own commit would make refuse hands the loser the guard's error, not the winner's journal. Guards that read
    * other keys (T-1233's "failed and no settle") are not affected; a guard that checks its own key would be.
    */
-  async post(input: JournalInput, guard?: (tx: SqlClient) => Promise<void>): Promise<PostedJournal> {
-    if (!guard) return this.write(input);
-    return this.write(input, async (tx) => {
-      // The key may have been posted while this request waited: that journal is the answer, the guard is not run.
-      if (await this.findByKey(tx, input.idempotencyKey)) return false;
-      await guard(tx);
-      return true;
-    });
+  async post(input: JournalInput, guard?: (tx: SqlClient) => Promise<void>, last?: LastStep): Promise<PostedJournal> {
+    if (!guard) return this.write(input, undefined, last);
+    return this.write(
+      input,
+      async (tx) => {
+        // The key may have been posted while this request waited: that journal is the answer, the guard is not run.
+        if (await this.findByKey(tx, input.idempotencyKey)) return false;
+        await guard(tx);
+        return true;
+      },
+      last,
+    );
   }
 
   /**
@@ -100,7 +112,7 @@ export class PostgresLedger {
     });
   }
 
-  private async write(input: JournalInput, guard?: (tx: SqlClient) => Promise<boolean>): Promise<PostedJournal> {
+  private async write(input: JournalInput, guard?: (tx: SqlClient) => Promise<boolean>, last?: LastStep): Promise<PostedJournal> {
     validate(input);
     const existing = await this.findByKey(this.db, input.idempotencyKey);
     if (existing) return existing;
@@ -137,6 +149,7 @@ export class PostgresLedger {
             [p.accountId, p.amountMinor.toString(), lastPosting.get(p.accountId)!],
           );
         }
+        if (last) await last(tx, id);
       });
     } catch (e) {
       if (isPgError(e, PG.UNIQUE_VIOLATION)) {
@@ -158,8 +171,9 @@ export class PostgresLedger {
    * (so it shows with it). It is dated when it is posted, not when the original was: statements, exports and history group by effective
    * time, and a correction must not rewrite a month already sent. A caller that needs another date names it (T-0552).
    * `opts.guard` is the per-call guard of `post` (T-1232): same replay and rollback behaviour, and it must not call a vendor.
+   * `opts.last` is the last step of `post` (T-2113).
    */
-  async reverse(journalId: string, idempotencyKey: string, opts: { effectiveAt?: Date; guard?: (tx: SqlClient) => Promise<void> } = {}): Promise<PostedJournal> {
+  async reverse(journalId: string, idempotencyKey: string, opts: { effectiveAt?: Date; guard?: (tx: SqlClient) => Promise<void>; last?: LastStep } = {}): Promise<PostedJournal> {
     const target = await this.findById(journalId);
     if (!target) throw new DomainError('NOT_FOUND', 'Journal not found');
     return this.post(
@@ -172,6 +186,7 @@ export class PostgresLedger {
         postings: target.postings.map((p) => ({ ...p, amountMinor: -p.amountMinor })),
       },
       opts.guard,
+      opts.last,
     );
   }
 

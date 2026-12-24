@@ -32,15 +32,23 @@ const AMOUNT = 700n;
 const TEST_MS = 40_000;
 const finance = (): Approver => ({ partyId: uuidv7(), role: 'finance' });
 
-/** Parks right after the first lock of a transfer's row was granted, until `release`. */
-function park() {
+/** A transfer row's lock, the balance rows' and the journal's insert: where a side is parked, and where the other is seen waiting. */
+const AT = {
+  transfer: { statement: /from ops\.transfer where id = \$1 for update/, waits: '%ops.transfer%for update%' },
+  balance: { statement: /insert into ops\.account_balance/, waits: '%insert into ops.account_balance%' },
+  journal: { statement: /insert into ledger\.journal/, waits: '%insert into ledger.journal%' },
+};
+type Point = (typeof AT)[keyof typeof AT];
+
+/** Parks right after the first statement of its kind ran (its lock granted), until `release`. */
+function park(statement: RegExp) {
   let release!: () => void;
   const gate = new Promise<void>((r) => (release = r));
   let enter!: () => void;
   const entered = new Promise<void>((r) => (enter = r));
   let held = false;
   const after = async (sql: string): Promise<void> => {
-    if (held || !/from ops\.transfer where id = \$1 for update/.test(sql)) return;
+    if (held || !statement.test(sql)) return;
     held = true;
     enter();
     await gate;
@@ -118,7 +126,7 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
     const approvals = new ApprovalService(owner);
     const { id } = await approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:${subject}`, scope: 'platform', requestedBy: finance(), payload: { journalId, reason: 'posted twice' } }, NOW);
     for (let i = 0; i < 2; i += 1) await approvals.decide(id, finance(), 'approve', NOW, { expectedKind: 'ledger_correction' });
-    return Object.assign((db: Database) => new LedgerCorrections(db, new ApprovalService(db), new PostgresLedger(db), new AuditService(db)).approve(id, finance(), NOW), { id });
+    return Object.assign((db: Database, by: Approver = finance()) => new LedgerCorrections(db, new ApprovalService(db), new PostgresLedger(db), new AuditService(db)).approve(id, by, NOW), { id });
   }
   /** A transfer with its journal posted, and a correction of that journal both approvers have approved and nobody has executed. */
   async function flow(name: Name) {
@@ -150,10 +158,10 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
   const REFUSED = { status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } };
   const refusedWith = (words: string) => ({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining(words) } });
 
-  /** `first` holds the row, `second` is seen waiting for it, then both run on. */
-  async function turns(first: (db: Database) => Promise<unknown>, second: (db: Database) => Promise<unknown>) {
+  /** `first` holds the lock, `second` is seen waiting for it, then both run on. */
+  async function turns(first: (db: Database) => Promise<unknown>, second: (db: Database) => Promise<unknown>, at: Point = AT.transfer) {
     const names = roundNames('t1998', 'first', 'second');
-    const p = park();
+    const p = park(at.statement);
     const one = first(side(appDb, names.first, p.after));
     one.catch(() => undefined);
     let two: Promise<unknown> | undefined;
@@ -161,7 +169,7 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
       await Promise.race([p.entered, one]);
       two = second(side(appDb, names.second));
       two.catch(() => undefined);
-      await waitForLockWait(owner, { like: '%ops.transfer%for update%', waiter: names.second, holder: names.first });
+      await waitForLockWait(owner, { like: at.waits, waiter: names.second, holder: names.first });
     } finally {
       p.release();
       await Promise.allSettled([one, two]);
@@ -219,5 +227,61 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
     expect(won!.status).toBe('fulfilled');
     expect(lost).toMatchObject(refusedWith(holdFirst ? 'has been corrected' : 'correct that journal first'));
     await f.expectOneEnd(holdFirst);
+  });
+
+  /** A journal between two members' wallets that belongs to no transfer, and those accounts. */
+  async function moved() {
+    const { accounts, ledger } = seed.services;
+    const [a, b] = [await accounts.memberAccount(uuidv7(), 'wallet', 'ILS'), await accounts.memberAccount(uuidv7(), 'wallet', 'ILS')];
+    const postings = [{ accountId: a, currency: 'ILS' as const, amountMinor: AMOUNT }, { accountId: b, currency: 'ILS' as const, amountMinor: -AMOUNT }];
+    const j = await ledger.post({ idempotencyKey: `t2113-${randomBytes(6).toString('hex')}`, kind: 'adjustment', postings });
+    return { journalId: j.id, accountId: a, postings };
+  }
+  const written = async (journalId: string) => ({
+    reversals: (await owner.query<{ id: string }>('select id from ledger.journal where reverses_id = $1', [journalId])).rows.map((r) => r.id),
+    entries: (await owner.query<{ actor: string; reversal: string }>(`select actor_id as actor, payload->>'reversalJournalId' as reversal from audit.entry where subject = $1 and action = 'ledger_correction.execute'`, [`journal:${journalId}`])).rows,
+  });
+
+  // T-2113: two finance users finish one approved correction at the same moment. With a transfer the second waits for its row, with none for the journal's key.
+  it.each([
+    ['a transfer', 'one user', AT.transfer],
+    ['a transfer', 'the other user', AT.transfer],
+    ['no transfer', 'one user', AT.journal],
+    ['no transfer', 'the other user', AT.journal],
+  ] as const)('two executions of one correction of a journal with %s, %s first: one reversal, one entry naming the first, and both answers show it', async (of, order, at) => {
+    let journalId: string;
+    let correct: Awaited<ReturnType<typeof approved>>;
+    if (of === 'a transfer') {
+      const f = await flow('settle');
+      await f.step(owner);
+      [journalId, correct] = [f.journalId, f.correct];
+    } else {
+      journalId = (await moved()).journalId;
+      correct = await approved(journalId, `t2113-${randomBytes(6).toString('hex')}`);
+    }
+    const users = [finance(), finance()];
+    const [first, second] = order === 'one user' ? users : [...users].reverse();
+    const answers = await turns((db) => correct(db, first), (db) => correct(db, second), at);
+    const after = await written(journalId);
+    expect(after.reversals).toHaveLength(1);
+    expect(after.entries).toEqual([{ actor: first!.partyId, reversal: after.reversals[0] }]);
+    for (const a of answers) expect(a).toMatchObject({ status: 'fulfilled', value: { reversal: { journalId: after.reversals[0] } } });
+  });
+
+  // Another audited write: a journal on the same accounts whose audit entry is the last step of its own posting transaction.
+  it.each(['the correction', 'the other write'] as const)('a correction beside another audited write on the same accounts, %s holding a balance row first: both commit', async (order) => {
+    const m = await moved();
+    const correct = await approved(m.journalId, `t2113-${randomBytes(6).toString('hex')}`);
+    const key = `t2113-${randomBytes(6).toString('hex')}`;
+    const other = (db: Database) =>
+      new PostgresLedger(db).post({ idempotencyKey: key, kind: 'adjustment', postings: m.postings }, undefined, async (tx) => {
+        const inTx: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+        await new AuditService(db).record({ actorId: uuidv7(), actorRole: 'finance', action: 'test.adjustment', subject: `test:${key}`, reason: 'beside a correction' }, NOW, inTx);
+      });
+    const sides: ((db: Database) => Promise<unknown>)[] = order === 'the correction' ? [correct, other] : [other, correct];
+    const answers = await turns(sides[0]!, sides[1]!, AT.balance);
+    for (const a of answers) expect(a.status, String((a as PromiseRejectedResult).reason)).toBe('fulfilled');
+    expect((await written(m.journalId)).entries).toHaveLength(1);
+    expect((await owner.query('select 1 from audit.entry where subject = $1', [`test:${key}`])).rows).toHaveLength(1);
   });
 });

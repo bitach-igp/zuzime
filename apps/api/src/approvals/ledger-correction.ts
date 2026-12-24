@@ -1,6 +1,7 @@
 // A ledger correction (T-0685, REQ-LED-001, REQ-ADM-002): finance proposes reversing one journal, two OTHER finance
 // users approve it (the proposer's own approval never counts), and the second approval posts ONE reversing journal under
 // the key `{approvalId}:reverse`. The ledger stays insert-only: the reversal is a new journal linked by reverses_id.
+// The reversal and its audit entry are written in one transaction (T-2113): both stand or neither does.
 // On a card hold (T-1899) a correction never leaves the pending account below what is held: the hold is corrected while its clearing
 // or release is out of force, that correction is final, and a clearing or release stays out of force once its hold is corrected.
 // A journal of a transfer (T-1998) is corrected only once that transfer has ended: while it is open its own steps settle, return or
@@ -9,7 +10,7 @@
 // from, and put back in force after it. A conversion's reserve is stricter (T-1968): once any journal has reversed it, it stays returned, so
 // a correction of that reversal is refused, and so is one that would put the settlement back in force. Lock order: the transfer's row, then
 // the hold's lock when the journal is also a card hold's (the card steps post no transfer id today; both rules apply to one that has both),
-// then the balance rows. One open transfer is the exception (T-1970): the reserve of a `submitted` conversion whose settlement was reversed
+// then the balance rows, then the audit chain's lock. One open transfer is the exception (T-1970): the reserve of a `submitted` conversion whose settlement was reversed
 // is corrected, because no step of the conversion settles, returns or fails it any more.
 // The journals of a load (T-2013) are not corrected while a refund of that load is under way or once it was made (wallet/load-refunds.ts). The
 // load's row is the turn: a correction holds it and only reads the refund, never waiting for the refund's row; the create of a closure's refund
@@ -32,6 +33,8 @@ import type { ApprovalRequest, ApprovalService, ApprovalStatus, Approver } from 
 
 const subjectOf = (key: string) => `ledger-correction:${key}`;
 const reverseKey = (approvalId: string) => `${approvalId}:reverse`;
+
+const inTx = (tx: SqlClient): Database => ({ query: tx.query, transaction: async (fn) => fn(tx) });
 
 const refuse = (message: string): never => {
   throw new DomainError('IDEMPOTENCY_CONFLICT', message);
@@ -289,7 +292,7 @@ export class LedgerCorrections {
     return req;
   }
 
-  /** Posts the reversal exactly once: the key is the approval's, so a replay finds its own journal and writes no second audit entry. */
+  /** Posts the reversal exactly once: the key is the approval's, so a replay finds its own journal. Only the execution that writes it writes the audit entry. */
   private async execute(req: ApprovalRequest, by: Approver, now: Date): Promise<void> {
     const { journalId, reason } = req.payload as { journalId: string; reason: string };
     const key = reverseKey(req.id);
@@ -303,8 +306,10 @@ export class LedgerCorrections {
       for (const rule of rules) await rule.lock(tx);
       for (const rule of rules) await rule.require(tx);
     };
-    const reversal = await this.ledger.reverse(journalId, key, { effectiveAt: now, guard });
-    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId: reversal.id }, payload: { approvalId: req.id, journalId, reversalJournalId: reversal.id, requestedBy: req.requestedBy } }, now);
+    const entry = async (tx: SqlClient, reversalJournalId: string): Promise<void> => {
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId }, payload: { approvalId: req.id, journalId, reversalJournalId, requestedBy: req.requestedBy } }, now, inTx(tx));
+    };
+    await this.ledger.reverse(journalId, key, { effectiveAt: now, guard, last: entry });
   }
 
   private async view(req: ApprovalRequest): Promise<LedgerCorrection> {
