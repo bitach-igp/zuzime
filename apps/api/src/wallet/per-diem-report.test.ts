@@ -4,7 +4,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DomainError, money, Secret, uuidv7, type Money } from '@zuz/domain';
-import { MemberAccountSimulator, fixedClock, type MemberAccountTransaction, type MemberAccountView, type MoveInput, type MoveResult } from '@zuz/ports';
+import { MemberAccountSimulator, fixedClock, MemberAccountError, type MemberAccountTransaction, type MemberAccountView, type MoveInput, type MoveResult } from '@zuz/ports';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { linkRef } from '../ops/external-ref.ts';
@@ -430,8 +430,9 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     await linkRef(db, { entityType: PERDIEM_ACCOUNT_REF, entityId: to.enrolment, provider: PROVIDER, externalId: opened.accountRef });
 
     const names = new Map<string, string>([...(named.sender ? [[w.member, named.sender] as const] : []), ...(named.recipient ? [[to.party, named.recipient] as const] : [])]);
-    const calls = { names: 0, sends: 0 };
+    const calls = { names: 0, sends: 0, statuses: 0 };
     let fail = false;
+    let statusesFail = false;
     const displayNames = {
       getMany: async (ids: readonly string[]) => {
         calls.names += 1;
@@ -439,7 +440,17 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
         return new Map(ids.map((id) => [id, names.has(id) ? { displayName: names.get(id)! } : {}]));
       },
     };
-    const counting = { ...db, query: ((text: string, params?: unknown[]) => { if (text.includes('ops.per_diem_send')) calls.sends += 1; return db.query(text, params); }) as TestDatabase['query'] };
+    const counting = {
+      ...db,
+      query: ((text: string, params?: unknown[]) => {
+        if (text.includes('ops.per_diem_send')) calls.sends += 1;
+        if (text.includes('identity.user_account')) {
+          calls.statuses += 1;
+          if (statusesFail) return Promise.reject(new Error('down'));
+        }
+        return db.query(text, params);
+      }) as TestDatabase['query'],
+    };
     const flags = new StaticFlags(undefined, { 'wallet.perDiem': true, 'p2p.enabled': true });
     const service = new PerDiemReportService({ db: counting, flags, port: w.sim, provider: PROVIDER, now: () => NOW, displayNames });
     const identity: PerDiemSendDeps['identity'] = {
@@ -471,7 +482,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     const send = (minor: bigint, note?: string) => sends.start(w.member, w.enrolmentId, { toPartyId: to.party, amount: { minor: minor.toString(), currency: 'USD' }, ...(note ? { note } : {}) }, `key-${randomUUID()}`, AT);
     const mine = () => service.monthly(w.member, w.enrolmentId, '2026-11');
     const theirs = () => service.monthly(to.party, to.enrolment, '2026-11');
-    return { w, to, service, send, mine, theirs, calls, failNames: () => (fail = true) };
+    return { w, to, service, send, mine, theirs, calls, failNames: () => (fail = true), failStatuses: () => (statusesFail = true) };
   }
 
   /** `in` is rejected by the bank, so the money comes back to the sender. */
@@ -588,7 +599,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     expect(p.calls.sends).toBe(1);
   });
 
-  it('a page of 500 sends reads the sends once and the names once', async () => {
+  it('a page of 500 sends reads the sends, the account statuses and the names once each', async () => {
     const p = await pair();
     const transfers = new TransferService(db);
     for (let i = 0; i < 500; i += 1) {
@@ -601,7 +612,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     const r = await p.mine();
     expect(r.rows).toHaveLength(500);
     expect(r.rows.every((x) => x.counterparty === 'Dov K.' && x.sendId !== undefined)).toBe(true);
-    expect(p.calls).toEqual({ names: 1, sends: 1 });
+    expect(p.calls).toEqual({ names: 1, sends: 1, statuses: 1 });
   }, 60_000);
 
   it('names that cannot be read leave the page whole, without a name', async () => {
@@ -610,4 +621,46 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     p.failNames();
     expect((await p.mine()).rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', untrusted: { note: 'lunch' }, sendId: sent.id });
   });
+
+  /** The account row of a party, as closure leaves it. Erasure is a later, separate step, so the display name is still set. */
+  const closeAccount = (party: string) =>
+    db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'closed', $4)`, [party, randomBytes(32), randomBytes(8), NOW]);
+
+  it('a closed counterparty is not named to the sender: the row, leg, note and send id stay', async () => {
+    const p = await pair();
+    const sent = await p.send(2_500n, 'lunch');
+    await closeAccount(p.to.party);
+    expect((await p.mine()).rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', untrusted: { note: 'lunch' }, sendId: sent.id });
+  });
+
+  it('a closed counterparty is not named to the recipient: the row, leg and note stay; an open one on the same page still is', async () => {
+    const p = await pair();
+    await p.send(2_500n, 'lunch');
+    await closeAccount(p.w.member);
+    expect((await p.theirs()).rows).toEqual([{ kind: 'credit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_in', untrusted: { note: 'lunch' } }]);
+    // The caller's own status is not what hides a name: the other person is open, so the closed one's page still names them.
+    expect((await p.mine()).rows[0]!.counterparty).toBe('Dov K.');
+  });
+
+  it('account statuses that cannot be read leave the page whole, without a name, and no name is read', async () => {
+    const p = await pair();
+    const sent = await p.send(2_500n, 'lunch');
+    p.failStatuses();
+    p.calls.names = 0;
+    expect((await p.mine()).rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', untrusted: { note: 'lunch' }, sendId: sent.id });
+    expect(p.calls.names).toBe(0);
+  });
+
+  it('a send still pending on `:in` whose money the bank lists for the recipient is in their report, named', async () => {
+    const p = await pair();
+    const move = p.w.sim.move.bind(p.w.sim);
+    p.w.sim.move = async (input: MoveInput, key: string) => {
+      const done = await move(input, key);
+      if (key.endsWith(':in')) throw new MemberAccountError('PROVIDER_UNAVAILABLE', 'the answer is lost');
+      return done;
+    };
+    expect((await p.send(2_500n, 'lunch')).state).toBe('pending');
+    expect((await p.theirs()).rows).toEqual([{ kind: 'credit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_in', counterparty: 'Noa L.', untrusted: { note: 'lunch' } }]);
+  });
 });
+

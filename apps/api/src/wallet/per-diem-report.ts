@@ -12,7 +12,7 @@
 // The memo is the vendor's untrusted text: passed through as data, never interpreted. EXCEPT for a row that is one of OUR OWN legs (T-1686): the
 // bank's text of such a row is the leg's workflow key (it can end in a party id), so it is never returned; the member gets `leg`, what our booking says
 // (per-diem-row-legs.ts), and the bank text is used only to find that booking. The funder gets neither. A leg of the member's own SEND (T-1737) also
-// carries `counterparty` (the other person's display name, when set), `untrusted.note` and, for the sender only, `sendId`: the member's branch only,
+// carries `counterparty` (the other person's display name, when set and their account is not closed), `untrusted.note` and, for the sender only, `sendId`: the member's branch only,
 // so none of them can reach a funder (REQ-WAL-009). The recipient has a row only for money the bank lists in their account. No transaction, payment or
 // account ref, workflow or party id, phone or email is ever returned. Errors: UNKNOWN_ACCOUNT is NOT_FOUND, PROVIDER_UNAVAILABLE is 503; no new code. Nothing here logs.
 import { DomainError, money, type Money } from '@zuz/domain';
@@ -183,10 +183,7 @@ export class PerDiemReportService {
       return mine?.key !== undefined && legOf(mine, r.kind) ? [mine.key] : [];
     });
     const sends = await ownSends(this.d.db, partyId, legKeys);
-    // One read of the names a page. A name that cannot be read leaves the page whole, without it.
-    const others = [...sends.values()].map((s) => s.otherPartyId);
-    const none = new Map<string, { displayName?: string }>();
-    const names = this.d.displayNames && others.length > 0 ? await this.d.displayNames.getMany(others).catch(() => none) : none;
+    const names = await this.namesOf([...new Set([...sends.values()].map((s) => s.otherPartyId))]);
     const rows = page.map((r): PerDiemReportRow => {
       const base = { kind: r.kind, amount: r.amount, postedAt: r.postedAt };
       if (!withMemo) return base;
@@ -211,6 +208,22 @@ export class PerDiemReportService {
       rows,
       ...(newest.length > REPORT_ROW_LIMIT ? { truncated: true as const } : {}),
     };
+  }
+
+  /**
+   * T-1737: the set names of these counterparties: one read of the account statuses, then one of the names. A closed account is not named, as on a
+   * purse; a party with no user row is not closed. If either read fails the page is answered whole, without names.
+   */
+  private async namesOf(partyIds: readonly string[]): Promise<Map<string, { displayName?: string }>> {
+    const none = new Map<string, { displayName?: string }>();
+    if (!this.d.displayNames || partyIds.length === 0) return none;
+    try {
+      const r = await this.d.db.query<{ party_id: string }>(`select party_id::text as party_id from identity.user_account where party_id = any($1::uuid[]) and status::text = 'closed'`, [partyIds]);
+      const closed = new Set(r.rows.map((x) => x.party_id));
+      return await this.d.displayNames.getMany(partyIds.filter((id) => !closed.has(id)));
+    } catch {
+      return none;
+    }
   }
 }
 
