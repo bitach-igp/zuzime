@@ -46,7 +46,7 @@ afterEach(() => {
 const never = <T,>() => new Promise<T>(() => undefined);
 const down = () => Promise.reject(new Error('down'));
 
-function api(mode: 'on' | 'down' | 'waits' = 'on', name: string | null = 'Dana E.'): Api {
+function api(mode: 'on' | 'down' | 'waits' = 'on', name: string | null = 'Dana E.', grants = 0): Api {
   const a = <T,>(v: T) => (mode === 'on' ? Promise.resolve(v) : mode === 'down' ? down() : never<T>());
   return {
     preferences: { get: () => a({ receiveCurrency: 'USD', theme: 'light' }) },
@@ -56,6 +56,7 @@ function api(mode: 'on' | 'down' | 'waits' = 'on', name: string | null = 'Dana E
     referral: { mine: () => a({ code: null }) },
     signInMethods: { list: () => a({ methods: [] }) },
     club: { getCapabilities: () => a({ features: { 'wallet.funderLink': true, 'billing.stripe': true } }) },
+    grants: { listAgentGrants: () => a({ items: Array.from({ length: grants }, (_, i) => ({ id: `g${i}` })) }) },
   } as unknown as Api;
 }
 /** A token whose subject is a member id. */
@@ -205,6 +206,28 @@ describe('TST-UX-001 the Settings page (T-1945)', () => {
     expect(page().textContent).not.toContain('Dana E.');
     expect(page().textContent).not.toContain(t('settings.value.USD', 'en'));
     expect(screen.queryByTestId('home-profile')).toBeNull();
+  });
+
+  describe('TST-AGT-008 the Assistants row (T-1871, REQ-AGT-008)', () => {
+    const more = () => Array.from(screen.getByTestId('home-legal').parentElement!.children, (e) => e.getAttribute('data-testid'));
+    for (const locale of ['en', 'he'] as const) {
+      it(`${locale}: with a grant it is above Legal, Close account stays last, and it opens the screen`, async () => {
+        const { router } = await mount({ locale, api: api('on', 'Dana E.', 1) });
+        expect(more()).toEqual(['home-referral', 'home-family', 'home-funder-entry', 'home-assistants', 'home-legal']);
+        expect(label('home-assistants')).toBe(t('grants.title', locale));
+        expect(hints.get('home-assistants')).toBe(t('grants.entry.hint', locale));
+        expect(controls().at(-1)?.getAttribute('data-testid')).toBe('home-close');
+        await press('home-assistants');
+        expect(router.current()).toBe('/settings/assistants');
+      });
+
+      it(`${locale}: with the surface off and no grant nothing of it is drawn`, async () => {
+        await mount({ locale });
+        expect(screen.queryByTestId('home-assistants')).toBeNull();
+        expect(page().textContent).not.toContain(t('grants.title', locale));
+        expect(more()).toEqual(['home-referral', 'home-family', 'home-funder-entry', 'home-legal']);
+      });
+    }
   });
 
   describe('Sign out (T-1743, REQ-AUTH-007)', () => {
