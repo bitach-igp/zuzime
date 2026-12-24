@@ -169,6 +169,50 @@ describe('/mcp specifics', () => {
     expect(await state()).toEqual(before);
   });
 
+  it('T-2117: a grant revoked, a client blocked or an account closed between the token check and the record of the use is refused (TST-AGT-008)', async () => {
+    const jwk = await exportJWK(key.publicKey);
+    const keys = { jwks: { keys: [{ ...jwk, kid: 'k1', alg: 'ES256', use: 'sig' }] }, issuer: AS };
+    const changes: [string, (ids: { grant: string; client: string; party: string }) => Promise<unknown>][] = [
+      ['revoked', (i) => db.query(`update agent.grant set status = 'revoked', revoked_at = $2 where id = $1`, [i.grant, now])],
+      ['blocked', (i) => db.query(`update agent.client set status = 'blocked' where client_id = $1`, [i.client])],
+      ['closed', (i) => db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [i.party])],
+    ];
+    for (const [name, change] of changes) {
+      const ids = { grant: uuidv7(), client: `https://${name}.example/oauth-client`, party: uuidv7() };
+      await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', now())`, [ids.client]);
+      await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [ids.grant, ids.client, ids.party, ['transactions:read']]);
+      await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'active', $4)`, [ids.party, randomBytes(32), randomBytes(16), now]);
+      // The change commits right after the token check read the grant, the client and the account.
+      let pending: (() => Promise<unknown>) | undefined;
+      const between: typeof db = {
+        ...db,
+        query: async <R,>(text: string, params?: readonly unknown[]) => {
+          const r = await db.query<R>(text, params);
+          if (pending && /from agent\.grant g join agent\.client/.test(text)) {
+            const run = pending;
+            pending = undefined;
+            await run();
+          }
+          return r;
+        },
+        transaction: (fn) => db.transaction(fn),
+      };
+      const guarded = new McpGateway({ resource: RESOURCE, authorizationServers: [AS] }, db, new McpTokenValidator(between, keys, RESOURCE), toolContext);
+      const authorization = `Bearer ${await tokenFor(['transactions:read'], { grantId: ids.grant, sub: ids.party, client: ids.client })}`;
+      const call = (at: Date) => guarded.call(authorization, { name: 'list_transactions', arguments: { accountId: '11111111-1111-4111-8111-111111111111' } }, { now: at });
+      const lastUsed = async () => (await db.query<{ last_used_at: string | Date }>('select last_used_at from agent.grant where id = $1', [ids.grant])).rows[0]!.last_used_at;
+      expect((await call(now)).status, name).toBe(200);
+      const before = await lastUsed();
+      providerCalls.length = 0;
+      pending = () => change(ids);
+      const refused = await call(new Date(now.getTime() + 5_000));
+      expect(pending, name).toBeUndefined();
+      expect(refused, name).toMatchObject({ status: 401, body: { error: 'invalid_token' } });
+      expect(providerCalls, name).toEqual([]);
+      expect(await lastUsed(), name).toEqual(before);
+    }
+  });
+
   it('a grant for one member cannot read another member', async () => {
     const token = await tokenFor(['balances:read']);
     expect((await gateway.call(`Bearer ${token}`, { name: 'get_balances', arguments: { memberPartyId: uuidv7() } }, { now })).status).toBe(403);

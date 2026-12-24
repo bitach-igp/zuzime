@@ -4,7 +4,7 @@
 // grant; an expired or decided request answers 409; another member's request answers 404; deny returns
 // access_denied with the state; with mcp.enabled off, 404. A blocked client (T-1873) is neither shown nor approved, and a block
 // and an approval cannot pass each other. A grant and its audit row are written together (T-2030).
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
@@ -247,14 +247,14 @@ describe('an approval is decided against the account and the session as they are
 describe('TST-AGT-010: a blocked client (T-1873)', () => {
   const staff = { partyId: uuidv7(NOW), role: 'compliance' };
   const clients = () => new AssistantClientAdmin(db, app.services.cimd, app.services.audit);
-  const block = () => clients().block(CLIENT, 'Reported', staff, NOW);
+  const block = () => clients().block(CLIENT, 'Reported', staff, randomUUID(), NOW);
   const active = async (partyId: string) => (await db.query(`select id from agent.grant where party_id = $1 and status = 'active'`, [partyId])).rows;
   let gil: Awaited<ReturnType<typeof person>>;
   beforeAll(async () => {
     gil = await person('+972501250010');
   });
   afterEach(async () => {
-    await clients().unblock(CLIENT, 'Cleared', staff, NOW);
+    await clients().unblock(CLIENT, 'Cleared', staff, randomUUID(), NOW);
   });
 
   it('a request stored before the block is refused on view and approve, no grant appears, and it can still be denied', async () => {
@@ -355,11 +355,11 @@ describe('TST-AGT-010: a grant and its audit row are written together (T-2030)',
 
     const clients = new AssistantClientAdmin(db, app.services.cimd, app.services.audit);
     const staff = { partyId: uuidv7(NOW), role: 'compliance' };
-    await clients.block(CLIENT, 'Reported', staff, NOW);
+    await clients.block(CLIENT, 'Reported', staff, randomUUID(), NOW);
     try {
       await expect(app.services.consent.approve(id, member, ['balances:read'], NOW)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
     } finally {
-      await clients.unblock(CLIENT, 'Cleared', staff, NOW);
+      await clients.unblock(CLIENT, 'Cleared', staff, randomUUID(), NOW);
     }
 
     await app.services.identity.setRestriction(who.partyId, new Date(NOW.getTime() + 1).toISOString(), 'otp_recovery');
