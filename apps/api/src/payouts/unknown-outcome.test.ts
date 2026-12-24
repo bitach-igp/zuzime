@@ -519,8 +519,7 @@ describe('T-1907: a hold that stopped part way is taken up again', () => {
     const t = await transfer(key);
     expect(await sweepList()).toContain(t.id);
     expect((await resume(key)).waiting).toBe('review');
-    expect((await app.services.payouts.view(await transfer(key))).state).toBe('processing');
-    expect(await app.services.payouts.isHeld(await transfer(key))).toBe(true);
+    expect(await app.services.payouts.view(await transfer(key))).toMatchObject({ state: 'processing', beingChecked: true });
     expect(await heldCases(t.id)).toBe(1);
   });
 });
@@ -596,8 +595,7 @@ describe('T-2007: a payout is held before its payer is told, and the payer is to
     expect(await heldCases(t.id)).toBe(1);
     expect((await resume(key)).waiting).toBe('review');
     expect(await transfer(key)).toMatchObject({ state: 'submitted', journalId: expect.any(String) });
-    expect((await app.services.payouts.view(await transfer(key))).state).toBe('processing');
-    expect(await app.services.payouts.isHeld(await transfer(key))).toBe(true);
+    expect(await app.services.payouts.view(await transfer(key))).toMatchObject({ state: 'processing', beingChecked: true });
     expect(await due(t.id)).toBe(false);
   });
 
@@ -819,9 +817,13 @@ describe('T-1925: closure waits for a payout with no final state (TST-PO-002)', 
     restart.mockRestore();
     await closedAlready(party);
     const { id } = await transfer(key);
+    const listed = async () => (await app.services.payouts.resumable(now, 1000)).map((t) => t.id);
+    expect(await listed()).toContain(id);
     await app.services.payouts.resume(await transfer(key), now);
     expect(await reversals(key)).toBe(0);
     expect(await available(party)).toBe(0n);
     expect(await closedCases(id)).toHaveLength(1);
+    // Held for staff, with nothing the sweep may post: it is not taken up again.
+    expect(await listed()).not.toContain(id);
   });
 });

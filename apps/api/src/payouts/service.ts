@@ -12,7 +12,9 @@
 // cancelled only once nothing posted for it stands. A reversed journal means an ending began: a run that stopped there is finished by the next.
 // Lock order: the advisory `wallet:{id}` lock of the account a journal debits (`postNoOverdraft`: the member's wallet, the institution's master, or
 // the reserve), the payout's row, the balance rows in account-id order. A transfer, a card hold and an allowance payment take the same `wallet:{id}`
-// lock first; a credit check takes no lock of an account. No guard here takes the member's user row, and none asks the rail.
+// lock first; a credit check takes no lock of an account. One guard takes the payer's `identity.user_account` row, that of a reversal (`end`,
+// T-1925): the user row `for share` (an institution has none), then the payout's row, then the balance rows. The closure takes the user row
+// `for update` before the balance rows, and nothing that holds a payout's row asks for the user row. No guard here asks the rail.
 //
 // A payout takes money only while it is there (T-2000): the reserve, and the journal of a payout that has none, read the balance under that lock, in
 // the posting transaction. Short of it, nothing is posted, the rail is not asked and the payout fails with INSUFFICIENT_FUNDS, but only when, under
@@ -20,7 +22,7 @@
 // one reserved meanwhile is sent from its reserve.
 //
 // A closed account takes no money back (T-1925): closure waits for a payout with no final state, and for an account closed all the same the
-// ending posts nothing. The payout stays open, is marked held, and a case `account_closed` keeps it for staff.
+// ending posts nothing. The payout stays open, is marked held, and a case `account_closed` keeps it for staff; the sweep leaves it to them.
 //
 // A payout that stopped is finished by the worker (T-2005): `resumable` lists it and `resume` gives it its turn. The marker of a failure's notice and
 // the case for a person are written under the payout's row, and take no lock after it that another holder of the row could be waiting with.
@@ -1475,6 +1477,11 @@ export class PayoutService implements PayoutActivities {
          left join org.institution i on i.id = t.from_party_id
         where t.kind = 'payout' and t.market = $3 and ((
           t.state in ('created', 'submitted', 'pending', 'pending_hold')
+          -- Held, its payer's account closed and a journal still standing: no ending may reverse it (T-1925).
+          and not (exists (select 1 from ops.workflow_marker h where h.kind = '${HELD_KIND}' and h.subject_id = t.id and h.seq = 0)
+            and exists (select 1 from identity.user_account u where u.party_id = t.from_party_id and u.status = 'closed')
+            and exists (select 1 from ledger.journal j where j.idempotency_key in (t.idempotency_key || ':settle', t.idempotency_key || ':reserve')
+              and not exists (select 1 from ledger.journal r where r.reverses_id = j.id)))
           and (exists (select 1 from ledger.journal j where j.idempotency_key in (t.idempotency_key || ':settle:reversal', t.idempotency_key || ':unreserve'))
             or exists (select 1 from ops.workflow_marker r where r.kind = '${ATTEMPT_KIND}' and r.subject_id = t.id and r.value = '${REFUSED}'))
         ) or ((
