@@ -727,28 +727,34 @@ describe('TST-UX-001 the buttons are followed by recent activity; the three rows
   ] as const;
   const STATES = (['ok', 'degraded', 'off', 'unknown'] as const).flatMap((payouts) => [true, false].map((funder) => [payouts, funder] as const));
 
-  it.each(STATES)('payouts %s, membership billing %s', async (payouts, funder) => {
-    const w: World = { caps: payouts === 'unknown' ? 'unknown' : { payouts }, funder };
-    const shown = { 'home-quick-payout': payouts === 'ok', 'home-family': funder, 'home-funder-entry': funder };
-    for (const locale of ['en', 'he'] as const) {
-      await home(w, locale);
-      for (const [id, key] of MOVED) {
-        expect(gone(id), id).toBeNull();
-        expect(said('screen-home'), id).not.toContain(t(key, locale));
-      }
-      for (const id of ['home-funder', 'home-quick']) expect(gone(id), id).toBeNull();
-      cleanup();
-      for (const [id, key, to] of MOVED) {
-        const { router } = await settings(w, locale);
-        expect(gone(id) !== null, id).toBe(shown[id]);
-        if (shown[id]) {
-          expect(said(id)).toContain(t(key, locale));
-          await click(at(id));
-          expect(router.current()).toBe(to);
-        }
-        cleanup();
-      }
+  // One case per state and language, and one screen per render: a case that renders many screens runs past the time limit
+  // on a loaded runner, and its unfinished renders then fail the cases after it.
+  const CASES = STATES.flatMap(([payouts, funder]) => (['en', 'he'] as const).map((locale) => [payouts, funder, locale] as const));
+  const world = (payouts: (typeof STATES)[number][0], funder: boolean): World => ({ caps: payouts === 'unknown' ? 'unknown' : { payouts }, funder });
+  const shownIn = (payouts: (typeof STATES)[number][0], funder: boolean) => ({ 'home-quick-payout': payouts === 'ok', 'home-family': funder, 'home-funder-entry': funder });
+
+  it.each(CASES)('Home has none of them: payouts %s, membership billing %s, %s', async (payouts, funder, locale) => {
+    await home(world(payouts, funder), locale);
+    for (const [id, key] of MOVED) {
+      expect(gone(id), id).toBeNull();
+      expect(said('screen-home'), id).not.toContain(t(key, locale));
     }
+    for (const id of ['home-funder', 'home-quick']) expect(gone(id), id).toBeNull();
+  });
+
+  it.each(CASES)('Settings shows each as Home did: payouts %s, membership billing %s, %s', async (payouts, funder, locale) => {
+    const shown = shownIn(payouts, funder);
+    await settings(world(payouts, funder), locale);
+    for (const [id, key] of MOVED) {
+      expect(gone(id) !== null, id).toBe(shown[id]);
+      if (shown[id]) expect(said(id)).toContain(t(key, locale));
+    }
+  });
+
+  it.each(MOVED.flatMap(([id, , to]) => (['en', 'he'] as const).map((locale) => [id, to, locale] as const)))('%s on Settings opens %s, %s', async (id, to, locale) => {
+    const { router } = await settings(world('ok', true), locale);
+    await click(at(id));
+    expect(router.current()).toBe(to);
   });
 
   it('with the usual services on, the four buttons are followed by recent activity', async () => {
