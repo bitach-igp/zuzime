@@ -294,31 +294,24 @@ run('a payout takes only money that is there, on real Postgres', { timeout: TEST
       expect(await l.least()).toBe(40_000n);
     });
 
-    it('a payout that comes to the purse after the closure refunded its load finds nothing, fails while the closure holds its locks, and the account closes', async () => {
+    // T-1925: a payout with no final state refuses the closure before it refunds anything.
+    it('a payout on its way to the lock of the account refuses the closure at once: nothing is refunded and the payout takes its money', async () => {
       const l = await payer('member', 0n);
       await l.load(80_000n);
-      const names = roundNames('t2000', 'payout', 'closure');
-      const [asked, locked] = [park('before', ACCOUNT_LOCK), park('after', CLOSURE_BALANCES)];
-      const p = (await l.ready('payout'))(side(appDb, names.payout, asked));
+      const asked = park('before', ACCOUNT_LOCK);
+      const p = (await l.ready('payout'))(side(appDb, 't2000-payout', asked));
       p.catch(() => undefined);
-      let c: ReturnType<typeof close> | undefined;
       try {
         await reached(asked, p, 'the payout asked for the lock of the account');
-        c = close(l.party, names.closure, locked);
-        await reached(locked, c, 'the closure had the balance rows');
-        asked.release();
-        // The closure is still parked: the payout needs none of its locks to fail.
-        expect(await p).toBe(false);
-        expect(await status(l.party)).toBe('active');
+        expect(await close(l.party, 't2000-closure')).toMatchObject({ state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING', refunds: [] });
       } finally {
         asked.release();
-        locked.release();
-        await Promise.allSettled([p, c]);
+        await Promise.allSettled([p]);
       }
-      expect(await c).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '80000' }, state: 'settled' }] });
-      expect(await status(l.party)).toBe('closed');
-      expect(await l.balance()).toBe(0n);
-      expect(await l.least()).toBe(0n);
+      expect(await p).toBe(true);
+      expect(await status(l.party)).toBe('active');
+      expect(await l.balance()).toBe(40_000n);
+      expect(await l.least()).toBe(40_000n);
     });
   });
 

@@ -19,6 +19,9 @@
 // its row's lock, it is live and has neither journal: an end recorded before stands, a payout already posted is answered with its journal, and
 // one reserved meanwhile is sent from its reserve.
 //
+// A closed account takes no money back (T-1925): closure waits for a payout with no final state, and for an account closed all the same the
+// ending posts nothing. The payout stays open, is marked held, and a case `account_closed` keeps it for staff.
+//
 // A payout that stopped is finished by the worker (T-2005): `resumable` lists it and `resume` gives it its turn. The marker of a failure's notice and
 // the case for a person are written under the payout's row, and take no lock after it that another holder of the row could be waiting with.
 //
@@ -88,9 +91,10 @@ export const HELD_CASE = 'payout_outcome_unknown';
  * one; an unanswered attempt too old to repeat; or a payout that keeps failing with an error (`stopped`, T-2005). Or one the bank has that reading does
  * not end (T-2020): still not final after days, a reference the provider does not know, or an answer about another payout or amount. Or one not sent
  * that waits for a check of its request with its money set aside (`not_allowed`, T-2026). Or an institution's with its journal and no reference, whose
- * account, read right before the call, is no longer the verified one (`account_changed`, T-2102).
+ * account, read right before the call, is no longer the verified one (`account_changed`, T-2102). Or one that would end unpaid while its payer's
+ * account is closed (`account_closed`, T-1925).
  */
-export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs' | 'not_allowed' | 'account_changed';
+export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs' | 'not_allowed' | 'account_changed' | 'account_closed';
 /** A check of a payout's request that does not hold now (T-2026). */
 export type SendBlock = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed' | 'account_changed';
 /** A payout that waits for one of them this long after its money was set aside goes to a person. */
@@ -329,6 +333,12 @@ const lockedPayout = async (tx: SqlClient, payout: Transfer): Promise<{ state: T
   const row = (await tx.query<{ state: TransferState }>('select state from ops.transfer where id = $1 for update', [payout.id])).rows[0];
   return { state: row?.state ?? 'missing', posted: await payoutJournals(tx, payout) };
 };
+/** Thrown by the guard of a reversal: the money it would give back belongs to a closed account (T-1925). */
+class PayerClosed extends DomainError {
+  constructor() {
+    super('IDEMPOTENCY_CONFLICT', 'The account that paid is closed');
+  }
+}
 const conflict = (detail: string) => new DomainError('IDEMPOTENCY_CONFLICT', detail);
 const isConflict = (e: unknown): boolean => e instanceof DomainError && e.code === 'IDEMPOTENCY_CONFLICT';
 const isShort = (e: unknown): boolean => e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS';
@@ -693,8 +703,8 @@ export class PayoutService implements PayoutActivities {
   }
 
   /**
-   * Opens the payout's case, under its row's lock: one under the payout's key, whatever its reason, and one of its own for `stopped` and for
-   * `not_allowed`, so that none hides another. `none`, and nothing opened, for a payout that has ended, or whose last step (its row's, a journal's, the end of its cool-off, its approval's
+   * Opens the payout's case, under its row's lock: one under the payout's key, whatever its reason, and one of its own for `stopped`, for
+   * `not_allowed` and for `account_closed`, so that none hides another. `none`, and nothing opened, for a payout that has ended, or whose last step (its row's, a journal's, the end of its cool-off, its approval's
    * decision or expiry) is younger than `after`. A case that is there already, open or decided, stands (`there`). `reference`: the rail's id of the payout.
    */
   async openHeldCase(transfer: Transfer, reason: HeldReason, now: Date, about: { error?: unknown; after?: number; reference?: string; check?: SendBlock | 'no_requester' } = {}): Promise<'opened' | 'there' | 'none'> {
@@ -716,7 +726,7 @@ export class PayoutService implements PayoutActivities {
       }
       const opened = await openCase(tx, {
         kind: HELD_CASE,
-        dedupeKey: `${HELD_CASE}:${transfer.id}${reason === 'stopped' || reason === 'not_allowed' ? `:${reason}` : ''}`,
+        dedupeKey: `${HELD_CASE}:${transfer.id}${reason === 'stopped' || reason === 'not_allowed' || reason === 'account_closed' ? `:${reason}` : ''}`,
         severity: 'high',
         payload: { reason, ...(check ? { check } : {}), transferId: transfer.id, amount: toWire(transfer.amount), provider, ...(reference ? { reference } : {}), ...(typeof code === 'string' && ERROR_CODE.test(code) ? { code } : {}), runbook: 'RUN-01', summary: `A payout for a person to check (${reason.replace(/_/g, ' ')})` },
         now,
@@ -1114,6 +1124,7 @@ export class PayoutService implements PayoutActivities {
    * payout's row lock, where `mayEnd` and the journals are read again. A journal posted after the first look sends it back to reverse that one too.
    * Undefined when the payout had already ended: then nothing is changed. A run that stops in between leaves a reversal, which `finishReturned` finishes.
    * The transaction that records a failure owes the payer its notice (`FAILED_KIND`). `refused`: the rail did not take it, so it reads as failed, not as returned.
+   * Nothing goes back to a closed account (T-1925): then nothing is posted or recorded, the payout is kept for staff and the answer is undefined.
    */
   private async end(transfer: Transfer, event: 'fail' | 'cancel', now: Date, o: { mayEnd?: MayEnd; failureCode?: string; reason: string; refused?: boolean }): Promise<Transfer | undefined> {
     const key = transfer.idempotencyKey;
@@ -1123,8 +1134,12 @@ export class PayoutService implements PayoutActivities {
     const reverse = (journal: PayoutJournal, step: 'settle' | 'reserve', reversalKey: string) =>
       this.d.ledger.reverse(journal.id, reversalKey, {
         guard: async (tx) => {
+          // The user row first, as the closure takes it. An institution has none.
+          const payer = await tx.query<{ status: string }>('select status::text as status from identity.user_account where party_id = $1 for share', [transfer.fromPartyId]);
           const { state, posted } = await lockedPayout(tx, transfer);
           check(state, posted);
+          // After the check, so a payout that has ended is answered as it ended.
+          if (payer.rows[0]?.status === 'closed') throw new PayerClosed();
           // Another run reversed it, or the payout was sent from this reserve meanwhile.
           if (!standing(posted[step]) || (step === 'reserve' && standing(posted.settle))) throw new JournalsMoved();
         },
@@ -1148,10 +1163,20 @@ export class PayoutService implements PayoutActivities {
         });
       } catch (e) {
         if (e instanceof JournalsMoved && read < REREADS) continue;
+        if (e instanceof PayerClosed) {
+          await this.keepForClosedPayer(transfer, now);
+          return undefined;
+        }
         if (isConflict(e) && this.d.transfers.isTerminal((await this.d.transfers.get(transfer.id))!)) return undefined;
         throw e;
       }
     }
+  }
+
+  /** The case first, then the hold mark, with no notice: there is nobody to tell (T-1925). A run that stops between is run again by its caller. */
+  private async keepForClosedPayer(transfer: Transfer, now: Date): Promise<void> {
+    if ((await this.openHeldCase(transfer, 'account_closed', now)) === 'none') return;
+    await putMarker(this.d.db, { kind: HELD_KIND, subjectId: transfer.id, value: 'held' });
   }
 
   async answer(transfer: Transfer, a: RailAnswer, now: Date): Promise<Transfer> {

@@ -779,6 +779,7 @@ describe('T-1925: closure waits for a payout with no final state (TST-PO-002)', 
     expect((await hook(message(h.payoutId, { status: 'failed', eventId: `late-${h.id}` }))).status).toBe(200);
     expect(await journals()).toBe(before);
     expect((await casesFor('payout_webhook_unmatched')).filter((c) => c.payload['transferId'] === h.id)).toHaveLength(1);
+    expect(await closedCases(h.id)).toHaveLength(0);
   });
 
   it.each(['held', 'being sent'])('a `failed` message for a closed account whose payout is still %s credits nothing: the money is kept for staff', async (how) => {
