@@ -2389,7 +2389,7 @@ export interface paths {
         };
         /**
          * Add-ons the member can buy (eSIM, insurance, …) with prices from price rules
-         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty.
+         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty. REQ-ESIM-002 (T-1835): an item the member's plan credit covers carries priceAfterCredit; asking consumes no credit.
          */
         readonly get: operations["listCatalogue"];
         readonly put?: never;
@@ -6268,7 +6268,7 @@ export interface components {
             readonly release?: readonly string[];
         };
         readonly CatalogueItem: {
-            /** @description True when a monthly entitlement credit would cover it (REQ-ESIM-002) */
+            /** @description True when the member's monthly entitlement credit would cover it, in full or in part; priceAfterCredit is then set (REQ-ESIM-002) */
             readonly creditApplies?: boolean;
             readonly disclosures?: {
                 readonly commissionDisclosure?: string;
@@ -6279,6 +6279,8 @@ export interface components {
             /** @enum {string} */
             readonly kind: "esim" | "insurance" | "concierge";
             readonly price: components["schemas"]["Money"];
+            /** @description What an order of one unit made now charges after the credit. Absent when no credit touches the item (REQ-ESIM-002). */
+            readonly priceAfterCredit?: components["schemas"]["Money"];
             readonly sku: string;
             readonly title: string;
         };

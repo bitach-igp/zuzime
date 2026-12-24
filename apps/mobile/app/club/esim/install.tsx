@@ -6,7 +6,7 @@ import { Banner, Button, Card, QrCode, Screen, Skeleton, Txt } from '../../../sr
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
 import { useFlowEnd } from '../../../src/flow-end.ts';
-import { useEsimModel } from '../esim.tsx';
+import { EsimReceipt, useEsimModel } from '../esim.tsx';
 import type { EsimModel } from '../esim.model.ts';
 
 export default function EsimInstallScreen() {
@@ -40,6 +40,7 @@ export function EsimInstallView({ model }: { model: EsimModel }) {
         )
       }
     >
+      {s.order?.receipt ? <EsimReceipt receipt={s.order.receipt} /> : null}
       {!s.order && !i ? (
         // Nothing is held, as after the app was closed or the page loaded again: no order can be read back, so nothing is waited for.
         <Banner tone="info" title={t('install.none.title', locale)} body={t('install.none.body', locale)} testID="install-none" />

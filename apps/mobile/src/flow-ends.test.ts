@@ -20,6 +20,8 @@ const ENDS = [
 const ORDINARY_BACK = [
   // Steps of the pay flow, the pay screens and the request inbox (T-1957).
   'pay/index', 'pay/recipient', 'pay/amount', 'pay/inbox',
+  // T-1757: a button in a list, which opens the amount step.
+  'pay/invites',
   // Named by T-1958.
   'fund/auto-reload', 'pay/request-link', 'funder/link-invite', 'help/case', 'settings/notifications', 'settings/name', 'settings/currency',
   'settings/appearance', 'per-diem/fee-authorization', 'settings/assistants/proposal', 'connect/[id]', '(auth)/invite', '(auth)/join', '(auth)/link',
