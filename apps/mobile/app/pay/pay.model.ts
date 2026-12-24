@@ -10,16 +10,18 @@
 // Currencies (T-0516, REQ-PAY-006/007): M14 offers the purses the member holds and opens on one with
 // money in it; M15 shows what the recipient receives from the server's preview (T-0518), which prices
 // exactly as the send does, and the sent sheet shows both amounts from the transfer itself.
-import { ApiError } from '@zuz/sdk';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { format, fromWire, isUuidShape, money, parseMajor, toDecimal, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { definiteRefusal, errorIs, problemMoney, problemOf, type Account, type MyPerDiem, type PerDiemSend, type PerDiemSendApi, type PerDiemApi, type LastRecipientAnswer, type LastRecipientContext, type MoneyWire, type PayApi, type PaymentRequest, type QualificationBasis, type RecipientCategory, type SendOrganization, type Split, type Transfer, type TransferPreview } from '../../src/api.ts';
+import type { ConsentGate } from '../../src/consent.ts';
 import type { Camera, Contacts } from '../../src/device.ts';
 import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
-import { href, type Router } from '../../src/navigation.ts';
+import { href, type Href, type Router } from '../../src/navigation.ts';
 import { SendBlocked, type PerDiemSends, type SendLock, type SendOutcome, type FinalOutcome } from '../../src/per-diem-send.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { toE164 } from '../../src/phone.ts';
+import { createRefusals, holdProblem } from '../../src/refusals.ts';
 import type { SpentFlows } from '../../src/spent-flows.ts';
 import { createAskGate, NOTHING_MADE, madeNothing, unansweredAsks, type Ask, type UnansweredAsks, type Ending } from '../../src/unanswered-asks.ts';
 
@@ -217,6 +219,8 @@ export interface PayState {
 export interface PayDeps {
   pay: PayApi;
   router: Router;
+  /** T-1754: held when an action answers that a consent is owed. The app always gives it; absent, that refusal reads like any other. */
+  gate?: ConsentGate | undefined;
   newKey: () => string;
   now: () => Date;
   /** The signed-in member's party id, for "yourself" checks, the inbox sides and the QR code. */
@@ -461,6 +465,8 @@ const FAILURES = ['INSUFFICIENT_FUNDS', 'SENDER_ACCOUNT_UNAVAILABLE', 'RECIPIENT
 
 /** A problem of the per-diem as copy. */
 function diemProblem(p: ConstructorParameters<typeof ApiError>[1], locale: Locale): Problem {
+  const hold = holdProblem(new ApiError(p.status, p), locale);
+  if (hold) return hold;
   if (p.status === 422 && p['reason'] === 'usd_only') return { key: 'pay.perDiem.usdOnly' };
   // The words of a purse or of a request are not a per-diem's.
   if (p.code === 'INSUFFICIENT_FUNDS') {
@@ -490,6 +496,8 @@ export function diemLines(outcome: FinalOutcome, send: PerDiemSend | undefined, 
     const p = outcome.problem;
     if (!p) return [{ key: 'pay.perDiem.nothing' }, ...after];
     const field = typeof p['field'] === 'string' && p['field'].startsWith('recipientContext');
+    // T-1754: a consent owed has its own screen, so nothing is added to "nothing was sent".
+    if (p.code === 'CONSENT_REQUIRED') return [{ key: 'pay.perDiem.nothing' }, ...after];
     const words: Problem = field ? { key: 'pay.who.refused' } : diemProblem(p, locale);
     return [words, ...(words.key === 'pay.perDiem.usdOnly' ? [] : [{ key: 'pay.perDiem.nothing' } as const]), ...after];
   }
@@ -669,6 +677,14 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   };
   const asks = deps.asks ?? unansweredAsks;
   const names = deps.names ?? sharedNames;
+  const refusals = createRefusals({ gate: deps.gate, router: deps.router, locale });
+  /** T-1754: the next step of a refusal that has one, for the member who pressed. False: the caller's own words go on. */
+  const gated = (e: unknown, returnTo: () => Href): boolean => {
+    const next = stillMe() ? refusals.handle(e, returnTo()) : undefined;
+    if (next === undefined) return false;
+    store.patch({ busy: false, error: next === 'routed' ? undefined : next });
+    return true;
+  };
   /** Held for the member who read it. */
   const nameKey = (id: string) => `${deps.me} ${id.trim().toLowerCase()}`;
   const gate = createAskGate(asks, () => deps.now().getTime());
@@ -935,7 +951,9 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       if (!mine()) return store.patch({ previewing: false });
       if (quiet || store.get().result !== undefined) return store.patch({ previewing: false });
       // The send would meet the same refusal: say it now rather than after the passkey.
-      const p = problemFor(e, locale);
+      const next = refusals.handle(e, href('/pay/confirm', flowParams()));
+      if (next === 'routed') return store.patch({ previewing: false, error: undefined });
+      const p = next ?? problemFor(e, locale);
       previewError = p === 'stepUp' ? undefined : p;
       store.patch({ previewing: false, preview: undefined, ...(previewError ? { error: previewError } : {}) });
     }
@@ -982,6 +1000,9 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     return mine;
   };
 
+  /** T-1754: a per-diem answer that says a consent is owed goes to the consent screen: from the sheet that sent, or from pay home. */
+  const consentOwed = (problem: ApiProblem, how: Press): boolean => stillMe() && refusals.handle(new ApiError(problem.status, problem), how === 'send' ? href('/pay/confirm', flowParams()) : '/pay') === 'routed';
+
   /** `flow` and `amount`: the pass a press of send marked, and what it sends; the other presses have neither. */
   const heard = (o: SendOutcome, how: Press, sends: PerDiemSends, flow?: string, amount?: MoneyWire) => {
     if (o.kind === 'sent' || o.kind === 'nothing_sent' || o.kind === 'one_settled' || o.kind === 'look') {
@@ -1007,6 +1028,13 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         free();
         if (!settled(o, how, sends)) return store.patch({ busy: false });
         store.patch({ busy: false, diemOver: false, diemOut: false, diemMine: o });
+        if (o.problem && consentOwed(o.problem, how)) {
+          // Nothing was sent and the consent screen is the next step. Advice to look at the activity first stays for the member.
+          const lock = sends.store.get();
+          const kept = lock.state === 'signed_out' ? undefined : lock.kept;
+          if (!o.lookFirst && kept?.outcome === o) void model.diemDismiss(kept.id);
+          return;
+        }
         // A refused field of the context is the member's to fill, as on a purse send.
         const field = o.problem?.['field'];
         if (typeof field !== 'string' || !field.startsWith('recipientContext')) return;
@@ -1020,7 +1048,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       }
       case 'no_answer':
       case 'refused': {
-        const words = o.kind === 'refused' ? { diemSaid: diemProblem(o.problem, locale) } : {};
+        const words = o.kind === 'refused' && !consentOwed(o.problem, how) ? { diemSaid: diemProblem(o.problem, locale) } : {};
         if (how !== 'send' || flow === undefined) return store.patch({ busy: false, ...words });
         const out = passesOf(sends, deps.me);
         out.flows.add(flow);
@@ -1428,6 +1456,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         store.patch({ busy: false, canInvite: false, error: undefined, notice: { key: 'pay.invite.sent' } });
       } catch (e) {
         if (!still()) return store.patch({ busy: false });
+        // The number stays out of the address: the way back is to the step.
+        if (gated(e, () => '/pay/recipient')) return;
         if (errorIs(e, { code: 'RATE_LIMITED' })) return store.patch({ busy: false, error: { key: 'pay.invite.tooMany' } });
         const off = errorIs(e, { code: 'FEATURE_OFF' });
         store.patch({ busy: false, ...(off ? { canInvite: false } : {}), error: { key: off || errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' } });
@@ -1539,6 +1569,8 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
           return store.patch({ busy: false, error: blockedBy(e) });
         }
         if (failed(flow, e) && noStepUp(e)) return store.patch({ busy: false, error: { key: 'pay.send.notSent' } });
+        // T-1754: after the pass is released, so the sheet at the way back can send under it.
+        if (gated(e, () => href('/pay/confirm', flowParams()))) return;
         // A refusal about the context names its field (never the text): this is the member's to fill, not a generic failure.
         const field = errorIs(e, { code: 'VALIDATION_FAILED' }) ? problemOf(e)?.['field'] : undefined;
         if (typeof field === 'string' && field.startsWith('recipientContext')) {
@@ -1666,6 +1698,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         await this.load().catch(() => undefined);
       } catch (e) {
         if (e instanceof SendBlocked) return store.patch({ busy: false, error: blockedBy(e) });
+        if (gated(e, () => '/pay/inbox')) return;
         fail(e);
       }
     },

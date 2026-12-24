@@ -6,6 +6,7 @@ import type { ComponentProps } from 'react';
 import { Platform, Text, useWindowDimensions, type TextProps, type TextStyle } from 'react-native';
 import { useTheme, type Theme } from '../theme.ts';
 import { useLocale } from '../i18n.ts';
+import { fontStack } from '../font-stack.ts';
 
 /** Every style of the app's type scale. */
 type Variant = keyof Theme['typography'];
@@ -42,7 +43,7 @@ export function Txt({ variant = 'body', tone = 'primary', tabular = false, style
     : tone === 'heroLabel' ? th.color.hero.label
     : th.color.text[tone];
   const base: TextStyle = {
-    fontFamily: locale === 'he' ? th.font.family.hebrew : type.fontFamily,
+    fontFamily: fontStack(locale === 'he' ? th.font.family.hebrew : type.fontFamily),
     fontSize: type.fontSize,
     lineHeight: scaledLineHeight(type.lineHeight, fontScale),
     fontWeight: type.fontWeight as TextStyle['fontWeight'],

@@ -6,6 +6,7 @@ import { consoleApi } from './src/api.ts';
 import { getConfig } from './src/config.ts';
 import { localeFrom } from './src/i18n.ts';
 import { ACCESS_COOKIE, ACCESS_HEADER, cookieWrites, DEVICE_COOKIE, encodeLanding, INVITE_COOKIE, inviteCookie, LANDING_HEADER, REFRESH_COOKIE, resolveSession } from './src/session.ts';
+import { SSO_RETURN_PATH } from './src/sso.ts';
 import { continuePage, isInviteToken, STAFF_INVITE_PATH } from './src/staff-invite.ts';
 
 const cfg = getConfig();
@@ -37,6 +38,14 @@ function guarded(res: NextResponse): NextResponse {
 export default async function proxy(request: NextRequest): Promise<NextResponse> {
   const { pathname, searchParams } = request.nextUrl;
   if (pathname === STAFF_INVITE_PATH && searchParams.has('token')) return keepInvite(request);
+  // Where a sign-in through the institution ends (T-1814): signed out, so no session is read, refreshed or cleared, and no header
+  // of the proxy's own is taken from the client.
+  if (pathname === SSO_RETURN_PATH) {
+    const headers = new Headers(request.headers);
+    headers.delete(LANDING_HEADER);
+    headers.delete(ACCESS_HEADER);
+    return guarded(NextResponse.next({ request: { headers } }));
+  }
   const { landing, write, access } = await resolveSession(api, {
     access: request.cookies.get(ACCESS_COOKIE)?.value,
     refresh: request.cookies.get(REFRESH_COOKIE)?.value,
@@ -62,5 +71,6 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
   return guarded(res);
 }
 
-// Every page but sign-in (and its server actions), the load balancer's /healthz (T-0047) and Next's own assets.
-export const config = { matcher: ['/((?!sign-in|healthz$|healthz/|_next/|favicon.ico).*)'] };
+// Every page but sign-in (and its server actions), the load balancer's /healthz (T-0047), the IdP's callback (T-1814, its route sets
+// the same headers) and Next's own assets. /sso/return stays in: a page cannot set those headers itself.
+export const config = { matcher: ['/((?!sign-in|healthz$|healthz/|v1/sso/callback$|_next/|favicon.ico).*)'] };

@@ -11,12 +11,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { isUuidShape, money, uuidv7 } from '@zuz/domain';
 import { ApiError, createClient, type ApiProblem } from '@zuz/sdk';
 import type { Account, LastRecipientAnswer, MoneyWire, PaidPaymentRequest, PayApi, PaymentRequest, Split, Transfer, TransferPreview } from '../../src/api.ts';
+import { createConsentGate } from '../../src/consent.ts';
 import { COPY } from '../../src/i18n.ts';
 import { memoryRouter } from '../../src/navigation.ts';
+import { createOpenSends } from '../../src/open-send.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
+import { createPerDiemSends } from '../../src/per-diem-send.ts';
+import { memorySession } from '../../src/session.ts';
 import { createSpentFlows, type SpentFlows } from '../../src/spent-flows.ts';
 import { createUnansweredAsks, unansweredAsks, type UnansweredAsks } from '../../src/unanswered-asks.ts';
-import { askedByLine, askLine, available, buildQr, convertedTo, createPayModel, CONTEXT_CATEGORIES, createWhoHandoff, defaultPurse, formatMoney, inboxView, parseAmount, parseQr, partyIdOf, problemFor, purseOptions, recipientLabel, splitPreview, whoStepsOf, QUALIFICATION_BASES, WHO_NAME_MAX, WHO_STEPS, type PayDeps } from './pay.model.ts';
+import { askedByLine, askLine, available, buildQr, convertedTo, createPayModel, CONTEXT_CATEGORIES, createWhoHandoff, defaultPurse, diemLines, formatMoney, inboxView, parseAmount, parseQr, partyIdOf, problemFor, purseOptions, recipientLabel, seedFromAddress, splitPreview, whoStepsOf, QUALIFICATION_BASES, WHO_NAME_MAX, WHO_STEPS, type PayDeps } from './pay.model.ts';
 
 const ME = '11111111-1111-7111-8111-111111111111';
 const BOB = '22222222-2222-7222-8222-222222222222';
@@ -2814,3 +2818,188 @@ describe('TST-PAY-004, TST-PAY-005 one key until the answer is known (T-1959)', 
     if (kind === 'request') expect(spent.check(ME, m.store.get().flow)).toBe('free');
   });
 });
+
+// T-1754: a consent owed goes to the consent screen and back; a recovery hold reads as its own sentence. Both refusals come before
+// the server does anything, so the screen keeps what was typed and the member presses again.
+describe('TST-PAY-001 gated refusals on the pay actions (T-1754, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-11T09:00:00Z';
+  const gated = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => refusal(code, 403, code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {});
+  const holdWords = { key: 'common.recoveryHold', vars: { until: new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) } };
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  const owed: PaymentRequest = { id: 'r-owed', requesterPartyId: BOB, payerPartyId: ME, amount: ils('500'), status: 'open', createdAt: NOW.toISOString(), expiresAt: NOW.toISOString() };
+
+  type Action = 'send' | 'previewSend' | 'payRequest' | 'inviteRecipient';
+  /** One model at the step of the action, refusing it with `e`; `asked` counts the calls of that action. */
+  async function at(action: Action, e: () => unknown, over: Partial<PayDeps> = {}) {
+    let asked = 0;
+    const refuse = async (): Promise<never> => {
+      asked++;
+      throw e();
+    };
+    const x = fakePay({ requests: [{ ...owed }] });
+    const api: PayApi = { ...x.api, ...(action === 'send' ? { send: refuse } : action === 'previewSend' ? { preview: refuse } : action === 'payRequest' ? { payRequest: refuse } : {}) };
+    const gate = createConsentGate();
+    const w = model(api, { gate, ...(action === 'inviteRecipient' ? { inviteRecipient: refuse } : {}), ...over }, { recipient: action === 'inviteRecipient' ? '+972 50-999-9999' : BOB, amountText: '50', note: 'lunch' });
+    await w.m.load();
+    if (action === 'inviteRecipient') await w.m.goAmount();
+    if (action === 'send') w.m.openConfirm();
+    const run = () => (action === 'payRequest' ? w.m.payRequest('r-owed') : w.m[action]());
+    return { ...w, x, gate, run, asked: () => asked };
+  }
+  const kept = (m: ReturnType<typeof model>['m']) => {
+    const s = m.store.get();
+    return [s.recipient, s.amountText, s.note, s.currency, s.confirmKey, s.requests.map((r) => r.status), s.canInvite, s.needsStepUp];
+  };
+  const address = (flow: string) => `/pay/confirm?to=${BOB}&amount=50&currency=ILS&note=lunch${flow ? `&flow=${flow}` : ''}`;
+  const BACK: Record<Action, string> = { send: address(''), previewSend: address(''), payRequest: '/pay/inbox', inviteRecipient: '/pay/recipient' };
+
+  it.each(['send', 'previewSend', 'payRequest', 'inviteRecipient'] as const)('%s: a consent owed goes to the consent screen and back to this step', async (action) => {
+    const w = await at(action, () => gated('CONSENT_REQUIRED'));
+    const before = kept(w.m);
+    await w.run();
+    const s = w.m.store.get();
+    expect([s.error, s.notice, s.busy, s.previewing]).toEqual([undefined, undefined, false, false]);
+    expect(kept(w.m)).toEqual(before);
+    expect(w.asked()).toBe(1);
+    expect(w.gate.get()).toEqual({ pending: true, returnTo: BACK[action] });
+    expect(w.router.current()).toBe(consentAt(BACK[action]));
+  });
+
+  it.each(['send', 'previewSend', 'payRequest', 'inviteRecipient'] as const)('%s: a recovery hold reads as its own sentence, and moves nobody', async (action) => {
+    const w = await at(action, () => gated('RECOVERY_HOLD'));
+    const before = kept(w.m);
+    const here = w.router.current();
+    await w.run();
+    const s = w.m.store.get();
+    expect([s.error, s.busy, s.previewing]).toEqual([holdWords, false, false]);
+    expect(kept(w.m)).toEqual(before);
+    expect(w.asked()).toBe(1);
+    expect([w.gate.get().pending, w.router.current()]).toEqual([false, here]);
+  });
+
+  it('a send refused for consent and pressed again after accepting goes out once, under the same key', async () => {
+    const x = fakePay({ fail: () => gated('CONSENT_REQUIRED') });
+    const gate = createConsentGate();
+    const spent = createSpentFlows(memoryStore(), () => NOW);
+    const first = model(x.api, { gate, spent }, { recipient: BOB });
+    await first.m.load();
+    first.m.setAmount('50');
+    first.m.setNote('lunch');
+    first.m.openConfirm();
+    await first.m.send();
+    const flow = first.m.store.get().flow;
+    expect(gate.get().returnTo).toBe(address(flow));
+    // Accepted: the screen at that address builds its model again, and nothing is sent until the member presses.
+    gate.set({ pending: false });
+    x.setFail(undefined);
+    const back = model(x.api, { gate, spent }, seedFromAddress(Object.fromEntries(new URLSearchParams(address(flow).split('?')[1]))));
+    await back.m.load();
+    back.m.openConfirm();
+    expect(x.sends).toEqual([]);
+    expect([back.m.store.get().recipient, back.m.store.get().amountText, back.m.store.get().note, back.m.store.get().unanswered]).toEqual([BOB, '50', 'lunch', false]);
+    await back.m.send();
+    await back.m.send();
+    expect(x.sends).toMatchObject([{ toPartyId: BOB, amount: '5000', note: 'lunch' }]);
+
+    // The same model, pressed again: its key is the one it had.
+    const y = fakePay({ fail: () => gated('CONSENT_REQUIRED') });
+    const same = model(y.api, { gate }, { recipient: BOB, amountText: '50' });
+    await same.m.load();
+    const key = same.m.openConfirm();
+    await same.m.send();
+    y.setFail(undefined);
+    gate.set({ pending: false });
+    await same.m.send();
+    expect(y.sends.map((s) => s.key)).toEqual([key]);
+  });
+
+  it('an answer that comes after another member signed in moves nobody', async () => {
+    let who = ME;
+    const w = await at(
+      'send',
+      () => {
+        who = CAL;
+        return gated('CONSENT_REQUIRED');
+      },
+      { member: () => who },
+    );
+    await w.run();
+    expect([w.gate.get(), w.router.current()]).toEqual([{ pending: false }, '/pay']);
+  });
+
+  it('the step-up stays the screen\'s own business', async () => {
+    const w = await at('send', () => refusal('STEP_UP_REQUIRED', 401));
+    await w.run();
+    expect([w.m.store.get().needsStepUp, w.gate.get().pending, w.router.current()]).toEqual([true, false, '/pay']);
+  });
+
+  /** A sheet for a per-diem send of $50, over the real per-diem service. */
+  async function diem(e: () => unknown, locks: 'one_screen' | { request: <T>(n: string, o: unknown, run: (lock: unknown) => Promise<T>) => Promise<T> } = 'one_screen') {
+    let asked = 0;
+    const items = new Map<string, string>();
+    const session = memorySession('d');
+    session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: ME }))}.s`, refreshToken: 'r', accessExpiresAt: '2099-01-01T00:00:00Z' });
+    const api = {
+      list: async () => ({ items: [{ enrolmentId: 'e1', institutionId: 'i', institutionName: 'School', hasCard: false }] }),
+      sends: async () => ({ items: [] }),
+      resolveRecipient: async () => ({ partyId: BOB }),
+      send: async () => {
+        asked++;
+        throw e();
+      },
+      closeSendKey: async () => ({ closed: true as const }),
+    };
+    const sends = createPerDiemSends({ api: api as never, openSends: createOpenSends({ getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v) }), session, locks });
+    const gate = createConsentGate();
+    const w = model(fakePay().api, { gate, perDiem: { api: api as never, sends } }, { recipient: BOB, amountText: '50', source: 'e1' });
+    w.m.diemOpen();
+    await w.m.load();
+    await w.m.loadPerDiems();
+    const outcome = () => {
+      const lock = w.m.store.get().lock;
+      return lock && lock.state !== 'signed_out' ? lock.kept?.outcome : undefined;
+    };
+    return { ...w, gate, outcome, asked: () => asked };
+  }
+  const BACK_DIEM = `/pay/confirm?to=${BOB}&amount=50&currency=USD&from=e1`;
+
+  it('a per-diem send refused for consent goes to the consent screen, and nothing is left to dismiss', async () => {
+    const w = await diem(() => gated('CONSENT_REQUIRED'));
+    await w.m.send();
+    expect([w.m.store.get().busy, w.m.store.get().error, w.m.store.get().diemSaid, w.asked()]).toEqual([false, undefined, undefined, 1]);
+    expect(w.router.current()).toBe(consentAt(BACK_DIEM));
+    expect(w.outcome()).toBeUndefined();
+  });
+
+  it('on the web the advice to look first stays beside it, with no other words', async () => {
+    const w = await diem(() => gated('CONSENT_REQUIRED'), { request: (_n, _o, run) => run({}) });
+    await w.m.send();
+    expect(w.router.current()).toBe(consentAt(BACK_DIEM));
+    expect(diemLines(w.outcome()!, undefined, 'en', false).map((l) => l.key)).toEqual(['pay.perDiem.nothing', 'pay.perDiem.lookFirst']);
+  });
+
+  it('a per-diem send refused for a recovery hold reads as the hold sentence', async () => {
+    const w = await diem(() => gated('RECOVERY_HOLD'));
+    await w.m.send();
+    expect(diemLines(w.outcome()!, undefined, 'en', false)).toEqual([holdWords, { key: 'pay.perDiem.nothing' }]);
+    expect([w.m.store.get().busy, w.asked(), w.router.current()]).toEqual([false, 1, '/pay']);
+  });
+
+  it('trying an unanswered per-diem send again: a consent goes to the consent screen, a hold is said, and the key stays', async () => {
+    for (const code of ['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const) {
+      let first = true;
+      const w = await diem(() => (first ? ((first = false), new Error('lost')) : gated(code)));
+      await w.m.send();
+      await w.m.diemRetry();
+      expect(w.m.store.get().lock?.state, code).toBe('locked');
+      expect([w.m.store.get().busy, w.m.store.get().diemOut, w.asked()], code).toEqual([false, true, 2]);
+      expect(w.m.store.get().diemSaid, code).toEqual(code === 'RECOVERY_HOLD' ? holdWords : undefined);
+      expect(w.router.current(), code).toBe(code === 'RECOVERY_HOLD' ? '/pay' : consentAt('/pay'));
+    }
+  });
+});
+
+const memoryStore = () => {
+  const items = new Map<string, string>();
+  return { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v) };
+};

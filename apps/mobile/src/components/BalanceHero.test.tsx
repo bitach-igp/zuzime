@@ -260,6 +260,18 @@ describe('TST-UX-001 a held amount is never broken', () => {
     for (const button of screen.getAllByRole('button')) expect(spoken(button)).toContain(holdsText);
   });
 
+  it('draws a held amount with figures of one width, which its size counts on (T-2042)', () => {
+    show(card([purse('ILS', ils, { holds: usual, holdsText: '₪12,345.00 on hold' })]));
+    expect(css(screen.getByTestId('home-holds-ILS')).fontVariant).toBe('tabular-nums');
+    cleanup();
+    phone.width = 320;
+    phone.fontScale = 2;
+    const amount = format(longest, 'en-US');
+    show(card([purse('ILS', ils, { holds: longest, holdsText: `${amount} on hold` })]));
+    const piece = Array.from(screen.getByTestId('home-holds-ILS').querySelectorAll('*')).find((el) => el.textContent === amount)!;
+    expect(css(piece).fontVariant).toBe('tabular-nums');
+  });
+
   it('a held amount that fits is one plain line at the caption size', () => {
     show(card([purse('ILS', ils, { holds: usual, holdsText: '₪12,345.00 on hold' })]));
     const line = screen.getByTestId('home-holds-ILS');
