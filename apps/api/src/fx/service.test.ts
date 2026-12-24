@@ -2176,6 +2176,45 @@ describe('a conversion takes only what the purse holds (T-2012)', () => {
     await r.move(1n);
     expect(await r.convert()).toMatchObject({ status: 'settled' });
   });
+
+  describe('T-2054: a conversion another request settles at the same moment answers as settled', () => {
+    /** The settle journal posted and the request died before the transfer settled: the conversion stays `submitted`. */
+    async function stopped(name: string) {
+      const r = await round(name);
+      const submit = app.services.transfers.apply.bind(app.services.transfers);
+      vi.spyOn(app.services.transfers, 'apply').mockImplementationOnce(submit).mockRejectedValueOnce(new Error('stopped'));
+      await expect(r.convert()).rejects.toThrow('stopped');
+      vi.restoreAllMocks();
+      expect(await r.read()).toMatchObject({ state: 'submitted', journals: ['reserve', 'settle'] });
+      return r;
+    }
+
+    it('a retry that loses the settle of a posted journal answers the settled conversion', async () => {
+      const r = await stopped('lost-settle');
+      const { transfers } = app.services;
+      const real = transfers.apply.bind(transfers);
+      let first: unknown;
+      // The other request settles between this one's read of the transfer and its own settle.
+      vi.spyOn(transfers, 'apply').mockImplementationOnce(async (id, event, when, extra) => {
+        expect(event).toBe('settle');
+        first = await r.convert();
+        return real(id, event, when, extra);
+      });
+      const second = await r.convert();
+      expect(second).toMatchObject({ status: 'settled' });
+      expect(second).toEqual(first);
+      expect(await r.read()).toEqual(converted);
+      expect((await transfers.history(await r.id())).filter((e) => e.to === 'settled')).toHaveLength(1);
+    });
+
+    it('two retries at once both answer the settled conversion', async () => {
+      const r = await stopped('twin-retries');
+      const [a, b] = await Promise.all([r.convert(), r.convert()]);
+      expect(a).toMatchObject({ status: 'settled' });
+      expect(b).toEqual(a);
+      expect(await r.read()).toEqual(converted);
+    });
+  });
 });
 
 describe('T-1233: invariants over every conversion this file made', () => {

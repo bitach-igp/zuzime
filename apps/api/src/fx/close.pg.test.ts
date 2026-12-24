@@ -124,6 +124,8 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
       closer,
       key,
       convert: () => quiet(s.fx.convert(member, { quoteId: q.quoteId }, key, NOW)),
+      /** The same conversion asked of the other instance. */
+      retry: () => quiet(closer.app.services.fx.convert(member, { quoteId: q.quoteId }, key, NOW)),
       close: () => quiet(closer.app.services.fx.closeKey(member, key, NOW)),
       usd: async () => (await s.accounts.purses(member)).find((p) => p.currency === 'USD')!.available.minor,
     };
@@ -197,6 +199,31 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
     expect(await closing).toEqual({ closed: false });
     expect(await first).toMatchObject({ status: 'settled' });
     expect([await states(r.key), await journals(reserveKey(r.key)), await journals(settleKey(r.key)), await r.usd()]).toEqual([['settled'], 1, 1, 4_000n]);
+  }, 20_000);
+
+  it('T-2054: two retries settle one posted journal: the second waits for the row and answers the same conversion', async () => {
+    const r = await round();
+    const { transfers } = r.converter.app.services;
+    const apply = transfers.apply.bind(transfers);
+    transfers.apply = async (id, event, when, extra) => {
+      if (event === 'settle') throw new Error('stopped');
+      return apply(id, event, when, extra);
+    };
+    expect(await r.convert()).toMatchObject({ message: 'stopped' });
+    transfers.apply = apply;
+    expect(await states(r.key)).toEqual(['submitted']);
+    const settling = holdAfter(r.converter, 'update ops.transfer set state');
+    const first = r.convert();
+    await settling.entered;
+    const second = r.retry();
+    try {
+      await waits(r.closer, r.converter, 'for update');
+    } finally {
+      settling.release();
+    }
+    expect(await first).toMatchObject({ status: 'settled' });
+    expect(await second).toEqual(await first);
+    expect([await states(r.key), await journals(settleKey(r.key)), await r.usd()]).toEqual([['settled'], 1, 4_000n]);
   }, 20_000);
 
   it('the close fails the row first: the submit waits and answers that it did not go through', async () => {
