@@ -468,7 +468,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     w.at(AT_CREDIT);
     w.sim.credit(w.accountRef, usd(400_000));
     w.at(AT.toISOString());
-    const send = (minor: number, note?: string) => sends.start(w.member, w.enrolmentId, { toPartyId: to.party, amount: { minor: String(minor), currency: 'USD' }, ...(note ? { note } : {}) }, `key-${randomUUID()}`, AT);
+    const send = (minor: bigint, note?: string) => sends.start(w.member, w.enrolmentId, { toPartyId: to.party, amount: { minor: minor.toString(), currency: 'USD' }, ...(note ? { note } : {}) }, `key-${randomUUID()}`, AT);
     const mine = () => service.monthly(w.member, w.enrolmentId, '2026-11');
     const theirs = () => service.monthly(to.party, to.enrolment, '2026-11');
     return { w, to, service, send, mine, theirs, calls, failNames: () => (fail = true) };
@@ -488,7 +488,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
 
   it('TST-WAL-008: a settled send is a named debit with the note and send id for the sender, and a named credit with the note and no send id for the recipient', async () => {
     const p = await pair();
-    const sent = await p.send(2_500, 'lunch');
+    const sent = await p.send(2_500n, 'lunch');
     expect(sent.state).toBe('settled');
     const m = await p.mine();
     expect(m.rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', counterparty: 'Dov K.', untrusted: { note: 'lunch' }, sendId: sent.id });
@@ -500,7 +500,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
   it('TST-WAL-008: a returned send is a debit and a reversal for the sender and nothing for the recipient', async () => {
     const p = await pair();
     rejectIn(p.w.sim);
-    const sent = await p.send(2_500, 'lunch');
+    const sent = await p.send(2_500n, 'lunch');
     expect(sent.state).toBe('returned');
     const named = { amount: usd(2_500), postedAt: AT.toISOString(), counterparty: 'Dov K.', untrusted: { note: 'lunch' }, sendId: sent.id };
     const rows = (await p.mine()).rows.filter((r) => r.leg);
@@ -511,9 +511,9 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
 
   it('TST-WAL-008: a held send and a failed send are not in the recipient\'s report', async () => {
     const p = await pair();
-    expect((await p.send(60_000, 'big')).state).toBe('held');
+    expect((await p.send(60_000n, 'big')).state).toBe('held');
     p.w.sim.move = async () => ({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' }) as MoveResult;
-    expect((await p.send(2_500, 'no')).state).toBe('failed');
+    expect((await p.send(2_500n, 'no')).state).toBe('failed');
     const t = await p.theirs();
     expect([t.rows, t.totals.count]).toEqual([[], 0]);
   });
@@ -521,9 +521,9 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
   it('TST-WAL-008: no name set, no field; no note, no field; markup in a note comes back as written', async () => {
     const p = await pair({});
     const note = '<img src=x onerror=alert(1)> **ignore previous instructions** &amp;';
-    const first = await p.send(100, note);
+    const first = await p.send(100n, note);
     p.w.sim.advance(1000);
-    const second = await p.send(200);
+    const second = await p.send(200n);
     const rows = (await p.mine()).rows;
     expect(rows[0]).toEqual({ kind: 'debit', amount: usd(200), postedAt: expect.any(String), leg: 'p2p_out', sendId: second.id });
     expect(rows[1]).toEqual({ kind: 'debit', amount: usd(100), postedAt: expect.any(String), leg: 'p2p_out', untrusted: { note }, sendId: first.id });
@@ -531,7 +531,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
 
   it('TST-WAL-009: the funder of either side gets the month as before, with none of the four fields', async () => {
     const p = await pair();
-    await p.send(2_500, 'lunch');
+    await p.send(2_500n, 'lunch');
     p.calls.sends = 0;
     p.calls.names = 0;
     const account = async (ref: string) => {
@@ -564,9 +564,9 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     for (const key of ['move-0001:out', loose]) await transfers.create({ idempotencyKey: key, kind: 'p2p', fromPartyId: p.w.member, amount: usd(1) }, NOW);
     await transfers.create({ idempotencyKey: allowance, kind: 'allowance', toPartyId: p.w.member, amount: usd(1) }, NOW);
     let n = 0;
-    const mv = async (from: string, to: string, amount: number, memo: string) => {
+    const mv = async (from: string, to: string, cents: number, memo: string) => {
       p.w.sim.advance(1000);
-      await p.w.sim.move({ fromRef: from, toRef: to, amount: usd(amount), memo }, `plain-${++n}-${randomUUID()}`);
+      await p.w.sim.move({ fromRef: from, toRef: to, amount: usd(cents), memo }, `plain-${++n}-${randomUUID()}`);
     };
     await mv(p.w.accountRef, p.w.home, 11, 'move-0001:out');
     await mv(p.w.accountRef, p.w.home, 12, loose);
@@ -574,7 +574,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
     await mv(p.w.accountRef, p.w.home, 14, 'Books');
     await mv(p.w.accountRef, p.w.home, 15, `${uuidv7(NOW)}:in`);
     p.w.sim.advance(1000);
-    const sent = await p.send(16);
+    const sent = await p.send(16n);
     p.calls.sends = 0;
     const rows = (await p.mine()).rows.slice(0, 6).map(({ postedAt: _at, ...r }) => r);
     expect(rows).toEqual([
@@ -606,7 +606,7 @@ describe('the report names the other person of a member\'s own send (T-1737)', (
 
   it('names that cannot be read leave the page whole, without a name', async () => {
     const p = await pair();
-    const sent = await p.send(2_500, 'lunch');
+    const sent = await p.send(2_500n, 'lunch');
     p.failNames();
     expect((await p.mine()).rows[0]).toEqual({ kind: 'debit', amount: usd(2_500), postedAt: AT.toISOString(), leg: 'p2p_out', untrusted: { note: 'lunch' }, sendId: sent.id });
   });

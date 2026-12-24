@@ -11,15 +11,17 @@
 //   4. `port.account` and `port.transactions` over `[first instant of the month, first instant of the next)`.
 // The memo is the vendor's untrusted text: passed through as data, never interpreted. EXCEPT for a row that is one of OUR OWN legs (T-1686): the
 // bank's text of such a row is the leg's workflow key (it can end in a party id), so it is never returned; the member gets `leg`, what our booking says
-// (per-diem-row-legs.ts), and the bank text is used only to find that booking. The funder gets neither. No transaction, payment or account ref, name,
-// phone or email is ever returned. Errors: UNKNOWN_ACCOUNT is NOT_FOUND, PROVIDER_UNAVAILABLE is 503; no new code. Nothing here logs.
+// (per-diem-row-legs.ts), and the bank text is used only to find that booking. The funder gets neither. A leg of the member's own SEND (T-1737) also
+// carries `counterparty` (the other person's display name, when set), `untrusted.note` and, for the sender only, `sendId`: the member's branch only,
+// so none of them can reach a funder (REQ-WAL-009). The recipient has a row only for money the bank lists in their account. No transaction, payment or
+// account ref, workflow or party id, phone or email is ever returned. Errors: UNKNOWN_ACCOUNT is NOT_FOUND, PROVIDER_UNAVAILABLE is 503; no new code. Nothing here logs.
 import { DomainError, money, type Money } from '@zuz/domain';
 import { isMemberAccountPort, MemberAccountError, type MemberAccountPort, type MemberAccountStatus } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import { PERDIEM_ACCOUNT_REF, PER_DIEM_FLAG, perDiemAccountOf } from './member-accounts.ts';
-import { legOf, ownMemos, type OwnMemo, type RowLeg } from './per-diem-row-legs.ts';
+import { legOf, ownMemos, ownSends, type OwnMemo, type RowLeg } from './per-diem-row-legs.ts';
 
 /** At most this many rows are answered; a longer month sets `truncated` and the totals still cover every row read. */
 export const REPORT_ROW_LIMIT = 500;
@@ -33,7 +35,7 @@ export interface PerDiemReportDeps {
   provider: string;
   /** The current instant; a test passes a fixed one. */
   now?: () => Date;
-  /** T-1359: the names `funded` shows; without it no `memberName` is given. */
+  /** T-1359, T-1737: the names `funded` and the member's own sends show; without it neither gives a name. */
   displayNames?: Pick<DisplayNameService, 'getMany'>;
 }
 
@@ -71,6 +73,12 @@ export interface PerDiemReportRow {
   memo?: string;
   /** T-1686: what our own booking says a leg of ours is (the member only); the bank's text of such a row is never returned. */
   leg?: RowLeg;
+  /** T-1737, on a leg of the member's own send: the other person's display name, when they set one. */
+  counterparty?: string;
+  /** T-1737: the send's note as written; member text, data only. */
+  untrusted?: { note: string };
+  /** T-1737: the send's public id, on the sender's rows only. */
+  sendId?: string;
 }
 
 export interface PerDiemReport {
@@ -169,13 +177,32 @@ export class PerDiemReportService {
     const page = newest.slice(0, REPORT_ROW_LIMIT);
     // T-1686: our own legs (found by the bank's text, which is never returned for them). Only the member asks: the funder's rows carry no text at all.
     const own = withMemo ? await ownMemos(this.d.db, partyId, page.map((r) => r.memo)) : new Map<string, OwnMemo>();
+    // T-1737: a row is looked up as a send only when it is a leg of the member's own.
+    const legKeys = page.flatMap((r) => {
+      const mine = own.get(r.memo);
+      return mine?.key !== undefined && legOf(mine, r.kind) ? [mine.key] : [];
+    });
+    const sends = await ownSends(this.d.db, partyId, legKeys);
+    // One read of the names a page. A name that cannot be read leaves the page whole, without it.
+    const others = [...sends.values()].map((s) => s.otherPartyId);
+    const none = new Map<string, { displayName?: string }>();
+    const names = this.d.displayNames && others.length > 0 ? await this.d.displayNames.getMany(others).catch(() => none) : none;
     const rows = page.map((r): PerDiemReportRow => {
       const base = { kind: r.kind, amount: r.amount, postedAt: r.postedAt };
       if (!withMemo) return base;
       const mine = own.get(r.memo);
       if (!mine) return { ...base, memo: r.memo };
       const leg = legOf(mine, r.kind);
-      return { ...base, ...(leg ? { leg } : {}) };
+      if (!leg) return base;
+      const send = mine.key === undefined ? undefined : sends.get(mine.key);
+      const counterparty = send && names.get(send.otherPartyId)?.displayName;
+      return {
+        ...base,
+        leg,
+        ...(counterparty ? { counterparty } : {}),
+        ...(send?.note ? { untrusted: { note: send.note } } : {}),
+        ...(send?.sendId ? { sendId: send.sendId } : {}),
+      };
     });
     return {
       month,

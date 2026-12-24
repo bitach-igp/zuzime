@@ -24,7 +24,7 @@ export function perDiemReportHandlers(flags: FeatureFlags, service: PerDiemRepor
         month: r.month,
         account: { status: r.account.status, balance: toWire(r.account.balance), available: toWire(r.account.available) },
         totals: { in: toWire(r.totals.in), out: toWire(r.totals.out), count: r.totals.count },
-        rows: r.rows.map((x) => ({ kind: x.kind, amount: toWire(x.amount), postedAt: x.postedAt, ...(x.memo !== undefined ? { memo: x.memo } : {}), ...(x.leg !== undefined ? { leg: x.leg } : {}) })),
+        rows: r.rows.map((x) => ({ kind: x.kind, amount: toWire(x.amount), postedAt: x.postedAt, ...(x.memo !== undefined ? { memo: x.memo } : {}), ...(x.leg !== undefined ? { leg: x.leg } : {}), ...(x.counterparty !== undefined ? { counterparty: x.counterparty } : {}), ...(x.untrusted !== undefined ? { untrusted: x.untrusted } : {}), ...(x.sendId !== undefined ? { sendId: x.sendId } : {}) })),
         ...(r.truncated ? { truncated: true } : {}),
       });
     }),

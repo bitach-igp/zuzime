@@ -9,7 +9,12 @@
 //  3. a digest-shaped text no booking of ours explains is still ours: it is hidden and names no leg (fail closed). A card merchant's text never has that shape.
 // A text that is neither (a merchant, an instruction, anything else of the bank's) is not in the answer and stays the bank's untrusted data, as before.
 // Only a p2p or allowance transfer that names this member (`from_party_id` or `to_party_id`) gives a leg; a key of anyone else's, or of another kind, is hidden
-// with no leg. Reads `ops.transfer` only (the unique key index and the two party indexes); writes nothing; nothing here logs.
+// with no leg. `ownMemos` reads `ops.transfer` only (the unique key index and the two party indexes).
+//
+// `ownSends(db, partyId, keys)` (T-1737) answers, for the booked keys of the member's own p2p legs, which of them belong to a recorded per-diem send
+// (`ops.per_diem_send`) and who the other person is. The match is by the leg's own key: what comes before `:out`, `:in` or `:undo` is the send's
+// workflow id. A move may run under another kind of id, so only a uuid by shape is compared with that column. Writes nothing; nothing here logs.
+import { isUuidShape } from '@zuz/domain';
 import type { SqlClient } from '../db.ts';
 import { legMemo } from './per-diem-leg.ts';
 
@@ -22,6 +27,8 @@ export interface OwnMemo {
   /** The member's role in the booking: the sender (`from_party_id`) or the receiver (`to_party_id`). A debit row needs the first, a credit row the second. */
   from?: boolean;
   to?: boolean;
+  /** T-1737: the booked key of a p2p leg of the member's own, for `ownSends`. Never returned to a caller of the API. */
+  key?: string;
 }
 
 /** A digest memo (`legMemo` of a key over 80 characters): `pd-`, at least 16 hex digits, then the key's own tail. */
@@ -55,7 +62,7 @@ const own = (t: Booked, partyId: string): OwnMemo => {
   if (!mine) return {};
   const role = { from: t.from_party_id === partyId, to: t.to_party_id === partyId };
   if (t.kind === 'allowance') return { leg: 'allowance', ...role };
-  if (t.kind === 'p2p') return { leg: t.idempotency_key.endsWith(':undo') ? 'p2p_undo' : 'p2p', ...role };
+  if (t.kind === 'p2p') return { leg: t.idempotency_key.endsWith(':undo') ? 'p2p_undo' : 'p2p', ...role, key: t.idempotency_key };
   return {};
 };
 
@@ -91,4 +98,42 @@ export function legOf(o: OwnMemo, kind: 'credit' | 'debit'): RowLeg | undefined 
   if (o.leg === 'p2p_undo') return 'reversal';
   if (o.leg === 'p2p') return kind === 'debit' ? 'p2p_out' : 'p2p_in';
   return undefined;
+}
+
+/** What one leg's send adds to a row. `sendId` (the public id) is set for the sender only. */
+export interface OwnSend {
+  otherPartyId: string;
+  sendId?: string;
+  note?: string;
+}
+
+const LEG_KEY = /^(.*):(out|in|undo)$/;
+
+/**
+ * The sends behind these leg keys, by key, for the member on the right side of each: the sender owns `:out` and `:undo`, the recipient `:in`.
+ * A key of no send, of a send of two other people or of the other side is not in the answer. One query at most.
+ */
+export async function ownSends(db: SqlClient, partyId: string, keys: readonly string[]): Promise<Map<string, OwnSend>> {
+  const legs = keys.flatMap((key) => {
+    const m = LEG_KEY.exec(key);
+    return m && isUuidShape(m[1]!) ? [{ key, workflowId: m[1]!, incoming: m[2] === 'in' }] : [];
+  });
+  const out = new Map<string, OwnSend>();
+  if (legs.length === 0) return out;
+  const r = await db.query<{ id: string; workflow_id: string; from_party_id: string; to_party_id: string; note: string | null }>(
+    `select id, workflow_id, from_party_id, to_party_id, note from ops.per_diem_send
+      where workflow_id = any($1::uuid[]) and (from_party_id = $2 or to_party_id = $2)`,
+    [[...new Set(legs.map((l) => l.workflowId))], partyId],
+  );
+  const sends = new Map(r.rows.map((s) => [s.workflow_id, s]));
+  for (const { key, workflowId, incoming } of legs) {
+    const s = sends.get(workflowId);
+    if (!s || (incoming ? s.to_party_id : s.from_party_id) !== partyId) continue;
+    out.set(key, {
+      otherPartyId: incoming ? s.from_party_id : s.to_party_id,
+      ...(incoming ? {} : { sendId: s.id }),
+      ...(s.note ? { note: s.note } : {}),
+    });
+  }
+  return out;
 }
