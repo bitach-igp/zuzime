@@ -1,8 +1,13 @@
+import type { AlertKind } from '../admin/alerts.ts';
+import type { OpsCaseKind } from '../admin/cases.ts';
 import type { SqlClient } from '../db.ts';
 import { uuidv7 } from '@zuz/domain';
 
+/** A kind that a queue lists: the ops queue (`OPS_CASE_KINDS`) or the compliance alerts (`ALERT_KINDS`). The imports are types only. */
+export type CaseKind = OpsCaseKind | AlertKind;
+
 export interface NewCase {
-  kind: string;
+  kind: CaseKind;
   /** One case per key: a second open with the same key changes nothing. */
   dedupeKey: string;
   severity: 'low' | 'medium' | 'high' | 'critical';
