@@ -121,7 +121,9 @@ describe('fees to US funders (TST-INS-023, T-0652)', () => {
     expect(body.items.every((x) => x.status === 'collecting' && x.paymentUrl.startsWith('https://'))).toBe(true);
     const again = await collect('fin', BATCH, [funder(0), funder(1)], 'collect-key-0009');
     expect((again.body as typeof body).items.map((x) => x.paymentUrl)).toEqual(body.items.map((x) => x.paymentUrl));
-    expect((await db.query(`select 1 from ops.external_ref where entity_type = 'fee_batch_us_collection' and entity_id = $1`, [BATCH])).rows).toHaveLength(1);
+    // A collection for each fee, none for the batch (T-2105).
+    expect((await db.query(`select 1 from ops.external_ref where entity_type = 'fee_item_us_collection' and entity_id = any($1::uuid[])`, [[items[0], items[1]]])).rows).toHaveLength(2);
+    expect((await db.query(`select 1 from ops.external_ref where entity_type = 'fee_batch_us_collection' and entity_id = $1`, [BATCH])).rows).toHaveLength(0);
     expect((await db.query('select 1 from org.fee_us_collect')).rows).toHaveLength(2);
     // The funder's contact is not stored anywhere in the fee tables.
     expect(JSON.stringify((await db.query('select * from org.fee_us_collect')).rows)).not.toContain('example.org');
@@ -159,7 +161,7 @@ describe('fees to US funders (TST-INS-023, T-0652)', () => {
     made.mockRestore();
   });
 
-  it('a collection\'s title is at most 50 characters, keeps the batch id and never ends in half a character (T-1813)', async () => {
+  it('a fee\'s collection is asked for under the fee\'s key; its title is at most 50 characters, keeps the fee\'s id and never ends in half a character (T-1813, T-2105)', async () => {
     const made = vi.spyOn(sim(), 'createCollection');
     const titles: string[] = [];
     for (const [n, description] of [[13, 'a'.repeat(39)], [14, `${'a'.repeat(38)}\u{1F600} and more words`], [15, 'b'.repeat(120)]] as const) {
@@ -168,9 +170,10 @@ describe('fees to US funders (TST-INS-023, T-0652)', () => {
       await db.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, $2, $3, $4, 10000, 'USD', '2026-12-01', 1, 'h', $5, $6)`, [batch, `batch-${batch}`, INST, description, uuidv7(NOW), NOW]);
       await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, $4, 10000, 'USD', 'due', '2026-12-01', $5, $6)`, [items[n], INST, uuidv7(NOW), description, NOW, batch]);
       expect((await collect('fin', batch, [funder(n)], `collect-title-${n}`)).status).toBe(201);
-      const { title } = made.mock.lastCall![0];
+      const { title, idempotencyKey } = made.mock.lastCall![0];
+      expect(idempotencyKey).toBe(`us-fee-collection:${items[n]}`);
       expect(title.length).toBeLessThanOrEqual(50);
-      titles.push(title.replace(batch.slice(-8), 'ID'));
+      titles.push(title.replace(items[n]!.slice(-8), 'ID'));
     }
     expect(titles).toEqual([`${'a'.repeat(39)} (ID)`, `${'a'.repeat(38)} (ID)`, `${'b'.repeat(39)} (ID)`]);
     made.mockRestore();
