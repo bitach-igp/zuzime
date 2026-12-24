@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow, AddonResolutionOutcomeUnknownError, type AddonOrderDetail, type AddonOrderRow, type AddonResolutionRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -441,6 +441,65 @@ const webhookRefusal = (e: ApiError): void => {
 
 const assistantClient = (c: Schemas['AdminAssistantClient']): AssistantClientRow => ({ clientId: c.clientId, clientName: c.clientName, status: c.status, ...(c.blockedReason ? { blockedReason: c.blockedReason } : {}), activeGrants: c.activeGrants, ...(c.lastUsedAt ? { lastUsedAt: c.lastUsedAt } : {}), calls: c.calls, rateLimited: c.rateLimited });
 
+/** An add-on order (T-1841), field by field: nothing the console does not show is carried on. */
+const addonOrderRow = (o: Schemas['AdminAddonOrder']): AddonOrderRow => {
+  if (!o?.id || !o.state) throw new Error('The answer was not an order');
+  return { id: o.id, memberPartyId: o.memberPartyId, sku: o.sku, kind: o.kind, provider: o.provider, quantity: o.quantity, state: o.state, price: fromWire(o.price), creditApplied: fromWire(o.creditApplied), ...(o.cost ? { cost: fromWire(o.cost) } : {}), ...(o.iccidLast4 ? { iccidLast4: o.iccidLast4 } : {}), createdAt: o.createdAt, updatedAt: o.updatedAt };
+};
+const addonOrderDetail = (o: Schemas['AdminAddonOrderDetail']): Omit<AddonOrderDetail, 'market'> => {
+  const p = o.proposal;
+  return {
+    ...addonOrderRow(o),
+    events: o.events.map((e) => ({ ...(e.from ? { from: e.from } : {}), to: e.to, ...(e.reason ? { reason: e.reason } : {}), at: e.at })),
+    ...(o.chargeJournalId ? { chargeJournalId: o.chargeJournalId } : {}),
+    ...(o.refundJournalId ? { refundJournalId: o.refundJournalId } : {}),
+    ...(o.failureCode ? { failureCode: o.failureCode } : {}),
+    ...(o.attemptedAt ? { attemptedAt: o.attemptedAt } : {}),
+    ...(o.caseId ? { caseId: o.caseId } : {}),
+    ...(o.vendorOrderId ? { vendorOrderId: o.vendorOrderId } : {}),
+    ...(p ? { proposal: { id: p.id, outcome: p.outcome, ...(p.note ? { note: p.note } : {}), ...(p.vendorOrderId ? { vendorOrderId: p.vendorOrderId } : {}), ...(p.iccidLast4 ? { iccidLast4: p.iccidLast4 } : {}), requestedBy: p.requestedBy, requestedAt: p.requestedAt, expiresAt: p.expiresAt } } : {}),
+  };
+};
+/** The API's texts that are answered in words of their own (`admin/addon-resolution.ts`, `approvals/service.ts`). */
+const ADDON_CONFLICTS: Record<string, string> = {
+  'A proposal for this order is open: it is approved or rejected first': 'open',
+  'This vendor order id belongs to another order': 'vendor_id_used',
+  'This vendor order id cannot be linked to this order': 'vendor_id_used',
+  'This ICCID belongs to another order': 'iccid_used',
+  'Only an eSIM order whose purchase outcome is unknown is settled here': 'not_unknown',
+  'This Idempotency-Key was used for another proposal': 'key_used',
+  'Request already approved': 'decided',
+  'Request already rejected': 'decided',
+  'Request expired': 'decided',
+};
+/** A settlement write. Only the API's own refusal says what happened, and done is only the asked order's answer that `asked` accepts. */
+const addonWrite = async (orderId: string, asked: (r: Schemas['AdminAddonResolution']) => boolean, write: (signal: AbortSignal) => Promise<Schemas['AdminAddonResolution']>): Promise<AddonResolutionRow> => {
+  try {
+    const r = await write(AbortSignal.timeout(CREATE_TIMEOUT_MS));
+    if (!r?.id || r.orderId !== orderId.toLowerCase() || !asked(r)) throw new Error('The answer was not the one asked for');
+    return { id: r.id, status: r.status, outcome: r.outcome, orderState: r.orderState };
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new AddonResolutionOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+    if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+    if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+    const detail = e.problem.detail ?? '';
+    if (detail === 'A different finance member decides this proposal') throw new AdminDataError('FORBIDDEN', e.message, 'own');
+    if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+    if (Object.hasOwn(ADDON_CONFLICTS, detail)) throw new AdminDataError('CONFLICT', e.message, ADDON_CONFLICTS[detail]);
+    return mapError(e);
+  }
+};
+/** A read of them: anything but the API's own refusal is UNAVAILABLE. */
+const addonRead = async <T>(read: () => Promise<T>): Promise<T> => {
+  try {
+    return await read();
+  } catch (e) {
+    if (e instanceof ApiError && e.status < 500 && e.problem.title !== 'Unexpected response') return mapError(e);
+    if (e instanceof AdminDataError) throw e;
+    throw new AdminDataError('UNAVAILABLE', 'The add-on orders could not be read');
+  }
+};
+
 const restrictedLogs = new WeakSet<object>();
 const restricted = <T extends object>(log: T): T => (restrictedLogs.add(log), log);
 /** True when `auditLog()` came back empty because the API answered 403: the log is "not shown to your role", not "nothing happened". */
@@ -591,6 +650,12 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
       return mapError(e);
     }
+  };
+
+  const marketClient = (market: Market): Client => {
+    const c = clients[market];
+    if (!c) throw new AdminDataError('UNAVAILABLE', `Market ${market} is not available: no API is configured for it`);
+    return c;
   };
 
   const listDeposits = (id: string) => client.get('/admin/institutions/{id}/deposits', { path: { id } });
@@ -1075,6 +1140,36 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     async replayWebhookDelivery(messageId, endpointId, key) {
       return replayWrite((signal) => client.post('/admin/webhook-deliveries/{id}/replay', { path: { id: messageId }, body: { endpointId }, idempotencyKey: key, signal }));
     },
+    async listAddonOrders({ market = HOME_MARKET, ...filter }, cursor) {
+      return addonRead(async () => {
+        const query = { ...(filter.state ? { state: filter.state } : {}), ...(filter.kind ? { kind: filter.kind } : {}), ...(filter.memberPartyId ? { memberPartyId: filter.memberPartyId } : {}), ...(cursor ? { cursor } : {}) };
+        const r = await marketClient(market).get('/admin/addon-orders', { query });
+        return { items: r.items.map(addonOrderRow), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}), market, markets: configured };
+      });
+    },
+    async getAddonOrder(id) {
+      // Each market's API answers its own orders alone. One that does not answer is reported only when no other market holds the order.
+      let unread: unknown;
+      for (const market of configured) {
+        try {
+          return await addonRead(async () => ({ ...addonOrderDetail(await marketClient(market).get('/admin/addon-orders/{id}', { path: { id } })), market }));
+        } catch (e) {
+          if (!(e instanceof AdminDataError && e.code === 'NOT_FOUND')) unread = e;
+        }
+      }
+      if (unread) throw unread;
+      return undefined;
+    },
+    async proposeAddonResolution(input) {
+      const body = { outcome: input.outcome, note: input.note, ...(input.outcome === 'purchased' ? { vendorOrderId: input.vendorOrderId, iccid: input.iccid, lpa: input.lpa } : {}) };
+      return addonWrite(input.orderId, (r) => r.outcome === input.outcome, (signal) => marketClient(input.market).post('/admin/addon-orders/{id}/resolution', { path: { id: input.orderId }, body, idempotencyKey: input.key, signal }));
+    },
+    async approveAddonResolution({ orderId, market, key, proposalId }) {
+      return addonWrite(orderId, (r) => r.id === proposalId && r.status === 'approved', (signal) => marketClient(market).post('/admin/addon-orders/{id}/resolution/approve', { path: { id: orderId }, body: { proposalId }, idempotencyKey: key, signal }));
+    },
+    async rejectAddonResolution({ orderId, market, key, proposalId, reason }) {
+      return addonWrite(orderId, (r) => r.id === proposalId && r.status === 'rejected', (signal) => marketClient(market).post('/admin/addon-orders/{id}/resolution/reject', { path: { id: orderId }, body: { proposalId, reason }, idempotencyKey: key, signal }));
+    },
     async listAssistantClients(status) {
       try {
         return (await client.get('/admin/assistant-clients', { query: status ? { status } : {} })).items.map(assistantClient);
@@ -1094,10 +1189,6 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
   return {
     ...data,
     markets: configured,
-    apiFor(market) {
-      const c = clients[market];
-      if (!c) throw new AdminDataError('UNAVAILABLE', `Market ${market} is not available: no API is configured for it`);
-      return c;
-    },
+    apiFor: marketClient,
   };
 }
