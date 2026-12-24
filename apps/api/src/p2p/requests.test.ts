@@ -322,6 +322,8 @@ describe('one outcome per request (T-1885, REQ-PAY-004)', () => {
     expect(between).toBe('open');
     const own = (await app.services.transfers.byKey(`${payKey(req.id)}:2`))!;
     expect(r.body).toMatchObject({ status: 'paid', transferId: own.id, transfer: { id: own.id, state: 'settled', amount: ils('5000') } });
+    // A repeat of the key answers the request's own payment, not what took the key first.
+    expect((await pay(b, req.id)).body).toEqual(r.body);
     expect(await available(b.partyId)).toBe(20_000n - (which === 'another member' ? 0n : other.amount.minor) - 5_000n);
   });
 
@@ -709,6 +711,17 @@ describe('T-2101 a request paid with a held transfer (REQ-PAY-004, REQ-PAY-003)'
   const row = async (m: Member, id: string, at = now) => (await app.services.requests.inbox(m.partyId, at)).items.find((x) => x.id === id)!;
   const release = (a: Member, b: Member, key: string) => runSend(app.services.p2p, { fromPartyId: b.partyId, toPartyId: a.partyId, amount: money(60_000n, 'ILS') }, key, later(HOLD_MS));
   const takeBack = (b: Member, transferId: string) => call(b, 'POST', `/v1/transfers/${transferId}/cancel`, undefined, { 'idempotency-key': `back-${transferId}` });
+  type Paid = PaymentRequestView & { transfer: { id: string; state: string } };
+  /** The request reads open with no transfer, and its payer declines it or its requester cancels it. */
+  async function ends(a: Member, b: Member, id: string, verb: 'decline' | 'cancel') {
+    const read = (await app.services.requests.get(id))!;
+    expect(read.status).toBe('open');
+    expect(read.transferId).toBeUndefined();
+    const status = verb === 'decline' ? 'declined' : 'cancelled';
+    expect((await call(verb === 'decline' ? b : a, 'POST', `/v1/requests/${id}/${verb}`, undefined, { 'idempotency-key': `t2101-${verb}-${id}` })).body).toMatchObject({ status });
+    expect(await row(a, id)).toMatchObject({ status });
+    expect(await row(a, id)).not.toHaveProperty('transferId');
+  }
   async function held() {
     const [a, b] = [await next(), await next()];
     await fund(b, 150_000n);
@@ -764,11 +777,11 @@ describe('T-2101 a request paid with a held transfer (REQ-PAY-004, REQ-PAY-003)'
     expect(await row(b, req.id)).toMatchObject({ status: 'paid', transferId });
   });
 
-  it('cancelling the hold makes it payable again, once', async () => {
+  it('cancelling the hold makes it payable again, once, with a new key', async () => {
     const { a, b, req, transferId } = await held();
     expect((await takeBack(b, transferId)).body).toMatchObject({ state: 'cancelled' });
     // Nothing reads the request between the cancel and the next pay.
-    const again = (await pay(b, req.id)).body as PaymentRequestView & { transfer: { id: string; state: string } };
+    const again = (await pay(b, req.id, 'pay-t2101-2')).body as Paid;
     expect(again).toMatchObject({ status: 'open', transfer: { state: 'pending_hold' } });
     expect(again.transfer.id).not.toBe(transferId);
     expect(again.transferId).toBe(again.transfer.id);
@@ -780,20 +793,90 @@ describe('T-2101 a request paid with a held transfer (REQ-PAY-004, REQ-PAY-003)'
     expect(await available(a.partyId)).toBe(60_000n);
   });
 
-  it.each(['cancelled', 'failed'] as const)('a transfer that ends %s leaves the request open with no transfer, to decline or cancel', async (end) => {
+  it('a repeated key answers the transfer it made, after a cancel and after the next attempt', async () => {
+    const { a, b, req, transferId } = await held();
+    await takeBack(b, transferId);
+    const first = (await pay(b, req.id)).body as Paid;
+    expect(first).toMatchObject({ status: 'open', transfer: { id: transferId, state: 'cancelled' } });
+    expect(first).not.toHaveProperty('transferId');
+    expect(await attempts(req.id)).toBe(1);
+    expect(await available(b.partyId)).toBe(150_000n);
+    const second = (await pay(b, req.id, 'pay-t2101-2')).body as Paid;
+    expect((await pay(b, req.id)).body).toMatchObject({ status: 'open', transferId: second.transfer.id, transfer: { id: transferId, state: 'cancelled' } });
+    expect((await pay(b, req.id, 'pay-t2101-2')).body).toMatchObject({ transfer: { id: second.transfer.id, state: 'pending_hold' } });
+    await release(a, b, `${payKey(req.id)}:2`);
+    expect((await pay(b, req.id)).body).toMatchObject({ status: 'paid', transfer: { id: transferId, state: 'cancelled' } });
+    expect((await pay(b, req.id, 'pay-t2101-2')).body).toMatchObject({ status: 'paid', transfer: { id: second.transfer.id, state: 'settled' } });
+    expect(await attempts(req.id)).toBe(2);
+  });
+
+  it('a key that was answered with a transfer already on its way keeps answering it', async () => {
+    const { b, req, transferId } = await held();
+    await pay(b, req.id, 'pay-t2101-2');
+    await takeBack(b, transferId);
+    expect((await pay(b, req.id, 'pay-t2101-2')).body).toMatchObject({ transfer: { id: transferId, state: 'cancelled' } });
+    expect(await attempts(req.id)).toBe(1);
+  });
+
+  it('a key whose call made no transfer makes it on a repeat; once another key has made that attempt, it answers it', async () => {
+    const [a, b] = [await next(), await next()];
+    const create = (key: string) => app.services.requests.create(a.partyId, { payerPartyId: b.partyId, amount: ils('60000') }, `${key}-${a.partyId}`, now);
+    const [alone, shared] = [await create('t2101-alone'), await create('t2101-shared')];
+    for (const r of [alone, shared]) expect((await pay(b, r.id)).body).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    await fund(b, 150_000n);
+    const made = (await pay(b, shared.id, 'pay-t2101-2')).body as Paid;
+    await takeBack(b, made.transfer.id);
+    expect((await pay(b, shared.id)).body).toMatchObject({ transfer: { id: made.transfer.id, state: 'cancelled' } });
+    expect(await attempts(shared.id)).toBe(1);
+    expect((await pay(b, alone.id)).body).toMatchObject({ transfer: { state: 'pending_hold' } });
+  });
+
+  it('of two calls with one key, the later one follows the attempt the first took', async () => {
+    const [a, b] = [await next(), await next()];
+    await fund(b, 150_000n);
+    const req = await app.services.requests.create(a.partyId, { payerPartyId: b.partyId, amount: ils('60000') }, `t2101-${a.partyId}`, now);
+    const p2p = app.services.p2p;
+    const byKey = p2p.transferByKey.bind(p2p);
+    let first!: Paid;
+    // The second call has found no attempt under the key; the first then runs whole, and its hold is cancelled.
+    const spy = vi.spyOn(p2p, 'transferByKey').mockImplementationOnce(async (key) => {
+      first = (await pay(b, req.id)).body as Paid;
+      await takeBack(b, first.transfer.id);
+      return byKey(key);
+    });
+    const r = await pay(b, req.id);
+    spy.mockRestore();
+    expect(r.body).toMatchObject({ transfer: { id: first.transfer.id, state: 'cancelled' } });
+    expect(await attempts(req.id)).toBe(1);
+  });
+
+  it('a transfer that ends cancelled leaves the request open with no transfer, to decline or cancel', async () => {
     for (const verb of ['decline', 'cancel'] as const) {
       const { a, b, req, transferId } = await held();
-      if (end === 'cancelled') await takeBack(b, transferId);
-      else await app.services.transfers.apply(transferId, 'fail', now, { failureCode: 'PROVIDER_UNAVAILABLE', reason: 'release failed for good' });
-      const read = (await app.services.requests.get(req.id))!;
-      expect(read.status).toBe('open');
-      expect(read.transferId).toBeUndefined();
-      const who = verb === 'decline' ? b : a;
-      const status = verb === 'decline' ? 'declined' : 'cancelled';
-      expect((await call(who, 'POST', `/v1/requests/${req.id}/${verb}`, undefined, { 'idempotency-key': `t2101-${verb}-${end}` })).body).toMatchObject({ status });
-      expect(await row(a, req.id)).toMatchObject({ status });
-      expect(await row(a, req.id)).not.toHaveProperty('transferId');
+      await takeBack(b, transferId);
+      await ends(a, b, req.id, verb);
     }
+  });
+
+  it('a transfer that ends failed leaves the request open once nothing posted for it stands', async () => {
+    for (const verb of ['decline', 'cancel'] as const) {
+      const { a, b, req, transferId } = await held();
+      const { journalId } = (await app.services.transfers.get(transferId))!;
+      await app.services.transfers.apply(transferId, 'fail', now, { failureCode: 'PROVIDER_UNAVAILABLE', reason: 'release failed for good' });
+      await app.services.ledger.reverse(journalId!, `${payKey(req.id)}:hold:reversal`);
+      await ends(a, b, req.id, verb);
+    }
+  });
+
+  it('a failed transfer whose posting stands keeps the request: not payable, declinable or cancellable', async () => {
+    const { a, b, req, transferId } = await held();
+    await app.services.transfers.apply(transferId, 'fail', now, { failureCode: 'PROVIDER_UNAVAILABLE', reason: 'release failed for good' });
+    for (const m of [a, b]) expect(await row(m, req.id)).toMatchObject({ status: 'open', transferId });
+    expect((await pay(b, req.id, 'pay-t2101-2')).body).toMatchObject({ status: 'open', transferId, transfer: { id: transferId, state: 'failed' } });
+    expect((await call(b, 'POST', `/v1/requests/${req.id}/decline`, undefined, { 'idempotency-key': 't2101-decline' })).body).toMatchObject({ status: 409, requestStatus: 'open' });
+    expect((await call(a, 'POST', `/v1/requests/${req.id}/cancel`, undefined, { 'idempotency-key': 't2101-cancel' })).body).toMatchObject({ status: 409, requestStatus: 'open' });
+    await expect(release(a, b, `${payKey(req.id)}:2`)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { requestStatus: 'open' } });
+    expect(await available(b.partyId)).toBe(90_000n);
   });
 
   it('a hold cancelled after the 14 days leaves an expired request', async () => {
