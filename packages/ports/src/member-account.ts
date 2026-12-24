@@ -97,7 +97,9 @@ export interface MemberAccountTransaction {
 
 export interface MemberAccountPort {
   /**
-   * Opens the per-diem account for an enrolment in a home. Validation comes before the key, and a refused call binds nothing.
+   * Opens the per-diem account for an enrolment in a home. Validation comes before the key, and a call refused by validation stores
+   * nothing. A refusal that comes later (the vendor refuses the details, or does not answer) binds no key, but the mobile may already
+   * be held for the subject: that subject may ask again, and a second one gets `DUPLICATE_MOBILE`.
    * - The same key with the same input replays; the same key with different input is `IDEMPOTENCY_CONFLICT` and returns no refs.
    * - A new key for the same subject answers the same refs and the current status (one account per enrolment, not per call).
    * - A second subject whose owner mobile is already used in the same home is `DUPLICATE_MOBILE` and makes nothing; the same

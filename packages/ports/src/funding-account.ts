@@ -83,6 +83,8 @@ export interface FundingAccountPort {
    *   changing phone is an explicit update call, not part of this port.
    * - A different party whose mobile already belongs to an existing contact is `DUPLICATE_MOBILE` (the caller shows the member a
    *   generic message, not which mobile or party).
+   * - A call refused after validation (the vendor refuses the details, or does not answer) binds no key, but the mobile may already
+   *   be held for the party: that party may ask again, and a different one gets `DUPLICATE_MOBILE`.
    * `rejected` and `archived` are returned, not thrown.
    */
   ensureAccount(input: EnsureAccountInput, idempotencyKey: string): Promise<EnsuredAccount>;

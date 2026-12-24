@@ -374,8 +374,8 @@ describe('CrowdedPerDiemAccounts, the mobile of an enrolment where the first wri
     const chapter = fake.seedChapter('Home');
     const store = firstWrite();
     const adapter = (ledger: KeyLedger = store.ledger) => new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: fake.fetch }), hmacKey: MAC_KEY, ledger });
-    const enrol = (n: number) => ({ subjectId: `enrol-${n}`, homeRef: `h:${chapter}`, owner: { firstName: 'Dovid', lastName: `Levi${n}`, email: `s${n}@example.test`, mobile: '+14155551001' } });
-    const open = (a: CrowdedPerDiemAccounts, n: number, key = `open-key-000${n}`) => a.openAccount(enrol(n), key);
+    const enrol = (n: number, mobile: string) => ({ subjectId: `enrol-${n}`, homeRef: `h:${chapter}`, owner: { firstName: 'Dovid', lastName: `Levi${n}`, email: `s${n}@example.test`, mobile } });
+    const open = (a: CrowdedPerDiemAccounts, n: number, key = `open-key-000${n}`, mobile = '+14155551001') => a.openAccount(enrol(n, mobile), key);
     const subjects = () => [...store.rows.keys()].filter((k) => k.startsWith('perdiem:subject:')).length;
     return { fake, store, adapter, open, subjects };
   }
@@ -429,5 +429,44 @@ describe('CrowdedPerDiemAccounts, the mobile of an enrolment where the first wri
     await expect(h.open(offline, 1)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     await expect(h.open(h.adapter(), 2)).rejects.toMatchObject({ code: 'DUPLICATE_MOBILE' });
     expect(await h.open(h.adapter(), 1)).toMatchObject({ status: 'open' });
+  });
+
+  it('M5 the mobile stays with an enrolment whose details the vendor refused with a 422, and that enrolment may ask again', async () => {
+    const h = home();
+    const refusing: Fetch = async (input, init) => (init?.method === 'POST' && String(input).endsWith('/contacts') ? new Response('{"message":"Refused"}', { status: 422 }) : h.fake.fetch(input, init));
+    const refused = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: refusing }), hmacKey: MAC_KEY, ledger: h.store.ledger });
+    await expect(h.open(refused, 1)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect([h.fake.count('contacts'), h.subjects()]).toEqual([0, 0]);
+    const calls = h.fake.calls.length;
+    await expect(h.open(h.adapter(), 2)).rejects.toMatchObject({ code: 'DUPLICATE_MOBILE' });
+    expect(h.fake.calls.length).toBe(calls);
+    expect(await h.open(h.adapter(), 1)).toMatchObject({ status: 'open' });
+  });
+
+  /** Enrolment 1 opened, then its mobile's claim removed: the enrolment is bound and nothing holds its mobile. */
+  async function unclaimed() {
+    const h = home();
+    await h.open(h.adapter(), 1);
+    h.store.rows.delete([...h.store.rows.keys()].find((k) => k.startsWith('perdiem:mobile:'))!);
+    return h;
+  }
+
+  it('M6 an enrolment already bound with no claim on its mobile claims it on its next open, before any request', async () => {
+    const h = await unclaimed();
+    const down: Fetch = async () => {
+      throw new TypeError('network');
+    };
+    const offline = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: down }), hmacKey: MAC_KEY, ledger: h.store.ledger });
+    await expect(h.open(offline, 1)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const calls = h.fake.calls.length;
+    await expect(h.open(h.adapter(), 2)).rejects.toMatchObject({ code: 'DUPLICATE_MOBILE' });
+    expect(h.fake.calls.length).toBe(calls);
+  });
+
+  it('M7 a bound enrolment asked with other details claims the mobile its contact holds, not the one in the call', async () => {
+    const h = await unclaimed();
+    await h.open(h.adapter(), 1, 'open-key-000a', '+14155551002');
+    await expect(h.open(h.adapter(), 2)).rejects.toMatchObject({ code: 'DUPLICATE_MOBILE' });
+    expect(await h.open(h.adapter(), 3, 'open-key-0003', '+14155551002')).toMatchObject({ status: 'open' });
   });
 });
