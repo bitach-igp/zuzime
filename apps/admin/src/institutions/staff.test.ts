@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Types from '../data/types.ts';
 import type { AdminData, StaffGrantRow } from '../data/types.ts';
 import { STEP_UP_PROMPT_HEADER } from '../ui/step-up-copy.ts';
-import { askedBy, canApprove, canManageStaff, isOnlyActiveAdmin, parseAddStaff, parseRemoveStaff, staffDoneWords, staffErrorWords, staffProblemWords } from './staff.ts';
+import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, parseAddStaff, parseRemoveStaff, staffDoneWords, staffErrorWords, staffProblemWords } from './staff.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const ADA = { subject: '01932e5a-0000-7000-8000-00000000ada1', roles: ['admin'] };
@@ -66,6 +66,22 @@ describe('the staff forms (T-1801)', () => {
     expect(isOnlyActiveAdmin({ ...admin, role: 'finance' }, [admin])).toBe(false);
   });
 
+  it('offers ending a sign-in link to an admin only, on a row that says it has one (T-1817)', () => {
+    const row = { partyId: NOA, role: 'staff' as const, active: true };
+    expect(canEndSsoLink({ ...row, ssoLinked: true }, ADA)).toBe(true);
+    expect(canEndSsoLink({ ...row, active: false, ssoLinked: true }, ADA)).toBe(true);
+    expect(canEndSsoLink({ ...row, ssoLinked: false }, ADA)).toBe(false);
+    expect(canEndSsoLink(row, ADA)).toBe(false);
+    expect(canEndSsoLink({ ...row, ssoLinked: true }, FERN)).toBe(false);
+  });
+
+  it('words both outcomes of ending a link with the count of sessions, and prints only a number (T-1817)', () => {
+    expect(staffDoneWords('sso_unlinked', '3')).toBe('The institution sign-in link has ended. Sessions ended: 3.');
+    expect(staffDoneWords('sso_already_ended', '0')).toBe('The link had already ended; sessions were ended again. Sessions ended: 0.');
+    for (const odd of [undefined, '', '-1', '1.5', '<b>', '3 and more']) expect(staffDoneWords('sso_unlinked', odd), String(odd)).toBe('The institution sign-in link has ended.');
+    expect(staffDoneWords('added', '3')).toBe(staffDoneWords('added'));
+  });
+
   it('has words for each outcome, none of which calls a lost answer failed, and nothing for a made-up code', () => {
     expect(staffDoneWords('added')).toBe('Added. The role applies now; it reaches their sign-in at the next one.');
     expect(staffDoneWords('grant_opened')).toContain('A different admin must approve it');
@@ -85,6 +101,7 @@ describe('the staff forms (T-1801)', () => {
 describe('the staff page and its actions (T-1801)', () => {
   let data: AdminData;
   let errors: typeof Types;
+  let linked: (parties: string[]) => AdminData;
   let actor = ADA;
   beforeEach(async () => {
     vi.resetModules();
@@ -92,6 +109,7 @@ describe('the staff page and its actions (T-1801)', () => {
     errors = await import('../data/types.ts');
     const { memoryAdminData } = await import('../data/memory.ts');
     data = memoryAdminData();
+    linked = (parties) => memoryAdminData({ ssoLinked: parties });
     actor = ADA;
     vi.doMock('../data/index.ts', () => ({ getAdminData: async () => data }));
     vi.doMock('../ui/actor.ts', async (orig) => ({ ...(await orig<Record<string, unknown>>()), currentActor: async () => actor }));
@@ -294,5 +312,96 @@ describe('the staff page and its actions (T-1801)', () => {
     expect(to(await send({ action: 'nope' }))).toBe(`${back}?error=NOT_FOUND`);
     expect(calls).toBe(0);
     expect(await page({ problem: 'reason' })).toContain(staffProblemWords('reason'));
+  });
+
+  const unlink = { action: 'unlink', partyId: NOA, reason: 'Left the identity provider' };
+  const marker = 'institution sign-in linked';
+
+  it('shows the link and End the link to admins on a linked row only, and says what ending does (T-1817)', async () => {
+    data = linked([NOA]);
+    await send({ ...add, role: 'staff' });
+    await send({ ...add, partyId: OTHER, role: 'staff', key: 'attempt-key-0002' });
+    let html = await page();
+    expect(html.split(marker)).toHaveLength(2);
+    expect(html.split('value="unlink"')).toHaveLength(2);
+    expect(html).toContain('End the link');
+    expect(html).toContain('every session of that person ends');
+    expect(html).toContain('still sign in with their passkey while they are staff');
+    actor = FERN;
+    html = await page();
+    expect(html).toContain(marker);
+    expect(html).not.toContain('value="unlink"');
+    expect(html).not.toContain('End the link');
+    expect(html).not.toContain('every session of that person ends');
+  });
+
+  it('shows nothing about links where no row has one, whether the field is false or absent (T-1817)', async () => {
+    await send({ ...add, role: 'staff' });
+    const detail = await read();
+    for (const row of [detail.staff[0]!, { ...detail.staff[0]!, ssoLinked: false }]) {
+      data.getInstitution = async () => ({ ...detail, staff: [row] });
+      const html = await page();
+      expect(html).not.toContain(marker);
+      expect(html).not.toContain('End the link');
+      expect(html).not.toContain('every session of that person ends');
+    }
+  });
+
+  it('ends the link with its reason and says how many sessions ended, and a repeat says it had already ended (T-1817)', async () => {
+    data = linked([NOA]);
+    await send({ ...add, role: 'staff' });
+    const calls: unknown[][] = [];
+    const real = data.unlinkInstitutionStaffSso.bind(data);
+    data.unlinkInstitutionStaffSso = async (...args) => (calls.push(args.slice(0, 3)), real(...args));
+    expect(to(await send({ ...unlink, reason: ' Left the identity provider ' }))).toBe(`${back}?done=sso_unlinked&sessions=1`);
+    expect(calls).toEqual([[YESHIVA, NOA, 'Left the identity provider']]);
+    expect((await read()).staff[0]).toMatchObject({ ssoLinked: false, active: true, role: 'staff' });
+    expect(await page({ done: 'sso_unlinked', sessions: '1' })).toContain('The institution sign-in link has ended. Sessions ended: 1.');
+    expect(await page()).not.toContain('value="unlink"');
+    expect(to(await send(unlink))).toBe(`${back}?done=sso_already_ended&sessions=0`);
+    expect(await page({ done: 'sso_already_ended', sessions: '0' })).toContain('The link had already ended; sessions were ended again');
+  });
+
+  it('holds the reason to 1 to 500 characters before any call (T-1817)', async () => {
+    let calls = 0;
+    data.unlinkInstitutionStaffSso = async () => (calls++, { unlinked: true, sessionsRevoked: 0 });
+    for (const reason of ['', '   ', 'r'.repeat(501)]) expect(to(await send({ ...unlink, reason }))).toBe(`${back}?problem=reason`);
+    expect(to(await send({ ...unlink, partyId: 'x/../y' }))).toBe(`${back}?problem=party`);
+    expect(calls).toBe(0);
+    expect(to(await send({ ...unlink, reason: ` ${'r'.repeat(500)} ` }))).toBe(`${back}?done=sso_unlinked&sessions=0`);
+    expect(calls).toBe(1);
+  });
+
+  it('answers a refusal to end a link with its closed code: not an admin, no link here, too many tries (T-1817)', async () => {
+    await send({ ...add, role: 'staff' });
+    expect(to(await send(unlink))).toBe(`${back}?error=NOT_FOUND`);
+    actor = FERN;
+    expect(to(await send(unlink))).toBe(`${back}?error=FORBIDDEN`);
+    data.unlinkInstitutionStaffSso = async () => {
+      throw new errors.AdminDataError('CONFLICT', 'Slow down', 'rate');
+    };
+    expect(to(await send(unlink))).toBe(`${back}?error=RATE`);
+  });
+
+  it('after no clear answer to ending a link, keeps the press in the body so it can be made again (T-1817)', async () => {
+    data.unlinkInstitutionStaffSso = async () => {
+      throw new errors.StaffOutcomeUnknownError('timeout');
+    };
+    const reason = '<script>"x"</script>';
+    const res = await send({ ...unlink, reason });
+    expect(res.status).toBe(503);
+    expect(res.headers.get('location')).toBeNull();
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const html = await res.text();
+    expect(html).toContain('may or may not');
+    expect(html).not.toMatch(/failed|did not go through/i);
+    expect(html).toContain(`action="${back}/actions"`);
+    expect(html).toContain('name="action" value="unlink"');
+    expect(html).toContain(`name="partyId" value="${NOA}"`);
+    expect(html).toContain('&lt;script&gt;');
+    expect(html).not.toContain('<script>');
+    const prompted = await send(unlink, true);
+    expect(prompted.status).toBe(503);
+    expect(await prompted.json()).toMatchObject({ code: 'OUTCOME_UNKNOWN' });
   });
 });

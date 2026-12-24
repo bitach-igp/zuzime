@@ -245,7 +245,7 @@ const payoutField = (problem: object): string | undefined => {
   return list.some((p) => p.startsWith('NAME')) ? 'holderName' : undefined;
 };
 
-const institutionStaffRow = (m: Schemas['InstitutionStaffMember']): InstitutionStaffRow => ({ partyId: m.partyId, role: m.role, active: m.active, phoneMasked: m.phoneMasked });
+const institutionStaffRow = (m: Schemas['InstitutionStaffMember']): InstitutionStaffRow => ({ partyId: m.partyId, role: m.role, active: m.active, phoneMasked: m.phoneMasked, ssoLinked: m.ssoLinked });
 /** A grant's member, role and reason are in the approval's payload, as the API wrote them. */
 const staffGrant = (r: Schemas['ApprovalRequest']): StaffGrantRow => {
   const p = r.payload as { partyId: string; role: StaffGrantRow['role']; reason: string };
@@ -698,6 +698,12 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       await staffWrite(
         (signal) => client.post('/admin/institutions/{id}/staff/{partyId}/remove', { path: { id: institutionId, partyId }, body: { reason }, signal }),
         (m) => (m?.active === false ? true : undefined),
+      );
+    },
+    async unlinkInstitutionStaffSso(institutionId, partyId, reason) {
+      return staffWrite(
+        (signal) => client.post('/admin/institutions/{id}/staff/{partyId}/sso-unlink', { path: { id: institutionId, partyId }, body: { reason }, signal }),
+        (r) => (typeof r?.unlinked === 'boolean' && Number.isInteger(r.sessionsRevoked) && r.sessionsRevoked >= 0 ? { unlinked: r.unlinked, sessionsRevoked: r.sessionsRevoked } : undefined),
       );
     },
     async approveStaffGrant(grantId) {

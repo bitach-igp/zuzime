@@ -151,6 +151,8 @@ export interface InstitutionStaffRow {
   role: InstitutionStaffRole;
   active: boolean;
   phoneMasked?: string | undefined;
+  /** A live institution sign-in link here (T-1817). The staff list answers it. */
+  ssoLinked?: boolean | undefined;
 }
 export interface StaffGrantRow {
   id: string;
@@ -513,6 +515,8 @@ export interface AdminData {
   assignInstitutionStaff(institutionId: string, input: AddStaffInput, key: string, by: AdminActor, now: Date): Promise<{ staff?: InstitutionStaffRow; grant?: StaffGrantRow }>;
   /** Removing someone already removed succeeds. */
   removeInstitutionStaff(institutionId: string, partyId: string, reason: string, by: AdminActor, now: Date): Promise<void>;
+  /** Ends their institution sign-in link and every session of theirs (T-1817); `unlinked` is false when the link had ended before. */
+  unlinkInstitutionStaffSso(institutionId: string, partyId: string, reason: string, by: AdminActor, now: Date): Promise<{ unlinked: boolean; sessionsRevoked: number }>;
   /** An admin other than the asker; `applied` is false while the grant still needs another approval. */
   approveStaffGrant(grantId: string, by: AdminActor, now: Date): Promise<{ applied: boolean }>;
   /** Zuz finance records a statement line; it is the first of two approvals (REQ-INS-007). */
