@@ -5141,7 +5141,7 @@ paths:
         events in order, the ids of its charge and refund journals, its failure code, the time of its purchase attempt and the id of
         its open case. `vendorOrderId` is answered to `ops` and `finance`, who search the vendor's own list by it, and `cost` to
         `finance` only. `proposal` is present while a proposal to settle the order waits for its second finance member (T-1840), with
-        the same rule for its `vendorOrderId`. An order of another market, an unknown id and a malformed one answer the same NOT_FOUND.
+        the same rule for its `vendorOrderId` and its `note`, which may quote that id. An order of another market, an unknown id and a malformed one answer the same NOT_FOUND.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
@@ -5161,7 +5161,8 @@ paths:
         `addon_fulfilment_unknown` case; any other order answers 409. `not_purchased` takes a note alone. `purchased` takes the
         vendor's order id, the ICCID, the activation code and a note; an order id or ICCID already on another order answers 409. The
         proposal is the first of two approvals and moves nothing; one is open per order. The activation code is stored sealed and is
-        not part of any staff answer, and a note that quotes it is refused. A repeat with the same Idempotency-Key answers the same
+        not part of any staff answer. A note that quotes the activation code or an ICCID (19 or more digits, or 18 starting 89, whatever
+        spaces and hyphens are between them) is refused. A repeat with the same Idempotency-Key answers the same
         proposal; the key with other content answers 409. Audited.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
@@ -5175,7 +5176,7 @@ paths:
               properties:
                 outcome: { type: string, enum: [purchased, not_purchased] }
                 note: { type: string, minLength: 1, maxLength: 500 }
-                vendorOrderId: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", description: "Required when purchased, refused otherwise" }
+                vendorOrderId: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$", description: "Required when purchased, refused otherwise. A value that is an ICCID (18 to 22 digits starting 89, once spaces and hyphens are removed) is refused" }
                 iccid: { type: string, pattern: "^89[0-9]{16,20}$", description: "Required when purchased, refused otherwise" }
                 lpa: { type: string, maxLength: 700, description: "The activation code, LPA:1$server$matching-id. Required when purchased, refused otherwise" }
       responses:
@@ -5224,7 +5225,8 @@ paths:
       summary: Reject the open proposal of an eSIM order; nothing moves
       description: >-
         REQ-ADM-005 (T-1840). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal
-        being rejected, as for an approval. The order and its case stay as they are and a new proposal can be made. Audited.
+        being rejected, as for an approval. A reason that quotes the activation code or an ICCID is refused, as a note is. The order and
+        its case stay as they are and a new proposal can be made. Audited.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
       requestBody:
@@ -9889,11 +9891,11 @@ components:
     AdminAddonOpenProposal:
       type: object
       description: A proposal to settle the order that waits for a second finance member (T-1840)
-      required: [id, outcome, note, requestedBy, requestedAt, expiresAt]
+      required: [id, outcome, requestedBy, requestedAt, expiresAt]
       properties:
         id: { type: string, format: uuid, description: What approve and reject name as proposalId }
         outcome: { type: string, enum: [purchased, not_purchased] }
-        note: { type: string, description: "Staff-entered text. Show it as plain text" }
+        note: { type: string, description: "Staff-entered text, answered to the ops and finance roles only. Show it as plain text" }
         vendorOrderId: { type: string, description: Answered to the ops and finance roles only }
         iccidLast4: { type: string }
         requestedBy: { type: string, format: uuid, description: The proposer }

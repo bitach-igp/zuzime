@@ -238,6 +238,49 @@ describe('the vendor sold it (REQ-ESIM-001)', () => {
     expect(await requestsOf(id)).toEqual([]);
   });
 
+  it('a note or a reason never carries an ICCID, however its digits are spaced', async () => {
+    const { id } = await unknown();
+    const quoted = [
+      '8997200000000004821',
+      '89972000000000048213',
+      '899720000000000048',
+      '8997 2000 0000 0004 821',
+      '8997-2000-0000-0004-821',
+      '89 - 97 2000\u00a00000\n0004821',
+      '8997\u20132000\u20130000\u20130004\u2013821',
+      '1234567890123456789',
+    ];
+    for (const digits of quoted) {
+      for (const body of [notPurchased(), purchased()]) {
+        const r = await propose(id, { ...body, note: `Seen as ICCID ${digits}.` });
+        expect(answer(r), JSON.stringify(digits)).toEqual(INVALID);
+        expect(JSON.stringify(r.body).replace(/[^0-9]/g, ''), 'the refusal quotes nothing back').not.toContain(digits.replace(/[^0-9]/g, ''));
+      }
+    }
+    expect([await requestsOf(id), await auditOf(id)]).toEqual([[], []]);
+    // Order numbers, dates and runs too short to be one stay.
+    const plain = 'Vendor order 48213 of 2026-11-10 14:32, ref 89-4471, run 89972000000000048, id 123456789012345678';
+    expect((await propose(id, { ...notPurchased(), note: plain })).status).toBe(201);
+    for (const digits of quoted) expect(answer(await reject(id, {}, `Not ${digits}`)), JSON.stringify(digits)).toEqual(INVALID);
+    expect([await requestsOf(id), (await auditOf(id)).map((e) => e.action)]).toEqual([[{ status: 'awaiting_second_approval', n: 1 }], ['addon_resolution.propose']]);
+    expect((await reject(id, {}, 'Order 48213 is another one')).status).toBe(200);
+  });
+
+  it('a vendor order id is never an ICCID; one of another shape passes', async () => {
+    const { id } = await unknown();
+    for (const vendorOrderId of ['899720000000000048', '8997200000000004821', '8997200000000000482135', '8997-2000-0000-0004-821', '89-97200000000-0004821', '8997 2000 0000 0004 821']) {
+      const r = await propose(id, purchased({ vendorOrderId }));
+      expect(answer(r), vendorOrderId).toEqual(INVALID);
+      expect(JSON.stringify(r.body).replace(/[^0-9]/g, ''), 'the refusal quotes nothing back').not.toContain(vendorOrderId.replace(/[^0-9]/g, ''));
+    }
+    expect([await requestsOf(id), await auditOf(id)]).toEqual([[], []]);
+    // Too short, too long, not starting 89, or not digits alone.
+    for (const vendorOrderId of ['89972000000000048', '89972000000000004821356', '1234567890123456789', 'AL-8997200000000004821', '8997200000000004821.1', '48213']) {
+      const order = (await unknown()).id;
+      expect((await propose(order, purchased({ vendorOrderId }))).status, vendorOrderId).toBe(201);
+    }
+  });
+
   it('an ICCID or a vendor order id already on another order is refused', async () => {
     const taken = purchased();
     const other = (await unknown()).id;
@@ -353,8 +396,9 @@ describe('two finance members, a step-up, one open proposal (REQ-ADM-005)', () =
     const proposed = bodyOf(await propose(id, evidence));
     const stored = { id: proposed['id'], outcome: 'purchased', note: NOTE, iccidLast4: evidence.iccid.slice(-4), requestedBy: proposed['requestedBy'], requestedAt: T.toISOString(), expiresAt: proposed['expiresAt'] };
     for (const who of [finA, finB, ops]) expect((await read(id, who))['proposal']).toEqual({ ...stored, vendorOrderId: evidence.vendorOrderId });
-    // The vendor's order id is for those who search the vendor's list, as on the order itself.
-    expect((await read(id, support))['proposal']).toEqual(stored);
+    // The vendor's order id is for those who search the vendor's list, as on the order itself, and so is the note, which may quote it.
+    const { note: _note, ...unsearched } = stored;
+    expect((await read(id, support))['proposal']).toEqual(unsearched);
     const whole = JSON.stringify(await read(id));
     for (const secret of [SECRET, 'LPA:', evidence.iccid, 'sealed']) expect(whole).not.toContain(secret);
     await reject(id);
@@ -481,6 +525,10 @@ describe('the case, the audit and the activation code', () => {
     const c = (await caseOf(id))!;
     expect([c.status, c.decided_by]).toEqual(['resolved', finB.staffId]);
     expect(c.resolution).toContain('not_purchased');
+    // Every staff role reads a case, so the note, which may quote the vendor's order id, is not copied to it.
+    const seen = await dispatch(app, { method: 'GET', url: `/v1/admin/cases/${c.id}`, headers: { authorization: `Bearer ${await support.token(T)}` }, rawBody: '', now: T });
+    expect(seen.status).toBe(200);
+    expect(JSON.stringify(seen.body)).not.toContain(NOTE);
     const audit = await auditOf(id);
     expect(audit.map((e) => [e.action, e.payload['orderId'], e.payload['outcome']])).toEqual([
       ['addon_resolution.propose', id, 'not_purchased'],

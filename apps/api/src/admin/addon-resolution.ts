@@ -76,12 +76,16 @@ const invalid = (message: string): never => {
 const inTransaction = (tx: SqlClient): Database => ({ query: tx.query, transaction: async (fn) => fn(tx) });
 const caseKey = (orderId: string): string => `${ADDON_FULFILMENT_UNKNOWN_CASE}:${orderId}`;
 
-/** A note or a reason is read back by staff and kept in the audit: it is never the place for an activation code. */
+/** Whether the text has digits that could be an ICCID, read without the spaces and hyphens between them: 19 or more, or 18 starting 89. */
+const quotesIccid = (text: string): boolean => (text.replace(/(?<=\d)[\s\p{Pd}]+(?=\d)/gu, '').match(/\d+/g) ?? []).some((run) => run.length >= 19 || (run.length === 18 && run.startsWith('89')));
+
+/** A note or a reason is read back by staff and kept in the audit: it is never the place for an activation code or an ICCID. */
 function words(v: unknown, what: string, code?: string): string {
   const text = typeof v === 'string' ? v.trim() : '';
   if (!text || text.length > MAX_NOTE) invalid(`${what} is required, at most ${MAX_NOTE} characters`);
   const matchingId = code?.split('$')[2];
   if (/LPA:/i.test(text) || (matchingId && text.includes(matchingId))) invalid(`${what} must not quote the activation code`);
+  if (quotesIccid(text)) invalid(`${what} must not quote an ICCID`);
   return text;
 }
 
@@ -95,6 +99,8 @@ export function parseProposal(body: unknown): Proposal {
   }
   if (outcome !== 'purchased') return invalid('outcome must be purchased or not_purchased');
   if (typeof vendorOrderId !== 'string' || !VENDOR_ORDER_ID_SHAPE.test(vendorOrderId)) return invalid("vendorOrderId is not a vendor's order id");
+  // Ops and finance read this id in full, and it is linked as the vendor's: an ICCID typed into it, hyphenated or not, is refused.
+  if (ICCID_SHAPE.test(vendorOrderId.replace(/[\s-]/g, ''))) return invalid('vendorOrderId must not quote an ICCID');
   if (typeof iccid !== 'string' || !ICCID_SHAPE.test(iccid)) return invalid('iccid must be 18 to 22 digits that start with 89');
   if (typeof lpa !== 'string' || !LPA_SHAPE.test(lpa)) return invalid('lpa must be an activation code, LPA:1$server$matching-id');
   return { outcome, vendorOrderId, iccid, lpa, note: words(b['note'], 'note', lpa) };
@@ -170,7 +176,8 @@ export class AddonResolutions {
         await tx.query(
           `update ops.case set status = 'resolved', decided_by = $2, decided_at = $3, decision_note = $4, resolved_at = $3, resolved_by = $5::uuid, resolution = $4
             where dedupe_key = $1 and status in ('open', 'investigating')`,
-          [caseKey(order.id), by.subject, now, `${stored.outcome} (approval ${req.id}): ${stored.note}`.slice(0, MAX_NOTE), by.partyId],
+          // Every staff role reads a case, so it takes the outcome and the request's id, never the note.
+          [caseKey(order.id), by.subject, now, `${stored.outcome} (approval ${req.id})`, by.partyId],
         );
         await this.written('approve', decided, by, stored.note, now, tx);
       });

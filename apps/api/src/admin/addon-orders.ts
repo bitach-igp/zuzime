@@ -164,8 +164,8 @@ export class AdminAddonOrderReads {
     return {
       id: x.id,
       outcome: x.outcome,
-      note: x.note,
-      ...(searches && x.vendor_order_id ? { vendorOrderId: x.vendor_order_id } : {}),
+      // The note is free text and may quote the vendor's order id, so it goes to the roles that id goes to.
+      ...(searches ? { note: x.note, ...(x.vendor_order_id ? { vendorOrderId: x.vendor_order_id } : {}) } : {}),
       ...(x.iccid_last4 ? { iccidLast4: x.iccid_last4 } : {}),
       requestedBy: x.requested_by,
       requestedAt: iso(x.created_at),

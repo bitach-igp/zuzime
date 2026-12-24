@@ -161,7 +161,7 @@ export interface paths {
         };
         /**
          * One add-on order with its history
-         * @description REQ-MKT-001, REQ-ADM-005 (T-1839). Staff token with the `support`, `ops` or `finance` role. The list's fields plus the order's events in order, the ids of its charge and refund journals, its failure code, the time of its purchase attempt and the id of its open case. `vendorOrderId` is answered to `ops` and `finance`, who search the vendor's own list by it, and `cost` to `finance` only. `proposal` is present while a proposal to settle the order waits for its second finance member (T-1840), with the same rule for its `vendorOrderId`. An order of another market, an unknown id and a malformed one answer the same NOT_FOUND.
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1839). Staff token with the `support`, `ops` or `finance` role. The list's fields plus the order's events in order, the ids of its charge and refund journals, its failure code, the time of its purchase attempt and the id of its open case. `vendorOrderId` is answered to `ops` and `finance`, who search the vendor's own list by it, and `cost` to `finance` only. `proposal` is present while a proposal to settle the order waits for its second finance member (T-1840), with the same rule for its `vendorOrderId` and its `note`, which may quote that id. An order of another market, an unknown id and a malformed one answer the same NOT_FOUND.
          */
         readonly get: operations["getAdminAddonOrder"];
         readonly put?: never;
@@ -183,7 +183,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Propose what happened to an eSIM order whose purchase outcome is unknown
-         * @description REQ-MKT-001, REQ-ADM-005 (T-1840). Staff token with the `finance` role. For an eSIM order in `fulfilling` with an open `addon_fulfilment_unknown` case; any other order answers 409. `not_purchased` takes a note alone. `purchased` takes the vendor's order id, the ICCID, the activation code and a note; an order id or ICCID already on another order answers 409. The proposal is the first of two approvals and moves nothing; one is open per order. The activation code is stored sealed and is not part of any staff answer, and a note that quotes it is refused. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited.
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1840). Staff token with the `finance` role. For an eSIM order in `fulfilling` with an open `addon_fulfilment_unknown` case; any other order answers 409. `not_purchased` takes a note alone. `purchased` takes the vendor's order id, the ICCID, the activation code and a note; an order id or ICCID already on another order answers 409. The proposal is the first of two approvals and moves nothing; one is open per order. The activation code is stored sealed and is not part of any staff answer. A note that quotes the activation code or an ICCID (19 or more digits, or 18 starting 89, whatever spaces and hyphens are between them) is refused. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited.
          */
         readonly post: operations["proposeAdminAddonResolution"];
         readonly delete?: never;
@@ -223,7 +223,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Reject the open proposal of an eSIM order; nothing moves
-         * @description REQ-ADM-005 (T-1840). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being rejected, as for an approval. The order and its case stay as they are and a new proposal can be made. Audited.
+         * @description REQ-ADM-005 (T-1840). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being rejected, as for an approval. A reason that quotes the activation code or an ICCID is refused, as a note is. The order and its case stay as they are and a new proposal can be made. Audited.
          */
         readonly post: operations["rejectAdminAddonResolution"];
         readonly delete?: never;
@@ -5641,8 +5641,8 @@ export interface components {
              * @description What approve and reject name as proposalId
              */
             readonly id: string;
-            /** @description Staff-entered text. Show it as plain text */
-            readonly note: string;
+            /** @description Staff-entered text, answered to the ops and finance roles only. Show it as plain text */
+            readonly note?: string;
             /** @enum {string} */
             readonly outcome: "purchased" | "not_purchased";
             /** Format: date-time */
@@ -9173,7 +9173,7 @@ export interface operations {
                     readonly note: string;
                     /** @enum {string} */
                     readonly outcome: "purchased" | "not_purchased";
-                    /** @description Required when purchased, refused otherwise */
+                    /** @description Required when purchased, refused otherwise. A value that is an ICCID (18 to 22 digits starting 89, once spaces and hyphens are removed) is refused */
                     readonly vendorOrderId?: string;
                 };
             };
