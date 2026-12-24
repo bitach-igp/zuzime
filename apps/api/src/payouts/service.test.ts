@@ -675,6 +675,8 @@ describe('T-0554: an institution payout whose approval is rejected or runs out e
     await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [inst]);
     await decideKyb(db, inst);
     await verifiedPayoutAccount(db, inst, IL, 'Yeshivat Example');
+    // One person asks for each institution here, so their row follows the institution under test.
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance') on conflict (party_id) do update set institution_id = excluded.institution_id`, [requester, inst]);
     const master = await app.services.accounts.institutionAccount(inst, 'ILS');
     const partner = await app.services.accounts.systemAccount('partner_settlement', 'ILS');
     await app.services.ledger.post({ idempotencyKey: `inst-fund-${inst}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: minor }, { accountId: master, currency: 'ILS', amountMinor: -minor }] });
@@ -1168,7 +1170,13 @@ describe.each(['member', 'institution'] as const)('a %s payout ends once, and it
     const key = `t1997-${who}-${n}`;
     const party = uuidv7(T0);
     const accounts = app.services.accounts;
-    if (who === 'institution') await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
+    // Who asks for an institution's: its finance staff, under a KYB decision that opens payouts.
+    const asker = uuidv7();
+    if (who === 'institution') {
+      await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
+      await decideKyb(db, party);
+      await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [asker, party]);
+    }
     const own = who === 'institution' ? await accounts.institutionAccount(party, 'ILS') : await accounts.memberAccount(party, 'wallet', 'ILS');
     const partner = await accounts.systemAccount('partner_settlement', 'ILS');
     await app.services.ledger.post({ idempotencyKey: `t1997-fund-${party}`, kind: 'deposit', postings: [{ accountId: partner, currency: 'ILS', amountMinor: FUNDS }, { accountId: own, currency: 'ILS', amountMinor: -FUNDS }] });
@@ -1177,7 +1185,7 @@ describe.each(['member', 'institution'] as const)('a %s payout ends once, and it
     if (setup === 'asking' || setup === 'short') await db.query('update ops.payee set first_settled_at = $2 where id = $1', [payeeId, T0]);
     // Under the approval threshold unless the payout is to wait for a second person; under the cooling-off one when it goes straight to the rail.
     const amount = secondPerson(setup) ? 600_000n : setup === 'unsent' || setup === 'straight' ? 100_000n : 300_000n;
-    const input: PayoutInput = { partyId: party, source: who === 'institution' ? { kind: 'institution', requestedBy: party, requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IL, name: 'Yeshivat Example' }, amount: money(amount, 'ILS'), reference: 'tuition' };
+    const input: PayoutInput = { partyId: party, source: who === 'institution' ? { kind: 'institution', requestedBy: asker, requesterRole: 'finance' } : { kind: 'member' }, payeeId, payee: { iban: IL, name: 'Yeshivat Example' }, amount: money(amount, 'ILS'), reference: 'tuition' };
     const payoutId = `rail-${key}`;
     const asked: string[] = [];
     const answered = new Set<'settled' | 'failed'>();
@@ -1195,7 +1203,7 @@ describe.each(['member', 'institution'] as const)('a %s payout ends once, and it
     const service = (base: Database = db): { payouts: PayoutService; approvals: ApprovalService } => {
       const ledger = new PostgresLedger(base);
       const approvals = new ApprovalService(base);
-      return { approvals, payouts: new PayoutService({ db: base, port, ledger, accounts: new AccountService(base, ledger), transfers: new TransferService(base, 'IL'), approvals, noticeGate: app.services.noticeGate, flags: app.services.flags, provider: 'simulator', kyb: app.services.kybGate, payoutAccounts: app.services.payoutAccounts }) };
+      return { approvals, payouts: new PayoutService({ db: base, port, ledger, accounts: new AccountService(base, ledger), transfers: new TransferService(base, 'IL'), approvals, noticeGate: app.services.noticeGate, flags: app.services.flags, provider: 'simulator', kyb: app.services.kybGate, payoutAccounts: app.services.payoutAccounts, identity: app.services.identity, staffOf: app.services.staffOf }) };
     };
     const row = async () => (await app.services.transfers.byKey(key))!;
     const drive = (s: PayoutService, at: Date) => runPayout(s, input, key, at);
