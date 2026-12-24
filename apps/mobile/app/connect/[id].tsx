@@ -3,13 +3,15 @@
 // home page is not a link. See connect.model.ts. T-1951: a kept scope is a selected row, each tier's title stands over its rows, and
 // the assistant's words are their own runs without direction controls, the address left to right. T-1971: the
 // card says that they are its own words, and gives its host apart from them.
-import { useEffect, useMemo } from 'react';
+import { useContext, useEffect, useMemo } from 'react';
 import { Linking, Platform, View } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { useParams } from '../../src/navigation.ts';
+import { useParams, useRouter } from '../../src/navigation.ts';
+import { ConsentGateContext } from '../../src/consent.ts';
+import { createRefusals } from '../../src/refusals.ts';
 import { useTheme } from '../../src/theme.ts';
 import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { createConnectModel, groups, SCOPE_WORDS, type ConnectModel } from './connect.model.ts';
@@ -20,7 +22,10 @@ export default function ConnectScreen() {
   // The decision goes back to the assistant in this same page on the web, as OAuth expects; a new tab would leave
   // the member looking at the consent screen. On a phone, the system opens the assistant's link.
   const open = (url: string) => (Platform.OS === 'web' ? globalThis.location.assign(url) : void Linking.openURL(url));
-  const model = useMemo(() => createConnectModel({ agent: api.agent, id, open }), [api, id]);
+  const router = useRouter();
+  const gate = useContext(ConsentGateContext);
+  const locale = useLocale();
+  const model = useMemo(() => createConnectModel({ refusals: createRefusals({ gate, router, locale }), agent: api.agent, id, open }), [api, id, router, gate, locale]);
   return <ConnectView model={model} />;
 }
 
@@ -29,11 +34,12 @@ export function ConnectView({ model }: { model: ConnectModel }) {
   const locale = useLocale();
   const th = useTheme();
   useEffect(() => void model.load(), [model]);
+  useEffect(() => model.attach(), [model]);
   const r = s.request;
   // What a press of Connect or Not now answers. When the request is shown they stand beside Connect, at the end of the screen.
   const answers = (
     <>
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="connect-error" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} testID="connect-error" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('connect.stepUp', locale)} testID="connect-stepup" /> : null}
     </>
   );
