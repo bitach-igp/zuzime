@@ -37,6 +37,7 @@ import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
 import { expectedRpId, nativeAuthenticator } from '../src/native-passkeys.ts';
+import { NOTICE_HOME_HREF, noticeStillWaits, routeForNotice, type WaitingNotice } from '../src/notice-routes.ts';
 import { createOpenSends, OpenSendsProvider, type OpenSends } from '../src/open-send.ts';
 import { pendingLoad } from '../src/pending-load.ts';
 import { createPerDiemSends, PerDiemSendsProvider, type PerDiemSends, type WebLocks } from '../src/per-diem-send.ts';
@@ -104,6 +105,10 @@ export interface RootDeps {
   scrubUrl?: (() => void) | undefined;
   /** The launch's restore of the stored session (T-1251): settles once the member is signed in or known to be signed out. Absent on web: nothing to restore. */
   restore?: Promise<void> | undefined;
+  /** Taps on notices (T-1855): the data of the one that started the app, then of each later one. Untrusted. Absent on web. */
+  taps?: ((listener: (data: unknown) => void) => () => void) | undefined;
+  /** Whose pair the previous launch left, read before the restore (T-1855): a notice tapped before a sign-in is theirs. */
+  storedMember?: string | undefined;
   /** True while the session stands ended by a refused refresh, and not by the member (T-1975). Absent: nothing expires. */
   sessionExpired?: (() => boolean) | undefined;
   /** Calls the listener when a refused refresh (T-1251) or the member (T-1743) signs out, so the layout re-reads the session. Returns its remover. */
@@ -243,6 +248,8 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
     };
   }, [signedIn, shared, deps.api]);
   const held = restoring || (signedIn && !released);
+  // A tapped notice (T-1855) opens once the app shows a signed-in screen: past a consent, the sign-up screens and the launch.
+  useNoticeTap(deps, router, segments, signedIn, ready && !held && settled);
   const ScanSheet = deps.scanSheet;
   // The tab bar (T-1266): Card, Club and Pay show only while something behind them is on. A deep link to a hidden tab goes Home
   // once the reads are in; until then only Home and Help show.
@@ -354,6 +361,35 @@ function useTabs(api: Api, account: string | undefined): { shown: readonly TabDe
   }, [api, account]);
   const read = state !== undefined && state.account === account;
   return { shown: read ? state.shown : visibleTabs({ status: undefined, features: undefined, requestLinkOn: false, inviteOn: false }), read };
+}
+
+/**
+ * A tapped notice (T-1855): the screen its template names waits in memory until `open`, for NOTICE_WAIT_MS, and for the member it was
+ * tapped for, who is the one signed in, or else the last one. Only a route of the fixed map is kept, never the data.
+ */
+function useNoticeTap(deps: RootDeps, router: Router, segments: readonly string[], signedIn: boolean, open: boolean): void {
+  const member = signedIn ? subjectOf(deps.session.accessToken()) : undefined;
+  const last = useRef(deps.storedMember);
+  if (signedIn) last.current = member;
+  const waiting = useRef<WaitingNotice | undefined>(undefined);
+  const [received, setReceived] = useState(0);
+  useEffect(
+    () =>
+      deps.taps?.((data) => {
+        waiting.current = { route: routeForNotice(data), at: Date.now(), member: last.current };
+        setReceived((n) => n + 1);
+      }),
+    [deps],
+  );
+  const onHome = `/${segments.join('/')}` === NOTICE_HOME_HREF;
+  useEffect(() => {
+    const notice = waiting.current;
+    if (!notice || !signedIn) return;
+    const waits = noticeStillWaits(notice, member, Date.now());
+    if (waits && !open) return;
+    waiting.current = undefined;
+    if (waits && !(onHome && notice.route === NOTICE_HOME_HREF)) router.push(notice.route);
+  }, [received, signedIn, member, open, onHome, router]);
 }
 
 /**
@@ -588,7 +624,10 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
         },
       })
     : undefined;
+  // Read before the restore, which takes the stored pair.
+  const storedMember = subjectOf(session.stored()?.accessToken);
   const restore = refresher?.restore();
+  const push = platform.native?.push;
   let persona = platform.persona;
   const authenticator = chooseAuthenticator(() => persona, platform.credentials, platform.native, config.appEnv);
   // Every money call carries a fresh passkey step-up (REQ-AUTH-006): the client asks for one just before
@@ -653,6 +692,8 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
     consent,
     appearance: createSharedAppearance(),
     ...(restore ? { restore } : {}),
+    ...(push?.onTap ? { taps: push.onTap.bind(push) } : {}),
+    ...(storedMember ? { storedMember } : {}),
     sessionExpired: () => expiredAt === session.generation(),
     watchSignOut: (listener) => {
       signOutListeners.add(listener);
