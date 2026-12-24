@@ -144,7 +144,10 @@ run('one outcome per payment request on real Postgres', { timeout: 40_000 }, () 
     const { a, b, id } = await open();
     const [first, second] = await overlap(id, pay(b, id), answer(a, b, id));
     expect(first).toMatchObject({ status: 'fulfilled', value: { status: 'paid', transfer: { state: 'settled' } } });
-    expect(second).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', extra: { requestStatus: 'paid' } } });
+    // The other answer is read between the claim and the settlement (on its way, `open`) or after it (`paid`) (T-2101).
+    expect(second).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+    expect(['open', 'paid']).toContain((second as PromiseRejectedResult).reason.extra.requestStatus);
+    expect(await sut.services.requests.get(id)).toMatchObject({ status: 'paid' });
     expect(await journals(id)).toBe(1);
     expect(await unbalanced(id)).toBe(0);
     expect(await available(b)).toBe(15_000n);
