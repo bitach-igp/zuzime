@@ -24,7 +24,7 @@ import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarke
 import { LoadNoticesStep } from './wallet/load-notices.ts';
 import { LoadWorkflow } from './wallet/load-workflow.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
-import { BillingSimulator, EsimSimulator, fixedClock, FundingError, MemberAccountSimulator, type AdvanceableClock, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
+import { BillingError, BillingSimulator, EsimSimulator, fixedClock, FundingError, MemberAccountSimulator, type AdvanceableClock, type BillingPort, type InstitutionBankingPort, type Market, type Notification, type NotifyPort } from '@zuz/ports';
 import { money } from '@zuz/domain';
 
 const SRC = new URL('./', import.meta.url);
@@ -1078,4 +1078,64 @@ describe('the eSIM usage and billing jobs tell through the gate (T-1854)', () =>
     for (const applied of [2, 0]) expect(await run('billing-events')).toMatchObject({ active: true, applied, failed: [] });
     expect(sent.map((n) => [n.template, n.to]).sort()).toEqual(told.tokens.map((to) => ['billing.payment_failed', to]));
   });
+});
+
+// ---- T-2025 (REQ-BIL-002): the billing job finishes the membership requests no answer reached -----------------------------------
+describe('billing-events finishes unfinished membership requests (T-2025)', () => {
+  const START = new Date('2026-11-10T09:00:00Z');
+
+  it('sends a request older than 2 minutes again under its key, also while no billing event is applied', async () => {
+    const udb = await createTestDatabase();
+    try {
+      let now = START;
+      const { registry } = createRegistry('sim');
+      const app = createApp({ db: udb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now });
+      const job = buildJobs({ app, db: udb, registry, market: 'IL', clock: () => now, runs: pgRunLog(udb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'billing-events')!;
+      await app.services.plans.ensurePlan('club', 'Club');
+      await app.services.plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+      const billing = registry.resolve<BillingPort>('billing', 'IL');
+      const create = vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(new BillingError('PROVIDER_UNAVAILABLE', 'no answer'));
+      const memberPartyId = uuidv7();
+      await expect(app.services.memberships.create({ idempotencyKey: 'm-t2025', memberPartyId, funderPartyId: uuidv7(), funderEmail: 'f@example.com', planCode: 'club' }, START)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      now = new Date(START.getTime() + 3 * 60_000);
+      expect(await job.run()).toMatchObject({ active: false, requests: { finished: 1, failed: 0, cased: 0 } });
+      expect(create.mock.calls[1]).toEqual(create.mock.calls[0]);
+      expect(await app.services.memberships.forMember(memberPartyId)).toMatchObject({ status: 'active' });
+      create.mockRestore();
+    } finally {
+      await udb.close();
+    }
+  }, 60_000);
+
+  it('finishes the requests before it applies the stored events, so a cancellation that waited out a long stop still lands', async () => {
+    const udb = await createTestDatabase();
+    try {
+      let now = START;
+      const { registry } = createRegistry('sim', fixedClock(START.toISOString()) as AdvanceableClock);
+      const billing = new BillingSimulator();
+      registry.register('billing', 't2025-billing', () => billing);
+      registry.bind({ capability: 'billing', market: 'IL', provider: 't2025-billing', mode: 'sandbox' });
+      const flags = new StaticFlags(undefined, { 'billing.stripe': true });
+      const app = createApp({ db: udb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
+      const job = buildJobs({ app, db: udb, registry, market: 'IL', clock: () => now, runs: pgRunLog(udb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'billing-events')!;
+      await app.services.plans.ensurePlan('club', 'Club');
+      await app.services.plans.createVersion({ planCode: 'club', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+      const real = billing.createSubscription.bind(billing);
+      let subscriptionId = '';
+      vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (input, key) => {
+        subscriptionId = (await real(input, key)).subscriptionId;
+        throw new BillingError('PROVIDER_UNAVAILABLE', 'no answer');
+      });
+      const memberPartyId = uuidv7();
+      await expect(app.services.memberships.create({ idempotencyKey: 'm-t2025-order', memberPartyId, funderPartyId: uuidv7(), funderEmail: 'f@example.com', planCode: 'club' }, START)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      // The vendor ended the subscription and said so; the worker was stopped for twenty hours from then.
+      const price = { minor: '4900', currency: 'USD' };
+      await app.services.inbound.record({ provider: 'stripe', eventId: 'evt_t2025_ended', signatureOk: true, payload: { event: { eventId: 'evt_t2025_ended', type: 'subscription.updated', subscription: { subscriptionId, customerId: 'cus', planCode: 'club', status: 'cancelled', price, termMonths: 10, currentPeriodEnd: START.toISOString() } } }, receivedAt: START });
+      now = new Date(START.getTime() + 20 * 3_600_000);
+      expect(await job.run()).toMatchObject({ active: true, applied: 1, skipped: 0, failed: [], requests: { finished: 1 } });
+      expect(await app.services.memberships.forMember(memberPartyId)).toMatchObject({ status: 'cancelled' });
+    } finally {
+      await udb.close();
+    }
+  }, 60_000);
 });

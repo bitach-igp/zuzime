@@ -102,7 +102,7 @@ describe('listMemberships and getMany read funder-visible names together (T-0776
     await make('bare', bare!, funder!, 3);
     await make('hebrew', hebrew!, funder!, 4);
     const first = await make('twice-1', twice!, funder!, 5);
-    await db.query(`update billing.membership set status = 'cancelled' where id = $1`, [first.id]);
+    await db.query(`update billing.membership set status = 'cancelled', cancelled_at = now() where id = $1`, [first.id]);
     await make('twice-2', twice!, funder!, 6);
     await make('funder-is-member', funder!, other!, 7);
     // a funder whose only membership has a member with no name row, and a party with no membership
