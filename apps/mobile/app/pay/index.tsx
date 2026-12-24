@@ -1,7 +1,8 @@
-// M12 pay home: the available balance, send, request, split, scan and my code, and how many requests
-// wait for the member. Each pay screen builds its own model; the flow travels in route params.
+// M12 pay home: the available balance, send, request, split, scan and my code, how many requests
+// wait for the member, and the invites they sent (T-1757, while there are any). Each pay screen builds
+// its own model; the flow travels in route params.
 // T-1921: the scan button follows the device and its flag; "access is off" offers the phone's settings.
-import { useContext, useEffect, useMemo, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import { surfaceOn, useApi } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
@@ -15,6 +16,7 @@ import { useParams, useRouter } from '../../src/navigation.ts';
 import { usePerDiemSends } from '../../src/per-diem-send.ts';
 import { useSession } from '../../src/session.ts';
 import { spentFlows } from '../../src/spent-flows.ts';
+import { hasInvites } from './invites.model.ts';
 import { amountOf, available, createPayModel, diemLines, formatMoney, fromPerDiem, inboxView, oneStop, partyIdOf, seedFromAddress, type PayModel, type Problem } from './pay.model.ts';
 
 /** How long a passkey sheet may be out before the screen says what else can be done. */
@@ -150,10 +152,12 @@ export function PerDiemNotice({ model }: { model: PayModel }) {
 
 export default function PayHomeScreen() {
   const session = useSession();
-  return <PayHomeView model={usePayModel()} me={partyIdOf(session.accessToken()) ?? ''} />;
+  const api = useApi();
+  const invited = useCallback(() => hasInvites(api.recipientInvites), [api]);
+  return <PayHomeView model={usePayModel()} me={partyIdOf(session.accessToken()) ?? ''} invited={invited} />;
 }
 
-export function PayHomeView({ model, me }: { model: PayModel; me: string }) {
+export function PayHomeView({ model, me, invited }: { model: PayModel; me: string; invited?: () => Promise<boolean> }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const router = useRouter();
@@ -162,6 +166,14 @@ export function PayHomeView({ model, me }: { model: PayModel; me: string }) {
     void model.loadOffers();
     return () => model.leave();
   }, [model]);
+  const [sentInvites, setSentInvites] = useState(false);
+  useEffect(() => {
+    let left = false;
+    void invited?.().then((any) => {
+      if (!left) setSentInvites(any);
+    });
+    return () => void (left = true);
+  }, [invited]);
   const owed = inboxView(s.requests, me).owed.length;
   if (s.mode === 'loading') {
     return (
@@ -191,6 +203,7 @@ export function PayHomeView({ model, me }: { model: PayModel; me: string }) {
         <ListRow title={t('pay.home.split', locale)} icon={{ name: 'users', tint: 'pink' }} onPress={() => router.push('/pay/split')} testID="pay-split" />
         {s.canScan ? <ListRow title={t('pay.home.scan', locale)} icon={{ name: 'scan-line', tint: 'blue' }} onPress={() => void model.scan()} testID="pay-scan" /> : null}
         <ListRow title={t('pay.home.myCode', locale)} icon={{ name: 'qr-code', tint: 'blue' }} onPress={() => router.push('/pay/qr')} testID="pay-qr" />
+        {sentInvites ? <ListRow title={t('pay.invites.title', locale)} icon={{ name: 'users', tint: 'green' }} onPress={() => router.push('/pay/invites')} testID="pay-invites" /> : null}
         <ListRow title={t('pay.home.inbox', locale)} icon={{ name: 'bell', tint: 'orange' }} {...(owed ? { value: t('pay.home.inboxOwed', locale, { n: owed }) } : {})} onPress={() => router.push('/pay/inbox')} testID="pay-inbox" last />
       </Card>
     </Screen>
