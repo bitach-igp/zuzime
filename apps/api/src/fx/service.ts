@@ -23,6 +23,7 @@
 // the balance rows; the close takes the row alone. Nothing here waits for a wallet's lock while it holds a row.
 import { add, applyBps, DomainError, fromWire, money, sub, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { applyRate, FxError, RATE_SCALE, type FxConversion, type FxPort, type FxQuote } from '@zuz/ports';
+import { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
 import { DEFAULT_FX_MARKUP_BPS, type PlanService } from '../billing/plans.ts';
@@ -45,8 +46,15 @@ const SUMMARY: Record<UnclearReason, (transferId: string, provider: string) => s
   unpriceable: (id, provider) => `Conversion ${id} asked of ${provider} has no member quote or party to price a settlement from; the sweep cannot replay it`,
   replay_failed: (id, provider) => `Conversion ${id} asked of ${provider}: the sweep's replay failed, so a fill may exist; the reserve is held`,
   reserve_returned: (id, provider) => `Conversion ${id} asked of ${provider} has its reserve returned by a correction; a fill may exist, and nothing is settled`,
+  settlement_reversed: (id, provider) => `Conversion ${id} asked of ${provider} has its settlement reversed and its amount still set aside; nothing is settled or failed until finance corrects the reserve`,
+  filled_after_end: (id, provider) => `Conversion ${id} ended as not converted and ${provider} filled it: nothing is booked for the fill; settle the position with ${provider}`,
 };
-export type UnclearReason = 'vendor_unanswered' | 'unpriceable' | 'replay_failed' | 'reserve_returned';
+export type UnclearReason = 'vendor_unanswered' | 'unpriceable' | 'replay_failed' | 'reserve_returned' | 'settlement_reversed' | 'filled_after_end';
+const unclearKey = (transferId: string): string => `fx_conversion_unclear:${transferId}`;
+export const returnedCaseKey = (transferId: string): string => `${unclearKey(transferId)}:reserve_returned`;
+const reversedCaseKey = (transferId: string): string => `${unclearKey(transferId)}:settlement_reversed`;
+/** The actor of what the sweep writes to the audit log. */
+const SYSTEM_ACTOR = { actorId: '00000000-0000-7000-8000-000000000000', actorRole: 'system' };
 /** A submitted conversion this long after it was submitted has outlived its quote by a wide margin: void it. */
 export const STALE_CONVERSION_MS = QUOTE_TTL_MS + 5 * 60_000;
 /** Most hedged conversions one sweep run replays, so no run makes more vendor calls than this (T-1235). */
@@ -161,10 +169,10 @@ export const hedgeKey = (workflowId: string): string => `${workflowId}:hedge:2`;
 export const reserveKey = (workflowId: string): string => `${workflowId}:reserve`;
 export const unreserveKey = (workflowId: string): string => `${workflowId}:unreserve`;
 
-/** A guarded close refused under the transfer lock: the settle journal exists, a higher attempt than the refused one was recorded (T-1233), or a shortage finds the reserve posted (T-2012). */
+/** A guarded close refused under the transfer lock: the settle journal exists (in force or reversed), a higher attempt than the refused one was recorded (T-1233), or a shortage finds the reserve posted (T-2012). */
 class CloseRefused extends Error {
-  readonly why: 'settled' | 'attempt' | 'reserved';
-  constructor(why: 'settled' | 'attempt' | 'reserved') {
+  readonly why: 'settled' | 'attempt' | 'reserved' | 'reversed';
+  constructor(why: 'settled' | 'attempt' | 'reserved' | 'reversed') {
     super(`close refused: ${why}`);
     this.why = why;
   }
@@ -187,6 +195,16 @@ class SweepRowsFailed extends Error {
   constructor(rows: number) {
     super(`${rows} conversion(s) could not be swept`);
     this.name = 'SweepRowsFailed';
+  }
+}
+
+/**
+ * T-1970: the settlement of a conversion still `submitted` was reversed. It is neither settled with that journal, nor asked of the vendor
+ * again, nor failed: finance corrects the reserve, and then ends it from the case of the returned reserve.
+ */
+class SettlementReversed extends DomainError {
+  constructor(transferId: string) {
+    super('IDEMPOTENCY_CONFLICT', 'This conversion is on hold after a correction; finance is looking at it', { transferId });
   }
 }
 
@@ -250,8 +268,8 @@ export class FxService {
       // The settle journal posted and the process died before the transfer settled: finish it with that journal. Nothing is reserved,
       // asked of the vendor, returned or failed again, whatever the state of the quote by now.
       if (existing.state === 'submitted') {
-        const posted = await this.journalIdOf(settleKey(key));
-        if (posted) return this.settledView(await this.d.transfers.apply(existing.id, 'settle', now, { journalId: posted }));
+        const posted = await settlementOf(this.d.db, key);
+        if (posted?.standing) return this.settledView(await this.settle(existing.id, posted.id, now));
       }
     }
     // Under a key already in flight the only quote that may be presented is the one the key spent (T-1234); a submitted conversion that no
@@ -346,15 +364,32 @@ export class FxService {
       // The settle guard refuses a transfer that is not submitted: another request settled it between our journal check and our lock.
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return this.settledView(cur);
-      // The vendor filled and the reserve is gone: the hedge attempt is on record, so this is a case for finance.
-      if (e instanceof NoReserve) await this.withoutReserve(t, now);
+      // Ended as not converted while this request was at the vendor (T-1970).
+      if (cur?.state === 'failed') throw await this.failedReplay(cur);
+      // The vendor filled and the reserve is gone: the fill is kept, so this is a case for finance.
+      if (e instanceof NoReserve) {
+        // It may have ended since it was read above (T-1970): the member is answered as a replay is.
+        try {
+          await this.withoutReserve(t, now);
+        } catch (refused) {
+          if (!(refused instanceof Resolved)) throw refused;
+          if (refused.transfer.state === 'settled') return this.settledView(refused.transfer);
+          throw await this.failedReplay(refused.transfer);
+        }
+      }
       throw e;
     }
     try {
-      await this.d.transfers.apply(t.id, 'settle', now, { journalId: journal.id });
+      await this.settle(t.id, journal.id, now);
     } catch (e) {
       // Two retries of one key can both reach here (one fill, one journal): the loser finds the transfer settled already.
-      if ((await this.d.transfers.get(t.id))?.state !== 'settled') throw e;
+      const cur = await this.d.transfers.get(t.id);
+      if (cur?.state === 'failed') throw await this.failedReplay(cur);
+      if (cur?.state !== 'settled') {
+        // The key's journal was there already and a correction has it out of force: finance's.
+        if (e instanceof SettlementReversed) await this.flagUnclear(t.id, 'settlement_reversed', now);
+        throw e;
+      }
     }
     return { conversionId: conversion.conversionId, quoteId: q.quoteId, from: toWire(q.from), total: toWire(q.total), status: 'settled' };
   }
@@ -370,6 +405,7 @@ export class FxService {
   private async hedge(t: Transfer, q: FxQuote, key: string, memberQuoteLive: boolean, now: Date): Promise<{ conversion: FxConversion; provider: string; attempt: number }> {
     for (;;) {
       if (!(await reserveInForce(this.d.db, key))) await this.withoutReserve(t, now);
+      if ((await settlementOf(this.d.db, key))?.standing === false) await this.onReversedSettlement(t.id, now);
       let attempt = (await this.attempts(t.id)).at(-1);
       if (!attempt) {
         let vq: FxQuote;
@@ -383,15 +419,19 @@ export class FxService {
         attempt = await this.record(t, 1, vq, now).catch((e: unknown) => this.withoutReserveOn(e, t, now));
       }
       for (;;) {
+        let conversion: FxConversion | undefined;
         try {
-          const conversion = await this.d.port.convert(attempt.vendorQuoteId, attempt.attempt === 1 ? key : hedgeKey(key));
-          return { conversion, provider: attempt.provider, attempt: attempt.attempt };
+          conversion = await this.d.port.convert(attempt.vendorQuoteId, attempt.attempt === 1 ? key : hedgeKey(key));
         } catch (e) {
           if (attempt.attempt !== 1 || !(e instanceof FxError) || e.code !== 'QUOTE_EXPIRED' || !memberQuoteLive) {
             const out = await this.afterVendorError(t, e, 'convert', attempt.attempt === 1 ? 1 : 2, now);
             if (out === REPLAY) break;
             throw out;
           }
+        }
+        if (conversion) {
+          await this.keepFill(t, attempt, conversion, now);
+          return { conversion, provider: attempt.provider, attempt: attempt.attempt };
         }
         // A definite QUOTE_EXPIRED on attempt 1: nothing filled or is filling under this key. One fresh quote, pinned to the same provider.
         let vq: FxQuote;
@@ -433,7 +473,8 @@ export class FxService {
     if (e instanceof FxError && e.code !== 'PROVIDER_UNAVAILABLE' && !(stage === 'convert' && e.code === 'UNKNOWN_QUOTE')) {
       const closed = await this.close(t, e.code, `vendor rejected: ${e.message}`.slice(0, 200), now, refusedAttempt);
       if (!closed) return REPLAY;
-      if (closed.state === 'settled') return new Resolved(closed);
+      // Settled, or failed by another request for another reason: the member is answered as a replay is (T-1970).
+      if (closed.state === 'settled' || closed.failureCode !== e.code) return new Resolved(closed);
       return mapFxError(e);
     }
     // A fill may exist or be in flight: the amount stays reserved and the same attempt is replayed, never re-quoted (an unknown quote is not a refusal).
@@ -486,7 +527,7 @@ export class FxService {
   /**
    * GET /fx/conversions (T-1966): every unfinished conversion of the member, then the newest FINISHED_LISTED finished ones, newest first in
    * each. One statement, so a state and its journals are read together. `setAside` is what the ledger says: the reserve posted, and neither
-   * reversed (under any key, as a ledger correction does) nor paid out. The amount to receive is the one of the quote the key spent (as `spentQuoteId`), absent without one.
+   * reversed (under any key, as a ledger correction does) nor paid out by a settlement in force (T-1970). The amount to receive is the one of the quote the key spent (as `spentQuoteId`), absent without one.
    */
   async list(partyId: string): Promise<{ items: FxConversionListItem[] }> {
     const r = await this.d.db.query<{ id: string; state: string; amount_minor: string; currency: Currency; created_at: string | Date; set_aside: boolean; total_minor: string | null; to_currency: Currency | null }>(
@@ -500,7 +541,10 @@ export class FxService {
        select m.id, m.state, m.amount_minor::text, m.currency, m.created_at, q.total_minor::text, q.to_currency,
               exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':reserve'
                         and not exists (select 1 from ledger.journal r where r.reverses_id = j.id))
-              and not exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':settle') as set_aside
+              and not exists (with recursive line(id, n) as (
+                                select j.id, 0 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':settle'
+                                union all select r.id, l.n + 1 from line l join ledger.journal r on r.reverses_id = l.id)
+                              select 1 from line having max(n) % 2 = 0) as set_aside
          from mine m
          left join lateral (select total_minor, to_currency from ops.fx_quote where party_id = $1 and spent_key = m.idempotency_key order by spent_at, id limit 1) q on true
         order by m.unfinished desc, m.created_at desc, m.id desc`,
@@ -610,8 +654,9 @@ export class FxService {
    */
   private async resolve(t: Transfer, now: Date): Promise<{ done: Transfer; reason?: undefined } | { done?: undefined; reason: UnclearReason }> {
     const key = t.idempotencyKey;
-    const posted = await this.journalIdOf(settleKey(key));
-    if (posted) return { done: await this.d.transfers.apply(t.id, 'settle', now, { journalId: posted }) };
+    const posted = await settlementOf(this.d.db, key);
+    if (posted?.standing) return { done: await this.settle(t.id, posted.id, now) };
+    if (posted) return { reason: (await reserveInForce(this.d.db, key)) ? 'settlement_reversed' : 'reserve_returned' };
     const attempt = (await this.attempts(t.id)).at(-1);
     if (!attempt) return { reason: 'vendor_unanswered' };
     if (!(await reserveInForce(this.d.db, key))) return { reason: 'reserve_returned' };
@@ -629,15 +674,46 @@ export class FxService {
       }
       return { reason: 'vendor_unanswered' };
     }
+    await this.keepFill(t, attempt, conversion, now);
     try {
       const journal = await this.post(t.fromPartyId, held.quote, held, conversion.conversionId, conversion.rateScaled, conversion.total, t.id, key, now, attempt);
-      return { done: await this.d.transfers.apply(t.id, 'settle', now, { journalId: journal.id }) };
+      return { done: await this.settle(t.id, journal.id, now) };
     } catch (e) {
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return { done: cur }; // another request settled it first
+      if (cur?.state === 'failed') return { done: cur };
       if (e instanceof NoReserve) return { reason: 'reserve_returned' };
+      if (e instanceof SettlementReversed) return { reason: 'settlement_reversed' };
       throw e;
     }
+  }
+
+  /**
+   * T-1970: the vendor's fill, kept as soon as it is learnt, whether or not a journal ever books it: the figures in ops.fx_hedge_fill, the
+   * vendor's reference in ops.external_ref. Under the transfer's row lock, which an end by finance takes too, so an end either sees the fill
+   * or has committed, and then the fill opens its case here. An open case of the conversion gets the figures with it.
+   */
+  private async keepFill(t: Transfer, attempt: { id?: string; attempt: number; provider: string }, fill: FxConversion, now: Date): Promise<void> {
+    await this.d.db.transaction(async (tx) => {
+      await lockFill(tx, t.id);
+      const state = (await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [t.id])).rows[0]?.state;
+      const kept = await tx.query<{ attempt_id: string }>(
+        `insert into ops.fx_hedge_fill (attempt_id, rate_scaled, total_minor, currency, learnt_at)
+         select a.id, $3, $4, $5, $6 from ops.fx_hedge_attempt a where a.transfer_id = $1 and a.attempt = $2
+         on conflict (attempt_id) do nothing returning attempt_id`,
+        [t.id, attempt.attempt, fill.rateScaled.toString(), fill.total.minor.toString(), fill.total.currency, now],
+      );
+      const attemptId = kept.rows[0]?.attempt_id;
+      if (!attemptId) return;
+      // A reference already filed (a vendor that reuses its quote's id) stands: keeping the fill never fails a conversion.
+      await tx.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('fx_hedge_fill', $1, $2, $3) on conflict do nothing`, [attemptId, attempt.provider, fill.conversionId]);
+      await tx.query(
+        `update ops.case set payload = payload || $2::jsonb || case when payload->>'reason' = 'reserve_returned' then jsonb_build_object('summary', $3::text) else '{}'::jsonb end
+          where kind = 'fx_conversion_unclear' and payload->>'transferId' = $1 and status in ('open', 'investigating')`,
+        [t.id, JSON.stringify({ vendorFill: await knownFill(tx, t.id) }), FILLED_AND_RETURNED(t.id, attempt.provider)],
+      );
+      if (state === 'failed') await openFillCase(tx, t, now);
+    });
   }
 
   /**
@@ -660,15 +736,21 @@ export class FxService {
       const last = rows.rows.at(-1);
       if (!first || !last) return;
       // Whatever stopped the caller, a returned reserve is what finance has to know.
-      if ((await reserveOf(this.d.db, t.idempotencyKey))?.returned) reason = 'reserve_returned';
-      // A returned reserve cannot mend itself, so its case does not wait.
-      if (reason !== 'reserve_returned' && now.getTime() - new Date(first.created_at).getTime() < FX_UNCLEAR_CASE_AFTER_MS) return;
+      const reserve = await reserveOf(this.d.db, t.idempotencyKey);
+      if (reserve?.returned) reason = 'reserve_returned';
+      else if ((await settlementOf(this.d.db, t.idempotencyKey))?.standing === false) reason = 'settlement_reversed';
+      // Neither a returned reserve nor a reversed settlement mends itself, so their cases do not wait.
+      const corrected = reason === 'reserve_returned' || reason === 'settlement_reversed';
+      if (!corrected && now.getTime() - new Date(first.created_at).getTime() < FX_UNCLEAR_CASE_AFTER_MS) return;
       const spent = t.fromPartyId ? await this.spentQuoteId(t.fromPartyId, t.idempotencyKey) : undefined;
       const held = spent ? await this.quoteById(spent) : undefined;
-      const earlier = `fx_conversion_unclear:${transferId}`;
+      const earlier = unclearKey(transferId);
+      const dedupeKey = reason === 'reserve_returned' ? returnedCaseKey(transferId) : reason === 'settlement_reversed' ? reversedCaseKey(transferId) : earlier;
+      // The cases this one replaces.
+      const replaced = reason === 'reserve_returned' ? [reversedCaseKey(transferId), earlier] : [earlier];
       const opened: NewCase = {
         kind: 'fx_conversion_unclear',
-        dedupeKey: reason === 'reserve_returned' ? `${earlier}:reserve_returned` : earlier,
+        dedupeKey,
         severity: 'high',
         now,
         payload: {
@@ -682,24 +764,58 @@ export class FxService {
           // The highest attempt's ops.fx_hedge_attempt id, which is the entity_id of its vendor quote's ops.external_ref row; the vendor id never leaves it.
           hedgeAttemptId: last.id,
           summary: SUMMARY[reason](transferId, last.provider),
+          // What finance corrects.
+          ...(reason === 'settlement_reversed' && reserve ? { reserveJournalId: reserve.id } : {}),
         },
       };
-      if (reason !== 'reserve_returned') {
+      if (!corrected) {
         await openCase(this.d.db, opened);
         return;
       }
       // The earlier case says something else about the same money: it is dismissed with the opening of this one, so one is left to work.
+      // T-1970: whoever was working the earlier case keeps the new one, and the audit log names it.
+      const note = supersededBy(reason);
       await this.d.db.transaction(async (tx) => {
-        await openCase(tx, opened);
-        await tx.query(
-          `update ops.case set status = 'dismissed', decided_by = 'system', decided_at = $2, decision_note = $3, resolved_at = $2, resolution = $3
-            where dedupe_key = $1 and status in ('open', 'investigating')`,
-          [earlier, now, 'Superseded by the reserve_returned case of this conversion'],
-        );
+        // T-1970: taken by `keepFill` too, so a fill is either read here or finds this case.
+        await lockFill(tx, transferId);
+        const fill = await knownFill(tx, transferId);
+        if (fill) Object.assign(opened.payload, { vendorFill: fill, ...(reason === 'reserve_returned' ? { summary: FILLED_AND_RETURNED(transferId, last.provider) } : {}) });
+        const fresh = await openCase(tx, opened);
+        // T-1970: a case closed by hand while the conversion is still open is opened again.
+        if (!fresh) await reopenCase(tx, transferId, dedupeKey, SYSTEM_ACTOR, now);
+        const old = (
+          await tx.query<{ id: string; assigned_to: string | null; assigned_at: string | Date | null }>(
+            `update ops.case set status = 'dismissed', decided_by = 'system', decided_at = $2, decision_note = $3, resolved_at = $2, resolution = $3
+              where dedupe_key = any($1::text[]) and status in ('open', 'investigating') returning id, assigned_to, assigned_at`,
+            [replaced, now, note],
+          )
+        ).rows;
+        if (!old.length) return;
+        const next = (await tx.query<{ id: string }>('select id from ops.case where dedupe_key = $1', [dedupeKey])).rows[0]!.id;
+        const worked = old.find((c) => c.assigned_to);
+        if (fresh && worked) await tx.query(`update ops.case set assigned_to = $2, assigned_at = $3, status = 'investigating' where id = $1`, [next, worked.assigned_to, worked.assigned_at]);
+        const inTx: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+        for (const c of old) await new AuditService(inTx).record({ ...SYSTEM_ACTOR, action: 'case.supersede', subject: c.id, reason: note, payload: { kind: opened.kind, supersededBy: next, transferId } }, now);
       });
     } catch {
       // The case is retried on the next lap.
     }
+  }
+
+  /** Settles with `journalId` only while it is in force, read under the transfer's row lock (T-1970). */
+  private settle(transferId: string, journalId: string, now: Date): Promise<Transfer> {
+    return this.d.transfers.apply(transferId, 'settle', now, {
+      journalId,
+      guard: async (tx, cur) => {
+        if (cur.state === 'submitted' && !(await inForce(tx, journalId))) throw new SettlementReversed(transferId);
+      },
+    });
+  }
+
+  /** A settlement reversed before the transfer settled: a case for finance, and the request is refused. Always throws. */
+  private async onReversedSettlement(transferId: string, now: Date): Promise<never> {
+    await this.flagUnclear(transferId, 'settlement_reversed', now);
+    throw new SettlementReversed(transferId);
   }
 
   /**
@@ -714,7 +830,7 @@ export class FxService {
     // Another request may have settled it with that journal by now: then it is answered as it is.
     const settled = async (journalId: string): Promise<Transfer> => {
       try {
-        return await this.d.transfers.apply(t.id, 'settle', now, { journalId });
+        return await this.settle(t.id, journalId, now);
       } catch (e) {
         const cur = await this.d.transfers.get(t.id);
         if (cur?.state !== 'settled') throw e;
@@ -722,7 +838,7 @@ export class FxService {
       }
     };
     // A conversion whose settle journal already posted has paid out: it is settled, never failed with its reserve returned.
-    const posted = await this.journalIdOf(settleKey(key));
+    const posted = await standingSettlement(this.d.db, key);
     if (posted) return settled(posted);
     let failed: Transfer;
     try {
@@ -731,15 +847,22 @@ export class FxService {
         reason,
         guard: async (tx, cur) => {
           if (cur.state !== 'submitted') return; // the state machine answers
-          if ((await tx.query('select 1 from ledger.journal where idempotency_key = $1', [settleKey(key)])).rowCount > 0) throw new CloseRefused('settled');
+          // A settlement journal, reversed or not, is a fill: never failed here, where its reserve could not be returned after it.
+          const settlement = await settlementOf(tx, key);
+          if (settlement) throw new CloseRefused(settlement.standing ? 'settled' : 'reversed');
           if ((await tx.query('select 1 from ops.fx_hedge_attempt where transfer_id = $1 and attempt > $2', [t.id, refusedAttempt])).rowCount > 0) throw new CloseRefused('attempt');
           if (code === 'INSUFFICIENT_FUNDS' && (await reserveOf(tx, key))) throw new CloseRefused('reserved');
+          // T-1970: a kept fill that no journal books gets its case in the same transaction as the failure. `keepFill` takes this row lock
+          // too, so a fill is either read here or finds the transfer failed.
+          if (await knownFill(tx, t.id)) await openFillCase(tx, t, now);
         },
       });
     } catch (e) {
       if (e instanceof CloseRefused) {
         if (e.why !== 'settled') return undefined;
-        return settled((await this.journalIdOf(settleKey(key)))!);
+        // Reversed since the guard read it (T-1970): the caller goes on and finds it reversed.
+        const again = await standingSettlement(this.d.db, key);
+        return again ? settled(again) : undefined;
       }
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return cur;
@@ -1042,7 +1165,89 @@ const warnSweepRow = (transferId: string, e: unknown): void => console.warn(JSON
 export const reserveOf = async (db: Pick<SqlClient, 'query'>, key: string): Promise<{ id: string; returned: boolean } | undefined> =>
   (await db.query<{ id: string; returned: boolean }>('select j.id, exists (select 1 from ledger.journal r where r.reverses_id = j.id) as returned from ledger.journal j where j.idempotency_key = $1', [reserveKey(key)])).rows[0];
 
+/**
+ * A journal is in force while no journal in force reverses it. `reverses_id` is unique, so the corrections of a journal form one
+ * line, and the journal is in force when that line is of even length.
+ */
+export async function inForce(db: Pick<SqlClient, 'query'>, journalId: string): Promise<boolean> {
+  const r = await db.query<{ in_force: boolean }>(
+    `with recursive line(id, n) as (select $1::uuid, 0 union all select j.id, l.n + 1 from line l join ledger.journal j on j.reverses_id = l.id)
+     select max(n) % 2 = 0 as in_force from line`,
+    [journalId],
+  );
+  return r.rows[0]!.in_force;
+}
+
+/** The conversion's settlement journal, and whether it is in force or a correction has it out (T-1970): only one in force settles the transfer. */
+export const settlementOf = async (db: Pick<SqlClient, 'query'>, key: string): Promise<{ id: string; standing: boolean } | undefined> => {
+  const id = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [settleKey(key)])).rows[0]?.id;
+  return id ? { id, standing: await inForce(db, id) } : undefined;
+};
+
+const standingSettlement = async (db: Pick<SqlClient, 'query'>, key: string): Promise<string | undefined> => {
+  const s = await settlementOf(db, key);
+  return s?.standing ? s.id : undefined;
+};
+
+/** The vendor's fill of the highest attempt that has one, as finance is shown it (T-1970); the vendor's reference stays in ops.external_ref. */
+export async function knownFill(db: Pick<SqlClient, 'query'>, transferId: string): Promise<{ total: ReturnType<typeof toWire>; rate: string } | undefined> {
+  const r = (
+    await db.query<{ rate_scaled: string; total_minor: string; currency: Currency }>(
+      `select f.rate_scaled, f.total_minor, f.currency from ops.fx_hedge_fill f join ops.fx_hedge_attempt a on a.id = f.attempt_id where a.transfer_id = $1 order by a.attempt desc limit 1`,
+      [transferId],
+    )
+  ).rows[0];
+  return r ? { total: toWire(money(BigInt(r.total_minor), r.currency)), rate: rateString(BigInt(r.rate_scaled)) } : undefined;
+}
+
+/** Orders keeping a fill against opening the case that reports it (T-1970). Held until the transaction ends. */
+const lockFill = async (tx: SqlClient, transferId: string): Promise<void> => {
+  await tx.query(`select pg_advisory_xact_lock(hashtextextended('fx-fill:' || $1::text, 0))`, [transferId]);
+};
+
+const FILLED_AND_RETURNED = (id: string, provider: string): string => `Conversion ${id} asked of ${provider} has its reserve returned by a correction; ${provider} filled it, and nothing is settled`;
+
+/**
+ * T-1970: opens again a case (of a returned reserve or a reversed settlement) of a conversion still `submitted` that was closed by hand;
+ * what was decided is kept in the payload. True when it did. In the caller's transaction; the transfer's row first, then the case's.
+ */
+export async function reopenCase(tx: SqlClient, transferId: string, dedupeKey: string, actor: { actorId: string; actorRole: string }, now: Date): Promise<boolean> {
+  if ((await tx.query(`select 1 from ops.case where dedupe_key = $1 and status in ('resolved', 'dismissed')`, [dedupeKey])).rows.length === 0) return false;
+  if ((await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [transferId])).rows[0]?.state !== 'submitted') return false;
+  const fill = await knownFill(tx, transferId);
+  const r = await tx.query<{ id: string }>(
+    `update ops.case set status = case when assigned_to is null then 'open' else 'investigating' end,
+            payload = payload || $2::jsonb || jsonb_build_object('reopened', jsonb_build_object('at', $3::text, 'was', status, 'resolution', resolution)),
+            resolved_at = null, resolved_by = null, resolution = null, disposition = null, decided_by = null, decided_at = null, decision_note = null
+      where dedupe_key = $1 and status in ('resolved', 'dismissed') returning id`,
+    [dedupeKey, JSON.stringify(fill ? { vendorFill: fill } : {}), now.toISOString()],
+  );
+  if (!r.rows[0]) return false;
+  const inTx: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+  await new AuditService(inTx).record({ ...actor, action: 'case.reopen', subject: r.rows[0].id, reason: 'The conversion has not ended', payload: { kind: 'fx_conversion_unclear', transferId } }, now);
+  return true;
+}
+
 const reserveInForce = async (db: Pick<SqlClient, 'query'>, key: string): Promise<boolean> => (await reserveOf(db, key))?.returned === false;
+
+const supersededBy = (reason: UnclearReason): string => `Superseded by the ${reason} case of this conversion`;
+
+/**
+ * T-1970: the one case for a fill that no journal books, of a conversion that ended as not converted: finance says so from the vendor's
+ * statement, or the vendor answers late. One per conversion.
+ */
+export async function openFillCase(db: SqlClient, t: Transfer, now: Date): Promise<void> {
+  const last = (await db.query<{ id: string; provider: string }>('select id, provider from ops.fx_hedge_attempt where transfer_id = $1 order by attempt desc limit 1', [t.id])).rows[0];
+  if (!last) return;
+  const fill = await knownFill(db, t.id);
+  await openCase(db, {
+    kind: 'fx_conversion_unclear',
+    dedupeKey: `${unclearKey(t.id)}:filled_after_end`,
+    severity: 'high',
+    now,
+    payload: { transferId: t.id, ...(t.fromPartyId ? { partyId: t.fromPartyId } : {}), from: toWire(t.amount), reason: 'filled_after_end', provider: last.provider, hedgeAttemptId: last.id, summary: SUMMARY.filled_after_end(t.id, last.provider), ...(fill ? { vendorFill: fill } : {}) },
+  });
+}
 
 /** The key already names a conversion of another quote, or another operation (T-1234). */
 function otherQuote(quoteId: string): DomainError {

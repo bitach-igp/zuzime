@@ -4,7 +4,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -154,6 +154,8 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     { id: '01932e5a-0000-7000-8000-0000000c5001', kind: 'suspense', severity: 'high', status: 'open', summary: 'ILS 5,000.00 by masav, no payment reference', payload: { reason: 'no_reference', provider: 'bank', creditId: 'sim-credit-1', rail: 'masav', amount: { minor: '500000', currency: 'ILS' }, bankReference: 'MSV-26110', valueDate: '2026-10-29', remitterReference: 'Tuition, see email' }, openedAt: '2026-10-30T06:00:00Z' },
     { id: '01932e5a-0000-7000-8000-0000000c5002', kind: 'balance_break', severity: 'high', status: 'open', summary: 'Balance differs from postings by ILS 0.01', payload: { accountId: 'acc-ils', difference: { minor: '1', currency: 'ILS' } }, openedAt: '2026-10-30T02:00:00Z' },
   ];
+  // T-1970: a conversion whose reserve a correction returned.
+  opsCases.push({ id: '01932e5a-0000-7000-8000-0000000c5003', kind: 'fx_conversion_unclear', severity: 'high', status: 'open', summary: 'Conversion 01932e5a-0000-7000-8000-00000000f001 has its reserve returned by a correction', payload: { reason: 'reserve_returned', transferId: '01932e5a-0000-7000-8000-00000000f001' }, openedAt: '2026-10-29T06:00:00Z' });
   /** A copy with the version of its facts, which changes with the payload and the opening time as the API's does (T-2001). */
   const caseView = (c: StoredCase): OpsCase => ({ ...structuredClone(c), version: createHash('sha256').update(JSON.stringify([c.payload, c.openedAt])).digest('hex').slice(0, 32) });
   const opsCase = (id: string): StoredCase => {
@@ -690,6 +692,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     ...memoryWebhooks(log),
     ...memoryAssistants(log),
     ...memoryLegal(log),
+    ...memoryFxEnds(opsCases, log),
     ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log),
 
     async staffAudit(staffId, by) {
@@ -1034,6 +1037,66 @@ function memoryFx(log: (actor: AdminActor, action: string, subject: string, now:
 
 // The ledger explorer (T-1809): a gift between two members with its reversal, and enough loads for a second page. Newest first.
 // Its corrections (T-1810): the proposer never approves, the second other approval posts the reversal, and one is waiting for its second.
+/** T-1970 in memory: the API's rules on who may decide; the conversion ends as not converted, and its case with it. */
+function memoryFxEnds(
+  cases: { status: OpsCase['status']; payload: OpsCase['payload'] }[],
+  log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void,
+): Pick<AdminData, 'listFxConversionEnds' | 'proposeFxConversionEnd' | 'approveFxConversionEnd' | 'rejectFxConversionEnd'> {
+  const made: { row: FxConversionEndRow; key: string; deciders: string[] }[] = [];
+  const requireFinance = (by: AdminActor) => {
+    if (!by.roles.includes('finance')) throw new AdminDataError('FORBIDDEN', 'Only finance ends a conversion');
+  };
+  const caseOf = (transferId: string) => cases.find((c) => c.payload['reason'] === 'reserve_returned' && c.payload['transferId'] === transferId);
+  const decidable = (id: string, by: AdminActor) => {
+    requireFinance(by);
+    const x = made.find((m) => m.row.id === id);
+    if (!x) throw new AdminDataError('NOT_FOUND', 'Request not found');
+    if (x.row.status !== 'awaiting_second_approval') throw new AdminDataError('CONFLICT', `Request ${x.row.status}`);
+    if (x.deciders.includes(by.subject)) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+    return x;
+  };
+  return {
+    async listFxConversionEnds(transferId, by) {
+      requireFinance(by);
+      return structuredClone(made.filter((m) => m.row.transferId === transferId).map((m) => m.row).reverse());
+    },
+    async proposeFxConversionEnd({ key, ...input }, by, now) {
+      requireFinance(by);
+      const again = made.find((m) => m.key === key);
+      if (again) return structuredClone(again.row);
+      const c = caseOf(input.transferId);
+      if (!c || made.some((m) => m.row.transferId === input.transferId && m.row.ended)) throw new AdminDataError('CONFLICT', 'This conversion has no case for a returned reserve');
+      if (!input.vendorFilled && c.payload['vendorFill']) throw new AdminDataError('CONFLICT', 'The vendor filled it', 'fill_known');
+      // A case closed by hand is opened again.
+      if (c.status !== 'investigating') c.status = 'open';
+      const row: FxConversionEndRow = { ...input, id: `01932e5a-0000-7000-8000-00000000e${String(made.length + 1).padStart(3, '0')}`, status: 'awaiting_second_approval', approvals: 0, required: 2, requestedBy: by.subject, expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      made.push({ row, key, deciders: [] });
+      log(by, 'fx_conversion_end.propose', row.transferId, now, row.reason);
+      return structuredClone(row);
+    },
+    async approveFxConversionEnd(id, by, now) {
+      const x = decidable(id, by);
+      if (x.row.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'The proposer cannot approve their own request');
+      x.deciders.push(by.subject);
+      x.row.approvals = x.deciders.length;
+      if (x.row.approvals >= x.row.required) {
+        const c = caseOf(x.row.transferId);
+        if (!c || made.some((m) => m.row.transferId === x.row.transferId && m.row.ended)) throw new AdminDataError('CONFLICT', 'This conversion has already ended; nothing was changed');
+        Object.assign(x.row, { status: 'approved', ended: { state: 'failed', at: now.toISOString() } });
+        c.status = 'resolved';
+        log(by, 'fx_conversion.end', x.row.transferId, now, x.row.reason);
+      }
+      return structuredClone(x.row);
+    },
+    async rejectFxConversionEnd(id, reason, by, now) {
+      const x = decidable(id, by);
+      x.row.status = 'rejected';
+      log(by, 'fx_conversion_end.reject', x.row.transferId, now, reason);
+      return structuredClone(x.row);
+    },
+  };
+}
+
 function memoryLedger(
   noa: string,
   dana: string,
