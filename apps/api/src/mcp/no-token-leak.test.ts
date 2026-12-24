@@ -1,7 +1,7 @@
 // TST-AGT-004 (REQ-AGT-004): provider calls never carry a user token. Every MCP tool runs against the
-// real adapters a tool call can reach (Airalo for eSIM usage, Twilio, Expo push and Postmark for the
-// intent notifications, the card-issuing simulator for card status), each behind a fetch that records
-// every outbound request. Three secrets are live during the run: the member's access token (from a
+// real adapters a tool call can reach (Twilio, Expo push and Postmark for the intent notifications,
+// the card-issuing simulator for card status), each behind a fetch that records every outbound
+// request; eSIM usage is read from the member's orders. Three secrets are live during the run: the member's access token (from a
 // real passkey registration), a fresh step-up token, and the agent's audience-bound token. None of
 // them may appear anywhere in any outbound request; every outbound request must carry the adapter's
 // own service credential; and nothing may reach the real network.
@@ -9,7 +9,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { SignJWT, exportJWK, generateKeyPair, type CryptoKey } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, CardIssuingSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type NotifyPort } from '@zuz/ports';
-import { AiraloEsimAdapter, ExpoPushNotifyAdapter, FakeAiralo, PostmarkNotifyAdapter, TwilioNotifyAdapter } from '@zuz/adapters';
+import { ExpoPushNotifyAdapter, PostmarkNotifyAdapter, TwilioNotifyAdapter } from '@zuz/adapters';
+import { esimUsageFor } from '../addons/esim-usage.ts';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { OtpService } from '../auth/otp.ts';
 import { PasskeyService } from '../auth/passkeys.ts';
@@ -31,7 +32,6 @@ const AS = 'https://auth.zuz.example';
 const CLIENT = 'https://assistant.example/.well-known/oauth-client';
 const PHONE = '+972501234567';
 const CREDENTIALS = {
-  airalo: { clientId: 'airalo-client', clientSecret: 'airalo-secret-0f3a' },
   twilio: { accountSid: 'AC00000000000000000000000000000000', authToken: 'twilio-auth-7c21' },
   expo: { accessToken: 'expo-access-91ab' },
   postmark: { serverToken: 'postmark-server-55de' },
@@ -132,16 +132,14 @@ beforeAll(async () => {
 
   // Adapters in play, each on a recording fetch over a fake provider. Nothing else may use fetch.
   const log = (o: Outbound & { provider: string }) => outbound.push(o);
-  const fakeAiralo = new FakeAiralo({ ...CREDENTIALS.airalo, clock });
-  const esim = new AiraloEsimAdapter({ ...CREDENTIALS.airalo, fetch: recording('airalo', fakeAiralo.fetch, log), clock });
   const sms: NotifyPort = new TwilioNotifyAdapter({ ...CREDENTIALS.twilio, from: { sms: '+12025550100' }, templates: { 'agent.intent': { en: 'Your assistant proposed {{kind}}; approve in the app', he: 'העוזר הציע {{kind}}; אשרו באפליקציה' } }, fetch: recording('twilio', fakeTwilio(), log) });
   const push: NotifyPort = new ExpoPushNotifyAdapter({ ...CREDENTIALS.expo, templates: { 'agent.intent': { title: { en: 'Approval needed', he: 'נדרש אישור' }, body: { en: '{{kind}} waits for you', he: '{{kind}} מחכה לאישור' } } }, fetch: recording('expo', fakeExpo(), log) });
   const email: NotifyPort = new PostmarkNotifyAdapter({ ...CREDENTIALS.postmark, from: 'club@zuz.example', templates: { 'agent.intent': { en: 'agent-intent-en', he: 'agent-intent-he' } }, fetch: recording('postmark', fakePostmark(), log) });
   const cards = new CardIssuingSimulator(clock);
   const { cardholderId } = await cards.createCardholder({ partyId: member, kycSessionId: 'kyc_ok' }, `ch:${member}`);
   const card = await cards.issueCard({ cardholderId, type: 'virtual', controls: { blockedMccs: [], atm: false, online: true, agentPurchases: 'off' } }, `card:${member}`);
-  const esimOrder = await esim.order('israel-7days-1gb', `esim:${member}`);
-  outbound.length = 0; // the order above is setup, not a tool call
+  await db.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, cost_minor, price_minor, currency, synced_at) values ('esim:simulator:plan', 'esim', 'simulator', 'plan', 'Plan', 950, 1199, 'USD', now())`);
+  await db.query(`insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, state, cost_minor, price_minor, list_price_minor, currency, fulfilment, market) values ($1, 'esim-1', $2, 'esim:simulator:plan', 'esim', 'simulator', 'fulfilled', 950, 1199, 1199, 'USD', $3, 'IL')`, [uuidv7(), member, JSON.stringify({ iccid: '8997200000000000001' })]);
 
   const ledger = new PostgresLedger(db);
   const accounts = new AccountService(db, ledger);
@@ -160,10 +158,7 @@ beforeAll(async () => {
     accounts: async (m) => (await accounts.purses(m)).map((p) => ({ id: p.id, currency: p.currency, settled: p.settled, holds: p.holds, available: p.available })),
     transactions: async () => ({ more: false, rows: [{ id: 't1', kind: 'card', direction: 'out', amount: money(1_800n, 'ILS'), at: '2026-10-30T12:00:00Z', state: 'settled', merchantName: 'Super-Pharm', mcc: '5912' }] }),
     card: async () => ({ id: card.cardId, status: (await cards.getCard(card.cardId)).status, controls: {}, last4: card.last4 }),
-    esimUsage: async () => {
-      const u = await esim.getUsage(esimOrder.iccid);
-      return [{ iccid: u.iccid, usedMb: u.usedMb, totalMb: u.totalMb, expiresAt: u.expiresAt }];
-    },
+    esimUsage: (m) => esimUsageFor(db, m),
     setCardStatus: async (_m, status, p) => {
       seenPrincipals.push(p);
       const c = await cards.setStatus(card.cardId, status, `status:${status}:${at.getTime()}`);
@@ -214,12 +209,11 @@ describe('provider calls never carry a user token (TST-AGT-004)', () => {
       expect(r.status, tool.name).toBe(200);
     }
     const providers = new Set(outbound.map((o) => o.provider));
-    expect([...providers].sort()).toEqual(['airalo', 'expo', 'postmark', 'twilio']);
-    // Three intents (unfreeze, limit, p2p, load) notified on three channels each, plus the eSIM usage read.
+    expect([...providers].sort()).toEqual(['expo', 'postmark', 'twilio']);
+    // Four intents (unfreeze, limit, p2p, load) notified on three channels each.
     expect(outbound.filter((o) => o.provider === 'twilio')).toHaveLength(4);
     expect(outbound.filter((o) => o.provider === 'expo')).toHaveLength(4);
     expect(outbound.filter((o) => o.provider === 'postmark')).toHaveLength(4);
-    expect(outbound.filter((o) => o.provider === 'airalo').length).toBeGreaterThan(0);
   });
 
   it('no outbound request carries the member access token, the refresh token, the step-up token or the agent token', () => {
@@ -249,17 +243,6 @@ describe('provider calls never carry a user token (TST-AGT-004)', () => {
         case 'postmark':
           expect(o.headers['x-postmark-server-token']).toBe(CREDENTIALS.postmark.serverToken);
           expect(o.headers['authorization']).toBeUndefined();
-          break;
-        case 'airalo':
-          if (o.url.endsWith('/v2/token')) {
-            // The adapter exchanges its own client credentials for a provider token; no bearer yet.
-            expect(o.body).toContain(`client_id=${CREDENTIALS.airalo.clientId}`);
-            expect(o.body).toContain(`client_secret=${CREDENTIALS.airalo.clientSecret}`);
-            expect(o.headers['authorization']).toBeUndefined();
-          } else {
-            // Every other call bears the provider-issued token the fake handed out, never one of ours.
-            expect(o.headers['authorization']).toMatch(/^Bearer \S+$/);
-          }
           break;
         default:
           throw new Error(`unexpected provider ${o.provider}`);

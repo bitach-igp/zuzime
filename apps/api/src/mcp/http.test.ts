@@ -5,7 +5,7 @@
 // - initialize answers the protocol version, and a notification answers 202;
 // - tools/list with a read-scoped token lists only read tools, and a switched-off tier lists nothing of it;
 // - propose_p2p over HTTP creates a pending intent and no transfer;
-// - the eSIM tool, which has no data source yet, says so as a tool error, never as an empty list;
+// - the eSIM tool answers from the member's fulfilled orders, an empty list for a member with none, and needs esim:read;
 // - a read token calling freeze_card answers 403 insufficient_scope with the challenge;
 // - with mcp.enabled off, /mcp and its metadata answer 404.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -152,12 +152,26 @@ describe('TST-AGT-001/002: /mcp over HTTP (T-1013)', () => {
     expect(phone.result).toMatchObject({ isError: true, content: [{ text: 'toPartyId must be a member id' }] });
   });
 
-  it('a tool with no data source yet answers a tool error, never an empty list; a read token cannot freeze', async () => {
-    const esim = (await call('all', 'tools/call', { name: 'get_esim_usage', arguments: {} })).body as { result: { isError: boolean; content: { text: string }[] } };
-    expect(esim.result).toMatchObject({ isError: true, content: [{ text: 'eSIM usage is not available to assistants' }] });
+  it('a read token cannot freeze', async () => {
     const freeze = await call('read', 'tools/call', { name: 'freeze_card', arguments: {} });
     expect(freeze).toMatchObject({ status: 403, body: { error: 'insufficient_scope', scope: 'card:freeze' } });
     expect(freeze.headers?.['www-authenticate']).toContain('insufficient_scope');
+  });
+
+  it('get_esim_usage answers from the member\'s fulfilled orders, an expired eSIM included; none is an empty list; it needs esim:read (T-1870)', async () => {
+    const usage = async () => ((await call('all', 'tools/call', { name: 'get_esim_usage', arguments: {} })).body as { result: { isError?: boolean; structuredContent: { data: unknown } } }).result;
+    const none = await usage();
+    expect(none.isError).toBeUndefined();
+    expect(none.structuredContent.data).toEqual({ memberPartyId: member, esims: [] });
+
+    await db.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, cost_minor, price_minor, currency, synced_at) values ('esim:simulator:plan', 'esim', 'simulator', 'plan', 'Plan', 950, 1199, 'USD', now())`);
+    const id = uuidv7(NOW);
+    const expired = { iccid: '8997200000000004321', installUrl: 'https://esim.example/install', usedMb: 5000, totalMb: 5120, expiresAt: '2026-11-01T00:00:00.000Z', polledAt: '2026-10-31T23:00:00.000Z' };
+    await db.query(`insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, state, cost_minor, price_minor, list_price_minor, currency, fulfilment, market) values ($1, $2, $3, 'esim:simulator:plan', 'esim', 'simulator', 'fulfilled', 950, 1199, 1199, 'USD', $4, 'IL')`, [id, `k-${id}`, member, JSON.stringify(expired)]);
+    expect((await usage()).structuredContent.data).toEqual({ memberPartyId: member, esims: [{ iccidLast4: '4321', usedMb: 5000, totalMb: 5120, leftMb: 120, expiresAt: '2026-11-01T00:00:00.000Z', asOf: '2026-10-31T23:00:00.000Z' }] });
+
+    const refused = await call('read', 'tools/call', { name: 'get_esim_usage', arguments: {} });
+    expect(refused).toMatchObject({ status: 403, body: { error: 'insufficient_scope', scope: 'esim:read' } });
   });
 
   it('with mcp.enabled off, /mcp and its metadata are 404', async () => {

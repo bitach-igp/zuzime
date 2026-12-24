@@ -87,6 +87,11 @@ export default async function InstitutionPage({ params, searchParams }: { params
           <p>
             <Link href={`${base}/staff`}>Manage staff →</Link>
           </p>
+          {actor.roles.includes('admin') ? (
+            <p>
+              <Link href={`/webhooks?institutionId=${encodeURIComponent(inst.id)}`}>Webhook deliveries →</Link>
+            </p>
+          ) : null}
         </div>
       </div>
 
