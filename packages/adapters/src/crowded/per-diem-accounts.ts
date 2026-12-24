@@ -15,7 +15,8 @@
 //   Crowded list shows them unmasked, and nothing here takes more than a status, a balance and a hold.
 // - A contact create takes no key, so identity at Crowded is the MOBILE: the contact is found by exact mobile before a create (an answer that
 //   was lost is adopted), and our own records say which ENROLMENT a mobile belongs to: a second enrolment asking for it in the same home is
-//   `DUPLICATE_MOBILE` with no request. The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
+//   `DUPLICATE_MOBILE` with no request. The mobile's entry is claimed by insert-if-absent before the first request and then read back
+//   (T-2044), so of two enrolments asking at once one holds it, and it stays with that enrolment whatever the vendor answers. The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
 //   is success. One account per (home, enrolment): a new key for a known enrolment answers its refs and the vendor's CURRENT status.
 // - Keys are bound to a keyed hash. The KeyLedger holds HMAC-SHA256 values under a secret `hmacKey` (32+ characters, per instance, no default)
 //   and vendor ids only: no name, mobile, email, date of birth, memo, amount or ref is stored in clear. Not in an error or a log line either.
@@ -298,12 +299,12 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     if (bound && bound.body !== inputMac) return fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
     let binding = (await this.ledger.get(subjectK))?.result as Binding | undefined;
     if (!binding) {
-      const owner = await this.ledger.get(mobileK);
-      if (owner && owner.result !== subjectMac) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      // The mobile is claimed BEFORE any request, and the entry is read back: the first enrolment to write it keeps it (T-2044).
+      await this.claim(mobileK, { body: '', result: subjectMac });
+      if ((await this.ledger.get(mobileK))?.result !== subjectMac) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       const contactId = await this.call(async () => safe(await findOrCreateContact({ client: this.c, chapterId: v.chapter, errors: ERRORS }, v)), { refusal: true });
       binding = { contactId };
       await this.ledger.put(subjectK, { body: dataMac, result: binding });
-      await this.ledger.put(mobileK, { body: '', result: subjectMac });
     }
     const result = await this.resolve(v.chapter, binding, accountK);
     if (!bound) await this.ledger.put(keyK, { body: inputMac, result: null });
