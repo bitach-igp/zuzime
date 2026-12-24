@@ -1,5 +1,6 @@
 // M11 convert: amount and direction, a quote with rate, markup and total counting down 30 seconds,
-// convert under the passkey step-up; an expired quote is replaced on its own.
+// convert under the passkey step-up; an expired quote is replaced on its own. With the flag off there is
+// a line saying so in place of the form; balances that could not be read can be read again (T-1279).
 import { useEffect, useMemo } from 'react';
 import { Platform, Pressable, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
@@ -20,7 +21,7 @@ export function useFxModel(): FxModel {
   const now = useNow();
   const session = useSession();
   return useMemo(
-    () => createFxModel({ fx: api.fx, accounts: () => api.pay.listAccounts(), newKey: uuidv7, now, locale, member: () => subjectOf(session.accessToken()) ?? '' }),
+    () => createFxModel({ fx: api.fx, accounts: () => api.pay.listAccounts(), capabilities: async () => api.club.getCapabilities(), newKey: uuidv7, now, locale, member: () => subjectOf(session.accessToken()) ?? '' }),
     [api, locale, now, session],
   );
 }
@@ -115,6 +116,7 @@ export function ConvertView({ model }: { model: FxModel }) {
   const unfinished = s.conversions?.filter(stillOpen) ?? [];
   const finished = s.conversions?.filter((c) => !stillOpen(c)) ?? [];
   const late = s.result ? [] : model.lateWords();
+  const closed = model.closed();
   // While it is still being processed, that is the line to show.
   const open = s.busy || s.result || s.notice?.key === 'fx.processing' ? undefined : model.openLine();
   const footer = s.result ? (
@@ -122,13 +124,15 @@ export function ConvertView({ model }: { model: FxModel }) {
       <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
       <Button label={t('fx.again', locale)} variant="secondary" onPress={model.reset} testID="fx-again" />
     </>
-  ) : s.quote ? (
+  ) : closed ? undefined : s.quote ? (
     <Button label={t('fx.confirm', locale)} onPress={() => void model.confirm()} loading={s.busy} testID="fx-confirm" />
   ) : (
     <Button label={t('fx.getQuote', locale)} onPress={() => void model.getQuote()} loading={s.busy} disabled={!s.amountText.trim()} testID="fx-quote" />
   );
   return (
-    <Screen title={t('fx.title', locale)} subtitle={t('fx.subtitle', locale)} testID="screen-convert" footer={footer}>
+    <Screen title={t('fx.title', locale)} {...(s.off ? {} : { subtitle: t('fx.subtitle', locale) })} testID="screen-convert" {...(footer ? { footer } : {})}>
+      {s.off ? <Banner tone="info" body={t('fx.off', locale)} testID="fx-off" /> : null}
+      {s.mode === 'error' && !s.result && !closed ? <Banner tone="danger" body={t('fx.balance.failed', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="fx-balance-failed" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('fx.stepUp', locale)} testID="fx-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fx-error" /> : null}
       {s.notice ? <Banner tone={s.result ? 'success' : 'warning'} body={t(s.notice.key, locale, s.notice.vars)} wholeNumbers testID="fx-notice" /> : null}
@@ -139,10 +143,11 @@ export function ConvertView({ model }: { model: FxModel }) {
       {s.listFailed ? <Banner tone="warning" body={t('fx.list.failed', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.loadConversions() }} testID="fx-list-failed" /> : null}
       {s.conversions === undefined && !s.listFailed ? <Skeleton testID="fx-list-loading" lines={2} /> : null}
       <ConversionList items={unfinished} title="fx.list.title" locale={locale} testID="fx-list" />
-      {s.result ? null : (
+      {s.result || closed ? null : (
         <Card>
           <Txt variant="caption" tone="secondary">
-            {t('fx.from', locale)}: {s.from} · {t('pay.home.balance', locale)} {fmt(available(s.accounts, s.from), locale)}
+            {t('fx.from', locale)}: {s.from}
+            {s.mode === 'ready' ? ` · ${t('pay.home.balance', locale)} ${fmt(available(s.accounts, s.from), locale)}` : ''}
           </Txt>
           <SwapButton to={other(s.from)} onPress={model.swap} locale={locale} />
           <TextField label={t('fx.amount.label', locale)} value={s.amountText} onChangeText={model.setAmount} keyboardType="decimal-pad" testID="fx-amount" />
