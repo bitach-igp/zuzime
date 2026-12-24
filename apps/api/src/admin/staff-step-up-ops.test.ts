@@ -95,6 +95,11 @@ describe('(a) the list covers every admin approve and reject and every team writ
     expect(STAFF_STEP_UP_OPS).not.toContain('listAdminAssistantClients');
   });
 
+  it('ending one member\'s assistant grant is on the list (T-1874)', () => {
+    expect(route('revokeAdminAgentGrant')).toEqual({ method: 'POST', path: '/admin/customers/{id}/agent-grants/{grantId}/revoke', operationId: 'revokeAdminAgentGrant' });
+    expect(STAFF_STEP_UP_OPS).toContain('revokeAdminAgentGrant');
+  });
+
   it('member and institution approve routes are not on the list: it is staff-only', () => {
     const memberApproves = ROUTES.filter((r) => !r.path.startsWith('/admin/') && /\/(approve|reject)$/.test(r.path));
     expect(memberApproves.map((r) => r.path)).toEqual(expect.arrayContaining(['/payouts/{id}/approve', '/institutions/{id}/staff-grants/{grantId}/approve', '/intents/{id}/approve']));
@@ -195,6 +200,21 @@ describe('(c) the guard, on every listed operation, with a real staff session an
     expect(blocked.client).toEqual({ status: 'blocked', blocked_reason: 'x' });
     expect(refused(await post('unblock'))).toEqual({ status: 401, code: 'STEP_UP_REQUIRED' });
     expect(await state()).toEqual(blocked);
+  });
+
+  it('a revoke of one grant without a fresh step-up changes nothing (T-1874)', async () => {
+    const clientId = 'https://grants.example/client.json';
+    const [partyId, grantId] = [uuidv7(START), uuidv7(START)];
+    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', $2)`, [clientId, START]);
+    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', $5)`, [grantId, clientId, partyId, ['balances:read'], START]);
+    const token = await admin.token(clock.now());
+    const state = async () => ({ grant: (await db.query('select status from agent.grant where id = $1', [grantId])).rows[0], audit: (await db.query(`select count(*)::int as n from audit.entry where subject = $1`, [partyId])).rows[0] });
+    const post = (headers: Record<string, string> = {}) => dispatch(app, { method: 'POST', url: `/v1/admin/customers/${partyId}/agent-grants/${grantId}/revoke`, headers: { authorization: `Bearer ${token}`, 'idempotency-key': `grant-${++seq}-key`, ...headers }, rawBody: JSON.stringify({ reason: 'x' }), now: clock.now() });
+    const before = await state();
+    expect(refused(await post())).toEqual({ status: 401, code: 'STEP_UP_REQUIRED' });
+    expect(await state()).toEqual(before);
+    expect((await post({ 'x-step-up': await admin.stepUp(app.services.identity, clock.now()) })).status).toBe(200);
+    expect(await state()).toEqual({ grant: { status: 'revoked' }, audit: { n: 1 } });
   });
 
   it('idempotent replays: the same Idempotency-Key without a step-up is still refused, and with one it is served', async () => {
