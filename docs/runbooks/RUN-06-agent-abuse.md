@@ -11,7 +11,7 @@ Related: REQ-AGT-003, REQ-AGT-006, REQ-AGT-008, REQ-AGT-009; flags `mcp.enabled`
 
 ## Resolution path
 - Keep the client Blocked on Assistant clients (block it there if only single grants were revoked); a blocked client is refused (REQ-AGT-003). An unblock (`unblockAdminAssistantClient`) gives no grant back: each member connects again.
-- Review the calls with the security lead. A client's calls are read per grant: Customer 360, Assistants, Activity. Each row holds the tool, the outcome and the time (UTC), 90 days back.
+- Review the calls with the security lead, one customer at a time. Start with the members who reported it: find each on Customers (`/customers`) by exact phone, id, invite email or roster name. On Customer 360, Assistants names each grant's client (`getAdminCustomer` also gives its `clientId`), and Activity shows that grant's calls: tool, outcome and time (UTC), 90 days back.
 - A money intent that was approved under pressure is a transfer like any other: it reverses through the normal reversing journal with two-person approval. Agents never move money on their own (REQ-AGT-006), so the approval is the member's; treat it as a social-engineering report.
 - Re-enable `mcp.write.enabled` after 24 hours clean, two admins.
 

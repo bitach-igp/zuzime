@@ -604,7 +604,13 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async getCustomer(partyId) {
       try {
-        return customerRecord(await run(() => client.get('/admin/customers/{id}', { path: { id: partyId } })));
+        const read = () =>
+          client.get('/admin/customers/{id}', { path: { id: partyId } }).catch((e: unknown) => {
+            // An ended session is told apart from a role that may not read (T-1879).
+            if (e instanceof ApiError && e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+            throw e;
+          });
+        return customerRecord(await run(read));
       } catch (e) {
         if (e instanceof AdminDataError && e.code === 'NOT_FOUND') return undefined;
         throw e;

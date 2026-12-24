@@ -1886,13 +1886,15 @@ describe('the grant activity read (T-1879, TST-AGT-009)', () => {
   const call = { tool: 'get_balances', outcome: 'done', at: '2026-12-24T09:00:00.000Z' };
   let answer: () => Promise<Response>;
   let calls: { method: string; url: string }[] = [];
+  let customer: (() => Response) | undefined;
   const make = async () => {
     calls = [];
+    customer = undefined;
     const { privateKey } = await generateKeyPair('ES256', { extractable: true });
     const fetchImpl: typeof globalThis.fetch = async (input, init) => {
       const url = new URL(String(input));
       const at = url.pathname.replace(/^\/v1/, '');
-      if (at === `/admin/customers/${NOA}`) return Response.json({ ...noa360, grants: [{ id: GRANT, clientName: 'Trip Planner', scopes: ['balances:read'], createdAt: '2026-12-01T09:00:00Z' }] });
+      if (at === `/admin/customers/${NOA}`) return customer ? customer() : Response.json({ ...noa360, grants: [{ id: GRANT, clientName: 'Trip Planner', scopes: ['balances:read'], createdAt: '2026-12-01T09:00:00Z' }] });
       calls.push({ method: init?.method ?? 'GET', url: at + url.search });
       return answer();
     };
@@ -1919,6 +1921,17 @@ describe('the grant activity read (T-1879, TST-AGT-009)', () => {
     expect(await loadGrantActivity(data, NOA, GRANT)).toMatchObject({ kind: 'refused', copy: 'Your role cannot see what an assistant did.' });
     answer = async () => problemOf(401, 'UNAUTHENTICATED', 'x');
     expect(await loadGrantActivity(data, NOA, GRANT)).toMatchObject({ kind: 'refused', copy: 'Your session has ended. Sign in again.' });
+  });
+
+  it('an ended session at the customer read asks to sign in again, and asks for no calls', async () => {
+    const data = await make();
+    for (const reply of [() => problemOf(401, 'UNAUTHENTICATED', 'x'), () => new Response('<html></html>', { status: 401 })]) {
+      customer = reply;
+      expect(await loadGrantActivity(data, NOA, GRANT)).toEqual({ kind: 'refused', copy: 'Your session has ended. Sign in again.' });
+    }
+    customer = () => problemOf(403, 'FORBIDDEN', 'x');
+    expect(await loadGrantActivity(data, NOA, GRANT)).toEqual({ kind: 'refused', copy: 'Your role cannot see what an assistant did.' });
+    expect(calls).toEqual([]);
   });
 
   it('anything else that is not a page of calls is unavailable, never an empty list', async () => {
