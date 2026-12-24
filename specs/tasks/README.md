@@ -1389,4 +1389,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2050](T-2050.md) | WAL | The member-account adapter claims a mobile before the first request, and a bound party or enrolment holds its mobile's claim (after T-2044; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · CODED 2026-12-24 (#1499); the review is owed. |
 | [T-2051](T-2051.md) | WAL | The Crowded account adapters release a mobile that a refused open left claimed (after T-2050; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · CODED 2026-12-24 (#1505); the review is owed. |
 | [T-2052](T-2052.md) | WAL | Staff release a claimed mobile from the console API (after T-2051; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · SLICED 2026-12-24. |
-| [T-2101](T-2101.md) | PAY | A money request reads paid only when its money has reached the payee (after T-1281; reviewer-money) | REQ-PAY-003 | phase 1 · READY 2026-12-24 (build-ready). |
+| [T-2101](T-2101.md) | PAY | A money request reads paid only when its money has reached the payee (after T-1281; reviewer-money) | REQ-PAY-003 | phase 1 · BUILT 2026-12-24 (#1516). |
