@@ -393,6 +393,9 @@ export interface InboxView {
   history: PaymentRequest[];
 }
 
+/** T-2101: an open request with a transfer is being paid: nothing on it is to be paid, declined or cancelled. */
+export const onItsWay = (r: Pick<PaymentRequest, 'status' | 'transferId'>): boolean => r.status === 'open' && r.transferId !== undefined;
+
 /** Open requests I owe, open requests I asked for, and everything settled, newest first. */
 export function inboxView(items: readonly PaymentRequest[], me: string): InboxView {
   const byNewest = (a: PaymentRequest, b: PaymentRequest) => (a.createdAt < b.createdAt ? 1 : -1);
@@ -973,8 +976,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       () => false,
     );
     const open = read ? store.get().requests.some((r) => r.id === id && r.status === 'open') : problemOf(e)?.['requestStatus'] === undefined;
-    store.patch({ busy: false, error: open ? stillOpen : { key: 'pay.inbox.gone' } });
+    // Its card says the payment is on its way.
+    store.patch({ busy: false, error: beingPaid(id) ? undefined : open ? stillOpen : { key: 'pay.inbox.gone' } });
   };
+  const beingPaid = (id: string) => store.get().requests.some((r) => r.id === id && onItsWay(r));
 
   /** An open request the member asked for: the only kind they can cancel. */
   const cancellable = (id: string) => store.get().requests.some((r) => r.id === id && r.requesterPartyId === deps.me && r.status === 'open');
@@ -1898,7 +1903,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         // Paid, declined or expired meanwhile: the server's list says which.
         // If that load fails too, the row stays as it was and the load's own problem is shown.
         const error = await refreshRequests().then(
-          (): Problem => ({ key: 'pay.inbox.gone' }),
+          (): Problem | undefined => (beingPaid(id) ? undefined : { key: 'pay.inbox.gone' }),
           (x: unknown): Problem => {
             const p = problemFor(x, locale);
             return p === 'stepUp' ? { key: 'common.error.generic' } : p;

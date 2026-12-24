@@ -427,7 +427,7 @@ run('one outcome per payment request on real Postgres', { timeout: 40_000 }, () 
     const texts = port();
     const results = await behind((tx) => tx.query('select 1 from ops.transfer where id = $1 for update', [begun.id]), pay(b, id), pay(b, id));
     const end = minor === '5000' ? 'settled' : 'pending_hold';
-    for (const r of results) expect(r).toMatchObject({ status: 'fulfilled', value: { status: 'paid', transferId: begun.id, transfer: { id: begun.id, state: end } } });
+    for (const r of results) expect(r).toMatchObject({ status: 'fulfilled', value: { status: end === 'settled' ? 'paid' : 'open', transferId: begun.id, transfer: { id: begun.id, state: end } } });
     expect((results[0] as PromiseFulfilledResult<unknown>).value).toEqual((results[1] as PromiseFulfilledResult<unknown>).value);
     expect(await journals(id)).toBe(1);
     expect(await unbalanced(id)).toBe(0);
