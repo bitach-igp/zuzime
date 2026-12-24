@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { APP_LINK_PATHS, LINK_HOST, systemPathFor } from './deep-links.ts';
 import { activeTab, backParent, isTabRoot, memoryRouter, TABS, visibleTabs } from './navigation.ts';
+import { NOTICE_ROUTES } from './notice-routes.ts';
 import { ICONS } from './components/icons.generated.ts';
 import type { CapabilityState, ServiceStatus } from './api.ts';
 
@@ -512,6 +513,11 @@ describe('route targets (T-1713): every navigation literal in apps/mobile resolv
     expect(read.get('app/+native-intent.tsx')).toContain('systemPathFor');
     expect(read.get('app/+native-intent.tsx')).toMatch(/^export function redirectSystemPath\(/m);
     expect(resolves(routes, { path: '/+native-intent', dynamic: false })).toBe(false);
+  });
+
+  it('the screens a tapped notice opens are read as targets too (T-1855)', () => {
+    const scanned = new Set(scanNavLiterals(read.get('src/notice-routes.ts') ?? '').literals.map((l) => l.path));
+    expect(Object.values(NOTICE_ROUTES).filter((r) => !scanned.has(r))).toEqual([]);
   });
 
   it('the masker stayed in step with every source file (no string was cut at a line end)', () => {

@@ -17,7 +17,7 @@ import { usePerDiemSends } from '../../src/per-diem-send.ts';
 import { useSession } from '../../src/session.ts';
 import { spentFlows } from '../../src/spent-flows.ts';
 import { hasInvites } from './invites.model.ts';
-import { amountOf, available, createPayModel, diemLines, formatMoney, fromPerDiem, inboxView, oneStop, partyIdOf, seedFromAddress, type PayModel, type Problem } from './pay.model.ts';
+import { amountOf, available, createPayModel, diemLines, formatMoney, fromPerDiem, inboxView, onItsWay, oneStop, partyIdOf, seedFromAddress, type PayModel, type Problem } from './pay.model.ts';
 
 /** How long a passkey sheet may be out before the screen says what else can be done. */
 export const PASSKEY_WAIT_MS = 8000;
@@ -174,7 +174,7 @@ export function PayHomeView({ model, me, invited }: { model: PayModel; me: strin
     });
     return () => void (left = true);
   }, [invited]);
-  const owed = inboxView(s.requests, me).owed.length;
+  const owed = inboxView(s.requests, me).owed.filter((r) => !onItsWay(r)).length;
   if (s.mode === 'loading') {
     return (
       <Screen title={t('pay.title', locale)} testID="screen-pay">

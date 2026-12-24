@@ -40,7 +40,7 @@ afterAll(async () => db.close());
 
 describe("the funder's memberships (TST-BIL-004, T-0310)", () => {
   it("Ben's list names Dana; Dana's shows hers as the member", async () => {
-    expect(((await call('ben', 'GET', '/memberships')).body as { items: Listed[] }).items).toEqual([expect.objectContaining({ id: membershipId, role: 'funder', memberName: 'Dana E.', status: 'active', price: { minor: '4900', currency: 'USD' } })]);
+    expect(((await call('ben', 'GET', '/memberships')).body as { items: Listed[] }).items).toEqual([expect.objectContaining({ id: membershipId, role: 'funder', memberName: 'Dana E.', planCode: 'demo-club-us', planName: 'Demo Club US', status: 'active', price: { minor: '4900', currency: 'USD' } })]);
     const dana = ((await call('dana', 'GET', '/memberships')).body as { items: Listed[] }).items;
     expect(dana).toEqual([expect.objectContaining({ id: membershipId, role: 'member' })]);
     expect(dana[0]).not.toHaveProperty('memberName');

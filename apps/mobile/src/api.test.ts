@@ -361,6 +361,18 @@ describe('per-diem binding (T-1355)', () => {
     expect(stepUps()).toBe(0);
   });
 
+  it('a grant\'s activity is GET /agent-grants/{id}/activity, the cursor in the query, with no key and no step-up (T-1878)', async () => {
+    const { api, seen, stepUps } = wire({ status: 200, body: { items: [] } });
+    await api.grants.activity('g1');
+    await api.grants.activity('g1', 'c+1');
+    expect(seen.map((s) => [s.method, s.url, s.search, s.body])).toEqual([
+      ['GET', '/v1/agent-grants/g1/activity', '', undefined],
+      ['GET', '/v1/agent-grants/g1/activity', '?cursor=c%2B1', undefined],
+    ]);
+    for (const s of seen) expect(noHeaders(s)).toEqual([]);
+    expect(stepUps()).toBe(0);
+  });
+
   it('funded() and funded(cursor) call GET /funded-per-diems with no key and no step-up (T-1360)', async () => {
     const { api, seen, stepUps } = wire();
     await api.perDiem.funded();
@@ -737,7 +749,7 @@ describe('the conversion close binding (T-1962)', () => {
     const make = (getAccessToken: () => string) => createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken, newIdempotencyKey: () => 'minted-key-1' });
     const session = memorySession('device-7');
     if (signedIn !== null) session.signIn(pair(token(signedIn)));
-    const api = sdkApi(make(() => session.accessToken() ?? ''), session, { esim: { getUsage: unused }, clientFor: (t) => make(() => t) });
+    const api = sdkApi(make(() => session.accessToken() ?? ''), session, { clientFor: (t) => make(() => t) });
     return { api, calls, session };
   }
 
@@ -865,7 +877,7 @@ describe('closeSendKey binding (T-1900)', () => {
     const session = memorySession('device-7');
     if (options.signedIn !== null) session.signIn(pair(token(options.signedIn ?? ME)));
     // The shared client reads whoever is signed in; `clientFor` sends the token it is given and no other.
-    const api = sdkApi(make(() => session.accessToken() ?? ''), session, { esim: { getUsage: unused }, clientFor: (t) => make(() => t), ...(options.renew ? { renew: options.renew } : {}) });
+    const api = sdkApi(make(() => session.accessToken() ?? ''), session, { clientFor: (t) => make(() => t), ...(options.renew ? { renew: options.renew } : {}) });
     return { api, calls, session, counts: () => [minted, stepUps] };
   }
   const json = (status: number, body: unknown) => () => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -1047,7 +1059,6 @@ describe('per-diem send calls (T-1738, TST-PAY-005)', () => {
       return options.stepUp ? options.stepUp(session) : 'su-1';
     });
     const api = sdkApi(make(() => session.accessToken() ?? ''), session, {
-      esim: { getUsage: unused },
       clientFor: (t, su) => make(() => t, su),
       ...(options.stepUp === null ? {} : { stepUp }),
       renew: async () => {
@@ -1313,5 +1324,53 @@ describe('sign-out binding (T-1743, REQ-AUTH-007)', () => {
     expect(renew).not.toHaveBeenCalled();
     abort.abort();
     expect(seen[0]!.signal?.aborted).toBe(true);
+  });
+});
+
+describe('add-on order reads (T-1836, REQ-ESIM-001)', () => {
+  const order = (id: string, state: string, over: object = {}) => ({ id, sku: 's', kind: 'esim', title: 'p', state, price: { minor: '2500', currency: 'USD' }, creditApplied: { minor: '0', currency: 'USD' }, createdAt: '2026-11-01T09:00:00Z', updatedAt: '2026-11-01T09:00:00Z', ...over });
+  const usage = { usedMb: 100, totalMb: 1024, leftPct: 90, expiresAt: '2026-11-20T00:00:00Z', polledAt: '2026-11-10T08:00:00Z' };
+
+  /** The API over pages of orders, in the order given, and the one-order read of each. */
+  function orders(pages: ReturnType<typeof order>[][], details: Record<string, object> = {}) {
+    const seen: string[] = [];
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const u = new URL(url);
+      seen.push(`${init?.method ?? 'GET'} ${u.pathname}${u.search}`);
+      signals.push(init?.signal);
+      const id = u.pathname.split('/')[3];
+      const n = Number(u.searchParams.get('cursor') ?? 0);
+      const body = id ? { ...pages.flat().find((o) => o.id === id), ...details[id] } : { items: pages[n] ?? [], ...(n + 1 < pages.length ? { nextCursor: String(n + 1) } : {}) };
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), {} as unknown as Parameters<typeof sdkApi>[2]);
+    return { api, seen, signals };
+  }
+
+  it('the two reads call the contract paths', async () => {
+    const o = orders([[order('o1', 'fulfilling')]]);
+    const signal = new AbortController().signal;
+    await o.api.club.listAddonOrders();
+    await o.api.club.listAddonOrders({ kind: 'esim', cursor: '1' }, signal);
+    await o.api.club.getAddonOrder('o1');
+    await o.api.club.getAddonOrder('a/b?c', signal);
+    expect(o.seen).toEqual(['GET /v1/addon-orders', 'GET /v1/addon-orders?kind=esim&cursor=1', 'GET /v1/addon-orders/o1', 'GET /v1/addon-orders/a%2Fb%3Fc']);
+    expect([o.signals[1], o.signals[3]]).toEqual([signal, signal]);
+  });
+
+  it('the usage of a number is read from the eSIM order that holds it, across pages', async () => {
+    const o = orders([[order('o1', 'fulfilling'), order('o2', 'fulfilled')], [order('o3', 'fulfilled')]], {
+      o2: { fulfilment: { iccid: '111' }, usage: { ...usage, usedMb: 1 } },
+      o3: { fulfilment: { iccid: '899' }, usage },
+    });
+    await expect(o.api.esim.getUsage('899')).resolves.toEqual({ iccid: '899', usedMb: 100, totalMb: 1024, expiresAt: '2026-11-20T00:00:00Z' });
+    expect(o.seen).toEqual(['GET /v1/addon-orders?kind=esim', 'GET /v1/addon-orders/o2', 'GET /v1/addon-orders?kind=esim&cursor=1', 'GET /v1/addon-orders/o3']);
+  });
+
+  it('a number with no usage read yet answers as unavailable, and one no order holds as not found', async () => {
+    const o = orders([[order('o1', 'fulfilled')]], { o1: { fulfilment: { iccid: '899' } } });
+    await expect(o.api.esim.getUsage('899')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', status: 503 });
+    await expect(o.api.esim.getUsage('900')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
   });
 });

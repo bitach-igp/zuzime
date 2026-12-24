@@ -21,7 +21,7 @@ import { ApprovalService } from '../approvals/service.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
-import { decideKyb } from '../test-institution.ts';
+import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { TransferService } from '../transfers/service.ts';
 import { NoticeGate } from '../notify/gate.ts';
 import { COOL_OFF_MS, PayoutService, runPayout, type PayoutInput } from './service.ts';
@@ -97,6 +97,7 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
     if (who === 'institution') {
       await owner.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
       await decideKyb(owner, party);
+      await verifiedPayoutAccount(owner, party, IBAN, 'Yeshivat Example');
       await owner.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [uuidv7(), party]);
     }
     else await new PostgresIdentityRepository(owner, pii).createUser({ partyId: party, phone: `+9725${String(Math.floor(Math.random() * 1e8)).padStart(8, '0')}`, status: 'active', roles: [], createdAt: T0.toISOString() });

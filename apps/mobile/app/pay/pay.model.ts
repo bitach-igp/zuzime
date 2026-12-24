@@ -204,6 +204,10 @@ export interface PayState {
   /** Fixed for the life of one confirm sheet; cleared when the sheet closes or the send completes. */
   confirmKey?: string | undefined;
   result?: Transfer | undefined;
+  /** T-1281: the held transfer whose cancel was refused: it is no longer held, so nothing offers to cancel it. */
+  holdOver?: string | undefined;
+  /** T-1281 (M19): whether `p2p.scanCode` lets a code be scanned. A code is drawn only at `on`. */
+  codeUse: 'asking' | 'on' | 'off' | 'failed';
   /** M15: the server's preview of what the recipient receives; refreshed each time the sheet opens. */
   preview?: TransferPreview | undefined;
   previewing: boolean;
@@ -287,6 +291,18 @@ export const amountOf = (outcome: FinalOutcome): MoneyWire | undefined => amount
 /** A name that ends in a full stop ("Avi E."), with or without its isolate, gets no second one from the sentence around it. */
 export const oneStop = (words: string): string => words.replace(/\.(\u2069?)\./g, '.$1');
 
+/**
+ * T-1281: what an answered transfer may be said to be. A repeat answers the transfer as it now stands, which may be held, or
+ * taken back since; `sent` is said of none of those.
+ */
+function answeredAs(state: Transfer['state'], sent: Problem): { notice: Problem | undefined; error?: Problem } {
+  if (state === 'pending_hold') return { notice: undefined };
+  if (state === 'cancelled') return { notice: { key: 'pay.hold.cancelled' } };
+  if (state === 'reversed') return { notice: undefined, error: { key: 'pay.send.returned' } };
+  if (state === 'failed') return { notice: undefined, error: { key: 'pay.send.failed' } };
+  return { notice: sent };
+}
+
 /** The server did nothing: api.ts's definite refusal, where of the conflicts only `start_new_send` counts (any other may still be running). */
 function refused(e: unknown): boolean {
   const p = definiteRefusal(e);
@@ -294,6 +310,19 @@ function refused(e: unknown): boolean {
 }
 /** The step-up is taken before the request is sent, so with no passkey answer nothing left the phone. */
 const noStepUp = (e: unknown): boolean => e instanceof PasskeyCancelled || e instanceof NoPasskey;
+
+/**
+ * T-2101: the server keeps answering a key with the transfer it made, so each attempt at paying a request has its own key. A press with
+ * no answer keeps it for the retry; an answer or a refusal ends it. Held in memory with the app's one API client, so another screen's
+ * model retries under the same key.
+ */
+type PayAttempt = { key: string; unanswered: boolean };
+const payAttempts = new WeakMap<PayApi, Map<string, PayAttempt>>();
+function attemptsOf(api: PayApi): Map<string, PayAttempt> {
+  const found = payAttempts.get(api) ?? new Map<string, PayAttempt>();
+  payAttempts.set(api, found);
+  return found;
+}
 
 export const QR_SCHEME = 'zuz://pay';
 export const NOTE_MAX = 140;
@@ -376,6 +405,9 @@ export interface InboxView {
   asked: PaymentRequest[];
   history: PaymentRequest[];
 }
+
+/** T-2101: an open request with a transfer is being paid: nothing on it is to be paid, declined or cancelled. */
+export const onItsWay = (r: Pick<PaymentRequest, 'status' | 'transferId'>): boolean => r.status === 'open' && r.transferId !== undefined;
 
 /** Open requests I owe, open requests I asked for, and everything settled, newest first. */
 export function inboxView(items: readonly PaymentRequest[], me: string): InboxView {
@@ -638,9 +670,13 @@ export interface PayModel {
   askCancelRequest(id: string): void;
   keepRequest(): void;
   cancelRequest(id: string): Promise<void>;
+  /** M18 (T-1281): an expired request the member asked for, on the request screen again; nothing is sent from here. */
+  askAgain(id: string): void;
   /** M19 (my code). */
   setQrAmount(v: string): void;
   qrPayload(): string;
+  /** M19 (T-1281): reads whether a code can be scanned at all; also the retry of a read that failed. */
+  loadCodeUse(): Promise<void>;
   stepUpDone(): void;
   /** T-1933: follows the per-diem service while a screen is open; call the answer when it is left. */
   diemOpen(): () => void;
@@ -700,6 +736,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     heldBack: false,
     busy: false,
     canScan: false,
+    codeUse: deps.capabilities ? 'asking' : 'on',
     canPickContact: false,
     needsStepUp: false,
     previewing: false,
@@ -945,6 +982,18 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     if (mine === requestsRead && stillMe()) store.patch({ requests: [...items] });
   };
 
+  /** T-1281: a 409 about a request. The list says whether it is still open; unread, only a refusal that names its state does. */
+  const afterConflict = async (id: string, e: unknown, stillOpen: Problem): Promise<void> => {
+    const read = await refreshRequests().then(
+      () => true,
+      () => false,
+    );
+    const open = read ? store.get().requests.some((r) => r.id === id && r.status === 'open') : problemOf(e)?.['requestStatus'] === undefined;
+    // Its card says the payment is on its way.
+    store.patch({ busy: false, error: beingPaid(id) ? undefined : open ? stillOpen : { key: 'pay.inbox.gone' } });
+  };
+  const beingPaid = (id: string) => store.get().requests.some((r) => r.id === id && onItsWay(r));
+
   /** An open request the member asked for: the only kind they can cancel. */
   const cancellable = (id: string) => store.get().requests.some((r) => r.id === id && r.requesterPartyId === deps.me && r.status === 'open');
 
@@ -1155,7 +1204,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     if (confirmed?.payment !== payment) confirmed = undefined;
     asking = undefined;
     store.patch({ busy: true, repeat: undefined, error: undefined, notice: undefined, diemSaid: undefined, diemOthers: undefined });
-    const found = await readRecentSends(deps.recent, { toPartyId: p.to, amount: p.amount }, deps.now());
+    const found = await readRecentSends(deps.recent, { toPartyId: p.to, amount: p.amount });
     const no = (patch: Partial<PayState> = {}) => (store.patch({ busy: false, ...patch }), false);
     if (p.left() || !stillMe()) return no();
     if (found.unread.length) {
@@ -1657,11 +1706,13 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         }
         answered(flow);
         const received = convertedTo(t);
-        const notice: Problem = received ? { key: 'pay.confirm.sentConverted', vars: { amount: formatMoney(t.amount, locale), received: formatMoney(received, locale) } } : { key: 'pay.confirm.sent' };
+        const said = answeredAs(t.state, received ? { key: 'pay.confirm.sentConverted', vars: { amount: formatMoney(t.amount, locale), received: formatMoney(received, locale) } } : { key: 'pay.confirm.sent' });
         handoff.clear();
-        store.patch({ busy: false, result: t, needsStepUp: false, confirmKey: undefined, ...(t.state === 'pending_hold' ? {} : { notice }) });
+        store.patch({ busy: false, result: t, needsStepUp: false, confirmKey: undefined, notice: said.notice });
         if (t.state === 'pending_hold') askAgain();
         await this.load().catch(() => undefined);
+        // After the read, which clears what stood before it.
+        if (said.error) store.patch({ error: said.error });
       } catch (e) {
         askAgain();
         if (e instanceof SendBlocked) {
@@ -1694,13 +1745,15 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     },
     async cancelHold() {
       const t = store.get().result;
-      if (!t || t.state !== 'pending_hold') return;
+      if (!t || t.state !== 'pending_hold' || store.get().holdOver === t.id) return;
       store.patch({ busy: true, error: undefined });
       try {
         const c = await deps.pay.cancelTransfer(t.id, deps.newKey());
         store.patch({ busy: false, result: c, notice: { key: 'pay.hold.cancelled' } });
         await this.load().catch(() => undefined);
       } catch (e) {
+        // Refused: the transfer is not held any more. This answer does not say how it ended.
+        if (errorIs(e, { status: 409 })) return store.patch({ busy: false, holdOver: t.id, notice: undefined, error: { key: 'pay.hold.over' } });
         fail(e);
       }
     },
@@ -1803,15 +1856,26 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (!(await maySend({ key, to: r.requesterPartyId, amount: r.amount, name: askerOf(r), left: () => here !== visit, press: () => model.payRequest(id) }))) return;
       }
       store.patch({ busy: true, error: undefined, notice: undefined });
+      const attempts = attemptsOf(deps.pay);
+      const slot = `${deps.me} ${id}`;
+      const attempt = attempts.get(slot) ?? { key: deps.newKey(), unanswered: false };
+      attempts.set(slot, attempt);
       try {
         forget();
-        const paid = await guarded(() => deps.pay.payRequest(id, key));
-        store.patch({ busy: false, needsStepUp: false, result: paid.transfer, notice: paid.transfer.state === 'pending_hold' ? undefined : { key: 'pay.confirm.sent' } });
+        const paid = await guarded(() => deps.pay.payRequest(id, attempt.key));
+        attempts.delete(slot);
+        const said = answeredAs(paid.transfer.state, { key: 'pay.confirm.sent' });
+        store.patch({ busy: false, needsStepUp: false, result: paid.transfer, notice: said.notice });
         await this.load().catch(() => undefined);
+        if (said.error) store.patch({ error: said.error });
       } catch (e) {
         if (e instanceof SendBlocked) return store.patch({ busy: false, error: blockedBy(e) });
-        if (!noStepUp(e) && !refused(e)) unansweredSends.add(key);
+        if (!noStepUp(e) && !refused(e)) {
+          unansweredSends.add(key);
+          attempt.unanswered = true;
+        } else if (!attempt.unanswered) attempts.delete(slot);
         if (gated(e, () => '/pay/inbox')) return;
+        if (errorIs(e, { status: 409 })) return afterConflict(id, e, { key: 'pay.send.conflict' });
         fail(e);
       }
     },
@@ -1837,6 +1901,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         store.patch({ busy: false });
         await refreshRequests().catch(() => undefined);
       } catch (e) {
+        if (errorIs(e, { status: 409 })) return afterConflict(id, e, { key: 'common.error.generic' });
         fail(e);
       }
     },
@@ -1859,7 +1924,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         // Paid, declined or expired meanwhile: the server's list says which.
         // If that load fails too, the row stays as it was and the load's own problem is shown.
         const error = await refreshRequests().then(
-          (): Problem => ({ key: 'pay.inbox.gone' }),
+          (): Problem | undefined => (beingPaid(id) ? undefined : { key: 'pay.inbox.gone' }),
           (x: unknown): Problem => {
             const p = problemFor(x, locale);
             return p === 'stepUp' ? { key: 'common.error.generic' } : p;
@@ -1867,6 +1932,21 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         );
         store.patch({ busy: false, confirmingCancel: undefined, error });
       }
+    },
+    askAgain(id) {
+      const r = store.get().requests.find((x) => x.id === id && x.requesterPartyId === deps.me && x.status === 'expired');
+      if (!r) return;
+      // A new pass (T-1957), so the address keeps its amount. The request screen sends on its own button only.
+      deps.router.push(href('/pay/request', { to: r.payerPartyId, amount: toDecimal(BigInt(r.amount.minor)), currency: r.amount.currency, ...(r.note ? { note: r.note } : {}), flow: newFlow() }));
+    },
+    async loadCodeUse() {
+      if (!deps.capabilities) return;
+      store.patch({ codeUse: 'asking' });
+      const codeUse = await deps.capabilities().then(
+        (c) => (c.features[SCAN_FLAG] === true ? ('on' as const) : ('off' as const)),
+        () => 'failed' as const,
+      );
+      store.patch({ codeUse });
     },
     setQrAmount(v) {
       store.patch({ qrAmountText: v, error: undefined });

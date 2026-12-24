@@ -5,6 +5,9 @@
 // expired or decided proposal offers neither. A limit change is approvable only when the server's `change`
 // names it and the funder has not locked it (T-1868); an approval with no answer reads as unknown. What an
 // opened proposal says follows the status the server gave; after no answer or a conflict it is read once.
+// An approved send is said to be sent only when its transfer settled (T-1895); an approval alone says no more.
+// T-1276: Approve is left out while the kind's flag reads off, and after a refusal no retry can change; an
+// approved load says what its load came to.
 import { format, fromWire, type Money } from '@zuz/domain';
 import { errorIs, type ApprovedIntent, type MemberIntent, type PayApi, type ProposalsApi, type TransferPreview } from '../../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../../src/i18n.ts';
@@ -30,6 +33,8 @@ export interface ProposalState {
   busy: boolean;
   needsStepUp: boolean;
   approved?: ApprovedIntent | undefined;
+  /** The opened proposal can only be declined here: its kind's flag is off, or the server refused it for good. */
+  declineOnly?: boolean | undefined;
   error?: Problem | undefined;
   notice?: Problem | undefined;
 }
@@ -41,7 +46,12 @@ export interface ProposalDeps {
   now: () => Date;
   /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
   refusals?: Refusals;
+  /** The flags, so that Approve is not offered for a kind that is off; a failed read changes nothing. The app always gives it. */
+  capabilities?: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
 }
+
+/** The flag an approval of each kind runs under. A card limit or control change has none of its own here. */
+const KIND_FLAG: Partial<Record<MemberIntent['kind'], string>> = { send: 'p2p.enabled', load: 'wallet.enabled', card_purchase: 'card.agentic' };
 
 export const fmt = (m: Money, locale: Locale): string => format(m, intlLocale(locale));
 const amountOf = (p: MemberIntent): Money | undefined => (p.amount ? fromWire(p.amount) : undefined);
@@ -112,9 +122,42 @@ export function timeLeft(p: MemberIntent, now: Date): { h: number; m: number } |
   return { h: Math.floor(minutes / 60), m: minutes % 60 };
 }
 
+/**
+ * Where an approved send's money is, as far as the server said: sent once settled, or held until the time it goes.
+ * Anything else, or nobody or no amount to name, gives no line and the general words stand.
+ */
+export function sendLine(p: MemberIntent, transfer: MemberIntent['transfer'], locale: Locale): { key: CopyKey; vars: Record<string, string> } | undefined {
+  const amount = amountOf(p);
+  const to = recipientText(p);
+  if (p.kind !== 'send' || !amount || !to) return undefined;
+  if (transfer?.state === 'settled') return { key: 'proposal.sent', vars: { amount: fmt(amount, locale), to } };
+  if (transfer?.state === 'pending_hold' && transfer.holdReleasesAt) return { key: 'proposal.sentWaiting', vars: { amount: fmt(amount, locale), to, until: new Date(transfer.holdReleasesAt).toLocaleString(intlLocale(locale)) } };
+  return undefined;
+}
+
+/** What an approved load came to, as far as the answer says; anything not finished or failed is still being added. */
+export function loadLine(amount: string, load: ApprovedIntent['load'], locale: Locale): { key: CopyKey; vars: Record<string, string> } {
+  const vars = { amount };
+  switch (load?.state) {
+    case 'settled':
+      return { key: 'proposal.loadAdded', vars };
+    case 'failed':
+      return { key: 'proposal.loadFailed', vars };
+    case 'requires_action':
+      return { key: 'proposal.loadNeedsStep', vars };
+    case 'on_hold':
+      if (!load.holdUntil) return { key: 'proposal.loadOnHold', vars };
+      return { key: 'proposal.loadOnHoldUntil', vars: { amount, date: new Date(`${load.holdUntil}T00:00:00Z`).toLocaleDateString(intlLocale(locale), { day: 'numeric', month: 'short', timeZone: 'UTC' }) } };
+    default:
+      return { key: 'proposal.approvedLoad', vars };
+  }
+}
+
 /** What became of the opened proposal. Only the server's status says expired or declined; a device deadline does not. */
 export function stateLine(p: MemberIntent, now: Date, locale: Locale): { key: CopyKey; vars: Record<string, string> } | undefined {
   if (p.status === 'approved') {
+    const money = sendLine(p, p.transfer, locale);
+    if (money) return money;
     return p.decidedAt ? { key: 'proposal.wasApprovedAt', vars: { when: new Date(p.decidedAt).toLocaleString(intlLocale(locale)) } } : { key: 'proposal.wasApproved', vars: {} };
   }
   if (p.status === 'rejected') return { key: 'proposal.wasDeclined', vars: {} };
@@ -201,11 +244,17 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
 
     async open(id) {
       const mine = ++turn;
-      store.patch({ current: undefined, preview: undefined, approved: undefined, attemptKey: undefined, error: undefined, notice: undefined, needsStepUp: false });
+      store.patch({ current: undefined, preview: undefined, approved: undefined, attemptKey: undefined, declineOnly: undefined, error: undefined, notice: undefined, needsStepUp: false });
       try {
         const current = await deps.proposals.get(id);
         if (mine !== turn) return;
         store.patch({ current, mode: 'ready' });
+        const flag = KIND_FLAG[current.kind];
+        if (flag && deps.capabilities && actionable(current, deps.now())) {
+          const features = await deps.capabilities().then((c) => c.features, () => undefined);
+          if (!opened(id)) return;
+          if (features && features[flag] !== true) return store.patch({ declineOnly: true });
+        }
         if (current.kind === 'send' && current.recipient && current.amount && deps.pay && actionable(current, deps.now())) {
           const preview = await deps.pay.preview({ toPartyId: current.recipient.partyId, amount: current.amount }).catch(() => undefined);
           if (store.get().current?.id === id) store.patch({ preview });
@@ -213,13 +262,14 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
       } catch (e) {
         if (mine !== turn) return;
         const p = problemFor(e);
-        store.patch({ error: p === 'gone' ? { key: 'proposal.gone' } : typeof p === 'string' ? { key: 'common.error.generic' } : p });
+        // With nothing listed, a failed read is not an empty queue.
+        store.patch({ error: p === 'gone' ? { key: 'proposal.gone' } : typeof p === 'string' ? { key: 'common.error.generic' } : p, ...(p !== 'gone' && !store.get().items.length ? { mode: 'error' as const } : {}) });
       }
     },
 
     async approve() {
       const s = store.get();
-      if (s.busy || s.approved || !s.current || !canApprove(s.current, deps.now())) return;
+      if (s.busy || s.approved || s.declineOnly || !s.current || !canApprove(s.current, deps.now())) return;
       const asked = s.current;
       const { id, kind } = asked;
       const key = s.attemptKey ?? deps.newKey();
@@ -246,6 +296,13 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
         if (next !== undefined) return store.patch({ needsStepUp: false, error: next === 'routed' ? undefined : next });
         const p = problemFor(e) as Exclude<ReturnType<typeof problemFor>, 'stepUp'>;
         if (p === 'gone') return store.patch({ error: { key: 'proposal.gone' } });
+        if (errorIs(e, { code: 'FEATURE_OFF' })) {
+          store.patch({ needsStepUp: false, declineOnly: true, error: undefined });
+          // An earlier attempt with no answer may have approved it.
+          if (unanswered === key) await reread();
+          return;
+        }
+        if (errorIs(e, { code: 'AGENT_NOT_ALLOWED' })) return store.patch({ needsStepUp: false, declineOnly: true, error: p });
         if (errorIs(e, { code: 'FORBIDDEN' }) && current.change?.action === 'set_daily_limit') return store.patch({ needsStepUp: false, current: { ...current, change: { ...current.change, lockedByFunder: true } } });
         const unknown = outcomeUnknown(e);
         if (unknown) unanswered = key;

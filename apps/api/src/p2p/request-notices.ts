@@ -47,12 +47,12 @@ export class PaymentRequestNotices {
     this.d = d;
   }
 
-  /** Tells each payer of these requests of one requester, new or replayed: the open ones that have no marker yet. Never throws. */
+  /** Tells each payer of these requests of one requester, new or replayed: the open ones, not being paid, that have no marker yet. Never throws. */
   async received(requests: readonly PaymentRequest[], now: Date): Promise<void> {
     const event = 'payment_request.received_text_failed';
     const due: { payer: UserAccount; request: PaymentRequest }[] = [];
     // One at a time: they all wait for the same lock.
-    for (const request of requests.filter((r) => r.status === 'open' && Date.parse(r.expiresAt) > now.getTime())) {
+    for (const request of requests.filter((r) => r.status === 'open' && !r.transferId && Date.parse(r.expiresAt) > now.getTime())) {
       await this.quietly(event, request, async () => {
         if (!(await this.claim(request, now))) return;
         const payer = await this.open(request.payerPartyId);
