@@ -60,4 +60,39 @@ describe('M25 hub (T-0713, T-1268)', () => {
       expect(COPY.he[e.copyKey]).toBeTruthy();
     }
   });
+
+  it('the history link shows only when there is an order', async () => {
+    const router = memoryRouter('/club');
+    let items: unknown[] = [];
+    let down = false;
+    const club = {
+      ...clubWith({ features: {}, entitlements: {} }),
+      listAddonOrders: async () => {
+        if (down) throw new Error('down');
+        return { items };
+      },
+    } as ClubApi;
+    const m = createHubModel({ club, router });
+    await m.load();
+    expect(m.store.get().hasOrders).toBe(false);
+    m.openOrders();
+    expect(router.current()).toBe('/club');
+    items = [{ id: 'o1' }];
+    await m.load();
+    expect(m.store.get().hasOrders).toBe(true);
+    // A read that fails says nothing about the orders: what was known stays, and the hub loads.
+    down = true;
+    await m.load();
+    expect(m.store.get()).toMatchObject({ status: 'ready', hasOrders: true });
+    m.openOrders();
+    expect(router.current()).toBe('/club/orders');
+  });
+
+  it('the hub shows without waiting for the orders', async () => {
+    const club = { ...clubWith(caps), listAddonOrders: () => new Promise<never>(() => undefined) } as ClubApi;
+    const m = createHubModel({ club, router: memoryRouter('/club') });
+    void m.load();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(m.store.get()).toMatchObject({ status: 'ready', hasOrders: false });
+  });
 });

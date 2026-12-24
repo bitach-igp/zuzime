@@ -1,6 +1,6 @@
 // M25 club hub (T-0713): entitlements left this period and the add-ons grid. Feature-off add-ons are
 // not listed at all (T-1268): no badge, no tile, and `open` of one does nothing.
-import { errorIs, type Capabilities, type ClubApi } from '../../src/api.ts';
+import { errorIs, within, type Capabilities, type ClubApi } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import type { Router } from '../../src/navigation.ts';
@@ -25,6 +25,8 @@ export interface HubState {
   status: 'idle' | 'loading' | 'ready' | 'error';
   entitlements: EntitlementRow[];
   addons: AddonTile[];
+  /** The member has an add-on order: the hub links to the history, whatever is on sale. */
+  hasOrders: boolean;
   error?: CopyKey | undefined;
 }
 
@@ -48,23 +50,39 @@ export interface HubModel {
   store: Store<HubState>;
   load(): Promise<void>;
   open(kind: AddonKind): void;
+  openOrders(): void;
 }
 
 export function createHubModel(deps: { club: ClubApi; router: Router }): HubModel {
-  const store = createStore<HubState>({ status: 'idle', entitlements: [], addons: [] });
+  const store = createStore<HubState>({ status: 'idle', entitlements: [], addons: [], hasOrders: false });
+  /** A failed read leaves what was known: the hub does not depend on it. */
+  const findOrders = async () => {
+    try {
+      const page = await within((signal) => deps.club.listAddonOrders({}, signal));
+      store.patch({ hasOrders: page.items.length > 0 });
+    } catch {
+      // The next load asks again.
+    }
+  };
   return {
     store,
     async load() {
       store.patch({ status: 'loading', error: undefined });
+      // Asked beside the capabilities: the hub shows as soon as they answer.
+      const orders = findOrders();
       try {
         store.patch({ status: 'ready', ...hubView(await deps.club.getCapabilities()) });
       } catch (e) {
         store.patch({ status: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
       }
+      await orders;
     },
     open(kind) {
       const tile = store.get().addons.find((a) => a.kind === kind);
       if (tile?.on) deps.router.push(tile.href);
+    },
+    openOrders() {
+      if (store.get().hasOrders) deps.router.push('/club/orders');
     },
   };
 }
