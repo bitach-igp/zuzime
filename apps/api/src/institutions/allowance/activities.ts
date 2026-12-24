@@ -48,6 +48,7 @@ export const STORED_NOTE = /^pda1:([^:]+):h=[0-9a-f]{16}$/;
 /** The failure code of a transfer ended because its schedule was stopped (T-2112). */
 export const SCHEDULE_STOPPED = 'SCHEDULE_STOPPED';
 const STOPPED_END = { failureCode: SCHEDULE_STOPPED, reason: 'schedule stopped' };
+export const CLOSED_END = { failureCode: MEMBER_CLOSED, reason: 'member closed' };
 
 /** The per-diem dependencies; without them (every ledger-only caller) a run is always on the ledger rail. */
 export interface AllowanceRailOptions {
@@ -102,6 +103,23 @@ export async function endOpenPayments(tx: SqlClient, scheduleId: string, now: Da
     await tx.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, journal_id, updated_at) values ($1, $2, $3, $4, 0, $5, $6, $7) on conflict do nothing`, row);
     await tx.query(`update org.allowance_payment set status = $4, error = $5, journal_id = coalesce($6, journal_id), updated_at = $7 where workflow_id = $1 and member_party_id = $2 and transfer_key = $3 and status <> $4 and status <> 'paid'`, row);
   }
+}
+/**
+ * A per-diem leg still `created` ends `failed` as `end` says, under its row lock: its submit precedes the bank call, so the bank was never asked
+ * (T-2112, T-2118). Any other state stays.
+ */
+export async function endUnsent(transfers: TransferService, id: string, end: { failureCode: string; reason: string }, now: Date): Promise<void> {
+  const stays = new Error('the leg is past created');
+  await transfers
+    .apply(id, 'fail', now, {
+      ...end,
+      guard: async (_tx, current) => {
+        if (current.state !== 'created') throw stays;
+      },
+    })
+    .catch((e: unknown) => {
+      if (e !== stays) throw e;
+    });
 }
 const railSeq = (runDate: string): number => Math.floor(Date.parse(`${runDate}T00:00:00Z`) / 86_400_000);
 
@@ -429,22 +447,6 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     return Object.create(this.transfers, { create: { value: create } }) as TransferService;
   }
 
-  /** A closed member's leg still `created` ends `failed`, under its row lock: the bank was never asked (T-2112). Any other state stays. */
-  private async endUnsent(id: string, now: Date): Promise<void> {
-    const stays = new Error('the leg is past created');
-    await this.transfers
-      .apply(id, 'fail', now, {
-        failureCode: MEMBER_CLOSED,
-        reason: 'member closed',
-        guard: async (_tx, current) => {
-          if (current.state !== 'created') throw stays;
-        },
-      })
-      .catch((e: unknown) => {
-        if (e !== stays) throw e;
-      });
-  }
-
   /**
    * One payment on the per-diem rail (T-1291): `creditPerDiem` owns the bank leg, this maps its answer. A leg that may still land is
    * `pending`, never `failed`; a bank refusal is final for the key; nothing here ever posts a journal or falls back to the ledger.
@@ -476,7 +478,7 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
       );
       if (o.status === 'settled') return { status: 'paid' };
       // This answer can leave the leg `created`: it ends here, so the payment row follows it and the run can end (T-2112).
-      if (o.reason === MEMBER_CLOSED && o.transferId) await this.endUnsent(o.transferId, now);
+      if (o.reason === MEMBER_CLOSED && o.transferId) await endUnsent(this.transfers, o.transferId, CLOSED_END, now);
       if (o.status === 'rejected') throw new PaymentRejected(o.reason === SCHEDULE_STOPPED ? 'schedule_stopped' : (o.reason ?? 'rejected'));
       return { status: 'pending' }; // pending, or stuck (a case is open and a person owns the leg)
     } catch (e) {

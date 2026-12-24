@@ -3,6 +3,7 @@
 // never slept for): of a stop and a start one succeeds, and once the stop answered `stopped` no payment of the schedule is posted. PGlite is one
 // connection and cannot overlap them. The same with none parked.
 // T-2112 (REQ-INS-029): the stop beside the start of a per-diem payment, and two writers of one run row and of one payment row.
+// T-2118 (REQ-INS-029): the resume pass ending a `created` leg beside the submit of that leg.
 // Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and TEST_PG_URL_APP (`club_app`: the code under test) both name a migrated
 // Postgres 16. Every party and key is random per run.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -28,6 +29,7 @@ import { InstitutionCredit } from '../credit.ts';
 import { KybGate } from '../kyb-gate.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { PostgresAllowanceActivities } from './activities.ts';
+import { resumePendingAllowances } from './resume.ts';
 import { preview, transferKey, type Preview } from './workflow.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
@@ -158,12 +160,12 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
     const opened = await bank.openAccount({ subjectId: enrolment, homeRef: home, owner: { firstName: 'Test', lastName: 'Owner', email: 'owner@example.test', mobile: '+14155550123' } }, `open-${enrolment}`);
     if (!('accountRef' in opened)) throw new Error('no account');
     await linkRef(owner, { entityType: PERDIEM_ACCOUNT_REF, entityId: enrolment, provider: 'simulator', externalId: opened.accountRef });
-    const on = (db: Database) => {
+    const on = (db: Database, homeNow: string = home) => {
       const { ledger, accounts, audit, credit } = servicesOn(db);
       const approvals = new ApprovalService(db);
       const kyb = new KybGate(new InstitutionKyb(db, approvals, audit));
       const flags = new StaticFlags(undefined, { 'wallet.perDiem': true });
-      return new PostgresAllowanceActivities(db, ledger, accounts, approvals, new TransferService(db), credit, () => NOW, { flags, port: bank, provider: 'simulator', kyb, homeOf: async () => home });
+      return new PostgresAllowanceActivities(db, ledger, accounts, approvals, new TransferService(db), credit, () => NOW, { flags, port: bank, provider: 'simulator', kyb, homeOf: async () => homeNow });
     };
     const p = await preview(s.activities, scheduleId, DATE);
     const attempt = await on(owner).startRun(p);
@@ -173,7 +175,20 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
     const held = async () => (await bank.account(opened.accountRef)).balance.minor;
     /** The student's leg as an attempt that ended before its submit left it. */
     const createdLeg = () => new TransferService(owner).create({ idempotencyKey: key, kind: 'allowance', toPartyId: student, amount: usd, note: creditNote(enrolment, home) }, NOW);
-    return { stop: stopper(institutionId, finance, scheduleId), pay, key, held, createdLeg };
+    /** That leg with its pending row, first in the resume pass's queue (a later call takes an earlier place). */
+    const waiting = async () => {
+      await createdLeg();
+      await on(owner).recordPayment(p.workflowId, student, key, 'pending', 1);
+      await owner.query(`update org.allowance_payment set updated_at = timestamptz '2000-01-01' - (clock_timestamp() - timestamptz '2000-01-01') where transfer_key = $1`, [key]);
+    };
+    /** One pass of the resume worker over that row alone, after the institution's home became another chapter. */
+    const resumeMoved = (db: Database) => {
+      const homeNow = `${home}-moved`;
+      const flags = new StaticFlags(undefined, { 'wallet.perDiem': true });
+      const deps = { db, flags, transfers: new TransferService(db), port: bank, provider: 'simulator', homeOf: async () => homeNow, payments: on(db, homeNow) };
+      return resumePendingAllowances(deps, NOW, 1).then((r) => `paid ${r.paid} failed ${r.failed}`, refusal);
+    };
+    return { stop: stopper(institutionId, finance, scheduleId), pay, key, held, createdLeg, waiting, resumeMoved };
   }
 
   /** `first` is parked with the row until `second` waits for it; both answers. */
@@ -276,6 +291,22 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
     const x = await perDiem();
     expect(await inTurn(x.stop, ROW_LOCK, x.pay, WAITS_TO_SHARE)).toEqual(['stopped', 'schedule_stopped']);
     expect([await transferOf(x.key), await x.held()]).toEqual(['failed', 0n]);
+  });
+
+  it('a resume pass that has a `created` leg makes its submit wait: the leg ends failed and the bank is not asked', async () => {
+    const x = await perDiem();
+    await x.waiting();
+    expect(await inTurn(x.resumeMoved, EVENT_LOCK, x.pay, '%from ops.transfer where id = % for update%')).toEqual(['paid 0 failed 1', 'home_changed']);
+    expect([await transferOf(x.key), await x.held()]).toEqual(['failed', 0n]);
+  });
+
+  it('a submit that has the leg makes the resume pass wait: the leg is not ended, and is sent and paid once', async () => {
+    const x = await perDiem();
+    await x.waiting();
+    const [paid, passed] = await inTurn(x.pay, EVENT_LOCK, x.resumeMoved, '%from ops.transfer where id = % for update%');
+    expect(paid).toBe('paid');
+    expect(passed).toMatch(/^paid [01] failed 0$/);
+    expect([await transferOf(x.key), await x.held()]).toEqual(['settled', 2_500n]);
   });
 
   /** `first` is parked after its insert until `second` waits for it; neither fails. */
