@@ -288,3 +288,60 @@ describe('PostgresLedger per-call guard (T-1232)', () => {
     });
   });
 });
+
+describe('PostgresLedger last step of the posting transaction (T-2113)', () => {
+  const count = async (table: 'journal' | 'posting') => Number((await db.query<{ n: string }>(`select count(*)::text as n from ledger.${table}`)).rows[0]!.n);
+  const both = async () => [await ledger.balance(acct['wallet:noa']!, 'USD'), await ledger.balance(acct['wallet:dani']!, 'USD')] as const;
+  const move = (key: string, n: bigint) => ({ idempotencyKey: key, kind: 'p2p', postings: [p('wallet:noa', n), p('wallet:dani', -n)] });
+  interface Seen { journalId: string; key: string; postings: bigint[]; balances: (bigint | undefined)[] }
+  const looking = (seen: Seen[]) => async (tx: SqlClient, journalId: string): Promise<void> => {
+    const j = await tx.query<{ key: string }>('select idempotency_key as key from ledger.journal where id = $1', [journalId]);
+    const legs = await tx.query<{ n: string }>('select amount_minor::text as n from ledger.posting where journal_id = $1 order by id', [journalId]);
+    const b = await tx.query<{ id: string; n: string }>('select account_id as id, balance_minor::text as n from ops.account_balance where account_id = any($1::uuid[])', [[acct['wallet:noa'], acct['wallet:dani']]]);
+    const of = (name: string) => b.rows.filter((r) => r.id === acct[name]).map((r) => BigInt(r.n))[0];
+    seen.push({ journalId, key: j.rows[0]!.key, postings: legs.rows.map((r) => BigInt(r.n)), balances: [of('wallet:noa'), of('wallet:dani')] });
+  };
+
+  it('sees the journal, its postings and the new balances, of a post and of a reversal', async () => {
+    const [noa, dani] = await both();
+    const seen: Seen[] = [];
+    const j = await ledger.post(move('last-see-1', 31n), undefined, looking(seen));
+    const r = await ledger.reverse(j.id, 'last-see-1:reverse', { last: looking(seen) });
+    expect(seen).toEqual([
+      { journalId: j.id, key: 'last-see-1', postings: [31n, -31n], balances: [noa + 31n, dani - 31n] },
+      { journalId: r.id, key: 'last-see-1:reverse', postings: [-31n, 31n], balances: [noa, dani] },
+    ]);
+  });
+
+  it('does not run for a replayed key', async () => {
+    const seen: Seen[] = [];
+    const j = await ledger.post(move('last-replay-1', 1n));
+    expect((await ledger.post(move('last-replay-1', 1n), undefined, looking(seen))).id).toBe(j.id);
+    expect((await ledger.post(move('last-replay-1', 1n), async () => {}, looking(seen))).id).toBe(j.id);
+    const r = await ledger.reverse(j.id, 'last-replay-1:reverse');
+    expect((await ledger.reverse(j.id, 'last-replay-1:reverse', { last: looking(seen) })).id).toBe(r.id);
+    expect(seen).toEqual([]);
+  });
+
+  it.each([['with no guard', undefined], ['with a guard', async () => {}]] as const)('runs once when two writers of one key pass the first replay check together, %s', async (name, guard) => {
+    const seen: Seen[] = [];
+    const [a, b] = await Promise.all([ledger.post(move(`last-once ${name}`, 2n), guard, looking(seen)), ledger.post(move(`last-once ${name}`, 2n), guard, looking(seen))]);
+    expect(b.id).toBe(a.id);
+    expect(seen.map((s) => s.journalId)).toEqual([a.id]);
+  });
+
+  it('a throw leaves no journal, no posting and the balances as they were, and the same key posts afterwards', async () => {
+    const before = { journals: await count('journal'), postings: await count('posting'), balances: await both() };
+    const failure = new Error('the last step failed');
+    const fail = async (): Promise<void> => { throw failure; };
+    await expect(ledger.post(move('last-throw-1', 7n), undefined, fail)).rejects.toBe(failure);
+    expect({ journals: await count('journal'), postings: await count('posting'), balances: await both() }).toEqual(before);
+    const seen: Seen[] = [];
+    const j = await ledger.post(move('last-throw-1', 7n), undefined, looking(seen));
+    expect(seen.map((s) => s.journalId)).toEqual([j.id]);
+    expect(await both()).toEqual([before.balances[0] + 7n, before.balances[1] - 7n]);
+    await expect(ledger.reverse(j.id, 'last-throw-1:reverse', { last: fail })).rejects.toBe(failure);
+    expect(await count('journal')).toBe(before.journals + 1);
+    expect((await ledger.reverse(j.id, 'last-throw-1:reverse')).reversesId).toBe(j.id);
+  });
+});
