@@ -1765,6 +1765,7 @@ paths:
                             role: { type: string, enum: [funder, member] }
                             memberPartyId: { type: string, format: uuid }
                             memberName: { type: string, description: The member's display name, on a funder's rows }
+                            planName: { type: string, description: The plan's name, to be shown in place of its code }
         default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: createMembership

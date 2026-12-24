@@ -10,7 +10,7 @@ import { useTheme } from '../../src/theme.ts';
 import { useSession } from '../../src/session.ts';
 import { RepeatNotice } from './confirm.tsx';
 import { PerDiemNotice, usePayModel } from './index.tsx';
-import { askedByLine, askLine, formatMoney, inboxView, partyIdOf, type PayModel } from './pay.model.ts';
+import { askedByLine, askLine, formatMoney, inboxView, onItsWay, partyIdOf, type PayModel } from './pay.model.ts';
 
 export default function InboxScreen() {
   const session = useSession();
@@ -62,11 +62,17 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
             <Card key={r.id} testID={`inbox-owed-${r.id}`}>
               <Txt variant="title2">{askLine(r, locale)}</Txt>
               {r.note ? <Txt tone="secondary">{r.note}</Txt> : null}
-              <Txt variant="caption" tone="secondary">
-                {t('pay.inbox.expires', locale, { date: date(r.expiresAt) })}
-              </Txt>
-              <Button label={t('pay.inbox.pay', locale, { amount: formatMoney(r.amount, locale) })} onPress={() => void model.payRequest(r.id)} accessibilityLabel={named(t('pay.inbox.pay', locale, { amount: formatMoney(r.amount, locale) }), r)} loading={s.busy} testID={`inbox-pay-${r.id}`} />
-              <Button label={t('pay.inbox.decline', locale)} variant="tertiary" accessibilityLabel={named(t('pay.inbox.decline', locale), r)} onPress={() => void model.declineRequest(r.id)} disabled={s.busy} testID={`inbox-decline-${r.id}`} />
+              {onItsWay(r) ? (
+                <Banner tone="info" body={t('pay.inbox.onItsWay.owed', locale)} />
+              ) : (
+                <>
+                  <Txt variant="caption" tone="secondary">
+                    {t('pay.inbox.expires', locale, { date: date(r.expiresAt) })}
+                  </Txt>
+                  <Button label={t('pay.inbox.pay', locale, { amount: formatMoney(r.amount, locale) })} onPress={() => void model.payRequest(r.id)} accessibilityLabel={named(t('pay.inbox.pay', locale, { amount: formatMoney(r.amount, locale) }), r)} loading={s.busy} testID={`inbox-pay-${r.id}`} />
+                  <Button label={t('pay.inbox.decline', locale)} variant="tertiary" accessibilityLabel={named(t('pay.inbox.decline', locale), r)} onPress={() => void model.declineRequest(r.id)} disabled={s.busy} testID={`inbox-decline-${r.id}`} />
+                </>
+              )}
             </Card>
           ))}
         </View>
@@ -76,8 +82,10 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
           <SectionTitle title={t('pay.inbox.asked', locale)} />
           {v.asked.map((r) => (
             <Card key={r.id} testID={`inbox-asked-${r.id}`}>
-              <ListRow title={formatMoney(r.amount, locale)} {...(r.note ? { subtitle: r.note } : {})} trailing={t('pay.inbox.expires', locale, { date: date(r.expiresAt) })} last />
-              {s.confirmingCancel === r.id ? (
+              <ListRow title={formatMoney(r.amount, locale)} {...(r.note ? { subtitle: r.note } : {})} {...(onItsWay(r) ? {} : { trailing: t('pay.inbox.expires', locale, { date: date(r.expiresAt) }) })} last />
+              {onItsWay(r) ? (
+                <Banner tone="info" body={t('pay.inbox.onItsWay.asked', locale)} />
+              ) : s.confirmingCancel === r.id ? (
                 <>
                   <Banner tone="warning" body={t('pay.inbox.cancel.confirm', locale)} testID={`inbox-cancel-confirm-${r.id}`} />
                   <Button label={t('pay.inbox.cancel.yes', locale)} variant="destructive" onPress={() => void model.cancelRequest(r.id)} loading={s.busy} testID={`inbox-cancel-yes-${r.id}`} />

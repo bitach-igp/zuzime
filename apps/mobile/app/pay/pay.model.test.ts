@@ -952,7 +952,7 @@ describe('requests, splits and the inbox (M16–M18)', () => {
     expect(created).toEqual(['key-1']);
   });
 
-  it('the inbox pays a request with a key fixed per request and declines once; a step-up on pay is asked for, not an error', async () => {
+  it('the inbox pays a request under a key of its own and declines once; a step-up on pay is asked for, not an error', async () => {
     const owed: PaymentRequest = { id: 'r-owed', requesterPartyId: BOB, payerPartyId: ME, amount: ils('5000'), note: '<b>dinner</b>', status: 'open', createdAt: NOW.toISOString(), expiresAt: NOW.toISOString() };
     const asked: PaymentRequest = { id: 'r-asked', requesterPartyId: ME, payerPartyId: CAL, amount: ils('700'), status: 'open', createdAt: NOW.toISOString(), expiresAt: NOW.toISOString() };
     const { api, paid, declined, setFail } = fakePay({ requests: [owed, asked] });
@@ -969,7 +969,7 @@ describe('requests, splits and the inbox (M16–M18)', () => {
     setFail(undefined);
     m.stepUpDone();
     await m.payRequest('r-owed');
-    expect(paid).toEqual(['r-owed:pay-request-r-owed']);
+    expect(paid).toEqual(['r-owed:key-1']);
     expect(m.store.get()).toMatchObject({ notice: { key: 'pay.confirm.sent' }, result: { id: 'tp-1', state: 'settled' } });
     expect(inboxView(m.store.get().requests, ME).owed).toEqual([]);
     await m.declineRequest('r-asked');
@@ -3077,6 +3077,64 @@ describe('T-1281 an answered transfer that was taken back is not "sent" (REQ-PAY
 
 const owedRow: PaymentRequest = { id: 'r-owed', requesterPartyId: BOB, payerPartyId: ME, amount: ils('700'), status: 'open', createdAt: NOW.toISOString(), expiresAt: '2026-11-24T09:00:00Z' };
 
+describe('T-2101 one key for each attempt at paying a request (REQ-PAY-005)', () => {
+  /** A pay press per outcome: `paid` answers, anything else is thrown. */
+  const paying = (...outcomes: ('paid' | Error)[]) => {
+    const keys: string[] = [];
+    const api: PayApi = {
+      ...fakePay({ requests: [{ ...owedRow }] }).api,
+      async payRequest(_id, key) {
+        keys.push(key);
+        const o = outcomes.shift() ?? 'paid';
+        if (o !== 'paid') throw o;
+        return { ...owedRow, status: 'paid', transfer: { id: 'tp-1', state: 'settled', amount: ils('700') } };
+      },
+    };
+    return { api, keys };
+  };
+  const lost = () => new Error('no answer');
+  const refused = () => refusal('INSUFFICIENT_FUNDS', 422);
+  const press = async (api: PayApi, times: number) => {
+    const { m } = model(api);
+    for (let i = 0; i < times; i += 1) await m.payRequest('r-owed');
+  };
+
+  it('a press with no answer is retried under its key; once answered, the next press has a new one', async () => {
+    const { api, keys } = paying(lost(), lost(), 'paid');
+    await press(api, 4);
+    expect(keys).toEqual(['key-1', 'key-1', 'key-1', 'key-2']);
+  });
+
+  it('a refused press ends its key', async () => {
+    const { api, keys } = paying(refused());
+    await press(api, 2);
+    expect(keys).toEqual(['key-1', 'key-2']);
+  });
+
+  it('a refusal after a press with no answer keeps the key', async () => {
+    const { api, keys } = paying(lost(), refused());
+    await press(api, 3);
+    expect(keys).toEqual(['key-1', 'key-1', 'key-1']);
+  });
+
+  it('another screen retries under the key of the press with no answer', async () => {
+    const { api, keys } = paying(lost());
+    await press(api, 1);
+    const { m } = model(api, { newKey: () => 'another-key' });
+    await m.payRequest('r-owed');
+    await m.payRequest('r-owed');
+    expect(keys).toEqual(['key-1', 'key-1', 'another-key']);
+  });
+
+  it('each request has its own key', async () => {
+    const { api, keys } = paying(lost(), lost());
+    const { m } = model(api);
+    await m.payRequest('r-owed');
+    await m.payRequest('r-other');
+    expect(keys).toEqual(['key-1', 'key-2']);
+  });
+});
+
 describe('T-1281 paying a request (REQ-PAY-004, REQ-PAY-005)', () => {
   const answering = async (state: Transfer['state']) => {
     const fake = fakePay({ requests: [{ ...owedRow }] });
@@ -3128,7 +3186,7 @@ describe('T-1281 paying a request (REQ-PAY-004, REQ-PAY-005)', () => {
     const { m, keys } = await conflict('payRequest', 'open', {});
     expect(m.store.get()).toMatchObject({ busy: false, error: { key: 'pay.send.conflict' } });
     await m.payRequest('r-owed');
-    expect(keys).toEqual(['pay-request-r-owed', 'pay-request-r-owed']);
+    expect(keys).toEqual(['key-1', 'key-1']);
   });
 
   it('when the list cannot be read either, only a refusal that names the request\'s state calls it closed', async () => {

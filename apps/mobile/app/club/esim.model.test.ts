@@ -154,20 +154,97 @@ describe('M27 buy and install (TST-ESIM-001)', () => {
 });
 
 describe('M28 usage', () => {
-  it('shows a data meter, days left, and low-data / expiring / expired states', async () => {
-    const { model } = setup();
-    await model.loadUsage('8997200000012345678');
-    expect(model.store.get().usage).toMatchObject({ remainingGb: 0.9, totalGb: 5, pctLeft: 18, daysLeft: 4, low: true, expiring: false, expired: false });
-    expect(usageView({ iccid: 'x', usedMb: 100, totalMb: 1024, expiresAt: '2026-11-03T08:00:00Z' }, now())).toMatchObject({ daysLeft: 2, expiring: true, low: false });
-    expect(usageView({ iccid: 'x', usedMb: 1024, totalMb: 1024, expiresAt: '2026-12-01T00:00:00Z' }, now())).toMatchObject({ pctLeft: 0, expired: true });
-    expect(usageView({ iccid: 'x', usedMb: 0, totalMb: 1024, expiresAt: '2026-10-31T00:00:00Z' }, now())).toMatchObject({ daysLeft: 0, expired: true });
+  const polled = { usedMb: 4200, totalMb: 5120, leftPct: 17, expiresAt: '2026-11-05T09:00:00Z', polledAt: '2026-11-01T08:00:00Z' };
+  /** A club whose one-order read answers a fulfilled eSIM, with `over` on it. */
+  function reading(over: Partial<AddonOrderDetail> = {}) {
+    const asked: string[] = [];
+    const club = {
+      getAddonOrder: async (id: string): Promise<AddonOrderDetail> => {
+        asked.push(id);
+        return { id, sku: 'esim-il-5gb-30d', kind: 'esim', title: 'Israel 5 GB / 30 days', state: 'fulfilled', price: { minor: '1500', currency: 'USD' }, creditApplied: { minor: '0', currency: 'USD' }, createdAt: '2026-11-01T07:00:00Z', updatedAt: '2026-11-01T08:00:00Z', usage: polled, ...over };
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim/usage');
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now, newKey: () => 'key-1' });
+    return { model, router, asked };
+  }
+
+  it('shows a data meter, days left, and low-data / expiring / expired states', () => {
+    expect(usageView(polled, now())).toMatchObject({ remainingGb: 0.9, totalGb: 5, pctLeft: 18, daysLeft: 4, low: true, expiring: false, expired: false });
+    expect(usageView({ usedMb: 100, totalMb: 1024, expiresAt: '2026-11-03T08:00:00Z' }, now())).toMatchObject({ daysLeft: 2, expiring: true, low: false });
+    expect(usageView({ usedMb: 1024, totalMb: 1024, expiresAt: '2026-12-01T00:00:00Z' }, now())).toMatchObject({ pctLeft: 0, expired: true });
+    expect(usageView({ usedMb: 0, totalMb: 1024, expiresAt: '2026-10-31T00:00:00Z' }, now())).toMatchObject({ daysLeft: 0, expired: true });
   });
 
-  it('top up goes back to plans for the same ICCID', async () => {
-    const { model, router } = setup();
-    await model.loadUsage('8997200000012345678');
-    model.topUp();
-    expect(router.current()).toBe('/club/esim?iccid=8997200000012345678');
+  it('usage is read by order id', async () => {
+    const { model, asked } = reading();
+    await model.loadUsage('ord-7');
+    expect(asked).toEqual(['ord-7']);
+    expect(model.store.get()).toMatchObject({ status: 'ready', usageOrder: { id: 'ord-7', state: 'fulfilled' }, usage: { remainingGb: 0.9, daysLeft: 4, polledAt: '2026-11-01T08:00:00Z' } });
+  });
+
+  it('an order not polled yet says so', async () => {
+    const { model } = reading({ usage: undefined as never });
+    await model.loadUsage('ord-7');
+    expect(model.store.get()).toMatchObject({ status: 'ready', usageOrder: { id: 'ord-7', state: 'fulfilled' }, usage: undefined, error: undefined });
+  });
+
+  it('only a fulfilled order has a meter', async () => {
+    for (const state of ['created', 'charged', 'fulfilling', 'failed', 'refunded'] as const) {
+      const { model } = reading({ state });
+      await model.loadUsage('ord-7');
+      expect(model.store.get(), state).toMatchObject({ status: 'ready', usageOrder: { state }, usage: undefined });
+    }
+  });
+
+  it('an address with no eSIM order behind it says the order was not found', async () => {
+    const none = reading();
+    for (const id of ['', '..', 'a/b']) {
+      await none.model.loadUsage(id);
+      expect(none.model.store.get(), id).toMatchObject({ status: 'error', error: 'install.none.title', usage: undefined });
+    }
+    expect(none.asked).toEqual([]);
+    const other = reading({ kind: 'insurance' });
+    await other.model.loadUsage('ord-7');
+    expect(other.model.store.get()).toMatchObject({ status: 'error', error: 'install.none.title', usage: undefined, usageOrder: undefined });
+    const missing = createEsimModel({ club: { getAddonOrder: async () => Promise.reject(Object.assign(new Error('nf'), { code: 'NOT_FOUND', status: 404 })) } as unknown as ClubApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club'), now, newKey: () => 'key-1' });
+    await missing.loadUsage('ord-9');
+    expect(missing.store.get()).toMatchObject({ status: 'error', error: 'install.none.title' });
+  });
+
+  it('buy another opens the plans with no eSIM id in the route', async () => {
+    const { model, router } = reading();
+    await model.loadUsage('ord-7');
+    model.buyAnother();
+    expect(router.current()).toBe('/club/esim');
+  });
+
+  it('from usage the install details open again for that order', async () => {
+    const { model, router } = reading();
+    await model.loadUsage('ord-7');
+    model.openOrder('ord-7');
+    expect(router.current()).toBe('/club/esim/install?order=ord-7');
+  });
+});
+
+describe('the plans know whether the member has an eSIM (T-1837)', () => {
+  const found = async (page: () => Promise<{ items: object[]; nextCursor?: string }>) => {
+    const model = createEsimModel({ club: { listAddonOrders: page } as unknown as ClubApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now, newKey: () => 'key-1' });
+    await model.findMine();
+    return model.store.get().hasEsims === true;
+  };
+  const items = (...states: AddonOrder['state'][]) => async () => ({ items: states.map((state) => ({ kind: 'esim', state })) });
+
+  it('a ready one or one on its way counts; failed, refunded and none do not', async () => {
+    for (const state of ['created', 'charged', 'fulfilling', 'fulfilled'] as const) expect(await found(items(state)), state).toBe(true);
+    expect(await found(items('failed', 'refunded'))).toBe(false);
+    expect(await found(items())).toBe(false);
+    // A further page may hold one.
+    expect(await found(async () => ({ items: [], nextCursor: 'b' }))).toBe(true);
+  });
+
+  it('a read that fails leaves the plans as they are', async () => {
+    expect(await found(async () => Promise.reject(new Error('down')))).toBe(false);
   });
 });
 
@@ -180,16 +257,16 @@ describe('TST-ESIM-001 Installed leaves the purchase behind (T-1958)', () => {
     return s;
   };
 
-  it('with an ICCID: the usage screen with the club behind it', async () => {
+  it('ready: the usage screen of that order with the club behind it', async () => {
     const { model, router, orders } = await bought('now');
     model.installed();
-    expect(router.history).toEqual(['/club', '/club/esim/usage?iccid=8997200000012345678']);
+    expect(router.history).toEqual(['/club', '/club/esim/usage?order=ord-1']);
     router.back();
     expect(router.history).toEqual(['/club']);
     expect(orders.size).toBe(1);
   });
 
-  it('without one: the club, with nothing behind', async () => {
+  it('still on its way: the club, with nothing behind', async () => {
     const { model, router } = await bought('later');
     model.installed();
     expect(router.history).toEqual(['/club']);
@@ -363,37 +440,37 @@ describe('T-1962 any order of presses, answers and leavings', () => {
   }, 20_000);
 });
 
-describe('TST-ESIM-001 the meter is of the number asked for (T-1972)', () => {
-  const usage = (iccid: string) => ({ iccid, usedMb: 100, totalMb: 1024, expiresAt: '2026-11-20T00:00:00Z' });
+describe('TST-ESIM-001 the meter is of the order asked for (T-1972)', () => {
+  const answered = (id: string) => ({ id, kind: 'esim', state: 'fulfilled', usage: { usedMb: 100, totalMb: 1024, leftPct: 90, expiresAt: '2026-11-20T00:00:00Z', polledAt: '2026-11-01T08:00:00Z' } }) as AddonOrderDetail;
   function held() {
     const reads: { ok(): void; fail(): void }[] = [];
-    const esim: EsimUsageApi = { getUsage: (iccid) => new Promise((resolve, reject) => void reads.push({ ok: () => resolve(usage(iccid)), fail: () => reject(new Error('down')) })) };
-    const model = createEsimModel({ club: {} as ClubApi, esim, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club'), now, newKey: () => 'key-1' });
+    const club = { getAddonOrder: (id: string) => new Promise((resolve, reject) => void reads.push({ ok: () => resolve(answered(id)), fail: () => reject(new Error('down')) })) } as unknown as ClubApi;
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club'), now, newKey: () => 'key-1' });
     return { reads, model };
   }
 
-  it('while another number is read, and after that read failed, no meter of the earlier one is held', async () => {
+  it('while another order is read, and after that read failed, no meter of the earlier one is held', async () => {
     const { reads, model } = held();
-    const first = model.loadUsage('899');
+    const first = model.loadUsage('o1');
     reads[0]!.ok();
     await first;
-    const second = model.loadUsage('900');
-    expect(model.store.get()).toMatchObject({ status: 'loading', usage: undefined });
+    const second = model.loadUsage('o2');
+    expect(model.store.get()).toMatchObject({ status: 'loading', usage: undefined, usageOrder: undefined });
     reads[1]!.fail();
     await second;
-    expect(model.store.get()).toMatchObject({ status: 'error', usage: undefined });
+    expect(model.store.get()).toMatchObject({ status: 'error', usage: undefined, usageOrder: undefined });
   });
 
-  it('a second read of the same number keeps its meter', async () => {
+  it('a second read of the same order keeps its meter', async () => {
     const { reads, model } = held();
-    const first = model.loadUsage('899');
+    const first = model.loadUsage('o1');
     reads[0]!.ok();
     await first;
-    const again = model.loadUsage('899');
-    expect(model.store.get().usage?.iccid).toBe('899');
+    const again = model.loadUsage('o1');
+    expect(model.store.get().usageOrder?.id).toBe('o1');
     reads[1]!.fail();
     await again;
-    expect(model.store.get().usage?.iccid).toBe('899');
+    expect(model.store.get()).toMatchObject({ usageOrder: { id: 'o1' }, usage: { totalGb: 1 } });
   });
 });
 
