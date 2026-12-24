@@ -76,6 +76,8 @@ function fakeApi(opts: { answer?: Answer; scanOn?: boolean } = {}) {
       createSplit: async (_: unknown, key: string) => (splits.push(key), { requests: [{}] }),
     },
     club: { getCapabilities: async () => ({ features: opts.scanOn ? { 'p2p.scanCode': true } : {}, entitlements: {} }) },
+    // T-1960: what is read before a send; nothing earlier on it.
+    wallet: { listTransactions: async () => ({ items: [] }) },
     perDiem: { list: async () => ({ items: [] }) },
     requestLinks: { list: async () => Promise.reject(new Error('off')) },
     recipientInvites: { list: async () => Promise.reject(new Error('off')) },

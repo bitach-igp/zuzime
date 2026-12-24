@@ -1,10 +1,10 @@
 // M24 activation: the last four digits printed on the delivered card, under a fresh passkey
-// step-up; the PIN is then set inside the processor's SDK and never passes through the app.
+// step-up. No PIN passes through the app.
 import { useEffect } from 'react';
-import { Banner, Button, Screen, TextField, Txt } from '../../src/components/index.ts';
+import { Banner, Button, EmptyState, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { useParams } from '../../src/navigation.ts';
+import { finish, useParams, useRouter } from '../../src/navigation.ts';
 import { useFlowEnd } from '../../src/flow-end.ts';
 import { shippingView, type CardModel } from './card.model.ts';
 import { useChosenCard, useCardModel } from './index.tsx';
@@ -18,20 +18,38 @@ export default function ActivateCardScreen() {
 export function ActivateCardView({ model }: { model: CardModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
-  useEffect(() => void (s.mode === 'loading' && model.load()), [model, s.mode]);
+  const router = useRouter();
+  // Once per screen: "Try again" reads for itself.
+  useEffect(() => void (model.store.get().mode === 'loading' && model.load()), [model]);
   const card = model.selected();
   const shipping = card ? shippingView(card) : undefined;
-  // Activated, now or before this screen was opened again: the field and its button go (T-1958).
-  const done = s.notice === 'card.activate.done' || shipping?.activated === true;
+  const closed = card?.status === 'closed';
+  // Activated, now or before this screen was opened again, or closed since: the field and its button go (T-1958).
+  const done = closed || s.notice === 'card.activate.done' || shipping?.activated === true;
   const leave = useFlowEnd(done ? { href: '/card' } : {});
   const footer = done ? (
     <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" />
   ) : (
     <Button label={t('card.activate.action', locale)} onPress={() => void model.activate()} loading={s.busy} disabled={s.last4.length !== 4} testID="activate-submit" />
   );
+  // No card to activate: still being read, not read, or none held. There is no field to fill then.
+  if (!card && !done) {
+    return (
+      <Screen title={t('card.activate.title', locale)} testID="screen-card-activate" {...(s.mode === 'loading' ? {} : { footer: <Button label={t('common.back', locale)} variant="secondary" onPress={() => finish(router, '/card')} testID="activate-back" /> })}>
+        {s.mode === 'loading' ? (
+          <Skeleton />
+        ) : s.mode === 'error' ? (
+          <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="activate-error" />
+        ) : (
+          <EmptyState title={t('card.none.title', locale)} body={t('card.none.body', locale)} />
+        )}
+      </Screen>
+    );
+  }
   return (
     <Screen writing={s.busy} title={t('card.activate.title', locale)} {...(done ? {} : { subtitle: t('card.activate.body', locale) })} testID="screen-card-activate" footer={footer}>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="activate-stepup" /> : null}
+      {closed ? <Banner tone="warning" body={t('card.banner.closed', locale)} testID="activate-closed" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="activate-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="activate-done" /> : null}
       {shipping?.trackingUrl && !shipping.activated ? <Txt tone="secondary">{t('card.physical.tracking', locale)}: {`\u2066${shipping.trackingUrl}\u2069`}</Txt> : null}

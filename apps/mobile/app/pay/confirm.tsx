@@ -3,6 +3,7 @@
 // receives another currency, the sheet shows what they receive from the server's preview, and the sent
 // sheet shows both amounts from the transfer itself (T-0516). T-0530: the sheet names the recipient as the API
 // resolved them ("Avi E.", or "a Zuz member"), never by id. T-1185: the context block is left out when the wizard's `who` step collected it.
+// T-1960: a send like an earlier one is asked about here (`RepeatNotice`, which the request inbox shows too).
 // T-1186: with the wizard on the old context card never shows (the `who` screen asks all five), the sheet gives a one-line summary of the steps, and a conflict on the key shows a calm notice.
 import { useEffect, useState } from 'react';
 import { Platform, useWindowDimensions, View } from 'react-native';
@@ -13,6 +14,7 @@ import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
 import { t, useLocale, type CopyKey } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { unreadKey } from '../../src/recent-send.ts';
 import { useTheme } from '../../src/theme.ts';
 import { PerDiemNotice, usePayModel } from './index.tsx';
 import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, fromPerDiem, oneStop, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
@@ -101,7 +103,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
         ) : done || over || ended || nothing ? (
           doneButton
         ) : (
-          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void send()} loading={s.busy} disabled={account && ((kept !== undefined && !fixable) || s.perDiemList !== 'ready' || row?.reach !== 'yes')} wholeNumbers testID="confirm-send" />
+          <Button label={t('pay.confirm.send', locale, { amount })} onPress={() => void send()} loading={s.busy} disabled={s.repeat !== undefined || (account && ((kept !== undefined && !fixable) || s.perDiemList !== 'ready' || row?.reach !== 'yes'))} wholeNumbers testID="confirm-send" />
         )
       }
     >
@@ -145,6 +147,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
       ) : null}
       {summary && !done && !held ? <Labels items={summary} testID="confirm-summary" /> : null}
       <PerDiemNotice model={model} />
+      <RepeatNotice model={model} />
       {stopped && awaited ? <Banner tone="info" body={t('pay.perDiem.stillPending', locale)} testID="confirm-still-pending" /> : null}
       {sourceProblem ? (
         <>
@@ -198,6 +201,44 @@ export function ConfirmView({ model }: { model: PayModel }) {
         </Card>
       ) : null}
     </Screen>
+  );
+}
+
+const REPEAT_STATES = ['held', 'pending', 'in_review', 'settled', 'returned', 'failed', 'cancelled'] as const;
+
+/**
+ * T-1960: the sends to this person for this amount in the last 24 hours, each with its state and time, and what could not be read.
+ * The call is made only by "this is another payment".
+ */
+export function RepeatNotice({ model }: { model: PayModel }) {
+  const s = useStore(model.store);
+  const locale = useLocale();
+  const ask = s.repeat;
+  if (!ask) return null;
+  const to = `\u2068${ask.to ?? t('pay.confirm.aMember', locale)}\u2069`;
+  return (
+    <Card testID="repeat">
+      <Txt variant="headline">{t(ask.sends.length ? 'pay.repeat.title' : 'pay.repeat.unchecked', locale)}</Txt>
+      {ask.sends.length ? null : <Txt>{t('pay.repeat.about', locale, { amount: `\u2068${formatMoney(ask.amount, locale)}\u2069`, name: to })}</Txt>}
+      {ask.sends.map((x) => (
+        <Txt key={x.id}>
+          {t('pay.repeat.send', locale, {
+            amount: `\u2068${formatMoney(x.amount, locale)}\u2069`,
+            name: to,
+            // An unknown state counts as under way.
+            state: t(`pay.repeat.state.${REPEAT_STATES.find((c) => c === x.state) ?? 'pending'}`, locale),
+            when: `\u2068${new Date(x.at).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US')}\u2069`,
+          })}
+        </Txt>
+      ))}
+      {ask.unread.map((u) => (
+        <Txt key={unreadKey(u)} tone="secondary">
+          {u.list === 'per_diem' ? t('pay.repeat.unread.per_diem', locale, { institution: `\u2068${u.institutionName}\u2069` }) : u.list === 'purse' ? t(`pay.repeat.unread.purse.${u.currency}`, locale) : t(`pay.repeat.unread.${u.list}`, locale)}
+        </Txt>
+      ))}
+      <Button label={t('pay.perDiem.confirm', locale)} variant="secondary" onPress={() => void model.confirmRepeat()} loading={s.busy} testID="repeat-confirm" />
+      <Button label={t('pay.repeat.keep', locale)} variant="tertiary" onPress={model.keepRepeat} disabled={s.busy} testID="repeat-keep" />
+    </Card>
   );
 }
 
