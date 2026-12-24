@@ -1219,7 +1219,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1835](T-1835.md) | MKT | The price after the member's credit comes from the server, for every plan (after T-1830; reviewer-money) | REQ-ESIM-002 | later · BUILT 2026-12-24 (#1496). |
 | [T-1836](T-1836.md) | ESIM | After a purchase the install screen follows the order until the eSIM is ready, or says it was refunded (after T-1834, T-1835; reviewer) | REQ-ESIM-001 | later · BUILT 2026-12-24 (#1508). |
 | [T-1837](T-1837.md) | ESIM | My eSIMs: the member's eSIMs with usage by order, and the usage button says "Buy another plan" (after T-1836; reviewer) | REQ-ESIM-001, REQ-ESIM-003 | later · BUILT 2026-12-24 (#1520). |
-| [T-1838](T-1838.md) | MKT | Add-on order history in the app, with failed and refunded orders (after T-1837; reviewer) | REQ-MKT-001 | later · READY 2026-12-22 (build-ready). |
+| [T-1838](T-1838.md) | MKT | Add-on order history in the app, with failed and refunded orders (after T-1837; reviewer) | REQ-MKT-001 | later · BUILT 2026-12-24 (#1525). |
 | [T-1839](T-1839.md) | ADM | Staff read add-on orders: a filtered list and one order with its history (after T-1832, T-1834; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · BUILT 2026-12-24 (#1506). |
 | [T-1840](T-1840.md) | ADM | Two finance members settle an eSIM order whose purchase outcome is unknown (after T-1833, T-1839; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · READY 2026-12-22 (build-ready). |
 | [T-1841](T-1841.md) | ADM | The add-on orders page of the admin app: list, one order, propose and decide (after T-1840; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · READY 2026-12-22 (build-ready). |
