@@ -6,6 +6,7 @@
 // Which authenticator is decided by the build alone: `process.env.EXPO_PUBLIC_APP_ENV` is spelled out,
 // so the bundler inlines it and drops the development branch, the demo personas and their seeded
 // passkeys from every other bundle. Nothing the API answers can switch it.
+import '../src/fonts';
 import { type ComponentType, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Linking, Pressable, StyleSheet, View } from 'react-native';
 import { Slot, useGlobalSearchParams, useRootNavigationState, useRouter as useExpoRouter, useSegments, type Href as ExpoHref } from 'expo-router';

@@ -7,3 +7,7 @@ The artwork awaits the owner's confirmation (PRV-204): a store submission needs 
 ## Icons
 
 `icons/` holds the app's icons as PNG files: Lucide shapes, white on transparent, 24 points at 1x, 2x and 3x, and the 3x again as `name.web.png` (a web build takes that one, since it gets a single file per image), which `src/components/Icon.tsx` tints. Do not edit them by hand. To add or change one, put its SVG file (`lucide-static` 1.95.0) in `tools/brand/lucide`, list it in `tools/brand/mobile-icons.json` (name, Lucide file, stroke), then run `node tools/brand/make-mobile-icons.mjs`. That needs the Chromium of `apps/demo`'s Playwright and also writes `src/components/icons.generated.ts`. The licence text is kept beside the shapes and beside the images. `tools/mobile-icons.test.mjs` checks that the list, the files and the map agree; a new name is also added there.
+
+## Fonts
+
+`../fonts/` holds the two families the theme names (`packages/tokens/tokens.json`), Inter for Latin and Rubik for Hebrew, one static file for each weight the theme uses (400, 500, 600, 700), with each family's SIL Open Font License beside them. They are the unchanged files of `@expo-google-fonts/inter` 0.4.3 and `@expo-google-fonts/rubik` 0.4.2 (T-2042); `src/fonts.test.ts` pins their SHA-256. A phone build carries them through the `expo-font` plugin (`app.json`), so a change here needs a new native build. A browser loads them from the app itself (`src/fonts.ts`). A new weight means a file here, a line in both lists of `app.json` and one in `src/fonts.ts`.
