@@ -1,12 +1,15 @@
 // P07 auto-reload (T-0525): the purse's rule (threshold, target, saved payment method, on or off), the
 // 24-hour rule in words, and when it last ran. While the wallet is off there is nothing to set.
-import { useEffect, useMemo } from 'react';
+import { useContext, useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { uuidv7, type Currency } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
 import { Badge, Banner, Button, Card, ListRow, Screen, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { ConsentGateContext } from '../../src/consent.ts';
+import { useRouter } from '../../src/navigation.ts';
+import { createRefusals } from '../../src/refusals.ts';
 import { useTheme } from '../../src/theme.ts';
 import { createAutoReloadModel, RELOAD_METHODS, type AutoReloadModel } from './auto-reload.model.ts';
 
@@ -14,7 +17,10 @@ const CURRENCIES: readonly Currency[] = ['USD', 'ILS'];
 
 export function useAutoReloadModel(): AutoReloadModel {
   const api = useApi();
-  return useMemo(() => createAutoReloadModel({ reload: api.reload, accounts: () => api.wallet.listAccounts(), capabilities: () => api.club.getCapabilities(), newKey: uuidv7 }), [api]);
+  const router = useRouter();
+  const gate = useContext(ConsentGateContext);
+  const locale = useLocale();
+  return useMemo(() => createAutoReloadModel({ refusals: createRefusals({ gate, router, locale }), reload: api.reload, accounts: () => api.wallet.listAccounts(), capabilities: () => api.club.getCapabilities(), newKey: uuidv7 }), [api, router, gate, locale]);
 }
 
 export default function AutoReloadScreen() {
@@ -32,6 +38,7 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => void model.load(), [model]);
+  useEffect(() => model.attach(), [model]);
 
   if (s.mode === 'off') {
     return (

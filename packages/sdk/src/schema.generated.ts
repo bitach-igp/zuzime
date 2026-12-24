@@ -624,6 +624,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/customers/{id}/agent-grants/{grantId}/revoke": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * End one member's assistant grant
+         * @description REQ-AGT-008, REQ-AGT-009, REQ-ADM-001, REQ-AUTH-006 (T-1874). Revokes the grant, with an audit row, in one transaction. A grant already revoked answers its first `revokedAt` and writes nothing; a grant of another member, or an unknown one, is NOT_FOUND. The member's other grants stay. Staff token only, with the compliance or admin role. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["revokeAdminAgentGrant"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/customers/{id}/risk-tier": {
         readonly parameters: {
             readonly query?: never;
@@ -1908,7 +1928,7 @@ export interface paths {
         readonly post?: never;
         /**
          * Revoke a grant; effective within 60 s
-         * @description REQ-AGT-008.
+         * @description REQ-AGT-008, REQ-ADM-001 (T-1874). The member's own grant only; writes an audit row. No step-up.
          */
         readonly delete: operations["revokeAgentGrant"];
         readonly options?: never;
@@ -9616,6 +9636,47 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AdminCustomer"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly revokeAdminAgentGrant: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly grantId: string;
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The revoked grant */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        /** Format: uuid */
+                        readonly id: string;
+                        /** Format: date-time */
+                        readonly revokedAt: string;
+                    };
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
