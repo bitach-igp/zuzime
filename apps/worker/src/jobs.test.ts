@@ -21,6 +21,7 @@ import { runLoad } from '@zuz/api/wallet/loads';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
+import { AllowancePendingJob } from './institutions/allowance-pending-job.ts';
 import { LoadNoticesStep } from './wallet/load-notices.ts';
 import { LoadWorkflow } from './wallet/load-workflow.ts';
 import { cycle, CYCLE_BUCKET_MS, DAILY_TICK_MS, IDLE, noLock, Scheduler, type Job } from './scheduler.ts';
@@ -1195,4 +1196,73 @@ describe('billing-events finishes unfinished membership requests (T-2025)', () =
       await udb.close();
     }
   }, 60_000);
+});
+
+// ---- T-2104 (REQ-INS-006): the `allowance-pending` run also finishes the fee payments that stopped part way ----------------------
+describe('allowance-pending finishes a stopped fee payment (T-2104, TST-INS-006)', () => {
+  const NOW = new Date('2026-11-10T09:00:00Z');
+  const ALLOWANCE = { recorded: 0, blocked: 0, paid: 0, failed: 0, notSent: 0, pending: 0, closed: 0 };
+  let fdb: TestDatabase;
+  let app: ReturnType<typeof createApp>;
+  let job: Job;
+
+  beforeAll(async () => {
+    fdb = await createTestDatabase();
+    const { registry } = createRegistry('sim');
+    app = createApp({ db: fdb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW });
+    job = buildJobs({ app, db: fdb, registry, market: 'IL', clock: () => NOW, runs: pgRunLog(fdb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'allowance-pending')!;
+  }, 60_000);
+  afterAll(async () => fdb.close());
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A fee payment that stopped ten minutes ago, after its journal. */
+  async function stopped() {
+    const { accounts, ledger, transfers } = app.services;
+    const [party, institution, fee] = [uuidv7(), uuidv7(), uuidv7()];
+    const then = new Date(NOW.getTime() - 10 * 60_000);
+    await fdb.query(`insert into org.institution (id, name, market) values ($1, 'Seminar Example', 'IL')`, [institution]);
+    await fdb.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at) values ($1, $2, $3, 'Trip', 5000, 'ILS', 'due', '2026-11-30')`, [fee, institution, party]);
+    await accounts.provisionMember(party);
+    const made = await transfers.create({ idempotencyKey: `fee:${fee}`, kind: 'fee', fromPartyId: party, amount: money(5_000n, 'ILS') }, then);
+    await transfers.apply(made.id, 'submit', then);
+    const [wallet, master] = [await accounts.memberAccount(party, 'wallet', 'ILS'), await accounts.institutionAccount(institution, 'ILS')];
+    await ledger.post({ idempotencyKey: `fee:${fee}`, kind: 'fee', effectiveAt: then, transferId: made.id, postings: [{ accountId: wallet, currency: 'ILS', amountMinor: 5_000n }, { accountId: master, currency: 'ILS', amountMinor: -5_000n }] });
+    return async () => ({ fee: (await fdb.query<{ status: string }>('select status from org.fee_item where id = $1', [fee])).rows[0]!.status, transfer: (await transfers.get(made.id))!.state });
+  }
+  const PAID = { fee: 'paid', transfer: 'settled' };
+
+  it('one run finishes it, and answers the counts of both passes; a run with nothing stopped answers the allowance counts alone', async () => {
+    const read = await stopped();
+    expect(await job.run()).toEqual({ ...ALLOWANCE, fees: { paid: 1, stopped: 0, errors: {} } });
+    expect(await read()).toEqual(PAID);
+    expect(await job.run()).toEqual(ALLOWANCE);
+  });
+
+  it('a fee pass whose rows all failed is still in the answer', async () => {
+    const counts = { paid: 0, stopped: 0, errors: { Error: 1 } };
+    vi.spyOn(app.services.collections, 'finishStopped').mockResolvedValueOnce(counts);
+    expect(await job.run()).toEqual({ ...ALLOWANCE, fees: counts });
+  });
+
+  it('a throw in the allowance pass still runs the fee pass, and is rethrown', async () => {
+    const read = await stopped();
+    vi.spyOn(AllowancePendingJob.prototype, 'run').mockRejectedValueOnce(new Error('allowance pass'));
+    await expect(job.run()).rejects.toThrow('allowance pass');
+    expect(await read()).toEqual(PAID);
+  });
+
+  it('a throw in the fee pass comes after the allowance pass, and is rethrown', async () => {
+    const allowance = vi.spyOn(AllowancePendingJob.prototype, 'run');
+    const fees = vi.spyOn(app.services.collections, 'finishStopped').mockRejectedValueOnce(new Error('fee pass'));
+    await expect(job.run()).rejects.toThrow('fee pass');
+    expect(allowance).toHaveBeenCalledTimes(1);
+    expect(fees).toHaveBeenCalledTimes(1);
+  });
+
+  it('when both throw, the first error is the one rethrown', async () => {
+    vi.spyOn(AllowancePendingJob.prototype, 'run').mockRejectedValueOnce(new Error('allowance pass'));
+    const fees = vi.spyOn(app.services.collections, 'finishStopped').mockRejectedValueOnce(new Error('fee pass'));
+    await expect(job.run()).rejects.toThrow('allowance pass');
+    expect(fees).toHaveBeenCalledTimes(1);
+  });
 });

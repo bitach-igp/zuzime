@@ -12,8 +12,9 @@
 // (REQ-AUTH-006). Its Idempotency-Key is kept in org.allowance_schedule_request with the body's fingerprint, so
 // a retry answers the schedule it made.
 // POST /institutions/{id}/allowance-schedules/{scheduleId}/stop (T-1811) ends a schedule: it leaves the list and starts no
-// run again, its runs and payments stay as they are, and while one of its runs is `running` it answers 409. The stop
-// and a run's start take the schedule's row lock, so of the two at once exactly one succeeds.
+// run again, and while one of its runs is `running`, or a per-diem payment of it is open at the bank, it answers 409. With the stop, every ledger
+// payment of the schedule that is still open ends (T-2112): paid when its journal is posted, else failed; so does a per-diem payment that never
+// started. Its runs stay as they are. The stop, a run's start and a payment take the schedule's row lock, so of two at once one sees the other.
 import { DomainError, isUuidShape, toWire, uuidv7, type Currency } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
@@ -26,7 +27,7 @@ import { isPgError, PG, type Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
-import { lockSchedule, type AllowanceRail } from './allowance/activities.ts';
+import { endOpenPayments, lockSchedule, type AllowanceRail } from './allowance/activities.ts';
 import { preview, run, type AllowanceActivities, type Preview } from './allowance/workflow.ts';
 import { perDiemAccountOf } from '../wallet/member-accounts.ts';
 import { owedByRun, type InstitutionCredit } from './credit.ts';
@@ -49,7 +50,8 @@ function parse(body: unknown): RunRequest {
   // A real calendar day: 2026-02-30 parses to March, so round-trip it.
   if (!DATE.test(date) || new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) !== date) throw new DomainError('VALIDATION_FAILED', 'date must be a calendar date, YYYY-MM-DD');
   if (typeof b['dryRun'] !== 'boolean') throw new DomainError('VALIDATION_FAILED', 'dryRun must be true or false');
-  return { scheduleId, date, dryRun: b['dryRun'] };
+  // One spelling: the id goes into the workflow id and the transfer keys.
+  return { scheduleId: scheduleId.toLowerCase(), date, dryRun: b['dryRun'] };
 }
 
 export interface AllowanceRunDeps {
@@ -251,6 +253,8 @@ export function allowanceRunHandlers(d: AllowanceRunDeps): Record<'runAllowance'
         // Read after the lock: a run that started first is seen here as `running`.
         const running = await tx.query(`select 1 from org.allowance_run where schedule_id = $1 and status = 'running' limit 1`, [id]);
         if (running.rowCount > 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A run of this schedule is in progress', { reason: 'run_in_progress' });
+        // A payment that started first is seen here as its open transfer, with or without a row and whatever its run's status.
+        await endOpenPayments(tx, id, req.now);
         await tx.query('update org.allowance_schedule set active = false where id = $1', [id]);
         await d.audit.record({ actorId: p.partyId, actorRole: 'org_finance', action: 'institution.allowance_schedule.stop', subject: institutionId, reason: 'Allowance schedule stopped', before: { active: true }, after: { active: false }, payload: { institutionId, scheduleId: id } }, req.now, inTx(tx));
       });

@@ -56,6 +56,7 @@ function api(mode: 'on' | 'down' | 'waits' = 'on', name: string | null = 'Dana E
     referral: { mine: () => a({ code: null }) },
     signInMethods: { list: () => a({ methods: [] }) },
     club: { getCapabilities: () => a({ features: { 'wallet.funderLink': true, 'billing.stripe': true } }) },
+    status: { get: () => a({ capabilities: { wallet: 'ok', card: 'ok', p2p: 'ok', fx: 'ok', payouts: 'ok' }, features: {} }) },
     grants: { listAgentGrants: () => a({ items: Array.from({ length: grants }, (_, i) => ({ id: `g${i}` })) }) },
   } as unknown as Api;
 }
@@ -181,7 +182,7 @@ describe('TST-UX-001 the Settings page (T-1945)', () => {
       const box = el.getAttribute('data-testid') === 'home-close' || el.getAttribute('data-testid') === 'home-your-name' ? el : el.firstElementChild!;
       expect(parseFloat(getComputedStyle(box).minHeight), el.getAttribute('data-testid')!).toBeGreaterThanOrEqual(mobileTheme.light.size.touch);
     }
-    expect(controls().length).toBe(15);
+    expect(controls().length).toBe(16);
   });
 
   it('a change of appearance shows without reading again, and a row opens its screen', async () => {

@@ -1,14 +1,17 @@
 // TST-INS-003: allowance runs show a dry-run preview, then execute as one workflow keyed
 // allowance:{schedule}:{date}; a rerun on the same date makes no second payment. TST-INS-004 at
 // the workflow boundary: a run over ₪5,000 waits for a second finance approver.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { AccountService } from '../../ledger/accounts.ts';
 import { PostgresLedger } from '../../ledger/post.ts';
 import { ApprovalService } from '../../approvals/service.ts';
+import type { StepUpService } from '../../auth/step-up.ts';
+import { StaticFlags } from '../../billing/capabilities.ts';
 import { createTestDatabase, type TestDatabase } from '../../test-db.ts';
 import { TransferService } from '../../transfers/service.ts';
 import { AuditService } from '../../audit/service.ts';
+import { allowanceRunHandlers } from '../allowance-runs.ts';
 import { InstitutionCredit } from '../credit.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { KybGate } from '../kyb-gate.ts';
@@ -21,6 +24,8 @@ let ledger: PostgresLedger;
 let accounts: AccountService;
 let approvals: ApprovalService;
 let activities: PostgresAllowanceActivities;
+let transfers: TransferService;
+let credit: InstitutionCredit;
 let institutionId: string;
 const finance1 = uuidv7();
 const finance2 = uuidv7();
@@ -45,7 +50,9 @@ beforeAll(async () => {
   ledger = new PostgresLedger(db);
   accounts = new AccountService(db, ledger);
   approvals = new ApprovalService(db);
-  activities = new PostgresAllowanceActivities(db, ledger, accounts, approvals, new TransferService(db), new InstitutionCredit(db, approvals, new AuditService(db), new KybGate(new InstitutionKyb(db, approvals, new AuditService(db)))), () => now);
+  transfers = new TransferService(db);
+  credit = new InstitutionCredit(db, approvals, new AuditService(db), new KybGate(new InstitutionKyb(db, approvals, new AuditService(db))));
+  activities = new PostgresAllowanceActivities(db, ledger, accounts, approvals, transfers, credit, () => now);
   institutionId = uuidv7();
   await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institutionId]);
   await decideKyb(db, institutionId);
@@ -53,6 +60,8 @@ beforeAll(async () => {
   await db.query(`insert into ops.institution_credit_limit (id, institution_id, currency, limit_minor, approval_id, set_at) values ($1, $2, 'ILS', 10000000, $3, $4)`, [uuidv7(), institutionId, uuidv7(), now]);
 }, 60_000);
 afterAll(async () => db.close());
+
+const stopRow = (id: string) => db.query('update org.allowance_schedule set active = false where id = $1', [id]);
 
 describe('allowance workflow (REQ-INS-003)', () => {
   it('dry run previews members and total without moving money', async () => {
@@ -102,7 +111,6 @@ describe('allowance workflow (REQ-INS-003)', () => {
     expect(done.paid).toBe(2);
   });
 
-  const stopRow = (id: string) => db.query('update org.allowance_schedule set active = false where id = $1', [id]);
   const paidRows = async (wf: string) => ({
     payments: (await db.query('select 1 from org.allowance_payment where workflow_id = $1', [wf])).rowCount,
     transfers: (await db.query('select 1 from ops.transfer where idempotency_key like $1', [`${wf}:%`])).rowCount,
@@ -182,6 +190,185 @@ describe('allowance workflow (REQ-INS-003)', () => {
     expect(attempts.get(members[7]!.memberPartyId)).toBe(3);
     expect(peak).toBeLessThanOrEqual(MAX_PARALLEL);
     expect(peak).toBeGreaterThan(1);
+  });
+});
+
+describe('a stopped schedule leaves no payment open (T-2112, TST-INS-003, REQ-INS-003)', () => {
+  const amount = money(20_000n, 'ILS');
+  /** A run of one member that another attempt's end closed while this one still has the member to pay. */
+  async function closedOver(date: string) {
+    const sched = await schedule(amount.minor, 1);
+    const p = await preview(activities, sched, date);
+    await activities.startRun(p);
+    await activities.startRun(p);
+    await activities.recordRun(p, 'failed', { failures: 1 });
+    const member = p.members[0]!.memberPartyId;
+    const key = `${p.workflowId}:${member}`;
+    return { sched, p, member, key, pay: () => activities.payMember(p.workflowId, key, member, amount, 0) };
+  }
+  const balances = async (member: string) => [
+    await ledger.balance(await accounts.memberAccount(member, 'wallet', 'ILS'), 'ILS'),
+    await ledger.balance(await accounts.institutionAccount(institutionId, 'ILS'), 'ILS'),
+  ];
+  const transferOf = async (key: string) => (await db.query<{ state: string; failure_code: string | null }>('select state, failure_code from ops.transfer where idempotency_key = $1', [key])).rows[0];
+  const journalsOf = async (key: string) => (await db.query('select 1 from ledger.journal where idempotency_key = $1', [`${key}:settle`])).rowCount;
+  const failed = { state: 'failed', failure_code: 'SCHEDULE_STOPPED' };
+  /** The finance stop itself, as the handler runs it. */
+  async function stop(sched: string): Promise<void> {
+    const handlers = allowanceRunHandlers({ activities, credit, flags: new StaticFlags(undefined, { 'institutions.money': true }), staffOf: async () => ({ institutionId, role: 'finance' }), db, identity: { findUsers: async () => new Map() }, stepUp: {} as StepUpService, audit: new AuditService(db) });
+    const r = await handlers.stopAllowanceSchedule({ method: 'POST', path: '', params: { id: institutionId, scheduleId: sched }, query: {}, headers: {}, body: undefined, principal: { partyId: finance1, roles: ['org_finance'], sessionId: 's', deviceId: 'web' }, traceId: 't', now });
+    expect(r.status).toBe(200);
+  }
+
+  it('a payment that arrives after the stop is refused, its transfer failed, with no journal and no money moved', async () => {
+    const x = await closedOver('2026-11-12');
+    const before = await balances(x.member);
+    await stop(x.sched);
+    await expect(x.pay()).rejects.toMatchObject({ name: 'PaymentRejected', reason: 'schedule_stopped' });
+    expect(await transferOf(x.key)).toEqual(failed);
+    expect(await journalsOf(x.key)).toBe(0);
+    expect(await balances(x.member)).toEqual(before);
+    expect(await transfers.reportStuck(now)).toEqual([]);
+    // Asked again, the answer is the same.
+    await expect(x.pay()).rejects.toMatchObject({ name: 'PaymentRejected', reason: 'schedule_stopped' });
+  });
+
+  it('a transfer still submitted when the payment meets the stopped schedule ends failed', async () => {
+    const x = await closedOver('2026-11-13');
+    const t = await transfers.create({ idempotencyKey: x.key, kind: 'allowance', toPartyId: x.member, amount }, now);
+    await transfers.apply(t.id, 'submit', now);
+    await stopRow(x.sched);
+    await expect(x.pay()).rejects.toMatchObject({ reason: 'schedule_stopped' });
+    expect(await transferOf(x.key)).toEqual(failed);
+    expect(await journalsOf(x.key)).toBe(0);
+    expect(await transfers.reportStuck(now)).toEqual([]);
+  });
+
+  it('a transfer whose journal is posted is never failed by a refusal; asked again it answers paid', async () => {
+    const x = await closedOver('2026-11-14');
+    const real = ledger.postNoOverdraft.bind(ledger);
+    const spy = vi.spyOn(ledger, 'postNoOverdraft').mockImplementationOnce(async (input, guard) => {
+      await real(input, guard);
+      throw new PaymentRejected('schedule_stopped');
+    });
+    try {
+      await expect(x.pay()).rejects.toBeInstanceOf(Error);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await transferOf(x.key)).toEqual({ state: 'submitted', failure_code: null });
+    expect(await x.pay()).toMatchObject({ status: 'paid' });
+    expect(await transferOf(x.key)).toEqual({ state: 'settled', failure_code: null });
+  });
+
+  it('a settle that finds its transfer ended failed never answers paid', async () => {
+    const x = await closedOver('2026-11-21');
+    const real = ledger.postNoOverdraft.bind(ledger);
+    const spy = vi.spyOn(ledger, 'postNoOverdraft').mockImplementationOnce(async (input, guard) => {
+      const j = await real(input, guard);
+      await transfers.apply(j.transferId!, 'fail', now, { failureCode: 'SCHEDULE_STOPPED' });
+      return j;
+    });
+    try {
+      await expect(x.pay()).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await transferOf(x.key)).toEqual(failed);
+  });
+
+  it('the stop never turns a paid row back', async () => {
+    const x = await closedOver('2026-11-22');
+    await activities.recordPayment(x.p.workflowId, x.member, x.key, 'paid', 1);
+    await transfers.create({ idempotencyKey: x.key, kind: 'allowance', toPartyId: x.member, amount }, now);
+    await stop(x.sched);
+    expect((await db.query('select status from org.allowance_payment where transfer_key = $1', [x.key])).rows).toEqual([{ status: 'paid' }]);
+  });
+
+  it('a stop between the create and the submit of a payment: the payment is refused as stopped', async () => {
+    const x = await closedOver('2026-11-15');
+    const real = transfers.create.bind(transfers);
+    const spy = vi.spyOn(transfers, 'create').mockImplementationOnce(async (...args) => {
+      const t = await real(...args);
+      await stop(x.sched);
+      return t;
+    });
+    try {
+      await expect(x.pay()).rejects.toMatchObject({ name: 'PaymentRejected', reason: 'schedule_stopped' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await transferOf(x.key)).toEqual(failed);
+    expect(await journalsOf(x.key)).toBe(0);
+  });
+
+  it('a stop between the journal and the settle of a payment: the stop settles it and the payment answers paid', async () => {
+    const x = await closedOver('2026-11-16');
+    const real = ledger.postNoOverdraft.bind(ledger);
+    const spy = vi.spyOn(ledger, 'postNoOverdraft').mockImplementationOnce(async (input, guard) => {
+      const j = await real(input, guard);
+      await stop(x.sched);
+      return j;
+    });
+    try {
+      expect(await x.pay()).toMatchObject({ status: 'paid' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await transferOf(x.key)).toEqual({ state: 'settled', failure_code: null });
+    expect(await journalsOf(x.key)).toBe(1);
+  });
+});
+
+describe('one row per run and per payment (T-2112, TST-INS-003, REQ-INS-003)', () => {
+  const rowsOf = async (scheds: string[]) => ({
+    runs: (await db.query('select * from org.allowance_run where schedule_id = any($1::uuid[]) order by workflow_id', [scheds])).rows,
+    payments: (await db.query('select p.* from org.allowance_payment p join org.allowance_run r on r.workflow_id = p.workflow_id where r.schedule_id = any($1::uuid[]) order by p.workflow_id, p.member_party_id', [scheds])).rows,
+  });
+  const conflict = { code: 'IDEMPOTENCY_CONFLICT' };
+
+  it('a workflow id or a date that belongs to another run is a conflict and changes nothing', async () => {
+    const [a, b] = [await schedule(20_000n, 1), await schedule(20_000n, 1)];
+    const pa = await preview(activities, a, '2026-11-17');
+    const pb = await preview(activities, b, '2026-11-17');
+    const before = await rowsOf([a, b]);
+    for (const other of [
+      { ...pa, workflowId: pb.workflowId },
+      { ...pa, workflowId: workflowId(a, '2026-11-18') },
+      { ...pa, workflowId: `${pa.workflowId}:again` },
+      { ...pa, runDate: '2026-11-18' },
+    ]) {
+      for (const status of ['preview', 'running', 'completed'] as const) await expect(activities.recordRun(other, status)).rejects.toMatchObject(conflict);
+    }
+    expect(await rowsOf([a, b])).toEqual(before);
+  });
+
+  it('a transfer key or a member that belongs to another payment is a conflict and changes nothing', async () => {
+    const sched = await schedule(20_000n, 2);
+    const p = await preview(activities, sched, '2026-11-19');
+    await activities.startRun(p);
+    const [m1, m2] = p.members.map((m) => m.memberPartyId) as [string, string];
+    const key = (m: string) => `${p.workflowId}:${m}`;
+    await activities.recordPayment(p.workflowId, m1, key(m1), 'failed', 1, undefined, 'first');
+    const before = await rowsOf([sched]);
+    await expect(activities.recordPayment(p.workflowId, m2, key(m1), 'paid', 1)).rejects.toMatchObject(conflict);
+    await expect(activities.recordPayment(p.workflowId, m1, key(m2), 'paid', 1)).rejects.toMatchObject(conflict);
+    expect(await rowsOf([sched])).toEqual(before);
+  });
+
+  it('a paid row stays paid; a failed one becomes paid', async () => {
+    const sched = await schedule(20_000n, 1);
+    const p = await preview(activities, sched, '2026-11-20');
+    await activities.startRun(p);
+    const m = p.members[0]!.memberPartyId;
+    const record = (status: 'paid' | 'failed' | 'pending', attempts: number, error?: string) => activities.recordPayment(p.workflowId, m, `${p.workflowId}:${m}`, status, attempts, undefined, error);
+    const row = async () => (await db.query('select status, attempts, error from org.allowance_payment where workflow_id = $1', [p.workflowId])).rows;
+    await record('failed', 1, 'first');
+    await record('paid', 2);
+    expect(await row()).toEqual([{ status: 'paid', attempts: 2, error: null }]);
+    await record('failed', 3, 'late');
+    await record('pending', 3);
+    expect(await row()).toEqual([{ status: 'paid', attempts: 2, error: null }]);
   });
 });
 

@@ -134,6 +134,17 @@ describe('POST /institutions/{id}/allowance-runs (TST-INS-003, T-0607)', () => {
     for (const m of s.members) expect((await app.services.accounts.purses(m)).find((p) => p.currency === 'ILS')!.available.minor).toBe(20_000n);
   });
 
+  it('an upper-case schedule id in a run request writes the same keys as a lower-case one (T-2112)', async () => {
+    const s = await schedule(20_000n, 2);
+    const wf = workflowId(s.id, '2026-11-26');
+    const ask = (scheduleId: string) => runAs(app, tokens.finance1, INST, { scheduleId, date: '2026-11-26', dryRun: false });
+    expect((await ask(s.id.toUpperCase())).body).toMatchObject({ workflowId: wf, status: 'completed', failures: 0 });
+    expect((await ask(s.id)).body).toMatchObject({ workflowId: wf, status: 'completed', failures: 0 });
+    const keys = await db.query<{ idempotency_key: string }>(`select idempotency_key from ops.transfer where kind = 'allowance' and idempotency_key ilike $1 order by idempotency_key`, [`${wf}:%`]);
+    expect(keys.rows.map((x) => x.idempotency_key)).toEqual(s.members.map((m) => `${wf}:${m}`).sort());
+    expect((await db.query('select workflow_id from org.allowance_run where schedule_id = $1', [s.id])).rows).toEqual([{ workflow_id: wf }]);
+  });
+
   it('over ₪5,000 it waits for a second finance member; the requester asking again does not count (REQ-INS-004)', async () => {
     const s = await schedule(300_000n, 2); // ₪6,000
     const body = { scheduleId: s.id, date: '2026-11-12', dryRun: false };
@@ -621,5 +632,58 @@ describe('stop a schedule (T-1811, TST-INS-003)', () => {
     expect((second.body as { id: string }).id).not.toBe(id);
     expect(await create('sched-stop-1', fresh)).toMatchObject({ status: 201, body: first.body });
     expect([await listed(id), await listed((second.body as { id: string }).id)]).toEqual([false, true]);
+  });
+
+  // T-2112: the stop ends, with it, every ledger payment of the schedule that was still open.
+  it('ends every open transfer of the schedule: failed without a journal, settled with one; the rows, the view and one audit row agree (T-2112)', async () => {
+    /** A closed run of three members of `institution`: one transfer `created`, one `submitted`, one `submitted` with its journal posted. */
+    const openRun = async (date: string, institution = INST, spelled = (id: string) => id) => {
+      const s = await schedule(20_000n, 3, institution);
+      // A stored key may carry the schedule id in upper case.
+      const wf = workflowId(spelled(s.id), date);
+      await db.query(`insert into org.allowance_run (workflow_id, schedule_id, run_date, status, member_count, total_minor, currency, failures) values ($1, $2, $3, 'failed', 3, 60000, 'ILS', 2)`, [wf, s.id, date]);
+      const keys = s.members.map((m) => `${wf}:${m}`);
+      const made = [];
+      for (const [i, m] of s.members.entries()) made.push(await app.services.transfers.create({ idempotencyKey: keys[i]!, kind: 'allowance', toPartyId: m, amount: money(20_000n, 'ILS') }, NOW));
+      for (const t of made.slice(1)) await app.services.transfers.apply(t.id, 'submit', NOW);
+      const master = await app.services.accounts.institutionAccount(institution, 'ILS');
+      const wallet = await app.services.accounts.memberAccount(s.members[2]!, 'wallet', 'ILS');
+      const journal = await app.services.ledger.post({ idempotencyKey: `${keys[2]!}:settle`, kind: 'allowance', transferId: made[2]!.id, effectiveAt: NOW, postings: [{ accountId: master, currency: 'ILS', amountMinor: 20_000n }, { accountId: wallet, currency: 'ILS', amountMinor: -20_000n }] });
+      // The second was refused for funds (a failed row, its transfer still open), the first has a pending row and the third none yet.
+      await db.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, updated_at) values ($1, $2, $3, 'failed', 3, 'Not enough', $4), ($1, $5, $6, 'pending', 1, null, $4)`, [wf, s.members[1]!, keys[1]!, NOW, s.members[0]!, keys[0]!]);
+      return { ...s, wf, keys, journal: journal.id };
+    };
+    const transfersOf = async (wf: string) => (await db.query<{ idempotency_key: string; state: string; failure_code: string | null; journal_id: string | null }>('select idempotency_key, state, failure_code, journal_id from ops.transfer where idempotency_key like $1 order by idempotency_key', [`${wf}:%`])).rows;
+    const rowsOf = async (wf: string) => (await db.query<{ transfer_key: string; status: string; journal_id: string | null }>('select transfer_key, status, journal_id from org.allowance_payment where workflow_id = $1 order by transfer_key', [wf])).rows;
+    const everything = async () => ({ ...(await moneyRows()), payments: (await db.query('select * from org.allowance_payment order by workflow_id, member_party_id')).rows, audits: (await db.query('select count(*)::int as n from audit.entry')).rows[0] });
+    const journals = async () => (await db.query('select 1 from ledger.journal')).rowCount;
+
+    const x = await openRun('2026-11-22', INST, (id) => id.toUpperCase());
+    const sibling = await openRun('2026-11-22');
+    const elsewhere = await openRun('2026-11-22', OTHER);
+    const others = async () => [await transfersOf(sibling.wf), await rowsOf(sibling.wf), await transfersOf(elsewhere.wf), await rowsOf(elsewhere.wf)];
+    const [untouched, posted] = [await others(), await journals()];
+
+    expect(await stop(x.id)).toMatchObject(stopped(x.id));
+    const by = new Map((await transfersOf(x.wf)).map((t) => [t.idempotency_key, t]));
+    for (const k of x.keys.slice(0, 2)) expect(by.get(k)).toMatchObject({ state: 'failed', failure_code: 'SCHEDULE_STOPPED', journal_id: null });
+    expect(by.get(x.keys[2]!)).toMatchObject({ state: 'settled', failure_code: null, journal_id: x.journal });
+    expect(await rowsOf(x.wf)).toEqual(
+      [
+        { transfer_key: x.keys[0]!, status: 'failed', journal_id: null },
+        { transfer_key: x.keys[1]!, status: 'failed', journal_id: null },
+        { transfer_key: x.keys[2]!, status: 'paid', journal_id: x.journal },
+      ].sort((a, b) => (a.transfer_key < b.transfer_key ? -1 : 1)),
+    );
+    expect(await history(x.id)).toMatchObject([{ paid: 1, failed: 2, pending: 0, paidTotal: { minor: '20000' } }]);
+    // An earlier refusal keeps what it said.
+    expect((await db.query('select error from org.allowance_payment where transfer_key = any($1::text[]) order by array_position($1::text[], transfer_key)', [x.keys])).rows).toEqual([{ error: 'schedule_stopped' }, { error: 'Not enough' }, { error: null }]);
+    expect(await audited(x.id)).toHaveLength(1);
+    expect(await journals()).toBe(posted);
+    expect(await others()).toEqual(untouched);
+
+    const after = await everything();
+    expect(await stop(x.id)).toMatchObject(stopped(x.id));
+    expect(await everything()).toEqual(after);
   });
 });
