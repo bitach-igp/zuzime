@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createElement, StrictMode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -35,6 +35,9 @@ import TeamPage from '../app/team/page.tsx';
 import { t, type CopyKey } from './i18n.ts';
 import { ACCESS_COOKIE, ACCESS_HEADER, DEVICE_COOKIE, encodeLanding, LANDING_HEADER, REFRESH_COOKIE, STEP_UP_COOKIE } from './session.ts';
 import { beginLink, beginSso, challengeOf, finishReturn, makeVerifier, relayCallback, SSO_VERIFIER_KEY, type SsoResult } from './sso.ts';
+
+// The page waits below allow 10 s for an answer on a loaded runner: the case itself must outlast them.
+vi.setConfig({ testTimeout: 30_000 });
 
 const INSTITUTION = '0192f3a0-0000-7000-8000-000000000001';
 const STATE = 'S'.repeat(43);
@@ -382,9 +385,8 @@ describe('return', () => {
     window.history.replaceState(null, '', `/sso/return${hash}`);
     render(createElement(StrictMode, null, createElement(Return, { locale: 'en' })));
     const atOnce = window.location.hash;
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    // Wait for the page to finish, however long the answer takes.
+    await waitFor(() => expect(screen.getByRole('status').textContent).not.toBe(t('sso.working', 'en')), { timeout: 10_000 });
     return atOnce;
   };
 
@@ -476,10 +478,9 @@ describe('link', () => {
 
   const press = async () => {
     render(createElement(LinkSso, { locale: 'en' }));
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('team-link-sso'));
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    fireEvent.click(screen.getByTestId('team-link-sso'));
+    // Both kinds of case here end on the alert: wait for it, however long the answer takes.
+    await waitFor(() => screen.getByRole('alert'), { timeout: 10_000 });
   };
 
   it('a cancelled passkey confirmation starts nothing and keeps no attempt', async () => {
@@ -606,9 +607,8 @@ describe('link', () => {
   const open = async (hash: string) => {
     window.history.replaceState(null, '', `/sso/return${hash}`);
     render(createElement(StrictMode, null, createElement(Return, { locale: 'en' })));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    // Wait for the page to finish, however long the answer takes.
+    await waitFor(() => expect(screen.getByRole('status').textContent).not.toBe(t('sso.working', 'en')), { timeout: 10_000 });
   };
 
   it('the return page says the account is linked and leads back to the team page', async () => {
