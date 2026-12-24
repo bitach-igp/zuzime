@@ -52,6 +52,7 @@ const fakeFetch: typeof fetch = async (input, init) => {
   if (p === `/admin/credit-limits/${proposal.id}/approve`) return Response.json({ request: { ...proposal, status: 'approved' }, limit: { currency: 'ILS', limit: { minor: '100', currency: 'ILS' } } });
   if (p === `/admin/institutions/${YESHIVA}/staff`) return Response.json({ grant: proposal }, { status: 201 });
   if (p === `/admin/institutions/${YESHIVA}/staff/${MEMBER}/remove`) return Response.json({ partyId: MEMBER, institutionId: YESHIVA, role: 'staff', active: false, createdAt: '2026-11-01T09:00:00Z' });
+  if (p === `/admin/institutions/${YESHIVA}/staff/${MEMBER}/sso-unlink`) return Response.json({ unlinked: true, sessionsRevoked: 2 });
   if (p === `/admin/staff-grants/${proposal.id}/approve`) return Response.json({ grant: { ...proposal, status: 'approved' } });
   if (p === `/admin/customers/${MEMBER}/risk-tier`) return Response.json(riskProposal, { status: 201 });
   if (p.startsWith('/admin/risk-tiers/')) return Response.json({ ...riskProposal, status: p.endsWith('/approve') ? 'approved' : 'rejected' });
@@ -164,7 +165,7 @@ describe('a route handler that calls a guarded operation', () => {
     }
   });
 
-  it('the institution staff route (T-1801) asks for the step-up on all three actions', async () => {
+  it('the institution staff route (T-1801, T-1817) asks for the step-up on all four actions', async () => {
     const POST = await load('institutions/[id]/staff/actions/route.ts');
     const ctx = params({ id: YESHIVA });
     const back = `/institutions/${YESHIVA}/staff`;
@@ -172,6 +173,7 @@ describe('a route handler that calls a guarded operation', () => {
       [{ action: 'add', partyId: MEMBER, role: 'finance', reason: 'r', key: 'form-key-1' }, 'grant_opened'],
       [{ action: 'remove', partyId: MEMBER, reason: 'r' }, 'removed'],
       [{ action: 'approve', grantId: proposal.id }, 'approved'],
+      [{ action: 'unlink', partyId: MEMBER, reason: 'r' }, 'sso_unlinked&sessions=2'],
     ] as [Record<string, string>, string][]) {
       cookie = undefined;
       expect(location(await POST(form(fields), ctx))).toBe(`${back}?error=STEP_UP_REQUIRED`);
@@ -298,7 +300,7 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveFxRate', 'approveKybDecision', 'approveLedgerCorrection', 'approveLegalDocument', 'approvePayoutAccount', 'approveRiskTier', 'approveStaffGrant', 'assignInstitutionStaff', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeFxRate', 'proposeLedgerCorrection', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeRiskTier', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectFxRate', 'rejectLedgerCorrection', 'rejectRiskTier', 'removeInstitutionStaff', 'suspendStaff']);
+    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveFxRate', 'approveKybDecision', 'approveLedgerCorrection', 'approveLegalDocument', 'approvePayoutAccount', 'approveRiskTier', 'approveStaffGrant', 'assignInstitutionStaff', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeFxRate', 'proposeLedgerCorrection', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeRiskTier', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectFxRate', 'rejectLedgerCorrection', 'rejectRiskTier', 'removeInstitutionStaff', 'suspendStaff', 'unlinkInstitutionStaffSso']);
   });
 
   it('no route handler under app/ calls one without the wrapper, and the walk finds the twenty-one that do', () => {

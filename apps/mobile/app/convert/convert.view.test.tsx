@@ -4,14 +4,15 @@ import { ApiError } from '@zuz/sdk';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ReactNative from 'react-native';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { FxApi, FxCloseApi, FxListApi, FxListItem } from '../../src/api.ts';
+import { ApiProvider, type Api, type FxApi, type FxCloseApi, type FxListApi, type FxListItem } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { FlowEndContext, type FlowEnd } from '../../src/flow-end.ts';
 import { createStore } from '../../src/model.ts';
 import { READ_MS, unansweredAsks } from '../../src/unanswered-asks.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { memorySession, SessionProvider } from '../../src/session.ts';
 import { createFxModel, fmt } from './fx.model.ts';
-import { ConvertView } from './index.tsx';
+import ConvertScreen, { ConvertView } from './index.tsx';
 
 beforeEach(() => unansweredAsks.clear());
 afterEach(() => {
@@ -500,5 +501,105 @@ describe('M11 an amount still set aside is unfinished (T-2032)', () => {
     await act(async () => undefined);
     const before = (a: string, b: string) => Boolean(screen.getByTestId(a).compareDocumentPosition(screen.getByTestId(b)) & Node.DOCUMENT_POSITION_FOLLOWING);
     expect([before('fx-item-s', 'fx-amount'), before('fx-item-d', 'fx-amount'), before('fx-amount', 'fx-item-n')]).toEqual([true, true, true]);
+  });
+});
+
+describe('M11 dead ends on the screen (T-1279)', () => {
+  const usd = { minor: '100000', currency: 'USD' };
+  const balances = { items: [{ id: 'a', currency: 'USD', settled: usd, holds: { minor: '0', currency: 'USD' }, available: usd }] as never };
+  const past: FxListItem = { id: 'c1', createdAt: '2026-11-01T09:00:00Z', from: { minor: '10000', currency: 'USD' }, state: 'converted', setAside: false };
+
+  async function shown(locale: Locale, deps: { on: boolean; accounts?: () => Promise<typeof balances> }) {
+    const fx = { conversions: async () => [past] } as unknown as FxApi & FxCloseApi & FxListApi;
+    const model = createFxModel({ fx, accounts: deps.accounts ?? (async () => balances), capabilities: async () => ({ features: { 'fx.enabled': deps.on } }), newKey: () => 'key-00000001', now: () => new Date(0), locale });
+    render(
+      <LocaleProvider value={locale}>
+        <ConvertView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+  }
+
+  it.each(['en', 'he'] as const)('fx.enabled off: the off line and the past conversions, no form and no quote button (%s)', async (locale) => {
+    await shown(locale, { on: false });
+    expect(screen.getByTestId('fx-off').textContent).toContain(COPY[locale]['fx.off']);
+    expect(screen.queryByTestId('fx-amount')).toBeNull();
+    expect(screen.queryByTestId('fx-swap')).toBeNull();
+    expect(screen.queryByTestId('fx-quote')).toBeNull();
+    expect(screen.queryByText(COPY[locale]['fx.subtitle'])).toBeNull();
+    expect(screen.getByTestId('fx-item-c1')).toBeTruthy();
+  });
+
+  it('fx.enabled on: the form and the quote button, no off line', async () => {
+    await shown('en', { on: true });
+    expect(screen.getByTestId('fx-amount')).toBeTruthy();
+    expect(screen.getByTestId('fx-quote')).toBeTruthy();
+    expect(screen.queryByTestId('fx-off')).toBeNull();
+  });
+
+  it.each(['en', 'he'] as const)('balances that could not be read show no figure and can be read again (%s)', async (locale) => {
+    let down = true;
+    await shown(locale, {
+      on: true,
+      accounts: async () => {
+        if (down) throw new ApiError(503, { type: 'about:blank', title: 'x', status: 503, code: 'PROVIDER_UNAVAILABLE' } as never);
+        return balances;
+      },
+    });
+    const figure = () => screen.queryByText(COPY[locale]['pay.home.balance'], { exact: false });
+    expect(screen.getByTestId('fx-balance-failed').textContent).toContain(COPY[locale]['fx.balance.failed']);
+    expect(figure()).toBeNull();
+    // Typing an amount leaves the way to read them again.
+    fireEvent.change(screen.getByTestId('fx-amount'), { target: { value: '5' } });
+    down = false;
+    await act(async () => void fireEvent.click(screen.getByText(COPY[locale]['common.retry'])));
+    expect(screen.queryByTestId('fx-balance-failed')).toBeNull();
+    expect(figure()).toBeTruthy();
+  });
+
+  it('the screen itself reads the flag from the member capabilities', async () => {
+    const api = {
+      fx: { conversions: async () => [] },
+      pay: { listAccounts: async () => balances },
+      club: { getCapabilities: async () => ({ features: { 'fx.enabled': false }, entitlements: {} }) },
+    } as unknown as Api;
+    render(
+      <ApiProvider value={api}>
+        <SessionProvider value={memorySession('d')}>
+          <ConvertScreen />
+        </SessionProvider>
+      </ApiProvider>,
+    );
+    await act(async () => undefined);
+    expect(screen.getByTestId('fx-off')).toBeTruthy();
+  });
+
+  it('fx.enabled off with balances that cannot be read: the off line alone, with nothing to retry', async () => {
+    await shown('en', { on: false, accounts: async () => Promise.reject(new TypeError('Network request failed')) });
+    expect(screen.getByTestId('fx-off')).toBeTruthy();
+    expect(screen.queryByTestId('fx-balance-failed')).toBeNull();
+  });
+
+  it('a result stands alone when the balances cannot be read again after it', async () => {
+    let reads = 0;
+    const fx = {
+      conversions: async () => [],
+      quote: async (i: { from: unknown }) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', quotedAt: new Date(0).toISOString(), expiresAt: new Date(30_000).toISOString() }),
+      convert: async (quoteId: string) => ({ conversionId: 'c1', quoteId, from: { minor: '10000', currency: 'USD' }, total: { minor: '37000', currency: 'ILS' }, status: 'settled' }),
+    } as unknown as FxApi & FxCloseApi & FxListApi;
+    const accounts = async () => (++reads === 1 ? balances : Promise.reject(new TypeError('Network request failed')));
+    const model = createFxModel({ fx, accounts, newKey: () => 'key-00000001', now: () => new Date(0) });
+    render(
+      <RouterProvider value={memoryRouter('/(tabs)/home')}>
+        <ConvertView model={model} />
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    fireEvent.change(screen.getByTestId('fx-amount'), { target: { value: '100' } });
+    await act(async () => void fireEvent.click(screen.getByTestId('fx-quote')));
+    await act(async () => void fireEvent.click(screen.getByTestId('fx-confirm')));
+    expect(reads).toBe(2);
+    expect(screen.getByTestId('flow-done')).toBeTruthy();
+    expect(screen.queryByTestId('fx-balance-failed')).toBeNull();
   });
 });

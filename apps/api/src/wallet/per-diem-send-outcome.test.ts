@@ -10,7 +10,7 @@ import { EntitlementService } from '../billing/entitlements.ts';
 import { MembershipService } from '../billing/memberships.ts';
 import { PlanService } from '../billing/plans.ts';
 import { DatabaseUnavailableError } from '../db.ts';
-import { openCase } from '../ops/cases.ts';
+import { openCase, type CaseKind } from '../ops/cases.ts';
 import { linkRef } from '../ops/external-ref.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import { P2P_ENTITLEMENT, P2pLimitService } from '../p2p/limits.ts';
@@ -116,7 +116,7 @@ const rowOf = async (w: World) => (await sendById(db, w.send.id))!;
 const legId = async (w: World, leg: 'out' | 'in' | 'undo') => (await w.move.transfers.byKey(legKey(w.send.workflowId, leg)))!.id;
 const givenBack = async (w: World) => (await db.query(`select 1 from billing.entitlement_consumption where idempotency_key = $1`, [`${w.send.workflowId}:usage:return`])).rows.length;
 const marker = (w: World) => getMarker(db, SEND_NOTICE_MARKER, w.send.id);
-const openCaseFor = (w: World, kind: string, dedupeKey: string) => openCase(db, { kind, dedupeKey, severity: 'high', payload: { workflowId: w.send.workflowId }, now: NOW });
+const openCaseFor = (w: World, kind: CaseKind, dedupeKey: string) => openCase(db, { kind, dedupeKey, severity: 'high', payload: { workflowId: w.send.workflowId }, now: NOW });
 const resolveCases = (w: World) => db.query(`update ops.case set status = 'resolved' where dedupe_key like '%' || $1`, [w.send.workflowId]);
 
 /** `in` and `undo` both rejected: the compensation is held and a stuck case is open. */

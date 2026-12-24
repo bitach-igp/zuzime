@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import type { Transfer } from '../transfers/service.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { creditCase, creditCaseKey, livePaymentIds, openCreditCase, openPaidAfterExpiryCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, reopenableCase, paidAfterExpiryKey, paidAfterFailureKey, paidTwiceKey, returnedCaseKey, unknownLoadKey, unknownLoadOpen } from './load-cases.ts';
+import { creditCase, creditCaseKey, livePaymentIds, openCreditCase, openPaidAfterExpiryCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, reopenableCase, type ReopenableCase, paidAfterExpiryKey, paidAfterFailureKey, paidTwiceKey, returnedCaseKey, unknownLoadKey, unknownLoadOpen } from './load-cases.ts';
 
 let db: TestDatabase;
 const NOW = new Date('2026-11-02T09:00:00Z');
@@ -105,7 +105,7 @@ describe.each(KINDS)('$name case (T-0765, TST-WAL-003)', (k) => {
 describe('the shared reopen helper and the readers (T-0765)', () => {
   it('reopenableCase answers true for an insert and a reopen, false when left alone', async () => {
     const key = `load-test:${uuidv7(NOW)}`;
-    const args = { kind: 'load_unknown', dedupeKey: key, severity: 'high' as const, payload: { transferId: 'x' }, now: NOW };
+    const args: ReopenableCase = { kind: 'load_unknown', dedupeKey: key, severity: 'high', payload: { transferId: 'x' }, now: NOW };
     expect(await reopenableCase(db, args)).toBe(true);
     expect(await reopenableCase(db, args)).toBe(false);
     await db.query(`update ops.case set status = 'resolved' where dedupe_key = $1`, [key]);
