@@ -445,13 +445,13 @@ describe('The Israel profile row on Home (T-1102)', () => {
 });
 
 describe('T-1946: Home makes no read for the rows that moved to Settings', () => {
-  it('reads no referral and no sign-in methods, and keeps no flag for funding links', async () => {
+  it('reads no referral, sign-in methods or capabilities, and keeps no flag for their rows (T-2056: the family rows too)', async () => {
     const calls: string[] = [];
     const extra = { referral: { mine: async () => void calls.push('referral') }, signInMethods: { list: async () => void calls.push('methods') } };
-    const m = createHomeModel({ ...fakes(), ...extra, capabilities: async () => ({ features: { 'wallet.funderLink': true } }), router: memoryRouter(), now: () => NOW } as never);
+    const m = createHomeModel({ ...fakes(), ...extra, capabilities: async () => (calls.push('capabilities'), { features: { 'wallet.funderLink': true, 'billing.stripe': true } }), router: memoryRouter(), now: () => NOW } as never);
     await m.load();
     expect(calls).toEqual([]);
-    for (const gone of ['referralAvailable', 'signInMethodsAvailable', 'fundingLinksAvailable']) expect(m.store.get()).not.toHaveProperty(gone);
+    for (const gone of ['referralAvailable', 'signInMethodsAvailable', 'fundingLinksAvailable', 'funderAvailable']) expect(m.store.get()).not.toHaveProperty(gone);
   });
 });
 
@@ -479,24 +479,6 @@ describe('The per-diem rows on Home (T-1358, TST-WAL-013)', () => {
     const m = createHomeModel({ ...fakes(), router: memoryRouter(), now: () => NOW });
     await m.load();
     expect(m.store.get().perDiems).toEqual([]);
-  });
-});
-
-describe('The family and funder rows on Home (T-1173)', () => {
-  const caps = (features: Record<string, boolean>) => async () => ({ features, entitlements: {} });
-  const load = async (capabilities?: () => Promise<{ features: Record<string, boolean>; entitlements: Record<string, never> }>) => {
-    const m = createHomeModel({ ...fakes(), ...(capabilities ? { capabilities } : {}), router: memoryRouter(), now: () => NOW });
-    await m.load();
-    return m.store.get();
-  };
-
-  it('shows only while billing.stripe is on in the capabilities; off, a failed read or a build with no probe hides the rows, and Home still loads', async () => {
-    expect(await load(caps({ 'billing.stripe': true }))).toMatchObject({ mode: 'ready', funderAvailable: true });
-    expect(await load(caps({ 'billing.stripe': false, 'billing.applePay': true }))).toMatchObject({ mode: 'ready', funderAvailable: false });
-    expect(await load(caps({}))).toMatchObject({ mode: 'ready', funderAvailable: false });
-    expect(await load(() => Promise.reject(problem('PROVIDER_UNAVAILABLE', 503)))).toMatchObject({ mode: 'ready', funderAvailable: false });
-    expect(await load(() => Promise.reject(new TypeError('offline')))).toMatchObject({ mode: 'ready', funderAvailable: false });
-    expect(await load()).toMatchObject({ mode: 'ready', funderAvailable: false });
   });
 });
 
