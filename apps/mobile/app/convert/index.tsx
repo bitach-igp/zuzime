@@ -1,7 +1,7 @@
 // M11 convert: amount and direction, a quote with rate, markup and total counting down 30 seconds,
 // convert under the passkey step-up; an expired quote is replaced on its own. With the flag off there is
 // a line saying so in place of the form; balances that could not be read can be read again (T-1279).
-import { useEffect, useMemo } from 'react';
+import { useContext, useEffect, useMemo } from 'react';
 import { Platform, Pressable, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
 import { subjectOf, useApi, type FxListItem } from '../../src/api.ts';
@@ -10,6 +10,9 @@ import { useNow } from '../../src/clock.ts';
 import { Banner, Button, Card, Icon, ListRow, Screen, SectionTitle, Skeleton, TextField, Txt, type IconName, type TileTint } from '../../src/components/index.ts';
 import { intlLocale, isRtl, onward, t, useLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { ConsentGateContext } from '../../src/consent.ts';
+import { RouterContext } from '../../src/navigation.ts';
+import { createRefusals } from '../../src/refusals.ts';
 import { useTheme } from '../../src/theme.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
@@ -20,9 +23,12 @@ export function useFxModel(): FxModel {
   const locale = useLocale();
   const now = useNow();
   const session = useSession();
+  // The app's root always provides both; a screen drawn without a router has no consent screen to go to.
+  const router = useContext(RouterContext);
+  const gate = useContext(ConsentGateContext);
   return useMemo(
-    () => createFxModel({ fx: api.fx, accounts: () => api.pay.listAccounts(), capabilities: async () => api.club.getCapabilities(), newKey: uuidv7, now, locale, member: () => subjectOf(session.accessToken()) ?? '' }),
-    [api, locale, now, session],
+    () => createFxModel({ ...(router ? { refusals: createRefusals({ gate, router, locale }) } : {}), fx: api.fx, accounts: () => api.pay.listAccounts(), capabilities: async () => api.club.getCapabilities(), newKey: uuidv7, now, locale, member: () => subjectOf(session.accessToken()) ?? '' }),
+    [api, locale, now, session, router, gate],
   );
 }
 
