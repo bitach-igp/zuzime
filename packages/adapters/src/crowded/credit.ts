@@ -15,18 +15,27 @@
 //   lives in the `KeyLedger`; a `pending` answer resumes from it, never from the new input.
 // - The `KeyLedger` may keep the first write of a key for good, so nothing here is ever rewritten (T-2006). Each step is a key of its own,
 //   written once, and whoever writes it first decides for every process: `credit:key:<key>` (what the key is bound to),
-//   `credit:slot:<g>:<load>` (attempt `g` of a load: its key and memo), `credit:released:<key>`, `credit:book:<key>` (either "the book
-//   payment may be sent" or the refusal that forbids it), `credit:final:<key>` (the answer) and `credit:credited:<load>`.
-// - The wire keys are ours and derived (UUID v4, `bookWireKey`): `credit:release:` + key for the release, and for the book payment the
-//   leg key is `bookWireKey('credit:', key)`, to which the mirror adds its own `mirror:` namespace, so a mirror leg and a credit of one
+//   `credit:slot:<g>:<load>` (attempt `g` of a load: its key and memo), `credit:release:<g>:<load>` (release claim `g` of a load: the key
+//   that made it and the wire key it goes under), `credit:release-rejected:<g>:<load>` (the vendor rejected claim `g`),
+//   `credit:released:<load>`, `credit:book:<key>` (either "the book payment may be sent" or the refusal that forbids it),
+//   `credit:final:<key>` (the answer) and `credit:credited:<load>`.
+// - The wire keys are ours and derived (UUID v4, `bookWireKey`): `credit:release:` + the claiming key for a release, and for the book
+//   payment the leg key is `bookWireKey('credit:', key)`, to which the mirror adds its own `mirror:` namespace, so a mirror leg and a credit of one
 //   workflow id never share a wire key. (The release replay is an ASSUMPTION: Crowded may not replay a reused `release-funds` key, and
 //   that cannot be probed while the 403 stands. So a release is only re-sent when the payment still reads `isReleased: false`.)
+// - A load has one release in all (T-2111): the claim is written before the send and names the wire key, and only the key that made the
+//   claim sends under it. Another key reuses a recorded outcome, or goes on when the payment reads `isReleased: true`; otherwise it
+//   answers `pending` and sends nothing. Claim `g + 1`, with a new wire key, exists only after a recorded rejection of claim `g`.
+//   `isReleased: false` alone never starts another release. A recorded rejection is the answer of the key that made the claim.
 // - The book payment is made through the `MirrorPort` that is passed in (no second book client). Its memo is `load-credit:<load ref>:a<n>`,
 //   at most 80 ASCII characters, unique per load AND attempt, no member text; `n` is the suffix of `{wf}:credit:{n}` when the key has one
 //   and is unused for the load, else the next free number. An unknown outcome (`pending`, a lost answer) is resolved by `readBack` on that
-//   memo before anything is resent, and the same leg key is the only one ever resent. A key of another attempt on a load whose earlier
-//   attempt is still open never books: it reads the earlier one back and answers `pending` unless it settled. A load takes attempt `g`
-//   only when every attempt before it was refused, and claims it (`putIfAbsent`) before any money call.
+//   memo before anything is resent, and the same leg key is the only one ever resent. A load takes attempt `g` only when every attempt
+//   before it was refused, and claims it (`putIfAbsent`) before any money call.
+// - An earlier attempt that recorded neither "may be sent" nor a refusal is closed by a later key of its load (T-2111): that key writes
+//   the refusal NOT_SENT under the earlier attempt's gate, and the first writer of the gate decides for every process. NOT_SENT is final
+//   for the earlier key. An earlier attempt whose book payment may have been sent is never booked beside: the later key reads it back and
+//   answers `pending` unless it settled. An attempt that finds its own gate written before it sends a release claims none and sends none.
 // - The credit is per load: a load already credited answers `credited` for any key without a final answer and moves nothing more. Calls
 //   on one key, and on one load, run one at a time in this process; across processes the write-once keys above decide. A ledger with no
 //   `putIfAbsent` gets a read then a write, which holds in one process only.
@@ -34,9 +43,10 @@
 //   must read `open` at the vendor, else the credit is refused ACCOUNT_UNAVAILABLE and nothing moves (a ref the vendor does not know is
 //   refused NOT_FOUND). It is checked again on a resumed call that has not booked yet; once the book payment has been sent it is not.
 //   If it froze after a release, the released money stays in the chapter's account.
-// - Only a load that reads `succeeded` is credited. A load on hold (an ACH before its hold date) is refused NOT_SUCCEEDED: the port says
-//   money on hold is never credited. `CrowdedFunding.getLoad` reads an ACH `succeeded` once its hold date has passed (T-0745), so
-//   the caller (T-0705) credits it after that date and not before.
+// - Only a load that reads `succeeded` is credited: it is read again before a release and again right before "may be sent" is written,
+//   whichever call claimed the attempt. A read with no answer sends nothing and leaves the gate unwritten. A load on hold (an ACH before
+//   its hold date) is refused NOT_SUCCEEDED: the port says money on hold is never credited. `CrowdedFunding.getLoad` reads an ACH
+//   `succeeded` once its hold date has passed (T-0745), so the caller (T-0705) credits it after that date and not before.
 // - Errors: fixed text, never vendor text, a name, a mobile or an url.
 import { money, type Money } from '@zuz/domain';
 import { FundingError, MirrorError, type CreditResult, type LoadStatus, type MirrorLeg, type MirrorLegResult, type MirrorPort } from '@zuz/ports';
@@ -82,6 +92,12 @@ interface Binding {
 interface Slot {
   key: string;
   memo: string;
+}
+
+/** Written once per load and claim number, before a release is sent: only `key` sends that release, under `wire`. */
+interface ReleaseClaim {
+  key: string;
+  wire: string;
 }
 
 /** Written once per key, before the book payment: it may be sent, or the refusal that means it never is. */
@@ -149,7 +165,9 @@ async function withKey(deps: CreditDeps, input: { loadId: string; accountRef: st
 }
 
 const bindingKey = (key: string): string => `credit:key:${key}`;
-const releasedKey = (key: string): string => `credit:released:${key}`;
+const releasedKey = (loadRef: string): string => `credit:released:${loadRef}`;
+const releaseClaimKey = (loadRef: string, g: number): string => `credit:release:${g}:${loadRef}`;
+const rejectedKey = (loadRef: string, g: number): string => `credit:release-rejected:${g}:${loadRef}`;
 const gateKey = (key: string): string => `credit:book:${key}`;
 const finalKey = (key: string): string => `credit:final:${key}`;
 const slotKey = (loadRef: string, g: number): string => `credit:slot:${g}:${loadRef}`;
@@ -221,7 +239,7 @@ async function claimAttempt(deps: CreditDeps, key: string, b: Binding, known: Cr
       slot = (await once(deps, slotKey(b.loadRef, g), { key, memo: memoFor(b.loadRef, n) })).value;
     }
     if (slot.key === key) return slot;
-    // Another attempt may still be moving money: never book beside it.
+    // An earlier attempt: closed if it has not recorded a send, read back if it has. Never booked beside.
     const prior = await settlePrior(deps, b.loadRef, slot);
     if (prior?.status === 'credited') return { answer: prior };
     if (prior?.status !== 'refused') return { answer: pending };
@@ -233,8 +251,8 @@ async function claimAttempt(deps: CreditDeps, key: string, b: Binding, known: Cr
 async function settlePrior(deps: CreditDeps, loadRef: string, slot: Slot): Promise<CreditResult | undefined> {
   const final = await read<CreditResult>(deps, finalKey(slot.key));
   if (final) return final;
-  const gate = await read<Gate>(deps, gateKey(slot.key));
-  if (!gate) return undefined;
+  // With no gate yet, this writes the refusal there: the earlier attempt can send nothing after it.
+  const gate = (await once<Gate>(deps, gateKey(slot.key), { refused: refused('NOT_SENT') })).value;
   if ('refused' in gate) return finish(deps, slot.key, loadRef, gate.refused);
   const b = await read<Binding>(deps, bindingKey(slot.key));
   if (!b) return undefined;
@@ -273,12 +291,15 @@ async function proceed(deps: CreditDeps, key: string, b: Binding, known: CreditL
     const status = await accountStatus(deps, a.accountRef);
     if (status !== 'open') return stop(refused(status));
 
-    if (deps.fundHolding && !(await read(deps, releasedKey(key)))) {
-      const view = known ?? (await deps.loadPayment(a.loadId));
+    if (deps.fundHolding && !(await read(deps, releasedKey(a.loadRef)))) {
+      const view = await deps.loadPayment(a.loadId);
+      if (view.status !== 'succeeded') return stop(refused('NOT_SUCCEEDED'));
       const out = await release(deps, key, a, view);
       if (out !== 'released') return out.status === 'refused' ? stop(out) : out;
-      await once(deps, releasedKey(key), true);
+      await once(deps, releasedKey(a.loadRef), true);
     }
+    // The load as it reads now. A read with no answer throws here: nothing is booked and no gate is written.
+    if ((await deps.loadPayment(a.loadId)).status !== 'succeeded') return stop(refused('NOT_SUCCEEDED'));
     const sending = await once<Gate>(deps, gateKey(key), { send: true });
     if ('refused' in sending.value) return done(sending.value.refused);
     if (!sending.mine) {
@@ -350,16 +371,38 @@ async function isReleased(deps: CreditDeps, paymentId: string, at: Date): Promis
   return unavailable();
 }
 
+/** What a written gate means for an attempt that has not sent its release: its refusal, or `pending` where the send is recorded. */
+async function gateAnswer(deps: CreditDeps, key: string): Promise<CreditResult | undefined> {
+  const gate = await read<Gate>(deps, gateKey(key));
+  return gate && ('refused' in gate ? gate.refused : pending);
+}
+
 /**
- * Release the held funds for the amount, once. `released` when they are (the payment already reads `isReleased`, or the release reported
- * Sent); otherwise the credit's answer (pending, a refusal) or a throw (nothing was sent, or fund holding is off).
+ * Release the held funds for the amount, once for the load. `released` when they are (the payment already reads `isReleased`, or the
+ * release reported Sent); otherwise the credit's answer (pending, a refusal) or a throw (nothing was sent, or fund holding is off).
  */
 async function release(deps: CreditDeps, key: string, a: Attempt, view: CreditLoadView): Promise<'released' | CreditResult> {
   if (!view.paymentId || !view.paymentAt) return unavailable();
+  // The load's current claim number: the first with no recorded rejection.
+  let g = 0;
+  for (; ; g++) {
+    const rejected = await read<CreditResult>(deps, rejectedKey(a.loadRef, g));
+    if (!rejected) break;
+    if ((await read<ReleaseClaim>(deps, releaseClaimKey(a.loadRef, g)))?.key === key) return rejected;
+  }
   if (await isReleased(deps, view.paymentId, view.paymentAt)) return 'released';
+  // A later key may have closed this attempt since it began: a closed attempt claims no release and sends none.
+  const before = await gateAnswer(deps, key);
+  if (before) return before;
+  const claim = (await once<ReleaseClaim>(deps, releaseClaimKey(a.loadRef, g), { key, wire: bookWireKey('credit:release:', key) })).value;
+  // Read again, so an attempt closed while it claimed sends nothing.
+  const after = await gateAnswer(deps, key);
+  if (after) return after;
+  // Another key's claim with no recorded outcome: that key alone sends it. This one waits for the payment to read released.
+  if (claim.key !== key) return pending;
   let data: unknown;
   try {
-    data = (await deps.client.post(`/chapters/${deps.chapterId}/payments/release-funds`, { amount: Number(a.amount), idempotencyKey: bookWireKey('credit:release:', key) })).data;
+    data = (await deps.client.post(`/chapters/${deps.chapterId}/payments/release-funds`, { amount: Number(a.amount), idempotencyKey: claim.wire })).data;
   } catch (e) {
     if (e instanceof CrowdedApiError) {
       // Only the "not enabled" 403 names fund holding; any other 403, a 401 and a 429 are the plain outage answer. A 400 or 422 is a
@@ -376,7 +419,8 @@ async function release(deps: CreditDeps, key: string, a: Attempt, view: CreditLo
   if (status === 'sent') return 'released';
   if (status === 'rejected') {
     const code = isRecord(data) && typeof data['reasonCode'] === 'string' ? data['reasonCode'].toLowerCase() : '';
-    return refused(code === 'insufficientfunds' ? 'INSUFFICIENT_FUNDS' : code === 'accountclosed' || code === 'accountfrozen' ? 'ACCOUNT_UNAVAILABLE' : 'PAYMENT_FAILED');
+    const rejection = refused(code === 'insufficientfunds' ? 'INSUFFICIENT_FUNDS' : code === 'accountclosed' || code === 'accountfrozen' ? 'ACCOUNT_UNAVAILABLE' : 'PAYMENT_FAILED');
+    return (await once(deps, rejectedKey(a.loadRef, g), rejection)).value;
   }
   return pending;
 }
