@@ -7,7 +7,7 @@
 // - a grant revoked from the grants screen refreshes nothing; the endpoint takes a form body and answers OAuth's
 //   own JSON errors; with mcp.enabled off, 404;
 // - a blocked client's code and refresh token trade for nothing (T-1873).
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { uuidv7 } from '@zuz/domain';
@@ -166,7 +166,7 @@ describe('TST-AGT-011: the token endpoint (T-1016)', () => {
     const staff = { partyId: uuidv7(NOW), role: 'compliance' };
     const clients = new AssistantClientAdmin(db, app.services.cimd, app.services.audit);
     // The row alone leaves the grants active: the exchange reads the client's status itself.
-    if (how === 'a staff block') await clients.block(CLIENT, 'Reported', staff, NOW);
+    if (how === 'a staff block') await clients.block(CLIENT, 'Reported', staff, randomUUID(), NOW);
     else await db.query(`update agent.client set status = 'blocked' where client_id = $1`, [CLIENT]);
     try {
       const before = await tokens();
@@ -180,7 +180,7 @@ describe('TST-AGT-011: the token endpoint (T-1016)', () => {
       const row = await db.query<{ rotated_at: unknown }>('select rotated_at from agent.refresh_token where token_hash = $1', [createHash('sha256').update(t.refresh_token).digest()]);
       expect(row.rows).toEqual([{ rotated_at: null }]);
     } finally {
-      await clients.unblock(CLIENT, 'Cleared', staff, NOW);
+      await clients.unblock(CLIENT, 'Cleared', staff, randomUUID(), NOW);
     }
   });
 

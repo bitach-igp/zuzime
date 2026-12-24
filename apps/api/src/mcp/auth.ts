@@ -1,9 +1,12 @@
 // Token validation for /mcp (T-1002, REQ-AGT-002, REQ-AGT-005): audience-bound JWTs from the
 // authorization server, scope tiers, and the grant's live status (revocation effective within
 // 60 s because this reads the grant row on every call, never a cache older than that).
+// The use of a grant is recorded only while the grant, its client and its account allow it (T-2117): a call that waits for a revocation, a
+// block or a closure is judged by what that committed.
 import { jwtVerify, type CryptoKey, type JWK, type JWTPayload, createLocalJWKSet } from 'jose';
 import { SCOPES, type ScopeTier } from '@zuz/ports';
 import type { Database } from '../db.ts';
+import { GRANT_PARTY_NOT_CLOSED_SQL } from '../oauth/grants.ts';
 
 export interface AgentPrincipal {
   grantId: string;
@@ -65,8 +68,25 @@ export class McpTokenValidator {
     if (g.account_status === 'closed') return { ok: false, reason: 'account closed' };
     // A token can never carry more than the grant allows.
     const effective = scopes.filter((s) => g.scopes.includes(s) && s in SCOPES);
-    await this.db.query('update agent.grant set last_used_at = $2 where id = $1', [grantId, now]);
+    if (!(await this.recordUse(grantId, g.party_id, now))) return { ok: false, reason: 'access ended' };
     return { ok: true, principal: { grantId, clientId, partyId: g.party_id, scopes: effective, memberPartyIds: [g.party_id] } };
+  }
+
+  /**
+   * Records the call on the grant, or answers false. The account row is shared first (the order of a consent and a recovery), so a
+   * closure commits before the update reads it or waits for this commit. The update waits for a revocation or a block on the grant row
+   * and reads that row again. It takes no lock on the client row, which a block holds while it waits for the grant.
+   */
+  private recordUse(grantId: string, partyId: string, now: Date): Promise<boolean> {
+    return this.db.transaction(async (tx) => {
+      await tx.query('select 1 from identity.user_account where party_id = $1 for share', [partyId]);
+      const used = await tx.query(
+        `update agent.grant g set last_used_at = $2 where g.id = $1 and g.status = 'active' and ${GRANT_PARTY_NOT_CLOSED_SQL}
+            and exists (select 1 from agent.client c where c.client_id = g.client_id and c.status = 'active')`,
+        [grantId, now],
+      );
+      return used.rowCount > 0;
+    });
   }
 }
 
