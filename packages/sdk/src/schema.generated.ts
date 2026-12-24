@@ -16025,6 +16025,8 @@ export interface operations {
                             readonly memberName?: string;
                             /** Format: uuid */
                             readonly memberPartyId: string;
+                            /** @description The plan's name */
+                            readonly planName?: string;
                             /** @enum {string} */
                             readonly role: "funder" | "member";
                         })[];

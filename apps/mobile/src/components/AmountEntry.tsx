@@ -1,10 +1,11 @@
 // The large amount of the send and request screens (T-1948): the currency control when there are two purses, one input with the
 // currency sign before it, and a line under it where an amount problem takes its place. What is typed is passed on as typed.
+// Once the input is left, a finished amount is shown with two decimals (T-2053); the text passed on does not change.
 // The size follows the width and the phone's text size (`fitFontSize`), as small as the whole amount needs: the input is one line, so
 // a number is never broken, and no digit is scrolled out of sight.
-import { useEffect, useRef, type ComponentRef } from 'react';
-import { AccessibilityInfo, Platform, Pressable, StyleSheet, TextInput, useWindowDimensions, View } from 'react-native';
-import type { Currency } from '@zuz/domain';
+import { useEffect, useRef, useState, type ComponentRef } from 'react';
+import { AccessibilityInfo, Keyboard, Platform, Pressable, StyleSheet, TextInput, useWindowDimensions, View } from 'react-native';
+import { parseMajor, type Currency } from '@zuz/domain';
 import { fitFontSize } from '../fit-text.ts';
 import { fontStack } from '../font-stack.ts';
 import { t, useLocale, type CopyKey, type Locale } from '../i18n.ts';
@@ -27,6 +28,12 @@ export const problemWords = (p: { key: CopyKey; vars?: Record<string, string | n
 /** The size, before the phone's text size is applied, at which the sign and the amount fit `width`. */
 export const amountSize = (text: string, base: number, width: number, fontScale: number): number =>
   fitFontSize({ text, base, width, fontScale, min: 1 });
+
+/** `50` as `50.00`: only a plain amount the pay model reads, so what is shown stands for the same minor units. */
+function twoDecimals(value: string, currency: Currency): string {
+  const m = /^([\d,]+)(?:\.(\d{1,2}))?$/.exec(value);
+  return m && parseMajor(value, currency) !== undefined ? `${m[1]}.${(m[2] ?? '').padEnd(2, '0')}` : value;
+}
 
 /** An amount of this many whole digits or more is hard to count in the input, where it has no separators. */
 const LONG = 7;
@@ -66,16 +73,24 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
   const { width, fontScale } = useWindowDimensions();
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const name = (c: Currency) => t(c === 'USD' ? 'pay.amount.dollars' : 'pay.amount.shekels', locale);
+  const [typing, setTyping] = useState(false);
+  const shown = typing ? value : twoDecimals(value, currency);
   const type = th.typography.moneyEntry;
   const sign = SIGN[currency];
   const room = width - 2 * th.layout.gutter.mobile - 2 * CARET;
-  const size = amountSize(`${sign}${value || '0'}`, type.fontSize, room, fontScale);
+  const size = amountSize(`${sign}${shown || '0'}`, type.fontSize, room, fontScale);
   const digits = { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale), letterSpacing: (size * type.letterSpacing) / type.fontSize };
 
-  const long = groupedLong(value);
+  const long = groupedLong(shown);
   const grouped = long === undefined ? undefined : `${sign}${long}`;
   const small = th.typography.label;
   const groupedSize = grouped === undefined ? small.fontSize : amountSize(grouped, small.fontSize, room, fontScale);
+
+  // A keyboard put away (Android's back) leaves the input focused; the amount is finished then too.
+  useEffect(() => {
+    const hidden = Keyboard.addListener('keyboardDidHide', () => input.current?.blur());
+    return () => hidden.remove();
+  }, []);
 
   // iOS reads no live region.
   useEffect(() => {
@@ -104,14 +119,16 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
           {/* Unseen: it gives the input the width of what is typed. */}
           <View aria-hidden accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
             <Txt variant="moneyEntry" style={[digits, styles.unseen]}>
-              {value || '0'}
+              {shown || '0'}
             </Txt>
           </View>
           <TextInput
             ref={input}
             accessibilityLabel={`${t('pay.amount.label', locale)}, ${name(currency)}`}
             testID={testID}
-            value={value}
+            value={shown}
+            onFocus={() => setTyping(true)}
+            onBlur={() => setTyping(false)}
             onChangeText={(text) => {
               if (!locked) onChangeText(text);
             }}

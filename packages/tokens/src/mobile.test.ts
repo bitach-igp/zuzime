@@ -51,6 +51,8 @@ const textPairs: readonly Pair[] = [
 
 const nonTextPairs: readonly Pair[] = [
   ...on('border.strong', 'bg.canvas', 'bg.surface'),
+  // The knob of a switch that is off, on its track (T-2053).
+  ...on('switch.thumbOff', 'border.strong'),
   ...on('border.focus', 'bg.canvas', 'bg.surface'),
   ...on('icon.muted', 'bg.surface'),
   ...on('text.disabled', 'bg.surface'),
