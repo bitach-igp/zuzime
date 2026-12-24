@@ -122,7 +122,6 @@ Date: 2026-12-24. Every file in `apps/mobile/app/wallet/*.tsx` and `apps/mobile/
 | Home and the family view offer Add money while the wallet is `ok` also when no method can be offered (no payment sheet is bound, and `funding.ach` is off); the screen then says adding money is not available here | `app/(tabs)/home.model.ts`, `app/funder/family.tsx` | new card needed, before `wallet.enabled` turns on |
 | Auto-reload offers Apple Pay and Google Pay on every platform, apart from the saved method chosen | `app/fund/auto-reload.tsx` | new card needed, before `wallet.enabled` turns on |
 
-<<<<<<< HEAD
 ## Assistant screens (T-1276)
 
 Date: 2026-12-24. `app/connect/[id].tsx`, `connect.model.ts`, every file in `app/settings/assistants/*.tsx` and the two models beside them were read in full. Nothing was rendered on a device; the new Hebrew is unreviewed. `mcp.enabled` stays off; the tests run the screens with it off and on. The tests are the `T-1276` blocks of the three `*.model.test.ts` files.
@@ -137,7 +136,7 @@ Date: 2026-12-24. `app/connect/[id].tsx`, `connect.model.ts`, every file in `app
 |---|---|---|
 | A scope of a product that is off for the member (card, eSIM, wallet, transfers) is not offered, whatever its tier's flag says | `app/connect/connect.model.ts` | new card needed, before `mcp.enabled` turns on |
 | An approved load that waits on a payment step can be finished from the app | `app/settings/assistants/proposal.tsx` | new card needed, before `mcp.money.propose` turns on |
-=======
+
 ## Pay screens (T-1281)
 
 Date: 2026-12-24. `recipient.tsx`, `amount.tsx`, `confirm.tsx`, `request.tsx`, `split.tsx`, `inbox.tsx`, `qr.tsx` and `pay.model.ts` in `apps/mobile/app/pay/` were read in full. Nothing was rendered on a device; the new Hebrew is unreviewed. The tests are the `T-1281` blocks of `pay.model.test.ts` and `confirm.view.test.tsx`. No flag changed.
@@ -155,7 +154,6 @@ Date: 2026-12-24. `recipient.tsx`, `amount.tsx`, `confirm.tsx`, `request.tsx`, `
 | What | Where | Verdict |
 |---|---|---|
 | The My code row of the Pay home shows whatever `p2p.scanCode` says; with it off the row opens the line above | `app/pay/index.tsx` | new card needed, if the row is to be hidden |
->>>>>>> origin/main
 
 ## Found, not fixed here
 
