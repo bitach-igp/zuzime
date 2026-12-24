@@ -279,7 +279,10 @@ describe('T-0931 ops queue model', () => {
       expect(actionsFor(suspense({ id: k, kind: k, payload: {} }), SUPPORT), k).toEqual({ assign: false, resolve: false, dismiss: false, record: false });
     }
     const [fee, funding] = [KIND_WORDS.us_fee_collection.hint, KIND_WORDS.us_funding_failed.hint];
-    for (const reason of ['amount_mismatch', 'paid_twice', 'refunded', 'paid_after_waive', 'page_unclear', 'page_not_linked']) expect(fee).toContain(reason);
+    for (const reason of ['amount_mismatch', 'paid_twice', 'refunded', 'paid_after_waive', 'recorded_for_another_fee', 'page_unclear', 'page_not_linked']) expect(fee).toContain(reason);
+    // T-2114: a payment reference counts for one fee.
+    expect(fee).toContain('recorded_for_another_fee: the payment is already recorded for another fee, so the fee named now was not marked paid');
+    expect(fee).toContain('Compare the payment at the provider with both fees and settle it by hand');
     // T-2015: the fee may have been paid first either way.
     expect(fee).toContain('paid_twice: the fee was already paid, from a Zuz wallet or at the provider; first check that the earlier payment still stands');
     // T-2018: what a returned payment leaves, and what a person does about it.
