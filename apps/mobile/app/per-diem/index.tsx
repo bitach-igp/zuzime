@@ -79,25 +79,31 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
   const title = funder ? (s.memberName ? t('perDiem.funded.title', locale, { name: s.memberName }) : t('perDiem.funded.titleNoName', locale)) : t('perDiem.title', locale);
   const subtitle = s.institutionName ? t('perDiem.at', locale, { institution: s.institutionName }) : undefined;
   const head = { title, ...(subtitle ? { subtitle } : {}) };
+  // Every state of the screen waits for a write that is out, a cancel included.
+  const writing = s.busy || s.funderBusy || s.cancelling !== undefined;
+  // T-2057: the sends and a held one's cancel need no read of the account at the bank, so they do not wait for the report.
+  const sends = funder ? null : <SendsSection model={model} />;
 
   if (s.mode === 'loading') {
     return (
-      <Screen writing={s.busy || s.funderBusy} {...head} testID="screen-per-diem">
+      <Screen writing={writing} {...head} testID="screen-per-diem">
         <Skeleton />
+        {sends}
       </Screen>
     );
   }
   if (s.mode === 'off' || s.mode === 'missing') {
     return (
-      <Screen writing={s.busy || s.funderBusy} title={title} testID="screen-per-diem-off" footer={<Button label={t('tabs.home', locale)} onPress={model.goHome} testID="per-diem-home" />}>
+      <Screen writing={writing} title={title} testID="screen-per-diem-off" footer={<Button label={t('tabs.home', locale)} onPress={model.goHome} testID="per-diem-home" />}>
         <EmptyState title={t('perDiem.title', locale)} body={t('perDiem.off', locale)} />
       </Screen>
     );
   }
   if (s.mode === 'unavailable' || s.mode === 'error') {
     return (
-      <Screen writing={s.busy || s.funderBusy} {...head} testID="screen-per-diem-unavailable" footer={<Button label={t('common.retry', locale)} onPress={() => void model.retry()} testID="per-diem-retry" />}>
+      <Screen writing={writing} {...head} testID="screen-per-diem-unavailable" footer={<Button label={t('common.retry', locale)} onPress={() => void model.retry()} testID="per-diem-retry" />}>
         <Banner tone={s.mode === 'error' ? 'danger' : 'warning'} body={t(s.mode === 'error' && s.error ? s.error : 'perDiem.unavailable', locale)} testID="per-diem-unavailable" />
+        {sends}
       </Screen>
     );
   }
@@ -119,7 +125,7 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
     ) : undefined;
 
   return (
-    <Screen writing={s.busy || s.funderBusy || s.cancelling !== undefined} {...head} testID="screen-per-diem" {...(footer ? { footer } : {})}>
+    <Screen writing={writing} {...head} testID="screen-per-diem" {...(footer ? { footer } : {})}>
       {s.account ? <BalanceHero label={t('perDiem.balance', locale)} ils={s.account.balance} testID="per-diem-balance" /> : null}
       {funder ? <Txt tone="secondary" testID="per-diem-funder-note">{t('perDiem.funded.note', locale)}</Txt> : null}
       {s.account ? (
@@ -127,7 +133,7 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
           {`${t('perDiem.available', locale)} ${fmt(s.account.available, locale)}`}
         </Txt>
       ) : null}
-      {funder ? null : <SendsSection model={model} />}
+      {sends}
       <Card>
         <Txt variant="headline">{monthText(s.month, locale)}</Txt>
         {/* Side by side where they fit. */}
