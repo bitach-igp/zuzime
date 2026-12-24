@@ -117,6 +117,21 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
     );
   }
 
+  if (s.mode === 'error') {
+    return (
+      <Screen title={t('fund.title', locale)} testID="screen-add-money" footer={<Button label={t('common.retry', locale)} onPress={() => void model.load()} testID="fund-retry" />}>
+        <Banner tone="danger" body={t(s.error?.key ?? 'common.error.generic', locale, s.error?.vars)} testID="fund-error" />
+      </Screen>
+    );
+  }
+  if (s.off && !s.held && !s.receipt) {
+    return (
+      <Screen title={t('fund.title', locale)} testID="screen-add-money">
+        <Banner tone="info" body={t('fund.off', locale)} testID="fund-off" />
+      </Screen>
+    );
+  }
+
   const parsed = parseAmount(s.amountText, s.currency);
   const amount = 'amount' in parsed ? fmt(parsed.amount, locale) : '';
   // Confirm is greyed out without an amount, so the field says why.

@@ -25,13 +25,13 @@ const NOW = new Date('2026-11-01T09:00:00Z');
 
 const router = memoryRouter('/fund/add-money');
 
-function mount(load: Load | (() => Load), opts: { ach?: boolean; locale?: Locale; sheet?: false; members?: FundMember[]; pending?: PendingLoadStore; now?: () => Date; list?: () => readonly MyPerDiem[] } = {}) {
+function mount(load: Load | (() => Load), opts: { ach?: boolean; capabilities?: () => Promise<{ features: Record<string, boolean> }>; locale?: Locale; sheet?: false; members?: FundMember[]; pending?: PendingLoadStore; now?: () => Date; list?: () => readonly MyPerDiem[] } = {}) {
   const fund: FundApi = { members: async () => opts.members ?? [{ partyId: 'p1', self: true }], createLoad: async () => (typeof load === 'function' ? load() : load) };
   const model = createAddMoneyModel({
     fund,
     perDiem: { list: async () => ({ items: opts.list?.() ?? [] }) },
     fx: { quote: async (i) => ({ quoteId: 'q', from: i.from, total: { minor: '37000', currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + 30_000).toISOString() }) },
-    capabilities: async () => ({ features: { 'funding.ach': opts.ach ?? false } }),
+    capabilities: opts.capabilities ?? (async () => ({ features: { 'funding.ach': opts.ach ?? false } })),
     ...(opts.sheet === false ? {} : { paymentSheet: { present: async () => 'completed' as const } }),
     opener: recordingOpener(),
     newKey: () => 'k',
@@ -708,5 +708,54 @@ describe('P07 the receipt says only what the load says (T-2032, TST-WAL-006)', (
     await act(async () => model.setPurse('ILS'));
     const line = COPY[locale]['fx.markup'].replace('{percent}', '0.75%').replace('{markup}', fmt({ minor: 278n, currency: 'ILS' }, locale));
     expect(screen.getByTestId('fund-quote-card').textContent).toContain(line);
+  });
+});
+
+describe('TST-WAL-002 no dead ends on Add money (T-1278)', () => {
+  const settled: Load = { id: 'l1', amount: { minor: '5000', currency: 'USD' }, state: 'settled' };
+  const walletOff = async () => ({ features: { 'wallet.enabled': false, 'funding.ach': true } });
+
+  it.each(['en', 'he'] as const)('with the wallet off the screen says so and has no control (%s)', async (locale) => {
+    mount(settled, { capabilities: walletOff, locale });
+    expect((await screen.findByTestId('fund-off')).textContent).toBe(COPY[locale]['fund.off']);
+    for (const id of ['fund-amount', 'fund-confirm', 'fund-quote', 'fund-method-only', 'fund-hosted-consent', 'fund-auto-reload']) expect(screen.queryByTestId(id), id).toBeNull();
+  });
+
+  it('with the wallet off a payment not yet finished keeps Check payment', async () => {
+    const pending = createPendingLoadStore();
+    pending.write('p1', { partyId: 'p1', key: 'earlier-key', body: { memberPartyId: 'p1', amount: { minor: '10000', currency: 'USD' }, method: 'card', purseCurrency: 'USD' } });
+    mount(
+      () => {
+        throw new ApiError(404, { type: 'about:blank', title: 'FEATURE_OFF', status: 404, code: 'FEATURE_OFF' } as ApiProblem);
+      },
+      { capabilities: walletOff, pending },
+    );
+    expect(await screen.findByTestId('fund-hosted-check')).toBeTruthy();
+    expect(screen.getByTestId('fund-continuing')).toBeTruthy();
+    expect(screen.queryByTestId('fund-off')).toBeNull();
+  });
+
+  it('with the wallet off a kept payment the server answers as settled shows its receipt', async () => {
+    const pending = createPendingLoadStore();
+    pending.write('p1', { partyId: 'p1', key: 'earlier-key', body: { memberPartyId: 'p1', amount: { minor: '5000', currency: 'USD' }, method: 'card', purseCurrency: 'USD' } });
+    mount(settled, { capabilities: walletOff, pending });
+    expect(await screen.findByTestId('fund-receipt')).toBeTruthy();
+    expect(screen.queryByTestId('fund-off')).toBeNull();
+  });
+
+  it.each(['en', 'he'] as const)('a screen that could not be loaded says so, with Try again and no form (%s)', async (locale) => {
+    let reads = 0;
+    mount(settled, {
+      locale,
+      capabilities: async () => {
+        if ((reads += 1) === 1) throw Object.assign(new Error('down'), { code: 'PROVIDER_UNAVAILABLE', status: 503 });
+        return { features: {} };
+      },
+    });
+    expect((await screen.findByTestId('fund-error')).textContent).toBe(COPY[locale]['common.error.unavailable']);
+    for (const id of ['fund-no-member', 'fund-amount', 'fund-auto-reload']) expect(screen.queryByTestId(id), id).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByTestId('fund-retry')));
+    expect(await screen.findByTestId('fund-amount')).toBeTruthy();
+    expect(screen.queryByTestId('fund-retry')).toBeNull();
   });
 });

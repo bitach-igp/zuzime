@@ -1,6 +1,7 @@
 // M09 balance detail: one purse's available and on-hold amounts and its activity grouped by day, with
 // a kind filter, a text search over merchant and member text (as text), and paging. T-1947: the rows are Home's (icon, when, signed
 // amount) with the time only, day titles stand outside the cards, and with two purses a control picks one.
+// A purse whose activity could not be read has Try again, unless the wallet is off, and no search or filters (T-1278).
 import { useEffect } from 'react';
 import { Platform, Pressable, ScrollView, View } from 'react-native';
 import { Banner, Button, Card, EmptyState, Icon, ListRow, Screen, SectionTitle, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
@@ -107,9 +108,19 @@ export function WalletView({ model, accountId }: { model: HomeModel; accountId: 
           </Txt>
         </Card>
       ) : null}
-      <TextField label={t('wallet.search', locale)} value={s.query} onChangeText={model.setQuery} autoCorrect={false} testID="wallet-search" />
-      <FilterChips value={s.filter} onChange={model.setFilter} />
-      {empty ? <EmptyState title={t('wallet.empty.title', locale)} body={t(unread ? 'home.unavailable' : 'wallet.empty.body', locale)} /> : null}
+      {unread ? null : (
+        <>
+          <TextField label={t('wallet.search', locale)} value={s.query} onChangeText={model.setQuery} autoCorrect={false} testID="wallet-search" />
+          <FilterChips value={s.filter} onChange={model.setFilter} />
+        </>
+      )}
+      {empty ? (
+        <EmptyState
+          title={t('wallet.empty.title', locale)}
+          body={t(unread ? 'home.unavailable' : 'wallet.empty.body', locale)}
+          action={unread && s.service?.capabilities.wallet !== 'off' ? <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.load()} testID="wallet-unread-retry" /> : null}
+        />
+      ) : null}
       {rows?.length && groups.length === 0 ? <Txt tone="secondary">{t('wallet.empty.filtered', locale)}</Txt> : null}
       {groups.map((g) => {
         const day = 'key' in g.label ? t(g.label.key, locale) : g.label.date;

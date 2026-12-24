@@ -2,6 +2,7 @@
 // saved payment method, at most once in 24 h) read and set. The worker already runs it; this shows and
 // edits it. Saving takes a passkey step-up because it authorises money to move later. A target at or
 // below the threshold is refused before any call; turning the rule off keeps its amounts for next time.
+// With `wallet.enabled` off there is nothing to set (T-1278); a flag that cannot be read changes nothing.
 import { money, parseMajor, toDecimal, toWire, type Currency } from '@zuz/domain';
 import { errorIs, type Account, type AutoReloadApi, type AutoReloadRule, type SavedPaymentMethod } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
@@ -39,6 +40,7 @@ export interface AutoReloadDeps {
   reload: AutoReloadApi;
   accounts: () => Promise<{ items: readonly Account[] }>;
   newKey: () => string;
+  capabilities?: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
 }
 
 export function problemFor(e: unknown): Problem | 'stepUp' | 'off' | 'none' {
@@ -130,7 +132,8 @@ export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
     async load() {
       store.patch({ mode: 'loading', error: undefined });
       try {
-        const [{ items }, savedMethods] = await Promise.all([deps.accounts(), deps.reload.paymentMethods()]);
+        const [{ items }, savedMethods, caps] = await Promise.all([deps.accounts(), deps.reload.paymentMethods(), deps.capabilities?.().catch(() => undefined)]);
+        if (caps?.features['wallet.enabled'] === false) return store.patch({ mode: 'off' });
         store.patch({ accounts: [...items], savedMethods: [...savedMethods] });
       } catch (e) {
         const p = problemFor(e);
