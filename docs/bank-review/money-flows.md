@@ -685,16 +685,17 @@ A member buys an add-on from the club catalogue with their purse.
   (`apps/api/src/addons/orders.ts:203-204`).
 - An eSIM order is for one eSIM (`apps/api/src/addons/orders.ts:152`).
 - Insurance is refused unless the member acknowledged the disclosures (`apps/api/src/addons/orders.ts:153`).
-- A fulfilment failure after the charge reverses the charge and restores any data credit
+- A fulfilment failure with a known outcome, after the charge, reverses the charge and restores any data credit
   (`apps/api/src/addons/orders.ts:320-341`). A closed account gets nothing posted: the order stays `failed` and a case is
-  opened for finance.
+  opened for finance. An eSIM purchase with no known outcome is not reversed: the order stays `fulfilling` with a case for
+  staff (`apps/worker/src/addons/fulfil.ts`).
 
 | Journal kind | Key | Postings | Currency |
 |---|---|---|---|
 | `addon` | `addon:{orderId}:charge` | Dr member `wallet` (price); Cr `addon_payable` (cost); Cr `fee_income` (price − cost; a debit when a member credit makes the club pay part of the cost) | price currency |
 | `reversal` (on failure) | `addon:{orderId}:refund` | the charge postings negated | price currency |
 
-Source: `apps/api/src/addons/orders.ts:1-15`, `:248-291`, `:324`. Example: a $25.00 eSIM costing $20.00
+Source: `apps/api/src/addons/orders.ts:1-15`, `:248-291`, `:327`. Example: a $25.00 eSIM costing $20.00
 posts `addon_payable` $20.00 (2,000 cents) and `fee_income` $5.00 (500 cents)
 (`apps/api/src/addons/orders.test.ts:84`).
 

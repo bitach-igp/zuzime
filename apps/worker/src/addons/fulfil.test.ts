@@ -158,6 +158,27 @@ describe('a charged eSIM order is bought once (REQ-ESIM-001)', () => {
     expect(JSON.stringify(elsewhere, (_k, v) => (typeof v === 'bigint' ? v.toString() : (v as unknown)))).not.toContain(vendorId);
   });
 
+  it('an order whose vendor id another order holds stays fulfilling and becomes a case', async () => {
+    const first = await charged();
+    const m = await member();
+    const second = await buy(m, SKU, {}, later(1));
+    let vendorId = '';
+    answer = async (sku, key) => {
+      const x = await sim.order(sku, key);
+      vendorId ||= x.orderId;
+      return { ...x, orderId: vendorId };
+    };
+    expect(await fulfiller.run(later(MINUTE), 100)).toEqual({ ...ZERO, bought: 1, errors: 1 });
+    expect(await orders.get(second.id)).toMatchObject({ state: 'fulfilling' });
+    expect((await orders.get(second.id))!.fulfilment).toBeUndefined();
+    expect((await db.query<{ entity_id: string }>(`select entity_id::text as entity_id from ops.external_ref where external_id = $1`, [vendorId])).rows).toEqual([{ entity_id: first.id }]);
+    expect(await fulfiller.run(later(HOUR), 100)).toEqual({ ...ZERO, cases: 1 });
+    expect((await casesOf(second.id)).map((c) => c.kind)).toEqual([ADDON_FULFILMENT_UNKNOWN_CASE]);
+    expect(await journalsOf(second.id)).toEqual(['charge']);
+    expect(await walletOf(m)).toBe(6_001n);
+    expect(calls).toHaveLength(2);
+  });
+
   it('an order left in created with its charge posted is bought once and charged once', async () => {
     const m = await member();
     const stop = vi.spyOn(orders, 'transition').mockRejectedValueOnce(new Error('stopped after the journal'));

@@ -120,8 +120,9 @@ export class EsimFulfiller {
     }
     const done = await this.step(order.id, 'fulfilling', 'fulfilled', now, {
       fulfilment: { iccid: bought.iccid, lpa: bought.lpa, installUrl: bought.installUrl },
+      // An order is fulfilled only with its own vendor id linked: an id another order holds leaves this one `fulfilling`, for its case.
       guard: async (tx) => {
-        await linkRef(tx, { entityType: 'addon_order', entityId: order.id, provider: order.provider, externalId: bought.orderId });
+        if (!(await linkRef(tx, { entityType: 'addon_order', entityId: order.id, provider: order.provider, externalId: bought.orderId }))) throw new Error('The vendor order id is linked already');
       },
     });
     // Bought, and the order is no longer this run's to finish: that is for a person to see.
