@@ -1222,7 +1222,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1838](T-1838.md) | MKT | Add-on order history in the app, with failed and refunded orders (after T-1837; reviewer) | REQ-MKT-001 | later · BUILT 2026-12-24 (#1525). |
 | [T-1839](T-1839.md) | ADM | Staff read add-on orders: a filtered list and one order with its history (after T-1832, T-1834; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · BUILT 2026-12-24 (#1506). |
 | [T-1840](T-1840.md) | ADM | Two finance members settle an eSIM order whose purchase outcome is unknown (after T-1833, T-1839; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · BUILT 2026-12-24 (#1529). |
-| [T-1841](T-1841.md) | ADM | The add-on orders page of the admin app: list, one order, propose and decide (after T-1840; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · READY 2026-12-22 (build-ready). |
+| [T-1841](T-1841.md) | ADM | The add-on orders page of the admin app: list, one order, propose and decide (after T-1840; reviewer-money) | REQ-MKT-001, REQ-ADM-005 | later · BUILT 2026-12-24 (#1530). |
 | [T-1842](T-1842.md) | NOT | A member's notice language is stored on their notification preferences, and one function answers it (after T-0801; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1262). |
 | [T-1843](T-1843.md) | NOT | The notification preferences API: language, quiet hours, time zone and what a member turned off (after T-1842; reviewer-money) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1328). |
 | [T-1844](T-1844.md) | NOT | Settings, Notifications: language, quiet hours and what to receive (after T-1843; reviewer) | REQ-NOT-001 | phase 1 · BUILT 2026-12-22 (#1342). |
@@ -1396,3 +1396,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2055](T-2055.md) | WAL | A load that was reversed reads reversed in the activity list (after T-1891; reviewer-money) | REQ-WAL-008 | phase 1 · CODED 2026-12-24 (#1523); the review is owed. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |
 | [T-2105](T-2105.md) | INS | Each US fee has a provider collection of its own, so two fees of one payer have two payment pages (after T-2002; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1532). |
+| [T-2106](T-2106.md) | CRD | An activation answered late does not change a card that has moved on (reviewer-money) | REQ-CRD-009 | BUILT 2026-12-24 (#1531). |
