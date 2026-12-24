@@ -12,6 +12,7 @@ import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
 import { useWholeWords, WHOLE_WORDS } from '../../src/whole-words.ts';
+import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { fmt } from './plans.model.ts';
 import { createFamilyModel, statusKey, type FamilyModel } from './family.model.ts';
 
@@ -84,8 +85,8 @@ export function FamilyView({ model, openBilling }: { model: FamilyModel; openBil
         const status = statusKey(m);
         return (
           <Card key={m.partyId} testID={`family-member-${m.partyId}`}>
-            {/* The member's own display name, shown as written. */}
-            <Person name={m.name} title={m.name} testID={`family-person-${m.partyId}`} />
+            {/* The member's own display name, its own run: a closing period stays after the initial in Hebrew. */}
+            <Person name={m.name} title={isolate(oneLine(m.name))} testID={`family-person-${m.partyId}`} />
             <Balance text={fmt(m.balances[s.shown], locale)} testID={`family-balance-${m.partyId}`} />
             {status ? <Txt tone="secondary">{t(status, locale)}</Txt> : null}
             <Txt tone="secondary">{m.lastSpend ? t('family.lastSpend', locale, { amount: fmt(m.lastSpend.amount, locale), date: new Date(m.lastSpend.at).toLocaleDateString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short' }) }) : t('family.noSpend', locale)}</Txt>
@@ -96,8 +97,8 @@ export function FamilyView({ model, openBilling }: { model: FamilyModel; openBil
       })}
       {s.invited.map((i) => (
         <Card key={i.inviteId} testID={`family-invited-${i.inviteId}`}>
-          {/* The name the funder typed, shown as written. */}
-          <Person name={i.name} title={i.name} subtitle={t('family.inviteSent', locale)} testID={`family-person-${i.inviteId}`} />
+          {/* The name the funder typed, its own run. */}
+          <Person name={i.name} title={isolate(oneLine(i.name))} subtitle={t('family.inviteSent', locale)} testID={`family-person-${i.inviteId}`} />
           <Button label={t('funder.invite.resend', locale)} variant="tertiary" onPress={() => void model.resend(i.inviteId)} disabled={s.busy} testID={`family-resend-${i.inviteId}`} />
         </Card>
       ))}

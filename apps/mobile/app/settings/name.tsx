@@ -3,6 +3,7 @@ import { useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { Avatar, Banner, Button, Card, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
+import { isolate } from '../(tabs)/home.model.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { createNameModel, preview, type NameModel } from './name.model.ts';
@@ -28,15 +29,15 @@ export function NameView({ model }: { model: NameModel }) {
           <View style={{ alignItems: 'center' }}>
             <Avatar {...(shown ? { name: shown } : {})} large testID="name-avatar" />
           </View>
-          {/* Member text, shown as written. */}
+          {/* Member text, its own run: a closing period stays after the initial in Hebrew. */}
           <Txt tone="secondary" testID="name-current">
-            {s.current ? t('name.current', locale, { name: s.current }) : t('name.notSet', locale)}
+            {s.current ? t('name.current', locale, { name: isolate(s.current) }) : t('name.notSet', locale)}
           </Txt>
           <TextField label={t('name.first', locale)} value={s.firstName} onChangeText={model.setFirstName} autoComplete="given-name" textContentType="givenName" maxLength={40} {...(s.problems.includes('firstName') ? { error: t('name.problem.firstName', locale) } : {})} testID="name-first" />
           <TextField label={t('name.last', locale)} helper={t('name.lastHelper', locale)} value={s.lastName} onChangeText={model.setLastName} autoComplete="family-name" textContentType="familyName" maxLength={80} {...(s.problems.includes('lastName') ? { error: t('name.problem.lastName', locale) } : {})} testID="name-last" />
           {shown ? (
             <Txt tone="secondary" testID="name-preview">
-              {t('name.preview', locale, { name: shown })}
+              {t('name.preview', locale, { name: isolate(shown) })}
             </Txt>
           ) : null}
           <Button label={t('name.save', locale)} onPress={() => void model.save()} disabled={s.saving} testID="name-save" />

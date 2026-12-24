@@ -66,6 +66,14 @@ describe('Your name', () => {
     fireEvent.change(screen.getByTestId('name-first'), { target: { value: '' } });
     await waitFor(() => expect(avatar().querySelector('img[src*="user-round"]')).not.toBeNull());
   });
+
+  it.each(['en', 'he'] as const)('%s: T-2053: a name ending in a period is its own run, as it is now and as it will be', async (locale) => {
+    await show(<NameView model={createNameModel({ displayName })} />, locale);
+    await waitFor(() => screen.getByTestId('name-current'));
+    const run = '\u2068Avi E.\u2069';
+    expect(screen.getByTestId('name-current').textContent).toBe(COPY[locale]['name.current'].replace('{name}', run));
+    expect(screen.getByTestId('name-preview').textContent).toBe(COPY[locale]['name.preview'].replace('{name}', run));
+  });
 });
 
 describe('Assistants', () => {
