@@ -2,7 +2,8 @@
 // TST-AUTH-009 (a) to (c): one row per operation, each role in its set is allowed and each role outside it is 403; a member
 // token is 403 and no token is 401; a staff member with one role inside and one outside is allowed; the audit row of a
 // complaint opened or an alert decided still names the staff id and a live role. The assistant client routes (T-1873) have rows
-// too; their two writes also take a staff step-up, as the revoke of one member's grant (T-1874) does.
+// too; their two writes also take a staff step-up, as the revoke of one member's grant (T-1874) does. The read of a grant's
+// activity (T-1877) takes none.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { uuidv7 } from '@zuz/domain';
@@ -52,6 +53,7 @@ const ROWS: Row[] = [
   { op: 'listAdminAssistantClients', method: 'GET', url: '/v1/admin/assistant-clients', roles: ASSISTANTS, status: 200 },
   { op: 'blockAdminAssistantClient', method: 'POST', url: '/v1/admin/assistant-clients/block', body: assistant, roles: ASSISTANT_WRITE, status: 404 },
   { op: 'unblockAdminAssistantClient', method: 'POST', url: '/v1/admin/assistant-clients/unblock', body: assistant, roles: ASSISTANT_WRITE, status: 404 },
+  { op: 'listAdminAgentGrantActivity', method: 'GET', url: `/v1/admin/customers/${unknown}/agent-grants/${unknown}/activity`, roles: ASSISTANTS, status: 404 },
   { op: 'revokeAdminAgentGrant', method: 'POST', url: `/v1/admin/customers/${unknown}/agent-grants/${unknown}/revoke`, body: { reason: 'x' }, roles: ASSISTANT_WRITE, status: 404 },
 ];
 
