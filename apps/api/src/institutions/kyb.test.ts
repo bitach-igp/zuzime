@@ -7,6 +7,7 @@
 // - a control person must hold T2, and a true PEP match makes the institution high risk;
 // - a high-risk approval waits for a second compliance reviewer, never the proposer;
 // - decisions, checks and dispositions are insert-only, and a replayed key answers the same decision.
+// T-2115 (REQ-INS-011): a person's decision ends an earlier proposal, and a key is bound to the whole request.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { ApprovalService } from '../approvals/service.ts';
@@ -15,7 +16,7 @@ import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { KybGate } from './kyb-gate.ts';
-import { InstitutionKyb } from './kyb.ts';
+import { InstitutionKyb, KYB_SWEEP_ACTOR } from './kyb.ts';
 
 let db: TestDatabase;
 let kyb: InstitutionKyb;
@@ -78,7 +79,7 @@ describe('institution KYB (T-0619, TST-INS-011)', () => {
     const ok = await kyb.decide(inst, { status: 'approved', risk: 'medium', reasons: ['Registry, ניהול תקין and screening clear'] }, `d-${inst}-2`, CLEO, NOW);
     expect(ok.decision).toMatchObject({ status: 'approved', risk: 'medium', decidedBy: CLEO.partyId });
     // A replayed key answers the decision; the audit names who decided and what changed.
-    expect((await kyb.decide(inst, { status: 'approved', risk: 'medium' }, `d-${inst}-2`, CLEO, NOW)).decision).toMatchObject({ status: 'approved' });
+    expect((await kyb.decide(inst, { status: 'approved', risk: 'medium', reasons: ['Registry, ניהול תקין and screening clear'] }, `d-${inst}-2`, CLEO, NOW)).decision).toMatchObject({ status: 'approved' });
     const trail = (await audit.list(inst, 10)).map((x) => [x.action, x.payload]);
     expect(trail).toContainEqual(['institution.kyb.decide', expect.objectContaining({ from: 'needs_more_info', to: 'approved', risk: 'medium' })]);
     expect(trail.map(([a]) => a)).toContain('institution.kyb.dispose');
@@ -355,9 +356,13 @@ describe('a KYB decision is written whole (T-1990)', () => {
       const { inst } = await readyAmuta();
       const k = key();
       const req = await propose(inst, k);
-      await kyb.decide(inst, { status: 'rejected', reasons: ['Not this year'] }, k, CLEO, NOW);
-      await expect(kyb.approveDecision(req.id, CARL, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-      expect(await state(inst, req.id)).toEqual({ ...open, kyb: 'rejected', decisions: 1, audit: 1 });
+      // The proposal holds the key: deciding something else under it is refused and writes nothing.
+      await expect(kyb.decide(inst, { status: 'rejected', reasons: ['Not this year'] }, k, CLEO, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await state(inst, req.id)).toEqual(open);
+      // A decision under the key that ends no proposal (the sweep's own) still cannot be written twice.
+      await db.query(`insert into org.kyb_decision (id, institution_id, idempotency_key, status, risk, reasons, decided_by, decided_at) values ($1, $2, $3, 'approved_with_limits', 'high', '{}', $4, $5)`, [uuidv7(), inst, k, KYB_SWEEP_ACTOR.partyId, NOW]);
+      await expect(kyb.approveDecision(req.id, CARL, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: 'The key of this proposal already made another decision; propose it again' });
+      expect(await state(inst, req.id)).toEqual({ ...open, kyb: 'approved_with_limits', decisions: 1, audit: 0 });
     });
 
     it.each([['approved', { status: 'approved', risk: 'low' }], ['needs_more_info', { status: 'needs_more_info', reasons: ['Protocol missing'] }], ['rejected', { status: 'rejected', reasons: ['Closed'] }]] as const)('one person decides %s: a failing audit write leaves no decision, and a repeat with the same key decides once', async (status, input) => {
@@ -435,5 +440,179 @@ describe('a KYB decision is written whole (T-1990)', () => {
       expect(await left()).toEqual([1, 1]);
       expect(await state(inst, req.id)).toEqual(open);
     });
+  });
+});
+
+describe('a KYB decision stands on the record as it is (T-2115, TST-INS-011, TST-INS-013)', () => {
+  let keys = 0;
+  const key = () => `t2115-kyb-${++keys}`;
+  const high = { status: 'approved', risk: 'high', reasons: ['EDD done'] };
+  const propose = async (inst: string) => (await kyb.decide(inst, high, key(), CLEO, NOW)).approval!;
+  const decisions = async (inst: string) => (await db.query<{ status: string }>('select status from org.kyb_decision where institution_id = $1 order by seq', [inst])).rows.map((r) => r.status);
+  const requests = async (inst: string) => (await db.query(`select 1 from ops.approval_request where kind = 'kyb_decision' and payload->>'institutionId' = $1`, [inst])).rows.length;
+  const conflict = async (p: Promise<unknown>) => expect(await refusal(p)).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  async function failingAudit(work: () => Promise<void>): Promise<void> {
+    await db.query(`create or replace function public.t2115_fail() returns trigger language plpgsql as $$ begin raise exception 't2115 injected'; end $$`);
+    await db.query('create trigger t2115_fail before insert on audit.entry for each row execute function public.t2115_fail()');
+    try {
+      await work();
+    } finally {
+      await db.query('drop trigger t2115_fail on audit.entry');
+    }
+  }
+
+  it.each([
+    ['rejected', { status: 'rejected', reasons: ['Closed'] }],
+    ['needs_more_info', { status: 'needs_more_info', reasons: ['Protocol missing'] }],
+    ['approved_with_limits', { status: 'approved_with_limits', risk: 'low' }],
+  ] as const)('a person who decides %s after a proposal ends it: the second review is refused, the decision stands, and a new proposal can be approved', async (status, input) => {
+    const { inst } = await readyAmuta();
+    const first = await propose(inst);
+    await kyb.decide(inst, input, key(), CLEO, NOW);
+    expect((await kyb.record(inst)).pendingApproval).toBeUndefined();
+    await conflict(kyb.approveDecision(first.id, CARL, NOW));
+    expect(await decisions(inst)).toEqual([status]);
+    expect((await db.query('select 1 from ops.approval_decision where request_id = $1', [first.id])).rows).toHaveLength(1);
+    const again = await propose(inst);
+    expect((await kyb.record(inst)).pendingApproval?.id).toBe(again.id);
+    expect((await kyb.approveDecision(again.id, CARL, NOW)).decision).toMatchObject({ status: 'approved', risk: 'high' });
+  });
+
+  it('a second review that completes another proposal of the institution ends this one', async () => {
+    const { inst } = await readyAmuta();
+    const [first, second] = [await propose(inst), await propose(inst)];
+    await kyb.approveDecision(second.id, CARL, NOW);
+    await conflict(kyb.approveDecision(first.id, CARL, NOW));
+    expect(await decisions(inst)).toEqual(['approved']);
+  });
+
+  it('the lapse of an overdue approval between a proposal and its second review does not end the proposal', async () => {
+    const { inst } = await readyAmuta();
+    await db.query(`insert into org.kyb_decision (id, institution_id, status, risk, reasons, decided_by, decided_at) values ($1, $2, 'approved', 'high', '{}', $3, '2024-10-01T08:00:00Z')`, [uuidv7(), inst, CLEO.partyId]);
+    const req = await propose(inst);
+    expect(await kyb.refreshOverdue(NOW)).toContain(inst);
+    expect((await kyb.record(inst)).pendingApproval?.id).toBe(req.id);
+    expect((await kyb.approveDecision(req.id, CARL, NOW)).decision).toMatchObject({ status: 'approved' });
+    expect(await decisions(inst)).toEqual(['approved', 'approved_with_limits', 'approved']);
+  });
+
+  it('a key answers its decision after a later one stands, and another request under it is refused', async () => {
+    const { inst } = await readyAmuta();
+    const other = await readyAmuta();
+    const asked = { status: 'approved', risk: 'low', reasons: ['Clear', 'Visited'] };
+    const k = key();
+    const first = (await kyb.decide(inst, asked, k, CLEO, NOW)).decision!;
+    await kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, key(), CARL, NOW);
+    // The record no longer supports an approval: the repeat is still answered.
+    await check(inst, 'registry', 'hit');
+    expect(await kyb.decide(inst, asked, k, CLEO, NOW)).toEqual({ decision: first });
+    expect(await kyb.decide(inst, { status: 'approved', risk: 'low', reasons: [' Clear ', 'Visited', ''] }, k, CLEO, NOW)).toEqual({ decision: first });
+    for (const changed of [
+      { ...asked, status: 'approved_with_limits' },
+      { ...asked, risk: 'medium' },
+      { ...asked, risk: 'high' },
+      { status: 'approved', reasons: asked.reasons },
+      { ...asked, reasons: ['Clear'] },
+      { ...asked, reasons: ['Clear', 'Visited twice'] },
+      { status: 'needs_more_info' },
+    ]) await conflict(kyb.decide(inst, changed, k, CLEO, NOW));
+    await conflict(kyb.decide(other.inst, asked, k, CLEO, NOW));
+    expect(await decisions(inst)).toEqual(['approved', 'rejected']);
+    expect(await decisions(other.inst)).toEqual([]);
+    expect(await requests(inst)).toBe(0);
+  });
+
+  it('a key answers its proposal, also after a later decision, and another request under it is refused', async () => {
+    const { inst } = await readyAmuta();
+    const other = await readyAmuta();
+    const k = key();
+    const proposed = (await kyb.decide(inst, high, k, CLEO, NOW)).approval!;
+    const same = async () => expect(await kyb.decide(inst, high, k, CLEO, NOW)).toEqual({ approval: proposed });
+    const others = async () => {
+      for (const changed of [{ ...high, status: 'approved_with_limits' }, { ...high, risk: 'low' }, { ...high, reasons: [] }, { status: 'rejected', reasons: ['EDD done'] }]) await conflict(kyb.decide(inst, changed, k, CLEO, NOW));
+      await conflict(kyb.decide(other.inst, high, k, CLEO, NOW));
+    };
+    await same();
+    await others();
+    await kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, key(), CARL, NOW);
+    await check(inst, 'registry', 'hit');
+    await same();
+    await others();
+    expect([await requests(inst), await requests(other.inst)]).toEqual([1, 0]);
+    expect(await decisions(inst)).toEqual(['rejected']);
+  });
+
+  it('once a proposal is approved, its key answers that decision', async () => {
+    const { inst } = await readyAmuta();
+    const k = key();
+    const proposed = (await kyb.decide(inst, high, k, CLEO, NOW)).approval!;
+    const approved = (await kyb.approveDecision(proposed.id, CARL, NOW)).decision!;
+    await kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, key(), CARL, NOW);
+    expect(await kyb.decide(inst, high, k, CLEO, NOW)).toEqual({ decision: approved });
+    await conflict(kyb.decide(inst, { ...high, reasons: ['Other'] }, k, CLEO, NOW));
+  });
+
+  it('a request that did not see the first one under its key is refused when it differs, and writes nothing', async () => {
+    const blind: Database = { query: (t, p) => (t.includes('where idempotency_key = $1') || t.includes(`payload->>'idempotencyKey' = $1`) ? Promise.resolve({ rows: [], rowCount: 0 }) : db.query(t, p)), transaction: (fn) => db.transaction(fn) };
+    const late = new InstitutionKyb(blind, new ApprovalService(db), audit);
+    for (const [first, changed] of [
+      [{ status: 'approved', risk: 'low' }, { status: 'rejected', reasons: ['Closed'] }],
+      [high, { ...high, status: 'approved_with_limits' }],
+    ] as const) {
+      const { inst } = await readyAmuta();
+      const k = key();
+      await kyb.decide(inst, first, k, CLEO, NOW);
+      const before = [await decisions(inst), await requests(inst)];
+      await conflict(late.decide(inst, changed, k, CLEO, NOW));
+      expect([await decisions(inst), await requests(inst)]).toEqual(before);
+    }
+  });
+
+  it('a person\'s key is bound to the name, the roles in any order and the party', async () => {
+    const inst = await institution('Yeshivat Example');
+    const other = await institution('Yeshivat Example');
+    const [party, another] = [await member('T2'), await member('T2')];
+    const k = key();
+    const asked = { fullName: 'Rav Bound', roles: ['board', 'control'], partyId: party };
+    const first = await kyb.addPerson(inst, asked, k, CLEO, NOW);
+    expect(await kyb.addPerson(inst, { fullName: ' Rav Bound ', roles: ['control', 'board', 'control'], partyId: party.toUpperCase() }, k, CLEO, NOW)).toEqual(first);
+    const unlinked = await kyb.addPerson(inst, { fullName: 'Rav Unlinked', roles: ['board'] }, `${k}-u`, CLEO, NOW);
+    expect(await kyb.addPerson(inst, { fullName: 'Rav Unlinked', roles: ['board'] }, `${k}-u`, CLEO, NOW)).toEqual(unlinked);
+    for (const changed of [
+      { ...asked, fullName: 'Rav Other' },
+      { ...asked, roles: ['board'] },
+      { ...asked, roles: ['board', 'control', 'signatory'] },
+      { ...asked, roles: ['board', 'signatory'] },
+      { ...asked, partyId: another },
+      { fullName: asked.fullName, roles: asked.roles },
+    ]) await conflict(kyb.addPerson(inst, changed, k, CLEO, NOW));
+    await conflict(kyb.addPerson(inst, { fullName: 'Rav Unlinked', roles: ['board'], partyId: party }, `${k}-u`, CLEO, NOW));
+    await conflict(kyb.addPerson(other, asked, k, CLEO, NOW));
+    expect((await kyb.peopleAndChecks(inst)).people).toHaveLength(2);
+    expect((await kyb.peopleAndChecks(other)).people).toEqual([]);
+  });
+
+  it('adding a person writes one audit entry with the id and roles and no name; a repeat or a refused one writes none', async () => {
+    const inst = await institution('Yeshivat Example');
+    const k = key();
+    const asked = { fullName: 'Rav Audited Example', roles: ['board'] };
+    const person = await kyb.addPerson(inst, asked, k, CARL, NOW);
+    await kyb.addPerson(inst, asked, k, CARL, NOW);
+    await conflict(kyb.addPerson(inst, { ...asked, roles: ['control'] }, k, CARL, NOW));
+    const trail = await audit.list(inst, 10);
+    expect(trail.map((e) => e.action)).toEqual(['institution.kyb.person_add']);
+    expect(trail[0]).toMatchObject({ actorId: CARL.partyId, actorRole: 'compliance', payload: { personId: person.id, roles: ['board'] } });
+    expect(JSON.stringify(trail)).not.toContain('Audited');
+  });
+
+  it('a person is added with the audit entry or not at all', async () => {
+    const inst = await institution('Yeshivat Example');
+    const k = key();
+    const add = () => kyb.addPerson(inst, { fullName: 'Rav Whole', roles: ['board'] }, k, CLEO, NOW);
+    await failingAudit(async () => expect(add()).rejects.toThrow('t2115 injected'));
+    expect((await kyb.peopleAndChecks(inst)).people).toEqual([]);
+    await add();
+    expect((await kyb.peopleAndChecks(inst)).people).toHaveLength(1);
+    expect((await audit.list(inst, 10)).map((e) => e.action)).toEqual(['institution.kyb.person_add']);
   });
 });

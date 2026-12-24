@@ -13,6 +13,7 @@
 //   a hit counts however many checks follow it (T-1888, `countingHits`);
 // - there is a control person, and each one has passed T2 KYC.
 // A true PEP match is not a bar, but it makes the institution high risk. A high-risk approval waits for a second, different compliance reviewer (approval kind `kyb_decision`).
+// A person's decision made after a proposal ends it (T-2115), and an idempotency key is bound to the whole request.
 // Nothing here stores a document or an image, only a reference to where the evidence is kept.
 //
 // Keeping it current (T-0624): an approval is reviewed again every 12, 24 or 36 months by risk, and one past
@@ -20,7 +21,7 @@
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
-import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { SYSTEM_OWNER } from '../ledger/accounts.ts';
 import { iso } from '../dates.ts';
 
@@ -80,6 +81,16 @@ interface PendingDecision {
   risk: Risk;
   reasons: string[];
   idempotencyKey: string;
+  /** The `seq` of the institution's last decision when this was proposed: a person's decision after it ends the proposal. */
+  afterDecision?: string;
+}
+
+/** What a decision's key is bound to. */
+interface Asked {
+  institutionId: string;
+  status: KybStatus;
+  risk?: Risk | undefined;
+  reasons: string[];
 }
 
 /** REQ-INS-014: months between reviews, by risk. The refresh sweep takes another table when configured. */
@@ -107,13 +118,12 @@ export class InstitutionKyb {
 
   /** The current decision; `needs_more_info` before any. What the gate (T-0621) reads. */
   async current(institutionId: string, client: SqlClient = this.db): Promise<KybDecision> {
-    const r = await client.query<{ status: KybStatus; risk: Risk | null; reasons: string[]; decided_by: string; decided_at: string | Date }>(
+    const r = await client.query<DecisionRow>(
       'select status, risk, reasons, decided_by, decided_at from org.kyb_decision where institution_id = $1 order by seq desc limit 1',
       [institutionId],
     );
     const d = r.rows[0];
-    if (!d) return { status: 'needs_more_info', reasons: [] };
-    return { status: d.status, ...(d.risk ? { risk: d.risk } : {}), reasons: d.reasons, decidedBy: d.decided_by, decidedAt: iso(d.decided_at) };
+    return d ? toDecision(d) : { status: 'needs_more_info', reasons: [] };
   }
 
   /**
@@ -157,7 +167,13 @@ export class InstitutionKyb {
   async record(institutionId: string): Promise<KybRecord> {
     await this.requireInstitution(institutionId);
     const [decision, people, latest, hits] = await Promise.all([this.current(institutionId), this.people(institutionId), this.latestChecks(institutionId), this.countingHits(institutionId)]);
-    const open = await this.db.query<{ id: string }>(`select id from ops.approval_request where kind = 'kyb_decision' and status = 'awaiting_second_approval' and payload->>'institutionId' = $1 order by created_at desc limit 1`, [institutionId]);
+    // A proposal that a person's later decision ended is not pending any more.
+    const open = await this.db.query<{ id: string }>(
+      `select r.id from ops.approval_request r where r.kind = 'kyb_decision' and r.status = 'awaiting_second_approval' and r.payload->>'institutionId' = $1
+          and not exists (select 1 from org.kyb_decision d where d.institution_id = $2::uuid and d.seq > coalesce((r.payload->>'afterDecision')::bigint, 0) and d.decided_by <> $3::uuid)
+        order by r.created_at desc limit 1`,
+      [institutionId, institutionId, KYB_SWEEP_ACTOR.partyId],
+    );
     const pendingApproval = open.rows[0] ? await this.approvals.get(open.rows[0].id) : undefined;
     const checks = [...latest, ...hits.filter((h) => !latest.some((c) => c.id === h.id))];
     return { institutionId, decision, people, checks, blocking: await this.blocking(this.db, people, latest, hits), ...(pendingApproval ? { pendingApproval } : {}) };
@@ -170,7 +186,10 @@ export class InstitutionKyb {
     return { people, checks };
   }
 
-  /** A board member, control person or signatory; a retry with the same key answers the same person. */
+  /**
+   * A board member, control person or signatory, with its audit entry in one transaction. The key is bound to the name, the
+   * roles (in any order) and the party: a retry answers the same person, another person under the key is refused.
+   */
   async addPerson(institutionId: string, input: { fullName: unknown; roles: unknown; partyId?: unknown }, key: string, actor: Approver, now: Date): Promise<KybPerson> {
     await this.requireInstitution(institutionId);
     const fullName = typeof input.fullName === 'string' ? input.fullName.trim() : '';
@@ -178,28 +197,50 @@ export class InstitutionKyb {
     const roles = Array.isArray(input.roles) ? [...new Set(input.roles)] : [];
     if (!roles.length || !roles.every((r): r is PersonRole => (PERSON_ROLES as readonly unknown[]).includes(r))) throw new DomainError('VALIDATION_FAILED', 'roles must be one or more of board, control, signatory');
     if (input.partyId !== undefined && (typeof input.partyId !== 'string' || !isUuidShape(input.partyId))) throw new DomainError('VALIDATION_FAILED', 'partyId must be a uuid');
-    const partyId = input.partyId as string | undefined;
-    try {
-      await this.db.query('insert into org.kyb_person (id, institution_id, idempotency_key, full_name, roles, party_id, created_by, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8)', [uuidv7(now), institutionId, key, fullName, roles, partyId ?? null, actor.partyId, now]);
-    } catch (e) {
-      if (!isPgError(e, PG.UNIQUE_VIOLATION)) throw e;
-    }
+    const partyId = (input.partyId as string | undefined)?.toLowerCase();
+    await this.db.transaction(async (tx) => {
+      const id = uuidv7(now);
+      const done = await tx.query('insert into org.kyb_person (id, institution_id, idempotency_key, full_name, roles, party_id, created_by, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (idempotency_key) do nothing', [id, institutionId, key, fullName, roles, partyId ?? null, actor.partyId, now]);
+      // The entry names the person by id only.
+      if (done.rowCount) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.kyb.person_add', subject: institutionId, reason: 'Person added to the KYB record', payload: { personId: id, roles } }, now, onTx(tx));
+    });
     const r = await this.db.query<PersonRow>('select id, institution_id, full_name, roles, party_id from org.kyb_person where idempotency_key = $1', [key]);
     const row = r.rows[0]!;
-    if (row.institution_id !== institutionId || row.full_name !== fullName) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key added a different person');
+    const same = row.institution_id === institutionId.toLowerCase() && row.full_name === fullName && row.roles.length === roles.length && roles.every((x) => row.roles.includes(x)) && (row.party_id ?? undefined) === partyId;
+    if (!same) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key added a different person');
     return toPerson(row);
   }
 
-  /** One check result, from the provider (T-0622) or compliance (an exception carries `detail.reason`). */
-  async recordCheck(institutionId: string, input: { kind: CheckKind; personId?: string; result: CheckResult; provider: string; evidenceRef?: string; detail?: Record<string, unknown> }, by: string | undefined, now: Date): Promise<KybCheck> {
-    await this.requireInstitution(institutionId);
+  /**
+   * Every name the record holds for the institution, and `typed`: its name, the legal name of its application, and each
+   * legal name an earlier run used. Each once, compared without case and outer spaces. The order is kept from run to run.
+   */
+  async institutionNames(institutionId: string, typed?: string, client: SqlClient = this.db): Promise<string[]> {
+    const r = await client.query<{ name: string }>(
+      `select name from (
+         select name, 1 as source, 0::bigint as seq from org.institution where id = $1
+         union all select legal_name, 2, 0 from org.institution_application where institution_id = $1
+         union all select detail->>'legalName', 3, seq from org.kyb_check where institution_id = $1 and kind = 'identifier' and detail->>'legalName' is not null
+       ) n order by source, seq`,
+      [institutionId],
+    );
+    const names = new Map<string, string>();
+    for (const name of [...r.rows.map((x) => x.name), ...(typed ? [typed] : [])].map((n) => n.trim())) {
+      if (name && !names.has(name.toLowerCase())) names.set(name.toLowerCase(), name);
+    }
+    return [...names.values()];
+  }
+
+  /** One check result, from the provider (T-0622) or compliance (an exception carries `detail.reason`); `client` is the caller's transaction, when it writes several. */
+  async recordCheck(institutionId: string, input: { kind: CheckKind; personId?: string; result: CheckResult; provider: string; evidenceRef?: string; detail?: Record<string, unknown> }, by: string | undefined, now: Date, client: SqlClient = this.db): Promise<KybCheck> {
+    await this.requireInstitution(institutionId, client);
     if (input.result === 'excepted' && !(typeof input.detail?.['reason'] === 'string' && input.detail['reason'].trim())) throw new DomainError('VALIDATION_FAILED', 'An exception needs a reason');
     if (input.personId) {
-      const p = await this.db.query('select 1 from org.kyb_person where id = $1 and institution_id = $2', [input.personId, institutionId]);
+      const p = await client.query('select 1 from org.kyb_person where id = $1 and institution_id = $2', [input.personId, institutionId]);
       if (!p.rowCount) throw new DomainError('NOT_FOUND', 'No such person in this institution\'s record');
     }
     const id = uuidv7(now);
-    await this.db.query(
+    await client.query(
       'insert into org.kyb_check (id, institution_id, person_id, kind, result, provider, evidence_ref, detail, recorded_by, checked_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)',
       [id, institutionId, input.personId ?? null, input.kind, input.result, input.provider, input.evidenceRef ?? null, JSON.stringify(input.detail ?? {}), by ?? null, now],
     );
@@ -225,7 +266,8 @@ export class InstitutionKyb {
 
   /**
    * Compliance decides. `needs_more_info` and `rejected` apply at once. An approval is refused while anything
-   * blocks it; a high-risk one waits for a second reviewer. The key scopes the decision, so a retry answers it. A decision and its
+   * blocks it; a high-risk one waits for a second reviewer. The key is bound to the institution, status, risk and reasons: the same
+   * request answers what the key made (its decision, else its proposal), and another request under it is refused. A decision and its
    * audit entry are one transaction, and so are a proposal's request, first approval and audit entry. Lock order: a decision takes the
    * institution's credit lock, then the audit chain; a proposal takes its request's row, then the audit chain.
    */
@@ -236,27 +278,32 @@ export class InstitutionKyb {
     if (input.risk !== undefined && !(RISKS as readonly unknown[]).includes(input.risk)) throw new DomainError('VALIDATION_FAILED', 'risk must be low, medium or high');
     const risk = input.risk as Risk | undefined;
     const reasons = Array.isArray(input.reasons) ? input.reasons.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim().slice(0, 500)) : [];
-    const replay = await this.db.query('select 1 from org.kyb_decision where idempotency_key = $1', [key]);
-    if (replay.rowCount) return { decision: await this.current(institutionId) };
+    const asked: Asked = { institutionId, status, risk, reasons };
+    const made = await this.made(this.db, asked, key);
+    if (made) return made;
 
     if (status === 'needs_more_info' || status === 'rejected') {
       if (!reasons.length) throw new DomainError('VALIDATION_FAILED', 'Say why: reasons are required');
       return this.db.transaction(async (tx) => {
         await lockCredit(tx, institutionId);
-        return { decision: await this.decided(tx, institutionId, { status, ...(risk ? { risk } : {}), reasons }, key, actor, now) };
+        return this.decided(tx, asked, key, actor, now);
       });
     }
     if (!risk) throw new DomainError('VALIDATION_FAILED', 'An approval names its risk rating');
     return this.db.transaction(async (tx) => {
       if (risk !== 'high') await lockCredit(tx, institutionId);
+      // Read first: a decision this proposal does not see counts as made after it.
+      const last = await tx.query<{ seq: string }>('select coalesce(max(seq), 0)::text as seq from org.kyb_decision where institution_id = $1', [institutionId]);
       const { blocking, hits } = await this.standing(tx, institutionId);
       // A politically exposed person is not a bar, but the institution is then high risk: two reviewers.
       if (risk !== 'high' && hits.some((c) => c.kind === 'pep' && c.disposition?.outcome === 'true_match')) blocking.push('pep_requires_high_risk');
       if (blocking.length) throw new DomainError('VALIDATION_FAILED', 'The KYB record does not support an approval yet', { blocking });
-      if (risk !== 'high') return { decision: await this.decided(tx, institutionId, { status, risk, reasons }, key, actor, now) };
+      if (risk !== 'high') return this.decided(tx, asked, key, actor, now);
 
-      const payload: PendingDecision = { institutionId, status, risk, reasons, idempotencyKey: key };
+      const payload: PendingDecision = { institutionId, status, risk, reasons, idempotencyKey: key, afterDecision: last.rows[0]!.seq };
       let approval = await this.approvals.request({ kind: 'kyb_decision', subject: `kyb:${institutionId}:${key}`, scope: 'platform', requestedBy: actor, payload: { ...payload } }, now, { tx });
+      // A request made under this key at the same moment is the one that stands.
+      refuseAnother(approval.payload as unknown as PendingDecision, asked);
       if (approval.approvals === 0) {
         approval = await this.approvals.decide(approval.id, actor, 'approve', now, { expectedKind: 'kyb_decision', reason: 'proposed', tx });
         await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.kyb.propose', subject: institutionId, reason: reasons.join('; ') || `${status} at high risk`, payload: { status, risk, approvalId: approval.id } }, now, onTx(tx));
@@ -266,9 +313,10 @@ export class InstitutionKyb {
   }
 
   /**
-   * The second reviewer of a high-risk approval; the record is checked again, as it may have changed since. The decision on the
-   * request, the KYB decision and its audit entry are one transaction. Lock order: the request's row, the institution's credit lock,
-   * the audit chain.
+   * The second reviewer of a high-risk approval. A proposal that a person's later decision ended is refused, and the record is
+   * checked again, as it may have changed since; both are read under the institution's credit lock. The decision on the request,
+   * the KYB decision and its audit entry are one transaction. Lock order: the request's row, the institution's credit lock, the
+   * audit chain.
    */
   async approveDecision(approvalId: string, actor: Approver, now: Date): Promise<{ approval: ApprovalRequest; decision?: KybDecision }> {
     const pre = isUuidShape(approvalId) ? await this.approvals.get(approvalId) : undefined;
@@ -278,6 +326,8 @@ export class InstitutionKyb {
     return this.db.transaction(async (tx) => {
       const check = async (): Promise<void> => {
         await lockCredit(tx, p.institutionId);
+        const since = await tx.query('select 1 from org.kyb_decision where institution_id = $1 and seq > $2 and decided_by <> $3 limit 1', [p.institutionId, p.afterDecision ?? '0', KYB_SWEEP_ACTOR.partyId]);
+        if (since.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A decision was made after this proposal; propose it again');
         const { blocking } = await this.standing(tx, p.institutionId);
         if (blocking.length) throw new DomainError('VALIDATION_FAILED', 'The KYB record no longer supports this approval', { blocking });
       };
@@ -337,9 +387,25 @@ export class InstitutionKyb {
     return r.rowCount > 0;
   }
 
-  /** One person's decision, or the current one when the key already made it. */
-  private async decided(tx: SqlClient, institutionId: string, d: { status: KybStatus; risk?: Risk; reasons: string[] }, key: string, actor: Approver, now: Date): Promise<KybDecision> {
-    return (await this.write(tx, institutionId, d, key, actor, now)) ?? this.current(institutionId, tx);
+  /** One person's decision, or what the key made meanwhile for the same request. */
+  private async decided(tx: SqlClient, asked: Asked, key: string, actor: Approver, now: Date): Promise<{ decision?: KybDecision; approval?: ApprovalRequest }> {
+    const { institutionId, status, risk, reasons } = asked;
+    const decision = await this.write(tx, institutionId, { status, ...(risk ? { risk } : {}), reasons }, key, actor, now);
+    return decision ? { decision } : (await this.made(tx, asked, key))!;
+  }
+
+  /** What `key` already made for this same request: its decision, else its proposal. Another request under the key is refused. */
+  private async made(client: SqlClient, asked: Asked, key: string): Promise<{ decision?: KybDecision; approval?: ApprovalRequest } | undefined> {
+    const d = (await client.query<DecisionRow & { institution_id: string }>('select institution_id, status, risk, reasons, decided_by, decided_at from org.kyb_decision where idempotency_key = $1', [key])).rows[0];
+    if (d) {
+      refuseAnother({ institutionId: d.institution_id, status: d.status, risk: d.risk ?? undefined, reasons: d.reasons }, asked);
+      return { decision: toDecision(d) };
+    }
+    const p = await client.query<{ id: string }>(`select id from ops.approval_request where kind = 'kyb_decision' and payload->>'idempotencyKey' = $1 order by created_at, id limit 1`, [key]);
+    if (!p.rows[0]) return undefined;
+    const approval = (await this.approvals.get(p.rows[0].id, client))!;
+    refuseAnother(approval.payload as unknown as PendingDecision, asked);
+    return { approval };
   }
 
   /**
@@ -404,10 +470,15 @@ export class InstitutionKyb {
     return r.rows.map(toCheck);
   }
 
-  private async requireInstitution(id: string): Promise<void> {
-    const r = isUuidShape(id) ? await this.db.query('select 1 from org.institution where id = $1', [id]) : { rowCount: 0 };
+  private async requireInstitution(id: string, client: SqlClient = this.db): Promise<void> {
+    const r = isUuidShape(id) ? await client.query('select 1 from org.institution where id = $1', [id]) : { rowCount: 0 };
     if (!r.rowCount) throw new DomainError('NOT_FOUND', 'Institution not found');
   }
+}
+
+function refuseAnother(made: Asked, asked: Asked): void {
+  const same = made.institutionId.toLowerCase() === asked.institutionId.toLowerCase() && made.status === asked.status && made.risk === asked.risk && made.reasons.length === asked.reasons.length && asked.reasons.every((x, i) => x === made.reasons[i]);
+  if (!same) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key was used for a different decision');
 }
 
 /** The caller's transaction as a `Database`: a transaction opened on it is that same one, and never commits early. */
@@ -420,6 +491,14 @@ interface PersonRow {
   roles: PersonRole[];
   party_id: string | null;
   kyc_tier?: 'T1' | 'T2' | null;
+}
+
+interface DecisionRow {
+  status: KybStatus;
+  risk: Risk | null;
+  reasons: string[];
+  decided_by: string;
+  decided_at: string | Date;
 }
 
 interface CheckRow {
@@ -438,6 +517,8 @@ interface CheckRow {
 }
 
 const toPerson = (r: PersonRow): KybPerson => ({ id: r.id, fullName: r.full_name, roles: r.roles, ...(r.party_id ? { partyId: r.party_id } : {}), ...(r.kyc_tier ? { kycTier: r.kyc_tier } : {}) });
+
+const toDecision = (d: DecisionRow): KybDecision => ({ status: d.status, ...(d.risk ? { risk: d.risk } : {}), reasons: d.reasons, decidedBy: d.decided_by, decidedAt: iso(d.decided_at) });
 
 const toCheck = (c: CheckRow): KybCheck => ({
   id: c.id,
