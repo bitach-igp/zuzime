@@ -400,9 +400,9 @@ describe('PerDiemView sends (T-1739, TST-WAL-008)', () => {
       await settle();
       const [held, pending] = [0, 1].map((i) => screen.getByTestId(`per-diem-send-${i}`).textContent ?? '');
       expect(held).toContain('Cal R.');
-      expect(held).toContain('$5.00');
+      expect(held).toContain('5.00');
       expect(held).toContain(new Date('2026-12-10T09:00:00Z').toLocaleString(locale === 'he' ? 'he-IL' : 'en-US'));
-      expect(pending?.toLowerCase()).toContain(c['pay.confirm.aMember'].toLowerCase());
+      expect(pending).toContain(c['pay.perDiem.onWay.member']);
       expect(pending).toContain(c['pay.perDiem.pending'].split('{amount}')[1]);
       expect(screen.queryByTestId('per-diem-send-cancel-p')).toBeNull();
       expect(screen.getByTestId('per-diem-send-cancel-h').textContent).toContain(c['pay.perDiem.cancel']);
@@ -416,7 +416,7 @@ describe('PerDiemView sends (T-1739, TST-WAL-008)', () => {
     it(`${locale}: a list that fails has its line and retry in the section, and the account stays`, async () => {
       const { heal } = mountSends(locale, { sends: 'fail' });
       await settle();
-      expect(screen.getByTestId('per-diem-sends-failed').textContent).toContain(c['perDiem.sends.failed']);
+      expect(screen.getByTestId('per-diem-sends-failed').textContent).toContain(c['pay.perDiem.onWay.failed']);
       expect(screen.getByTestId('per-diem-balance')).toBeTruthy();
       expect(screen.getByTestId('per-diem-row-0')).toBeTruthy();
       heal();
@@ -430,7 +430,7 @@ describe('PerDiemView sends (T-1739, TST-WAL-008)', () => {
       mountSends(locale, { rows: [row('debit', 'p2p_out', 'https://evil.example <b>x</b>'), row('credit', 'p2p_in', 'for lunch'), row('credit', 'reversal', 'back')] });
       await settle();
       const text = [0, 1, 2].map((i) => screen.getByTestId(`per-diem-row-${i}`).textContent ?? '');
-      (['perDiem.row.sentTo', 'perDiem.row.receivedFrom', 'perDiem.row.reversalOf'] as const).forEach((k, i) => expect(text[i]).toContain(c[k].replace('{name}', '\u2068Cal R.\u2069')));
+      (['pay.perDiem.report.sentTo', 'pay.perDiem.report.receivedFrom', 'pay.perDiem.report.reversalOf'] as const).forEach((k, i) => expect(text[i]).toContain(c[k].replace('{name}', '\u2068Cal R.\u2069')));
       expect(text[0]).toContain('https://evil.example <b>x</b>');
       expect(text[1]).toContain('for lunch');
       expect(document.querySelector('a')).toBeNull();

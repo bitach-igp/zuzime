@@ -949,7 +949,7 @@ describe('TST-PAY-003 cancel a held send from the account screen (T-1739)', () =
     await t.model.cancelSend('s1');
     const s = t.model.store.get();
     expect(t.calls).toEqual([`cancel:${ID}:s1`, `sends:${ID}`]);
-    expect([s.sends?.status === 'ready' && s.sends.items[0]?.state, s.sendsNotice]).toEqual(['pending', 'perDiem.sends.left']);
+    expect([s.sends?.status === 'ready' && s.sends.items[0]?.state, s.sendsNotice]).toEqual(['pending', 'pay.perDiem.onWay.left']);
   });
 
   it('a 409 about a send that reads cancelled says cancelled, not on its way', async () => {

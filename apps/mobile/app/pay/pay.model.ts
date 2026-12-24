@@ -1550,7 +1550,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         // A scanned code is a new pass, whatever the last one did.
         store.patch({ flow: newFlow(), sent: false, unanswered: false, unchecked: false });
         // The amount is this code's or none: the screens that scan have no amount field, so one already here was not typed for this member.
-        store.patch({ recipient: parsed.to, amountText: parsed.amount ? toDecimal(parsed.amount.minor) : '', ...(parsed.amount ? { currency: parsed.amount.currency } : {}) });
+        // T-1739: a per-diem pays dollars only, and the next step reads the figure beside one as dollars. A code in shekels fixes
+        // the currency (T-1933), so the per-diem is no longer the source and the amount step offers the purse.
+        const notDollars = parsed.amount !== undefined && parsed.amount.currency !== 'USD' && fromPerDiem(store.get());
+        store.patch({ recipient: parsed.to, amountText: parsed.amount ? toDecimal(parsed.amount.minor) : '', ...(parsed.amount ? { currency: parsed.amount.currency } : {}), ...(notDollars ? { source: undefined } : {}) });
         amountFromCode = parsed.amount !== undefined;
         const next = await afterRecipient();
         if (mine === lookup) deps.router.push(href(next, flowParams()));
