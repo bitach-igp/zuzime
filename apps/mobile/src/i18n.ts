@@ -134,6 +134,11 @@ const en = {
   'esim.receipt.paid': 'You paid',
   'esim.receipt.credit': 'Credit applied',
   'esim.receipt.changed': 'You were charged {price}. This is not the price shown before you bought.',
+  'esim.mine.title': 'My eSIMs',
+  'esim.mine.ready': 'Ready',
+  'esim.mine.preparing': 'Being prepared',
+  'esim.mine.empty.title': 'No eSIMs yet',
+  'esim.mine.empty.body': 'Your eSIMs show here once you buy a plan.',
 
   'checkout.title': 'Confirm your eSIM',
   'checkout.price': 'Price',
@@ -158,8 +163,15 @@ const en = {
   'install.steps.ios': 'Settings > Cellular > Add eSIM > Use QR code > Enter details manually',
   'install.steps.android': 'Settings > Network & internet > SIMs > Add eSIM > Scan QR code',
   'install.preparing': 'Preparing your eSIM. This can take a minute.',
-  'install.none.title': 'No install details here',
-  'install.none.body': 'The app does not keep them after it is closed or the page is loaded again. If your eSIM is not installed yet, contact help before you buy another one.',
+  'install.none.title': 'We could not find this order',
+  'install.none.body': 'Choose a plan to get an eSIM. If you already paid for one, open help before you buy another.',
+  'install.none.plans': 'See the plans',
+  'install.read.failed': 'We could not check your order just now.',
+  'install.slow': 'Your eSIM is taking longer than usual. You can close this screen and find it in My eSIMs. You are not charged twice.',
+  'install.notBought.title': 'We could not buy your eSIM',
+  'install.notBought.returning': '{price} is on its way back to your wallet.',
+  'install.notBought.returned': '{price} is back in your wallet.',
+  'install.notBought.nothing': 'Nothing was taken from your wallet.',
   'install.failed.link': 'Did it not install?',
   'install.failed.title': 'Install help',
   'install.failed.body': 'Make sure Wi-Fi is on, then try the code instead of the link. If it still fails, our help line can install it with you.',
@@ -172,13 +184,14 @@ const en = {
   'usage.expiresToday': 'Expires today',
   'usage.expired': 'Expired',
   'usage.low.title': 'Running low on data',
-  'usage.low.body': 'Less than 20% left. Top up to stay connected.',
+  'usage.low.body': 'Less than 20% left. Buy another plan to stay connected. A new plan is a new eSIM.',
   'usage.expiring.title': 'Your plan is about to end',
-  'usage.expiring.body': 'Ends in {days} days. Top up to keep your number live.',
+  'usage.expiring.body': 'Ends in {days} days. Buy another plan to stay connected. A new plan is a new eSIM.',
   'usage.expired.title': 'This plan has ended',
-  'usage.expired.body': 'Buy a new plan to get back online.',
-  'usage.topUp': 'Top up',
-  'usage.buyNew': 'Buy a new plan',
+  'usage.expired.body': 'Buy another plan to get back online. A new plan is a new eSIM.',
+  'usage.buyAnother': 'Buy another plan',
+  'usage.pending': 'Usage appears within the hour.',
+  'usage.lastRead': 'Last read {when}',
   'usage.meter': 'Data meter',
 
   'help.title': 'Help',
@@ -1686,6 +1699,16 @@ const he: Record<CopyKey, string> = {
   'esim.receipt.credit': 'זיכוי שהופעל',
   // DRAFT, unreviewed (T-1835): joins the open Hebrew copy review.
   'esim.receipt.changed': 'חויבתם ב־\u2068{price}\u2069. זה לא המחיר שהוצג לפני הקנייה.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.title': 'ה־eSIM שלי',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.ready': 'מוכן',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.preparing': 'בהכנה',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.empty.title': 'אין עדיין eSIM',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'esim.mine.empty.body': 'ה־eSIM שתקנו יופיעו כאן.',
 
   'checkout.title': 'אישור ה־eSIM',
   'checkout.price': 'מחיר',
@@ -1712,8 +1735,24 @@ const he: Record<CopyKey, string> = {
   'install.steps.ios': 'הגדרות > סלולרי > הוספת eSIM > שימוש בקוד QR > הזנה ידנית',
   'install.steps.android': 'הגדרות > רשת ואינטרנט > כרטיסי SIM > הוספת eSIM > סריקת QR',
   'install.preparing': 'מכינים את ה־eSIM. זה יכול לקחת דקה.',
-  'install.none.title': 'אין כאן פרטי התקנה',
-  'install.none.body': 'האפליקציה לא שומרת אותם אחרי שהיא נסגרת או שהדף נטען מחדש. אם ה-eSIM עדיין לא מותקן, פנו לעזרה לפני שקונים עוד אחד.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.none.title': 'לא מצאנו את ההזמנה הזו',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.none.body': 'בחרו חבילה כדי לקבל eSIM. אם כבר שילמתם על אחת, פתחו עזרה לפני שקונים עוד אחת.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.none.plans': 'לחבילות',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.read.failed': 'לא הצלחנו לבדוק את ההזמנה כרגע.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.slow': 'זה לוקח יותר מהרגיל. אפשר לסגור את המסך ולמצוא את ה־eSIM תחת ״ה־eSIM שלי״. לא תחויבו פעמיים.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.notBought.title': 'לא הצלחנו לקנות את ה־eSIM',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.notBought.returning': '\u2068{price}\u2069 בדרך חזרה לארנק שלכם.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.notBought.returned': '\u2068{price}\u2069 חזרו לארנק שלכם.',
+  // DRAFT, unreviewed (T-1836): joins the open Hebrew copy review.
+  'install.notBought.nothing': 'לא ירד כסף מהארנק שלכם.',
   'install.failed.link': 'ההתקנה לא הצליחה?',
   'install.failed.title': 'עזרה בהתקנה',
   'install.failed.body': 'ודאו ש־Wi-Fi דולק ונסו את הקוד במקום הקישור. אם זה עדיין לא עובד, קו העזרה יתקין אתכם יחד.',
@@ -1726,13 +1765,20 @@ const he: Record<CopyKey, string> = {
   'usage.expiresToday': 'פג היום',
   'usage.expired': 'פג תוקף',
   'usage.low.title': 'הנתונים עומדים להיגמר',
-  'usage.low.body': 'נותרו פחות מ־20%. טענו כדי להישאר מחוברים.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.low.body': 'נותרו פחות מ־20%. כדי להישאר מחוברים קנו חבילה נוספת. חבילה חדשה היא eSIM חדש.',
   'usage.expiring.title': 'החבילה עומדת להסתיים',
-  'usage.expiring.body': 'מסתיימת בעוד {days} ימים. טענו כדי להישאר מחוברים.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.expiring.body': 'מסתיימת בעוד {days} ימים. כדי להישאר מחוברים קנו חבילה נוספת. חבילה חדשה היא eSIM חדש.',
   'usage.expired.title': 'החבילה הסתיימה',
-  'usage.expired.body': 'קנו חבילה חדשה כדי לחזור לרשת.',
-  'usage.topUp': 'טעינה',
-  'usage.buyNew': 'קניית חבילה חדשה',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.expired.body': 'קנו חבילה נוספת כדי לחזור לרשת. חבילה חדשה היא eSIM חדש.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.buyAnother': 'קניית חבילה נוספת',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.pending': 'נתוני השימוש יופיעו תוך שעה.',
+  // DRAFT, unreviewed (T-1837): joins the open Hebrew copy review.
+  'usage.lastRead': 'נקרא לאחרונה: \u2068{when}\u2069',
   'usage.meter': 'מד נתונים',
 
   'help.title': 'עזרה',
