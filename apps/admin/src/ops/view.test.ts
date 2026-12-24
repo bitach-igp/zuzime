@@ -248,6 +248,17 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS.load_returned_after_release.hint).toMatch(/Before anyone repays the payer, check .*wallet.*other cases.*suspense.*already repaid by a return or by our own refund/);
   });
 
+  it('T-1833: the two eSIM kinds have a label and a hint that says what to check before anything else', () => {
+    const { addon_fulfilment_unknown: unknown, addon_refund_closed: closed } = KIND_WORDS;
+    expect(unknown.label).toBe('Travel eSIM purchase, outcome unknown');
+    expect(unknown.hint).toContain("Check the vendor's own order list for the description addon:{orderId}:0");
+    expect(unknown.hint).toContain('then settle the order');
+    expect(unknown.hint).toContain('Do not buy again');
+    expect(closed.label).toBe('Travel eSIM refund, closed account');
+    expect(closed.hint).toContain('the refund was not posted');
+    expect(closed.hint).toContain('Finance decides with the member');
+  });
+
   it('T-2003: the kinds, their words and the enum of the contract are one set', () => {
     const contract = /^ {4}OpsCaseKind:\n {6}type: string\n {6}enum: \[([^\]]+)\]/m.exec(readFileSync(new URL('../../../../contracts/openapi.yaml', import.meta.url), 'utf8'))![1]!.split(/,\s*/).sort();
     expect([...KINDS].sort()).toEqual(contract);
