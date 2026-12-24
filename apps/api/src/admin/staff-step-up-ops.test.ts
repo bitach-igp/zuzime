@@ -87,6 +87,14 @@ describe('(a) the list covers every admin approve and reject and every team writ
     expect(STAFF_STEP_UP_OPS).toContain('unlinkAdminInstitutionStaffSso');
   });
 
+  it('blocking and unblocking an assistant client are on the list, listing them is not (T-1873)', () => {
+    expect(route('blockAdminAssistantClient')).toEqual({ method: 'POST', path: '/admin/assistant-clients/block', operationId: 'blockAdminAssistantClient' });
+    expect(route('unblockAdminAssistantClient')).toEqual({ method: 'POST', path: '/admin/assistant-clients/unblock', operationId: 'unblockAdminAssistantClient' });
+    expect(route('listAdminAssistantClients')).toEqual({ method: 'GET', path: '/admin/assistant-clients', operationId: 'listAdminAssistantClients' });
+    expect(STAFF_STEP_UP_OPS).toEqual(expect.arrayContaining(['blockAdminAssistantClient', 'unblockAdminAssistantClient']));
+    expect(STAFF_STEP_UP_OPS).not.toContain('listAdminAssistantClients');
+  });
+
   it('member and institution approve routes are not on the list: it is staff-only', () => {
     const memberApproves = ROUTES.filter((r) => !r.path.startsWith('/admin/') && /\/(approve|reject)$/.test(r.path));
     expect(memberApproves.map((r) => r.path)).toEqual(expect.arrayContaining(['/payouts/{id}/approve', '/institutions/{id}/staff-grants/{grantId}/approve', '/intents/{id}/approve']));
@@ -171,6 +179,22 @@ describe('(c) the guard, on every listed operation, with a real staff session an
     expect(refused(await send(await who.token(clock.now()), 'approveFlagFlip', { 'x-step-up': su }))).toEqual({ status: 401, code: 'STEP_UP_REQUIRED' });
     // the first session still holds its own token
     expect(code(await send(t1, 'approveFlagFlip', { 'x-step-up': su }))).not.toBe('STEP_UP_REQUIRED');
+  });
+
+  it('a block or an unblock without a fresh step-up changes nothing (T-1873)', async () => {
+    const clientId = 'https://steps.example/client.json';
+    await db.query(`insert into agent.client (client_id, name, metadata, fetched_at) values ($1, 'Assistant', '{}', $2)`, [clientId, START]);
+    const token = await admin.token(clock.now());
+    const state = async () => ({ client: (await db.query('select status, blocked_reason from agent.client where client_id = $1', [clientId])).rows[0], audit: (await db.query(`select count(*)::int as n from audit.entry where subject = $1`, [clientId])).rows[0] });
+    const post = (path: string, headers: Record<string, string> = {}) => dispatch(app, { method: 'POST', url: `/v1/admin/assistant-clients/${path}`, headers: { authorization: `Bearer ${token}`, 'idempotency-key': `assistant-${++seq}-key`, ...headers }, rawBody: JSON.stringify({ clientId, reason: 'x' }), now: clock.now() });
+    const before = await state();
+    expect(refused(await post('block'))).toEqual({ status: 401, code: 'STEP_UP_REQUIRED' });
+    expect(await state()).toEqual(before);
+    expect((await post('block', { 'x-step-up': await admin.stepUp(app.services.identity, clock.now()) })).status).toBe(200);
+    const blocked = await state();
+    expect(blocked.client).toEqual({ status: 'blocked', blocked_reason: 'x' });
+    expect(refused(await post('unblock'))).toEqual({ status: 401, code: 'STEP_UP_REQUIRED' });
+    expect(await state()).toEqual(blocked);
   });
 
   it('idempotent replays: the same Idempotency-Key without a step-up is still refused, and with one it is served', async () => {

@@ -12,7 +12,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError } from './types.ts';
+import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -1496,6 +1496,37 @@ describe('the ledger corrections (T-1810)', () => {
   };
   const writes = (data: AdminData) => [() => data.proposeLedgerCorrection(input, WHO, NOW), () => data.approveLedgerCorrection(ID, WHO, NOW), () => data.rejectLedgerCorrection(ID, 'No', WHO, NOW)];
 
+  it('T-1970: keeps the reserve journal to correct next, and ends a conversion with the four calls', async () => {
+    const data = await make();
+    answer = async () => Response.json({ ...executed, reserveToCorrect: ANOTHER });
+    expect((await data.approveLedgerCorrection(ID, WHO, NOW)).reserveToCorrect).toBe(ANOTHER);
+    calls.length = 0;
+    const end = { id: ID, transferId: ANOTHER, reason: 'No fill', vendorFilled: false, statementReference: 'ST-9', status: 'awaiting_second_approval', approvals: 0, required: 2, requestedBy: 'fin-1', expiresAt: '2026-12-30T09:00:00Z' };
+    answer = async () => Response.json({ items: [end] });
+    expect(await data.listFxConversionEnds(ANOTHER, WHO)).toEqual([end]);
+    answer = async () => Response.json(end, { status: 201 });
+    expect(await data.proposeFxConversionEnd({ transferId: ANOTHER, reason: 'No fill', vendorFilled: false, statementReference: 'ST-9', key: 'form-key-1' }, WHO, NOW)).toEqual(end);
+    const ended = { state: 'failed', at: '2026-12-23T09:00:00Z' };
+    answer = async () => Response.json({ ...end, status: 'approved', approvals: 2, ended });
+    expect((await data.approveFxConversionEnd(ID, WHO, NOW)).ended).toEqual(ended);
+    answer = async () => Response.json({ ...end, status: 'rejected' });
+    expect((await data.rejectFxConversionEnd(ID, 'No', WHO, NOW)).status).toBe('rejected');
+    expect(calls.map((c) => [c.method, c.path, c.idem, c.stepUp, c.body])).toEqual([
+      ['GET', `/admin/fx/conversion-ends?transferId=${ANOTHER}`, null, null, undefined],
+      ['POST', '/admin/fx/conversion-ends', 'form-key-1', 'su', { transferId: ANOTHER, reason: 'No fill', vendorFilled: false, statementReference: 'ST-9' }],
+      ['POST', `/admin/fx/conversion-ends/${ID}/approve`, null, 'su', undefined],
+      ['POST', `/admin/fx/conversion-ends/${ID}/reject`, null, 'su', { reason: 'No' }],
+    ]);
+    answer = async () => Response.json({ type: 'about:blank', title: 'Conflict', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'This person already decided' }, { status: 409, headers: { 'content-type': 'application/problem+json' } });
+    await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
+    for (const reason of ['fill_known', 'settlement_in_force']) {
+      answer = async () => Response.json({ type: 'about:blank', title: 'Conflict', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'Refused', reason }, { status: 409, headers: { 'content-type': 'application/problem+json' } });
+      await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: reason });
+    }
+    answer = async () => new Response('gateway', { status: 502 });
+    await expect(data.approveFxConversionEnd(ID, WHO, NOW)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+  });
+
   it('lists, proposes with the attempt key, approves and rejects, each write with the step-up', async () => {
     const data = await make();
     answer = async () => Response.json({ items: [row, executed], nextCursor: 'c1' });
@@ -1705,5 +1736,91 @@ describe('the webhook delivery calls (T-1829)', () => {
     await expect(mem.replayWebhookDelivery('msg_demo_2', 'ep_demo_main', 'form-key-3', other)).rejects.toMatchObject({ code: 'FORBIDDEN' });
     await expect(mem.listWebhookDeliveries({}, undefined, other)).rejects.toMatchObject({ code: 'FORBIDDEN' });
     expect((await mem.listWebhookDeliveries({}, undefined, WHO)).items.map((d) => d.messageId)).toEqual(['msg_demo_3', 'msg_demo_2', 'msg_demo_1']);
+  });
+});
+
+describe('the assistant client calls (T-1875, TST-AGT-003)', () => {
+  const WHO = { subject: 'zvi', roles: ['compliance'] };
+  const ID = 'https://planner.example/client.json';
+  const wire = { clientId: ID, clientName: 'Trip <b>Planner</b>', status: 'blocked', blockedReason: 'r', activeGrants: 0, lastUsedAt: '2026-12-20T09:00:00Z', calls: 4, rateLimited: 1 };
+  const decision = { clientId: ID, reason: 'Asked members for codes', key: 'form-key-1' };
+  const NOW = new Date('2026-12-24T09:00:00Z');
+  let answer: () => Promise<Response>;
+  let calls: { method: string; url: string; key: string | null; stepUp: string | null; body: unknown }[] = [];
+  const make = async () => {
+    calls = [];
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', url: url.pathname.replace(/^\/v1/, '') + url.search, key: h.get('idempotency-key'), stepUp: h.get('x-step-up'), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return answer();
+    };
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer: await staffSigner(await exportJWK(privateKey), 'admin-1'), actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su_token' });
+  };
+
+  it('lists, with the status as a query parameter and none when there is none', async () => {
+    const data = await make();
+    answer = async () => Response.json({ items: [wire] });
+    expect(await data.listAssistantClients()).toEqual([wire]);
+    await data.listAssistantClients('blocked');
+    expect(calls.map((c) => [c.method, c.url])).toEqual([['GET', '/admin/assistant-clients'], ['GET', '/admin/assistant-clients?status=blocked']]);
+  });
+
+  it('blocks and unblocks with the client id and the reason in the body, the step-up and the form key', async () => {
+    const data = await make();
+    answer = async () => Response.json(wire);
+    expect(await data.blockAssistantClient(decision, WHO, NOW)).toEqual(wire);
+    const { blockedReason: _gone, ...rest } = wire;
+    answer = async () => Response.json({ ...rest, status: 'active' });
+    expect(await data.unblockAssistantClient(decision, WHO, NOW)).toEqual({ ...rest, status: 'active' });
+    const body = { clientId: ID, reason: decision.reason };
+    expect(calls).toEqual([
+      { method: 'POST', url: '/admin/assistant-clients/block', key: 'form-key-1', stepUp: 'su_token', body },
+      { method: 'POST', url: '/admin/assistant-clients/unblock', key: 'form-key-1', stepUp: 'su_token', body },
+    ]);
+  });
+
+  it('a 403 is FORBIDDEN, the other refusals keep their codes, and STEP_UP_REQUIRED reaches the prompt', async () => {
+    const data = await make();
+    const all = [() => data.listAssistantClients(), () => data.blockAssistantClient(decision, WHO, NOW), () => data.unblockAssistantClient(decision, WHO, NOW)];
+    answer = async () => problemOf(403, 'FORBIDDEN', 'Needs one of: compliance, admin');
+    for (const call of all) await expect(call()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    for (const call of all) expect(((await call().catch((e: unknown) => e)) as AdminDataError).field).toBeUndefined();
+    answer = async () => problemOf(401, 'UNAUTHENTICATED', 'Sign in');
+    for (const call of all) await expect(call()).rejects.toMatchObject({ code: 'FORBIDDEN', field: 'session' });
+    for (const [status, code, mapped] of [
+      [404, 'NOT_FOUND', { code: 'NOT_FOUND' }],
+      [422, 'VALIDATION_FAILED', { code: 'INVALID' }],
+      [409, 'IDEMPOTENCY_CONFLICT', { code: 'CONFLICT' }],
+      [429, 'RATE_LIMITED', { code: 'CONFLICT', field: 'rate' }],
+    ] as const) {
+      answer = async () => problemOf(status, code, 'x');
+      for (const call of all.slice(1)) {
+        const e = await call().catch((x: unknown) => x);
+        expect(e, code).toMatchObject(mapped);
+        expect(e, code).not.toBeInstanceOf(AssistantClientOutcomeUnknownError);
+      }
+    }
+    answer = async () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    for (const call of all.slice(1)) await expect(call()).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it('a write with no clear answer has an unknown outcome, and a list with none is unavailable', async () => {
+    const data = await make();
+    const other = { ...wire, clientId: 'https://other.example/client.json' };
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 504 }), async () => new Response('<html></html>', { status: 404 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => new Response(null, { status: 204 })]) {
+      answer = a;
+      await expect(data.blockAssistantClient(decision, WHO, NOW)).rejects.toBeInstanceOf(AssistantClientOutcomeUnknownError);
+      await expect(data.unblockAssistantClient(decision, WHO, NOW)).rejects.toBeInstanceOf(AssistantClientOutcomeUnknownError);
+      await expect(data.listAssistantClients()).rejects.toMatchObject({ name: 'AdminDataError', code: 'UNAVAILABLE' });
+    }
+    // An answer that is not what was asked for does not say it was done: another client, or the other state.
+    answer = async () => Response.json(other);
+    await expect(data.blockAssistantClient(decision, WHO, NOW)).rejects.toBeInstanceOf(AssistantClientOutcomeUnknownError);
+    answer = async () => Response.json(wire);
+    await expect(data.unblockAssistantClient(decision, WHO, NOW)).rejects.toBeInstanceOf(AssistantClientOutcomeUnknownError);
+    answer = async () => Response.json({ ...wire, status: 'active' });
+    await expect(data.blockAssistantClient(decision, WHO, NOW)).rejects.toBeInstanceOf(AssistantClientOutcomeUnknownError);
   });
 });

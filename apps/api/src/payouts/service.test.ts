@@ -981,7 +981,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
     const told = (template: string) => notifySim().sent.filter((m) => m.to === token && m.template === template).map((m) => m.data);
     return { partyId, t, told };
   }
-  const text = { en: '\u20aa1,234.50', he: '\u20671,234.50 \u20aa\u2069' } as const;
+  const text = { en: '\u20aa1,234.50', he: '\u20671,234.50\u00a0\u20aa\u2069' } as const;
 
   it.each(['en', 'he'] as const)('the text carries the formatted amount and no minor units (%s)', async (language) => {
     const { t, told } = await atRail(language);

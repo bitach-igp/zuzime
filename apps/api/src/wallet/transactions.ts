@@ -10,7 +10,8 @@
 //
 // A P2P row's state follows its send (T-1748): pending until the send settles, a hold included, and reversed once it is
 // cancelled, failed or reversed; the journal that gives the money back is a row of its own. Only the member's own page
-// (`memberPage`) also names the other member and carries the note, the transfer and the release time (REQ-PAY-008): the
+// (`memberPage`) also names the other member and carries the note, the transfer and the release time (REQ-PAY-008), and on the member's
+// own send the recipient by id and the send's own state (T-1960): the
 // rows a funder (REQ-WAL-009) or an assistant reads are of another type and their query reads none of it. The name and
 // the note are another person's words: untrusted data, answered as stored. A card row there also has the word for its
 // merchant category code (T-1773), from the table the funder's spend by category uses.
@@ -92,7 +93,24 @@ interface MemberDetails {
   transferId?: string;
   /** While the send is on hold. */
   holdReleasesAt?: string;
+  // On the member's own send only, the outgoing row (T-1960):
+  /** The recipient. */
+  counterpartyPartyId?: string;
+  sendState?: SendState;
 }
+
+/** A send in the words a per-diem send has (T-1960): `state` cannot say held, cancelled or failed. */
+export type SendState = 'held' | 'pending' | 'settled' | 'returned' | 'failed' | 'cancelled';
+const SEND_STATE: Readonly<Record<TransferState, SendState>> = {
+  created: 'pending',
+  submitted: 'pending',
+  pending: 'pending',
+  pending_hold: 'held',
+  settled: 'settled',
+  cancelled: 'cancelled',
+  failed: 'failed',
+  reversed: 'returned',
+};
 
 /** A row as a funder or an assistant reads it: a member's own row is not assignable to it. */
 export type Transaction = TransactionRow & { [K in keyof MemberDetails]?: never };
@@ -163,8 +181,9 @@ function toTransaction(r: Row): Transaction {
   };
 }
 
-function toMemberTransaction(r: MemberRow, counterparty: string | undefined): MemberTransaction {
+function toMemberTransaction(r: MemberRow, ownerPartyId: string, counterparty: string | undefined): MemberTransaction {
   const row = toTransaction(r);
+  const own = row.kind === 'p2p' && row.direction === 'out' && r.from_party_id === ownerPartyId;
   // The code is the merchant side's text: only its own shape is looked up.
   const category = row.mcc && /^\d{4}$/.test(row.mcc) ? categoryOf(row.mcc) : undefined;
   return {
@@ -174,6 +193,7 @@ function toMemberTransaction(r: MemberRow, counterparty: string | undefined): Me
     ...(r.note ? { untrusted: { note: r.note } } : {}),
     ...(r.transfer_id ? { transferId: r.transfer_id } : {}),
     ...(r.transfer_state === 'pending_hold' && r.hold_releases_at ? { holdReleasesAt: new Date(r.hold_releases_at).toISOString() } : {}),
+    ...(own && r.to_party_id && r.transfer_state ? { counterpartyPartyId: r.to_party_id, sendState: SEND_STATE[r.transfer_state] } : {}),
   };
 }
 
@@ -210,7 +230,7 @@ export class TransactionService {
       console.warn(JSON.stringify({ level: 'warn', event: 'activity_names_unread', error: e instanceof Error ? e.name : 'unknown' }));
       return undefined;
     });
-    return { items: items.map((r, i) => toMemberTransaction(r, names?.get(others[i] ?? '')?.displayName)), ...rest };
+    return { items: items.map((r, i) => toMemberTransaction(r, ownerPartyId, names?.get(others[i] ?? '')?.displayName)), ...rest };
   }
 
   /** One read of the accounts, then one of the names. A closed account is not named, as in the recipient lookup. */

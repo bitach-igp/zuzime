@@ -374,6 +374,7 @@ describe('T-1204 static probes (source, everywhere)', () => {
       'card-hold': ['cards/settlement.ts'], // one per hold: first in the posting transaction of its clearing, release or correction, before the balance rows (T-1899)
       'flag-state': ['flags/service.ts'], // one per flag: after the approval request's row, before the audit chain (T-1990)
       'fx-claim': ['fx/service.ts'],
+      'fx-fill': ['fx/service.ts'], // one per conversion: first in its transaction, before the transfer's row, the case rows and the audit chain; never with fx-claim (T-1970)
       'funding-link-invite': ['billing/funding-link-invites.ts'], // one per sender, never nested: the only lock a free invite's send takes (T-1368)
       'help-case': ['help/cases.ts'], // one per member, never nested: the only lock its transactions take (T-1857)
       'institution-credit': ['institutions/kyb.ts'], // one per institution, shared by a KYB decision, a credit limit and a run's start: after an approval request's row, before the audit chain (T-1990)

@@ -11,6 +11,7 @@ import { authHandlers, bearerMiddleware } from './auth/handlers.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
 import { adminHandlers } from './admin/handlers.ts';
 import { fxAdminHandlers } from './fx/admin.ts';
+import { FxConversionEnds, fxConversionEndHandlers } from './fx/finance-end.ts';
 import { addonHandlers } from './addons/handlers.ts';
 import { PriceRules, priceRuleHandlers } from './addons/price-rules.ts';
 import { LegalService } from './legal/service.ts';
@@ -70,6 +71,7 @@ import { KycService, kycAvailable } from './kyc/service.ts';
 import { CustomerReadModel } from './admin/customers.ts';
 import { ComplaintService } from './admin/complaints.ts';
 import { AlertService } from './admin/alerts.ts';
+import { AssistantClientAdmin, assistantClientHandlers } from './admin/assistants.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
@@ -641,7 +643,7 @@ export function createApp(o: AppOptions): App {
       const p = requirePrincipal(req);
       return ok(membershipBody(await s.memberships.cancel(req.params['id'] ?? '', p.partyId, requireIdempotencyKey(req))));
     }),
-    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, stepUp: s.stepUp, flags: s.flags }),
+    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, credit: new CreditService(s.entitlements), stepUp: s.stepUp, flags: s.flags }),
     importRoster: importRosterHandler({ roster: s.roster, staffOf, beforeCommit: s.webLinks.requireMemberApp, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
     ...inviteHandlers(s.invites),
     ...collectionsHandlers(s.collections, s.stepUp, staffOf),
@@ -653,6 +655,7 @@ export function createApp(o: AppOptions): App {
     ...payoutAccountHandlers(s.payoutAccounts),
     ...kybHandlers(s.institutionKyb, new KybChecks({ db: o.db, kyb: s.institutionKyb, flags: s.flags, port: (m) => o.registry.resolve<KybPort>('kyb', m), provider: (m) => o.registry.bindingFor('kyb', m)?.provider ?? 'simulator' })),
     ...fxAdminHandlers(s.rates),
+    ...fxConversionEndHandlers(new FxConversionEnds(o.db, s.approvals, s.audit, o.market)),
     ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit)),
     ...ledgerReadHandlers(new LedgerReads(o.db)),
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),
@@ -729,6 +732,7 @@ export function createApp(o: AppOptions): App {
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffPasskeyHandlers(s.staffAuthServices.passkeys) : {}),
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
     ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
+    ...assistantClientHandlers(new AssistantClientAdmin(o.db, s.cimd, s.audit)),
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
   withConsentGate(handlers, CONSENT_GATED_OPERATIONS, { flags: s.flags, pending: (partyId, at) => legalService.pending(partyId, at) });

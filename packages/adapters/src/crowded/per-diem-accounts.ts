@@ -15,16 +15,23 @@
 //   Crowded list shows them unmasked, and nothing here takes more than a status, a balance and a hold.
 // - A contact create takes no key, so identity at Crowded is the MOBILE: the contact is found by exact mobile before a create (an answer that
 //   was lost is adopted), and our own records say which ENROLMENT a mobile belongs to: a second enrolment asking for it in the same home is
-//   `DUPLICATE_MOBILE` with no request. The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
+//   `DUPLICATE_MOBILE` with no request. The mobile's entry is claimed by insert-if-absent before the first request and then read back
+//   (T-2044), so of two enrolments asking at once one holds it, and it stays with that enrolment whatever the vendor answers. A bound
+//   enrolment claims its mobile too, where no claim is held (T-2050). The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
 //   is success. One account per (home, enrolment): a new key for a known enrolment answers its refs and the vendor's CURRENT status.
 // - Keys are bound to a keyed hash. The KeyLedger holds HMAC-SHA256 values under a secret `hmacKey` (32+ characters, per instance, no default)
 //   and vendor ids only: no name, mobile, email, date of birth, memo, amount or ref is stored in clear. Not in an error or a log line either.
 // - A move is ONE book item. Its wire key is `bookWireKey('perdiem:move:', key)`, derived, so a resend sends the same one and the vendor
-//   answers the FIRST payment. The key's record (the MAC of the input, when it started, the payment id once known, a final answer) is written
-//   BEFORE the post, so a call that dies finds its own work. Account existence and product are read first (a wallet is never moved here).
+//   answers the FIRST payment. The key's claim entry (the MAC of the input, when it started) is written BEFORE the post, so a call that dies
+//   finds its own work; a payment id and a final answer learnt later have entries of their own (below). Account existence and product are
+//   read first (a wallet is never moved here).
 //   The outcome is in the item, never in the HTTP status: `Sent` is sent, `Pending` is pending, `Rejected` and a failed item are mapped by their
 //   code (`InsufficientFunds`, `ACCOUNT_FROZEN`, `ACCOUNT_CLOSED`); an unknown code is PROVIDER_UNAVAILABLE, never guessed. A rejection is
 //   final for its key (the caller retries under a NEW key); `pending` is a state.
+// - A ledger entry is written once and never changed: a store may keep the first write of a key only (T-2040). Each thing learnt later has
+//   an entry of its own: `perdiem:sent:<key>` and `perdiem:rejected:<key>` (the final answer), `perdiem:payment:<key>` (the id the vendor
+//   answered to the post), `perdiem:found:<key>` (an id matched by read-back) and `perdiem:account:<enrolment>` (the account id). `sent` is
+//   read before any rejection, and the vendor's own id before a matched one. A value held inside the claim or enrolment entry is read too.
 // - A refusal is final only when no earlier request under the key can still land (T-1909). Each request is counted before it is sent, under
 //   `perdiem:send:<key>:<n>` (insert-if-absent), and marked `perdiem:answered:<key>:<n>` once it is known to book nothing. A refusal of the
 //   first request is final at once. After an earlier one, it is final only when each earlier request is answered or is at least
@@ -79,7 +86,7 @@ export interface CrowdedPerDiemAccountsOptions {
   now?: () => Date;
 }
 
-/** An enrolment's vendor ids in its home chapter. */
+/** An enrolment's vendor ids in its home chapter. `accountId` is only read here: it is written to an entry of its own (T-2040). */
 interface Binding {
   contactId: string;
   accountId?: string;
@@ -87,13 +94,13 @@ interface Binding {
 
 type Final = { status: 'sent'; paymentId: string } | { status: 'rejected'; reason: MoveRejection };
 
-/** Where a move key got to. Plain JSON, so a ledger that persists can store it. */
+/** The claim entry of a move key, written once. `paymentId` and `final` are only read: each is written to an entry of its own (T-2040). */
 interface MoveState {
   /** ISO instant the first call started: the lower bound of a read-back. */
   at: string;
   /** Every request under this key has a send entry (T-1909). A record without it may stand for a request nobody counted. */
   counted?: true;
-  /** The vendor's payment id once the key's payment is known (even Pending). */
+  /** The vendor's payment id, where the claim entry holds one. */
   paymentId?: string;
   final?: Final;
 }
@@ -139,6 +146,9 @@ interface MoveSpec {
 
 /** What a move needs once the chapter's checking account is known. */
 interface MoveCtx {
+  /** The move key and its input hash: the name and the body of the entries written for it. */
+  key: string;
+  body: string;
   chapter: string;
   checking: string;
   account: string;
@@ -189,6 +199,9 @@ const sendKey = (key: string, n: number): string => `perdiem:send:${key}:${n}`;
 const answeredKey = (key: string, n: number): string => `perdiem:answered:${key}:${n}`;
 
 const usedKey = (key: string): string => `perdiem:used:${key}`;
+const finalKey = (status: Final['status'], key: string): string => `perdiem:${status}:${key}`;
+/** The key's payment id: as the vendor answered the post (`payment`), or as matched on the list (`found`). */
+const paymentKey = (from: 'payment' | 'found', key: string): string => `perdiem:${from}:${key}`;
 
 const FAILED_ROW = new Set(['failed', 'canceled', 'cancelled', 'returned', 'rejected']);
 
@@ -280,42 +293,54 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     const keyK = `perdiem:key:${key}`;
     const subjectMac = this.mac('subject', v.chapter, v.subjectId);
     const subjectK = `perdiem:subject:${subjectMac}`;
-    const mobileK = `perdiem:mobile:${this.mac('mobile', v.chapter, v.mobile)}`;
+    const mobileK = this.mobileKey(v.chapter, v.mobile);
 
     const bound = await this.ledger.get(keyK);
     if (bound && bound.body !== inputMac) return fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
-    let binding = (await this.ledger.get(subjectK))?.result as Binding | undefined;
+    const subject = await this.ledger.get(subjectK);
+    let binding = subject?.result as Binding | undefined;
+    // With the details it was bound with, the call's mobile is the bound one: an enrolment recorded with no claim gets one now (T-2050).
+    if (binding && subject?.body === dataMac) await this.claim(mobileK, { body: '', result: subjectMac });
     if (!binding) {
-      const owner = await this.ledger.get(mobileK);
-      if (owner && owner.result !== subjectMac) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      // The mobile is claimed BEFORE any request, and the entry is read back: the first enrolment to write it keeps it (T-2044).
+      await this.claim(mobileK, { body: '', result: subjectMac });
+      if ((await this.ledger.get(mobileK))?.result !== subjectMac) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       const contactId = await this.call(async () => safe(await findOrCreateContact({ client: this.c, chapterId: v.chapter, errors: ERRORS }, v)), { refusal: true });
       binding = { contactId };
       await this.ledger.put(subjectK, { body: dataMac, result: binding });
-      await this.ledger.put(mobileK, { body: '', result: subjectMac });
     }
-    const result = await this.resolve(v.chapter, binding, subjectK, dataMac);
+    const result = await this.resolve(v.chapter, binding, subjectMac);
     if (!bound) await this.ledger.put(keyK, { body: inputMac, result: null });
     return result;
   }
 
+  private mobileKey(chapter: string, mobile: string): string {
+    return `perdiem:mobile:${this.mac('mobile', chapter, mobile)}`;
+  }
+
   /** The contact's and account's current state, creating the account when there is none yet. */
-  private async resolve(chapter: string, binding: Binding, subjectK: string, dataMac: string): Promise<OpenedMemberAccount> {
+  private async resolve(chapter: string, binding: Binding, subjectMac: string): Promise<OpenedMemberAccount> {
+    const accountK = `perdiem:account:${subjectMac}`;
     const ownerRef = perDiemRef('o', chapter, binding.contactId);
     const scope = this.scope(chapter);
     try {
       const contact = await this.call(() => this.c.get(chapterPath(chapter, `contacts/${binding.contactId}`)));
       if (!isRecord(contact.data)) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+      // The contact's own mobile is claimed too: a later call may carry other details, so it is the one known to be bound (T-2050).
+      const held = contact.data['mobile'];
+      if (typeof held === 'string' && E164.test(held)) await this.claim(this.mobileKey(chapter, held), { body: '', result: subjectMac });
       const status = low(contact.data['status']);
       if (status === 'failed') return { ownerRef, status: 'owner_rejected' };
       // An archived contact, or a status we do not know, takes no account: it is the vendor's trouble, not a state of ours.
       if (status !== 'active') return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
-      let accountId = binding.accountId;
+      let accountId = binding.accountId ?? ((await this.ledger.get(accountK))?.result as string | undefined);
       if (!accountId) {
         accountId = await this.call(async () => safe(await createAccount(scope, binding.contactId)));
-        binding.accountId = accountId;
-        await this.ledger.put(subjectK, { body: dataMac, result: binding });
+        // The vendor's create is keyed by the contact, so a concurrent call has the same id to write.
+        await this.claim(accountK, { body: '', result: accountId });
       }
-      const view = await this.call(() => readAccount(scope, accountId));
+      const id = accountId;
+      const view = await this.call(() => readAccount(scope, id));
       return { ownerRef, accountRef: perDiemRef('d', chapter, accountId), status: view.status };
     } catch (e) {
       // An account we just made reading as another product is not an unknown ref of a caller's: it is the vendor.
@@ -372,34 +397,59 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     const stored = await this.ledger.get(stateK);
     if (stored && stored.body !== inputMac) return fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
     let state = stored?.result as MoveState | undefined;
-    const save = async (s: MoveState): Promise<void> => {
-      state = s;
-      await this.ledger.put(stateK, { body: inputMac, result: s });
-    };
-    if (state?.final) return this.answer(v.chapter, state.final);
-    const closed = stored ? (await this.sends(key)).final : undefined;
-    if (closed) return this.answer(v.chapter, closed);
+    if (state) {
+      const done = await this.settled(key, state);
+      if (done) return this.answer(v.chapter, done);
+    }
 
     // The account is read BEFORE the key is claimed: an unknown one, or one that is not a per-diem (a wallet), moves nothing and binds nothing.
     if (!state) await this.call(() => readAccount(this.scope(v.chapter), v.accountId), { missing: 'UNKNOWN_ACCOUNT' });
     const checking = await this.checking(v.chapter);
+    // False once another call turns out to have claimed the key since it was looked at.
+    let mine = true;
     if (!state) {
       // The first writer's record stands: its start time bounds every later read-back.
-      await this.claim(stateK, { body: inputMac, result: { at: this.now().toISOString(), counted: true } satisfies MoveState });
+      mine = await this.claim(stateK, { body: inputMac, result: { at: this.now().toISOString(), counted: true } satisfies MoveState });
       const written = await this.ledger.get(stateK);
       if (written?.body !== inputMac) return fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
       state = written.result as MoveState;
+      // Another call claimed the key since it was looked at, and may have finished it.
+      const done = mine ? undefined : await this.settled(key, state);
+      if (done) return this.answer(v.chapter, done);
     }
     const s = state;
-    const ctx = { chapter: v.chapter, checking, account: v.accountId, toAccount: v.toAccount, minor: v.minor, memo: v.memo };
+    const ctx = { key, body: inputMac, chapter: v.chapter, checking, account: v.accountId, toAccount: v.toAccount, minor: v.minor, memo: v.memo };
 
     // A key that got further than the start: read its payment by id, or read back an unknown outcome before anything is sent again.
-    if (s.paymentId) return this.conclude(ctx, await this.readPayment(v.chapter, s.paymentId), s, save);
-    if (stored) {
+    const paymentId = (await this.paymentOn('payment', key)) ?? s.paymentId ?? (await this.paymentOn('found', key));
+    if (paymentId) return this.conclude(ctx, await this.readPayment(v.chapter, paymentId));
+    if (stored || !mine) {
       const hit = await this.readBack(ctx, s.at);
-      if (hit) return this.found(ctx, hit, s, save);
+      if (hit) return this.found(ctx, hit);
     }
-    return this.post(ctx, key, inputMac, s, save);
+    return this.post(ctx, s);
+  }
+
+  // ---- what was learnt after a key was claimed ----------------------------------------------------------------
+
+  /** The final answer written for a key, `sent` before any rejection. */
+  private async recorded(key: string): Promise<Final | undefined> {
+    const read = async (status: Final['status']) => (await this.ledger.get(finalKey(status, key)))?.result as Final | undefined;
+    return (await read('sent')) ?? (await read('rejected'));
+  }
+
+  /** The key's final answer, if it has one: written for it, held in its claim entry, or the refusal that closed it. */
+  private async settled(key: string, s: MoveState): Promise<Final | undefined> {
+    return (await this.recorded(key)) ?? s.final ?? (await this.sends(key)).final;
+  }
+
+  private async paymentOn(from: 'payment' | 'found', key: string): Promise<string | undefined> {
+    return ((await this.ledger.get(paymentKey(from, key)))?.result as { paymentId: string } | undefined)?.paymentId;
+  }
+
+  /** Remembers the key's payment id, once for each way of learning it. */
+  private async notePayment(ctx: MoveCtx, from: 'payment' | 'found', paymentId: string): Promise<void> {
+    await this.claim(paymentKey(from, ctx.key), { body: ctx.body, result: { paymentId } });
   }
 
   // ---- the requests made under a key --------------------------------------------------------------------------
@@ -485,7 +535,7 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
   }
 
   /** The vendor refused this request and holds no payment for it: the answer for the key only if nothing earlier can still pay. */
-  private async refused(ctx: MoveCtx, slot: SendSlot, reason: MoveRejection, s: MoveState, save: (s: MoveState) => Promise<void>): Promise<MoveResult> {
+  private async refused(ctx: MoveCtx, slot: SendSlot, reason: MoveRejection, s: MoveState): Promise<MoveResult> {
     const first = slot.n === 0 && s.counted === true;
     // Asked before the list is read, so a request that stops counting in between is still seen by the read; and before the used mark,
     // which is written before its request counts as answered.
@@ -494,13 +544,13 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     if (!first) {
       const used = (await this.ledger.get(usedKey(slot.key))) !== undefined;
       const hit = await this.readBack(ctx, s.at);
-      if (hit) return this.found(ctx, hit, s, save);
+      if (hit) return this.found(ctx, hit);
       if (open || used) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
     }
     const final: Final = { status: 'rejected', reason };
     // Taking the next number closes the key; if it is taken, a later request is on its way.
     if (!(await this.claim(sendKey(slot.key, slot.n + 1), { body: slot.body, result: { at: this.now().toISOString(), final } satisfies Send }))) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
-    return this.finish(ctx, final, save, s);
+    return this.finish(ctx, final);
   }
 
   /** The chapter's open checking account, found once per chapter (a chapter with none is PROVIDER_UNAVAILABLE). */
@@ -515,17 +565,18 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
   }
 
   /** The one write, and what its answer is. Where it fails decides whether the outcome is known. */
-  private async post(ctx: MoveCtx, key: string, body: string, s: MoveState, save: (s: MoveState) => Promise<void>): Promise<MoveResult> {
+  private async post(ctx: MoveCtx, s: MoveState): Promise<MoveResult> {
+    const { key, body } = ctx;
     // An old key is only read (the read-back before this found nothing): it is left for the caller's stuck handling.
     const first = await this.firstRequestAt(key, s);
     if (first !== undefined && this.pastResend(first)) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
     const slot = await this.countSend(key, body);
-    if ('final' in slot) return this.answer(ctx.chapter, slot.final);
+    if ('final' in slot) return this.answer(ctx.chapter, (await this.recorded(key)) ?? slot.final);
     // Looked at again just before sending. On either refusal below nothing has been sent, so the request is certainly answered.
     const closed = (await this.sends(key)).final;
     if (closed) {
       await this.answered(slot);
-      return this.answer(ctx.chapter, closed);
+      return this.answer(ctx.chapter, (await this.recorded(key)) ?? closed);
     }
     // Last, with nothing awaited between this and the send.
     if (!(this.now().getTime() - Date.parse(slot.at) < SEND_WITHIN_MS) || this.pastResend(first ?? slot.at)) {
@@ -545,28 +596,27 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
         if (!used) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
       }
       // Anything else after the write may have landed (a timeout, a 5xx, a reset connection, a body we cannot read): read it back.
-      return this.unknown(ctx, s, save);
+      return this.unknown(ctx, s);
     }
-    if (!answer) return this.unknown(ctx, s, save);
+    if (!answer) return this.unknown(ctx, s);
     if (answer.status === 'failed') {
       const used = KEY_USED.has(words(answer.errorCode)) || KEY_USED.has(words(answer.reasonCode));
       if (used) await this.keyUsed(slot);
       await this.answered(slot);
-      if (used) return this.unknown(ctx, s, save);
+      if (used) return this.unknown(ctx, s);
       const reason = reasonOf(answer.errorCode ?? answer.reasonCode);
-      if (reason) return this.refused(ctx, slot, reason, s, save);
+      if (reason) return this.refused(ctx, slot, reason, s);
       // The vendor does not know the account (it was read a moment ago) or says something we do not map: never guessed.
       return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
     }
-    if (answer.status !== 'success' || !answer.paymentId) return this.unknown(ctx, s, save);
+    if (answer.status !== 'success' || !answer.paymentId) return this.unknown(ctx, s);
     const paymentId = safe(answer.paymentId);
     const status = low(answer.paymentStatus);
-    if (status === 'sent') return this.finish(ctx, { status: 'sent', paymentId }, save, s);
-    const next = { ...s, paymentId };
-    await save(next);
+    if (status === 'sent') return this.finish(ctx, { status: 'sent', paymentId });
+    await this.notePayment(ctx, 'payment', paymentId);
     if (status === 'rejected') {
       const reason = reasonOf(answer.reasonCode ?? answer.errorCode);
-      return reason ? this.finish(ctx, { status: 'rejected', reason }, save, next) : fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+      return reason ? this.finish(ctx, { status: 'rejected', reason }) : fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
     }
     return { paymentRef: perDiemRef('p', ctx.chapter, paymentId), status: 'pending' };
   }
@@ -582,32 +632,32 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
   }
 
   /** The outcome of a post is not known: read the payment back by its description. One hit is `pending`; anything else is unavailable. */
-  private async unknown(ctx: MoveCtx, s: MoveState, save: (s: MoveState) => Promise<void>): Promise<MoveResult> {
+  private async unknown(ctx: MoveCtx, s: MoveState): Promise<MoveResult> {
     const hit = await this.readBack(ctx, s.at);
-    return hit ? this.found(ctx, hit, s, save) : fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+    return hit ? this.found(ctx, hit) : fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
   }
 
   /** A payment found by read-back is ours by match only: remember its id (the next call on the key reads it by id) and answer `pending`, or its rejection. */
-  private async found(ctx: MoveCtx, row: BookRow, s: MoveState, save: (s: MoveState) => Promise<void>): Promise<MoveResult> {
-    const next = { ...s, paymentId: row.id };
-    await save(next);
-    if (FAILED_ROW.has(row.status)) return this.conclude(ctx, row, next, save);
+  private async found(ctx: MoveCtx, row: BookRow): Promise<MoveResult> {
+    await this.notePayment(ctx, 'found', row.id);
+    if (FAILED_ROW.has(row.status)) return this.conclude(ctx, row);
     return { paymentRef: perDiemRef('p', ctx.chapter, row.id), status: 'pending' };
   }
 
   /** What a payment's row says, as an answer to the key: final when sent or rejected for a reason we know, else pending. */
-  private async conclude(ctx: MoveCtx, row: BookRow, s: MoveState, save: (s: MoveState) => Promise<void>): Promise<MoveResult> {
-    if (row.status === 'sent') return this.finish(ctx, { status: 'sent', paymentId: row.id }, save, s);
+  private async conclude(ctx: MoveCtx, row: BookRow): Promise<MoveResult> {
+    if (row.status === 'sent') return this.finish(ctx, { status: 'sent', paymentId: row.id });
     if (FAILED_ROW.has(row.status)) {
       const reason = reasonOf(row.reasonCode);
-      return reason ? this.finish(ctx, { status: 'rejected', reason }, save, s) : fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+      return reason ? this.finish(ctx, { status: 'rejected', reason }) : fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
     }
     return { paymentRef: perDiemRef('p', ctx.chapter, row.id), status: 'pending' };
   }
 
-  private async finish(ctx: MoveCtx, final: Final, save: (s: MoveState) => Promise<void>, s: MoveState): Promise<MoveResult> {
-    await save({ ...s, final });
-    return this.answer(ctx.chapter, final);
+  /** Writes the final answer and answers what is on record for the key. */
+  private async finish(ctx: MoveCtx, final: Final): Promise<MoveResult> {
+    await this.claim(finalKey(final.status, ctx.key), { body: ctx.body, result: final });
+    return this.answer(ctx.chapter, (await this.recorded(ctx.key)) ?? final);
   }
 
   private answer(chapter: string, f: Final): MoveResult {

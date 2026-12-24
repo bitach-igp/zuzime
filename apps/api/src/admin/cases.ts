@@ -8,6 +8,7 @@
 // A job may add facts to an open case, so a case carries a version of its facts, and a decision that names one is taken
 // only while the case still has it (T-2001).
 import { DomainError, ERROR_CODES, isUuidShape } from '@zuz/domain';
+import { ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE } from '../addons/orders.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { requireStaff } from './staff-token.ts';
@@ -63,6 +64,8 @@ export const OPS_CASE_KINDS = [
   // T-1766: the payout, rate, fee, sub-account, membership and sign-in cases. A decision writes the case and its audit row only. A refused rate
   // offer and a full quota reopen their decided case; only older rows have STRANDED_CASE.
   STRANDED_CASE, RATE_DEVIATION_CASE, FEE_UNCONFIRMED_CASE, QUOTA_FULL_CASE, ORPHAN_SUBSCRIPTION_CASE, APPLE_REVOKE_CASE,
+  // T-1832: an eSIM purchase with no known outcome, and a refund held back from a closed account. A decision writes the case and its audit row only.
+  ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE,
 ] as const;
 export type OpsCaseKind = (typeof OPS_CASE_KINDS)[number];
 export type CaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
@@ -173,7 +176,8 @@ function summaryOf(r: Row): string {
       case 'deposit_not_on_statement':
         return [money(p['amount']), str(p['rail']), str(p['bankReference']), `value date ${str(p['valueDate'])}`];
       case 'fx_conversion_unclear':
-        return [money(p['from']), str(p['provider']), ...(p['reason'] === 'reserve_returned' ? ['reserve returned'] : [str(p['reason']).replace(/_/g, ' '), 'reserve held'])];
+        if (p['reason'] === 'filled_after_end') return [money(p['from']), str(p['provider']), 'filled after the conversion ended'];
+        return [money(p['from']), str(p['provider']), ...(p['reason'] === 'reserve_returned' ? ['reserve returned', p['vendorFill'] ? 'vendor filled' : ''] : [str(p['reason']).replace(/_/g, ' '), 'reserve held'])];
       case MOVE_STUCK_CASE:
         return [money(p['amount']), `${str(p['leg'])} leg`, spaced(p['why'])];
       case MOVE_RESUME_BLOCKED_CASE:

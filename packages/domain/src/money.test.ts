@@ -9,7 +9,16 @@ describe('money', () => {
     expect(format(money(128450n, 'ILS'))).toBe('₪1,284.50');
     expect(format(money(-1800n, 'ILS'))).toBe('−₪18.00');
     expect(format(money(21240n, 'USD'))).toBe('$212.40');
-    expect(format(money(128450n, 'ILS'), 'he-IL')).toBe('1,284.50 ₪');
+    expect(format(money(128450n, 'ILS'), 'he-IL')).toBe('1,284.50\u00a0₪');
+  });
+
+  it('TST-UX-001: in he-IL a no-break space holds the sign to its number, in both currencies and below zero', () => {
+    expect(format(money(-1800n, 'ILS'), 'he-IL')).toBe('−18.00\u00a0₪');
+    expect(format(money(21240n, 'USD'), 'he-IL')).toBe('212.40\u00a0$');
+    fc.assert(fc.property(minor, fc.constantFrom('USD' as const, 'ILS' as const), (m, c) => {
+      expect(format(money(m, c), 'he-IL')).toMatch(/^−?[\d,]+\.\d{2}\u00a0[₪$]$/);
+      expect(format(money(m, c))).not.toMatch(/\s/);
+    }));
   });
 
   it('refuses to mix currencies', () => {

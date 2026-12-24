@@ -34,7 +34,13 @@ export interface BillingPort {
   createCustomer(input: { partyId: string; email: string }, idempotencyKey: string): Promise<BillingCustomer>;
   /** Prepares the Payment Element for saving a card; wallet buttons follow billing.applePay / googlePay. */
   createSetupSheet(customerId: string, wallets: WalletButtons): Promise<PaymentSheet>;
-  createSubscription(input: { customerId: string; planCode: string; price: Money; termMonths: number }, idempotencyKey: string): Promise<Subscription>;
+  /**
+   * `startedAt` (ISO 8601) is when the request was recorded; the term ends `termMonths` after it. Every call under one key MUST send
+   * the vendor the same parameters, whenever and from whichever process it is made. CARD_DECLINED, UNKNOWN_CUSTOMER, UNKNOWN_PLAN
+   * and INVALID_REQUEST say that this call made nothing; any other failure does not say. UNKNOWN_PLAN may be answered without
+   * asking the vendor, so it says nothing about an earlier call under the key.
+   */
+  createSubscription(input: { customerId: string; planCode: string; price: Money; termMonths: number; startedAt: string }, idempotencyKey: string): Promise<Subscription>;
   pause(subscriptionId: string, idempotencyKey: string): Promise<Subscription>;
   resume(subscriptionId: string, idempotencyKey: string): Promise<Subscription>;
   cancel(subscriptionId: string, at: 'now' | 'period_end', idempotencyKey: string): Promise<Subscription>;
@@ -48,7 +54,7 @@ export type BillingEvent =
   | { eventId: string; type: 'invoice.payment_failed'; subscriptionId: string; attempt: number }
   | { eventId: string; type: 'subscription.updated'; subscription: Subscription };
 
-export type BillingErrorCode = 'UNKNOWN_CUSTOMER' | 'UNKNOWN_SUBSCRIPTION' | 'UNKNOWN_PLAN' | 'CARD_DECLINED' | 'BAD_SIGNATURE' | 'INVALID_STATE' | 'PROVIDER_UNAVAILABLE';
+export type BillingErrorCode = 'UNKNOWN_CUSTOMER' | 'UNKNOWN_SUBSCRIPTION' | 'UNKNOWN_PLAN' | 'CARD_DECLINED' | 'INVALID_REQUEST' | 'BAD_SIGNATURE' | 'INVALID_STATE' | 'PROVIDER_UNAVAILABLE';
 
 export class BillingError extends Error {
   readonly code: BillingErrorCode;

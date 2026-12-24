@@ -215,3 +215,13 @@ GET /admin/cases added the new `apple_revoke_failed` enum value to the `items/it
 GET /admin/cases/{id} added the new `apple_revoke_failed` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/assign added the new `apple_revoke_failed` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/decisions added the new `apple_revoke_failed` enum value to the `kind` response property for the response status `200`
+
+# T-1832 (REQ-ADM-005, REQ-ESIM-001): an eSIM purchase with no known outcome, and a refund to a closed account, open ops cases, so OpsCaseKind gains `addon_fulfilment_unknown` and `addon_refund_closed`. OpsCase is read only by the admin console, which names both kinds.
+GET /admin/cases added the new `addon_fulfilment_unknown` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `addon_fulfilment_unknown` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `addon_fulfilment_unknown` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `addon_fulfilment_unknown` enum value to the `kind` response property for the response status `200`
+GET /admin/cases added the new `addon_refund_closed` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`

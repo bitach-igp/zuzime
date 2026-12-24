@@ -38,7 +38,7 @@ export function usePayModel(): PayModel {
   return useMemo(
     () =>
       createPayModel(
-        { pay: api.pay, router, gate, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', member: () => partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale, perDiem: { api: api.perDiem, sends } },
+        { pay: api.pay, router, gate, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', member: () => partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale, perDiem: { api: api.perDiem, sends }, recent: api },
         seedFromAddress(params),
       ),
     [api, router, gate, device, session, locale, now, sends, params],

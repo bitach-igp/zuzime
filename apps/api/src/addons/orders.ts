@@ -11,7 +11,8 @@
 // the margin), the order's row, the balance rows in account-id order. `transition` takes the order's row alone, so nothing waits for a wallet's
 // lock while it holds a row.
 // Selling follows the flag of the item's provider (T-1830): a new order, and the charge of one still `created`. An order that is paid is answered,
-// finished and refunded whatever the flag.
+// finished and refunded whatever the flag. A charge is reversed only while the member's account is not closed (T-1832): otherwise the order stays
+// `failed` and one case is opened. A paid eSIM order is fulfilled by the worker (apps/worker/src/addons/fulfil.ts).
 import { DomainError, money, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
@@ -19,7 +20,9 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipRef } from '../billing/entitlements.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
+import { openCase } from '../ops/cases.ts';
 import { enqueue } from '../transfers/outbox.ts';
+import { noneClosed } from '../wallet/member-closed.ts';
 import type { CreditService } from './credit.ts';
 import { addonOnSale } from './provider-flag.ts';
 
@@ -30,6 +33,10 @@ export function parseQuantity(q: unknown): number {
   if (typeof q !== 'number' || !Number.isInteger(q) || q < 1 || q > MAX_ADDON_QUANTITY) throw new DomainError('VALIDATION_FAILED', `Quantity must be a whole number from 1 to ${MAX_ADDON_QUANTITY}`);
   return q;
 }
+
+/** The ops cases of an add-on order (T-1832), one per order: a purchase with no known outcome, and a refund held back from a closed account. */
+export const ADDON_FULFILMENT_UNKNOWN_CASE = 'addon_fulfilment_unknown';
+export const ADDON_REFUND_CLOSED_CASE = 'addon_refund_closed';
 
 export type OrderState = 'created' | 'charged' | 'fulfilling' | 'fulfilled' | 'failed' | 'refunded';
 
@@ -95,6 +102,8 @@ interface Row {
 
 /** The order is not where a guarded step needs it: another request took it further. */
 class MovedOn extends Error {}
+/** The account a refund would go to is closed. */
+class AccountClosed extends Error {}
 
 const isShort = (e: unknown): e is DomainError => e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS';
 const isConflict = (e: unknown): boolean => e instanceof DomainError && e.code === 'IDEMPOTENCY_CONFLICT';
@@ -286,7 +295,7 @@ export class AddonOrderService {
     return (await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [chargeKey(orderId)])).rows[0]?.id;
   }
 
-  /** One step of the state machine, under the lock of the order's row; `guard` reads there before anything is written, and a throw writes nothing. */
+  /** One step of the state machine, under the lock of the order's row; `guard` runs there before the order is written, and a throw writes nothing, the guard's own writes included. */
   async transition(orderId: string, to: OrderState, now: Date, extra: { chargeJournalId?: string; refundJournalId?: string; fulfilment?: Record<string, unknown>; failureCode?: string; reason?: string; guard?: (tx: SqlClient, state: OrderState) => Promise<void> } = {}): Promise<AddonOrder> {
     return this.db.transaction(async (tx) => {
       const r = await tx.query<Row>('select * from addons.addon_order where id = $1 for update', [orderId]);
@@ -304,12 +313,29 @@ export class AddonOrderService {
     });
   }
 
-  /** Failure after charge: reverse the charge journal (refund to source) and restore the credit (SEQ-10 compensation). */
+  /**
+   * Failure after charge: reverse the charge journal (refund to source) and restore the credit (SEQ-10 compensation). The posting reads the member's
+   * account `for share`: a closed one gets nothing posted, the order is answered still `failed`, and one case is opened. A reversal already posted is finished.
+   */
   async refund(orderId: string, now: Date, reason: string): Promise<AddonOrder> {
     const o = await this.must(orderId);
     if (o.state !== 'failed') throw new DomainError('IDEMPOTENCY_CONFLICT', 'Only a failed order can be refunded');
     let refundJournalId: string | undefined;
-    if (o.chargeJournalId) refundJournalId = (await this.ledger.reverse(o.chargeJournalId, `addon:${o.id}:refund`)).id;
+    if (o.chargeJournalId) {
+      try {
+        refundJournalId = (
+          await this.ledger.reverse(o.chargeJournalId, `addon:${o.id}:refund`, {
+            guard: async (tx) => {
+              if (!(await noneClosed(tx, [o.memberPartyId]))) throw new AccountClosed();
+            },
+          })
+        ).id;
+      } catch (e) {
+        if (!(e instanceof AccountClosed)) throw e;
+        await openCase(this.db, { kind: ADDON_REFUND_CLOSED_CASE, dedupeKey: `${ADDON_REFUND_CLOSED_CASE}:${o.id}`, severity: 'high', payload: { orderId: o.id, provider: o.provider }, now });
+        return o;
+      }
+    }
     await this.restoreCredit(o.id);
     return this.transition(o.id, 'refunded', now, { ...(refundJournalId ? { refundJournalId } : {}), reason });
   }
