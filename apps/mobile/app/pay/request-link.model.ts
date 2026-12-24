@@ -6,9 +6,11 @@
 // Nothing here moves money; a request's note is the requester's own text, never put in the share message.
 import { format, money, toWire, type Currency } from '@zuz/domain';
 import { errorIs, type KycApi, type MoneyWire, type RequestLinkApi, type RequestLinkCreated, type RequestLinkItem } from '../../src/api.ts';
+import type { ConsentGate } from '../../src/consent.ts';
 import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, type Router } from '../../src/navigation.ts';
+import { createRefusals } from '../../src/refusals.ts';
 import { NOTE_MAX, parseAmount } from './pay.model.ts';
 
 export type { RequestLinkApi, RequestLinkCreated, RequestLinkItem };
@@ -41,6 +43,8 @@ export interface RequestLinkDeps {
   links: RequestLinkApi;
   share: ShareText;
   router: Router;
+  /** T-1754: held when making or claiming a link answers that a consent is owed. The app always gives it. */
+  gate?: ConsentGate | undefined;
   /** The web base the link opens on, from build config (`EXPO_PUBLIC_LEGAL_BASE_URL` today). Never a product name in code. */
   linkBase: string;
   locale?: Locale;
@@ -57,8 +61,11 @@ export interface RequestLinkModel {
   shareAgain(): Promise<void>;
   load(): Promise<void>;
   cancel(id: string): Promise<void>;
-  /** The deep link: an app URL that is a request link claims it. Anything else is ignored (returns false). */
-  claimFromUrl(url: string): Promise<boolean>;
+  /**
+   * The deep link: an app URL that is a request link claims it. Anything else is ignored (returns false). `'keep'` (T-1754): the
+   * server did nothing with the link, for a consent owed or a recovery hold, so it is to be claimed again later.
+   */
+  claimFromUrl(url: string): Promise<boolean | 'keep'>;
 }
 
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
@@ -88,6 +95,14 @@ export function parseRequestLinkUrl(url: string, base: string): string | undefin
 export function createRequestLinkModel(deps: RequestLinkDeps): RequestLinkModel {
   const locale = deps.locale ?? 'en';
   const store = createStore<RequestLinkState>({ currency: 'ILS', amountText: '', note: '', busy: false, loaded: false, off: false, links: [] });
+  const refusals = createRefusals({ gate: deps.gate, router: deps.router, locale });
+  /** T-1754: true for a refusal that has a next step, which is then taken or said. */
+  const gated = (e: unknown, returnTo: string): boolean => {
+    const next = refusals.handle(e, returnTo);
+    if (next === undefined) return false;
+    store.patch({ busy: false, error: next === 'routed' ? undefined : next });
+    return true;
+  };
   const fail = (e: unknown): void => {
     if (errorIs(e, { code: 'RATE_LIMITED' })) return store.patch({ busy: false, error: { key: 'pay.link.tooMany' } });
     if (errorIs(e, { code: 'FEATURE_OFF' })) return store.patch({ busy: false, off: true, error: { key: 'pay.link.unavailable' } });
@@ -119,7 +134,7 @@ export function createRequestLinkModel(deps: RequestLinkDeps): RequestLinkModel 
         await open(url, made.amount);
         await refresh().catch(() => undefined);
       } catch (e) {
-        fail(e);
+        if (!gated(e, '/pay/request-link')) fail(e);
       }
     },
     async shareAgain() {
@@ -155,6 +170,8 @@ export function createRequestLinkModel(deps: RequestLinkDeps): RequestLinkModel 
         store.patch({ busy: false, notice: { key: 'pay.link.claimed' } });
         deps.router.push(href('/pay/inbox'));
       } catch (e) {
+        // The claim's own screen is the inbox it goes on to, so the way back is Home.
+        if (gated(e, '/(tabs)/home')) return 'keep';
         // One answer for a link that cannot be used, whatever the reason (the server gives none either).
         if (errorIs(e, { code: 'NOT_FOUND' })) store.patch({ busy: false, error: { key: 'pay.link.gone' } });
         else if (errorIs(e, { code: 'FORBIDDEN' })) store.patch({ busy: false, error: { key: 'pay.link.needsVerify' } });
@@ -195,7 +212,8 @@ export interface LinkEntry {
  * account; a link taken while signed in belongs to that account; sign-out (`dismiss`) clears the link and every message, and `settle`
  * refuses a link owned by another account, so one member can never claim, or see the notice of, another's link. A claim is tried once
  * T1 is approved (`GET /kyc/status`): not approved reads "finish verifying" and the link waits; a status that cannot be read shows the
- * generic error and the link is kept for the next try. The attempt itself drops the token whatever the answer, and then the address-bar
+ * generic error and the link is kept for the next try. The attempt itself drops the token whatever the answer, except a consent owed
+ * or a recovery hold (T-1754), which keeps the link for the next try; after every attempt the address-bar
  * fragment is removed (`scrub`, web only). Every dead link reads as the model's one 'no longer valid' message.
  */
 export function createLinkEntry(deps: { model: Pick<RequestLinkModel, 'claimFromUrl' | 'store'>; kyc: Pick<KycApi, 'status'>; base: string; scrub?: (() => void) | undefined }): LinkEntry {
@@ -255,9 +273,14 @@ export function createLinkEntry(deps: { model: Pick<RequestLinkModel, 'claimFrom
         if (!claiming) return;
         url = undefined;
         store.set({ waiting: false });
-        await deps.model.claimFromUrl(claiming);
+        const claimed = await deps.model.claimFromUrl(claiming);
         scrub();
         if (mine !== generation) return;
+        // Kept, unless a newer link arrived meanwhile; the next try waits for the next call.
+        if (claimed === 'keep' && url === undefined) {
+          url = claiming;
+          again = undefined;
+        }
         const m = deps.model.store.get();
         const message = m.error ?? m.notice;
         store.set({ waiting: false, ...(message ? { message } : {}) });
