@@ -12,6 +12,9 @@ const NARROW = 0.32; // a comma or a point
 /** Direction marks and isolates a right-to-left amount carries; they draw nothing. */
 const INVISIBLE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
+/** The words of a text: what a line may be broken between. A no-break space keeps a symbol with its number. */
+export const wordsOf = (text: string): string[] => text.split(/[^\S\u00a0\u2007\u202f]+/);
+
 export interface FitFontSize {
   text: string;
   /** The type style's own size, the most it can be. */

@@ -2,7 +2,7 @@
 // danger one) / quietDanger. 58 high, 44 for the quiet one and 48 for the quiet danger one, always as a minimum
 // and never a fixed height, so a scaled label still fits.
 import { ActivityIndicator, Pressable, StyleSheet, useWindowDimensions, View, type ViewStyle } from 'react-native';
-import { fitFontSize } from '../fit-text.ts';
+import { fitFontSize, wordsOf } from '../fit-text.ts';
 import { useTheme, type Theme } from '../theme.ts';
 import { useWholeWords, WHOLE_WORDS } from '../whole-words.ts';
 import { MAX_FONT_SCALE, scaledLineHeight, Txt, type TxtProps } from './Txt.tsx';
@@ -34,7 +34,7 @@ export function useWholeNumbers(on: boolean, text: string, variant: 'button' | '
   if (!on) return {};
   const type = th.typography[variant];
   const min = Math.ceil(type.fontSize / Math.min(Math.max(fontScale, 1), MAX_FONT_SCALE));
-  const size = Math.min(...text.split(/\s+/).map((word) => fitFontSize({ text: word, base: type.fontSize, width: room, fontScale, min })));
+  const size = Math.min(...wordsOf(text).map((word) => fitFontSize({ text: word, base: type.fontSize, width: room, fontScale, min })));
   const smaller = size < type.fontSize ? { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale) } : null;
   return { ref, style: [styles.line, styles.figures, smaller, WHOLE_WORDS] };
 }
