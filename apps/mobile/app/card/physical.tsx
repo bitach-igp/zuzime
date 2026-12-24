@@ -56,7 +56,7 @@ export function PhysicalCardView({ model }: { model: CardModel }) {
   }
   return (
     <Screen writing={s.busy && s.orderKey !== undefined} title={t('card.physical.title', locale)} subtitle={t('card.physical.subtitle', locale)} testID="screen-card-physical" footer={<Button label={t('card.physical.order', locale)} onPress={() => void model.orderPhysical()} loading={s.busy} testID="physical-order" />}>
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="physical-error" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} testID="physical-error" /> : null}
       {s.error === 'payout.error.consent' ? <Button label={t('payout.consent.review', locale)} variant="secondary" onPress={() => router.push(href(CONSENT_HREF, { returnTo: '/card/physical' }))} testID="physical-consent" /> : null}
       {s.error === 'card.physical.unread' ? <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.checkCards()} loading={s.busy} testID="physical-reread" /> : null}
       {earlier}

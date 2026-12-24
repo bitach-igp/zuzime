@@ -105,4 +105,24 @@ run('one key, one Crowded intent, across two processes on real Postgres (T-1458)
       expect([fake.count('contacts'), fake.count('accounts')], `pair ${i}`).toEqual([i + 1, i + 1]);
     }
   });
+
+  it('T-2051: a mobile released on one pool, then claimed by two parties on two pools at once: one is bound', async () => {
+    const fake = new FakeCrowded({ token: TOKEN });
+    const chapterId = fake.seedChapter('Platform');
+    const refusing = (async (url: string, init?: RequestInit) => (init?.method === 'POST' && String(url).endsWith('/contacts') ? new Response('{}', { status: 422 }) : fake.fetch(url, init))) as typeof fake.fetch;
+    const make = (ledger: PostgresVendorKeyLedger, fetch: typeof fake.fetch) => new CrowdedMemberAccounts({ client: new CrowdedClient({ baseUrl: 'https://sandbox.fake.invalid/api/v1', token: TOKEN, fetch }), chapterId, hmacKey: MAC_KEY, ledger });
+    // A provider name of its own: this fake numbers its contacts from 1 again, and a contact has one owner in a ledger (T-2051).
+    const [la, lb] = [new PostgresVendorKeyLedger(dbA, `${provider}-release`), new PostgresVendorKeyLedger(dbB, `${provider}-release`)];
+    const run4 = rnd();
+    for (let i = 0; i < KEYS; i++) {
+      const mobile = `+2${BigInt(`0x${run4}`).toString().slice(0, 9)}${i}`;
+      const who = (n: string) => ({ partyId: `p-${run4}-${i}-${n}`, firstName: 'Sarah', lastName: 'Cohen', email: `${n}-${run4}-${i}@example.test`, mobile });
+      await expect(make(la, refusing).ensureAccount(who('a'), `ensure-${run4}-${i}-a`)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect(await make(lb, fake.fetch).releaseMobile({ partyId: who('a').partyId, mobile }), `pair ${i}`).toEqual({ released: true });
+      const settled = await Promise.allSettled([make(la, fake.fetch).ensureAccount(who('b'), `ensure-${run4}-${i}-b`), make(lb, fake.fetch).ensureAccount(who('c'), `ensure-${run4}-${i}-c`)]);
+      expect(settled.map((s) => s.status).sort(), `pair ${i}`).toEqual(['fulfilled', 'rejected']);
+      expect(settled.find((s) => s.status === 'rejected'), `pair ${i}`).toMatchObject({ reason: { code: 'DUPLICATE_MOBILE' } });
+      expect(fake.count('contacts'), `pair ${i}`).toBe(i + 1);
+    }
+  });
 });

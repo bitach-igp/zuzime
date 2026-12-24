@@ -122,6 +122,24 @@ Date: 2026-12-24. Every file in `apps/mobile/app/wallet/*.tsx` and `apps/mobile/
 | Home and the family view offer Add money while the wallet is `ok` also when no method can be offered (no payment sheet is bound, and `funding.ach` is off); the screen then says adding money is not available here | `app/(tabs)/home.model.ts`, `app/funder/family.tsx` | new card needed, before `wallet.enabled` turns on |
 | Auto-reload offers Apple Pay and Google Pay on every platform, apart from the saved method chosen | `app/fund/auto-reload.tsx` | new card needed, before `wallet.enabled` turns on |
 
+## Pay screens (T-1281)
+
+Date: 2026-12-24. `recipient.tsx`, `amount.tsx`, `confirm.tsx`, `request.tsx`, `split.tsx`, `inbox.tsx`, `qr.tsx` and `pay.model.ts` in `apps/mobile/app/pay/` were read in full. Nothing was rendered on a device; the new Hebrew is unreviewed. The tests are the `T-1281` blocks of `pay.model.test.ts` and `confirm.view.test.tsx`. No flag changed.
+
+| Route | File | Buttons and links | What each reaches | Verdict |
+|---|---|---|---|---|
+| `/pay/recipient` | `app/pay/recipient.tsx` | Continue, Invite, Pick from contacts, Scan a code, Open settings | Continue goes to `/pay/who` while the send wizard is on, otherwise `/pay/amount`. Invite, contacts and scan show only while their flag is on. The help under the field names contacts and scanning only while that button is there | fixed in T-1281 |
+| `/pay/amount` | `app/pay/amount.tsx` | Change, purse and account rows, Try again, Continue, Request it instead | Change goes to `/pay/recipient`, Continue to `/pay/confirm`, Request it instead to `/pay/request`. An account that cannot pay says why on its row | ok |
+| `/pay/confirm` | `app/pay/confirm.tsx` | Change, Send, Done, Cancel payment, context rows, Back to the questions, Try again, Choose where to pay from, repeat confirm | A held send says until when and offers Cancel. A refused cancel says the payment can no longer be cancelled and leaves Done. Sent and received amounts follow the transfer's state: a cancelled one says cancelled. A conflict on a send points to the activity. The context card and the wizard's summary show only while their flags are on | fixed in T-1281 |
+| `/pay/request` | `app/pay/request.tsx` | Change, currency, Send request, Share a request link, Check your requests, Done | Check your requests goes to `/pay/inbox`; the link button shows only while request links answer | ok |
+| `/pay/split` | `app/pay/split.tsx` | Total, add and remove members, Send requests, Check your requests, Done | With a total and no one added, or a total too small to share, a line says why the button is off. A member who cannot be asked: the words say to remove them | fixed in T-1281 |
+| `/pay/inbox` | `app/pay/inbox.tsx` | Pay, Decline, Cancel request, Ask again, Cancel payment, Try again, repeat confirm | A paid request that is held says until when and offers Cancel. A request found closed on Pay or Decline is read again. An inbox that could not be read has Try again. An expired request the member asked for has Ask again (the request screen, filled in); one they were asked to pay says to ask for a new one | fixed in T-1281 |
+| `/pay/qr` | `app/pay/qr.tsx` | Copy code (when the code cannot be drawn), amount, Try again | The code and the amount show only once `p2p.scanCode` reads on. While the flags are read, and with the flag off, the screen says to be paid to the phone number. A flags read that fails says the same and has Try again | fixed in T-1281 |
+
+| What | Where | Verdict |
+|---|---|---|
+| The My code row of the Pay home shows whatever `p2p.scanCode` says; with it off the row opens the line above | `app/pay/index.tsx` | new card needed, if the row is to be hidden |
+
 ## Found, not fixed here
 
 | What | Where | Verdict |
@@ -132,3 +150,14 @@ Date: 2026-12-24. Every file in `apps/mobile/app/wallet/*.tsx` and `apps/mobile/
 | `ADDON_ROUTES.insurance` points at `/club/insurance`, and no such screen exists under `app/club/`. The tile is hidden while `insurance.coverGenius` is off, but it would lead nowhere if the flag turned on (concierge points at `/help`, which exists) | `app/club/hub.model.ts` | new card needed: T-1272 (needs owner) |
 | Entitlement keys other than `esim.dataGb` and `concierge.calls` (for example `p2p.monthlyLimitMinor` in plan templates) are dropped from the hub by design: they have no member copy. A new member-visible entitlement needs a copy key in `ENTITLEMENT_COPY` and both locales | `app/club/hub.model.ts` | ok (by design) |
 | Not walked: wallet, fund, pay (send, split, inbox, QR), funder and assistant screens. They are off in phase 1 or gated by money flags and belong to the sweep of the card that turns them on | `app/wallet`, `app/fund`, `app/pay`, `app/funder`, `app/settings/assistants` | new card needed (when each flag is approved): T-1276 assistants, T-1278 wallet and fund, T-1281 pay; funder in T-1273, card in T-1277, convert in T-1279. The Pay tab's home with p2p off, only reachable if the request-link or invite flag order is broken, is T-1280 (defensive) |
+
+## After the redesign (T-1956, 2026-12-24)
+
+Method: `tools/screenshots/look.mjs` over every screen it lists, rendered in a browser against the local stack with every flag on, in light and dark, English and Hebrew, at 390 and 320 points, at text size 1 and 2. No device was used; the phone pass is `handoff/desktop/T-1956-redesign-on-phones.md`.
+
+| What | Verdict |
+|---|---|
+| A way out on each screen pictured: a tab bar, a back button, or a button in the screen (sign-in, the invite and link screens, the first-time choice) | ok |
+| Not shown by the browser run: the passkey enrolment step, the consent and first-time profile screens, identity verification, a payout's detail, eSIM install and usage (the seeded data cannot reach them) | not walked here; each has its own card's view tests |
+| The Balance screen's filter chips scroll sideways, which the tool reports as a failed width. It is the intended row | ok |
+
