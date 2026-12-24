@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { notFound } from 'next/navigation';
 import { customer360, REASON_MAX, grantDoneWords, grantErrorWords, grantProblemWords, REVOKE_WARNING, type GrantView } from '../../../src/customers/customer360.ts';
+import { grantHref } from '../../../src/customers/grant-activity.ts';
 import { canReadRisk, TIER_WORDS } from '../../../src/customers/risk-tier.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
@@ -20,7 +21,10 @@ function Grant({ partyId, g }: { partyId: string; g: GrantView }) {
             {' '}
             <span className="tag">{g.revoked}</span>
           </>
-        ) : null}
+        ) : null}{' '}
+        <a href={grantHref(partyId, g.id)} aria-label={`Activity of ${g.clientName}`}>
+          Activity
+        </a>
       </p>
       {g.revocable ? (
         <form method="post" action={`/customers/${encodeURIComponent(partyId)}/grants/${encodeURIComponent(g.id)}/revoke`} aria-label={`Revoke ${g.clientName}`}>
