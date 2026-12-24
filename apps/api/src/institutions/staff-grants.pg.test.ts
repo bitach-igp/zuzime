@@ -31,6 +31,8 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
     findUser: async (partyId: string) => ({ partyId, phone: '+972500000000', status: 'active' as const, roles: roles.get(partyId) ?? ['member'], createdAt: NOW.toISOString() }),
     findUsers: async () => new Map(),
     setUserRoles: async (partyId: string, r: readonly string[]) => void roles.set(partyId, [...r]),
+    lockUserByPhone: async () => undefined,
+    withTransaction: async <T,>(fn: (repo: IdentityRepository, sql: undefined) => Promise<T>): Promise<T> => fn(identity, undefined),
   } as unknown as IdentityRepository;
 
   /** The pool; each transaction carries `name`, and the first one to run a statement containing `marker` waits there until released. */
@@ -63,7 +65,7 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
     const team = new InstitutionTeam({ db, identity, approvals, audit, notify: undefined as never, webLinks: undefined as never });
     // Only `remove` is called: the webhook's own parts are never reached.
     const unused = undefined as never;
-    const directory = new StaffDeprovisioner({ db, audit, links: new StaffIdpLinks({ db, audit }), team, tokens: { revokeAll: async () => 0 }, metrics: createMetrics({ write: () => undefined }), flags: unused, port: unused, mode: unused, directories: unused, notify: unused, now: () => NOW });
+    const directory = new StaffDeprovisioner({ db, audit, links: new StaffIdpLinks({ db, audit }), team, tokens: { revokeAll: async () => 0 }, sessions: identity, metrics: createMetrics({ write: () => undefined }), flags: unused, port: unused, mode: unused, directories: unused, notify: unused, now: () => NOW });
     return { held, release, team, directory, console: new InstitutionAdmin(db, identity, approvals, audit) };
   };
   type Side = ReturnType<typeof side>;

@@ -14,8 +14,12 @@
 // - The invite path (T-1122): the IdP subject is shape-checked first, then accept and link run as ONE transaction (a failure of either leaves the
 //   invite unconsumed, no staff row, no acceptance, no audit row); the token role and a finance/admin grant settle right after the commit.
 //   If that settle fails the staff row and link stay without the role (T-1128): the exchange reconciles the role from the staff row at the next sign-in.
-// - Lock order (T-1131): the link transaction takes the (institution, subject) and party advisory locks first, then (through the audit rows) the
-//   audit chain lock, so two completions for one subject or one party queue instead of deadlocking. Only 23505 and 23503 are the refusal.
+// - Lock order (T-1131, T-2110): the link transaction takes the (institution, subject) and party advisory locks first, then the account row (shared),
+//   the starting session's row (shared), the staff rows and, through the audit rows, the audit chain lock, so two completions for one subject or
+//   one party queue instead of deadlocking. Only 23505 and 23503 are the refusal.
+// - A link is made only by what it began with (T-2110): behind those locks the account is not closed and carries no recovery hold, the starting
+//   session is live and is that account's, neither the account nor the IdP subject has a live link, and no link of this person at this
+//   institution has ended since the start. A one-time code names its link and is redeemed only while that same link is live.
 // - Every refusal is the same 302 `#error=refused` (an IdP outage `#error=unavailable`) padded to one latency floor, with the same reads.
 //   The one write of a refusal after the claim is the consumed state. Reasons go to the closed metric `staff.sso_refused` only.
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -23,6 +27,7 @@ import { DomainError, guarded, isUuidShape, uuidv7, type Metrics } from '@zuz/do
 import { OrgIdPError, type OrgIdPPort } from '@zuz/ports';
 import type { AuthEventSink } from '../auth/auth-events.ts';
 import { recordSignIn } from '../auth/passkeys.ts';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { TokenPair, TokenService } from '../auth/tokens.ts';
@@ -31,7 +36,7 @@ import { isPgError, type Database, type SqlClient } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
 import { getMarker, getMarkers, putMarker } from '../ops/workflow-marker.ts';
 import { ORG_SSO_FLAG } from './staff-deprovision.ts';
-import { isValidSubject, isWellFormed, type StaffIdpLinks } from './staff-idp-link.ts';
+import { isValidSubject, isWellFormed, linkLockKey, type StaffIdpLinks } from './staff-idp-link.ts';
 import type { InstitutionTeam } from './team.ts';
 
 export const SIGN_IN_TTL_MS = 10 * 60_000;
@@ -57,8 +62,7 @@ const cookieName = (state: string): string => `__Host-sso-${hex(state).slice(0, 
 const cookie = (name: string, value: string, maxAge: number): string => `${name}=${value}; Max-Age=${maxAge}; Path=/; Secure; HttpOnly; SameSite=Lax`;
 const equal = (a: string, b: string): boolean => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 
-/** A transaction-level advisory key in the one-bigint keyspace (apart from the audit chain's two-int4 key): the first 64 bits of a SHA-256. */
-export const linkLockKey = (kind: 'subject' | 'party', ...parts: string[]): string => BigInt.asIntN(64, BigInt(`0x${hex(`staff-sso-link:${kind}:${parts.join('\n')}`).slice(0, 16)}`)).toString();
+export { linkLockKey };
 /**
  * The link completion's own locks (T-1131), taken first in its transaction: one for (institution, subject), one for the party, in ascending key
  * order so two completions can never take them crosswise (even on a hash collision). Held to commit or rollback.
@@ -74,6 +78,8 @@ interface StateRec {
   party?: string;
   session?: string;
   invite?: string;
+  /** Link mode: how many links of this person at this institution had ended when the start was made. */
+  ended?: number;
   device: string;
   challenge: string;
   bind: string;
@@ -81,6 +87,8 @@ interface StateRec {
 }
 interface CodeRec {
   party: string;
+  /** The id of the link the code was made for. */
+  link?: string;
   inst: string;
   device: string;
   challenge: string;
@@ -95,7 +103,7 @@ export interface SsoStart {
 export interface StaffSsoDeps {
   db: Database;
   flags: FeatureFlags;
-  identity: Pick<IdentityRepository, 'findSession' | 'findUser' | 'listDevices' | 'upsertDevice'>;
+  identity: Pick<IdentityRepository, 'findSession' | 'findUser' | 'listDevices' | 'upsertDevice' | 'getRestriction' | 'withTransaction'>;
   /** The same durable sink the passkey and social sign-ins emit `new_device_sign_in` to (`PasskeyService.events`, T-1127). */
   events: AuthEventSink;
   tokens: Pick<TokenService, 'issue'>;
@@ -149,12 +157,16 @@ export class StaffSso {
     const invite = staff || !b.inviteToken ? undefined : await this.pendingInvite('i.token_hash = $1', hex(b.inviteToken), inst, now);
     if (!staff && !invite) throw new DomainError('NOT_FOUND', 'Institution not found');
     this.institution(inst);
+    const hold = await this.d.identity.getRestriction(p.partyId);
+    assertNotRestricted(hold ? { restrictedUntil: hold.until } : {}, 'sign_in_method', now);
+    // Counted before the live link is read: a link that ends from here on refuses this start's completion.
+    const ended = await this.endedLinks(this.d.db, p.partyId, inst);
     if ((await this.d.db.query('select 1 from org.staff_idp_link where party_id = $1 and unlinked_at is null', [p.partyId])).rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This account is already linked to an IdP identity');
     await this.countStart(p.partyId, now);
-    return this.begin(inst, { mode: 'link', device: b.deviceId ?? p.deviceId, challenge: b.challenge, party: p.partyId, session: p.sessionId, ...(invite ? { invite } : {}) }, LINK_TTL_MS, now);
+    return this.begin(inst, { mode: 'link', device: b.deviceId ?? p.deviceId, challenge: b.challenge, party: p.partyId, session: p.sessionId, ended, ...(invite ? { invite } : {}) }, LINK_TTL_MS, now);
   }
 
-  private async begin(inst: string, s: Pick<StateRec, 'mode' | 'device' | 'challenge' | 'party' | 'session' | 'invite'>, ttl: number, now: Date): Promise<{ body: SsoStart; setCookie: string }> {
+  private async begin(inst: string, s: Pick<StateRec, 'mode' | 'device' | 'challenge' | 'party' | 'session' | 'invite' | 'ended'>, ttl: number, now: Date): Promise<{ body: SsoStart; setCookie: string }> {
     const state = rand();
     const binding = rand();
     let url: string;
@@ -265,16 +277,46 @@ export class StaffSso {
     if (outage) return { fragment: 'error=unavailable', reason: 'idp_unavailable' };
     if (!identity) return { fragment: 'error=refused', reason: 'idp_refused' };
     if (!orgOk) return { fragment: 'error=refused', reason: 'org_mismatch' };
-    const party = rec.mode === 'sign_in' ? (staff ? linked : undefined) : await this.completeLink(rec, identity.subject, linked, staff, now);
-    if (!party) return { fragment: 'error=refused', reason: rec.mode === 'sign_in' ? 'not_linked' : 'link_refused' };
+    const made = rec.mode === 'sign_in' ? (staff && linked ? await this.signInLink(inst, identity.subject, linked) : undefined) : await this.completeLink(rec, identity.subject, linked, staff, now);
+    if (!made) return { fragment: 'error=refused', reason: rec.mode === 'sign_in' ? 'not_linked' : 'link_refused' };
     const exchange = rand();
-    const body: CodeRec = { party, inst, device: rec.device, challenge: rec.challenge, exp: now.getTime() + CODE_TTL_MS };
+    const body: CodeRec = { ...made, inst, device: rec.device, challenge: rec.challenge, exp: now.getTime() + CODE_TTL_MS };
     if (!(await putMarker(this.d.db, { kind: 'sso_code', subjectId: uuidv7(now), value: JSON.stringify(body), claim: hex(exchange) }))) throw new Error('sso code collision');
     return { fragment: `code=${exchange}` };
   }
 
+  /** The live link of this subject to this party: what a sign-in's code names. */
+  private async signInLink(inst: string, subject: string, party: string): Promise<{ party: string; link: string } | undefined> {
+    const r = await this.d.db.query<{ id: string }>('select id from org.staff_idp_link where institution_id = $1 and idp_subject = $2 and party_id = $3 and unlinked_at is null', [inst, subject, party]);
+    return r.rows[0] && { party, link: r.rows[0].id };
+  }
+
+  private async endedLinks(db: SqlClient, party: string, inst: string): Promise<number> {
+    const r = await db.query<{ n: number }>('select count(*)::int as n from org.staff_idp_link where party_id = $1 and institution_id = $2 and unlinked_at is not null', [party, inst]);
+    return r.rows[0]!.n;
+  }
+
+  /**
+   * Read in the link's own transaction, behind the account row it shares (T-2110): a closure, a sign-out, a recovery, a directory removal and
+   * the session end of an unlink take that row, so each commits either before these reads or after the link. The hold is the stored one.
+   */
+  private async mayLink(repo: IdentityRepository, tx: SqlClient, rec: StateRec, subject: string, now: Date): Promise<boolean> {
+    const party = rec.party!;
+    const user = await repo.shareUser(party);
+    if (!user || user.status === 'closed') return false;
+    // Shared too: what ends one session without the account row waits for the link.
+    await tx.query('select 1 from identity.session where session_id = $1 for share', [rec.session]);
+    const session = await repo.findSession(rec.session!);
+    if (!session || session.revokedAt || session.partyId !== party) return false;
+    const hold = await repo.getRestriction(party);
+    if (hold && Date.parse(hold.until) > now.getTime()) return false;
+    // The subject's link too, another person's included: refused here, the completion never holds the audit chain while it waits on that row.
+    if ((await tx.query('select 1 from org.staff_idp_link where (party_id = $1 or (institution_id = $2 and idp_subject = $3)) and unlinked_at is null', [party, rec.inst, subject])).rowCount) return false;
+    return (await this.endedLinks(tx, party, rec.inst)) === rec.ended;
+  }
+
   /** Link completion: the starting session is alive, the party is still staff (or the invite is consumed now), nothing is linked yet. */
-  private async completeLink(rec: StateRec, subject: string, linked: string | undefined, staff: boolean, now: Date): Promise<string | undefined> {
+  private async completeLink(rec: StateRec, subject: string, linked: string | undefined, staff: boolean, now: Date): Promise<{ party: string; link: string } | undefined> {
     const party = rec.party!;
     const session = await this.d.identity.findSession(rec.session!);
     const user = await this.d.identity.findUser(party);
@@ -286,15 +328,21 @@ export class StaffSso {
     if (!staff && (!rec.invite || !(await this.pendingInvite('i.id = $1', rec.invite, rec.inst, now)))) return undefined;
     // Accept and link are ONE transaction (T-1122): a failure of either leaves the invite unconsumed, no staff row, no acceptance, no audit row.
     let settle: (() => Promise<unknown>) | undefined;
+    let link: string | undefined;
     try {
-      await this.d.db.transaction(async (raw) => {
-        const tx = inTx(raw);
-        // One lock order for every link completion (T-1131): the subject's and the party's link locks FIRST, before any row is written and
-        // before the audit chain lock (which the accept's grant row or the link's own audit row takes). Two completions that could collide on a
-        // link row (same subject, or same party) now queue here holding nothing, so none can hold the audit lock while waiting on the other's row.
-        await lockLinkKeys(raw, rec.inst, subject, party);
-        if (!staff) settle = (await this.d.team.acceptById(rec.invite!, party, now, tx)).settle;
-        await this.d.links.link(rec.inst, subject, party, { actorId: party, actorRole: 'org_staff' }, now, tx);
+      link = await this.d.identity.withTransaction((repo, sql) => {
+        const write = async (raw: SqlClient): Promise<string | undefined> => {
+          const tx = inTx(raw);
+          // One lock order for every link completion (T-1131): the subject's and the party's link locks FIRST, before any row is written and
+          // before the audit chain lock (which the accept's grant row or the link's own audit row takes). Two completions that could collide on a
+          // link row (same subject, or same party) now queue here holding nothing, so none can hold the audit lock while waiting on the other's row.
+          await lockLinkKeys(raw, rec.inst, subject, party);
+          if (!(await this.mayLink(repo, raw, rec, subject, now))) return undefined;
+          if (!staff) settle = (await this.d.team.acceptById(rec.invite!, party, now, tx)).settle;
+          return (await this.d.links.link(rec.inst, subject, party, { actorId: party, actorRole: 'org_staff' }, now, tx)).id;
+        };
+        // The identity store's transaction holds the account row; in memory it has no client, and the link's statements get their own.
+        return sql ? write(sql) : this.d.db.transaction(write);
       });
     } catch (e) {
       // A refusal the caller could provoke (a taken subject, a party or invite that moved) is the uniform one: of the integrity class only a
@@ -304,13 +352,14 @@ export class StaffSso {
       if (isPgError(e, '23505') || isPgError(e, '23503')) return undefined;
       throw e;
     }
+    if (!link) return undefined;
     // The alarms (T-1141, option D of T-1126): every link written and every invite accepted through SSO, right after the commit and before anything
     // that can fail. Institution id and kind only.
     this.alarm('staff.sso_link_written', rec.inst);
     if (!staff) this.alarm('staff.sso_invite_accepted', rec.inst);
     // After the commit: the token role and the grant of a finance or admin invite live outside SQL; both are idempotent.
     await settle?.();
-    return party;
+    return { party, link };
   }
 
   /** Redeems the one-time code with its verifier: one uniform 401, a wrong verifier counts (cap 5) but does not consume the code. */
@@ -333,8 +382,8 @@ export class StaffSso {
       for (const seq of attempts) if (await putMarker(this.d.db, { kind: 'sso_code_attempt', subjectId: row.subject_id, seq, value: 'wrong' })) break;
       throw fail('exchange_verifier');
     }
-    // Re-checked at redemption: a removal in the 60 seconds since the callback is honoured.
-    const linkLive = async (on: SqlClient): Promise<boolean> => (await on.query('select 1 from org.staff_idp_link l join org.staff s on s.party_id = l.party_id and s.institution_id = l.institution_id and s.active where l.party_id = $1 and l.institution_id = $2 and l.unlinked_at is null', [rec.party, rec.inst])).rowCount > 0;
+    // Re-checked at redemption: a removal in the 60 seconds since the callback is honoured. Only the link the code names counts.
+    const linkLive = async (on: SqlClient): Promise<boolean> => (await on.query('select 1 from org.staff_idp_link l join org.staff s on s.party_id = l.party_id and s.institution_id = l.institution_id and s.active where l.party_id = $1 and l.institution_id = $2 and l.id = $3 and l.unlinked_at is null', [rec.party, rec.inst, rec.link ?? null])).rowCount > 0;
     const live = await linkLive(this.d.db);
     const found = await this.d.identity.findUser(rec.party);
     if (!live || !found || found.status === 'closed') throw fail('exchange_stale');

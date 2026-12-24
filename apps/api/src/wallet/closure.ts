@@ -566,9 +566,16 @@ export class ClosureService {
    *    rows, the step-up rows of the member's other sessions, the one device row, the new `ops.auth_event` row (T-2008), and the audit chain last.
    *  - signing one device out (`auth/member-devices.ts`, T-1745): `identity.user_account` `for update`, the session rows of the device, its
    *    device row, and the audit chain last.
-   *  - ending the sessions of an unlinked staff member (`admin/institutions.ts` `unlinkStaffSso`, T-1816): `identity.user_account` `for update`,
-   *    the member's session rows, and the audit chain last. The link itself ends before, in a transaction of its own: its `org.staff_idp_link`
-   *    row, then the audit chain. A sign-in through the link only reads that row, behind the user row it shares.
+   *  - an unlink of a staff member (`admin/institutions.ts` `unlinkStaffSso`, T-1816, T-2110), two transactions: the party's link key (an
+   *    advisory lock), its `org.staff_idp_link` row, then the audit chain; then the party's link key again, `identity.user_account` `for update`,
+   *    a link row written since, the member's session rows, and the audit chain last. A sign-in through the link only reads that row, behind the
+   *    user row it shares.
+   *  - a staff link completion (`institutions/staff-sso.ts`, T-1131, T-2110): the subject's and the party's link keys in key order,
+   *    `identity.user_account` `for share`, the `identity.session` row `for share`, then the invite's acceptance, the staff and link rows and the
+   *    audit chain. It refuses a live link of the account or of the subject first, so it waits on no other link's row while it holds the chain.
+   *  - a directory removal (`institutions/staff-deprovision.ts`, T-2110): the subject's link key in a transaction of its own, holding nothing
+   *    else; then its `org.staff_idp_link` row, the `institution-staff:` advisory lock, the staff and open grant rows and the audit chain; then,
+   *    after that commit, `identity.user_account` `for update` and the member's session rows.
    *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
    *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
    *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.
