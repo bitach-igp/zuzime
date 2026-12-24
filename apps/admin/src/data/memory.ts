@@ -4,7 +4,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow, type AddonOrderDetail, type AddonProposalInput, type AddonResolutionRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -156,6 +156,8 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
   ];
   // T-1970: a conversion whose reserve a correction returned.
   opsCases.push({ id: '01932e5a-0000-7000-8000-0000000c5003', kind: 'fx_conversion_unclear', severity: 'high', status: 'open', summary: 'Conversion 01932e5a-0000-7000-8000-00000000f001 has its reserve returned by a correction', payload: { reason: 'reserve_returned', transferId: '01932e5a-0000-7000-8000-00000000f001' }, openedAt: '2026-10-29T06:00:00Z' });
+  // T-1841: the eSIM order with no known outcome that the add-on orders page settles.
+  opsCases.push({ id: '01932e5a-0000-7000-8000-0000000c5004', kind: 'addon_fulfilment_unknown', severity: 'high', status: 'open', summary: 'eSIM purchase with no known outcome', payload: { orderId: '01932e5a-0000-7000-8000-00000000ad01', provider: 'airalo' }, openedAt: '2026-10-29T05:00:00Z' });
   /** A copy with the version of its facts, which changes with the payload and the opening time as the API's does (T-2001). */
   const caseView = (c: StoredCase): OpsCase => ({ ...structuredClone(c), version: createHash('sha256').update(JSON.stringify([c.payload, c.openedAt])).digest('hex').slice(0, 32) });
   const opsCase = (id: string): StoredCase => {
@@ -706,6 +708,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     ...memoryTeam(log),
     ...memoryWebhooks(log),
     ...memoryAssistants(log),
+    ...memoryAddons(customers[0]!.partyId, opsCases, log),
     ...memoryLegal(log),
     ...memoryFxEnds(opsCases, log),
     ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log),
@@ -1296,6 +1299,94 @@ function memoryAssistants(log: (actor: AdminActor, action: string, subject: stri
     },
     async unblockAssistantClient(input, by, now) {
       return decide(input, 'active', by, now);
+    },
+  };
+}
+
+// Add-on orders (T-1841): the rules of T-1839 and T-1840 that the pages show. The activation code is taken and not kept.
+function memoryAddons(member: string, cases: { id: string; status: OpsCase['status'] }[], log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listAddonOrders' | 'getAddonOrder' | 'proposeAddonResolution' | 'approveAddonResolution' | 'rejectAddonResolution'> {
+  const at = '2026-10-29T04:00:00Z';
+  const base = { memberPartyId: member, sku: 'IL-10GB-30D', kind: 'esim' as const, provider: 'airalo', quantity: 1, price: money(1_299n, 'USD'), creditApplied: money(500n, 'USD'), cost: money(950n, 'USD'), createdAt: at, updatedAt: at, market: 'IL' as const, chargeJournalId: '01932e5a-0000-7000-8000-0000000e0001' };
+  const orders: AddonOrderDetail[] = [
+    { ...base, id: '01932e5a-0000-7000-8000-00000000ad01', state: 'fulfilling', attemptedAt: at, caseId: '01932e5a-0000-7000-8000-0000000c5004', events: [{ to: 'created', at }, { from: 'created', to: 'charged', at }, { from: 'charged', to: 'fulfilling', at }] },
+    { ...base, id: '01932e5a-0000-7000-8000-00000000ad02', state: 'fulfilled', iccidLast4: '4417', vendorOrderId: 'V-DEMO-2', events: [{ to: 'created', at }, { from: 'fulfilling', to: 'fulfilled', at }] },
+  ];
+  const keys = new Map<string, { id: string; asked: string }>();
+  const made = new Map<string, AddonResolutionRow>();
+  const requireRole = (by: AdminActor, ...roles: string[]) => {
+    if (!roles.some((r) => by.roles.includes(r))) throw new AdminDataError('FORBIDDEN', `Needs one of: ${roles.join(', ')}`);
+  };
+  const find = (id: string) => orders.find((o) => o.id === id);
+  const shown = (o: AddonOrderDetail, by: AdminActor): AddonOrderDetail => {
+    const copy = structuredClone(o);
+    if (!by.roles.includes('finance')) delete copy.cost;
+    if (!by.roles.includes('finance') && !by.roles.includes('ops')) {
+      delete copy.vendorOrderId;
+      delete copy.proposal?.vendorOrderId;
+      delete copy.proposal?.note;
+    }
+    return copy;
+  };
+  const decide = (orderId: string, proposalId: string, by: AdminActor) => {
+    requireRole(by, 'finance');
+    const o = find(orderId);
+    const row = made.get(proposalId);
+    if (!o || !row) throw new AdminDataError('NOT_FOUND', 'Proposal not found');
+    if (o.proposal?.id !== proposalId) throw new AdminDataError('CONFLICT', 'Already decided', 'decided');
+    if (o.proposal.requestedBy === by.subject) throw new AdminDataError('FORBIDDEN', 'A different finance member decides this proposal', 'own');
+    return { o, row, proposal: o.proposal };
+  };
+  return {
+    async listAddonOrders({ state, kind, memberPartyId, market = 'IL' }, _cursor, by) {
+      requireRole(by, 'support', 'ops', 'finance');
+      const listed = orders.filter((o) => o.market === market && (!state || o.state === state) && (!kind || o.kind === kind) && (!memberPartyId || o.memberPartyId === memberPartyId));
+      // A row carries the list's fields alone.
+      return { items: listed.map((o) => shown(o, by)).map(({ events: _e, proposal: _p, vendorOrderId: _v, market: _m, caseId: _c, attemptedAt: _a, chargeJournalId: _j, ...row }) => row), market, markets: ['IL'] };
+    },
+    async getAddonOrder(id, by) {
+      requireRole(by, 'support', 'ops', 'finance');
+      const o = find(id);
+      return o ? shown(o, by) : undefined;
+    },
+    async proposeAddonResolution(input: AddonProposalInput, by, now) {
+      requireRole(by, 'finance');
+      const { key, ...rest } = input;
+      const asked = createHash('sha256').update(JSON.stringify(rest)).digest('hex');
+      const prior = keys.get(key);
+      if (prior) {
+        if (prior.asked !== asked) throw new AdminDataError('CONFLICT', 'Key used', 'key_used');
+        return { ...made.get(prior.id)! };
+      }
+      const o = find(input.orderId);
+      if (!o) throw new AdminDataError('NOT_FOUND', 'Order not found');
+      if (o.state !== 'fulfilling') throw new AdminDataError('CONFLICT', 'Outcome known', 'not_unknown');
+      if (o.proposal) throw new AdminDataError('CONFLICT', 'A proposal is open', 'open');
+      const id = `01932e5a-0000-7000-8000-00000000ab${String(made.size + 1).padStart(2, '0')}`;
+      o.proposal = { id, outcome: input.outcome, note: input.note, ...(input.outcome === 'purchased' ? { vendorOrderId: input.vendorOrderId, iccidLast4: input.iccid.slice(-4) } : {}), requestedBy: by.subject, requestedAt: now.toISOString(), expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() };
+      made.set(id, { id, status: 'awaiting_second_approval', outcome: input.outcome, orderState: o.state });
+      keys.set(key, { id, asked });
+      log(by, 'addon_resolution.propose', o.id, now);
+      return { ...made.get(id)! };
+    },
+    async approveAddonResolution({ orderId, proposalId }, by, now) {
+      const { o, row, proposal } = decide(orderId, proposalId, by);
+      const sold = proposal.outcome === 'purchased';
+      Object.assign(o, { state: sold ? 'fulfilled' : 'refunded', updatedAt: now.toISOString(), ...(sold ? { vendorOrderId: proposal.vendorOrderId, iccidLast4: proposal.iccidLast4 } : { refundJournalId: '01932e5a-0000-7000-8000-0000000e0002', failureCode: 'ESIM_NOT_PURCHASED' }) });
+      o.events.push({ from: 'fulfilling', to: o.state, at: now.toISOString() });
+      const open = cases.find((c) => c.id === o.caseId);
+      if (open) open.status = 'resolved';
+      delete o.caseId;
+      delete o.proposal;
+      Object.assign(row, { status: 'approved', orderState: o.state });
+      log(by, 'addon_resolution.approve', o.id, now);
+      return { ...row };
+    },
+    async rejectAddonResolution({ orderId, proposalId, reason }, by, now) {
+      const { o, row } = decide(orderId, proposalId, by);
+      delete o.proposal;
+      row.status = 'rejected';
+      log(by, 'addon_resolution.reject', o.id, now, reason);
+      return { ...row };
     },
   };
 }

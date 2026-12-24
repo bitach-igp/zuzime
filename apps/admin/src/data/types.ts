@@ -1033,3 +1033,94 @@ export interface AdminData {
   /** Compliance or admin. Gives no grant back. */
   unblockAssistantClient(input: AssistantClientDecision, by: AdminActor, now: Date): Promise<AssistantClientRow>;
 }
+
+// Add-on orders (T-1841): the staff reads of T-1839 and the two-person settlement of T-1840. The member is a party id; an eSIM is
+// the last 4 digits of its ICCID. The activation code is sent with a proposal and is never read back.
+export type AddonOrderState = 'created' | 'charged' | 'fulfilling' | 'fulfilled' | 'failed' | 'refunded';
+export type AddonKind = 'esim' | 'insurance' | 'concierge';
+export type AddonOutcome = 'purchased' | 'not_purchased';
+export interface AddonOrderRow {
+  id: string;
+  memberPartyId: string;
+  sku: string;
+  kind: AddonKind;
+  provider: string;
+  quantity: number;
+  state: AddonOrderState;
+  price: Money;
+  creditApplied: Money;
+  /** Answered to finance only. */
+  cost?: Money | undefined;
+  iccidLast4?: string | undefined;
+  createdAt: string;
+  updatedAt: string;
+}
+/** A proposal that waits for its second finance member. `note` and `vendorOrderId` are answered to ops and finance. */
+export interface AddonProposal {
+  id: string;
+  outcome: AddonOutcome;
+  note?: string | undefined;
+  vendorOrderId?: string | undefined;
+  iccidLast4?: string | undefined;
+  /** The proposer's staff id: what an actor's `subject` is. */
+  requestedBy: string;
+  requestedAt: string;
+  expiresAt: string;
+}
+export interface AddonOrderDetail extends AddonOrderRow {
+  /** The market whose API holds the order: what a write names. */
+  market: Market;
+  events: { from?: AddonOrderState | undefined; to: AddonOrderState; reason?: string | undefined; at: string }[];
+  chargeJournalId?: string | undefined;
+  refundJournalId?: string | undefined;
+  failureCode?: string | undefined;
+  attemptedAt?: string | undefined;
+  caseId?: string | undefined;
+  vendorOrderId?: string | undefined;
+  proposal?: AddonProposal | undefined;
+}
+export interface AddonOrderFilter {
+  state?: AddonOrderState | undefined;
+  kind?: AddonKind | undefined;
+  memberPartyId?: string | undefined;
+  market?: Market | undefined;
+}
+export interface AddonOrderPage {
+  /** Newest first, 50 a page. */
+  items: AddonOrderRow[];
+  nextCursor?: string | undefined;
+  market: Market;
+  /** The markets this console reads. */
+  markets: readonly Market[];
+}
+export interface AddonDecisionInput {
+  orderId: string;
+  market: Market;
+  /** The form's attempt key: the Idempotency-Key. */
+  key: string;
+}
+export type AddonProposalInput = AddonDecisionInput & { note: string } & ({ outcome: 'not_purchased' } | { outcome: 'purchased'; vendorOrderId: string; iccid: string; lpa: string });
+export interface AddonResolutionRow {
+  id: string;
+  status: LedgerCorrectionStatus;
+  outcome: AddonOutcome;
+  orderState: AddonOrderState;
+}
+/** A settlement write with no clear answer: it may or may not have been recorded, and the order may or may not have moved. */
+export class AddonResolutionOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/**
+ * Reads are for support, ops and finance; writes for finance. A refused write is told apart by `field`: FORBIDDEN `own` or `session`;
+ * CONFLICT `open`, `vendor_id_used`, `iccid_used`, `not_unknown`, `key_used`, `decided` or `rate`.
+ */
+export interface AdminData {
+  listAddonOrders(filter: AddonOrderFilter, cursor: string | undefined, by: AdminActor): Promise<AddonOrderPage>;
+  /** Looked for in every market; undefined when none holds it. */
+  getAddonOrder(id: string, by: AdminActor): Promise<AddonOrderDetail | undefined>;
+  proposeAddonResolution(input: AddonProposalInput, by: AdminActor, now: Date): Promise<AddonResolutionRow>;
+  approveAddonResolution(input: AddonDecisionInput & { proposalId: string }, by: AdminActor, now: Date): Promise<AddonResolutionRow>;
+  rejectAddonResolution(input: AddonDecisionInput & { proposalId: string; reason: string }, by: AdminActor, now: Date): Promise<AddonResolutionRow>;
+}
