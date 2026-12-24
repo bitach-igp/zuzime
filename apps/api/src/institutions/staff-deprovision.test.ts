@@ -85,11 +85,11 @@ class FlakyAudit extends AuditService {
 const flaky = { audit: new FlakyAudit(undefined as never), revoke: false, role: false };
 const make = (over: Partial<StaffDeprovisionDeps> = {}) =>
   new StaffDeprovisioner({
-    db, audit: app.services.audit, links, team: app.services.team, tokens: app.services.tokens, flags, port: () => host.simulators['org-idp'], mode: () => 'sim',
+    db, audit: app.services.audit, links, team: app.services.team, tokens: app.services.tokens, sessions: app.services.identity, flags, port: () => host.simulators['org-idp'], mode: () => 'sim',
     directories: directoryResolver(ORGS), notify: host.simulators.notify, alertTo: 'ops@zuz.example', metrics, now: () => NOW, ...over,
   });
 const crashy = (): Partial<StaffDeprovisionDeps> => ({
-  tokens: { revokeAll: async (p, r) => { if (flaky.revoke) { flaky.revoke = false; throw new Error('simulated crash'); } return app.services.tokens.revokeAll(p, r); } },
+  tokens: { revokeAll: async (p, r, on) => { if (flaky.revoke) { flaky.revoke = false; throw new Error('simulated crash'); } return app.services.tokens.revokeAll(p, r, on); } },
   team: { deactivate: (...a) => app.services.team.deactivate(...a), clearOrgRole: async (p) => { if (flaky.role) { flaky.role = false; throw new Error('simulated crash'); } return app.services.team.clearOrgRole(p); } },
 });
 
@@ -552,7 +552,7 @@ describe('directory deprovisioning with the WorkOS verifier (TST-AUTH-008, T-079
     expect(await wapp.services.inbound.pending(1000, 'workos')).toEqual([]);
     // the refused metric, by closed reason, from the processor with the real adapter
     lines.length = 0;
-    const direct = new StaffDeprovisioner({ db, audit: wapp.services.audit, links: new StaffIdpLinks({ db, audit: wapp.services.audit }), team: wapp.services.team, tokens: wapp.services.tokens, flags, port: () => wreg.resolve('org-idp', 'IL'), mode: () => 'sandbox', directories: directoryResolver({ [WOH]: { directoryId: 'directory_woh', scimBearer: 'bearer-woh' } }), notify: host.simulators.notify, metrics, now: () => NOW });
+    const direct = new StaffDeprovisioner({ db, audit: wapp.services.audit, links: new StaffIdpLinks({ db, audit: wapp.services.audit }), team: wapp.services.team, tokens: wapp.services.tokens, sessions: wapp.services.identity, flags, port: () => wreg.resolve('org-idp', 'IL'), mode: () => 'sandbox', directories: directoryResolver({ [WOH]: { directoryId: 'directory_woh', scimBearer: 'bearer-woh' } }), notify: host.simulators.notify, metrics, now: () => NOW });
     await direct.process({ provider: 'workos', eventId: 'evt-noemail-x', receivedAt: NOW.toISOString(), signatureOk: true, payload: noEmail(1000) });
     await direct.process({ provider: 'workos', eventId: 'evt-grp-x', receivedAt: NOW.toISOString(), signatureOk: true, payload: group });
     const refused = lines.filter((l) => l.includes('staff.deprovision_refused')).map((l) => JSON.parse(l) as Record<string, unknown>);
@@ -607,5 +607,51 @@ describe('the webhook verifier names its refusals, and the counter reads them (T
     } finally {
       flagState.on = true;
     }
+  });
+});
+
+describe('a directory removal ends the sessions behind the account row lock (TST-AUTH-008, T-2110)', () => {
+  /** The session store, noting the lock and each revocation; `first` runs before the lock is taken, as a sign-in that committed just before it. */
+  const observed = (seen: string[], first: () => Promise<unknown>) => {
+    const id = app.services.identity;
+    return Object.assign(Object.create(id) as typeof id, {
+      withTransaction: <T,>(fn: Parameters<typeof id.withTransaction<T>>[0]) =>
+        id.withTransaction((repo, sql) =>
+          fn(Object.assign(Object.create(repo) as typeof repo, {
+            lockUserByPhone: async (phone: string) => { await first(); seen.push('lock'); return repo.lockUserByPhone(phone); },
+            listSessions: async (p: string) => { seen.push('list'); return repo.listSessions(p); },
+            revokeSession: async (...a: Parameters<typeof repo.revokeSession>) => { seen.push('revoke'); return repo.revokeSession(...a); },
+          }), sql),
+        ),
+    });
+  };
+  const live = async (party: string) => (await app.services.identity.listSessions(party)).filter((s) => !s.revokedAt).length;
+  const open = (party: string, deviceId: string) => app.services.tokens.issue({ partyId: party, deviceId });
+
+  it.each(['the event', 'a re-drive bounded by the removal time'] as const)('%s: the account is locked first, and a sign-in that committed before the lock is ended with the rest', async (how) => {
+    const bounded = how !== 'the event';
+    const name = bounded ? 'lockb' : 'locke';
+    const party = await staffer(name, OHR, 'staff');
+    await links.link(OHR, `idp-${name}`, party, SYSTEM, NOW);
+    const seen: string[] = [];
+    let armed = true;
+    const svc = make({ sessions: observed(seen, async () => (armed ? ((armed = false), open(party, 'late')) : undefined)) });
+    if (bounded) {
+      await db.query('update org.staff set active = false where party_id = $1', [party]);
+      await svc.finish({ institutionId: OHR, partyId: party, eventId: `evt-${name}`, adminNone: false }, { issuedBefore: new Date(Date.now() + 60_000) });
+    } else await svc.remove(OHR, `idp-${name}`, `evt-${name}`, NOW, { reason: 'test' });
+    expect(seen[0]).toBe('lock');
+    expect(seen).toContain('revoke');
+    expect(await live(party)).toBe(0);
+  });
+
+  it('the same event again ends nothing opened after the removal', async () => {
+    const party = await staffer('lockr', OHR, 'staff');
+    await links.link(OHR, 'idp-lockr', party, SYSTEM, NOW);
+    expect(await make().remove(OHR, 'idp-lockr', 'evt-lockr', NOW, { reason: 'test' })).toBe(true);
+    expect(await live(party)).toBe(0);
+    await open(party, 'later');
+    expect(await make().remove(OHR, 'idp-lockr', 'evt-lockr', NOW, { reason: 'test' })).toBe(true);
+    expect(await live(party)).toBe(1);
   });
 });

@@ -6,6 +6,8 @@
 //   another institution never touches that membership: the update is scoped to the event's institution.
 // - Row, audit rows and unlink commit together. Role and sessions follow after the commit and are idempotent; a replay of an event
 //   whose audit row exists finishes them, so a crash between the steps never leaves a removed person with access.
+// - A link being written for the removed subject is waited for, and the sessions end behind the account row lock (T-2110): a sign-in
+//   shares that row, so it either commits first and is ended with the rest, or reads the ended link.
 // - `create` and `update` events never grant or raise anything. The last active admin is removed anyway (the IdP is the authority):
 //   an `institution.admin.none` audit row and a notification make that visible.
 import { createHash } from 'node:crypto';
@@ -20,7 +22,7 @@ import type { InboundEvent } from '../webhooks/store.ts';
 import { simulatorVerifier, type Verified, type WebhookVerifier } from '../webhooks/verify.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { lockStaffPerson, ORG_ROLE } from '../admin/institutions.ts';
-import { StaffIdpLinks } from './staff-idp-link.ts';
+import { linkLockKey, StaffIdpLinks } from './staff-idp-link.ts';
 import type { InstitutionTeam } from './team.ts';
 
 export const ORG_SSO_FLAG = 'auth.orgSso';
@@ -65,8 +67,8 @@ export interface StaffDeprovisionDeps {
   links: Pick<StaffIdpLinks, 'find'>;
   team: Pick<InstitutionTeam, 'deactivate' | 'clearOrgRole'>;
   tokens: Pick<TokenService, 'revokeAll'>;
-  /** The session store, for a finish bounded by the removal time (the staff re-drive, T-1117); absent, a bounded finish fails closed. */
-  sessions?: Pick<IdentityRepository, 'listSessions' | 'revokeSession'> | undefined;
+  /** The identity store: the sessions are ended in its transaction, behind the account row lock. */
+  sessions: Pick<IdentityRepository, 'withTransaction'>;
   flags: FeatureFlags;
   port: () => OrgIdPPort;
   /** The `org-idp` binding's mode: `sim` takes the simulators' signature header, anything else the adapter's own check. */
@@ -182,6 +184,8 @@ export class StaffDeprovisioner {
       await this.finish(prior);
       return true;
     }
+    // A link being written for this subject is waited for (T-2110): its completion holds the subject's key until it commits.
+    await this.d.db.transaction(async (tx) => void (await tx.query('select pg_advisory_xact_lock($1::bigint)', [linkLockKey('subject', institutionId, subject)])));
     const partyId = await this.d.links.find(institutionId, subject);
     if (!partyId) return false;
     const done = await this.deprovision(institutionId, subject, eventId, now, how);
@@ -232,31 +236,38 @@ export class StaffDeprovisioner {
    * `issuedBefore` (the staff re-drive of an abandoned removal, T-1117) revokes the sessions opened before that instant AND every session,
    * whenever opened, whose roles carry an institution role (`org_staff`, `org_finance`, `org_admin`; a session keeps the roles it was issued with, so one opened after the removal while the
    * role strip kept failing still carries it); a later session without one (a member sign-in) survives. Nothing is revoked for a
-   * party who is active staff anywhere. It needs `sessions` and throws before any step without it. Returns the sessions revoked (0 when the
-   * marker says it already ran). */
+   * party who is active staff anywhere. Returns the sessions revoked (0 when the marker says it already ran). */
   async finish(done: Done, opts: { issuedBefore?: Date | undefined } = {}): Promise<number> {
     // Runs to completion once: the write-once marker ends it, so a replay never revokes a session the person opened AFTER the removal.
     const kind = `deprovision_finished:${removalKey(done.institutionId, done.eventId)}`;
     if ((await getMarker(this.d.db, kind, done.partyId)) !== undefined) return 0;
-    const sessions = this.d.sessions;
-    if (opts.issuedBefore && !sessions) throw new Error('finish: a bounded finish needs the session store');
     const active = await this.d.db.query('select 1 from org.staff where party_id = $1 and active', [done.partyId]);
     let revoked = 0;
     if (!active.rowCount) {
       await this.d.team.clearOrgRole(done.partyId);
-      if (opts.issuedBefore && sessions) {
-        const at = this.d.now().toISOString();
-        for (const s of await sessions.listSessions(done.partyId)) {
-          if (s.revokedAt || (Date.parse(s.createdAt) >= opts.issuedBefore.getTime() && !s.roles.some((r) => ORG_ROLES.has(r)))) continue;
-          await sessions.revokeSession(s.sessionId, 'idp_deprovision', at);
-          revoked += 1;
-        }
-      } else revoked = await this.d.tokens.revokeAll(done.partyId, 'idp_deprovision');
+      revoked = await this.endSessions(done.partyId, opts.issuedBefore);
     }
     if (done.adminNone && this.d.alertTo) {
       await this.d.notify.send({ channel: 'email', to: this.d.alertTo, template: 'institution.admin_none', locale: 'en', data: { institutionId: done.institutionId }, category: 'service' }, `deprovision:${done.eventId}:admin-none`);
     }
     await putMarker(this.d.db, { kind, subjectId: done.partyId, value: 'done' });
     return revoked;
+  }
+
+  /** Behind the account row lock, as an unlink ends them (`unlinkStaffSso`). */
+  private async endSessions(partyId: string, issuedBefore: Date | undefined): Promise<number> {
+    return this.d.sessions.withTransaction(async (tx) => {
+      const user = await tx.findUser(partyId);
+      if (user) await tx.lockUserByPhone(user.phone);
+      if (!issuedBefore) return this.d.tokens.revokeAll(partyId, 'idp_deprovision', tx);
+      const at = this.d.now().toISOString();
+      let revoked = 0;
+      for (const s of await tx.listSessions(partyId)) {
+        if (s.revokedAt || (Date.parse(s.createdAt) >= issuedBefore.getTime() && !s.roles.some((r) => ORG_ROLES.has(r)))) continue;
+        await tx.revokeSession(s.sessionId, 'idp_deprovision', at);
+        revoked += 1;
+      }
+      return revoked;
+    });
   }
 }

@@ -4,6 +4,7 @@
 // renamed header or a dropped response code fails a named test. (No YAML library is a dependency of this package.)
 import fs from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { OrgIdPSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -11,6 +12,7 @@ import { match, ROUTES } from '../routes.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { signedUp } from '../test-accounts.ts';
+import { signUpPhone } from '../test-social.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -217,4 +219,38 @@ describe('staff SSO routes while no behaviour is built (T-1120)', () => {
     }
     expect(await stored()).toBe(0);
   });
+});
+
+describe('a link start during the recovery hold (TST-AUTH-008, T-2110)', () => {
+  const now = new Date();
+  const until = new Date(now.getTime() + 24 * 3_600_000).toISOString();
+  let own: TestDatabase;
+  let held: App;
+  beforeAll(async () => {
+    own = await createTestDatabase();
+    const host = new SimulatorHost();
+    host.simulators['org-idp'] = new OrgIdPSimulator(host.clock, [INSTITUTION]);
+    held = createApp({ db: own, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: { isOn: async (k) => k === 'auth.orgSso', keys: () => ['auth.orgSso'] }, orgIdp: { orgs: { [INSTITUTION]: { scimBearer: 'scim' } }, consoleUrl: 'https://console.zuz.example/sso', callbackUrl: 'https://api.zuz.example/v1/sso/callback', callbackFloorMs: 0 } });
+    await own.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL')`, [INSTITUTION]);
+  }, 60_000);
+  afterAll(async () => own.close());
+
+  it('answers RECOVERY_HOLD with restrictedUntil and stores nothing; when the hold is over it goes on; a sign-in start is as before', async () => {
+    const m = await signUpPhone(held, '+972501260001', 'web-held');
+    await own.query("insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', true)", [m.partyId, INSTITUTION]);
+    const body = JSON.stringify({ challenge: 'c'.repeat(43) });
+    const link = () => dispatch(held, { method: 'POST', url: `/v1/institutions/${INSTITUTION}/sso/link/start`, headers: { authorization: `Bearer ${m.bearer}`, 'x-step-up': m.stepUp }, rawBody: body, now });
+    const stored = async () => (await own.query("select 1 from ops.workflow_marker where kind like 'sso%'")).rows.length;
+    // The hold the account carries counts, whatever the token in hand says.
+    await held.services.identity.setRestriction(m.partyId, until, 'otp_recovery');
+    const refused = await link();
+    expect(refused.status).toBe(403);
+    expect(refused.body).toMatchObject({ code: 'RECOVERY_HOLD', restrictedUntil: until });
+    expect(refused.headers?.['set-cookie']).toBeUndefined();
+    expect(await stored()).toBe(0);
+    const signIn = await dispatch(held, { method: 'POST', url: `/v1/institutions/${INSTITUTION}/sso/start`, headers: {}, rawBody: JSON.stringify({ deviceId: 'web-held', challenge: 'c'.repeat(43) }), now });
+    expect(signIn.status).toBe(200);
+    await held.services.identity.setRestriction(m.partyId, now.toISOString(), 'otp_recovery');
+    expect((await link()).status).toBe(200);
+  }, 60_000);
 });
