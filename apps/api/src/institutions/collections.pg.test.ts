@@ -130,7 +130,7 @@ run('a fee is paid from the purse or collected in the US, never both, on real Po
       markers: (await owner.query('select 1 from org.fee_us_collect where fee_item_id = $1', [fee])).rows.length,
       purse: -(await ledger.balance(wallet, 'USD')),
     });
-    const pay = (db: Database) => purseOn(db).collections.pay(party, fee, NOW);
+    const pay = (db: Database, now: Date = NOW) => purseOn(db).collections.pay(party, fee, now);
     const collect = (db: Database) => usOn(db).collect(inst, batch, { funders: [{ feeItemId: fee, name: 'Payer', email: 't2103@example.test', mobile: '+14155550100' }] }, party, NOW);
     return { party, fee, move, read, pay, collect };
   }
@@ -260,5 +260,56 @@ run('a fee is paid from the purse or collected in the US, never both, on real Po
       expect(end.journals + end.markers).toBe(1);
       expect(end.purse).toBe(end.journals === 1 ? 0n : PRICE);
     }
+  });
+
+  /** The sweep's and its payments' time: long past, so the sweep takes up no row of any other test on this database. */
+  const THEN = new Date('2001-01-01T09:00:00Z');
+  const sweep = (db: Database) => purseOn(db).collections.finishStopped(new Date(THEN.getTime() + 5 * 60_000));
+  /** Failed transfers that a journal names: none, ever. */
+  const journalsUnderFailed = async (party: string) => (await owner.query(`select 1 from ledger.journal j join ops.transfer t on t.id = j.transfer_id where t.from_party_id = $1 and t.state = 'failed'`, [party])).rows.length;
+
+  it('the sweep waits for the posting that holds the transfer\'s row, then leaves it: the fee is paid once', async () => {
+    const r = await round();
+    const [paid, swept] = await overlapped((db) => r.pay(db, THEN), sweep, { park: at(FEE_ROW), like: TRANSFER_ROW });
+    expect(paid).toMatchObject({ receiptNumber: expect.any(String) });
+    expect(swept).toEqual({ paid: 0, stopped: 0, errors: {} });
+    expect(await r.read()).toEqual(PAID);
+    expect(await journalsUnderFailed(r.party)).toBe(0);
+  });
+
+  it('a posting waits for the sweep that holds the transfer\'s row, then finds it ended: 409 and nothing posted', async () => {
+    const r = await round();
+    const names = roundNames('t2104', 'sweep', 'posting');
+    let release!: () => void;
+    const gate = new Promise<void>((x) => (release = x));
+    let enter!: () => void;
+    const entered = new Promise<void>((x) => (enter = x));
+    // The payment, held after its transfer is submitted and before its posting.
+    const app = purseOn(side(appDb, names.posting));
+    const find = app.accounts.institutionAccount.bind(app.accounts);
+    app.accounts.institutionAccount = async (id, currency) => {
+      enter();
+      await gate;
+      return find(id, currency);
+    };
+    const paying = quiet(app.collections.pay(r.party, r.fee, THEN));
+    const ending = recordsFailed();
+    let swept: Promise<unknown> | undefined;
+    try {
+      await reached(entered, paying, 'its posting');
+      const s = sweep(side(appDb, names.sweep, ending));
+      swept = quiet(s);
+      await reached(ending.entered, s, 'it recorded the end');
+      release();
+      await waitForLockWait(owner, { like: `%${TRANSFER_ROW}%`, waiter: names.posting, holder: names.sweep });
+    } finally {
+      release();
+      ending.release();
+      await Promise.all([paying, swept]);
+    }
+    expect(await swept).toEqual({ paid: 0, stopped: 1, errors: {} });
+    expect(await paying).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await r.read()).toEqual({ fee: 'due', transfers: ['failed:PAYMENT_STOPPED'], journals: 0, events: 0, markers: 0, purse: PRICE });
+    expect(await journalsUnderFailed(r.party)).toBe(0);
   });
 });
