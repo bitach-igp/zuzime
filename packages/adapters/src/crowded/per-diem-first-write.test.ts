@@ -121,7 +121,7 @@ async function world() {
   return { fake, chapter, clock, store, adapter, enrolment, opened, input, move, posts, lists, calls, after, paymentId, ref };
 }
 
-/** What the database ledger kept of a move when later state was written over the same keys: the claim and the request entries only. */
+/** An entry set holding only the claim and request entries. */
 const EARLIER = /^perdiem:(move|send|answered|used|subject|mobile|key):/;
 
 describe('CrowdedPerDiemAccounts where the first write wins (T-2040)', () => {
@@ -270,5 +270,84 @@ describe('CrowdedPerDiemAccounts where the first write wins (T-2040)', () => {
     const body = w.store.rows.get(`perdiem:move:${KEY}`)!.body;
     await w.store.ledger.put(`perdiem:found:${KEY}`, { body, result: { paymentId: 'bp999999' } });
     expect(await w.move()).toEqual(first);
+  });
+
+  /** Closes the key with a rejection and records it as sent too: `perdiem:send:<KEY>:<n>` is the next free request number. */
+  const closeAndRecordSent = async (w: Awaited<ReturnType<typeof world>>, n: number) => {
+    const body = w.store.rows.get(`perdiem:move:${KEY}`)!.body;
+    await w.store.ledger.put(`perdiem:sent:${KEY}`, { body, result: { status: 'sent', paymentId: 'bp999999' } });
+    await w.store.ledger.put(`perdiem:send:${KEY}:${n}`, { body, result: { at: w.clock.t.toISOString(), final: { status: 'rejected', reason: 'ACCOUNT_FROZEN' } } });
+  };
+
+  /** A claim with no request under it: the ledger fails the first time a request is counted. */
+  const claimOnly = async () => {
+    const w = await world();
+    const failing: KeyLedger = {
+      ...w.store.ledger,
+      putIfAbsent: async (k, e) => {
+        if (k.startsWith('perdiem:send:')) throw new Error('the ledger is away');
+        return w.store.ledger.putIfAbsent!(k, e);
+      },
+    };
+    await expect(w.move(w.adapter(failing))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    return w;
+  };
+
+  it('F14 a key found closed when its request is counted answers sent where sent is on record', async () => {
+    const w = await claimOnly();
+    let closed = false;
+    const a = w.adapter(w.store.ledger, async (input, init) => {
+      if (!closed && String(input).includes('/payments?')) {
+        closed = true;
+        await closeAndRecordSent(w, 0);
+      }
+      return w.fake.fetch(input, init);
+    });
+    expect(await w.move(a)).toEqual({ status: 'sent', paymentRef: `p:${w.chapter}:bp999999` });
+    expect(w.posts()).toBe(0);
+  });
+
+  it('F15 a key found closed just before the send answers sent where sent is on record', async () => {
+    const w = await world();
+    const closing: KeyLedger = {
+      ...w.store.ledger,
+      putIfAbsent: async (k, e) => {
+        const stored = await w.store.ledger.putIfAbsent!(k, e);
+        if (k === `perdiem:send:${KEY}:0`) await closeAndRecordSent(w, 1);
+        return stored;
+      },
+    };
+    expect(await w.move(w.adapter(closing))).toEqual({ status: 'sent', paymentRef: `p:${w.chapter}:bp999999` });
+    expect(w.posts()).toBe(0);
+  });
+
+  it('F16 a call that lost the claim reads back before it sends, when the winner left no answer and no payment id', async () => {
+    const w = await world();
+    let arrived!: () => void;
+    let release!: () => void;
+    const at = new Promise<void>((r) => (arrived = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const slow = w.adapter(w.store.ledger, async (input, init) => {
+      if (String(input).includes('/accounts')) {
+        arrived();
+        await gate;
+      }
+      return w.fake.fetch(input, init);
+    });
+    let listFails = true;
+    const winner = w.adapter(w.store.ledger, async (input, init) => {
+      if (listFails && String(input).includes('/payments?')) {
+        listFails = false;
+        return new Response('{"message":"Unavailable"}', { status: 503 });
+      }
+      return w.fake.fetch(input, init);
+    });
+    const started = w.move(slow);
+    await at;
+    w.fake.loseNextResponse(); // the payment lands, its answer is lost, and the winner's read-back fails
+    await expect(w.move(winner)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    release();
+    expect(await started).toEqual({ status: 'pending', paymentRef: w.ref() });
+    expect(w.posts()).toBe(1);
   });
 });

@@ -20,8 +20,9 @@
 // - Keys are bound to a keyed hash. The KeyLedger holds HMAC-SHA256 values under a secret `hmacKey` (32+ characters, per instance, no default)
 //   and vendor ids only: no name, mobile, email, date of birth, memo, amount or ref is stored in clear. Not in an error or a log line either.
 // - A move is ONE book item. Its wire key is `bookWireKey('perdiem:move:', key)`, derived, so a resend sends the same one and the vendor
-//   answers the FIRST payment. The key's record (the MAC of the input, when it started, the payment id once known, a final answer) is written
-//   BEFORE the post, so a call that dies finds its own work. Account existence and product are read first (a wallet is never moved here).
+//   answers the FIRST payment. The key's claim entry (the MAC of the input, when it started) is written BEFORE the post, so a call that dies
+//   finds its own work; a payment id and a final answer learnt later have entries of their own (below). Account existence and product are
+//   read first (a wallet is never moved here).
 //   The outcome is in the item, never in the HTTP status: `Sent` is sent, `Pending` is pending, `Rejected` and a failed item are mapped by their
 //   code (`InsufficientFunds`, `ACCOUNT_FROZEN`, `ACCOUNT_CLOSED`); an unknown code is PROVIDER_UNAVAILABLE, never guessed. A rejection is
 //   final for its key (the caller retries under a NEW key); `pending` is a state.
@@ -392,9 +393,11 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     // The account is read BEFORE the key is claimed: an unknown one, or one that is not a per-diem (a wallet), moves nothing and binds nothing.
     if (!state) await this.call(() => readAccount(this.scope(v.chapter), v.accountId), { missing: 'UNKNOWN_ACCOUNT' });
     const checking = await this.checking(v.chapter);
+    // False once another call turns out to have claimed the key since it was looked at.
+    let mine = true;
     if (!state) {
       // The first writer's record stands: its start time bounds every later read-back.
-      const mine = await this.claim(stateK, { body: inputMac, result: { at: this.now().toISOString(), counted: true } satisfies MoveState });
+      mine = await this.claim(stateK, { body: inputMac, result: { at: this.now().toISOString(), counted: true } satisfies MoveState });
       const written = await this.ledger.get(stateK);
       if (written?.body !== inputMac) return fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
       state = written.result as MoveState;
@@ -408,7 +411,7 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     // A key that got further than the start: read its payment by id, or read back an unknown outcome before anything is sent again.
     const paymentId = (await this.paymentOn('payment', key)) ?? s.paymentId ?? (await this.paymentOn('found', key));
     if (paymentId) return this.conclude(ctx, await this.readPayment(v.chapter, paymentId));
-    if (stored) {
+    if (stored || !mine) {
       const hit = await this.readBack(ctx, s.at);
       if (hit) return this.found(ctx, hit);
     }
@@ -556,12 +559,12 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     const first = await this.firstRequestAt(key, s);
     if (first !== undefined && this.pastResend(first)) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
     const slot = await this.countSend(key, body);
-    if ('final' in slot) return this.answer(ctx.chapter, slot.final);
+    if ('final' in slot) return this.answer(ctx.chapter, (await this.recorded(key)) ?? slot.final);
     // Looked at again just before sending. On either refusal below nothing has been sent, so the request is certainly answered.
     const closed = (await this.sends(key)).final;
     if (closed) {
       await this.answered(slot);
-      return this.answer(ctx.chapter, closed);
+      return this.answer(ctx.chapter, (await this.recorded(key)) ?? closed);
     }
     // Last, with nothing awaited between this and the send.
     if (!(this.now().getTime() - Date.parse(slot.at) < SEND_WITHIN_MS) || this.pastResend(first ?? slot.at)) {
