@@ -109,7 +109,7 @@ export function BalanceHero({ label, ils, usd, purses, testID }: BalanceHeroProp
       const { fontSize } = th.typography.caption;
       const size = fitFontSize({ text: amount, base: fontSize, width: room, fontScale, min: 1 });
       return (
-        <Txt variant="caption" tone="heroLabel" testID={`home-holds-${p.currency}`} style={cap}>
+        <Txt variant="caption" tone="heroLabel" tabular testID={`home-holds-${p.currency}`} style={cap}>
           {after.length && size < fontSize ? (
             <>
               {before}
