@@ -1,7 +1,7 @@
-// M19 my code: the member's pay code, with an optional fixed amount. Scanning lives on M13. T-1281: with `p2p.scanCode` off no one
-// can scan it, so the screen says how to be paid instead.
+// M19 my code: the member's pay code, with an optional fixed amount. Scanning lives on M13. T-1281: the code is drawn only once
+// `p2p.scanCode` reads on. Until then, and when it is off or cannot be read, the screen says how to be paid instead.
 import { useEffect } from 'react';
-import { Banner, QrCode, Screen, TextField } from '../../src/components/index.ts';
+import { Banner, Button, QrCode, Screen, TextField } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { PerDiemNotice, usePayModel } from './index.tsx';
@@ -26,11 +26,13 @@ export function QrView({ model }: { model: PayModel }) {
       </Screen>
     );
   }
-  if (s.codeOff) {
+  if (s.codeUse !== 'on') {
+    const [body, testID] = s.codeUse === 'off' ? (['pay.qr.off', 'qr-off'] as const) : s.codeUse === 'failed' ? (['pay.qr.unchecked', 'qr-unchecked'] as const) : (['pay.qr.checking', 'qr-checking'] as const);
     return (
       <Screen title={t('pay.qr.title', locale)} testID="screen-pay-qr">
         <PerDiemNotice model={model} />
-        <Banner tone="info" body={t('pay.qr.off', locale)} testID="qr-off" />
+        <Banner tone="info" body={t(body, locale)} testID={testID} />
+        {s.codeUse === 'failed' ? <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.loadCodeUse()} testID="qr-retry" /> : null}
       </Screen>
     );
   }

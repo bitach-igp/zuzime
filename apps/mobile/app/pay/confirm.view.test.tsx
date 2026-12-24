@@ -1250,4 +1250,36 @@ describe.each(['en', 'he'] as const)('T-1281 the pay screens (%s)', (locale) => 
     expect(screen.getByTestId('qr')).toBeTruthy();
     expect(screen.queryByTestId('qr-off')).toBeNull();
   });
+
+  const noCode = () => {
+    for (const id of ['qr', 'qr-amount']) expect(screen.queryByTestId(id), id).toBeNull();
+    expect(screen.queryByText(copy['pay.qr.body']!)).toBeNull();
+    expect(document.body.textContent).not.toContain('zuz://');
+  };
+
+  it('my code draws nothing while the flags are being read, and says how to be paid meanwhile', async () => {
+    let answer: (v: { features: Record<string, boolean> }) => void = () => undefined;
+    await show((m) => <QrView model={m} />, payApi(), {}, { capabilities: () => new Promise((r) => (answer = r)) });
+    expect(screen.getByTestId('qr-checking').textContent).toBe(copy['pay.qr.checking']);
+    noCode();
+    await act(async () => answer({ features: { 'p2p.scanCode': true } }));
+    expect(screen.getByTestId('qr')).toBeTruthy();
+    expect(screen.queryByTestId('qr-checking')).toBeNull();
+  });
+
+  it('my code draws nothing when the flags cannot be read, and offers to try again', async () => {
+    let down = true;
+    await show((m) => <QrView model={m} />, payApi(), {}, {
+      capabilities: async () => {
+        if (down) throw new TypeError('offline');
+        return { features: { 'p2p.scanCode': true } };
+      },
+    });
+    expect(screen.getByTestId('qr-unchecked').textContent).toBe(copy['pay.qr.unchecked']);
+    noCode();
+    down = false;
+    await press('qr-retry');
+    expect(screen.getByTestId('qr')).toBeTruthy();
+    for (const id of ['qr-unchecked', 'qr-retry']) expect(screen.queryByTestId(id), id).toBeNull();
+  });
 });

@@ -3180,15 +3180,38 @@ describe('T-1281 an expired request the member asked for can be asked again (REQ
   });
 });
 
-describe('T-1281 my code with scanning off (REQ-PAY-013)', () => {
+describe('T-1281 my code and p2p.scanCode (REQ-PAY-013)', () => {
   it.each([
-    [async () => ({ features: {} }), true],
-    [async () => ({ features: { 'p2p.scanCode': false } }), true],
-    [async () => ({ features: { 'p2p.scanCode': true } }), false],
-    [async (): Promise<{ features: Record<string, boolean> }> => Promise.reject(new TypeError('offline')), undefined],
-  ] as const)('is off only when the flags were read and do not have it (%#)', async (capabilities, off) => {
-    const { m } = model(fakePay().api, { capabilities });
+    [{}, 'off'],
+    [{ 'p2p.scanCode': false }, 'off'],
+    [{ 'p2p.scanCode': true }, 'on'],
+  ] as const)('is not usable until the flags are read, then follows the flag (%#)', async (features: Record<string, boolean>, after) => {
+    const { m } = model(fakePay().api, { capabilities: async () => ({ features }) });
+    expect(m.store.get().codeUse).toBe('asking');
     await m.loadCodeUse();
-    expect(m.store.get().codeOff).toBe(off);
+    expect(m.store.get().codeUse).toBe(after);
+  });
+
+  it('a read that fails leaves it unusable, and reading again settles it', async () => {
+    let down = true;
+    const { m } = model(fakePay().api, {
+      capabilities: async () => {
+        if (down) throw new TypeError('offline');
+        return { features: { 'p2p.scanCode': true } };
+      },
+    });
+    await m.loadCodeUse();
+    expect(m.store.get().codeUse).toBe('failed');
+    down = false;
+    const again = m.loadCodeUse();
+    expect(m.store.get().codeUse).toBe('asking');
+    await again;
+    expect(m.store.get().codeUse).toBe('on');
+  });
+
+  it('with no flags to read the code is usable', async () => {
+    const { m } = model(fakePay().api);
+    await m.loadCodeUse();
+    expect(m.store.get().codeUse).toBe('on');
   });
 });

@@ -206,8 +206,8 @@ export interface PayState {
   result?: Transfer | undefined;
   /** T-1281: the held transfer whose cancel was refused: it is no longer held, so nothing offers to cancel it. */
   holdOver?: string | undefined;
-  /** T-1281 (M19): `p2p.scanCode` was read and is not on: nobody can scan a code. */
-  codeOff?: boolean | undefined;
+  /** T-1281 (M19): whether `p2p.scanCode` lets a code be scanned. A code is drawn only at `on`. */
+  codeUse: 'asking' | 'on' | 'off' | 'failed';
   /** M15: the server's preview of what the recipient receives; refreshed each time the sheet opens. */
   preview?: TransferPreview | undefined;
   previewing: boolean;
@@ -659,7 +659,7 @@ export interface PayModel {
   /** M19 (my code). */
   setQrAmount(v: string): void;
   qrPayload(): string;
-  /** M19 (T-1281): reads whether a code can be scanned at all. A read that fails changes nothing. */
+  /** M19 (T-1281): reads whether a code can be scanned at all; also the retry of a read that failed. */
   loadCodeUse(): Promise<void>;
   stepUpDone(): void;
   /** T-1933: follows the per-diem service while a screen is open; call the answer when it is left. */
@@ -720,6 +720,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     heldBack: false,
     busy: false,
     canScan: false,
+    codeUse: deps.capabilities ? 'asking' : 'on',
     canPickContact: false,
     needsStepUp: false,
     previewing: false,
@@ -1913,8 +1914,13 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       deps.router.push(href('/pay/request', { to: r.payerPartyId, amount: toDecimal(BigInt(r.amount.minor)), currency: r.amount.currency, ...(r.note ? { note: r.note } : {}), flow: newFlow() }));
     },
     async loadCodeUse() {
-      const caps = await deps.capabilities?.().catch(() => undefined);
-      if (caps) store.patch({ codeOff: caps.features[SCAN_FLAG] !== true });
+      if (!deps.capabilities) return;
+      store.patch({ codeUse: 'asking' });
+      const codeUse = await deps.capabilities().then(
+        (c) => (c.features[SCAN_FLAG] === true ? ('on' as const) : ('off' as const)),
+        () => 'failed' as const,
+      );
+      store.patch({ codeUse });
     },
     setQrAmount(v) {
       store.patch({ qrAmountText: v, error: undefined });

@@ -134,7 +134,7 @@ Date: 2026-12-24. `recipient.tsx`, `amount.tsx`, `confirm.tsx`, `request.tsx`, `
 | `/pay/request` | `app/pay/request.tsx` | Change, currency, Send request, Share a request link, Check your requests, Done | Check your requests goes to `/pay/inbox`; the link button shows only while request links answer | ok |
 | `/pay/split` | `app/pay/split.tsx` | Total, add and remove members, Send requests, Check your requests, Done | With a total and no one added, or a total too small to share, a line says why the button is off. A member who cannot be asked: the words say to remove them | fixed in T-1281 |
 | `/pay/inbox` | `app/pay/inbox.tsx` | Pay, Decline, Cancel request, Ask again, Cancel payment, Try again, repeat confirm | A paid request that is held says until when and offers Cancel. A request found closed on Pay or Decline is read again. An inbox that could not be read has Try again. An expired request the member asked for has Ask again (the request screen, filled in); one they were asked to pay says to ask for a new one | fixed in T-1281 |
-| `/pay/qr` | `app/pay/qr.tsx` | Copy code (when the code cannot be drawn), amount | With `p2p.scanCode` off there is no code: the screen says to be paid to the phone number. A flags read that fails leaves the code | fixed in T-1281 |
+| `/pay/qr` | `app/pay/qr.tsx` | Copy code (when the code cannot be drawn), amount, Try again | The code and the amount show only once `p2p.scanCode` reads on. While the flags are read, and with the flag off, the screen says to be paid to the phone number. A flags read that fails says the same and has Try again | fixed in T-1281 |
 
 | What | Where | Verdict |
 |---|---|---|

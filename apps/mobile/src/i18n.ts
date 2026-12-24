@@ -691,6 +691,8 @@ const en = {
   'pay.qr.amount': 'Amount (optional)',
   'pay.qr.unavailable': "Your pay code can't be shown right now. Sign out and sign in again.",
   'pay.qr.off': 'Paying by code is not available. To get paid, ask them to send to your phone number.',
+  'pay.qr.checking': 'Checking whether your code can be used. You can also be paid to your phone number.',
+  'pay.qr.unchecked': 'We could not check whether your code can be used. Try again, or ask them to send to your phone number.',
   'qr.unavailable': 'This code cannot be shown as a picture.',
   'qr.copy': 'Copy code',
   'qr.copied': 'Copied',
@@ -2336,6 +2338,8 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1952): joins the open Hebrew copy review.
   'pay.qr.unavailable': 'אי אפשר להציג כרגע את קוד התשלום שלכם. התנתקו והתחברו שוב.',
   'pay.qr.off': 'תשלום באמצעות קוד אינו זמין. כדי לקבל תשלום, בקשו מהם לשלוח למספר הטלפון שלכם.',
+  'pay.qr.checking': 'בודקים אם אפשר להשתמש בקוד שלכם. אפשר גם לקבל תשלום למספר הטלפון שלכם.',
+  'pay.qr.unchecked': 'לא הצלחנו לבדוק אם אפשר להשתמש בקוד שלכם. נסו שוב, או בקשו מהם לשלוח למספר הטלפון שלכם.',
   // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
   'qr.unavailable': 'אי אפשר להציג את הקוד הזה כתמונה.',
   // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
