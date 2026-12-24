@@ -212,7 +212,7 @@ describe('pure helpers', () => {
   it('P1-P3, P5: the SDK-built refusals read as copy with the server\'s amount, or without one', async () => {
     const r = sdkRefusal;
     expect(problemFor(await r(422, { code: 'LIMIT_EXCEEDED', remaining: '100000', currency: 'ILS', limitedBy: 'risk' }), 'en')).toEqual({ key: 'pay.amount.overLimit', vars: { remaining: '₪1,000.00' } });
-    expect(problemFor(await r(422, { code: 'LIMIT_EXCEEDED', remaining: '2500', currency: 'ILS', limitedBy: 'entitlement' }), 'he')).toEqual({ key: 'pay.amount.overLimitPlan', vars: { remaining: '25.00 ₪' } });
+    expect(problemFor(await r(422, { code: 'LIMIT_EXCEEDED', remaining: '2500', currency: 'ILS', limitedBy: 'entitlement' }), 'he')).toEqual({ key: 'pay.amount.overLimitPlan', vars: { remaining: '25.00\u00a0₪' } });
     expect(problemFor(await r(422, { code: 'INSUFFICIENT_FUNDS', available: '900', currency: 'ILS' }), 'en')).toEqual({ key: 'pay.amount.insufficient', vars: { available: '₪9.00' } });
     expect(problemFor(await r(422, { code: 'INSUFFICIENT_FUNDS', available: '1234', currency: 'USD' }), 'en')).toEqual({ key: 'pay.amount.insufficient', vars: { available: '$12.34' } });
     // P2
@@ -3003,3 +3003,215 @@ const memoryStore = () => {
   const items = new Map<string, string>();
   return { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => void items.set(k, v) };
 };
+
+// T-1281: the ends of the pay screens. A screen says "sent" only of a payment that was, and each refusal leaves a way on.
+describe('T-1281 a hold that is over (REQ-PAY-003)', () => {
+  const held = async (cancel: () => unknown) => {
+    const fake = fakePay({ available: '100000', hold: true });
+    const calls: string[] = [];
+    const { m } = model({ ...fake.api, cancelTransfer: async (id) => (calls.push(id), cancel() as Transfer) }, {}, { recipient: BOB, amountText: '600' });
+    await m.load();
+    await m.send();
+    return { m, calls, fake };
+  };
+
+  it('a refused cancel says it can no longer be cancelled, offers no second cancel and sends nothing again', async () => {
+    const { m, calls, fake } = await held(() => {
+      throw refusal('IDEMPOTENCY_CONFLICT', 409);
+    });
+    await m.cancelHold();
+    expect(m.store.get()).toMatchObject({ busy: false, holdOver: 't-1', error: { key: 'pay.hold.over' } });
+    expect(m.store.get().notice).toBeUndefined();
+    await m.cancelHold();
+    await m.send();
+    expect(calls).toEqual(['t-1']);
+    expect(fake.sends).toHaveLength(1);
+  });
+
+  it('a cancel with no answer keeps the cancel there to press again', async () => {
+    const { m, calls } = await held(() => {
+      throw new TypeError('Network request failed');
+    });
+    await m.cancelHold();
+    expect(m.store.get().holdOver).toBeUndefined();
+    expect(m.store.get().error).toEqual({ key: 'common.error.generic' });
+    await m.cancelHold();
+    expect(calls).toEqual(['t-1', 't-1']);
+  });
+});
+
+describe('T-1281 an answered transfer that was taken back is not "sent" (REQ-PAY-005)', () => {
+  it.each([
+    ['cancelled', { notice: { key: 'pay.hold.cancelled' }, error: undefined }],
+    ['reversed', { notice: undefined, error: { key: 'pay.send.returned' } }],
+  ] as const)('a send answered as %s, a retry under its key included', async (state, said) => {
+    const fake = fakePay();
+    const keys: string[] = [];
+    let lost = true;
+    const { m } = model(
+      {
+        ...fake.api,
+        async send(input, key) {
+          keys.push(key);
+          if (lost) {
+            lost = false;
+            throw new TypeError('Network request failed');
+          }
+          return { id: 't-1', state, amount: input.amount };
+        },
+      },
+      {},
+      { recipient: BOB, amountText: '50' },
+    );
+    await m.load();
+    await m.send();
+    await m.send();
+    expect(keys).toEqual(['key-1', 'key-1']);
+    expect(m.store.get().notice).toEqual(said.notice);
+    expect(m.store.get().error).toEqual(said.error);
+    expect(m.store.get().result?.state).toBe(state);
+    await m.send();
+    expect(keys).toHaveLength(2);
+  });
+});
+
+const owedRow: PaymentRequest = { id: 'r-owed', requesterPartyId: BOB, payerPartyId: ME, amount: ils('700'), status: 'open', createdAt: NOW.toISOString(), expiresAt: '2026-11-24T09:00:00Z' };
+
+describe('T-1281 paying a request (REQ-PAY-004, REQ-PAY-005)', () => {
+  const answering = async (state: Transfer['state']) => {
+    const fake = fakePay({ requests: [{ ...owedRow }] });
+    const { m } = model({
+      ...fake.api,
+      async payRequest() {
+        return { ...owedRow, status: state === 'failed' ? 'open' : 'paid', transfer: { id: 'tp-1', state, amount: ils('700') } };
+      },
+    });
+    await m.load();
+    await m.payRequest('r-owed');
+    return m.store.get();
+  };
+
+  it.each([
+    ['settled', { key: 'pay.confirm.sent' }, undefined],
+    ['pending_hold', undefined, undefined],
+    ['cancelled', { key: 'pay.hold.cancelled' }, undefined],
+    ['reversed', undefined, { key: 'pay.send.returned' }],
+    ['failed', undefined, { key: 'pay.send.failed' }],
+  ] as const)('answered %s says what that is', async (state, notice, error) => {
+    const s = await answering(state);
+    expect(s.notice).toEqual(notice);
+    expect(s.error).toEqual(error);
+    expect(s.busy).toBe(false);
+  });
+
+  const conflict = async (press: 'payRequest' | 'declineRequest', becomes: PaymentRequest['status'], extra: Record<string, unknown>) => {
+    const fake = fakePay({ requests: [{ ...owedRow }] });
+    const keys: string[] = [];
+    const refuse = async (_id: string, key: string): Promise<never> => {
+      keys.push(key);
+      fake.requests.splice(0, 1, { ...owedRow, status: becomes });
+      throw refusal('IDEMPOTENCY_CONFLICT', 409, extra);
+    };
+    const { m } = model({ ...fake.api, payRequest: refuse, declineRequest: refuse });
+    await m.load();
+    await m[press]('r-owed');
+    return { m, keys };
+  };
+
+  it.each(['payRequest', 'declineRequest'] as const)('%s on a request no longer open reads the list again, so its buttons go', async (press) => {
+    const { m } = await conflict(press, 'expired', { requestStatus: 'expired' });
+    expect(inboxView(m.store.get().requests, ME).owed).toEqual([]);
+    expect(m.store.get()).toMatchObject({ busy: false, error: { key: 'pay.inbox.gone' } });
+  });
+
+  it('a conflict that leaves the request open is not called closed, and the next press has the same key', async () => {
+    const { m, keys } = await conflict('payRequest', 'open', {});
+    expect(m.store.get()).toMatchObject({ busy: false, error: { key: 'pay.send.conflict' } });
+    await m.payRequest('r-owed');
+    expect(keys).toEqual(['pay-request-r-owed', 'pay-request-r-owed']);
+  });
+
+  it('when the list cannot be read either, only a refusal that names the request\'s state calls it closed', async () => {
+    for (const [extra, key] of [[{ requestStatus: 'paid' }, 'pay.inbox.gone'], [{}, 'pay.send.conflict']] as const) {
+      const fake = fakePay({ requests: [{ ...owedRow }] });
+      let down = false;
+      const { m } = model({
+        ...fake.api,
+        async listRequests() {
+          if (down) throw new TypeError('offline');
+          return fake.api.listRequests();
+        },
+        async payRequest() {
+          down = true;
+          throw refusal('IDEMPOTENCY_CONFLICT', 409, extra);
+        },
+      });
+      await m.load();
+      await m.payRequest('r-owed');
+      expect(m.store.get()).toMatchObject({ busy: false, error: { key } });
+    }
+  });
+});
+
+describe('T-1281 an expired request the member asked for can be asked again (REQ-PAY-004)', () => {
+  const mine: PaymentRequest = { id: 'r-old', requesterPartyId: ME, payerPartyId: BOB, amount: ils('70050'), note: 'rent', status: 'expired', createdAt: NOW.toISOString(), expiresAt: NOW.toISOString() };
+
+  it('opens the request screen filled in as it was, and sends nothing by itself', async () => {
+    const fake = fakePay({ requests: [{ ...mine }] });
+    const spent = createSpentFlows(memoryStore(), () => NOW);
+    const { m, router } = model(fake.api, { spent });
+    await m.load();
+    m.askAgain('r-old');
+    const at = new URL(router.current(), 'http://app');
+    expect(at.pathname).toBe('/pay/request');
+    const seed = seedFromAddress(Object.fromEntries(at.searchParams));
+    const next = model(fake.api, { spent }, seed).m.store.get();
+    expect(next).toMatchObject({ recipient: BOB, amountText: '700.50', currency: 'ILS', note: 'rent' });
+    expect(fake.created).toEqual([]);
+  });
+
+  it('does nothing for a request the member was asked to pay, or one that is not expired', async () => {
+    const theirs: PaymentRequest = { ...mine, id: 'r-theirs', requesterPartyId: BOB, payerPartyId: ME };
+    const open: PaymentRequest = { ...mine, id: 'r-open', status: 'open' };
+    const { m, router } = model(fakePay({ requests: [theirs, open] }).api);
+    await m.load();
+    for (const id of ['r-theirs', 'r-open', 'r-unknown']) m.askAgain(id);
+    expect(router.current()).toBe('/pay');
+  });
+});
+
+describe('T-1281 my code and p2p.scanCode (REQ-PAY-013)', () => {
+  it.each([
+    [{}, 'off'],
+    [{ 'p2p.scanCode': false }, 'off'],
+    [{ 'p2p.scanCode': true }, 'on'],
+  ] as const)('is not usable until the flags are read, then follows the flag (%#)', async (features: Record<string, boolean>, after) => {
+    const { m } = model(fakePay().api, { capabilities: async () => ({ features }) });
+    expect(m.store.get().codeUse).toBe('asking');
+    await m.loadCodeUse();
+    expect(m.store.get().codeUse).toBe(after);
+  });
+
+  it('a read that fails leaves it unusable, and reading again settles it', async () => {
+    let down = true;
+    const { m } = model(fakePay().api, {
+      capabilities: async () => {
+        if (down) throw new TypeError('offline');
+        return { features: { 'p2p.scanCode': true } };
+      },
+    });
+    await m.loadCodeUse();
+    expect(m.store.get().codeUse).toBe('failed');
+    down = false;
+    const again = m.loadCodeUse();
+    expect(m.store.get().codeUse).toBe('asking');
+    await again;
+    expect(m.store.get().codeUse).toBe('on');
+  });
+
+  it('with no flags to read the code is usable', async () => {
+    const { m } = model(fakePay().api);
+    await m.loadCodeUse();
+    expect(m.store.get().codeUse).toBe('on');
+  });
+});

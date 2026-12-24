@@ -1,18 +1,25 @@
 // TST-ESIM-001 (REQ-ESIM-001): buy, one-tap install (iOS 17.4+ universal link; Android link or QR) and usage.
-import { beforeEach, describe, expect, it } from 'vitest';
-import { ApiError } from '@zuz/sdk';
-import type { AddonOrder, CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ERROR_CODES } from '@zuz/domain';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
+import type { AddonOrder, AddonOrderDetail, CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
 import { fakeDevice, supportsOneTapInstall } from '../../src/device.ts';
 import { recordingOpener } from '../../src/linking.ts';
-import { memoryRouter } from '../../src/navigation.ts';
+import { t } from '../../src/i18n.ts';
+import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { createConsentGate } from '../../src/consent.ts';
+import { createRefusals, type Refusals } from '../../src/refusals.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { createUnansweredAsks, READ_MS } from '../../src/unanswered-asks.ts';
 import { createEsimModel, forgetEsimPurchase, lpaFromInstallUrl, usageView, heldPurchases } from './esim.model.ts';
+import { EsimPlansView } from './esim.tsx';
 
 const INSTALL = 'https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA%3A1%24smdp.example%24ABC-123';
 
 const items: CatalogueItem[] = [
-  { sku: 'esim-il-5gb-30d', kind: 'esim', title: 'Israel 5 GB / 30 days', price: { minor: '1500', currency: 'USD' }, creditApplies: true },
+  { sku: 'esim-il-5gb-30d', kind: 'esim', title: 'Israel 5 GB / 30 days', price: { minor: '1500', currency: 'USD' }, creditApplies: true, priceAfterCredit: { minor: '0', currency: 'USD' } },
   { sku: 'esim-il-20gb-30d', kind: 'esim', title: 'Israel 20 GB / 30 days', price: { minor: '3900', currency: 'USD' } },
   { sku: 'ins-travel', kind: 'insurance', title: 'Travel cover', price: { minor: '2500', currency: 'USD' } },
 ];
@@ -29,11 +36,12 @@ function fakeClub(opts: { empty?: boolean; fail?: boolean; fulfil?: 'now' | 'lat
       if (existing) return existing;
       const item = items.find((i) => i.sku === sku);
       if (!item) throw Object.assign(new Error('nf'), { code: 'NOT_FOUND', status: 404 });
+      const price = item.priceAfterCredit ?? item.price;
       const order: AddonOrder = {
         id: `ord-${orders.size + 1}`,
         sku,
-        price: item.price,
-        creditApplied: item.creditApplies ? item.price : { minor: '0', currency: item.price.currency },
+        price,
+        creditApplied: { minor: (BigInt(item.price.minor) - BigInt(price.minor)).toString(), currency: price.currency },
         state: opts.fulfil === 'later' ? 'fulfilling' : 'fulfilled',
         ...(opts.fulfil === 'later' ? {} : { fulfilment: { iccid: '8997200000012345678', installUrl: INSTALL } }),
       };
@@ -42,6 +50,14 @@ function fakeClub(opts: { empty?: boolean; fail?: boolean; fulfil?: 'now' | 'lat
     },
     async getCapabilities() {
       return { features: { 'esim.airalo': true }, entitlements: { 'esim.dataGb': { remaining: '5', limit: '5', unit: 'gb', resetsAt: '2026-12-01T00:00:00Z' } } };
+    },
+    async listAddonOrders() {
+      return { items: [] };
+    },
+    async getAddonOrder(id) {
+      const made = [...orders.values()].find((o) => o.id === id);
+      if (!made) throw Object.assign(new Error('nf'), { code: 'NOT_FOUND', status: 404 });
+      return { ...made, kind: 'esim', title: items.find((i) => i.sku === made.sku)!.title, createdAt: '2026-11-01T09:00:00Z', updatedAt: '2026-11-01T09:00:00Z' };
     },
   };
   const esim: EsimUsageApi = { getUsage: async (iccid) => ({ iccid, usedMb: 4200, totalMb: 5120, expiresAt: '2026-11-05T09:00:00Z' }) };
@@ -57,7 +73,8 @@ function setup(clubOpts: Parameters<typeof fakeClub>[0] = {}, device = fakeDevic
   const router = memoryRouter('/club/esim');
   let n = 0;
   const model = createEsimModel({ club, esim, device, opener, router, now, newKey: () => `key-${++n}` });
-  return { model, orders, opener, router, device };
+  const create = () => createEsimModel({ club, esim, device, opener, router, now, newKey: () => `key-${++n}` });
+  return { model, create, orders, opener, router, device };
 }
 
 describe('M26 plans', () => {
@@ -66,7 +83,7 @@ describe('M26 plans', () => {
     await model.loadPlans();
     const s = model.store.get();
     expect(s.plans.map((p) => p.sku)).toEqual(['esim-il-5gb-30d', 'esim-il-20gb-30d']);
-    expect(s.plans[0]).toMatchObject({ dataGb: 5, days: 30, covered: true });
+    expect(s.plans[0]).toMatchObject({ dataGb: 5, days: 30, priceAfterCredit: { minor: 0n, currency: 'USD' } });
     expect(s.credit).toEqual({ remaining: 5, unit: 'GB' });
     expect(s.status).toBe('ready');
   });
@@ -101,7 +118,7 @@ describe('M27 buy and install (TST-ESIM-001)', () => {
     await model.buy(); // double tap
     expect([...orders.keys()]).toEqual(['key-1']);
     expect(model.store.get().order).toMatchObject({ state: 'fulfilled', iccid: '8997200000012345678', installUrl: INSTALL });
-    expect(router.current()).toBe('/club/esim/install');
+    expect(router.current()).toBe('/club/esim/install?order=ord-1');
   });
 
   it('one-tap install opens the OS eSIM sheet on iOS 17.4+ and Android; older iOS gets the QR + code fallback', async () => {
@@ -319,11 +336,13 @@ describe('T-1962 any order of presses, answers and leavings', () => {
               counts.opened += 1;
               installed.delete(made.id);
               const install = createEsimModel({ club: {} as ClubApi, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim/install'), now: () => new Date(at), newKey: () => 'k', asks });
+              install.watch(made.id);
               expect(install.store.get().order?.id, why()).toBe(made.id);
               if (random() < 0.3) {
                 install.installed();
                 installed.add(made.id);
               }
+              install.unwatch();
             }
           }
           expect(heldPurchases.get().orders.filter((h) => installed.has(h.order.id)), why()).toEqual([]);
@@ -378,36 +397,445 @@ describe('TST-ESIM-001 the meter is of the number asked for (T-1972)', () => {
   });
 });
 
-describe('TST-ESIM-001 what the credit covers at checkout (T-1972, REQ-ESIM-002)', () => {
-  async function checkout(remaining: string, plan: { title: string; minor: string; creditApplies?: boolean }) {
-    const item: CatalogueItem = { sku: 'p', kind: 'esim', title: plan.title, price: { minor: plan.minor, currency: 'USD' }, ...(plan.creditApplies === undefined ? {} : { creditApplies: plan.creditApplies }) };
+describe('TST-ESIM-001 the price after credit is the server\'s (T-1835, REQ-ESIM-002)', () => {
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  type Order = { state?: AddonOrder['state']; price: string; credit: string };
+  function shop(item: Partial<CatalogueItem>, opts: { entitlements?: Record<string, { remaining: string; unit: string }>; order?: Order } = {}) {
+    const plan: CatalogueItem = { sku: 'p', kind: 'esim', title: 'Israel 5 GB / 30 days', price: usd('1500'), ...item };
     const club = {
-      listCatalogue: async () => ({ items: [item] }),
-      getCapabilities: async () => ({ features: {}, entitlements: { 'esim.dataGb': { remaining, limit: '20', unit: 'gb' } } }),
+      listCatalogue: async () => ({ items: [plan] }),
+      getCapabilities: async () => ({ features: {}, entitlements: opts.entitlements ?? { 'esim.dataGb': { remaining: '5', unit: 'gb' } } }),
+      createAddonOrder: async () => ({ id: 'o1', sku: 'p', state: opts.order?.state ?? 'fulfilled', price: usd(opts.order!.price), creditApplied: usd(opts.order!.credit), fulfilment: { iccid: '899', installUrl: INSTALL } }),
+      getAddonOrder: () => new Promise(() => undefined),
     } as unknown as ClubApi;
-    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now, newKey: () => 'key-1' });
+    const fresh = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now, newKey: () => 'key-1' });
+    return { model: fresh(), fresh };
+  }
+  async function checkout(item: Partial<CatalogueItem>) {
+    const { model } = shop(item);
     await model.loadPlans();
     model.select('p');
-    return model.store.get().checkout!;
+    return model.store.get();
+  }
+  beforeEach(() => forgetEsimPurchase());
+
+  it('the row and the checkout show the server\'s price', async () => {
+    // Not the share of 5 GB of 5: the figure is the answer's own, whatever the title and the credit left would give.
+    const s = await checkout({ creditApplies: true, priceAfterCredit: usd('701') });
+    expect(s.plans[0]).toMatchObject({ price: { minor: 1500n }, priceAfterCredit: { minor: 701n, currency: 'USD' } });
+    expect(s.checkout).toMatchObject({ plan: { price: { minor: 1500n } }, total: { minor: 701n, currency: 'USD' }, creditApplied: true });
+  });
+
+  it('a partial credit is not shown as free', async () => {
+    // The credit left as the screen read it would cover all 5 GB; the catalogue's answer is that part is still to pay.
+    const s = await checkout({ price: usd('1500'), creditApplies: true, priceAfterCredit: usd('600') });
+    expect(s.checkout).toMatchObject({ total: { minor: 600n }, creditApplied: true });
+  });
+
+  it('the credit line reads esim.dataGb', async () => {
+    const { model } = shop({}, { entitlements: { 'concierge.calls': { remaining: '2', unit: 'calls' }, 'esim.dataGb': { remaining: '3', unit: 'gb' } } });
+    await model.loadPlans();
+    expect(model.store.get().credit).toEqual({ remaining: 3, unit: 'GB' });
+  });
+
+  it.each([undefined, true])('an item without the field shows its list price (creditApplies: %s)', async (creditApplies) => {
+    const s = await checkout(creditApplies === undefined ? {} : { creditApplies });
+    expect(s.plans[0]!.priceAfterCredit).toBeUndefined();
+    expect(s.checkout).toMatchObject({ total: { minor: 1500n }, creditApplied: false });
+  });
+
+  it.each([
+    ['more', '1500', '0', '0', true],
+    ['less', '0', '1500', '700', true],
+    ['the same', '700', '800', '700', false],
+  ] as const)('a charge that differs from the shown price is stated: charged %s', async (_name, price, credit, shown, changed) => {
+    const { model, fresh } = shop({ creditApplies: true, priceAfterCredit: usd(shown) }, { order: { price, credit } });
+    await model.loadPlans();
+    model.select('p');
+    await model.buy();
+    const receipt = { charged: { minor: BigInt(price), currency: 'USD' }, credit: { minor: BigInt(credit), currency: 'USD' }, changed };
+    expect(model.store.get().order?.receipt).toEqual(receipt);
+    // The install screen has its own model: it shows the same receipt for that order.
+    const install = fresh();
+    install.watch('o1');
+    expect(install.store.get().order?.receipt).toEqual(receipt);
+    install.unwatch();
+  });
+
+  it('with no credit field the list price is the price shown', async () => {
+    const { model } = shop({}, { order: { price: '1500', credit: '0' } });
+    await model.loadPlans();
+    model.select('p');
+    await model.buy();
+    expect(model.store.get().order?.receipt).toMatchObject({ changed: false });
+  });
+
+  it('an order that is not charged yet has no receipt', async () => {
+    const { model } = shop({}, { order: { state: 'created', price: '1500', credit: '0' } });
+    await model.loadPlans();
+    model.select('p');
+    await model.buy();
+    expect(model.store.get().order).toMatchObject({ state: 'created' });
+    expect(model.store.get().order?.receipt).toBeUndefined();
+  });
+});
+
+describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const gatedBy = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  function helper() {
+    const gate = createConsentGate();
+    const router = memoryRouter('/here');
+    return { gate, router, refusals: createRefusals({ gate, router, locale: 'en' }) };
+  }
+  beforeEach(() => forgetEsimPurchase());
+
+  /** A checkout for one plan; the first order call is refused with `code`. */
+  async function checkout(code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD', refusals: Refusals | undefined, onOrder: () => void = () => {}) {
+    const { club, esim, orders } = fakeClub();
+    const sent: string[] = [];
+    let n = 0;
+    const router = memoryRouter('/club/esim');
+    const api: ClubApi = {
+      ...club,
+      createAddonOrder: async (input, key) => {
+        sent.push(key);
+        onOrder();
+        if (sent.length === 1) throw gatedBy(code);
+        return club.createAddonOrder(input, key);
+      },
+    };
+    const model = createEsimModel({ club: api, esim, device: fakeDevice(), opener: recordingOpener(), router, now, newKey: () => `key-${++n}`, asks: createUnansweredAsks(), ...(refusals ? { refusals } : {}) });
+    await model.loadPlans();
+    model.select('esim-il-20gb-30d');
+    const kept = () => {
+      const s = model.store.get();
+      return [s.checkout, s.plans, s.busy, s.order];
+    };
+    return { model, router, orders, sent, kept: () => [...kept(), model.openLine()] };
   }
 
-  it('the whole plan: nothing to pay, and the units of the plan', async () => {
-    expect(await checkout('8', { title: 'IL 5 GB / 30 days', minor: '1199', creditApplies: true })).toMatchObject({ creditApplied: true, units: 5, credit: { minor: 1199n }, total: { minor: 0n }, unstated: undefined });
+  it('a consent owed goes to the consent screen once and keeps the checkout; pressed again after, one order is made', async () => {
+    const h = helper();
+    const w = await checkout('CONSENT_REQUIRED', h.refusals);
+    const before = w.kept();
+    await w.model.buy();
+    expect(w.kept()).toEqual(before);
+    expect([w.model.store.get().error, w.sent.length]).toEqual([undefined, 1]);
+    expect(h.gate.get()).toEqual({ pending: true, returnTo: '/club/esim' });
+    expect(h.router.history).toEqual([consentAt('/club/esim')]);
+    h.gate.set({ pending: false });
+    await w.model.buy();
+    expect([w.sent, w.orders.size]).toEqual([['key-1', 'key-1'], 1]);
   });
 
-  it('part of the plan: the matching share, rounded down as the server does, and the rest to pay', async () => {
-    expect(await checkout('3', { title: 'IL 7 GB / 30 days', minor: '1000', creditApplies: true })).toMatchObject({ creditApplied: true, units: 3, credit: { minor: 428n }, total: { minor: 572n }, unstated: undefined });
+  it('a recovery hold reads as the hold sentence, on the screen too, and keeps the checkout', async () => {
+    const h = helper();
+    const w = await checkout('RECOVERY_HOLD', h.refusals);
+    const before = w.kept();
+    await w.model.buy();
+    expect(w.kept()).toEqual(before);
+    expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until } });
+    expect([w.sent.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
+    const html = renderToStaticMarkup(createElement(RouterProvider, { value: w.router }, createElement(EsimPlansView, { model: w.model })));
+    expect(html).toContain(t('common.recoveryHold', 'en', { until }));
   });
 
-  it('no credit left: the price, and nothing said of credit', async () => {
-    expect(await checkout('0', { title: 'IL 5 GB / 30 days', minor: '1199', creditApplies: true })).toMatchObject({ creditApplied: false, credit: undefined, total: { minor: 1199n }, unstated: undefined });
+  it('an answer that arrives after the screen closed moves nobody', async () => {
+    const h = helper();
+    let leave = () => {};
+    const w = await checkout('CONSENT_REQUIRED', h.refusals, () => leave());
+    leave = () => w.model.close();
+    await w.model.buy();
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
   });
 
-  it('a catalogue that does not say the credit covers the plan: the price, and that the charge may be lower', async () => {
-    expect(await checkout('5', { title: 'IL 5 GB / 30 days', minor: '1199' })).toMatchObject({ creditApplied: false, credit: undefined, total: { minor: 1199n }, unstated: 5 });
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('without the helper %s is answered in the screen\'s own words', async (code) => {
+    const w = await checkout(code, undefined);
+    await w.model.buy();
+    expect(w.model.store.get()).toMatchObject({ busy: false, error: 'common.error.generic' });
+  });
+});
+
+describe('TST-ESIM-001 the install screen follows the order (T-1836, REQ-ESIM-001)', () => {
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  const LPA = 'LPA:1$smdp.example$FROM-THE-READ';
+  const read = (state: AddonOrder['state'], over: Partial<AddonOrderDetail> = {}): AddonOrderDetail => ({
+    id: 'ord-1',
+    sku: 'esim-il-5gb-30d',
+    kind: 'esim',
+    title: 'Israel 5 GB / 30 days',
+    state,
+    price: usd('2500'),
+    creditApplied: usd('0'),
+    createdAt: '2026-11-01T09:00:00Z',
+    updatedAt: '2026-11-01T09:00:00Z',
+    ...(state === 'fulfilled' ? { fulfilment: { iccid: '8997200000012345678', lpa: LPA, installUrl: INSTALL } } : {}),
+    ...over,
+  });
+  const noAnswer = () => new TypeError('Network request failed');
+  const unknownId = () => Object.assign(new Error('Order not found'), { code: 'NOT_FOUND', status: 404 });
+
+  /** A club whose one-order read answers whatever `now` gives, and the time of each read. */
+  function rig(state: AddonOrder['state'] = 'fulfilling') {
+    const answer: { now: () => AddonOrderDetail | Promise<AddonOrderDetail> } = { now: () => read(state) };
+    const reads: { id: string; at: number }[] = [];
+    const start = Date.now();
+    const club = {
+      getAddonOrder: async (id: string) => {
+        reads.push({ id, at: Date.now() - start });
+        return answer.now();
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim/install?order=ord-1');
+    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(), newKey: () => 'key-1' });
+    return { answer, reads, router, create, model: create() };
+  }
+  const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date('2026-11-01T09:00:00Z') });
+    forgetEsimPurchase();
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  it('buying opens the install screen with the order id', async () => {
+    const { model, router } = setup({ fulfil: 'later' });
+    await model.loadPlans();
+    model.select('esim-il-5gb-30d');
+    await model.buy();
+    expect(router.current()).toBe('/club/esim/install?order=ord-1');
+    router.push('/club/esim');
+    model.openOrder('ord-1');
+    expect(router.current()).toBe('/club/esim/install?order=ord-1');
+    expect(router.history.join(' ')).not.toMatch(/LPA/i);
   });
 
-  it('a plan whose size the title does not say: no figure is made up', async () => {
-    expect(await checkout('5', { title: 'IL Unlimited', minor: '1199', creditApplies: true })).toMatchObject({ creditApplied: false, total: { minor: 1199n }, unstated: 5 });
+  it('a reload with the id reads the same order', async () => {
+    const r = rig('fulfilled');
+    for (const visit of [r.model, r.create()]) {
+      visit.watch('ord-1');
+      expect(visit.store.get()).toMatchObject({ lookup: 'loading', order: undefined, install: undefined });
+      await pass(0);
+      expect(visit.store.get()).toMatchObject({ lookup: 'ready', order: { id: 'ord-1', state: 'fulfilled', iccid: '8997200000012345678', plan: 'Israel 5 GB / 30 days' } });
+      // The code is the read's own, not one worked out of the link.
+      expect(visit.store.get().install).toMatchObject({ lpa: LPA, installUrl: INSTALL, oneTap: true });
+      visit.unwatch();
+    }
+    expect(r.reads.map((x) => x.id)).toEqual(['ord-1', 'ord-1']);
+    expect(r.router.history.join(' ')).not.toMatch(/LPA/i);
+  });
+
+  it.each(['created', 'charged', 'fulfilling'] as const)('an order that is %s is read every 3 seconds, with no install step', async (state) => {
+    const r = rig(state);
+    r.model.watch('ord-1');
+    await pass(9_000);
+    expect(r.reads.map((x) => x.at)).toEqual([0, 3_000, 6_000, 9_000]);
+    expect(r.model.store.get()).toMatchObject({ order: { state }, install: undefined, slow: false });
+    r.model.unwatch();
+  });
+
+  it('the poll stops at fulfilled, at refunded and when the screen closes', async () => {
+    for (const end of ['fulfilled', 'refunded', 'failed'] as const) {
+      const r = rig();
+      r.model.watch('ord-1');
+      await pass(3_000);
+      r.answer.now = () => read(end);
+      await pass(60_000);
+      expect(r.reads, end).toHaveLength(3);
+      // Coming back to the front reads nothing more either.
+      r.model.setForeground(false);
+      r.model.setForeground(true);
+      await pass(60_000);
+      expect(r.reads, end).toHaveLength(3);
+      r.model.unwatch();
+    }
+    const closed = rig();
+    closed.model.watch('ord-1');
+    await pass(3_000);
+    closed.model.unwatch();
+    await pass(60_000);
+    closed.model.setForeground(false);
+    closed.model.setForeground(true);
+    await pass(60_000);
+    expect(closed.reads).toHaveLength(2);
+  });
+
+  it('a read on its way when the screen closes changes nothing and reads no more', async () => {
+    const r = rig();
+    let answer!: (o: AddonOrderDetail) => void;
+    r.answer.now = () => new Promise((resolve) => (answer = resolve));
+    r.model.watch('ord-1');
+    await pass(0);
+    r.model.unwatch();
+    answer(read('fulfilled'));
+    await pass(60_000);
+    expect(r.reads).toHaveLength(1);
+    expect(r.model.store.get().order).toBeUndefined();
+  });
+
+  it('one read at a time: coming back to the front or a retry while one is out sends no second', async () => {
+    const r = rig();
+    r.answer.now = () => new Promise(() => undefined);
+    r.model.watch('ord-1');
+    await pass(0);
+    r.model.setForeground(false);
+    r.model.setForeground(true);
+    void r.model.reread();
+    await pass(0);
+    expect(r.reads).toHaveLength(1);
+    r.model.unwatch();
+  });
+
+  it('a failed read on its way when the screen closes changes nothing', async () => {
+    const r = rig();
+    let fail!: () => void;
+    r.answer.now = () => new Promise((_resolve, reject) => (fail = () => reject(noAnswer())));
+    r.model.watch('ord-1');
+    await pass(0);
+    r.model.unwatch();
+    fail();
+    await pass(60_000);
+    expect(r.reads).toHaveLength(1);
+    expect(r.model.store.get().readFailed).toBe(false);
+  });
+
+  it('nothing is read while the app is away, and it is read at once on return', async () => {
+    const r = rig();
+    r.model.setForeground(false);
+    r.model.watch('ord-1');
+    await pass(60_000);
+    expect(r.reads).toHaveLength(0);
+    r.model.setForeground(true);
+    await pass(0);
+    expect(r.reads).toHaveLength(1);
+    r.model.setForeground(false);
+    await pass(60_000);
+    expect(r.reads).toHaveLength(1);
+    r.model.unwatch();
+  });
+
+  it('the poll slows after 2 minutes and says so', async () => {
+    const r = rig();
+    r.model.watch('ord-1');
+    await pass(119_999);
+    expect(r.model.store.get().slow).toBe(false);
+    await pass(1);
+    expect(r.model.store.get().slow).toBe(true);
+    expect(r.reads).toHaveLength(41);
+    await pass(14_999);
+    expect(r.reads).toHaveLength(41);
+    await pass(1);
+    await pass(15_000);
+    expect(r.reads.slice(-2).map((x) => x.at)).toEqual([135_000, 150_000]);
+    r.answer.now = () => read('fulfilled');
+    await pass(15_000);
+    expect(r.model.store.get()).toMatchObject({ slow: false, order: { state: 'fulfilled' } });
+  });
+
+  it('a failed read keeps the state and the poll', async () => {
+    const r = rig();
+    r.model.watch('ord-1');
+    await pass(0);
+    r.answer.now = () => Promise.reject(noAnswer());
+    await pass(3_000);
+    expect(r.model.store.get()).toMatchObject({ lookup: 'ready', order: { state: 'fulfilling' }, readFailed: true });
+    await pass(3_000);
+    expect(r.reads).toHaveLength(3);
+    r.answer.now = () => read('fulfilled');
+    await r.model.reread();
+    expect(r.reads).toHaveLength(4);
+    expect(r.model.store.get()).toMatchObject({ order: { state: 'fulfilled' }, readFailed: false });
+    await pass(60_000);
+    expect(r.reads).toHaveLength(4);
+    r.model.unwatch();
+  });
+
+  it('a read that never answers is given up, and the poll goes on', async () => {
+    const r = rig();
+    r.answer.now = () => new Promise(() => undefined);
+    r.model.watch('ord-1');
+    await pass(15_000);
+    expect(r.model.store.get()).toMatchObject({ lookup: 'loading', readFailed: true });
+    await pass(3_000);
+    expect(r.reads).toHaveLength(2);
+    r.model.unwatch();
+  });
+
+  it('a refunded order shows the amount and no install step', async () => {
+    const still = { iccid: '899', lpa: LPA, installUrl: INSTALL };
+    for (const state of ['failed', 'refunded'] as const) {
+      const r = rig(state);
+      r.answer.now = () => read(state, { charged: usd('2100'), fulfilment: still });
+      r.model.watch('ord-1');
+      await pass(0);
+      expect(r.model.store.get()).toMatchObject({ order: { state, charged: { minor: 2100n, currency: 'USD' } }, install: undefined });
+      expect(r.model.store.get().order?.receipt).toBeUndefined();
+      r.model.unwatch();
+      // A price alone is not money taken.
+      r.answer.now = () => read(state);
+      const none = r.create();
+      none.watch('ord-1');
+      await pass(0);
+      expect(none.store.get().order?.state).toBe(state);
+      expect(none.store.get().order?.charged).toBeUndefined();
+      none.unwatch();
+    }
+  });
+
+  it('what the read says of a bought order reaches the plans: install steps once ready, gone once refunded', async () => {
+    const { model, orders } = setup({ fulfil: 'later' });
+    await model.loadPlans();
+    model.select('esim-il-5gb-30d');
+    await model.buy();
+    const made = orders.get('key-1')!;
+    orders.set('key-1', { ...made, state: 'fulfilled', fulfilment: { iccid: '899', installUrl: INSTALL } });
+    model.watch('ord-1');
+    await pass(0);
+    expect(heldPurchases.get().orders.map((h) => h.order.installUrl)).toEqual([INSTALL]);
+    orders.set('key-1', { ...made, state: 'refunded' });
+    model.watch('ord-1');
+    await pass(0);
+    expect(heldPurchases.get().orders).toEqual([]);
+    model.unwatch();
+  });
+
+  it('a charge that differs from the price shown is still said after the order is read', async () => {
+    const { model, create, orders } = setup({ fulfil: 'later' });
+    await model.loadPlans();
+    model.select('esim-il-5gb-30d');
+    await model.buy();
+    // The charge the server settled on, above the price of nothing that was shown.
+    orders.set('key-1', { ...orders.get('key-1')!, price: usd('900') });
+    const install = create();
+    install.watch('ord-1');
+    await pass(0);
+    expect(install.store.get().order?.receipt).toMatchObject({ charged: { minor: 900n }, changed: true });
+    install.unwatch();
+  });
+
+  it('an unknown id offers the plans', async () => {
+    const r = rig();
+    r.answer.now = () => Promise.reject(unknownId());
+    r.model.watch('ord-9');
+    await pass(60_000);
+    expect(r.reads).toHaveLength(1);
+    expect(r.model.store.get()).toMatchObject({ lookup: 'unknown', order: undefined, install: undefined, readFailed: false });
+    // Missing, or not an id at all: nothing is asked of the server.
+    for (const id of [undefined, '', '..', 'a/b']) {
+      r.model.watch(id);
+      await pass(60_000);
+      expect(r.model.store.get().lookup, String(id)).toBe('unknown');
+    }
+    expect(r.reads).toHaveLength(1);
+    // Another kind of add-on is not an eSIM to install.
+    r.answer.now = () => read('fulfilling', { kind: 'insurance' });
+    r.model.watch('ord-1');
+    await pass(60_000);
+    expect(r.model.store.get()).toMatchObject({ lookup: 'unknown', order: undefined });
+    r.model.seePlans();
+    expect(r.router.history).toEqual(['/club', '/club/esim']);
   });
 });

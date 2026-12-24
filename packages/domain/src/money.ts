@@ -53,14 +53,14 @@ export function toDecimal(minor: bigint): string {
   return `${negative ? '-' : ''}${abs / 100n}.${(abs % 100n).toString().padStart(2, '0')}`;
 }
 
-/** Display only; never parse this back. Uses U+2212 for negatives. */
+/** Display only; never parse this back. Uses U+2212 for negatives, and in he-IL a no-break space, so no line ends between a number and its sign. */
 export function format(a: Money, locale: 'en-US' | 'he-IL' = 'en-US'): string {
   const negative = a.minor < 0n;
   const abs = negative ? -a.minor : a.minor;
   const [whole = '0', frac = '00'] = toDecimal(abs).split('.');
   const grouped = whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   const symbol = a.currency === 'USD' ? '$' : '₪';
-  const body = locale === 'he-IL' ? `${grouped}.${frac} ${symbol}` : `${symbol}${grouped}.${frac}`;
+  const body = locale === 'he-IL' ? `${grouped}.${frac}\u00a0${symbol}` : `${symbol}${grouped}.${frac}`;
   return negative ? `−${body}` : body;
 }
 

@@ -9,6 +9,7 @@ import { mobileTheme } from '@zuz/tokens';
 import { amountSize } from '../../src/components/AmountEntry.tsx';
 import { createOpenSends } from '../../src/open-send.ts';
 import { createPerDiemSends, type PerDiemSends, type WebLocks } from '../../src/per-diem-send.ts';
+import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
 import { memorySession } from '../../src/session.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { PasskeyCancelled } from '../../src/passkeys.ts';
@@ -17,6 +18,9 @@ import { ConfirmView } from './confirm.tsx';
 import { InboxView } from './inbox.tsx';
 import { PASSKEY_WAIT_MS } from './index.tsx';
 import { createPayModel, createWhoHandoff, formatMoney, QUALIFICATION_BASES } from './pay.model.ts';
+import { QrView } from './qr.tsx';
+import { RecipientView } from './recipient.tsx';
+import { SplitView } from './split.tsx';
 import { WhoView } from './who.tsx';
 
 // The real window of the test browser, unless one test says otherwise (T-1952).
@@ -830,5 +834,452 @@ describe.each(['en', 'he'] as const)('the summary of the steps is a line of labe
     const summary = screen.getByTestId('confirm-summary');
     expect(summary.textContent).not.toContain('·');
     expect(Array.from(summary.children).map((e) => e.textContent)).toEqual(['Avi', COPY[locale]['profile.category.camper'], COPY[locale]['pay.basis.volunteering'], 'Org A', formatMoney({ minor: '5000', currency: 'ILS' }, locale)]);
+  });
+});
+
+// T-2041: `pay.org.failed` says nothing was sent, so it is never beside a per-diem payment that has left.
+describe.each(['en', 'he'] as const)('an organization list that fails beside a per-diem payment (T-2041, %s)', (locale) => {
+  const copy = COPY[locale] as Record<string, string>;
+  const failed = copy['pay.org.failed']!;
+
+  /** A sheet whose `who` step is done. `orgs` then holds every later read of the list until `fail` is called. */
+  async function world(over: Parameters<typeof diemWorld>[0] = {}, locks: 'one_screen' | WebLocks = 'one_screen') {
+    const d = diemWorld(over);
+    const sends = d.run(locks);
+    let done = false;
+    const waiting: (() => void)[] = [];
+    const list = { fails: false };
+    const organizations = async () => {
+      if (!done) return { items: [{ id: ORG_A, name: 'Org A' }] };
+      if (!list.fails) await new Promise<void>((resolve) => waiting.push(resolve));
+      throw new Error('down');
+    };
+    const pay = { organizations, listAccounts: async () => ({ items: [] }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, displayName: 'Bob E.', canReceive: true }), preview: async (i: { amount: unknown }) => ({ amount: i.amount }), send: async () => Promise.reject(new Error('never')) } as unknown as PayApi;
+    const router = memoryRouter('/pay/who');
+    const handoff = createWhoHandoff();
+    const mountView = async (view: 'confirm' | 'who' | 'inbox', source: string | undefined = DIEM) => {
+      done = false;
+      const model = createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, whoHandoff: handoff, capabilities: wizard, locale, perDiem: { api: d.api, sends }, names: new Map() }, { recipient: BOB, amountText: '50', currency: source ? 'USD' : 'ILS', ...(source ? { source } : {}) });
+      await model.loadContext();
+      await model.loadOrganizations();
+      model.setWhoName('Avi');
+      model.setContextCategory('camper');
+      model.setContextConnection('Camp');
+      model.setQualificationBasis('volunteering');
+      model.goWhoNext();
+      done = true;
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={router}>{view === 'confirm' ? <ConfirmView model={model} /> : view === 'who' ? <WhoView model={model} /> : <InboxView model={model} me={ME} />}</RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      return model;
+    };
+    const fail = async () => {
+      list.fails = true;
+      await act(async () => void waiting.splice(0).forEach((f) => f()));
+    };
+    const earlier = () => sends.send({ enrolmentId: DIEM, body: { toPartyId: BOB, amount: { minor: '100', currency: 'USD' } } });
+    return { d, sends, list, mountView, fail, earlier };
+  }
+
+  it('before anything is sent, the sheet says it as it is', async () => {
+    const w = await world();
+    w.list.fails = true;
+    await w.mountView('confirm');
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(failed);
+  });
+
+  it.each([
+    ['settled', sendAt('settled')],
+    ['pending', sendAt('pending')],
+    ['held', sendAt('held', { holdReleasesAt: '2026-12-25T09:00:00Z' })],
+    ['unanswered', 'lost'],
+  ] as const)('this sheet\'s own send, %s: the banner is gone when the list fails after it left', async (_name, send) => {
+    const w = await world({ send });
+    await w.mountView('confirm');
+    await press('confirm-send');
+    expect(w.d.calls).toContain('send');
+    await w.fail();
+    expect(screen.queryByTestId('confirm-org-unavailable')).toBeNull();
+    expect(text()).not.toContain(failed);
+  });
+
+  it('while the send is out, the words are not said', async () => {
+    const w = await world({ send: 'waits' });
+    await w.mountView('confirm');
+    await press('confirm-send');
+    await w.fail();
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it.each([
+    ['the per-diem sheet', 'confirm', DIEM, 'confirm'],
+    ['a purse sheet', 'confirm', 'purse', 'confirm'],
+    ['the who screen', 'who', DIEM, 'who'],
+  ] as const)('an earlier payment shown on %s: the list is still reported and retried, without the words', async (_name, view, source, id) => {
+    const w = await world();
+    await w.earlier();
+    w.list.fails = true;
+    await w.mountView(view, source);
+    expect(screen.getByTestId('diem-kept')).toBeTruthy();
+    expect(screen.getByTestId(`${id}-org-unavailable`).textContent).toBe(copy['pay.org.notLoaded']);
+    expect(screen.getByTestId(`${id}-org-retry`)).toBeTruthy();
+    expect(text()).not.toContain(failed);
+    // Once the member has closed it, no payment is beside the banner.
+    await press('diem-dismiss');
+    expect(screen.getByTestId(`${id}-org-unavailable`).textContent).toBe(failed);
+  });
+
+  it.each(['confirm', 'who'] as const)('a payment with no answer, found on the %s screen: the words are not said', async (view) => {
+    const w = await world({ send: 'lost' });
+    await w.earlier();
+    w.list.fails = true;
+    await w.mountView(view);
+    expect(screen.getByTestId('diem-locked')).toBeTruthy();
+    expect(screen.getByTestId(`${view}-org-unavailable`).textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it('payments listed as still on their way, before another one: the words are not said', async () => {
+    const w = await world();
+    w.d.api.sends = async () => ({ items: [sendAt('pending') as never] });
+    await w.mountView('confirm');
+    await press('confirm-send');
+    await w.fail();
+    expect(screen.getByTestId('diem-others')).toBeTruthy();
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it('earlier sends shown before another one: the words are not said', async () => {
+    const w = await world();
+    w.list.fails = true;
+    const model = await w.mountView('confirm');
+    await act(async () => model.store.patch({ repeat: { amount: { minor: '5000', currency: 'USD' }, sends: [{ id: 's0', state: 'settled', amount: { minor: '5000', currency: 'USD' }, at: '2026-12-24T00:00:00Z' }], unread: [] } as never }));
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it('an answered payment the record could not let go of: the words are not said', async () => {
+    const w = await world();
+    await w.earlier();
+    w.d.items.set = () => w.d.items;
+    await w.sends.acknowledge(1);
+    w.list.fails = true;
+    await w.mountView('confirm');
+    expect(screen.getByTestId('diem-unwritable')).toBeTruthy();
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it.each([
+    ['confirm', 'clearable'],
+    ['confirm', 'not clearable'],
+    ['who', 'clearable'],
+    ['who', 'not clearable'],
+  ] as const)('a record that cannot be read, on the %s screen, %s: the words are not said', async (view, kind) => {
+    const w = await world();
+    if (kind === 'clearable') w.d.items.set(`zuz.openSend.${ME}`, 'not a record');
+    else
+      w.d.items.get = () => {
+        throw new Error('no storage');
+      };
+    w.list.fails = true;
+    await w.mountView(view);
+    expect(w.sends.refresh()).toMatchObject({ state: 'unreadable', clearable: kind === 'clearable' });
+    expect(screen.getByTestId(`${view}-org-unavailable`).textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  const tab: WebLocks = { request: (name, _o, callback) => callback({ name }) };
+  it.each([
+    ['confirm', 'look first', tab, 'pay.org.notLoaded'],
+    ['who', 'look first', tab, 'pay.org.notLoaded'],
+    ['confirm', 'plain', 'one_screen', 'pay.org.failed'],
+    ['who', 'plain', 'one_screen', 'pay.org.failed'],
+  ] as const)('a kept "nothing was sent", on the %s screen, %s', async (view, _name, locks, key) => {
+    const w = await world({ send: new ApiError(422, { type: 'about:blank', title: 'INSUFFICIENT_FUNDS', status: 422, code: 'INSUFFICIENT_FUNDS' }) }, locks);
+    expect(await w.earlier()).toMatchObject({ kind: 'nothing_sent' });
+    w.list.fails = true;
+    await w.mountView(view);
+    expect(screen.getByTestId('diem-kept').textContent!.includes(copy['pay.perDiem.lookFirst']!)).toBe(key === 'pay.org.notLoaded');
+    expect(screen.getByTestId(`${view}-org-unavailable`).textContent).toBe(copy[key]);
+  });
+
+  it.each([
+    ['an account of this kind', { list: 'per_diem', enrolmentId: DIEM, institutionName: 'The School' }, 'pay.org.notLoaded'],
+    ['the list of these accounts', { list: 'per_diems' }, 'pay.org.notLoaded'],
+    ['only the purses', { list: 'purses' }, 'pay.org.failed'],
+  ] as const)('a question with no sends, and unread: %s', async (_name, unread, key) => {
+    const w = await world();
+    w.list.fails = true;
+    const model = await w.mountView('confirm', 'purse');
+    await act(async () => model.store.patch({ repeat: { amount: { minor: '5000', currency: 'ILS' }, sends: [], unread: [unread] } as never }));
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy[key]);
+  });
+
+  it('the inbox shows the payment and no words about the list', async () => {
+    const w = await world();
+    await w.earlier();
+    w.list.fails = true;
+    const model = await w.mountView('inbox');
+    await act(() => model.loadOrganizations());
+    expect(model.store.get().who.organizations.status).toBe('failed');
+    expect(screen.getByTestId('diem-kept')).toBeTruthy();
+    expect(text()).not.toContain(failed);
+  });
+
+  it('the words that replace it say nothing about a send', () => {
+    expect(copy['pay.org.notLoaded']).toBeTruthy();
+    expect(failed.startsWith(copy['pay.org.notLoaded']!.split('.')[0]!)).toBe(true);
+    expect(copy['pay.org.notLoaded']).not.toContain(copy['pay.perDiem.nothing']!.replace('.', ''));
+  });
+});
+
+// T-1281: the dead ends of the pay screens, in English and Hebrew.
+describe.each(['en', 'he'] as const)('T-1281 the pay screens (%s)', (locale) => {
+  const copy = COPY[locale];
+  const ils = (minor: string) => ({ minor, currency: 'ILS' as const });
+  const CONFLICT = () => new ApiError(409, { type: 'about:blank', title: 'IDEMPOTENCY_CONFLICT', status: 409, code: 'IDEMPOTENCY_CONFLICT' });
+  const asked = (id: string, mine: boolean, status: 'open' | 'expired' | 'paid' = 'open') => ({ id, requesterPartyId: mine ? ME : BOB, payerPartyId: mine ? BOB : ME, amount: ils('700'), status, createdAt: '2026-11-10T09:00:00Z', expiresAt: '2026-11-24T09:00:00Z' });
+
+  function payApi(over: Partial<PayApi> = {}): PayApi {
+    const unused = async () => {
+      throw new Error('not used');
+    };
+    return {
+      organizations: unused,
+      lastRecipientContext: unused,
+      listAccounts: async () => ({ items: [{ id: 'a', currency: 'ILS', settled: ils('100000'), holds: ils('0'), available: ils('100000') }] }),
+      listRequests: async () => ({ items: [] }),
+      resolveRecipient: async () => ({ partyId: BOB, displayName: 'Bob E.', canReceive: true }),
+      preview: async (i) => ({ amount: i.amount, received: i.amount }),
+      send: unused,
+      cancelTransfer: unused,
+      createRequest: unused,
+      createSplit: unused,
+      payRequest: unused,
+      declineRequest: unused,
+      cancelRequest: unused,
+      ...over,
+    };
+  }
+  async function show(view: (m: ReturnType<typeof createPayModel>) => React.ReactElement, api: PayApi, initial: Parameters<typeof createPayModel>[1] = {}, over: Partial<Parameters<typeof createPayModel>[0]> = {}) {
+    const router = memoryRouter('/pay');
+    const model = createPayModel({ pay: api, router, newKey: () => 'k-1', now: () => new Date('2026-11-10T09:00:00Z'), me: ME, locale, ...over }, initial);
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={router}>{view(model)}</RouterProvider>
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    return { router, model };
+  }
+  const press = async (id: string) => act(async () => void fireEvent.click(screen.getByTestId(id)));
+  const confirm = (api: PayApi) => show((m) => <ConfirmView model={m} />, api, { recipient: BOB, amountText: '600', currency: 'ILS' });
+  const HELD = { holdReleasesAt: '2026-11-10T11:00:00Z' };
+  const converted = { received: { minor: '16000', currency: 'USD' as const } };
+
+  it('a hold that is over says so and takes the cancel button and the hold banner away', async () => {
+    await confirm(
+      payApi({
+        preview: async (i) => ({ amount: i.amount, ...converted }),
+        send: async (i) => ({ id: 't-1', state: 'pending_hold', amount: i.amount, ...HELD, ...converted }),
+        cancelTransfer: async () => {
+          throw CONFLICT();
+        },
+      }),
+    );
+    await press('confirm-send');
+    expect(screen.getByTestId('confirm-hold')).toBeTruthy();
+    expect(screen.getByTestId('confirm-receives')).toBeTruthy();
+    await press('confirm-cancel-hold');
+    expect(screen.getByTestId('confirm-error').textContent).toBe(copy['pay.hold.over']);
+    for (const id of ['confirm-cancel-hold', 'confirm-hold', 'confirm-send', 'confirm-receives']) expect(screen.queryByTestId(id), id).toBeNull();
+    expect(screen.getByTestId('flow-done')).toBeTruthy();
+  });
+
+  it('a cancelled payment in another currency says nothing was received', async () => {
+    await confirm(
+      payApi({
+        preview: async (i) => ({ amount: i.amount, ...converted }),
+        send: async (i) => ({ id: 't-1', state: 'pending_hold', amount: i.amount, ...HELD, ...converted }),
+        cancelTransfer: async () => ({ id: 't-1', state: 'cancelled', amount: ils('60000'), ...converted }),
+      }),
+    );
+    await press('confirm-send');
+    await press('confirm-cancel-hold');
+    expect(screen.getByTestId('confirm-notice').textContent).toBe(copy['pay.hold.cancelled']);
+    expect(screen.queryByTestId('confirm-both')).toBeNull();
+    expect(screen.queryByTestId('confirm-receives')).toBeNull();
+  });
+
+  it('a conflict on a send speaks of the payment, not of a request, and keeps Send', async () => {
+    await confirm(
+      payApi({
+        send: async () => {
+          throw CONFLICT();
+        },
+      }),
+    );
+    await press('confirm-send');
+    expect(screen.getByTestId('confirm-error').textContent).toBe(copy['pay.send.conflict']);
+    expect(screen.getByTestId('confirm-send')).toBeTruthy();
+  });
+
+  it('a request paid into a hold says it is held, and it can be cancelled there', async () => {
+    let paid = false;
+    const cancels: string[] = [];
+    await show(
+      (m) => <InboxView model={m} me={ME} />,
+      payApi({
+        listRequests: async () => ({ items: [asked('r1', false, paid ? 'paid' : 'open')] }),
+        payRequest: async () => {
+          paid = true;
+          return { ...asked('r1', false, 'paid'), transfer: { id: 'tp-1', state: 'pending_hold', amount: ils('700'), ...HELD } };
+        },
+        cancelTransfer: async (id) => (cancels.push(id), { id, state: 'cancelled', amount: ils('700') }),
+      }),
+    );
+    expect(screen.queryByTestId('inbox-hold')).toBeNull();
+    await press('inbox-pay-r1');
+    expect(screen.getByTestId('inbox-hold').textContent).toContain(copy['pay.hold.banner']!.split('{until}')[0]);
+    expect(screen.getByTestId('inbox-hold').textContent).toContain(formatMoney(ils('700'), locale));
+    expect(screen.queryByTestId('inbox-notice')).toBeNull();
+    await press('inbox-cancel-hold');
+    expect(cancels).toEqual(['tp-1']);
+    expect(screen.getByTestId('inbox-notice').textContent).toBe(copy['pay.hold.cancelled']);
+    expect(screen.queryByTestId('inbox-hold')).toBeNull();
+  });
+
+  it('a hold on a paid request that is over takes its cancel away', async () => {
+    await show(
+      (m) => <InboxView model={m} me={ME} />,
+      payApi({
+        listRequests: async () => ({ items: [asked('r1', false)] }),
+        payRequest: async () => ({ ...asked('r1', false, 'paid'), transfer: { id: 'tp-1', state: 'pending_hold', amount: ils('700'), ...HELD } }),
+        cancelTransfer: async () => {
+          throw CONFLICT();
+        },
+      }),
+    );
+    await press('inbox-pay-r1');
+    await press('inbox-cancel-hold');
+    expect(screen.queryByTestId('inbox-hold')).toBeNull();
+    expect(screen.getByTestId('inbox-error').textContent).toBe(copy['pay.hold.over']);
+  });
+
+  it('an inbox that could not be read says so, not that it is empty, and can be read again', async () => {
+    let down = true;
+    await show(
+      (m) => <InboxView model={m} me={ME} />,
+      payApi({
+        listRequests: async () => {
+          if (down) throw new TypeError('offline');
+          return { items: [asked('r1', false)] };
+        },
+      }),
+    );
+    expect(screen.getByTestId('inbox-error').textContent).toBe(copy['common.error.generic']);
+    expect(screen.queryByText(copy['pay.inbox.empty.title']!)).toBeNull();
+    down = false;
+    await press('inbox-retry');
+    expect(screen.getByTestId('inbox-owed-r1')).toBeTruthy();
+    expect(screen.queryByTestId('inbox-retry')).toBeNull();
+  });
+
+  it('an expired request has a way on: the asker can ask again, the other is told to have them ask', async () => {
+    const { router } = await show((m) => <InboxView model={m} me={ME} />, payApi({ listRequests: async () => ({ items: [asked('mine', true, 'expired'), asked('theirs', false, 'expired'), asked('done', true, 'paid')] }) }));
+    const history = () => screen.getByTestId('inbox-history').textContent ?? '';
+    expect(history().split(copy['pay.inbox.expired.theirs']!)).toHaveLength(2);
+    expect(screen.queryByTestId('inbox-again-theirs')).toBeNull();
+    expect(screen.queryByTestId('inbox-again-done')).toBeNull();
+    expect(screen.getByTestId('inbox-again-mine').getAttribute('aria-label')).toBe(copy['pay.inbox.askAgain.label']!.replace('{amount}', formatMoney(ils('700'), locale)));
+    await press('inbox-again-mine');
+    expect(router.current()).toContain('/pay/request?');
+    expect(router.current()).toContain(`to=${BOB}`);
+  });
+
+  it('split says why its button is off', async () => {
+    const { model } = await show((m) => <SplitView model={m} />, payApi());
+    expect(screen.queryByTestId('split-why')).toBeNull();
+    act(() => model.setSplitTotal('50'));
+    expect(screen.getByTestId('split-why').textContent).toBe(copy['pay.split.noOthers']);
+    act(() => model.addParticipant(BOB));
+    expect(screen.queryByTestId('split-why')).toBeNull();
+    act(() => model.setSplitTotal('0.01'));
+    expect(screen.getByTestId('split-why').textContent).toBe(copy['pay.split.tooSmall']);
+  });
+
+  it('a split naming a member who cannot be asked says to remove them', async () => {
+    const { model } = await show(
+      (m) => <SplitView model={m} />,
+      payApi({
+        createSplit: async () => {
+          throw new ApiError(404, { type: 'about:blank', title: 'NOT_FOUND', status: 404, code: 'NOT_FOUND' });
+        },
+      }),
+      {},
+      { asks: createUnansweredAsks() },
+    );
+    act(() => (model.addParticipant(BOB), model.setSplitTotal('50')));
+    await press('split-create');
+    expect(screen.getByTestId('split-error').textContent).toBe(copy['pay.split.memberGone']);
+  });
+
+  it.each([
+    [false, false, 'pay.recipient.helper.typed'],
+    [true, false, 'pay.recipient.helper.noContacts'],
+    [false, true, 'pay.recipient.helper.noScan'],
+    [true, true, 'pay.recipient.helper'],
+  ] as const)('the recipient help names only what is offered (scan %s, contacts %s)', async (scan, pick, key) => {
+    await show((m) => <RecipientView model={m} />, payApi(), {}, { camera: { scanOnce: async () => ({ status: 'cancelled' }) }, contacts: { pickOne: async () => ({ status: 'cancelled' }) }, capabilities: async () => ({ features: { 'p2p.scanCode': scan, 'p2p.contactPick': pick } }) });
+    expect(screen.getByText(copy[key]!)).toBeTruthy();
+  });
+
+  it('with scanning off my code shows no code to scan, and says how to be paid', async () => {
+    await show((m) => <QrView model={m} />, payApi(), {}, { capabilities: async () => ({ features: {} }) });
+    expect(screen.getByTestId('qr-off').textContent).toBe(copy['pay.qr.off']);
+    for (const id of ['qr', 'qr-amount']) expect(screen.queryByTestId(id), id).toBeNull();
+    expect(screen.queryByText(copy['pay.qr.body']!)).toBeNull();
+    cleanup();
+    await show((m) => <QrView model={m} />, payApi(), {}, { capabilities: async () => ({ features: { 'p2p.scanCode': true } }) });
+    expect(screen.getByTestId('qr')).toBeTruthy();
+    expect(screen.queryByTestId('qr-off')).toBeNull();
+  });
+
+  const noCode = () => {
+    for (const id of ['qr', 'qr-amount']) expect(screen.queryByTestId(id), id).toBeNull();
+    expect(screen.queryByText(copy['pay.qr.body']!)).toBeNull();
+    expect(document.body.textContent).not.toContain('zuz://');
+  };
+
+  it('my code draws nothing while the flags are being read, and says how to be paid meanwhile', async () => {
+    let answer: (v: { features: Record<string, boolean> }) => void = () => undefined;
+    await show((m) => <QrView model={m} />, payApi(), {}, { capabilities: () => new Promise((r) => (answer = r)) });
+    expect(screen.getByTestId('qr-checking').textContent).toBe(copy['pay.qr.checking']);
+    noCode();
+    await act(async () => answer({ features: { 'p2p.scanCode': true } }));
+    expect(screen.getByTestId('qr')).toBeTruthy();
+    expect(screen.queryByTestId('qr-checking')).toBeNull();
+  });
+
+  it('my code draws nothing when the flags cannot be read, and offers to try again', async () => {
+    let down = true;
+    await show((m) => <QrView model={m} />, payApi(), {}, {
+      capabilities: async () => {
+        if (down) throw new TypeError('offline');
+        return { features: { 'p2p.scanCode': true } };
+      },
+    });
+    expect(screen.getByTestId('qr-unchecked').textContent).toBe(copy['pay.qr.unchecked']);
+    noCode();
+    down = false;
+    await press('qr-retry');
+    expect(screen.getByTestId('qr')).toBeTruthy();
+    for (const id of ['qr-unchecked', 'qr-retry']) expect(screen.queryByTestId(id), id).toBeNull();
   });
 });

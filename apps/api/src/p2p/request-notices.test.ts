@@ -93,7 +93,7 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       await new PostgresPreferenceStore(db).set(b.id, { language: 'he' }, T0);
       await ask(a, b);
       await ask(b, a);
-      expect(texts(b)).toMatchObject([{ locale: 'he', data: { amount: '\u206750.00 ₪\u2069' } }]);
+      expect(texts(b)).toMatchObject([{ locale: 'he', data: { amount: '\u206750.00\u00a0₪\u2069' } }]);
       expect(texts(a)).toMatchObject([{ locale: 'en', data: { amount: '₪50.00' } }]);
     });
 

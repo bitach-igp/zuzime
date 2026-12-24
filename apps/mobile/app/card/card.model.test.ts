@@ -4,17 +4,21 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createElement, type FunctionComponent } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { ERROR_CODES } from '@zuz/domain';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { Card, CardsApi, ShipTo } from '../../src/api.ts';
 import { t, type CopyKey } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
+import { createConsentGate } from '../../src/consent.ts';
+import { createRefusals, type Refusals } from '../../src/refusals.ts';
 import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, forgetUnsettledOrder, lockedReasons, newCardOffered, orderRowShown, primaryCard, shippingView, statusBanner, unsettledOrder, walletOffered, type CardModel } from './card.model.ts';
 import { ActivateCardView } from './activate.tsx';
 import { CardControlsView } from './controls.tsx';
 import { CardHomeView } from './index.tsx';
 import { LostCardView } from './lost.tsx';
+import { PhysicalCardView } from './physical.tsx';
 
 const problem = (code: string, status: number, extra: Record<string, unknown> = {}) => Object.assign(new Error(code), { code, status, ...extra });
 const controls = (over: Partial<Card['controls']> = {}): Card['controls'] => ({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' }, ...over });
@@ -1292,5 +1296,119 @@ describe('no dead ends on the card screens (T-1277)', () => {
       expect(t(key, 'en')).not.toMatch(/PIN|next step|partner/i);
       expect(t(key, 'he')).not.toMatch(/קוד סודי|בשלב הבא|שותף/);
     }
+  });
+});
+
+describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const gatedBy = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  function helper() {
+    const gate = createConsentGate();
+    const router = memoryRouter('/here');
+    return { gate, router, refusals: createRefusals({ gate, router, locale: 'en' }) };
+  }
+  const BACK = { order: '/card/physical', wallet: '/card' } as const;
+  type Action = keyof typeof BACK;
+  const SHIP = { name: 'Dana Levi', line1: 'Herzl 1', city: 'Haifa', postalCode: '33100' };
+
+  /** A card screen over the two actions; `answers` are taken by each order or wallet call in turn, after them it lands. */
+  async function screen(refusals: Refusals | undefined, answers: (unknown | undefined)[], onCall: () => void = () => {}) {
+    const f = fakeCards([virtual()]);
+    const calls: { action: Action; key: string }[] = [];
+    const answer = (action: Action, key: string) => {
+      calls.push({ action, key });
+      onCall();
+      const e = answers.shift();
+      if (e) throw e;
+    };
+    const api: CardsApi = {
+      ...f.api,
+      orderPhysical: async (shipTo, key) => {
+        answer('order', key);
+        return f.api.orderPhysical(shipTo, key);
+      },
+      startProvisioning: async (id, wallet, deviceId, input, key) => {
+        answer('wallet', key);
+        return f.api.startProvisioning(id, wallet, deviceId, input, key);
+      },
+    };
+    const router = memoryRouter('/card');
+    const model = createCardModel({ cards: api, router, me: 'm1', asks: createUnansweredAsks(), newKey: () => `k${++minted}`, deviceId: () => 'iphone-1', platform: 'ios', capabilities: async () => ({ features: { 'card.physical': true, 'card.pushProvisioning': true } }), ...(refusals ? { refusals } : {}) });
+    await model.load();
+    model.setAddress(SHIP);
+    const run = (action: Action) => (action === 'order' ? model.orderPhysical() : model.addToWallet('apple'));
+    const kept = () => {
+      const s = model.store.get();
+      return [s.mode, s.cards, s.address, s.wallet, s.physicalOn, s.busy, s.needsStepUp, s.notice, s.orderKey, s.earlier];
+    };
+    return { model, router, calls, run, kept };
+  }
+
+  it.each(['order', 'wallet'] as const)('%s: a consent owed goes to the consent screen once, and keeps the form', async (action) => {
+    const h = helper();
+    const w = await screen(h.refusals, [gatedBy('CONSENT_REQUIRED')]);
+    const before = w.kept();
+    await w.run(action);
+    expect(w.kept()).toEqual(before);
+    expect([w.model.store.get().error, w.calls.length]).toEqual([undefined, 1]);
+    expect(h.gate.get()).toEqual({ pending: true, returnTo: BACK[action] });
+    expect(h.router.history).toEqual([consentAt(BACK[action])]);
+    expect(w.router.current()).toBe('/card');
+  });
+
+  it.each(['order', 'wallet'] as const)('%s: a recovery hold reads as the hold sentence, on the screen too', async (action) => {
+    const h = helper();
+    const w = await screen(h.refusals, [gatedBy('RECOVERY_HOLD')]);
+    const before = w.kept();
+    await w.run(action);
+    expect(w.kept()).toEqual(before);
+    expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until } });
+    expect([w.calls.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
+    const view = createElement((action === 'order' ? PhysicalCardView : CardHomeView) as FunctionComponent<{ model: CardModel }>, { model: w.model });
+    const html = renderToStaticMarkup(createElement(RouterProvider, { value: w.router }, view));
+    expect(html).toContain(t('common.recoveryHold', 'en', { until }));
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('%s on a repeat of an unanswered order keeps its key', async (code) => {
+    const h = helper();
+    const w = await screen(h.refusals, [new TypeError('offline'), gatedBy(code)]);
+    await w.run('order');
+    await w.run('order');
+    await w.run('order');
+    expect(new Set(w.calls.map((c) => c.key)).size).toBe(1);
+    expect(w.calls).toHaveLength(3);
+  });
+
+  it.each(['order', 'wallet'] as const)('%s: an answer that arrives after the screen closed moves nobody', async (action) => {
+    const h = helper();
+    let leave = () => {};
+    const w = await screen(h.refusals, [gatedBy('CONSENT_REQUIRED')], () => leave());
+    leave = () => w.model.close();
+    await w.run(action);
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
+  });
+
+  it('with the helper a refused order still opens verification, and a card in the hold can be frozen', async () => {
+    const h = helper();
+    const w = await screen(h.refusals, [gatedBy('RECOVERY_HOLD'), problem('FORBIDDEN', 403)]);
+    await w.run('wallet');
+    await w.model.freeze();
+    expect(w.model.selected()?.status).toBe('frozen');
+    expect(w.model.store.get().error).toBeUndefined();
+    await w.run('order');
+    expect([w.router.current(), h.router.history]).toEqual(['/kyc', ['/here']]);
+  });
+
+  it.each([
+    ['order', 'CONSENT_REQUIRED', 'payout.error.consent'],
+    ['order', 'RECOVERY_HOLD', 'common.error.generic'],
+    ['wallet', 'CONSENT_REQUIRED', 'common.error.generic'],
+    ['wallet', 'RECOVERY_HOLD', 'common.error.generic'],
+  ] as const)('%s without the helper answers %s in the screen\'s own words', async (action, code, error) => {
+    const w = await screen(undefined, [gatedBy(code)]);
+    await w.run(action);
+    expect(w.model.store.get()).toMatchObject({ busy: false, error });
   });
 });

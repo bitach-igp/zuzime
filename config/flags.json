@@ -130,7 +130,7 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "Member transfers",
-    "turnOnTrigger": "Bank approves book transfers; T-1998 is merged; T-1960 is merged and an app build with it is in the stores; T-2047 is merged (every purse send the server has recorded is read before a new send, from when it is recorded, in any state)"
+    "turnOnTrigger": "Bank approves book transfers; T-1998 is merged; T-1960, T-2047 (every purse send the server has recorded is read before a new send, from when it is recorded, in any state) and T-2049 are merged and an app build carrying them is in the stores; the API with T-2047 is deployed before an app build with it is released"
   },
   {
     "key": "p2p.scanCode",
@@ -284,7 +284,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Member per-diem accounts inside an institution's home chapter (ADR-019)",
-    "turnOnTrigger": "Crowded confirms the per-diem API in writing; the partner bank i3 approves the structure (T-1114); counsel has answered T-0759; T-2031 is merged; T-2040 is merged; T-2044 is merged; T-1960 is merged and an app build with it is in the stores"
+    "turnOnTrigger": "Crowded confirms the per-diem API in writing; the partner bank i3 approves the structure (T-1114); counsel has answered T-0759; T-2031 is merged; T-2040 is merged; T-2044 is merged; T-1960, T-2041, T-2048 and T-2049 are merged and an app build carrying them is in the stores; the API with T-2047 is deployed before an app build with it is released"
   },
   {
     "key": "wallet.funderLink",

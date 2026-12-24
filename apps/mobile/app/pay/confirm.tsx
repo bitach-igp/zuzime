@@ -17,7 +17,7 @@ import { useStore } from '../../src/model.ts';
 import { unreadKey } from '../../src/recent-send.ts';
 import { useTheme } from '../../src/theme.ts';
 import { PerDiemNotice, usePayModel } from './index.tsx';
-import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, fromPerDiem, oneStop, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
+import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, convertedTo, formatMoney, fromPerDiem, oneStop, orgProblemKey, parseAmount, recipientLabel, type PayModel } from './pay.model.ts';
 
 /** When a send still on its way is read again, counted from when the sheet first shows it. */
 export const ASK_AGAIN_MS = [3000, 10_000, 30_000] as const;
@@ -45,15 +45,19 @@ export function ConfirmView({ model }: { model: PayModel }) {
   const amount = 'amount' in parsed ? formatMoney(parsed.amount, locale) : s.amountText;
   const held = s.result?.state === 'pending_hold';
   const done = s.result !== undefined && !held;
+  // T-1281: a cancel was refused, so the transfer is not held any more: nothing of the hold is offered or said.
+  const holdOver = held && s.holdOver === s.result?.id;
+  // A conflict's words speak of a request; on this sheet it is a payment.
+  const error = s.error?.key === 'pay.inbox.gone' ? { key: 'pay.send.conflict' as const } : s.error;
   const orgName = s.who.organizations.items.find((o) => o.id === s.who.organizationId)?.name;
   const summary = s.who.enabled && s.who.collected && s.context.category !== undefined && s.who.basis !== undefined ? [s.who.name.trim(), t(`profile.category.${s.context.category}`, locale), t(`pay.basis.${s.who.basis}`, locale), orgName, amount].filter((x): x is string => !!x) : undefined;
   const orgs = s.who.organizations;
-  const orgBlocked = s.who.enabled && s.who.collected && !done && !held && (orgs.status === 'failed' || (orgs.status === 'ready' && orgs.items.length === 0));
   const account = fromPerDiem(s);
   const row = account ? s.perDiems?.find((r) => r.enrolmentId.toLowerCase() === s.source!.toLowerCase()) : undefined;
   const kept = s.lock && s.lock.state !== 'signed_out' ? s.lock.kept : undefined;
   /** This sheet's per-diem send is out: nothing more is sent from it. */
   const over = account && s.diemOver === true;
+  const orgBlocked = s.who.enabled && s.who.collected && !done && !held && !over && (orgs.status === 'failed' || (orgs.status === 'ready' && orgs.items.length === 0));
   /** The kept outcome is this sheet's own answer. */
   const own = account && kept !== undefined && kept.outcome === s.diemMine ? kept : undefined;
   // A refused field of the form is filled on this sheet, so Send stays; the wizard's is filled a step back.
@@ -87,8 +91,9 @@ export function ConfirmView({ model }: { model: PayModel }) {
     !account || over || ended || nothing || s.result !== undefined ? undefined : row?.reach === 'no' ? 'pay.perDiem.cannotPay' : row?.reach === 'failed' ? 'pay.perDiem.notChecked' : row ? undefined : s.perDiemList === 'failed' ? 'pay.perDiem.listFailed' : s.perDiemList === 'ready' ? 'pay.perDiem.gone' : undefined;
   const failedRead = s.perDiemList === 'failed' || row?.reach === 'failed';
   const doneButton = <Button label={t('common.done', locale)} onPress={() => void close()} testID="flow-done" />;
-  const willReceive = done ? undefined : convertedTo(s.preview);
-  const received = done ? convertedTo(s.result) : undefined;
+  const willReceive = done || holdOver ? undefined : convertedTo(s.preview);
+  // Only a settled transfer was received: a cancelled one carries its conversion too.
+  const received = s.result?.state === 'settled' ? convertedTo(s.result) : undefined;
   return (
     <Screen
       title={t('pay.confirm.title', locale)}
@@ -98,7 +103,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
         held ? (
           <>
             {doneButton}
-            <Button label={t('pay.hold.cancel', locale)} variant="destructive" onPress={() => void model.cancelHold()} loading={s.busy} testID="confirm-cancel-hold" />
+            {holdOver ? null : <Button label={t('pay.hold.cancel', locale)} variant="destructive" onPress={() => void model.cancelHold()} loading={s.busy} testID="confirm-cancel-hold" />}
           </>
         ) : done || over || ended || nothing ? (
           doneButton
@@ -158,16 +163,16 @@ export function ConfirmView({ model }: { model: PayModel }) {
       ) : null}
       {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : s.unchecked ? 'pay.unchecked' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="confirm-stepup" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="confirm-error" /> : null}
+      {error ? <Banner tone="danger" body={t(error.key, locale, s.error?.vars)} testID="confirm-error" /> : null}
       {s.error?.key === 'pay.who.refused' ? <Button label={t('pay.who.back', locale)} variant="secondary" onPress={model.backToWho} testID="confirm-back-to-who" /> : null}
       {orgBlocked ? (
         <>
-          <Banner tone="warning" body={t(orgs.status === 'failed' ? 'pay.org.failed' : 'pay.org.empty', locale)} testID="confirm-org-unavailable" />
+          <Banner tone="warning" body={t(orgProblemKey(s), locale)} testID="confirm-org-unavailable" />
           <Button label={t('pay.org.retry', locale)} variant="secondary" onPress={() => void model.loadOrganizations()} testID="confirm-org-retry" />
         </>
       ) : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="confirm-notice" /> : null}
-      {held && s.result?.holdReleasesAt ? <Banner tone="warning" body={t('pay.hold.banner', locale, { until: new Date(s.result.holdReleasesAt).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US') })} testID="confirm-hold" /> : null}
+      {held && !holdOver && s.result?.holdReleasesAt ? <Banner tone="warning" body={t('pay.hold.banner', locale, { until: new Date(s.result.holdReleasesAt).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US') })} testID="confirm-hold" /> : null}
       {s.context.enabled && !s.who.enabled && !done && !held ? (
         <Card testID="confirm-context">
           <Txt variant="headline">{t('pay.context.title', locale)}</Txt>
@@ -233,7 +238,7 @@ export function RepeatNotice({ model }: { model: PayModel }) {
       ))}
       {ask.unread.map((u) => (
         <Txt key={unreadKey(u)} tone="secondary">
-          {u.list === 'per_diem' ? t('pay.repeat.unread.per_diem', locale, { institution: `\u2068${u.institutionName}\u2069` }) : u.list === 'purse' ? t(`pay.repeat.unread.purse.${u.currency}`, locale) : t(`pay.repeat.unread.${u.list}`, locale)}
+          {u.list === 'per_diem' ? t('pay.repeat.unread.per_diem', locale, { institution: `\u2068${u.institutionName}\u2069` }) : t(`pay.repeat.unread.${u.list}`, locale)}
         </Txt>
       ))}
       <Button label={t('pay.perDiem.confirm', locale)} variant="secondary" onPress={() => void model.confirmRepeat()} loading={s.busy} testID="repeat-confirm" />

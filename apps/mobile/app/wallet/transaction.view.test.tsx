@@ -216,7 +216,7 @@ describe.each(['en', 'he'] as const)('TransactionView in the app\'s look (T-1951
     await mount(locale, [{ ...CARD, mcc: '5814' }]);
     expect(icons(screen.getByTestId('tx-summary'))).toEqual(['coffee']);
     const amount = screen.getByTestId('tx-amount');
-    expect(amount.textContent).toBe(locale === 'he' ? '\u2066−12.00 ₪\u2069' : '\u2066−₪12.00\u2069');
+    expect(amount.textContent).toBe(locale === 'he' ? '\u2066−12.00\u00a0₪\u2069' : '\u2066−₪12.00\u2069');
     expect(parseFloat(getComputedStyle(amount).fontSize)).toBe(mobileTheme.light.typography.title1.fontSize);
     expect(getComputedStyle(amount).whiteSpace).toBe('nowrap');
     expect(screen.getByTestId('tx-summary').textContent).toContain(copy['tx.state.settled']);

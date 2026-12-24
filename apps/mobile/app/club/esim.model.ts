@@ -1,13 +1,15 @@
 // eSIM view model for M26 plans, M27 install and M28 usage (T-0713, REQ-ESIM-001). Buying is an
-// add-on order (T-0711) charged to the wallet or covered by the monthly credit (REQ-ESIM-002).
-import { fromWire, money, type Money } from '@zuz/domain';
+// add-on order (T-0711) charged to the wallet or covered by the monthly credit (REQ-ESIM-002). The install screen follows its order by
+// the id in its address (T-1836): the activation code is held in memory only, never logged and never put in a route.
+import { fromWire, type Money } from '@zuz/domain';
 import type { EsimUsage } from '@zuz/ports';
-import { definiteRefusal, errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
+import { definiteRefusal, errorIs, within, type AddonOrder, type AddonOrderDetail, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
 import { unitName, type CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { finish, href, type Router } from '../../src/navigation.ts';
+import type { Refusals } from '../../src/refusals.ts';
 import { createAskGate, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 
 export interface PlanRow {
@@ -16,18 +18,22 @@ export interface PlanRow {
   price: Money;
   dataGb: number | undefined;
   days: number | undefined;
-  covered: boolean;
+  /** What the server says an order charges now, where the member's credit covers the plan in full or in part (T-1835). */
+  priceAfterCredit?: Money | undefined;
 }
 
 export interface Checkout {
   plan: PlanRow;
   creditApplied: boolean;
+  /** The price shown to agree to: the server's after credit, else the list price. */
   total: Money;
-  /** When the credit applies: the data it covers and what that is worth. */
-  units?: number | undefined;
-  credit?: Money | undefined;
-  /** Credit is left and the server applies it at the purchase, but what this plan will cost after it is not known here (T-1972). */
-  unstated?: number | undefined;
+}
+
+/** What a charged order says of itself. `changed`: the charge is not the price shown when it was bought. */
+export interface Receipt {
+  charged: Money;
+  credit: Money;
+  changed: boolean;
 }
 
 export interface OrderView {
@@ -35,13 +41,17 @@ export interface OrderView {
   state: AddonOrder['state'];
   iccid?: string | undefined;
   installUrl?: string | undefined;
+  lpa?: string | undefined;
+  /** What was taken from the wallet, as the order read says it; absent when nothing was (T-1836). */
+  charged?: Money | undefined;
   /** The plan's title, to tell two held orders apart. */
   plan?: string | undefined;
+  receipt?: Receipt | undefined;
 }
 
 export interface InstallView {
   oneTap: boolean;
-  installUrl: string;
+  installUrl?: string | undefined;
   /** Activation code for the QR and the manual path. */
   lpa: string;
   steps: 'install.steps.ios' | 'install.steps.android';
@@ -73,9 +83,17 @@ export interface EsimState {
   busy: boolean;
   order?: OrderView | undefined;
   install?: InstallView | undefined;
+  /** The install screen's order: being read for the first time, known, or not one there is to show. */
+  lookup?: 'loading' | 'ready' | 'unknown' | undefined;
+  /** The last read of the order failed: what is shown is what was known before. */
+  readFailed?: boolean | undefined;
+  /** The order is still on its way after SLOW_AFTER_MS. */
+  slow?: boolean | undefined;
   usage?: UsageView | undefined;
   copied: boolean;
   error?: CopyKey | undefined;
+  /** The values of `error`'s sentence, where it has any: the end of a recovery hold. */
+  errorVars?: Record<string, string> | undefined;
 }
 
 export interface EsimDeps {
@@ -89,7 +107,17 @@ export interface EsimDeps {
   /** The signed-in party, whose keys these are. */
   member?: () => string;
   asks?: UnansweredAsks;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals;
 }
+
+export const POLL_MS = 3_000;
+export const SLOW_POLL_MS = 15_000;
+export const SLOW_AFTER_MS = 120_000;
+/** An order in one of these states can still change, so the install screen reads it again. */
+const ON_ITS_WAY: readonly AddonOrder['state'][] = ['created', 'charged', 'fulfilling'];
+/** What an order id looks like. An address holding anything else names no order, and nothing is asked. */
+const ORDER_ID = /^[A-Za-z0-9-]+$/;
 
 const GB = /(\d+(?:\.\d+)?)\s*GB/i;
 const DAYS = /(\d+)\s*(?:days?|d)\b/i;
@@ -97,7 +125,16 @@ const DAYS = /(\d+)\s*(?:days?|d)\b/i;
 export function planRow(item: CatalogueItem): PlanRow {
   const gb = GB.exec(item.title)?.[1];
   const days = DAYS.exec(item.title)?.[1];
-  return { sku: item.sku, title: item.title, price: fromWire(item.price), dataGb: gb ? Number(gb) : undefined, days: days ? Number(days) : undefined, covered: item.creditApplies === true };
+  const after = item.priceAfterCredit ? { priceAfterCredit: fromWire(item.priceAfterCredit) } : {};
+  return { sku: item.sku, title: item.title, price: fromWire(item.price), dataGb: gb ? Number(gb) : undefined, days: days ? Number(days) : undefined, ...after };
+}
+
+/** Only a charged order has one: `created` has taken no money, and the failed states are told by what the read says was charged. */
+function receiptOf(o: Pick<AddonOrder, 'state'> & Partial<Pick<AddonOrder, 'price' | 'creditApplied'>>, shown: Money): Receipt | undefined {
+  if (o.state !== 'charged' && o.state !== 'fulfilling' && o.state !== 'fulfilled') return undefined;
+  if (!o.price || !o.creditApplied) return undefined;
+  const charged = fromWire(o.price);
+  return { charged, credit: fromWire(o.creditApplied), changed: charged.minor !== shown.minor || charged.currency !== shown.currency };
 }
 
 /** iOS universal links carry the LPA string in `carddata`; Android links may carry it in `lpa` or be the LPA itself. */
@@ -110,17 +147,6 @@ export function lpaFromInstallUrl(url: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/**
- * The whole GB of a plan that the credit pays for, by the server's rule (apps/api addons/credit.ts). Undefined where this cannot be
- * said: no credit left, a plan the catalogue does not mark, or a size the title does not give.
- */
-export function creditCover(plan: PlanRow, left: number): { units: number; whole: boolean; worth: Money } | undefined {
-  const size = Math.trunc(plan.dataGb ?? 0);
-  const units = Math.min(Math.trunc(left), size);
-  if (!plan.covered || units <= 0) return undefined;
-  return { units, whole: units === size, worth: money((plan.price.minor * BigInt(units)) / BigInt(size), plan.price.currency) };
 }
 
 const DAY_MS = 86_400_000;
@@ -141,6 +167,8 @@ export interface HeldOrder {
   sku: string;
   n: number;
   unseen: boolean;
+  /** The price shown when it was bought. */
+  shown?: Money | undefined;
 }
 
 /** What is said of a purchase that was answered where no screen could say so. */
@@ -150,8 +178,9 @@ let newestScreen = 0;
 
 /**
  * The orders bought in this run, newest first (T-1958, T-1963): every screen makes its own model, so the install screen and the
- * plans read them here. `open` is the one the install screen shows. Held in memory only; "Installed" drops its order, a new
- * purchase that went through drops those the member had seen when it was asked, a sign-out drops all.
+ * plans read them here. `open` is the one last put in front of the member. Held in memory only; "Installed" drops its order, a new
+ * purchase that went through drops those the member had seen when it was asked, a read that finds one failed or refunded drops
+ * it, a sign-out drops all.
  */
 export const heldPurchases = createStore<{ orders: readonly HeldOrder[]; open?: string | undefined }>({ orders: [] });
 let purchases = 0;
@@ -185,6 +214,19 @@ export interface EsimModel {
   openLine(): 'this' | 'other' | undefined;
   /** Opens the install screen for a held order. */
   openOrder(id: string): void;
+  /**
+   * The install screen is up for this order: it is read now, and while it is on its way every POLL_MS, every SLOW_POLL_MS after
+   * SLOW_AFTER_MS, only while the app is in front.
+   */
+  watch(id: string | undefined): void;
+  /** The install screen closed: nothing more is read. */
+  unwatch(): void;
+  /** The app came to the front or left it. */
+  setForeground(front: boolean): void;
+  /** Reads the order again now, after a failed read. */
+  reread(): Promise<void>;
+  /** From an address with no order behind it to the plans, with the club behind them. */
+  seePlans(): void;
   /** The install screen showed its order. */
   shown(): void;
   loadUsage(iccid: string): Promise<void>;
@@ -210,15 +252,77 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
     errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : errorIs(e, { code: 'NOT_FOUND' }) ? 'checkout.notFound' : 'common.error.generic';
 
   const installFor = (order: OrderView): InstallView | undefined => {
-    if (!order.installUrl) return undefined;
-    const lpa = lpaFromInstallUrl(order.installUrl) ?? order.installUrl;
-    return { oneTap: supportsOneTapInstall(deps.device.info), installUrl: order.installUrl, lpa, steps: deps.device.info.platform === 'ios' ? 'install.steps.ios' : 'install.steps.android' };
+    const { installUrl } = order;
+    const lpa = order.lpa ?? (installUrl ? (lpaFromInstallUrl(installUrl) ?? installUrl) : undefined);
+    if (order.state !== 'fulfilled' || !lpa) return undefined;
+    return { oneTap: !!installUrl && supportsOneTapInstall(deps.device.info), installUrl, lpa, steps: deps.device.info.platform === 'ios' ? 'install.steps.ios' : 'install.steps.android' };
   };
 
-  const held = heldPurchases.get();
-  const bought = (held.orders.find((h) => h.order.id === held.open) ?? held.orders[0])?.order;
-  const install = bought ? installFor(bought) : undefined;
-  if (bought) store.patch({ order: bought, ...(install ? { install } : {}) });
+  /** The order the install screen follows. `done`: a read has said it will not change. */
+  let follow: { id: string; since: number; done: boolean; reading: boolean } | undefined;
+  let front = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waited = (since: number) => deps.now().getTime() - since;
+
+  const schedule = () => {
+    clearTimeout(timer);
+    if (!follow || follow.done) return;
+    timer = setTimeout(() => void read(), waited(follow.since) >= SLOW_AFTER_MS ? SLOW_POLL_MS : POLL_MS);
+  };
+
+  const noSuchOrder = () => {
+    if (follow) follow.done = true;
+    store.patch({ lookup: 'unknown', order: undefined, install: undefined, readFailed: false });
+  };
+
+  /** Shows what a read answered, and keeps the held purchase of that order in step with it. */
+  const show = (o: AddonOrderDetail) => {
+    if (o.kind !== 'esim') return noSuchOrder();
+    const cur = heldPurchases.get();
+    const known = cur.orders.find((h) => h.order.id === o.id);
+    const receipt = receiptOf(o, known?.shown ?? fromWire(o.price));
+    const f = o.fulfilment;
+    const order: OrderView = {
+      id: o.id,
+      state: o.state,
+      plan: known?.order.plan ?? o.title,
+      ...(f?.iccid ? { iccid: f.iccid } : {}),
+      ...(f?.installUrl ? { installUrl: f.installUrl } : {}),
+      ...(f?.lpa ? { lpa: f.lpa } : {}),
+      ...(receipt ? { receipt } : {}),
+      ...(o.charged ? { charged: fromWire(o.charged) } : {}),
+    };
+    store.patch({ lookup: 'ready', order, install: installFor(order), readFailed: false });
+    if (follow) follow.done = !ON_ITS_WAY.includes(o.state);
+    if (!known) return;
+    const gone = o.state === 'failed' || o.state === 'refunded';
+    heldPurchases.set({ ...cur, orders: gone ? cur.orders.filter((h) => h !== known) : cur.orders.map((h) => (h === known ? { ...h, order } : h)) });
+  };
+
+  async function read() {
+    const at = follow;
+    if (!at || at.reading || !front) return;
+    clearTimeout(timer);
+    at.reading = true;
+    try {
+      const o = await within((signal) => deps.club.getAddonOrder(at.id, signal));
+      if (at !== follow) return;
+      show(o);
+    } catch (e) {
+      if (at !== follow) return;
+      if (errorIs(e, { code: 'NOT_FOUND' })) noSuchOrder();
+      else store.patch({ readFailed: true });
+    } finally {
+      at.reading = false;
+    }
+    store.patch({ slow: !at.done && waited(at.since) >= SLOW_AFTER_MS });
+    schedule();
+  }
+
+  const unwatch = () => {
+    follow = undefined;
+    clearTimeout(timer);
+  };
 
   /** The steps on the screen, or "Installed", say it: no word is owed of the purchase of that plan. */
   const tellBought = (id: string | undefined) => {
@@ -260,7 +364,33 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
 
     openOrder(id) {
       heldPurchases.set({ ...heldPurchases.get(), open: id });
-      deps.router.push('/club/esim/install');
+      deps.router.push(href('/club/esim/install', { order: id }));
+    },
+
+    watch(id) {
+      unwatch();
+      if (!id || !ORDER_ID.test(id)) return noSuchOrder();
+      // What this run already knows of the order shows while it is read.
+      const kept = heldPurchases.get().orders.find((h) => h.order.id === id)?.order;
+      store.patch({ lookup: kept ? 'ready' : 'loading', order: kept, install: kept ? installFor(kept) : undefined, readFailed: false, slow: false });
+      follow = { id, since: deps.now().getTime(), done: false, reading: false };
+      void read();
+    },
+
+    unwatch,
+
+    setForeground(next) {
+      if (next === front) return;
+      front = next;
+      if (!front) clearTimeout(timer);
+      else if (follow && !follow.done) void read();
+    },
+
+    reread: read,
+
+    seePlans() {
+      finish(deps.router, '/club');
+      deps.router.push('/club/esim');
     },
 
     shown() {
@@ -287,10 +417,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       const plan = store.get().plans.find((p) => p.sku === sku);
       if (!plan) return store.patch({ error: 'checkout.notFound' });
       checkoutKey = deps.newKey();
-      const left = store.get().credit?.remaining ?? 0;
-      const cover = creditCover(plan, left);
-      const total = cover ? money(plan.price.minor - cover.worth.minor, plan.price.currency) : plan.price;
-      const checkout: Checkout = { plan, creditApplied: cover !== undefined, total, units: cover?.units, credit: cover?.worth, unstated: !cover && left > 0 ? left : undefined };
+      const checkout: Checkout = { plan, creditApplied: plan.priceAfterCredit !== undefined, total: plan.priceAfterCredit ?? plan.price };
       store.patch({ checkout, error: undefined, order: undefined, install: undefined });
     },
 
@@ -333,11 +460,12 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         const replaces = !repeat && !known && order.installUrl !== undefined;
         const rest = cur.orders.filter((h) => h.order.id !== order.id && !(replaces && seen.has(h.n) && h.order.id !== cur.open));
         // By the order of asking: an older answer that arrives last never takes a newer order's place.
-        const entry = { order, sku, n: known?.n ?? n, unseen: unseen && (known?.unseen ?? true) };
+        const entry = { order, sku, n: known?.n ?? n, unseen: unseen && (known?.unseen ?? true), shown };
         // Answered in front of the member, it is the order the install screen shows, whatever was asked after it.
         heldPurchases.set({ orders: [...rest, entry].sort((a, b) => b.n - a.n), open: unseen ? cur.open : order.id });
       };
       const plan = s.checkout.plan.title;
+      const shown = s.checkout.total;
       const quoted = checkoutKey;
       try {
         const o = await asks.send(
@@ -357,7 +485,8 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
             },
           },
         );
-        const order: OrderView = { id: o.id, state: o.state, plan, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}) };
+        const receipt = receiptOf(o, shown);
+        const order: OrderView = { id: o.id, state: o.state, plan, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}), ...(receipt ? { receipt } : {}) };
         if (o.state === 'failed' || o.state === 'refunded') {
           // Nothing was bought, so the next press is a new purchase, once this has been read.
           if (checkoutKey !== undefined) checkoutKey = deps.newKey();
@@ -369,13 +498,16 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         store.patch({ busy: false, order, ...(install ? { install } : { install: undefined }), copied: false });
         hold(order, !current());
         if (!current()) return;
-        deps.router.push('/club/esim/install');
+        deps.router.push(href('/club/esim/install', { order: order.id }));
       } catch (e) {
         const conflict = errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) && definiteRefusal(e) !== undefined;
         if (conflict) {
           if (checkoutKey !== undefined) checkoutKey = deps.newKey();
           gate.pause();
         }
+        // A screen that was left moves nobody.
+        const next = current() ? deps.refusals?.handle(e, '/club/esim') : undefined;
+        if (next !== undefined) return store.patch({ busy: false, ...(next === 'routed' ? { error: undefined } : { error: next.key, errorVars: next.vars }) });
         // With the key open, the screen's own line says there was no answer, here or on return.
         const open = asks.keyOf(ask) !== undefined && !definiteRefusal(e);
         // Another try may have answered it meanwhile: its word is what to say.
@@ -386,7 +518,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
 
     async installOneTap() {
       const i = store.get().install;
-      if (!i) return;
+      if (!i?.installUrl) return;
       await deps.opener.openURL(i.installUrl);
     },
 

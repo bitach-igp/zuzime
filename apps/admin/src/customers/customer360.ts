@@ -1,7 +1,24 @@
 // Customer 360 view (T-0901, A01): one page that answers "what is going on with this person" with
 // nothing an ops admin should not see. Phone and email are masked; there is no PAN anywhere.
 import { format, type Money } from '@zuz/domain';
-import type { CustomerRecord } from '../data/types.ts';
+import type { AdminActor, CustomerRecord } from '../data/types.ts';
+
+export const REASON_MAX = 500;
+export const REVOKE_WARNING = 'The assistant loses access at its next call. The member can connect it again.';
+const REVOKED_SHOWN = 10;
+
+/** One assistant grant as the card words it. The client's name is its own words. */
+export interface GrantView {
+  id: string;
+  clientName: string;
+  can: string[];
+  connected: string;
+  lastUsed: string;
+  /** The day it ended; absent while it is active. */
+  revoked?: string | undefined;
+  /** Whether the Revoke form is offered. A convenience: the API's role check is the gate. */
+  revocable: boolean;
+}
 
 export interface Customer360 {
   partyId: string;
@@ -20,7 +37,9 @@ export interface Customer360 {
   cards: CustomerRecord['cards'];
   openCases: CustomerRecord['cases'];
   consents: CustomerRecord['consents'];
-  activeGrants: CustomerRecord['grants'];
+  activeGrants: GrantView[];
+  /** The most recently revoked, newest first. */
+  revokedGrants: GrantView[];
   feeAuthorizations: { id: string; holder: string; signedAs: string; version: number; fee: string; granted: string; status: string }[];
   audit: CustomerRecord['audit'];
 }
@@ -62,7 +81,59 @@ function feeAuthorization(a: CustomerRecord['feeAuthorizations'][number]): Custo
   };
 }
 
-export function customer360(c: CustomerRecord, now: Date): Customer360 {
+const SCOPE_WORDS: Record<string, string> = {
+  'balances:read': 'See balances',
+  'transactions:read': 'See transactions',
+  'card:status:read': 'See whether the card is frozen',
+  'esim:read': 'See eSIM usage',
+  'card:freeze': 'Freeze the card',
+  'limits:propose': 'Propose limit changes for the member to approve',
+  'p2p:propose': 'Propose payments for the member to approve',
+  'load:propose': 'Propose loads for the member to approve',
+};
+export const scopePhrase = (scope: string): string => (Object.hasOwn(SCOPE_WORDS, scope) ? SCOPE_WORDS[scope]! : scope);
+
+export const canRevokeGrants = (actor: AdminActor): boolean => actor.roles.includes('compliance') || actor.roles.includes('admin');
+
+function grantView(g: CustomerRecord['grants'][number], mayRevoke: boolean): GrantView {
+  return {
+    id: g.id,
+    clientName: g.clientName,
+    can: g.scopes.map(scopePhrase),
+    connected: `Connected ${g.createdAt.slice(0, 10)}`,
+    lastUsed: g.lastUsedAt ? `Last used ${g.lastUsedAt.slice(0, 16).replace('T', ' ')} UTC` : 'Never used',
+    ...(g.revokedAt ? { revoked: `Revoked ${g.revokedAt.slice(0, 10)}` } : {}),
+    revocable: mayRevoke && !g.revokedAt,
+  };
+}
+
+const DONE_WORDS: Record<string, string> = {
+  revoked: 'Revoked. The assistant loses access at its next call.',
+};
+const ERROR_WORDS: Record<string, string> = {
+  OUTCOME_UNKNOWN: 'There was no clear answer, so the grant may or may not have been revoked. Check it in the list before you try again.',
+  SESSION_ENDED: 'Your session has ended. Sign in again, then try again. Nothing was changed.',
+  NOT_FOUND: 'This grant was already revoked or is not this customer\'s.',
+  FORBIDDEN: 'Only compliance and admin staff revoke an assistant grant. Nothing was changed.',
+  CONFLICT: 'The API refused this change. Nothing was changed.',
+  INVALID: 'The API refused the request as written. Nothing was changed.',
+  UNAVAILABLE: 'Assistant grants cannot be revoked right now. Nothing was changed.',
+  RATE_LIMITED: 'Too many tries. Wait a little, then try again. Nothing was changed.',
+  STEP_UP_REQUIRED: 'Confirm with your passkey, then send the form again. Nothing was changed.',
+};
+const PROBLEM_WORDS: Record<string, string> = {
+  confirm: 'Tick the box to confirm. Nothing was sent.',
+  reason: `Give a reason of up to ${REASON_MAX} characters. Nothing was sent.`,
+  form: 'The form was incomplete. Nothing was sent. Reload the page and try again.',
+};
+const wordsIn = (words: Record<string, string>) => (code: string | undefined): string | undefined => (code !== undefined && Object.hasOwn(words, code) ? words[code] : undefined);
+export const grantDoneWords = wordsIn(DONE_WORDS);
+export const grantErrorWords = wordsIn(ERROR_WORDS);
+export const grantProblemWords = wordsIn(PROBLEM_WORDS);
+
+export function customer360(c: CustomerRecord, now: Date, actor?: AdminActor): Customer360 {
+  const mayRevoke = actor ? canRevokeGrants(actor) : false;
+  const revoked = c.grants.filter((g) => g.revokedAt).sort((a, b) => b.revokedAt!.localeCompare(a.revokedAt!));
   const flags: string[] = [];
   if (c.restrictedUntil && Date.parse(c.restrictedUntil) > now.getTime()) flags.push('recovery_hold');
   if (c.kyc.status !== 'verified') flags.push(`kyc_${c.kyc.status}`);
@@ -85,7 +156,8 @@ export function customer360(c: CustomerRecord, now: Date): Customer360 {
     cards: c.cards,
     openCases: c.cases.filter((k) => k.status === 'open' || k.status === 'investigating'),
     consents: c.consents,
-    activeGrants: c.grants.filter((g) => !g.revokedAt),
+    activeGrants: c.grants.filter((g) => !g.revokedAt).map((g) => grantView(g, mayRevoke)),
+    revokedGrants: revoked.slice(0, REVOKED_SHOWN).map((g) => grantView(g, mayRevoke)),
     feeAuthorizations: c.feeAuthorizations.map(feeAuthorization),
     audit: [...c.audit].sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50),
   };

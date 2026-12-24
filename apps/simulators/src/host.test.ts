@@ -23,7 +23,7 @@ describe('SimulatorHost', () => {
     const host = new SimulatorHost();
     const billing = host.registry.resolve<BillingPort>('billing', 'US');
     const c = await billing.createCustomer({ partyId: 'p', email: 'funder@example.com' }, 'c1');
-    const s = await billing.createSubscription({ customerId: c.customerId, planCode: 'club', price: money(4900n, 'USD'), termMonths: 10 }, 's1');
+    const s = await billing.createSubscription({ customerId: c.customerId, planCode: 'club', price: money(4900n, 'USD'), termMonths: 10, startedAt: '2026-12-01T00:00:00.000Z' }, 's1');
     const res = await handle(host, 'POST', '/ports/billing/hooks/failInvoice', JSON.stringify({ subscriptionId: s.subscriptionId, attempt: '2' }));
     expect(res.status).toBe(200);
     const hook = (res.body as { result: { headers: Record<string, string>; rawBody: string } }).result;

@@ -1,17 +1,55 @@
 // A01 Customer 360: identity (masked), KYC, memberships, balances, cards, open cases, consents,
 // assistant grants and the audit trail. Everything the member or a merchant typed is text.
+import { randomUUID } from 'node:crypto';
 import { notFound } from 'next/navigation';
-import { customer360 } from '../../../src/customers/customer360.ts';
+import { customer360, REASON_MAX, grantDoneWords, grantErrorWords, grantProblemWords, REVOKE_WARNING, type GrantView } from '../../../src/customers/customer360.ts';
 import { canReadRisk, TIER_WORDS } from '../../../src/customers/risk-tier.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 
-export default async function CustomerPage({ params }: { params: Promise<{ id: string }> }) {
+function Grant({ partyId, g }: { partyId: string; g: GrantView }) {
+  return (
+    <>
+      <p>
+        <bdi>{g.clientName}</bdi>{' '}
+        <span className="muted">
+          · <bdi>{g.can.join(', ')}</bdi> · {g.connected} · {g.lastUsed}
+        </span>
+        {g.revoked ? (
+          <>
+            {' '}
+            <span className="tag">{g.revoked}</span>
+          </>
+        ) : null}
+      </p>
+      {g.revocable ? (
+        <form method="post" action={`/customers/${encodeURIComponent(partyId)}/grants/${encodeURIComponent(g.id)}/revoke`} aria-label={`Revoke ${g.clientName}`}>
+          <input type="hidden" name="key" value={randomUUID()} />
+          <p>{REVOKE_WARNING}</p>
+          <input name="reason" placeholder="Why" maxLength={REASON_MAX} required aria-label={`Reason to revoke ${g.clientName}`} />{' '}
+          <label>
+            <input type="checkbox" name="confirm" value="yes" required /> Yes, revoke this grant
+          </label>{' '}
+          <button type="submit" className="danger">
+            Revoke
+          </button>
+        </form>
+      ) : null}
+    </>
+  );
+}
+
+export default async function CustomerPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams?: Promise<Record<string, string | string[] | undefined>> }) {
   const { id } = await params;
+  const sp = (await searchParams) ?? {};
+  const one = (k: string) => (typeof sp[k] === 'string' ? sp[k] : undefined);
   const record = await (await getAdminData()).getCustomer(id);
   if (!record) notFound();
-  const v = customer360(record, new Date());
-  const readsRisk = v.riskTier ? canReadRisk(await currentActor()) : false;
+  const actor = await currentActor();
+  const v = customer360(record, new Date(), actor);
+  const readsRisk = v.riskTier ? canReadRisk(actor) : false;
+  const error = grantErrorWords(one('error')) ?? grantProblemWords(one('problem'));
+  const done = grantDoneWords(one('done'));
   return (
     <>
       <h1>
@@ -24,6 +62,16 @@ export default async function CustomerPage({ params }: { params: Promise<{ id: s
           </span>
         ))}
       </p>
+      {error ? (
+        <p className="tag red" role="alert">
+          {error}
+        </p>
+      ) : null}
+      {done ? (
+        <p className="tag green" role="status">
+          {done}
+        </p>
+      ) : null}
       <div className="grid">
         <div className="card">
           <h2>Identity</h2>
@@ -124,11 +172,9 @@ export default async function CustomerPage({ params }: { params: Promise<{ id: s
         </div>
         <div className="card">
           <h2>Assistants</h2>
-          {v.activeGrants.length === 0 ? <p className="muted">None</p> : null}
-          {v.activeGrants.map((g) => (
-            <p key={g.id}>
-              {g.clientName} <span className="muted">· {g.scopes.join(', ')} · last used {g.lastUsedAt ? g.lastUsedAt.slice(0, 16).replace('T', ' ') : 'never'}</span>
-            </p>
+          {v.activeGrants.length === 0 && v.revokedGrants.length === 0 ? <p className="muted">None</p> : null}
+          {[...v.activeGrants, ...v.revokedGrants].map((g) => (
+            <Grant key={g.id} partyId={v.partyId} g={g} />
           ))}
         </div>
         <div className="card">

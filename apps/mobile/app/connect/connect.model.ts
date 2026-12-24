@@ -7,6 +7,7 @@
 import { errorIs, type AgentApi, type AgentConsent } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
+import type { Refusals } from '../../src/refusals.ts';
 
 export type Tier = AgentConsent['scopes'][number]['tier'];
 export const TIER_LABEL: Record<Tier, CopyKey> = { T0: 'connect.tier.read', T1: 'connect.tier.act', T2: 'connect.tier.propose' };
@@ -31,6 +32,8 @@ export interface ConnectState {
   busy: boolean;
   needsStepUp: boolean;
   error?: CopyKey | undefined;
+  /** The values of `error`'s sentence, where it has any: the end of a recovery hold. */
+  errorVars?: Record<string, string> | undefined;
   /** Where the browser goes once decided: the assistant's own redirect URI. */
   redirect?: string | undefined;
 }
@@ -41,6 +44,8 @@ export interface ConnectModel {
   toggle(scope: string): void;
   connect(): Promise<void>;
   decline(): Promise<void>;
+  /** The screen is up; the returned call says it was left: a refusal of an earlier press then moves nobody. */
+  attach(): () => void;
 }
 
 /** The scopes grouped by tier, read first, in the order the assistant asked for them. */
@@ -48,8 +53,11 @@ export function groups(r: AgentConsent): { tier: Tier; label: CopyKey; scopes: s
   return (['T0', 'T1', 'T2'] as const).map((tier) => ({ tier, label: TIER_LABEL[tier], scopes: r.scopes.filter((s) => s.tier === tier).map((s) => s.scope) })).filter((g) => g.scopes.length);
 }
 
-export function createConnectModel(deps: { agent: AgentApi; id: string; open: (url: string) => void }): ConnectModel {
+/** `refusals` (T-1755): the next step of a consent owed or a recovery hold. The app always gives it. */
+export function createConnectModel(deps: { agent: AgentApi; id: string; open: (url: string) => void; refusals?: Refusals }): ConnectModel {
   const store = createStore<ConnectState>({ mode: 'loading', kept: [], busy: false, needsStepUp: false });
+  /** Moves each time the screen is left. */
+  let screen = 0;
   const settle = (redirect: string) => {
     store.patch({ busy: false, redirect });
     deps.open(redirect);
@@ -83,12 +91,22 @@ export function createConnectModel(deps: { agent: AgentApi; id: string; open: (u
       if (s.busy || s.mode !== 'ready') return;
       if (!s.kept.length) return store.patch({ error: 'connect.keepOne' });
       store.patch({ busy: true, error: undefined, needsStepUp: false });
+      const asked = screen;
       try {
         settle((await deps.agent.approveConsent(deps.id, s.kept)).redirect);
       } catch (e) {
+        // The request stays as it is, with "Not now" still there to answer it.
+        const next = asked === screen ? deps.refusals?.handle(e, `/connect/${encodeURIComponent(deps.id)}`) : undefined;
+        if (next !== undefined) return store.patch({ busy: false, ...(next === 'routed' ? { error: undefined } : { error: next.key, errorVars: next.vars }) });
         fail(e);
       }
     },
+    attach() {
+      return () => {
+        screen += 1;
+      };
+    },
+
     async decline() {
       if (store.get().busy) return;
       store.patch({ busy: true, error: undefined });

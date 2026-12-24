@@ -35,8 +35,8 @@ describe('T-0933 plans model', () => {
   it('works the monthly price out rounded up, in the English and the Hebrew format', () => {
     expect(monthlyPrice(money(18_000n, 'ILS'), 10)).toEqual(money(1_800n, 'ILS'));
     expect(monthlyPrice(money(10_000n, 'USD'), 12)).toEqual(money(834n, 'USD'));
-    expect(workedMonthly(money(18_000n, 'ILS'), 10)).toEqual({ en: '₪18.00 a month', he: '18.00 ₪ לחודש' });
-    expect(workedMonthly(money(4_900n, 'USD'), 10)).toEqual({ en: '$4.90 a month', he: '4.90 $ לחודש' });
+    expect(workedMonthly(money(18_000n, 'ILS'), 10)).toEqual({ en: '₪18.00 a month', he: '18.00\u00a0₪ לחודש' });
+    expect(workedMonthly(money(4_900n, 'USD'), 10)).toEqual({ en: '$4.90 a month', he: '4.90\u00a0$ לחודש' });
   });
 
   it('offers Approve and Reject only to a different finance member, on a proposed version', () => {
