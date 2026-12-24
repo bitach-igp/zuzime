@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport, PerDiemSend } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
-import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { BackContext, memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { NowProvider } from '../../src/clock.ts';
 import { whenText } from '../(tabs)/activity.model.ts';
 import { createPerDiemModel } from './per-diem.model.ts';
@@ -328,15 +328,25 @@ describe('PerDiemView rows as the activity rows (T-1953, TST-UX-001)', () => {
 });
 
 // T-1739: Send, the sends on their way, and the other person and note on the rows.
-function mountSends(locale: Locale, opts: { sends?: PerDiemSend[] | 'fail'; rows?: PerDiemReport['rows']; status?: 'open' | 'frozen' | 'closed'; p2p?: boolean; funder?: boolean } = {}) {
+function mountSends(locale: Locale, opts: { sends?: PerDiemSend[] | 'fail'; rows?: PerDiemReport['rows']; status?: 'open' | 'frozen' | 'closed'; p2p?: boolean; funder?: boolean; reportErr?: Error | 'hang'; holdCancel?: boolean } = {}) {
   const asked: string[] = [];
   let items = opts.sends === 'fail' ? [] : (opts.sends ?? []);
   let failing = opts.sends === 'fail';
+  let answer = () => {};
+  let listHangs = false;
+  const back = { off: false, press: () => undefined };
   const base = report('USD');
   const api: PerDiemApi = {
-    list: async () => ({ items: [{ enrolmentId: 'e1', institutionId: 'i1', institutionName: 'Yeshiva', hasCard: false }] }),
+    list: async () => {
+      if (listHangs) return new Promise<never>(() => {});
+      return { items: [{ enrolmentId: 'e1', institutionId: 'i1', institutionName: 'Yeshiva', hasCard: false }] };
+    },
     card: async () => ({ status: 'active' }),
-    report: async (_id, month) => ({ ...base, month, account: { ...base.account, status: opts.status ?? 'open' }, rows: opts.rows ?? base.rows }),
+    report: async (_id, month) => {
+      if (opts.reportErr === 'hang') return new Promise<never>(() => {});
+      if (opts.reportErr) throw opts.reportErr;
+      return { ...base, month, account: { ...base.account, status: opts.status ?? 'open' }, rows: opts.rows ?? base.rows };
+    },
     funded: async () => ({ items: [{ enrolmentId: 'e1', institutionName: 'Yeshiva' }] }),
     funder: async () => ({ candidates: [] }),
     setFunder: async () => ({ candidates: [] }),
@@ -361,6 +371,7 @@ function mountSends(locale: Locale, opts: { sends?: PerDiemSend[] | 'fail'; rows
         },
         cancelSend: async (_id, sendId) => {
           asked.push(`cancel:${sendId}`);
+          if (opts.holdCancel) await new Promise<void>((r) => (answer = r));
           const done = { ...items.find((x) => x.id === sendId)!, state: 'cancelled' as const };
           items = items.filter((x) => x.id !== sendId);
           return done;
@@ -373,12 +384,14 @@ function mountSends(locale: Locale, opts: { sends?: PerDiemSend[] | 'fail'; rows
     <LocaleProvider value={locale}>
       <RouterProvider value={router}>
         <NowProvider value={() => NOW}>
-          <PerDiemView model={model} viewer={viewer} />
+          <BackContext.Provider value={back}>
+            <PerDiemView model={model} viewer={viewer} />
+          </BackContext.Provider>
         </NowProvider>
       </RouterProvider>
     </LocaleProvider>,
   );
-  return { asked, router, heal: () => void (failing = false) };
+  return { asked, router, heal: () => void (failing = false), answer: () => answer(), hangList: () => void (listHangs = true) };
 }
 const usdSend = (id: string, state: PerDiemSend['state'], extra: Partial<PerDiemSend> = {}): PerDiemSend => ({ id, state, amount: { minor: '500', currency: 'USD' }, createdAt: '2026-12-08T09:00:00Z', ...extra });
 
@@ -459,5 +472,84 @@ describe('PerDiemView sends (T-1739, TST-WAL-008)', () => {
     expect(screen.queryByTestId('per-diem-send')).toBeNull();
     expect(screen.queryByTestId('per-diem-sends')).toBeNull();
     expect(asked).toEqual([]);
+  });
+});
+
+// T-2057: the held send and its cancel need no read of the account at the bank.
+describe('PerDiemView sends while the report cannot be read (T-2057, TST-WAL-008)', () => {
+  const held = [usdSend('h', 'held', { recipientName: 'Cal R.', holdReleasesAt: '2026-12-10T09:00:00Z' })];
+
+  for (const locale of ['en', 'he'] as const) {
+    const c = COPY[locale];
+
+    it(`${locale}: an unavailable report keeps its line and retry, and the held send is shown and cancelled`, async () => {
+      const { asked } = mountSends(locale, { sends: held, reportErr: problem('PROVIDER_UNAVAILABLE', 503) });
+      await settle();
+      expect(screen.getByTestId('per-diem-unavailable').textContent).toContain(c['perDiem.unavailable']);
+      expect(screen.getByTestId('per-diem-retry')).toBeTruthy();
+      expect(screen.getByTestId('per-diem-send-0').textContent).toContain('Cal R.');
+      expect(screen.queryByTestId('per-diem-send')).toBeNull();
+      expect(screen.queryByTestId('per-diem-balance')).toBeNull();
+      fireEvent.click(screen.getByTestId('per-diem-send-cancel-h'));
+      await settle();
+      expect(asked).toContain('cancel:h');
+      expect(screen.getByTestId('per-diem-sends-notice').textContent).toContain(c['pay.perDiem.cancelled']);
+      expect(screen.queryByText('Cal R.')).toBeNull();
+    });
+  }
+
+  it('any other failure of the report keeps the held send and its cancel too', async () => {
+    mountSends('en', { sends: held, reportErr: problem('INTERNAL', 500) });
+    await settle();
+    expect(screen.getByTestId('per-diem-unavailable').textContent).toContain(COPY.en['common.error.generic']);
+    expect(screen.getByTestId('per-diem-send-cancel-h')).toBeTruthy();
+  });
+
+  it('a report that has not answered does not hide the held send', async () => {
+    mountSends('en', { sends: held, reportErr: 'hang' });
+    await settle();
+    expect(screen.getByTestId('skeleton')).toBeTruthy();
+    expect(screen.getByTestId('per-diem-send-cancel-h')).toBeTruthy();
+  });
+
+  it('a failed list keeps its own line and retry there', async () => {
+    const { heal } = mountSends('en', { sends: 'fail', reportErr: problem('PROVIDER_UNAVAILABLE', 503) });
+    await settle();
+    expect(screen.getByTestId('per-diem-sends-failed')).toBeTruthy();
+    heal();
+    fireEvent.click(screen.getByTestId('per-diem-sends-retry'));
+    await settle();
+    expect(screen.queryByTestId('per-diem-sends')).toBeNull();
+    expect(screen.getByTestId('per-diem-unavailable')).toBeTruthy();
+  });
+
+  it('a funder sees no section and asks for no list', async () => {
+    const { asked } = mountSends('en', { funder: true, sends: held, reportErr: problem('PROVIDER_UNAVAILABLE', 503) });
+    await settle();
+    expect(screen.getByTestId('per-diem-unavailable')).toBeTruthy();
+    expect(screen.queryByTestId('per-diem-sends')).toBeNull();
+    expect(asked).toEqual([]);
+  });
+
+  const backOff = () => screen.getByTestId('screen-back').getAttribute('aria-disabled') === 'true';
+
+  it('back waits for a cancel that is out on the unavailable screen', async () => {
+    const { answer } = mountSends('en', { sends: held, reportErr: problem('PROVIDER_UNAVAILABLE', 503), holdCancel: true });
+    await settle();
+    expect(backOff()).toBe(false);
+    fireEvent.click(screen.getByTestId('per-diem-send-cancel-h'));
+    expect(backOff()).toBe(true);
+    await act(async () => answer());
+    expect(backOff()).toBe(false);
+  });
+
+  it('back waits for it while the screen reads again', async () => {
+    const { hangList } = mountSends('en', { sends: held, reportErr: problem('PROVIDER_UNAVAILABLE', 503), holdCancel: true });
+    await settle();
+    fireEvent.click(screen.getByTestId('per-diem-send-cancel-h'));
+    hangList();
+    fireEvent.click(screen.getByTestId('per-diem-retry'));
+    expect(screen.getByTestId('skeleton')).toBeTruthy();
+    expect(backOff()).toBe(true);
   });
 });
