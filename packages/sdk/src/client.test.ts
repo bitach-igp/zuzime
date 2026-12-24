@@ -185,6 +185,20 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(operationHeaders['post /admin/institutions/{id}/staff/{partyId}/sso-unlink']).toEqual({ idempotency: false, stepUp: true });
   });
 
+  it('blocking and unblocking an assistant client send the step-up and a key, with the client id in the body (T-1873)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 200, body: {} }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su-secret-1', newIdempotencyKey: () => 'generated-key' });
+    const body = { clientId: 'https://assistant.example/oauth/client.json', reason: 'Reported' };
+    await api.post('/admin/assistant-clients/block', { body });
+    await api.post('/admin/assistant-clients/unblock', { body, idempotencyKey: 'attempt-1' });
+    expect(calls.map((c) => c.url)).toEqual(['https://api.zuz.example/v1/admin/assistant-clients/block', 'https://api.zuz.example/v1/admin/assistant-clients/unblock']);
+    expect(calls.map((c) => headersOf(c)['x-step-up'])).toEqual(['su-secret-1', 'su-secret-1']);
+    expect(calls.map((c) => headersOf(c)['idempotency-key'])).toEqual(['generated-key', 'attempt-1']);
+    expect(calls.map((c) => JSON.parse(c.init.body as string))).toEqual([body, body]);
+    for (const path of ['block', 'unblock']) expect(operationHeaders[`post /admin/assistant-clients/${path}`]).toEqual({ idempotency: true, stepUp: true });
+    expect(operationHeaders).not.toHaveProperty('get /admin/assistant-clients');
+  });
+
   it('stepUp: true with no getStepUpToken on a when-asked operation rejects before any fetch', async () => {
     const { api, calls } = setup({ withToken: false });
     await expect(api.post('/cards/{id}/status', { path: { id: ID }, body: { status: 'active' }, stepUp: true })).rejects.toThrow(/step-up/);

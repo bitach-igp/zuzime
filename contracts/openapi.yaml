@@ -6919,6 +6919,82 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AdminAlert" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/assistant-clients:
+    get:
+      operationId: listAdminAssistantClients
+      tags: [admin]
+      summary: Registered assistant clients, blocked first, then by last use
+      description: >-
+        REQ-AGT-003, REQ-AGT-008, REQ-ADM-001 (T-1873). Every registered client, at most 200. No member is named.
+        `clientName` is the client's own words: text, never followed. Staff token only, with the support, ops, finance,
+        compliance or admin role.
+      security: [{ staff: [] }]
+      parameters:
+        - { name: status, in: query, required: false, schema: { type: string, enum: [active, blocked] } }
+      responses:
+        "200":
+          description: Assistant clients
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/AdminAssistantClient" } }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/assistant-clients/block:
+    post:
+      operationId: blockAdminAssistantClient
+      tags: [admin]
+      summary: Block an assistant client and end its grants
+      description: >-
+        REQ-AGT-003, REQ-AGT-008, REQ-ADM-001, REQ-AUTH-006 (T-1873). Blocks the client and revokes every active grant of it, with an
+        audit row, in one transaction. Blocking a blocked client answers it as it is and writes nothing; an unknown client is
+        NOT_FOUND. Staff token only, with the compliance or admin role. Requires a staff step-up younger than 5 minutes.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminAssistantClientDecision" }
+      responses:
+        "200":
+          description: The client as it is now
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminAssistantClient" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/assistant-clients/unblock:
+    post:
+      operationId: unblockAdminAssistantClient
+      tags: [admin]
+      summary: Unblock an assistant client
+      description: >-
+        REQ-AGT-003, REQ-ADM-001, REQ-AUTH-006 (T-1873). Sets the client active again, with an audit row. It gives no grant back: a
+        member connects again through the consent screen. Unblocking an active client answers it as it is and writes nothing;
+        an unknown client is NOT_FOUND. Staff token only, with the compliance or admin role. Requires a staff step-up younger
+        than 5 minutes.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminAssistantClientDecision" }
+      responses:
+        "200":
+          description: The client as it is now
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminAssistantClient" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer, bearerFormat: JWT, description: 10-minute access token }
@@ -7631,6 +7707,24 @@ components:
         decidedBy: { type: string }
         decidedAt: { type: string, format: date-time }
         note: { type: string }
+    AdminAssistantClient:
+      type: object
+      required: [clientId, clientName, status, activeGrants, calls, rateLimited]
+      properties:
+        clientId: { type: string, description: The client's metadata URL }
+        clientName: { type: string, description: "The client's own words from its metadata document: text, never followed" }
+        status: { type: string, enum: [active, blocked] }
+        blockedReason: { type: string }
+        activeGrants: { type: integer, minimum: 0 }
+        lastUsedAt: { type: string, format: date-time }
+        calls: { type: integer, minimum: 0, description: "Tool calls through the client's grants in the last hour, refusals included" }
+        rateLimited: { type: integer, minimum: 0, description: Those of the last hour answered 429 }
+    AdminAssistantClientDecision:
+      type: object
+      required: [clientId, reason]
+      properties:
+        clientId: { type: string, minLength: 1, maxLength: 2048 }
+        reason: { type: string, minLength: 1, maxLength: 500 }
     AdminAlert:
       type: object
       required: [id, kind, severity, status, summary, openedAt]
