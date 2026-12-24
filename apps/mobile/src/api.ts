@@ -15,6 +15,8 @@ export type PasskeyRegisterResult = Schemas['PasskeyRegisterResult'];
 export type PasskeyAuthenticateResult = Schemas['PasskeyAuthenticateResult'];
 export type CatalogueItem = Schemas['CatalogueItem'];
 export type AddonOrder = Schemas['AddonOrder'];
+export type AddonOrderDetail = Schemas['AddonOrderDetail'];
+export type AddonOrderPage = Schemas['AddonOrderPage'];
 export type AgentGrant = Schemas['AgentGrant'];
 export type AgentConsent = Schemas['AgentConsent'];
 export type Capabilities = Schemas['Capabilities'];
@@ -178,6 +180,9 @@ export interface PasskeysAndDevicesApi {
 export interface ClubApi {
   listCatalogue(): Promise<{ items: readonly CatalogueItem[] }>;
   createAddonOrder(input: { sku: string }, idempotencyKey: string): Promise<AddonOrder>;
+  /** The member's own orders, newest first, a page at a time (T-1836). */
+  listAddonOrders(query?: { kind?: AddonOrderDetail['kind']; cursor?: string }, signal?: AbortSignal): Promise<AddonOrderPage>;
+  getAddonOrder(id: string, signal?: AbortSignal): Promise<AddonOrderDetail>;
   getCapabilities(signal?: AbortSignal): Promise<Capabilities>;
 }
 
@@ -597,8 +602,29 @@ interface PinnedExtras {
   renew?: () => Promise<unknown>;
 }
 
+/**
+ * The contract reads data use with the order (T-1836): that of the member's fulfilled eSIM order holding this number. A number no
+ * order holds is NOT_FOUND; one whose use has not been read from the provider yet is unavailable.
+ */
+async function usageOfOrder(club: Pick<ClubApi, 'listAddonOrders' | 'getAddonOrder'>, iccid: string): Promise<EsimUsage> {
+  const refuse = (code: string, status: number) => Object.assign(new Error(code), { code, status });
+  let cursor: string | undefined;
+  do {
+    const page = await within((signal) => club.listAddonOrders({ kind: 'esim', ...(cursor ? { cursor } : {}) }, signal));
+    for (const item of page.items) {
+      if (item.state !== 'fulfilled') continue;
+      const { fulfilment, usage } = await within((signal) => club.getAddonOrder(item.id, signal));
+      if (fulfilment?.iccid !== iccid) continue;
+      if (!usage) throw refuse('PROVIDER_UNAVAILABLE', 503);
+      return { iccid, usedMb: usage.usedMb, totalMb: usage.totalMb, expiresAt: usage.expiresAt };
+    }
+    cursor = page.nextCursor;
+  } while (cursor);
+  throw refuse('NOT_FOUND', 404);
+}
+
 /** Runs one call under the time limit: reaching it aborts the request and throws. */
-async function within<T>(call: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function within<T>(call: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const abort = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const limit = new Promise<never>((_, reject) => {
@@ -776,7 +802,11 @@ export function subjectOf(accessToken: string | undefined): string | undefined {
  * Binds the generated SDK client. `extras` cover operations the contract does not expose yet, and `clientFor`, a client that sends the
  * given token and no other (the push removal and the sign-out run after the session was cleared, when it has none to give).
  */
-export function sdkApi(client: Client, session: Session, extras: PinnedExtras & { esim: EsimUsageApi; paymentMethods?: () => Promise<readonly SavedPaymentMethod[]> }): Api {
+export function sdkApi(client: Client, session: Session, extras: PinnedExtras & { paymentMethods?: () => Promise<readonly SavedPaymentMethod[]> }): Api {
+  const orders: Pick<ClubApi, 'listAddonOrders' | 'getAddonOrder'> = {
+    listAddonOrders: (query, signal) => client.get('/addon-orders', { ...(query ? { query } : {}), ...(signal ? { signal } : {}) }),
+    getAddonOrder: (id, signal) => client.get('/addon-orders/{id}', { path: { id }, ...(signal ? { signal } : {}) }),
+  };
   return {
     auth: {
       startOtp: ({ phone, locale }) => client.post('/auth/otp', { body: { phone, locale } }),
@@ -827,6 +857,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     club: {
       listCatalogue: () => client.get('/catalogue'),
       createAddonOrder: ({ sku }, idempotencyKey) => client.post('/addon-orders', { body: { sku, quantity: 1 }, idempotencyKey }),
+      ...orders,
       getCapabilities: (signal) => client.get('/me/capabilities', signal ? { signal } : {}),
     },
     help: {
@@ -939,7 +970,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     session: {
       signOut: (refreshToken, signal) => extras.clientFor(refreshToken).post('/auth/sign-out', { signal }),
     },
-    esim: extras.esim,
+    esim: { getUsage: (iccid) => usageOfOrder(orders, iccid) },
     agent: {
       consent: (id) => client.get('/oauth/requests/{id}', { path: { id } }),
       approveConsent: (id, scopes) => client.post('/oauth/requests/{id}/approve', { path: { id }, body: { scopes: [...scopes] } }),

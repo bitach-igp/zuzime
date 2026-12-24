@@ -5482,6 +5482,8 @@ export interface components {
             readonly state: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
         };
         readonly AddonOrderDetail: {
+            /** @description What was taken from the member's wallet for this order; absent when nothing was taken. `price` alone does not say that money moved. On a failed order this is the amount to be returned, on a refunded one the amount that was returned. */
+            readonly charged?: components["schemas"]["Money"];
             /** Format: date-time */
             readonly createdAt: string;
             readonly creditApplied: components["schemas"]["Money"];

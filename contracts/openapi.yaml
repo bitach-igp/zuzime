@@ -9666,6 +9666,11 @@ components:
         state: { type: string, enum: [created, charged, fulfilling, fulfilled, failed, refunded] }
         price: { $ref: "#/components/schemas/Money" }
         creditApplied: { $ref: "#/components/schemas/Money" }
+        charged:
+          $ref: "#/components/schemas/Money"
+          description: >-
+            What was taken from the member's wallet for this order; absent when nothing was taken. `price` alone does not say that
+            money moved. On a failed order this is the amount to be returned, on a refunded one the amount that was returned.
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
         refundedAt: { type: string, format: date-time, description: Present on a refunded order }

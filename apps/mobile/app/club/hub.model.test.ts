@@ -9,6 +9,10 @@ const clubWith = (caps: Capabilities): ClubApi => ({
   createAddonOrder: async () => {
     throw new Error('unused');
   },
+  listAddonOrders: async () => ({ items: [] }),
+  getAddonOrder: async () => {
+    throw new Error('unused');
+  },
   getCapabilities: async () => caps,
 });
 
