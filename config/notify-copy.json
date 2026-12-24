@@ -258,6 +258,24 @@
         "he": "זוז: קיבלתם {{amount}}. הכסף בארנק שלכם."
       }
     },
+    "money.per_diem_send_cancelled": {
+      "sms": {
+        "en": "Zuz: your payment of {{amount}} from your per-diem account was cancelled. Nothing left your account.",
+        "he": "זוז: התשלום בסך {{amount}} מחשבון דמי הכלכלה שלכם בוטל. שום כסף לא יצא מהחשבון."
+      }
+    },
+    "money.per_diem_send_failed": {
+      "sms": {
+        "en": "Zuz: your payment of {{amount}} from your per-diem account did not go through. Nothing left your account.",
+        "he": "זוז: התשלום בסך {{amount}} מחשבון דמי הכלכלה שלכם לא עבר. שום כסף לא יצא מהחשבון."
+      }
+    },
+    "money.per_diem_send_returned": {
+      "sms": {
+        "en": "Zuz: your payment of {{amount}} from your per-diem account did not arrive. The money came back to your account.",
+        "he": "זוז: התשלום בסך {{amount}} מחשבון דמי הכלכלה שלכם לא הגיע. הכסף חזר לחשבון שלכם."
+      }
+    },
     "money.payout_checking": {
       "push": {
         "title": {

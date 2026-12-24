@@ -124,6 +124,9 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
 | `p2p.request_declined` | SMS | `amount`, `requestId` |
 | `money.payout_checking` | push | `amount`, `transferId` |
 | `money.payout_failed` | push | `amount`, `reason`, `transferId` |
+| `money.per_diem_send_returned` | SMS | `amount` |
+| `money.per_diem_send_failed` | SMS | `amount` |
+| `money.per_diem_send_cancelled` | SMS | `amount` |
 | `wallet.load.released` | push, SMS | `amount`, `transferId` |
 | `wallet.load.returned` | push, SMS | `amount`, `transferId` |
 | `wallet.load.failed` | push, SMS | `amount`, `transferId` |
@@ -137,6 +140,9 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
   SMS map of the environment before `p2p.enabled` is turned on there. A process starts without them; until they are bound the provider's adapter refuses the text, the call
   answers as usual and the log has one line per text (`payment_request.received_text_failed`, `payment_request.declined_text_failed`) with the request id.
   A text that waited for the end of quiet hours is refused by the `notice-release` job instead, whose line `notice_released` has the outcome `dropped`.
+- `money.per_diem_send_returned`, `money.per_diem_send_failed` and `money.per_diem_send_cancelled` tell a sender that a per-diem send came back or never left
+  (T-1901). Add all three, in `en` and `he`, to the SMS map of the environment before per-diem sends are turned on there. A process starts without them; a text the
+  adapter refuses is dropped and the send is still marked as told, so it is not asked for again.
 - Size: a dollar amount keeps an English SMS in the GSM alphabet (160 characters, 153 in each part of a longer one). The shekel sign is not in that alphabet, so an
   English SMS with a shekel amount is counted as a Hebrew one is: 70 characters, 67 in each part. The two isolates count as one character each.
 
