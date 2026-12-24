@@ -6,13 +6,13 @@ import { exportJWK, generateKeyPair, jwtVerify } from 'jose';
 import { money } from '@zuz/domain';
 import { STAFF_AUDIENCE, STAFF_ISSUER, staffSigner } from '../auth/staff-token.ts';
 import { complaintSla, exportForBank } from '../compliance/sla.ts';
-import { customer360 } from '../customers/customer360.ts';
+import { customer360, grantErrorWords } from '../customers/customer360.ts';
 import { withStepUp } from '../auth/sign-in.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError } from './types.ts';
+import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -1822,5 +1822,58 @@ describe('the assistant client calls (T-1875, TST-AGT-003)', () => {
     await expect(data.unblockAssistantClient(decision, WHO, NOW)).rejects.toBeInstanceOf(AssistantClientOutcomeUnknownError);
     answer = async () => Response.json({ ...wire, status: 'active' });
     await expect(data.blockAssistantClient(decision, WHO, NOW)).rejects.toBeInstanceOf(AssistantClientOutcomeUnknownError);
+  });
+});
+
+describe('the grant revoke call (T-1876, TST-AGT-008)', () => {
+  const WHO = { subject: 'zvi', roles: ['compliance'] };
+  const GRANT = '01932e5a-0000-7000-8000-00000000a901';
+  const NOW = new Date('2026-12-24T09:00:00Z');
+  const wire = { id: GRANT, revokedAt: '2026-12-24T09:00:00Z' };
+  let answer: () => Promise<Response>;
+  let calls: { method: string; url: string; key: string | null; stepUp: string | null; body: unknown }[] = [];
+  const make = async () => {
+    calls = [];
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', url: url.pathname.replace(/^\/v1/, '') + url.search, key: h.get('idempotency-key'), stepUp: h.get('x-step-up'), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return answer();
+    };
+    const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer: await staffSigner(await exportJWK(privateKey), 'admin-1'), actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su_token' });
+    return () => data.revokeCustomerGrant(NOA, GRANT, 'Member asked', 'form-key-1', WHO, NOW);
+  };
+
+  it('posts the reason to the customer’s grant, with the step-up and the form key', async () => {
+    const revoke = await make();
+    answer = async () => Response.json(wire);
+    expect(await revoke()).toEqual(wire);
+    expect(calls).toEqual([{ method: 'POST', url: `/admin/customers/${NOA}/agent-grants/${GRANT}/revoke`, key: 'form-key-1', stepUp: 'su_token', body: { reason: 'Member asked' } }]);
+  });
+
+  it('NOT_FOUND and FORBIDDEN map to their words, and STEP_UP_REQUIRED reaches the prompt', async () => {
+    const revoke = await make();
+    const refused = async (status: number, code: string) => {
+      answer = async () => problemOf(status, code, 'x');
+      return (await revoke().catch((e: unknown) => e)) as AdminDataError;
+    };
+    const missing = await refused(404, 'NOT_FOUND');
+    expect(missing).toMatchObject({ code: 'NOT_FOUND' });
+    expect(grantErrorWords(missing.code)).toBe('This grant was already revoked or is not this customer\'s.');
+    const forbidden = await refused(403, 'FORBIDDEN');
+    expect([forbidden.code, forbidden.field]).toEqual(['FORBIDDEN', undefined]);
+    expect(grantErrorWords(forbidden.code)).toBe('Only compliance and admin staff revoke an assistant grant. Nothing was changed.');
+    expect(await refused(401, 'UNAUTHENTICATED')).toMatchObject({ code: 'FORBIDDEN', field: 'session' });
+    expect(await refused(429, 'RATE_LIMITED')).toMatchObject({ code: 'CONFLICT', field: 'rate' });
+    expect(await refused(401, 'STEP_UP_REQUIRED')).toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it('with no clear answer the outcome is unknown, and so is an answer about something else', async () => {
+    const revoke = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 504 }), async () => new Response('<html></html>', { status: 404 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => Response.json({ id: GRANT }), async () => Response.json({ ...wire, id: 'another' }), async () => new Response(null, { status: 204 })]) {
+      answer = a;
+      await expect(revoke()).rejects.toBeInstanceOf(AgentGrantOutcomeUnknownError);
+    }
   });
 });
