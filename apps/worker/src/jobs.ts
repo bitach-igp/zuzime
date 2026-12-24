@@ -380,7 +380,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'metrics-market', scope: 'market', everyMs: METRICS_SWEEP_CYCLE_MS, run: async () => ({ lagMs: await s.inbound.reportLag(clock()), stuck: (await s.transfers.reportStuck(clock())).length }) },
     { name: 'metrics-recon', scope: 'club', everyMs: METRICS_SWEEP_CYCLE_MS, run: () => reportReconBreaks(db, metrics, clock()) },
     { name: 'card-token-events', scope: 'market', everyMs: TOKEN_EVENTS_CYCLE_MS, run: () => tokenEvents.run() },
-    { name: 'billing-events', scope: 'market', everyMs: BILLING_EVENTS_CYCLE_MS, run: () => billingEvents.run() },
+    // Then the membership requests no answer reached (T-2025); those are finished whatever the events gate says.
+    { name: 'billing-events', scope: 'market', everyMs: BILLING_EVENTS_CYCLE_MS, run: async () => ({ ...(await billingEvents.run()), requests: await s.memberships.finishUnfinished(clock()) }) },
     // The publish first: the delivery step starts only after it answered and never throws (T-1826).
     { name: 'outbox-publish', scope: 'club', everyMs: OUTBOX_PUBLISH_CYCLE_MS, run: async () => ({ ...(await outbox.publishBatch()), ...(await webhookDelivery.run()) }) },
     // New-device and passkey-added alerts from the durable auth-event outbox (T-1127); counts and error classes only.

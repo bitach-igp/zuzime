@@ -1,13 +1,16 @@
 // T-0312 (REQ-BIL-002, REQ-BIL-003, review F40): starting a membership by hand starts a recurring charge, so POST /memberships
 // needs a fresh step-up and the flag; the member is the caller or someone who accepted the caller's invite; a key is its caller's;
 // the plan and term are checked before the billing vendor hears of it; and a member's existing membership is not displaced.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { BillingError, SIM_OTP_CODE, SimPasskeyDevice, type BillingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
+import { CustomerReadModel } from '../admin/customers.ts';
+import { sha256Url } from '../crypto/hash.ts';
 import { dispatch } from '../server.ts';
+import { signedUp } from '../test-accounts.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaticFlags } from './capabilities.ts';
 
@@ -53,7 +56,7 @@ beforeAll(async () => {
   const offHost = new SimulatorHost();
   off = createApp({ ...base, registry: offHost.registry, flags: new StaticFlags(undefined, { 'billing.stripe': false }) });
   let n = 0;
-  for (const who of ['ben', 'dana', 'tal', 'eli', 'self', 'gil', 'zed']) people[who] = await person(app, `+14155550${100 + n++}`);
+  for (const who of ['ben', 'dana', 'tal', 'eli', 'self', 'gil', 'zed', 'ivy', 'ira', 'uri']) people[who] = await person(app, `+14155550${100 + n++}`);
   people['offBen'] = await person(off, '+14155550199');
   await app.services.plans.ensurePlan('demo-club-us', 'Demo Club US');
   await app.services.plans.createVersion({ planCode: 'demo-club-us', price: money(4_900n, 'USD'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
@@ -142,28 +145,20 @@ describe('the database refuses a second open membership for a member (T-0313)', 
     expect((await make('race-key-0003')).id).not.toBe(first.id);
     expect(await memberships(member)).toBe(2);
   });
-  it('a lost race: the subscription it made is ended, its key is refused afterwards (no replay of the ended one), and a cancel that fails opens a case', async () => {
+  it('a request still at the vendor holds the member: another key is 409 and the vendor is not asked for it', async () => {
     const member = people['zed']!.partyId;
     const funder = people['ben']!.partyId;
     const make = (key: string) => app.services.memberships.create({ idempotencyKey: key, memberPartyId: member, funderPartyId: funder, funderEmail: 'ben@example.com', planCode: 'demo-club-us' }, NOW);
-    // The pre-check passed; another request then wins the member while this one is at the vendor: the index settles it.
     const real = billing.createSubscription.bind(billing);
     const create = vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (...args) => {
-      await make('winner-key-0001');
+      await expect(make('second-key-0001')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
       return real(...args);
     });
-    const cancel = vi.spyOn(billing, 'cancel').mockRejectedValueOnce(new Error('vendor down'));
-    await expect(make('lost-key-0001')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-    expect(cancel).toHaveBeenCalledTimes(1);
-    expect(cancel.mock.calls[0]![2].length).toBeLessThanOrEqual(128);
+    const cancel = vi.spyOn(billing, 'cancel');
+    expect((await make('first-key-0001')).status).toBe('active');
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(cancel).not.toHaveBeenCalled();
     expect(await memberships(member)).toBe(1);
-    expect((await db.query(`select 1 from ops.case where kind = 'membership_orphan_subscription'`)).rows).toHaveLength(1);
-    // The winner ends; the lost key is still refused, and the vendor is not asked (it would replay the ended subscription).
-    const winner = (await app.services.memberships.byKey('winner-key-0001'))!;
-    await app.services.memberships.setStatus(winner.id, 'cancelled', NOW);
-    create.mockClear();
-    await expect(make('lost-key-0001')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
-    expect(create).not.toHaveBeenCalled();
     create.mockRestore();
     cancel.mockRestore();
   });
@@ -289,4 +284,320 @@ describe('the lost-race key against a reference model (T-0770 differential)', ()
     }
     cancel.mockRestore();
   }, 120_000);
+});
+
+// T-2025 (REQ-BIL-002, REQ-BIL-003): the request is on record before the vendor is asked, so a key is sent with the same parameters every time.
+describe('one subscription per request, also after an answer that never came (T-2025)', () => {
+  const MINUTE = 60_000;
+  const HOUR = 60 * MINUTE;
+  const at = (ms: number) => new Date(NOW.getTime() + ms);
+  const party = () => uuidv7(NOW);
+  const make = (key: string, member: string, funder: string, now = NOW) =>
+    app.services.memberships.create({ idempotencyKey: key, memberPartyId: member, funderPartyId: funder, funderEmail: 'f@example.com', planCode: 'demo-club-us' }, now);
+  const sweep = (now: Date) => app.services.memberships.finishUnfinished(now);
+  const rows = async (member: string) =>
+    (await db.query<{ id: string; status: string; cancelled_at: unknown }>('select id, status, cancelled_at from billing.membership where member_party_id = $1 order by created_at, id', [member])).rows;
+  const refs = async (member: string) =>
+    (await db.query<{ external_id: string }>(`select x.external_id from billing.membership m join ops.external_ref x on x.entity_type = 'membership' and x.entity_id = m.id where m.member_party_id = $1`, [member])).rows.map((r) => r.external_id);
+  const casesFor = async (id: string) => (await db.query<{ kind: string }>('select kind from ops.case where dedupe_key = $1', [`membership-unfinished:${id}`])).rows;
+  const callsFor = (spy: { mock: { calls: unknown[][] } }, key: string) => spy.mock.calls.filter((c) => c[1] === key);
+  /** The vendor makes the subscription and its answer never arrives. `made` collects what it made. */
+  const loseAnswer = () => {
+    const real = billing.createSubscription.bind(billing);
+    const made: string[] = [];
+    const spy = vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (input, key) => {
+      made.push((await real(input, key)).subscriptionId);
+      throw new BillingError('PROVIDER_UNAVAILABLE', 'no answer');
+    });
+    return { spy, made };
+  };
+  /** A request left unfinished at `now`. */
+  async function unfinished(key: string, now = NOW, member = party(), funder = party()) {
+    const lost = loseAnswer();
+    await expect(make(key, member, funder, now)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    return { ...lost, member, funder, id: (await rows(member)).at(-1)!.id };
+  }
+  afterEach(() => vi.restoreAllMocks());
+
+  it('the request is on record, with what will be sent, before the vendor is asked', async () => {
+    const [member, funder] = [party(), party()];
+    const real = billing.createSubscription.bind(billing);
+    let seen: unknown;
+    vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (input, key) => {
+      seen = (await db.query(`select idempotency_key, funder_party_id, plan_code, plan_version, status, term_months, price_minor::text as price_minor, currency from billing.membership where member_party_id = $1`, [member])).rows;
+      expect(input.startedAt).toBe(NOW.toISOString());
+      return real(input, key);
+    });
+    await make('t2025-record-01', member, funder);
+    expect(seen).toEqual([{ idempotency_key: 't2025-record-01', funder_party_id: funder, plan_code: 'demo-club-us', plan_version: 1, status: 'incomplete', term_months: 10, price_minor: '4900', currency: 'USD' }]);
+  });
+
+  it('a lost answer: the same key an hour later sends identical parameters and ends with one subscription and one active membership', async () => {
+    const key = 't2025-lost-0001';
+    const u = await unfinished(key);
+    expect(await rows(u.member)).toMatchObject([{ status: 'incomplete' }]);
+    expect(await refs(u.member)).toEqual([]);
+    const done = await make(key, u.member, u.funder, at(HOUR));
+    expect(done).toMatchObject({ id: u.id, status: 'active', createdAt: NOW.toISOString() });
+    expect(u.spy).toHaveBeenCalledTimes(2);
+    expect(u.spy.mock.calls[1]).toEqual(u.spy.mock.calls[0]);
+    expect(await refs(u.member)).toEqual(u.made);
+    expect(await rows(u.member)).toHaveLength(1);
+    // Finished: it answers as before, and the vendor is not asked again.
+    expect((await make(key, u.member, u.funder, at(2 * HOUR))).id).toBe(u.id);
+    expect(u.spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('another key while the request is open is 409 and the vendor is not asked for anything; another funder cannot finish it', async () => {
+    const u = await unfinished('t2025-open-0001');
+    const customer = vi.spyOn(billing, 'createCustomer');
+    await expect(make('t2025-open-0002', u.member, party(), at(HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(make('t2025-open-0001', u.member, party(), at(HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(u.spy).toHaveBeenCalledTimes(1);
+    expect(customer).not.toHaveBeenCalled();
+    expect(await rows(u.member)).toMatchObject([{ status: 'incomplete' }]);
+  });
+
+  it('POST /memberships: a lost answer is 503, another key 409, and the same key then 201, also after the plan was asked for differently', async () => {
+    const who = people['uri']!.partyId;
+    const lost = loseAnswer();
+    expect((await post(app, 'uri', ask('uri'), { key: 't2025-http-0001' })).status).toBe(503);
+    expect((await post(app, 'uri', ask('uri'), { key: 't2025-http-0002' })).status).toBe(409);
+    const done = await post(app, 'uri', ask('uri', { planCode: 'no-such-plan' }), { key: 't2025-http-0001' });
+    expect(done.status).toBe(201);
+    expect(done.body).toMatchObject({ status: 'active', planCode: 'demo-club-us' });
+    expect(lost.spy.mock.calls[1]).toEqual(lost.spy.mock.calls[0]);
+    expect(await refs(who)).toEqual(lost.made);
+  });
+
+  it.each([
+    ['CARD_DECLINED', 'VALIDATION_FAILED'],
+    ['UNKNOWN_PLAN', 'NOT_FOUND'],
+    ['UNKNOWN_CUSTOMER', 'VALIDATION_FAILED'],
+    ['INVALID_REQUEST', 'VALIDATION_FAILED'],
+  ] as const)('a definite refusal (%s) leaves no membership a person sees, and a new key starts again', async (code, answer) => {
+    const [member, funder, key] = [party(), party(), `t2025-refused-${code}`];
+    const create = vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(new BillingError(code, 'refused'));
+    await expect(make(key, member, funder)).rejects.toMatchObject({ code: answer });
+    expect(await rows(member)).toMatchObject([{ status: 'cancelled', cancelled_at: null }]);
+    const id = (await rows(member))[0]!.id;
+    expect(await app.services.memberships.forMember(member)).toBeUndefined();
+    expect(await app.services.memberships.get(id)).toBeUndefined();
+    expect(await app.services.memberships.forParty(member)).toEqual([]);
+    expect(await app.services.memberships.forParty(funder)).toEqual([]);
+    // The same key is that refused request: it is not sent again.
+    await expect(make(key, member, funder, at(MINUTE))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect((await make(`${key}-again`, member, funder, at(MINUTE))).status).toBe('active');
+  });
+
+  it.each([
+    ['an outage or a timeout', new BillingError('PROVIDER_UNAVAILABLE', 'timeout'), { code: 'PROVIDER_UNAVAILABLE' }],
+    ['an answer that does not say', new BillingError('INVALID_STATE', 'key in use'), { code: 'PROVIDER_UNAVAILABLE' }],
+    ['a failure that is not the vendor\'s', new Error('socket closed'), { message: 'socket closed' }],
+  ])('%s keeps the request open', async (name, error, answer) => {
+    const [member, funder, key] = [party(), party(), `t2025-open-${name}`];
+    vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(error);
+    await expect(make(key, member, funder)).rejects.toMatchObject(answer);
+    expect(await rows(member)).toMatchObject([{ status: 'incomplete' }]);
+    await expect(make(`${key}-other`, member, funder)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await make(key, member, funder, at(MINUTE))).status).toBe('active');
+  });
+
+  it('an unfinished request grants nothing: no current membership, list entry, staff view or cancel', async () => {
+    const [member, funder] = [party(), party()];
+    const earlier = await make('t2025-earlier-01', member, funder, at(-HOUR));
+    await app.services.memberships.setStatus(earlier.id, 'cancelled', at(-HOUR));
+    const newFunder = party();
+    const u = await unfinished('t2025-grant-001', NOW, member, newFunder);
+    // The membership that was real stays the one that reads.
+    expect(await app.services.memberships.forMember(member)).toMatchObject({ id: earlier.id, status: 'cancelled' });
+    expect(await app.services.memberships.get(u.id)).toBeUndefined();
+    expect(await app.services.memberships.forParty(newFunder)).toEqual([]);
+    expect((await app.services.memberships.forParty(member)).map((m) => m.id)).toEqual([earlier.id]);
+    const cancel = vi.spyOn(billing, 'cancel');
+    await expect(app.services.memberships.cancel(u.id, newFunder, 't2025-cancel-01')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(cancel).not.toHaveBeenCalled();
+    const staff = new CustomerReadModel({ db } as never) as unknown as {
+      memberships(p: string): Promise<{ id: string }[]>;
+      summary(u: unknown): Promise<{ mode: string }>;
+    };
+    expect((await staff.memberships(member)).map((m) => m.id)).toEqual([earlier.id]);
+    expect(await staff.memberships(newFunder)).toEqual([]);
+    expect((await staff.summary({ partyId: newFunder, phone: '+14155550000', status: 'active', createdAt: NOW.toISOString() })).mode).toBe('member');
+  });
+
+  it('two calls at once with one key are one membership; two keys for one member at once ask the vendor once', async () => {
+    const [member, funder] = [party(), party()];
+    const create = vi.spyOn(billing, 'createSubscription');
+    const [a, b] = await Promise.all([make('t2025-twice-01', member, funder), make('t2025-twice-01', member, funder)]);
+    expect(b.id).toBe(a.id);
+    expect(await rows(member)).toHaveLength(1);
+    expect(await refs(member)).toHaveLength(1);
+    for (const c of create.mock.calls) expect(c).toEqual(create.mock.calls[0]);
+    create.mockClear();
+    const other = party();
+    const results = await Promise.allSettled([make('t2025-keys-001', other, funder), make('t2025-keys-002', other, funder)]);
+    expect(results.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(await rows(other)).toHaveLength(1);
+  });
+
+  it('the same key recorded between this call\'s first look and its check of the member is this request, not another', async () => {
+    const [member, funder, key] = [party(), party(), 't2025-between-1'];
+    const service = app.services.memberships as unknown as { isLostKey(k: string): Promise<boolean> };
+    const real = service.isLostKey.bind(service);
+    let first: { id: string } | undefined;
+    const looked = vi.spyOn(service, 'isLostKey').mockImplementationOnce(async (k) => {
+      first = await make(key, member, funder);
+      return real(k);
+    });
+    expect((await make(key, member, funder)).id).toBe(first!.id);
+    expect(looked).toHaveBeenCalledTimes(2);
+    expect(await refs(member)).toHaveLength(1);
+  });
+
+  it('a subscription answered for a request that was refused meanwhile is ended, its key remembered, and a cancel that fails opens a case', async () => {
+    const [member, funder, key] = [party(), party(), 't2025-answered-late'];
+    const real = billing.createSubscription.bind(billing);
+    let subscriptionId = '';
+    const create = vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (input, k) => {
+      create.mockRejectedValueOnce(new BillingError('CARD_DECLINED', 'refused'));
+      await expect(make(key, member, funder)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+      const s = await real(input, k);
+      subscriptionId = s.subscriptionId;
+      return s;
+    });
+    const cancel = vi.spyOn(billing, 'cancel').mockRejectedValueOnce(new Error('vendor down'));
+    await expect(make(key, member, funder)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(cancel.mock.calls[0]!.slice(0, 2)).toEqual([subscriptionId, 'now']);
+    expect(cancel.mock.calls[0]![2].length).toBeLessThanOrEqual(128);
+    expect((await db.query('select 1 from ops.case where dedupe_key = $1', [`membership-orphan:${subscriptionId}`])).rows).toHaveLength(1);
+    expect(await lostKeys.count(key)).toBe(1);
+    expect(await refs(member)).toEqual([]);
+  });
+
+  describe('the sweep', () => {
+    it('leaves a request of 2 minutes or less to its caller, and finishes an older one with the parameters first sent', async () => {
+      const key = 't2025-sweep-001';
+      const u = await unfinished(key);
+      await sweep(at(2 * MINUTE));
+      expect(callsFor(u.spy, key)).toHaveLength(1);
+      const report = await sweep(at(3 * MINUTE));
+      expect(report.finished).toBeGreaterThanOrEqual(1);
+      expect(callsFor(u.spy, key)).toHaveLength(2);
+      expect(callsFor(u.spy, key)[1]).toEqual(callsFor(u.spy, key)[0]);
+      expect(await rows(u.member)).toMatchObject([{ status: 'active' }]);
+      expect(await refs(u.member)).toEqual(u.made);
+    });
+
+    it('sends a request of under 23 hours and never one of 23 hours or more: that opens one case, however often it runs or is asked', async () => {
+      await sweep(at(HOUR));
+      const young = await unfinished('t2025-young-001');
+      young.spy.mockRestore();
+      const old = await unfinished('t2025-old-0001', at(-1));
+      await sweep(at(23 * HOUR - 1));
+      expect(callsFor(old.spy, 't2025-old-0001')).toHaveLength(1);
+      expect(await rows(young.member)).toMatchObject([{ status: 'active' }]);
+      expect(await casesFor(young.id)).toEqual([]);
+      expect(await casesFor(old.id)).toEqual([{ kind: 'membership_orphan_subscription' }]);
+      expect((await sweep(at(30 * HOUR))).cased).toBe(0);
+      await expect(make('t2025-old-0001', old.member, old.funder, at(30 * HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      await expect(make('t2025-old-0002', old.member, old.funder, at(30 * HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(callsFor(old.spy, 't2025-old-0001')).toHaveLength(1);
+      expect(await casesFor(old.id)).toHaveLength(1);
+      expect(await rows(old.member)).toMatchObject([{ status: 'incomplete' }]);
+    });
+
+    it('old requests that already have their case do not keep a later one from getting its own', async () => {
+      await sweep(at(30 * HOUR));
+      const add = (name: string, n: number, createdAt: Date) =>
+        db.query(
+          `insert into billing.membership (id, idempotency_key, member_party_id, funder_party_id, plan_code, plan_version, status, term_months, price_minor, currency, created_at, updated_at)
+           select gen_random_uuid(), $1 || i, gen_random_uuid(), gen_random_uuid(), 'demo-club-us', 1, 'incomplete', 10, 4900, 'USD', $3::timestamptz, $3::timestamptz from generate_series(1, $2::int) i`,
+          [name, n, createdAt],
+        );
+      await add('t2025-batch-first-', 100, at(HOUR));
+      expect((await sweep(at(30 * HOUR))).cased).toBe(100);
+      await add('t2025-batch-later-', 1, at(2 * HOUR));
+      expect((await sweep(at(30 * HOUR))).cased).toBe(1);
+    });
+
+    it('a caller repeating a 23-hour-old request before any sweep opens the case too', async () => {
+      const u = await unfinished('t2025-caller-old');
+      await expect(make('t2025-caller-old', u.member, u.funder, at(23 * HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(u.spy).toHaveBeenCalledTimes(1);
+      expect(await casesFor(u.id)).toHaveLength(1);
+    });
+
+    it('one request that fails does not stop the others; a definite refusal frees the member', async () => {
+      await sweep(at(HOUR));
+      const first = await unfinished('t2025-many-001', at(0));
+      first.spy.mockRestore();
+      const second = await unfinished('t2025-many-002', at(1));
+      second.spy.mockRestore();
+      const third = await unfinished('t2025-many-003', at(2));
+      third.spy.mockRestore();
+      vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(new BillingError('PROVIDER_UNAVAILABLE', 'down')).mockRejectedValueOnce(new BillingError('CARD_DECLINED', 'refused'));
+      expect(await sweep(at(HOUR))).toEqual({ finished: 1, failed: 2, cased: 0 });
+      expect(await rows(first.member)).toMatchObject([{ status: 'incomplete' }]);
+      expect(await rows(second.member)).toMatchObject([{ status: 'cancelled', cancelled_at: null }]);
+      expect(await rows(third.member)).toMatchObject([{ status: 'active' }]);
+      await sweep(at(HOUR));
+    });
+  });
+
+  describe('a funder\'s invite', () => {
+    async function invite(token: string): Promise<string> {
+      const id = uuidv7(NOW);
+      await db.query(
+        `insert into billing.funder_invite (id, idempotency_key, funder_party_id, member_name, contact_kind, contact, plan_code, plan_version, token_hash, status, expires_at, last_sent_at, created_at)
+         values ($1, $2, $3, 'Member', 'phone', $4, 'demo-club-us', 1, $5, 'open', $6, $7, $7)`,
+        [id, `invite-${token}`, people['ben']!.partyId, `+1555${token.slice(-7)}`, sha256Url(token), at(86_400_000), NOW],
+      );
+      return id;
+    }
+    const accept = (who: string, token: string) =>
+      dispatch(app, { method: 'POST', url: `/v1/funder-invites/${token}/accept`, headers: { authorization: `Bearer ${people[who]!.access}`, 'idempotency-key': `accept-${who}-${token}` }, rawBody: '', now: NOW });
+    const state = async (id: string) => (await db.query<{ status: string; member_party_id: string | null; membership_id: string | null }>('select status, member_party_id, membership_id from billing.funder_invite where id = $1', [id])).rows[0]!;
+
+    it('after a lost answer only the same member finishes it: another is 409 and the vendor is not asked', async () => {
+      const token = 'token-t2025-0000001';
+      const id = await invite(token);
+      const lost = loseAnswer();
+      expect((await accept('ivy', token)).status).toBe(503);
+      expect((await accept('ira', token)).status).toBe(409);
+      expect(lost.spy).toHaveBeenCalledTimes(1);
+      expect(await state(id)).toMatchObject({ status: 'open' });
+      expect((await accept('ivy', token)).status).toBe(200);
+      expect(await refs(people['ivy']!.partyId)).toEqual(lost.made);
+      expect(await state(id)).toMatchObject({ status: 'accepted', member_party_id: people['ivy']!.partyId });
+    });
+
+    it('a request the sweep finishes leaves its invite accepted by that member', async () => {
+      const token = 'token-t2025-0000002';
+      const id = await invite(token);
+      loseAnswer();
+      expect((await accept('ira', token)).status).toBe(503);
+      await sweep(at(3 * MINUTE));
+      const [m] = await rows(people['ira']!.partyId);
+      expect(await state(id)).toEqual({ status: 'accepted', member_party_id: people['ira']!.partyId, membership_id: m!.id });
+    });
+
+    it('a declined card leaves the invite open and the next acceptance is a new request', async () => {
+      const token = 'token-t2025-0000003';
+      const id = await invite(token);
+      const create = vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(new BillingError('CARD_DECLINED', 'refused')).mockRejectedValueOnce(new BillingError('CARD_DECLINED', 'refused'));
+      const member = await signedUp(app.services.identity, party());
+      people['fresh'] = { partyId: member, access: (await app.services.tokens.issue({ partyId: member, roles: ['member'], deviceId: 'd-t2025' })).accessToken, stepUp: '' };
+      expect((await accept('fresh', token)).status).toBe(422);
+      expect((await accept('fresh', token)).status).toBe(422);
+      expect(await state(id)).toMatchObject({ status: 'open' });
+      expect((await accept('fresh', token)).status).toBe(200);
+      expect(create.mock.calls.map((c) => c[1])).toEqual([`funder-invite:${id}`, `funder-invite:${id}:2`, `funder-invite:${id}:3`]);
+      expect(await refs(member)).toHaveLength(1);
+      expect(await state(id)).toMatchObject({ status: 'accepted', member_party_id: member });
+    });
+  });
 });

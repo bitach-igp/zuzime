@@ -209,8 +209,12 @@ export class FunderInvites {
       return { invite: view(r, now), membership: (await this.d.memberships.get(r.membership_id))! };
     }
     if (status !== 'open') throw new DomainError('IDEMPOTENCY_CONFLICT', `This invite is ${status}`);
-    // A declined card throws here (422) before anything is written: the invite stays open.
-    const membership = await this.d.memberships.create({ idempotencyKey: `funder-invite:${r.id}`, memberPartyId, funderPartyId: r.funder_party_id, funderEmail: payerEmail(r.funder_party_id), planCode: r.plan_code, planVersion: r.plan_version }, now);
+    // A declined card throws here (422) and leaves no membership: the invite stays open, and the next try is a new request (T-2025).
+    const key = await this.d.memberships.keyFor(`funder-invite:${r.id}`);
+    // A request still unfinished, or finished with the invite still open, is its own member's.
+    const held = await this.d.memberships.byKey(key);
+    if (held && held.memberPartyId !== memberPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This invite was already accepted');
+    const membership = await this.d.memberships.create({ idempotencyKey: key, memberPartyId, funderPartyId: r.funder_party_id, funderEmail: payerEmail(r.funder_party_id), planCode: r.plan_code, planVersion: r.plan_version }, now);
     await this.d.db.query(`update billing.funder_invite set status = 'accepted', member_party_id = $2, membership_id = $3, decided_at = $4 where id = $1 and status = 'open'`, [r.id, memberPartyId, membership.id, now]);
     return { invite: view((await this.row(r.id))!, now), membership };
   }

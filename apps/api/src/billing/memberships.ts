@@ -1,9 +1,12 @@
 // Memberships (T-0302): createMembership starts a subscription at the BillingPort (vendor ref in
 // ops.external_ref) and pins the plan version. Status mirrors the vendor via webhooks (T-0303).
+// T-2025: the request is on record as `incomplete` before the vendor is asked, and is finished (`active`, linked) by its caller or by the
+// worker's sweep, always with the parameters on the row. A refused one is kept as `cancelled` with no `cancelled_at`: it never was a
+// membership. Neither reads as a membership (`A_MEMBERSHIP`).
 // T-0310 (REQ-BIL-004): the funder lists the memberships they pay for and cancels one at the end of the paid period;
 // until then it stays active and reads as ending on `cancelAt`, and the member keeps every unit of money loaded.
 import { createHash } from 'node:crypto';
-import { DomainError, uuidv7, type Currency, type Money } from '@zuz/domain';
+import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { BillingError, type BillingPort } from '@zuz/ports';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
@@ -36,12 +39,29 @@ interface Row {
   cancel_at: string | Date | null;
   dunning_attempts: number;
   created_at: string | Date;
+  idempotency_key: string;
+  cancelled_at: string | Date | null;
 }
 
 /** `ops.workflow_marker` kind of a key whose subscription a lost race ended (T-0770); the claim is the key. */
 const LOST_KEY_KIND = 'membership_lost_key';
-/** The ops case of a subscription at the billing provider with no membership here. */
+/** The ops case of a subscription that is, or may be (T-2025: a request never confirmed), at the billing provider with no membership here. */
 export const ORPHAN_SUBSCRIPTION_CASE = 'membership_orphan_subscription';
+
+/** The rows of billing.membership that are memberships: not a request still unfinished, nor one the provider refused (T-2025). */
+export const A_MEMBERSHIP = `status <> 'incomplete' and (status <> 'cancelled' or cancelled_at is not null)`;
+
+/** A request younger than this is left to its caller. */
+const SWEEP_AFTER_MS = 2 * 60_000;
+/** The provider keeps a key for 24 hours; from this age on nothing is sent under it again. */
+const KEY_KEPT_MS = 23 * 3_600_000;
+const SWEEP_BATCH = 100;
+/** Failures that say the provider made nothing. */
+const REFUSALS: ReadonlySet<BillingError['code']> = new Set(['CARD_DECLINED', 'UNKNOWN_CUSTOMER', 'UNKNOWN_PLAN', 'INVALID_REQUEST']);
+const REFUSED = 'The billing provider refused that request; use a new Idempotency-Key';
+/** The dedupe key of an unconfirmed request's case is this and the membership's id. */
+const UNFINISHED_CASE_KEY = 'membership-unfinished:';
+const isRefused = (r: Row): boolean => r.status === 'cancelled' && r.cancelled_at === null;
 
 export class MembershipService {
   private readonly db: Database;
@@ -59,54 +79,125 @@ export class MembershipService {
 
   /** `planVersion` pins a version chosen earlier (a funder's invite, T-0307); otherwise the one offered now. */
   async create(input: { idempotencyKey: string; memberPartyId: string; funderPartyId: string; funderEmail: string; planCode: string; planVersion?: number; termMonths?: number }, now: Date): Promise<Membership> {
-    const existing = await this.byKey(input.idempotencyKey);
-    // A key is its funder's: another caller reusing it is a conflict, never the first caller's membership handed back.
-    if (existing && existing.funderPartyId !== input.funderPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'That idempotency key was used for another request');
-    if (existing) return existing;
+    const existing = await this.rowByKey(input.idempotencyKey);
+    if (existing) return this.repeat(existing, input.funderPartyId, now);
     // A key whose subscription was ended because the member was taken is never sent to the vendor again: the vendor would replay the ended one.
     if (await this.isLostKey(input.idempotencyKey)) {
       throw new DomainError('IDEMPOTENCY_CONFLICT', 'That request was refused because the member already had a membership; use a new Idempotency-Key');
     }
-    // Before any vendor call, so the common conflict never starts a subscription (the index below settles the true race).
-    if ((await this.db.query(`select 1 from billing.membership where member_party_id = $1 and status <> 'cancelled' limit 1`, [input.memberPartyId])).rows[0]) {
+    // Before any vendor call, so the common conflict never reaches it (the index below settles the true race). The same key recorded a
+    // moment ago is this request, not another.
+    if ((await this.db.query(`select 1 from billing.membership where member_party_id = $1 and status <> 'cancelled' and idempotency_key <> $2 limit 1`, [input.memberPartyId, input.idempotencyKey])).rows[0]) {
       throw new DomainError('IDEMPOTENCY_CONFLICT', 'That member already has a membership');
     }
     const pinned = input.planVersion === undefined ? undefined : await this.plans.get(input.planCode, input.planVersion);
     if (input.planVersion !== undefined && !pinned) throw new DomainError('NOT_FOUND', `No plan version ${input.planCode} v${input.planVersion}`);
     const plan = pinned ?? (await this.plans.current(input.planCode, now));
     const termMonths = input.termMonths ?? plan.termMonths;
-    const id = uuidv7(now);
+    await this.ensureCustomer(input.funderPartyId, input.funderEmail);
 
-    // Vendor first (idempotent on our key), then our row; a crash in between replays safely.
-    const customerId = await this.ensureCustomer(input.funderPartyId, input.funderEmail);
+    // On record before the subscription is asked for: the row holds the member, and everything the vendor is sent.
+    try {
+      await this.db.query(
+        `insert into billing.membership (id, idempotency_key, member_party_id, funder_party_id, plan_code, plan_version, status, term_months, price_minor, currency, created_at, updated_at)
+         values ($1, $2, $3, $4, $5, $6, 'incomplete', $7, $8, $9, $10, $10)`,
+        [uuidv7(now), input.idempotencyKey, input.memberPartyId, input.funderPartyId, plan.planCode, plan.version, termMonths, plan.price.minor.toString(), plan.price.currency, now],
+      );
+    } catch (e) {
+      if (!isPgError(e, PG.UNIQUE_VIOLATION)) throw e;
+      // The same key racing itself, or the member taken by another request in the meantime.
+      const raced = await this.rowByKey(input.idempotencyKey);
+      if (raced) return this.repeat(raced, input.funderPartyId, now);
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'That member already has a membership');
+    }
+    return this.finish((await this.rowByKey(input.idempotencyKey))!, now);
+  }
+
+  /** A key already on record: its funder's only. An unfinished request is finished, a finished one answers as before. */
+  private async repeat(row: Row, funderPartyId: string, now: Date): Promise<Membership> {
+    // Another caller reusing a key is a conflict, never the first caller's membership handed back.
+    if (row.funder_party_id !== funderPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'That idempotency key was used for another request');
+    if (row.status === 'incomplete') return this.finish(row, now);
+    if (isRefused(row)) throw new DomainError('IDEMPOTENCY_CONFLICT', REFUSED);
+    return toMembership(row);
+  }
+
+  /**
+   * Asks the vendor for the recorded request's subscription, under its key and with only what the row holds, then makes the row
+   * `active` and links the subscription in one transaction. A refusal frees the member; any other failure leaves the request open.
+   */
+  private async finish(row: Row, now: Date): Promise<Membership> {
+    const startedAt = new Date(row.created_at);
+    if (now.getTime() - startedAt.getTime() >= KEY_KEPT_MS) {
+      await this.openUnfinishedCase(row, now);
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'This request can no longer be completed; our team will look into it');
+    }
+    const customerId = await this.customerOf(row.funder_party_id);
+    if (!customerId) throw new Error('A recorded membership request has no billing customer');
     let subscriptionId: string;
     try {
-      subscriptionId = (await this.billing.createSubscription({ customerId, planCode: plan.planCode, price: plan.price, termMonths }, input.idempotencyKey)).subscriptionId;
+      const price: Money = { minor: BigInt(row.price_minor), currency: row.currency };
+      subscriptionId = (await this.billing.createSubscription({ customerId, planCode: row.plan_code, price, termMonths: row.term_months, startedAt: startedAt.toISOString() }, row.idempotency_key)).subscriptionId;
     } catch (e) {
+      if (!(e instanceof BillingError)) throw e;
+      if (!REFUSALS.has(e.code)) throw new DomainError('PROVIDER_UNAVAILABLE', 'Billing did not confirm the request; send it again with the same Idempotency-Key');
+      await this.db.query(`update billing.membership set status = 'cancelled', updated_at = $2 where id = $1 and status = 'incomplete'`, [row.id, now]);
       throw mapBillingError(e);
     }
 
-    try {
-      await this.db.transaction(async (tx) => {
-        await tx.query(
-          `insert into billing.membership (id, idempotency_key, member_party_id, funder_party_id, plan_code, plan_version, status, term_months, price_minor, currency, created_at, updated_at)
-           values ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $10)`,
-          [id, input.idempotencyKey, input.memberPartyId, input.funderPartyId, plan.planCode, plan.version, termMonths, plan.price.minor.toString(), plan.price.currency, now],
-        );
-        await tx.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('membership', $1, 'stripe', $2)`, [id, subscriptionId]);
-      });
-    } catch (e) {
-      if (isPgError(e, PG.UNIQUE_VIOLATION)) {
-        // The same key racing itself: the winner's membership. Otherwise the member got another membership first (T-0313): the subscription
-        // made above is ended at once, so no recurring charge is left, and the caller is told the member is taken.
-        const winner = await this.byKey(input.idempotencyKey);
-        if (winner) return winner;
-        await this.endLostSubscription(input.idempotencyKey, input.memberPartyId, subscriptionId, now);
-        throw new DomainError('IDEMPOTENCY_CONFLICT', 'That member already has a membership');
+    await this.db.transaction(async (tx) => {
+      const made = await tx.query(`update billing.membership set status = 'active', updated_at = $2 where id = $1 and status = 'incomplete'`, [row.id, now]);
+      if (!made.rowCount) return;
+      await tx.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('membership', $1, 'stripe', $2)`, [row.id, subscriptionId]);
+      // A request made by accepting a funder's invite (T-0307) leaves it accepted, whoever finishes it.
+      const inviteId = /^funder-invite:([^:]+)/.exec(row.idempotency_key)?.[1];
+      if (inviteId && isUuidShape(inviteId)) {
+        await tx.query(`update billing.funder_invite set status = 'accepted', member_party_id = $3, membership_id = $4, decided_at = $5 where id = $1 and funder_party_id = $2 and status = 'open'`, [inviteId, row.funder_party_id, row.member_party_id, row.id, now]);
       }
-      throw e;
+    });
+    const done = (await this.rowByKey(row.idempotency_key))!;
+    // Another call under this key was refused meanwhile: there is no membership for the subscription this one was answered.
+    if (isRefused(done)) {
+      await this.endLostSubscription(row.idempotency_key, row.member_party_id, subscriptionId, now);
+      throw new DomainError('IDEMPOTENCY_CONFLICT', REFUSED);
     }
-    return (await this.byKey(input.idempotencyKey))!;
+    return toMembership(done);
+  }
+
+  /**
+   * The worker's sweep: finishes each request older than 2 minutes whose key the vendor still keeps, and opens one case for each one it
+   * no longer does. One request's failure leaves the others to run.
+   */
+  async finishUnfinished(now: Date): Promise<{ finished: number; failed: number; cased: number }> {
+    const report = { finished: 0, failed: 0, cased: 0 };
+    const kept = new Date(now.getTime() - KEY_KEPT_MS);
+    const due = await this.db.query<Row>(`select * from billing.membership where status = 'incomplete' and created_at < $1 and created_at > $2 order by created_at limit ${SWEEP_BATCH}`, [new Date(now.getTime() - SWEEP_AFTER_MS), kept]);
+    for (const row of due.rows) {
+      try {
+        await this.finish(row, now);
+        report.finished += 1;
+      } catch {
+        report.failed += 1;
+      }
+    }
+    const old = await this.db.query<Row>(
+      `select * from billing.membership m where status = 'incomplete' and created_at <= $1
+          and not exists (select 1 from ops.case c where c.dedupe_key = $2 || m.id::text) order by created_at limit ${SWEEP_BATCH}`,
+      [kept, UNFINISHED_CASE_KEY],
+    );
+    for (const row of old.rows) if (await this.openUnfinishedCase(row, now)) report.cased += 1;
+    return report;
+  }
+
+  private openUnfinishedCase(row: Row, now: Date): Promise<boolean> {
+    return openCase(this.db, { kind: ORPHAN_SUBSCRIPTION_CASE, dedupeKey: `${UNFINISHED_CASE_KEY}${row.id}`, severity: 'high', payload: { membershipId: row.id, memberPartyId: row.member_party_id, funderPartyId: row.funder_party_id, reason: 'REQUEST_UNCONFIRMED' }, now });
+  }
+
+  /** The key of the next try of a request that has one name (a funder's invite): the name, then `name:2`, `name:3` after each refusal. */
+  async keyFor(name: string): Promise<string> {
+    const r = await this.db.query<{ n: number }>(`select count(*)::int as n from billing.membership where (idempotency_key = $1 or idempotency_key like $1 || ':%') and status = 'cancelled' and cancelled_at is null`, [name]);
+    const refused = r.rows[0]!.n;
+    return refused ? `${name}:${refused + 1}` : name;
   }
 
   /**
@@ -115,9 +206,8 @@ export class MembershipService {
    * who already holds a membership is not displaced by it (409).
    */
   async createForCaller(input: { idempotencyKey: string; callerPartyId: string; memberPartyId: string; funderEmail: string; planCode: string; termMonths?: number }, now: Date): Promise<Membership> {
-    const existing = await this.byKey(input.idempotencyKey);
-    if (existing && existing.funderPartyId !== input.callerPartyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'That idempotency key was used for another request');
-    if (existing) return existing;
+    const existing = await this.rowByKey(input.idempotencyKey);
+    if (existing) return this.repeat(existing, input.callerPartyId, now);
     if (input.memberPartyId !== input.callerPartyId) {
       const invited = await this.db.query(`select 1 from billing.funder_invite where funder_party_id = $1 and member_party_id = $2 and status = 'accepted' limit 1`, [input.callerPartyId, input.memberPartyId]);
       if (!invited.rows[0]) throw new DomainError('FORBIDDEN', 'You can start a membership for yourself or for a member who accepted your invite');
@@ -159,18 +249,23 @@ export class MembershipService {
   }
 
   async get(id: string): Promise<Membership | undefined> {
-    const r = await this.db.query<Row>('select * from billing.membership where id = $1', [id]);
+    const r = await this.db.query<Row>(`select * from billing.membership where id = $1 and ${A_MEMBERSHIP}`, [id]);
     return r.rows[0] ? toMembership(r.rows[0]) : undefined;
   }
 
+  /** The request recorded under this key, whatever became of it. */
   async byKey(key: string): Promise<Membership | undefined> {
-    const r = await this.db.query<Row>('select * from billing.membership where idempotency_key = $1', [key]);
-    return r.rows[0] ? toMembership(r.rows[0]) : undefined;
+    const row = await this.rowByKey(key);
+    return row ? toMembership(row) : undefined;
+  }
+
+  private async rowByKey(key: string): Promise<Row | undefined> {
+    return (await this.db.query<Row>('select * from billing.membership where idempotency_key = $1', [key])).rows[0];
   }
 
   /** The member's current membership (one active-ish membership per member). */
   async forMember(memberPartyId: string): Promise<Membership | undefined> {
-    const r = await this.db.query<Row>(`select * from billing.membership where member_party_id = $1 order by (status = 'active') desc, created_at desc limit 1`, [memberPartyId]);
+    const r = await this.db.query<Row>(`select * from billing.membership where member_party_id = $1 and ${A_MEMBERSHIP} order by (status = 'active') desc, created_at desc limit 1`, [memberPartyId]);
     return r.rows[0] ? toMembership(r.rows[0]) : undefined;
   }
 
@@ -188,9 +283,9 @@ export class MembershipService {
     );
   }
 
-  /** The memberships the party pays for and the one they hold, newest first; none still being set up. */
+  /** The memberships the party pays for and the one they hold, newest first; none still being set up, none refused. */
   async forParty(partyId: string): Promise<(Membership & { role: 'funder' | 'member' })[]> {
-    const r = await this.db.query<Row>(`select * from billing.membership where (funder_party_id = $1 or member_party_id = $1) and status <> 'incomplete' order by created_at desc, id desc limit 50`, [partyId]);
+    const r = await this.db.query<Row>(`select * from billing.membership where (funder_party_id = $1 or member_party_id = $1) and ${A_MEMBERSHIP} order by created_at desc, id desc limit 50`, [partyId]);
     return r.rows.map((x) => ({ ...toMembership(x), role: x.funder_party_id === partyId ? ('funder' as const) : ('member' as const) }));
   }
 
@@ -241,6 +336,8 @@ function mapBillingError(e: unknown): Error {
     if (e.code === 'CARD_DECLINED') return new DomainError('VALIDATION_FAILED', 'The card was declined; try another payment method');
     if (e.code === 'PROVIDER_UNAVAILABLE') return new DomainError('PROVIDER_UNAVAILABLE', 'Billing is temporarily unavailable');
     if (e.code === 'UNKNOWN_PLAN') return new DomainError('NOT_FOUND', 'Plan not found');
+    if (e.code === 'UNKNOWN_CUSTOMER') return new DomainError('VALIDATION_FAILED', 'The saved payment method is not known; save one again');
+    if (e.code === 'INVALID_REQUEST') return new DomainError('VALIDATION_FAILED', 'Billing refused the request');
     if (e.code === 'INVALID_STATE') return new DomainError('IDEMPOTENCY_CONFLICT', 'The billing provider already ended this subscription');
   }
   return e as Error;
