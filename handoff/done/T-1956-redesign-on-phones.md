@@ -17,3 +17,6 @@ Steps (from repo root, PowerShell on Windows):
 14. Stop both windows with Ctrl-C, then: adb reverse --remove-all
 Expected: on the balance card the gradient, the two facets and the rounded corners are drawn and nothing bleeds past a corner; the shadows show on the card and the main buttons; nothing sits under a notch or the navigation bar, top or bottom; on the amount step the keyboard covers neither the amount nor Continue; at the largest text size nothing is cut, overlaps or breaks inside a word and the last button can be reached; Hebrew mirrors, numbers stay left to right and the sign stays with its number; TalkBack says the balance with its currency, each action by name and the typed amount once.
 Report back: commit the pictures in the folder handoff/done/T-1956/ (not directly in handoff/done/, where every PNG must be listed in the screenshot manifest), and one line for each point that differs, with the phone model and its system version. The pictures show the seeded persona only. If the phone, adb or a sign-in is missing, write Blocked.
+
+## Blocked
+Needs a physical Android phone with the development build, USB debugging and TalkBack; adb is not installed on the PC and no phone is attached, so none of the steps can run. Needs Zvi by hand. (2026-12-24, desktop checker)
