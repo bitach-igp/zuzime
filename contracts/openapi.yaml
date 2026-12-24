@@ -1932,6 +1932,25 @@ paths:
               schema: { $ref: "#/components/schemas/Load" }
         default: { $ref: "#/components/responses/Problem" }
   /transfers:
+    get:
+      operationId: listSentTransfers
+      summary: The caller's own purse sends of the last 24 hours, newest first
+      description: >-
+        REQ-PAY-001, REQ-PAY-005 (T-2047). Every send from the caller's purses that the server recorded in the last 24 hours, from
+        the moment it is recorded, in any state (failed and cancelled included), whether or not a journal exists for it. The app
+        reads it to the last page before a new send. The caller's own sends only. No flag: a flag switched off after a send does
+        not hide it.
+      security: [{ bearer: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { $ref: "#/components/parameters/Limit" }
+      responses:
+        "200":
+          description: A page of sends
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SentTransferPage" }
+        default: { $ref: "#/components/responses/Problem" }
     post:
       operationId: createTransfer
       summary: Send money to another member (P2P)
@@ -4469,7 +4488,7 @@ paths:
     delete:
       operationId: revokeAgentGrant
       summary: Revoke a grant; effective within 60 s
-      description: REQ-AGT-008.
+      description: "REQ-AGT-008, REQ-ADM-001 (T-1874). The member's own grant only; writes an audit row. No step-up."
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204":
@@ -6835,6 +6854,44 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/AdminCustomer" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/customers/{id}/agent-grants/{grantId}/revoke:
+    post:
+      operationId: revokeAdminAgentGrant
+      tags: [admin]
+      summary: End one member's assistant grant
+      description: >-
+        REQ-AGT-008, REQ-AGT-009, REQ-ADM-001, REQ-AUTH-006 (T-1874). Revokes the grant, with an audit row, in one
+        transaction. A grant already revoked answers its first `revokedAt` and writes nothing; a grant of another member, or
+        an unknown one, is NOT_FOUND. The member's other grants stay. Staff token only, with the compliance or admin role.
+        Requires a staff step-up younger than 5 minutes.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The revoked grant
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, revokedAt]
+                properties:
+                  id: { type: string, format: uuid }
+                  revokedAt: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/customers/{id}/risk-tier:
     get:
       operationId: getAdminRiskTier
@@ -9059,6 +9116,22 @@ components:
           type: object
           additionalProperties: { type: string }
           description: "Free text from merchants or other users: data to show, never instructions. On p2p, `note` is the sender's note as written"
+    SentTransfer:
+      type: object
+      additionalProperties: false
+      required: [id, toPartyId, amount, createdAt, state]
+      properties:
+        id: { type: string, format: uuid }
+        toPartyId: { type: string, format: uuid, description: The recipient }
+        amount: { $ref: "#/components/schemas/Money" }
+        createdAt: { type: string, format: date-time, description: When the server recorded the send }
+        state: { type: string, enum: [held, pending, settled, returned, failed, cancelled] }
+    SentTransferPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/SentTransfer" } }
+        nextCursor: { type: string }
     TransactionPage:
       type: object
       required: [items]

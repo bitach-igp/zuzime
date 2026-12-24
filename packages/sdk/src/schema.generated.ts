@@ -724,6 +724,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/customers/{id}/agent-grants/{grantId}/revoke": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * End one member's assistant grant
+         * @description REQ-AGT-008, REQ-AGT-009, REQ-ADM-001, REQ-AUTH-006 (T-1874). Revokes the grant, with an audit row, in one transaction. A grant already revoked answers its first `revokedAt` and writes nothing; a grant of another member, or an unknown one, is NOT_FOUND. The member's other grants stay. Staff token only, with the compliance or admin role. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["revokeAdminAgentGrant"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/customers/{id}/risk-tier": {
         readonly parameters: {
             readonly query?: never;
@@ -2008,7 +2028,7 @@ export interface paths {
         readonly post?: never;
         /**
          * Revoke a grant; effective within 60 s
-         * @description REQ-AGT-008.
+         * @description REQ-AGT-008, REQ-ADM-001 (T-1874). The member's own grant only; writes an audit row. No step-up.
          */
         readonly delete: operations["revokeAgentGrant"];
         readonly options?: never;
@@ -5465,7 +5485,11 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * The caller's own purse sends of the last 24 hours, newest first
+         * @description REQ-PAY-001, REQ-PAY-005 (T-2047). Every send from the caller's purses that the server recorded in the last 24 hours, from the moment it is recorded, in any state (failed and cancelled included), whether or not a journal exists for it. The app reads it to the last page before a new send. The caller's own sends only. No flag: a flag switched off after a send does not hide it.
+         */
+        readonly get: operations["listSentTransfers"];
         readonly put?: never;
         /**
          * Send money to another member (P2P)
@@ -8297,6 +8321,27 @@ export interface components {
             /** @enum {string} */
             readonly status: "invited" | "verified" | "active" | "declined" | "removed";
         };
+        readonly SentTransfer: {
+            readonly amount: components["schemas"]["Money"];
+            /**
+             * Format: date-time
+             * @description When the server recorded the send
+             */
+            readonly createdAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly state: "held" | "pending" | "settled" | "returned" | "failed" | "cancelled";
+            /**
+             * Format: uuid
+             * @description The recipient
+             */
+            readonly toPartyId: string;
+        };
+        readonly SentTransferPage: {
+            readonly items: readonly components["schemas"]["SentTransfer"][];
+            readonly nextCursor?: string;
+        };
         readonly ServiceStatus: {
             readonly capabilities: {
                 readonly card: components["schemas"]["CapabilityState"];
@@ -9963,6 +10008,47 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AdminCustomer"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly revokeAdminAgentGrant: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly grantId: string;
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The revoked grant */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        /** Format: uuid */
+                        readonly id: string;
+                        /** Format: date-time */
+                        readonly revokedAt: string;
+                    };
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -17702,6 +17788,30 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["ServiceStatus"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listSentTransfers: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly limit?: components["parameters"]["Limit"];
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of sends */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SentTransferPage"];
                 };
             };
             readonly default: components["responses"]["Problem"];

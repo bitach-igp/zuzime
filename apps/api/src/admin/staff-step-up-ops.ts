@@ -57,6 +57,8 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   // Block ends every member's grant to an assistant client; unblock lets it register again (T-1873).
   'blockAdminAssistantClient',
   'unblockAdminAssistantClient',
+  // Ends one member's assistant grant (T-1874).
+  'revokeAdminAgentGrant',
   // Every /admin/team write (T-1488). /admin/bindings has no write.
   'proposeAdminStaffInvite',
   'proposeAdminStaffRoles',
