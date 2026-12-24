@@ -142,7 +142,9 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
   A text that waited for the end of quiet hours is refused by the `notice-release` job instead, whose line `notice_released` has the outcome `dropped`.
 - `money.per_diem_send_returned`, `money.per_diem_send_failed` and `money.per_diem_send_cancelled` tell a sender that a per-diem send came back or never left
   (T-1901). Add all three, in `en` and `he`, to the SMS map of the environment before per-diem sends are turned on there. A process starts without them; a text the
-  adapter refuses is dropped and the send is still marked as told, so it is not asked for again.
+  adapter refuses is dropped and the send is still marked, so it is not asked for again. The drop is otherwise silent (the job's counts are not logged): its one
+  signal is the warn line `per_diem_send.notice_dropped`, with the send id. A text that waited for the end of quiet hours is refused by the `notice-release` job
+  instead, whose line `notice_released` has the outcome `dropped`.
 - Size: a dollar amount keeps an English SMS in the GSM alphabet (160 characters, 153 in each part of a longer one). The shekel sign is not in that alphabet, so an
   English SMS with a shekel amount is counted as a Hebrew one is: 70 characters, 67 in each part. The two isolates count as one character each.
 

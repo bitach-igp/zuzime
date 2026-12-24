@@ -18,7 +18,7 @@
 //
 // No overlap: the Scheduler times the next run from the END of the last, the advisory lock skips a run while another worker task holds the job's
 // lock, and this class answers `skipped` to a call that arrives while a run is going. Counts only in the result and the logs: no key, ref, amount,
-// enrolment or name.
+// enrolment or name; the one exception is the send id in the line of a dropped notice (T-1901).
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
 import type { Database } from '@zuz/api/db';
 import type { MoveCursor } from '@zuz/api/wallet/per-diem-move-select';

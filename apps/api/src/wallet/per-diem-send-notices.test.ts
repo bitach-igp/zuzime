@@ -2,8 +2,8 @@
 // `NoticeGate`. PGlite, the MemberAccountSimulator for the legs; `Recorder` keeps no keys, so a second send of one notice always shows.
 import { randomBytes, randomUUID } from 'node:crypto';
 import { money, Secret, uuidv7 } from '@zuz/domain';
-import { BillingSimulator, MemberAccountSimulator, type Delivery, type MoveInput, type MoveResult, type Notification, type NotifyPort } from '@zuz/ports';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { BillingSimulator, MemberAccountSimulator, NotifyError, type Delivery, type MoveInput, type MoveResult, type Notification, type NotifyPort } from '@zuz/ports';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuditService } from '../audit/service.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -132,6 +132,8 @@ beforeEach(async () => {
   notices = { db, noticeGate, identity, market: 'IL' };
 });
 
+afterEach(() => vi.restoreAllMocks());
+
 async function account(send: PerDiemSend, status: 'active' | 'closed' = 'active'): Promise<string> {
   const phone = `+97250${String(2_000_000 + ++phones)}`;
   await identity.createUser({ partyId: send.fromPartyId, phone, status, roles: [], createdAt: NOW.toISOString() });
@@ -169,8 +171,8 @@ describe('tellSenders (TST-NOT-001)', () => {
     const r = await returnedSend();
     const f = await failedSend();
     const c = await cancelledSend('RECOVERY_HOLD');
-    await expect(tellSenders(notices, LATER)).resolves.toEqual({ told: 3, errors: 0, next: undefined });
-    await expect(tellSenders(notices, LATER)).resolves.toEqual({ told: 0, errors: 0, next: undefined });
+    await expect(tellSenders(notices, LATER)).resolves.toEqual({ told: 3, dropped: 0, suppressed: 0, errors: 0, next: undefined });
+    await expect(tellSenders(notices, LATER)).resolves.toEqual({ told: 0, dropped: 0, suppressed: 0, errors: 0, next: undefined });
     const expected = [
       [r, SEND_RETURNED_TEMPLATE, 'returned'],
       [f, SEND_FAILED_TEMPLATE, 'failed'],
@@ -196,7 +198,7 @@ describe('tellSenders (TST-NOT-001)', () => {
     await cancelledSend(undefined);
     await failedSend(at(-49 * HOUR));
     await failedSend(NOW, 'closed');
-    await expect(tellSenders(notices, LATER)).resolves.toEqual({ told: 0, errors: 0, next: undefined });
+    await expect(tellSenders(notices, LATER)).resolves.toEqual({ told: 0, dropped: 0, suppressed: 0, errors: 0, next: undefined });
     await expect(tellSenders({ ...notices, market: 'US' }, LATER)).resolves.toMatchObject({ told: 0 });
     expect(port.sent).toEqual([]);
     expect(await marker(inReview.send)).toBeUndefined();
@@ -207,18 +209,32 @@ describe('tellSenders (TST-NOT-001)', () => {
     await expect(tellSenders(notices, NOW)).resolves.toMatchObject({ told: 1 });
   });
 
-  it.each<GateOutcome>([{ action: 'sent' }, { action: 'queued', releaseAt: LATER.toISOString() }, { action: 'dropped' }, { action: 'suppressed', reason: 'opted_out' }, { action: 'suppressed', reason: 'channel_not_allowed' }])(
-    'marks the send on the gate answer $action $reason, and does not ask again',
-    async (answer) => {
-      const w = await failedSend();
-      let asked = 0;
-      const d: SendNoticeDeps = { ...notices, noticeGate: { send: async () => ((asked += 1), answer) } };
-      await expect(tellSenders(d, LATER)).resolves.toMatchObject({ told: 1 });
-      await tellSenders(d, LATER);
-      expect(asked).toBe(1);
-      expect(await marker(w.send)).toBe(answer.action);
-    },
-  );
+  it.each<[GateOutcome, 'told' | 'dropped' | 'suppressed']>([
+    [{ action: 'sent' }, 'told'],
+    [{ action: 'queued', releaseAt: LATER.toISOString() }, 'told'],
+    [{ action: 'dropped' }, 'dropped'],
+    [{ action: 'suppressed', reason: 'opted_out' }, 'suppressed'],
+    [{ action: 'suppressed', reason: 'channel_not_allowed' }, 'suppressed'],
+  ])('marks the send on the gate answer %o, counts it as %s, and does not ask again', async (answer, count) => {
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const w = await failedSend();
+    let asked = 0;
+    const d: SendNoticeDeps = { ...notices, noticeGate: { send: async () => ((asked += 1), answer) } };
+    await expect(tellSenders(d, LATER)).resolves.toEqual({ told: 0, dropped: 0, suppressed: 0, [count]: 1, errors: 0, next: undefined });
+    await tellSenders(d, LATER);
+    expect(asked).toBe(1);
+    expect(await marker(w.send)).toBe(answer.action);
+    expect(warned).toHaveBeenCalledTimes(count === 'dropped' ? 1 : 0);
+  });
+
+  it('a text refused for good, as with an unbound template, writes one line with the event and the send id alone', async () => {
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const w = await failedSend();
+    port.send = () => Promise.reject(new NotifyError('VALIDATION_FAILED', 'no such template'));
+    await expect(tellSenders(notices, LATER)).resolves.toMatchObject({ told: 0, dropped: 1, errors: 0 });
+    await tellSenders(notices, LATER);
+    expect(warned.mock.calls).toEqual([[JSON.stringify({ level: 'warn', event: 'per_diem_send.notice_dropped', sendId: w.send.id })]]);
+  });
 
   it('in quiet hours one text is stored and repeat runs add none', async () => {
     const w = await failedSend(NIGHT);
@@ -245,7 +261,7 @@ describe('tellSenders (TST-NOT-001)', () => {
     const boom = new Error('down');
     let thrown = false;
     const d: SendNoticeDeps = { ...notices, noticeGate: { send: (...args) => (!thrown ? ((thrown = true), Promise.reject(boom)) : notices.noticeGate.send(...args)) } };
-    await expect(tellSenders(d, LATER)).resolves.toEqual({ told: 1, errors: 1, next: undefined, fault: boom });
+    await expect(tellSenders(d, LATER)).resolves.toEqual({ told: 1, dropped: 0, suppressed: 0, errors: 1, next: undefined, fault: boom });
     expect(await marker(first.send)).toBeUndefined();
     expect(await marker(second.send)).toBe('sent');
     await expect(tellSenders(d, LATER)).resolves.toMatchObject({ told: 1 });
@@ -264,6 +280,6 @@ describe('tellSenders (TST-NOT-001)', () => {
   it('a read that fails is answered, not thrown, and keeps the cursor', async () => {
     const boom = new Error('down');
     const after = { createdAt: NOW, id: uuidv7(NOW) };
-    await expect(tellSenders({ ...notices, db: { transaction: db.transaction.bind(db), query: () => Promise.reject(boom) } }, LATER, { after })).resolves.toEqual({ told: 0, errors: 1, next: after, fault: boom });
+    await expect(tellSenders({ ...notices, db: { transaction: db.transaction.bind(db), query: () => Promise.reject(boom) } }, LATER, { after })).resolves.toEqual({ told: 0, dropped: 0, suppressed: 0, errors: 1, next: after, fault: boom });
   });
 });
