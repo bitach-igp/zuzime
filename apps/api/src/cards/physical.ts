@@ -11,7 +11,7 @@ import type { Database } from '../db.ts';
 import type { KycService } from '../kyc/service.ts';
 import { provisionPendingAccounts } from '../ledger/accounts.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS, issueWorkflowId, type CardService, type CardView } from './service.ts';
+import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS, issuerRefusal, issueWorkflowId, type CardService, type CardView } from './service.ts';
 
 export const PHYSICAL_FLAG = 'card.physical';
 /** last_event_id marker on tokens deleted because the card was closed (lost, stolen, damaged). */
@@ -138,6 +138,7 @@ export class PhysicalCardService {
   /**
    * Activation on delivery: owner only, the last four digits must match, a fresh step-up is the handler's check. The issuer's
    * answer moves only an inactive card. A card that has moved on by then is refused if closed, and otherwise answered as it stands.
+   * A card the issuer already holds as active is finished here, for the digits of that card only.
    */
   async activate(partyId: string, cardId: string, last4: string, idempotencyKey: string, now: Date): Promise<PhysicalCardView> {
     if (!LAST4.test(last4)) throw new DomainError('VALIDATION_FAILED', 'last4 must be four digits');
@@ -147,7 +148,7 @@ export class PhysicalCardService {
     if (row.type !== 'physical') throw new DomainError('VALIDATION_FAILED', 'Only a physical card is activated');
     if (row.status === 'active') return this.view(cardId, partyId, undefined, true);
     if (row.status !== 'inactive') throw new DomainError('VALIDATION_FAILED', `A ${row.status} card cannot be activated`);
-    const card = await this.provider(() => this.port.activate(row.processor_card_id, { last4 }, idempotencyKey));
+    const card = await this.askOrHeld(row.processor_card_id, (c) => c.status === 'active' && c.last4 === last4, () => this.port.activate(row.processor_card_id, { last4 }, idempotencyKey));
     const moved = await this.db.query(`update cards.card set status = $2, updated_at = $3 where id = $1 and status = 'inactive' returning id`, [cardId, card.status, now]);
     if (!moved.rows[0] && (await this.db.query<Row>(`select * from cards.card where id = $1`, [cardId])).rows[0]!.status === 'closed') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
     return this.view(cardId, partyId, card);
@@ -156,16 +157,21 @@ export class PhysicalCardService {
   /**
    * Lost, stolen or damaged: closes the card at the processor and here, deletes every wallet token,
    * and frees the member to order a replacement. Final; a closed card never reopens. Owner only.
+   * A card the issuer already holds as closed is finished here; a repeat on a card closed here deletes any token left.
    */
   async close(partyId: string, cardId: string, reason: CloseReason, idempotencyKey: string, now: Date): Promise<PhysicalCardView> {
     const r = await this.db.query<Row>(`select * from cards.card where id = $1 and party_id = $2`, [cardId, partyId]);
     const row = r.rows[0];
     if (!row) throw new DomainError('NOT_FOUND', 'Card not found');
-    if (row.status === 'closed') return this.view(cardId, partyId, undefined, true);
-    const card = await this.provider(() => this.port.setStatus(row.processor_card_id, 'closed', idempotencyKey));
+    const deleteTokens = (db: Pick<Database, 'query'>) => db.query(`update cards.card_token set status = 'deleted', last_event_id = $2, updated_at = $3 where card_id = $1 and status <> 'deleted'`, [cardId, `${CLOSE_MARKER}:${reason}`, now]);
+    if (row.status === 'closed') {
+      await deleteTokens(this.db);
+      return this.view(cardId, partyId, undefined, true);
+    }
+    const card = await this.askOrHeld(row.processor_card_id, (c) => c.status === 'closed', () => this.port.setStatus(row.processor_card_id, 'closed', idempotencyKey));
     await this.db.transaction(async (tx) => {
       await tx.query(`update cards.card set status = 'closed', updated_at = $2 where id = $1`, [cardId, now]);
-      await tx.query(`update cards.card_token set status = 'deleted', last_event_id = $2, updated_at = $3 where card_id = $1 and status <> 'deleted'`, [cardId, `${CLOSE_MARKER}:${reason}`, now]);
+      await deleteTokens(tx);
     });
     return this.view(cardId, partyId, card);
   }
@@ -189,6 +195,24 @@ export class PhysicalCardService {
     return { ...base, shipping: { ...(card.shipping?.trackingUrl ? { trackingUrl: card.shipping.trackingUrl } : {}), ...(card.shipping?.activatedAt ? { activatedAt: card.shipping.activatedAt } : {}), pinSet: Boolean(card.shipping?.activatedAt) } };
   }
 
+  /**
+   * Asks the issuer for a change it may already hold from an earlier try. When it refuses, its card is read: one that `holds`
+   * accepts answers for the change. Otherwise the refusal, or the failure of the read, is the answer.
+   */
+  private async askOrHeld(processorCardId: string, holds: (card: Card) => boolean, ask: () => Promise<Card>): Promise<Card> {
+    try {
+      return await this.provider(ask);
+    } catch (e) {
+      if (!(e instanceof DomainError && e.code === 'VALIDATION_FAILED')) throw e;
+      // A card the read does not find tells nothing about the change: the refusal stays the answer.
+      const held = await this.provider(() => this.port.getCard(processorCardId)).catch((read: unknown) => {
+        throw read instanceof DomainError && read.code === 'NOT_FOUND' ? e : read;
+      });
+      if (!holds(held)) throw e;
+      return held;
+    }
+  }
+
   private async provider<T>(fn: () => Promise<T>): Promise<T> {
     try {
       return await fn();
@@ -197,7 +221,7 @@ export class PhysicalCardService {
         if (e.code === 'PROVIDER_UNAVAILABLE') throw new DomainError('PROVIDER_UNAVAILABLE', 'The card processor is unavailable right now');
         // Our own words: an issuer's message about a repeated key is not passed on.
         if (e.code === 'IDEMPOTENCY_CONFLICT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'An earlier card order is still being settled; order again with the same address to complete it');
-        if (e.code === 'VALIDATION_FAILED' || e.code === 'INVALID_STATE') throw new DomainError('VALIDATION_FAILED', e.message);
+        if (e.code === 'VALIDATION_FAILED' || e.code === 'INVALID_STATE') throw issuerRefusal(e.code);
         if (e.code === 'UNKNOWN_CARD' || e.code === 'UNKNOWN_CARDHOLDER') throw new DomainError('NOT_FOUND', 'Card not found at the processor');
       }
       throw e;

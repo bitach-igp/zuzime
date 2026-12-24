@@ -7,7 +7,7 @@
 // card's cardholder, controls and funder locks. The workflow id is the record of what replaced what; card limits count through it (jit.ts).
 import { createHash } from 'node:crypto';
 import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
-import { CardIssuingError, type Card, type CardControls, type CardIssuingPort, type CardShipTo, type CardStatus, type CardType } from '@zuz/ports';
+import { CardIssuingError, type Card, type CardControls, type CardIssuingErrorCode, type CardIssuingPort, type CardShipTo, type CardStatus, type CardType } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { KycService } from '../kyc/service.ts';
@@ -120,6 +120,12 @@ const FUNDING = `('active', 'past_due', 'paused')`;
 export function funderCardView(c: Pick<CardView, 'id' | 'status' | 'last4' | 'controls' | 'lockedByFunder'>): FunderCardView {
   const { online, atm, allowedCountries, blockedMccs } = c.controls;
   return { id: c.id, status: c.status, last4: c.last4, controls: { online, atm, blockedMccs, ...(allowedCountries ? { allowedCountries } : {}) }, lockedByFunder: c.lockedByFunder };
+}
+
+/** The answer to a change the issuer refuses, in our own words: its message is not passed on, and only its error code is logged (T-2116). */
+export function issuerRefusal(code: CardIssuingErrorCode): DomainError {
+  console.warn(JSON.stringify({ level: 'warn', event: 'card_issuer_refused', code }));
+  return new DomainError('VALIDATION_FAILED', 'The card processor refused this request');
 }
 
 export class CardService {
@@ -323,7 +329,7 @@ export class CardService {
         if (e.code === 'PROVIDER_UNAVAILABLE') throw new DomainError('PROVIDER_UNAVAILABLE', 'The card processor is unavailable right now');
         // Our own words: an issuer's message about a repeated key is not passed on.
         if (e.code === 'IDEMPOTENCY_CONFLICT') throw new DomainError('IDEMPOTENCY_CONFLICT', 'An earlier card request is still being settled');
-        if (e.code === 'VALIDATION_FAILED' || e.code === 'INVALID_STATE') throw new DomainError('VALIDATION_FAILED', e.message);
+        if (e.code === 'VALIDATION_FAILED' || e.code === 'INVALID_STATE') throw issuerRefusal(e.code);
         if (e.code === 'UNKNOWN_CARD' || e.code === 'UNKNOWN_CARDHOLDER') throw new DomainError('NOT_FOUND', 'Card not found at the processor');
       }
       throw e;

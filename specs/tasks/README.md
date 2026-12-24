@@ -1401,3 +1401,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2109](T-2109.md) | ADM | When the answer to a staff action is lost, the console says that the outcome is not known (after T-1841; reviewer-money) | REQ-AUTH-006 | phase 1 · BUILT 2026-12-24 (#1534). |
 | [T-2106](T-2106.md) | CRD | An activation answered late does not change a card that has moved on (reviewer-money) | REQ-CRD-009 | BUILT 2026-12-24 (#1531). |
 | [T-2113](T-2113.md) | LED | A ledger correction and its audit entry commit together, once (after T-2013; reviewer-money) | REQ-LED-001, REQ-ADM-002 | BUILT 2026-12-24 (#1536). |
+| [T-2116](T-2116.md) | CRD | A card that the issuer has already closed or activated is finished here on the next try (after T-2106; reviewer-money) | REQ-CRD-009 | READY 2026-12-24 (build-ready). |
