@@ -47,7 +47,7 @@ Verdicts: `ok` (the screen's own code was read in full), `skimmed` (only its but
 | `/pay/request-link` | `app/pay/request-link.tsx` | Amount, currency, note, Create, Again, Cancel link | Reached from the intent choice and the Pay tab when request links are on; "unavailable" shows a notice | skimmed |
 | `/kyc` | `app/(auth)/kyc.tsx` | Verification steps (the Home identity banner's target) | Not walked beyond its file name; reached from Home `home-kyc` | skimmed |
 | `/convert` (read in full 2026-12-23) | `app/convert/index.tsx` | Header back, Swap, amount, Get a quote, Convert now, Done, Convert again, list retry, balance retry | Before: with `fx.enabled` off the form stayed live and said so only after a tap; balances that could not be read showed a zero figure with no way to read them again; a refusal for the recovery hold said "try again". Now the off line replaces the form and the quote buttons (an unanswered conversion keeps the form, so it can still be checked; the list of conversions stays), the balances have a retry, and the hold has its own words (Hebrew unreviewed). A rate that ran out, or a quote refused for want of a rate, leaves Get a quote there. The "contact support" lines carry no link: Back goes Home, where the Help tab is. Done and Back go Home | fixed in T-1279 |
-| `/connect/[id]` | `app/connect/[id].tsx` | Assistant (MCP) connection consent | Assistant surface is off in phase 1; not walked | new card needed (when the assistant flag is approved): T-1276 |
+| `/connect/[id]` (read in full 2026-12-24) | `app/connect/[id].tsx` | Assistant (MCP) connection consent | With `mcp.enabled` off, a not-available line; see "Assistant screens" below | fixed in T-1276 |
 | native intent | `app/+native-intent.tsx` | No UI: maps incoming links through the allowlist (T-1256) | Not walked; no screen | skimmed |
 | `/invite` and `/join` | `app/(auth)/invite.tsx`, `join.tsx` | Accept, sign in | Invite goes to sign-in or accepts; Join shows `screen-join-off` when funding is off, with no action | skimmed |
 | `/help` | `app/help/index.tsx` | Call, WhatsApp, e-mail, FAQ, Emergency | Only the contacts that exist; no chat row; no Emergency without a number | fixed in T-1267 |
@@ -122,6 +122,21 @@ Date: 2026-12-24. Every file in `apps/mobile/app/wallet/*.tsx` and `apps/mobile/
 | Home and the family view offer Add money while the wallet is `ok` also when no method can be offered (no payment sheet is bound, and `funding.ach` is off); the screen then says adding money is not available here | `app/(tabs)/home.model.ts`, `app/funder/family.tsx` | new card needed, before `wallet.enabled` turns on |
 | Auto-reload offers Apple Pay and Google Pay on every platform, apart from the saved method chosen | `app/fund/auto-reload.tsx` | new card needed, before `wallet.enabled` turns on |
 
+## Assistant screens (T-1276)
+
+Date: 2026-12-24. `app/connect/[id].tsx`, `connect.model.ts`, every file in `app/settings/assistants/*.tsx` and the two models beside them were read in full. Nothing was rendered on a device; the new Hebrew is unreviewed. `mcp.enabled` stays off; the tests run the screens with it off and on. The tests are the `T-1276` blocks of the three `*.model.test.ts` files.
+
+| Route | File | Buttons and links | What each reaches | Verdict |
+|---|---|---|---|---|
+| `/connect/[id]` | `app/connect/[id].tsx` | Scope rows, Connect, Not now, Try again, header Back | With `mcp.enabled` off, a not-available line and Back. A request that could not be read has Try again. A scope is offered when the app has words for it and its tier's flag reads on (`mcp.write.enabled`, `mcp.money.propose`; flags that cannot be read count as off); anything else asked for is said to be not offered and is never sent; with nothing to offer there is no Connect. Once answered, a line says so and neither button shows. An answer that arrives after the screen was left opens nothing, and a connection made that way is listed under Assistants. A request refused for the assistant itself leaves Not now | fixed in T-1276 |
+| `/settings/assistants` | `app/settings/assistants/index.tsx` | Recent activity, Show more, Revoke access, Try again, header Back | Each stays on the screen and works with `mcp.enabled` on or off. A scope with no words is described without its name. The empty list promises no connection | fixed in T-1276 |
+| `/settings/assistants/proposal` | `app/settings/assistants/proposal.tsx` | Proposal rows, Approve, Decline, Try again, header Back | Approve is left out while the kind's flag reads off (`p2p.enabled`, `wallet.enabled`, `card.agentic`), and after a refusal for a flag that is off or for the assistant; Decline stays. A list that could not be read has Try again and does not read as empty. An approved load says added, being added, on hold, not added, or waiting on a step this screen cannot do, as the answer says | fixed in T-1276 |
+
+| What | Where | Verdict |
+|---|---|---|
+| A scope of a product that is off for the member (card, eSIM, wallet, transfers) is not offered, whatever its tier's flag says | `app/connect/connect.model.ts` | new card needed, before `mcp.enabled` turns on |
+| An approved load that waits on a payment step can be finished from the app | `app/settings/assistants/proposal.tsx` | new card needed, before `mcp.money.propose` turns on |
+
 ## Found, not fixed here
 
 | What | Where | Verdict |
@@ -131,7 +146,7 @@ Date: 2026-12-24. Every file in `apps/mobile/app/wallet/*.tsx` and `apps/mobile/
 | The eSIM screen has an empty state but no retry action there (the error state has one) | `app/club/esim.tsx` (not a T-1268 file; screen is dark in phase 1) | fixed in T-1274 |
 | `ADDON_ROUTES.insurance` points at `/club/insurance`, and no such screen exists under `app/club/`. The tile is hidden while `insurance.coverGenius` is off, but it would lead nowhere if the flag turned on (concierge points at `/help`, which exists) | `app/club/hub.model.ts` | new card needed: T-1272 (needs owner) |
 | Entitlement keys other than `esim.dataGb` and `concierge.calls` (for example `p2p.monthlyLimitMinor` in plan templates) are dropped from the hub by design: they have no member copy. A new member-visible entitlement needs a copy key in `ENTITLEMENT_COPY` and both locales | `app/club/hub.model.ts` | ok (by design) |
-| Not walked: wallet, fund, pay (send, split, inbox, QR), funder and assistant screens. They are off in phase 1 or gated by money flags and belong to the sweep of the card that turns them on | `app/wallet`, `app/fund`, `app/pay`, `app/funder`, `app/settings/assistants` | new card needed (when each flag is approved): T-1276 assistants, T-1278 wallet and fund, T-1281 pay; funder in T-1273, card in T-1277, convert in T-1279. The Pay tab's home with p2p off, only reachable if the request-link or invite flag order is broken, is T-1280 (defensive) |
+| Not walked: wallet, fund, pay (send, split, inbox, QR) and funder screens. They are off in phase 1 or gated by money flags and belong to the sweep of the card that turns them on | `app/wallet`, `app/fund`, `app/pay`, `app/funder` | new card needed (when each flag is approved): T-1278 wallet and fund, T-1281 pay; funder in T-1273, card in T-1277, convert in T-1279, assistants in T-1276. The Pay tab's home with p2p off, only reachable if the request-link or invite flag order is broken, is T-1280 (defensive) |
 
 ## After the redesign (T-1956, 2026-12-24)
 
