@@ -1,10 +1,11 @@
 // M12 pay home: the available balance, send, request, split, scan and my code, and how many requests
 // wait for the member. Each pay screen builds its own model; the flow travels in route params.
 // T-1921: the scan button follows the device and its flag; "access is off" offers the phone's settings.
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import { uuidv7 } from '@zuz/domain';
 import { surfaceOn, useApi } from '../../src/api.ts';
 import { useNow } from '../../src/clock.ts';
+import { ConsentGateContext } from '../../src/consent.ts';
 import { Banner, Button, Card, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
 import { useDevice } from '../../src/device.ts';
 import { t, useLocale } from '../../src/i18n.ts';
@@ -25,6 +26,8 @@ export function usePayModel(): PayModel {
   const sends = usePerDiemSends();
   const api = useApi();
   const router = useRouter();
+  // The app's root always provides it; a screen drawn without one has no consent screen to go to.
+  const gate = useContext(ConsentGateContext);
   const device = useDevice();
   const session = useSession();
   const locale = useLocale();
@@ -33,10 +36,10 @@ export function usePayModel(): PayModel {
   return useMemo(
     () =>
       createPayModel(
-        { pay: api.pay, router, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', member: () => partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale, perDiem: { api: api.perDiem, sends } },
+        { pay: api.pay, router, gate, newKey: uuidv7, now, me: partyIdOf(session.accessToken()) ?? '', member: () => partyIdOf(session.accessToken()) ?? '', camera: device.camera, contacts: device.contacts, capabilities: () => api.club.getCapabilities(), inviteRecipient: ({ phone }) => api.recipientInvites.create({ phone }), inviteAvailable: () => surfaceOn(() => api.recipientInvites.list()), spent: spentFlows, locale, perDiem: { api: api.perDiem, sends } },
         seedFromAddress(params),
       ),
-    [api, router, device, session, locale, now, sends, params],
+    [api, router, gate, device, session, locale, now, sends, params],
   );
 }
 
