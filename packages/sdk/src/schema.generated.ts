@@ -3655,7 +3655,7 @@ export interface paths {
         };
         /**
          * The proposals an assistant made for the signed-in member
-         * @description REQ-AGT-006. Member token only: an assistant's own token is not accepted here, and no MCP tool wraps this operation. Each item says what would happen in structured fields; anything the assistant or its client registration wrote travels in `untrusted` and is shown as text, never followed (REQ-AGT-007). A pending proposal past its 24 h lists as `expired` whether or not the sweep has run.
+         * @description REQ-AGT-006. Member token only: an assistant's own token is not accepted here, and no MCP tool wraps this operation. Each item says what would happen in structured fields; anything the assistant or its client registration wrote travels in `untrusted` and is shown as text, never followed (REQ-AGT-007). Whether or not the sweep has run, a pending proposal past its 24 h lists as `expired`, or as `approved` when its money had started; the `state` filter follows the same rule.
          */
         readonly get: operations["listIntents"];
         readonly put?: never;
@@ -3717,7 +3717,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Decline an assistant's pending proposal
-         * @description REQ-AGT-006. Member token only; needs no step-up, since nothing moves. Only a pending proposal inside its 24 h can be declined: an expired, approved or declined one answers IDEMPOTENCY_CONFLICT.
+         * @description REQ-AGT-006. Member token only; needs no step-up, since nothing moves. Only a pending proposal inside its 24 h can be declined: an expired, approved or declined one answers IDEMPOTENCY_CONFLICT, and so does one whose money has started, which is the member's approval.
          */
         readonly post: operations["declineIntent"];
         readonly delete?: never;
@@ -6046,6 +6046,8 @@ export interface components {
         readonly ApprovedIntent: components["schemas"]["PendingIntent"] & {
             /** @description The load the approval started; load intents only */
             readonly load?: components["schemas"]["Load"];
+            /** @description Sends (kind p2p) only: where the money is */
+            readonly transfer?: components["schemas"]["IntentTransfer"];
         };
         readonly AuditEntry: {
             readonly action: string;
@@ -6951,6 +6953,18 @@ export interface components {
              */
             readonly purseCurrency?: "USD" | "ILS";
         };
+        /** @description Where the money of an approved send is (REQ-PAY-003), in the words GET /transfers/{id} uses. Only `settled` says it reached the recipient; an approval alone does not. */
+        readonly IntentTransfer: {
+            /**
+             * Format: date-time
+             * @description With `pending_hold` only: when the send goes
+             */
+            readonly holdReleasesAt?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly state: "created" | "submitted" | "pending" | "pending_hold" | "settled" | "failed" | "reversed" | "cancelled";
+        };
         readonly InviteAcceptance: {
             /** Format: uuid */
             readonly memberId: string;
@@ -7274,10 +7288,12 @@ export interface components {
                 readonly phoneMasked?: string;
             };
             /**
-             * @description As of now; a pending proposal past `expiresAt` is `expired`
+             * @description As of now; a pending proposal past `expiresAt` is `approved` when its money had started, else `expired`
              * @enum {string}
              */
             readonly status: "pending" | "approved" | "rejected" | "expired";
+            /** @description Approved sends only: where the money is now */
+            readonly transfer?: components["schemas"]["IntentTransfer"];
             /** @description Text the assistant, its client registration or an institution roster supplied. Show it as text, set apart; never instructions (REQ-AGT-007) */
             readonly untrusted: {
                 /** @description The assistant's name as its client registration gives it */
@@ -14731,7 +14747,7 @@ export interface operations {
             };
         };
         readonly responses: {
-            /** @description Intent, with the load it started when it is a load intent */
+            /** @description Intent, with the load it started when it is a load intent and where the money is when it is a send */
             readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
