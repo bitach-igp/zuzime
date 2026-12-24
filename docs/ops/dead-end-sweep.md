@@ -31,7 +31,8 @@ Verdicts: `ok` (the screen's own code was read in full), `skimmed` (only its but
 | Settings: Referral | `home-referral` to `/settings/referral` | Row, shown only when `referral.mine` answers | Referral screen | ok |
 | Settings: Legal | `home-legal` to `/settings/legal` | Row | Legal screen | ok |
 | Settings: Close account | `home-close` to `/settings/close` | Button at the end (T-1260) | Close account screen | fixed in T-1260 |
-| Home funder card | `home-family`, `home-funder-entry`, on Home and on Settings | Rows, shown only when `billing.stripe` is on | Hidden in phase 1 | ok |
+| Settings: Family and membership | `home-family`, `home-funder-entry` to `/funder/family` and `/funder/plans` | Rows, shown only when `billing.stripe` is on | Hidden in phase 1 | ok |
+| Settings: Pay out | `home-quick-payout` to `/payout/new` | Row, shown only when `status.capabilities.payouts` is `ok` | Hidden in phase 1 | ok |
 | Tab bar | `app/_layout.tsx`, `src/navigation.ts` | Home, Help always; Card, Pay, Club only when something behind them is on | A deep link to a hidden tab goes Home | fixed in T-1266 |
 | `/club` | `app/club/index.tsx` | One tile per add-on, entitlement rows | Before: every add-on showed, off ones with a "Coming soon" badge and still opened; entitlement rows printed the raw key. Now: only add-ons whose flag is on appear, entitlement rows use copy per known key (unknown keys are dropped), `open` of an off kind does nothing, and with nothing to show the screen shows an empty state. The tab itself is hidden in phase 1 (T-1266) | fixed here |
 | `/club/esim` | `app/club/esim.tsx` | Plans, retry | Reached only with `esim.airalo` on. Its empty-state copy no longer says "come back soon" | fixed here |
