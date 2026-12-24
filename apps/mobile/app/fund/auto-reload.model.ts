@@ -7,6 +7,7 @@ import { money, parseMajor, toDecimal, toWire, type Currency } from '@zuz/domain
 import { errorIs, type Account, type AutoReloadApi, type AutoReloadRule, type SavedPaymentMethod } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
+import type { Refusals } from '../../src/refusals.ts';
 
 export type ReloadMethod = AutoReloadRule['method'];
 export const RELOAD_METHODS: readonly ReloadMethod[] = ['card', 'apple_pay', 'google_pay'];
@@ -41,6 +42,8 @@ export interface AutoReloadDeps {
   accounts: () => Promise<{ items: readonly Account[] }>;
   newKey: () => string;
   capabilities?: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals;
 }
 
 export function problemFor(e: unknown): Problem | 'stepUp' | 'off' | 'none' {
@@ -119,6 +122,8 @@ export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
       show(rule);
       store.patch({ busy: false, needsStepUp: false, attemptKey: undefined, notice: { key: enabled ? 'reload.saved.on' : 'reload.saved.off' } });
     } catch (e) {
+      const next = deps.refusals?.handle(e, '/fund/auto-reload');
+      if (next !== undefined) return store.patch({ busy: false, error: next === 'routed' ? undefined : next });
       const p = problemFor(e);
       if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
       if (p === 'off') return store.patch({ busy: false, mode: 'off' });

@@ -2,8 +2,13 @@
 // below the threshold never reaches the API; amounts go out as minor-unit strings; turning the rule off
 // keeps its amounts; FEATURE_OFF leaves nothing to set.
 import { describe, expect, it } from 'vitest';
+import { ERROR_CODES } from '@zuz/domain';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { Account, AutoReloadApi, AutoReloadRule, AutoReloadRuleRequest } from '../../src/api.ts';
 import { COPY } from '../../src/i18n.ts';
+import { createConsentGate } from '../../src/consent.ts';
+import { createRefusals, type Refusals } from '../../src/refusals.ts';
+import { memoryRouter } from '../../src/navigation.ts';
 import { createAutoReloadModel, type AutoReloadDeps } from './auto-reload.model.ts';
 
 const USD_ACCOUNT = '0190a0a0-0000-7000-8000-0000000000aa';
@@ -25,7 +30,7 @@ class Problem extends Error {
 
 const ruleFrom = (accountId: string, r: AutoReloadRuleRequest, extra: Partial<AutoReloadRule> = {}): AutoReloadRule => ({ accountId, currency: r.target.currency, enabled: r.enabled, method: r.method, paymentMethodId: r.paymentMethodId, threshold: r.threshold, target: r.target, ...extra });
 
-function setup(opts: { rules?: Record<string, AutoReloadRule>; getError?: Error; setErrors?: Error[]; saved?: { id: string; label: string }[]; capabilities?: AutoReloadDeps['capabilities'] } = {}) {
+function setup(opts: { rules?: Record<string, AutoReloadRule>; getError?: Error; setErrors?: Error[]; saved?: { id: string; label: string }[]; capabilities?: AutoReloadDeps['capabilities']; refusals?: Refusals } = {}) {
   const rules = { ...(opts.rules ?? {}) };
   const sets: { accountId: string; rule: AutoReloadRuleRequest; key: string }[] = [];
   const setErrors = [...(opts.setErrors ?? [])];
@@ -46,7 +51,7 @@ function setup(opts: { rules?: Record<string, AutoReloadRule>; getError?: Error;
     },
     paymentMethods: async () => opts.saved ?? [{ id: 'pm_saved', label: 'Visa •• 4242' }],
   };
-  const model = createAutoReloadModel({ reload, accounts: async () => ({ items: accounts }), newKey: () => `key-${++n}`, ...(opts.capabilities ? { capabilities: opts.capabilities } : {}) });
+  const model = createAutoReloadModel({ reload, accounts: async () => ({ items: accounts }), newKey: () => `key-${++n}`, ...(opts.capabilities ? { capabilities: opts.capabilities } : {}), ...(opts.refusals ? { refusals: opts.refusals } : {}) });
   return { model, sets };
 }
 
@@ -162,5 +167,61 @@ describe('TST-WAL-004 no dead ends on auto-reload (T-1278)', () => {
   it('the line for no saved method states it and asks for nothing the app cannot do', () => {
     expect(COPY.en['reload.method.none']).toBe('There is no saved payment method, so auto-reload cannot be turned on.');
     expect(COPY.he['reload.method.none']).toBe('אין אמצעי תשלום שמור, ולכן אי אפשר להפעיל טעינה אוטומטית.');
+  });
+});
+
+describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const gatedBy = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  function helper() {
+    const gate = createConsentGate();
+    const router = memoryRouter('/here');
+    return { gate, router, refusals: createRefusals({ gate, router, locale: 'en' }) };
+  }
+  const BACK = '/fund/auto-reload';
+
+  async function form(action: 'save' | 'turnOff', over: Parameters<typeof setup>[0]) {
+    const rule = ruleFrom(USD_ACCOUNT, { enabled: true, method: 'card', paymentMethodId: 'pm_saved', threshold: { minor: '1000', currency: 'USD' }, target: { minor: '5000', currency: 'USD' } });
+    const s = setup({ rules: { [USD_ACCOUNT]: rule }, ...over });
+    await s.model.load();
+    s.model.setThreshold('20');
+    s.model.setTarget('80');
+    const kept = () => {
+      const x = s.model.store.get();
+      return [x.mode, x.purse, x.thresholdText, x.targetText, x.method, x.paymentMethodId, x.enabled, x.rule, x.busy, x.needsStepUp, x.notice];
+    };
+    return { ...s, kept, run: () => s.model[action]() };
+  }
+
+  it.each(['save', 'turnOff'] as const)('%s with a consent owed goes to the consent screen once; pressed again after, it goes out once more under its key', async (action) => {
+    const h = helper();
+    const w = await form(action, { refusals: h.refusals, setErrors: [gatedBy('CONSENT_REQUIRED')] });
+    const before = w.kept();
+    await w.run();
+    expect(w.kept()).toEqual(before);
+    expect([w.model.store.get().error, w.sets.length]).toEqual([undefined, 1]);
+    expect(h.gate.get()).toEqual({ pending: true, returnTo: BACK });
+    expect(h.router.history).toEqual([consentAt(BACK)]);
+    h.gate.set({ pending: false });
+    await w.run();
+    expect(w.sets.map((s) => s.key)).toEqual(['key-1', 'key-1']);
+  });
+
+  it.each(['save', 'turnOff'] as const)('%s in a recovery hold reads as the hold sentence and keeps the form', async (action) => {
+    const h = helper();
+    const w = await form(action, { refusals: h.refusals, setErrors: [gatedBy('RECOVERY_HOLD')] });
+    const before = w.kept();
+    await w.run();
+    expect(w.kept()).toEqual(before);
+    expect(w.model.store.get().error).toEqual({ key: 'common.recoveryHold', vars: { until } });
+    expect([w.sets.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('without the helper %s is answered in the screen\'s own words', async (code) => {
+    const w = await form('save', { setErrors: [gatedBy(code)] });
+    await w.run();
+    expect(w.model.store.get()).toMatchObject({ busy: false, error: { key: 'common.error.generic' } });
   });
 });

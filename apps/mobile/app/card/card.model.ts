@@ -8,7 +8,8 @@ import type { DeviceInfo } from '../../src/device.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { intlLocale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
-import type { Router } from '../../src/navigation.ts';
+import type { Href, Router } from '../../src/navigation.ts';
+import type { Refusals } from '../../src/refusals.ts';
 import { madeNothing, unansweredAsks, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 
 export type CardMode = 'loading' | 'none' | 'ready' | 'error';
@@ -51,6 +52,8 @@ export interface CardState {
   needsStepUp: boolean;
   notice?: CopyKey | undefined;
   error?: CopyKey | undefined;
+  /** The values of `error`'s sentence, where it has any: the end of a recovery hold. */
+  errorVars?: Record<string, string> | undefined;
   /** Field-level error on the physical order form: the field's copy key. */
   fieldError?: { field: keyof AddressForm; key: CopyKey } | undefined;
   address: AddressForm;
@@ -85,6 +88,8 @@ export interface CardDeps {
   kycHref?: string;
   physicalHref?: string;
   activateHref?: string;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals;
 }
 
 export const EMPTY_ADDRESS: AddressForm = { name: '', line1: '', line2: '', city: '', region: '', postalCode: '', country: 'IL' };
@@ -183,7 +188,7 @@ const NEW_CARD = 'new-card';
 function orderOutcome(e: unknown, repeat: boolean, earlier: boolean): 'unknown' | 'kept' | 'settled' {
   const status = (e as { status?: unknown } | null)?.status;
   if (typeof status !== 'number' || status >= 500 || status === 408 || (repeat && (status === 401 || status === 429))) return 'unknown';
-  if (repeat && (errorIs(e, { code: 'CONSENT_REQUIRED' }) || errorIs(e, { code: 'FEATURE_OFF' }))) return 'kept';
+  if (repeat && ['CONSENT_REQUIRED', 'FEATURE_OFF', 'RECOVERY_HOLD'].some((code) => errorIs(e, { code }))) return 'kept';
   return earlier && errorIs(e, { code: 'VALIDATION_FAILED' }) ? 'kept' : 'settled';
 }
 
@@ -272,6 +277,13 @@ export function createCardModel(deps: CardDeps): CardModel {
   const fail = (e: unknown, fallback: CopyKey = 'common.error.generic') => {
     if (needsPasskey(e)) return store.patch({ busy: false, needsStepUp: true });
     store.patch({ busy: false, error: errorIs(e, { code: 'FEATURE_OFF' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : fallback });
+  };
+  /** T-1755: the next step of a refusal that has one. False: the card's own words go on. */
+  const gated = (e: unknown, returnTo: Href): boolean => {
+    const next = deps.refusals?.handle(e, returnTo);
+    if (next === undefined) return false;
+    store.patch({ busy: false, ...(next === 'routed' ? { error: undefined } : { error: next.key, errorVars: next.vars }) });
+    return true;
   };
   const act = async (fn: () => Promise<Card>, notice?: CopyKey) => {
     store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
@@ -431,6 +443,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         store.patch({ busy: false, orderKey: undefined, earlier: outcome === 'kept' || (exists && repeat && !held) });
         if (exists) return store.patch({ error: conflict(held) });
         if (errorIs(e, { code: 'FORBIDDEN' })) return deps.router.push(deps.kycHref ?? '/kyc');
+        if (gated(e, deps.physicalHref ?? '/card/physical')) return;
         if (errorIs(e, { code: 'CONSENT_REQUIRED' })) return store.patch({ error: 'payout.error.consent' });
         if (errorIs(e, { code: 'FEATURE_OFF' })) store.patch({ physicalOn: false });
         fail(e);
@@ -495,11 +508,14 @@ export function createCardModel(deps: CardDeps): CardModel {
     async addToWallet(wallet) {
       const card = selected();
       if (!card) return;
+      const asked = screen;
       store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined, payload: undefined });
       try {
         const payload = await deps.cards.startProvisioning(card.id, wallet, deps.deviceId(), {}, deps.newKey());
         store.patch({ busy: false, payload, notice: 'card.wallet.added' });
       } catch (e) {
+        // A screen that was left moves nobody.
+        if (asked === screen && gated(e, '/card')) return;
         if (errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' })) return store.patch({ busy: false, notice: 'card.wallet.already' });
         if (errorIs(e, { code: 'FEATURE_OFF' })) store.patch({ wallet: undefined });
         fail(e);
