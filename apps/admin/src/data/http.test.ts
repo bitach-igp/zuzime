@@ -1102,6 +1102,36 @@ describe('an institution’s staff (T-1801)', () => {
   const assign = (d: ReturnType<typeof httpAdminData>) => d.assignInstitutionStaff(YESHIVA, { partyId: PARTY, role: 'admin', reason: 'r' }, 'attempt-key-0001', WHO, NOW);
   const remove = (d: ReturnType<typeof httpAdminData>) => d.removeInstitutionStaff(YESHIVA, PARTY, 'Left', WHO, NOW);
   const approve = (d: ReturnType<typeof httpAdminData>) => d.approveStaffGrant(GRANT, WHO, NOW);
+  const unlink = (d: ReturnType<typeof httpAdminData>) => d.unlinkInstitutionStaffSso(YESHIVA, PARTY, 'Left the provider', WHO, NOW);
+
+  it('reads whether a staff row has a sign-in link: true, false and absent (T-1817)', async () => {
+    const { data } = await staff((path) => {
+      if (path === '/admin/institutions') return Response.json({ items: [{ id: YESHIVA, name: 'Y', market: 'IL', activeStaff: 1, createdAt: '2026-11-01T09:00:00Z' }] });
+      if (path.endsWith('/staff')) return Response.json({ items: [{ ...member, ssoLinked: true }, { ...member, ssoLinked: false }, member], pendingGrants: [] });
+      return problemOf(404, 'FEATURE_OFF', 'off');
+    });
+    expect((await data.getInstitution(YESHIVA, WHO))!.staff.map((s) => s.ssoLinked)).toEqual([true, false, undefined]);
+  });
+
+  it('ends a sign-in link with path, reason and step-up, and reads what ended (T-1817)', async () => {
+    const { data, calls } = await staff(() => Response.json({ unlinked: true, sessionsRevoked: 2 }));
+    expect(await unlink(data)).toEqual({ unlinked: true, sessionsRevoked: 2 });
+    expect(calls).toEqual([{ path: `/admin/institutions/${YESHIVA}/staff/${PARTY}/sso-unlink`, method: 'POST', key: null, stepUp: 'su', body: { reason: 'Left the provider' }, timed: true }]);
+    const before = await staff(() => Response.json({ unlinked: false, sessionsRevoked: 0 }));
+    expect(await unlink(before.data)).toEqual({ unlinked: false, sessionsRevoked: 0 });
+  });
+
+  it('maps the refusals to ending a link, and reads an answer without both facts as unknown (T-1817)', async () => {
+    let next = () => problemOf(404, 'NOT_FOUND', 'Not linked here');
+    const { data } = await staff(() => next());
+    await expect(unlink(data)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    next = () => problemOf(403, 'FORBIDDEN', 'Admin only');
+    await expect(unlink(data)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    for (const body of [{ unlinked: true }, { sessionsRevoked: 1 }, { unlinked: 'yes', sessionsRevoked: 1 }, { unlinked: true, sessionsRevoked: -1 }, { unlinked: true, sessionsRevoked: '1' }]) {
+      next = () => Response.json(body);
+      await expect(unlink(data), JSON.stringify(body)).rejects.toBeInstanceOf(StaffOutcomeUnknownError);
+    }
+  });
 
   it('reads the open grants with what their payload holds', async () => {
     const { data } = await staff((path) => {
@@ -1145,10 +1175,10 @@ describe('an institution’s staff (T-1801)', () => {
     next = () => problemOf(429, 'RATE_LIMITED', 'Slow down');
     await expect(remove(data)).rejects.toMatchObject({ code: 'CONFLICT', field: 'rate' });
     next = () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
-    for (const write of [assign, remove, approve]) await expect(write(data)).rejects.toBeInstanceOf(StepUpRequiredError);
+    for (const write of [assign, remove, approve, unlink]) await expect(write(data)).rejects.toBeInstanceOf(StepUpRequiredError);
   });
 
-  it('reads no answer, a 5xx, a gateway page and an unreadable answer as an unknown outcome on all three writes', async () => {
+  it('reads no answer, a 5xx, a gateway page and an unreadable answer as an unknown outcome on all four writes', async () => {
     const answers: (() => Response)[] = [
       () => {
         throw new DOMException('The operation timed out', 'TimeoutError');
@@ -1160,7 +1190,7 @@ describe('an institution’s staff (T-1801)', () => {
     ];
     for (const answer of answers) {
       const { data } = await staff(answer);
-      for (const write of [assign, remove, approve]) await expect(write(data)).rejects.toBeInstanceOf(StaffOutcomeUnknownError);
+      for (const write of [assign, remove, approve, unlink]) await expect(write(data)).rejects.toBeInstanceOf(StaffOutcomeUnknownError);
     }
   });
 });
