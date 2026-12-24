@@ -201,7 +201,7 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
     await m.neverBelowZero();
   });
 
-  it.each([['card', 'blocked', 'HOLDS_OUTSTANDING'], ['transfer', 'closed', undefined], ['payout', 'closed', undefined], ['payout that cools off', 'blocked', 'HOLDS_OUTSTANDING']] as const)('a %s has the lock of the wallet and the set-aside waits: the other takes the money, no refund is asked for, the closure is %s', async (what, state, reason) => {
+  it.each([['card', 'blocked', 'HOLDS_OUTSTANDING'], ['transfer', 'closed', undefined]] as const)('a %s has the lock of the wallet and the set-aside waits: the other takes the money, no refund is asked for, the closure is %s', async (what, state, reason) => {
     const m = await closing();
     const l = await m.load(AMOUNT[what]);
     const [took, view] = await overlap(await m.take(what), WALLET_LOCK, m.close, ON_WALLET);
@@ -213,14 +213,39 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
     await m.neverBelowZero();
   });
 
+  // T-1925: a payout with no final state refuses the Close before any set-aside, so it never waits for the payout's lock.
+  it.each(['payout', 'payout that cools off'] as const)('a %s has the lock of the wallet: a Close is refused at once, with nothing set aside and no refund asked for', async (what) => {
+    const m = await closing();
+    const l = await m.load(AMOUNT[what]);
+    const p = park('after', WALLET_LOCK);
+    const a = (await m.take(what))(side(appDb, 't1925-payout', p));
+    a.catch(() => undefined);
+    try {
+      await reached(p, a, 'the payout had the lock');
+      const view = await m.close(side(appDb, 't1925-close'));
+      expect([view.state, view.blockedReason, view.refunds]).toEqual(['blocked', 'HOLDS_OUTSTANDING', []]);
+    } finally {
+      p.release();
+      await Promise.allSettled([a]);
+    }
+    expect(await a).toBe(true);
+    expect(await m.refund(l.key)).toEqual({ state: undefined, journals: [] });
+    expect(asked(l.vendor)).toBe(0);
+    expect(await m.status()).toBe('active');
+    await m.neverBelowZero();
+  });
+
   it('a payout that goes straight to the rail after the closure read the purse: the refund of the whole load is not sent, what is left goes back at the next Close', async () => {
     const m = await closing();
     const l = await m.load(80_000n);
     const p = park('before', WALLET_LOCK);
     const c = m.close(side(appDb, 't2011-late', p));
+    let sent: string;
     try {
       await reached(p, c, 'the set-aside asked for the lock of the wallet');
-      expect((await m.payout(appDb, 40_000n)).state).toBe('processing');
+      const v = await m.payout(appDb, 40_000n);
+      expect(v.state).toBe('processing');
+      sent = v.id;
     } finally {
       p.release();
       await Promise.allSettled([c]);
@@ -228,6 +253,10 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
     expect(await c).toMatchObject({ state: 'open', refunds: [], balances: [{}, { available: { minor: '40000' }, holds: { minor: '0' } }] });
     expect(await m.refund(l.key)).toEqual(NEVER_SENT);
     expect(asked(l.vendor)).toBe(0);
+    // T-1925: what is left goes back once the payout has its end.
+    expect(await m.close(appDb)).toMatchObject({ state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING', refunds: [] });
+    const { payouts, transfers } = seed.services;
+    await payouts.settle((await transfers.get(sent))!, NOW);
     expect(await m.close(appDb)).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '40000' }, state: 'settled' }] });
     expect(await m.refund(`${l.key}:2`)).toEqual(PAID);
     expect(await m.purse()).toEqual([0n, 0n]);

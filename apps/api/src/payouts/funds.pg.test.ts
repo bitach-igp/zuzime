@@ -56,6 +56,8 @@ const ACCOUNT_LOCK: Match = (_sql, params) => String(params?.[0]).startsWith('wa
 /** The closure's transaction: its first lock, and its lock of the balance rows. */
 const CLOSURE_USER: Match = (sql) => /from identity\.user_account where party_id = \$1 for update/.test(sql);
 const CLOSURE_BALANCES: Match = (sql) => /from ops\.account_balance .* for share/.test(sql);
+/** The lock of the payer's user row in the guard of a payout's reversal (T-1925). */
+const PAYER_SHARE: Match = (sql) => /from identity\.user_account where party_id = \$1 for share/.test(sql);
 /** The pool as one process sees it: every statement and transaction carries its name, and a lock that is not granted in time is an error. */
 const side = (base: Database, name: string, ...parks: readonly Park[]): Database => {
   const transaction = <T,>(fn: (tx: SqlClient) => Promise<T>): Promise<T> =>
@@ -294,31 +296,153 @@ run('a payout takes only money that is there, on real Postgres', { timeout: TEST
       expect(await l.least()).toBe(40_000n);
     });
 
-    it('a payout that comes to the purse after the closure refunded its load finds nothing, fails while the closure holds its locks, and the account closes', async () => {
+    // T-1925: a payout with no final state refuses the closure before it refunds anything.
+    it('a payout on its way to the lock of the account refuses the closure at once: nothing is refunded and the payout takes its money', async () => {
       const l = await payer('member', 0n);
       await l.load(80_000n);
-      const names = roundNames('t2000', 'payout', 'closure');
-      const [asked, locked] = [park('before', ACCOUNT_LOCK), park('after', CLOSURE_BALANCES)];
-      const p = (await l.ready('payout'))(side(appDb, names.payout, asked));
+      const asked = park('before', ACCOUNT_LOCK);
+      const p = (await l.ready('payout'))(side(appDb, 't2000-payout', asked));
       p.catch(() => undefined);
-      let c: ReturnType<typeof close> | undefined;
       try {
         await reached(asked, p, 'the payout asked for the lock of the account');
-        c = close(l.party, names.closure, locked);
-        await reached(locked, c, 'the closure had the balance rows');
-        asked.release();
-        // The closure is still parked: the payout needs none of its locks to fail.
-        expect(await p).toBe(false);
-        expect(await status(l.party)).toBe('active');
+        expect(await close(l.party, 't2000-closure')).toMatchObject({ state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING', refunds: [] });
       } finally {
         asked.release();
-        locked.release();
-        await Promise.allSettled([p, c]);
+        await Promise.allSettled([p]);
       }
-      expect(await c).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '80000' }, state: 'settled' }] });
+      expect(await p).toBe(true);
+      expect(await status(l.party)).toBe('active');
+      expect(await l.balance()).toBe(40_000n);
+      expect(await l.least()).toBe(40_000n);
+    });
+
+    // T-1925: created after the closure's early look for one, short of funds because the closure set them aside, and so ended with no lock of the closure's.
+    it.each([
+      ['ends before the closure looks for it again: the account closes', true],
+      ['is still open when the closure looks again: the account stays open, and the next Close closes it', false],
+    ] as const)('a payout created after the closure\'s early check finds the money set aside and %s', async (_what, endsFirst) => {
+      const l = await payer('member', 0n);
+      await l.load(80_000n);
+      const names = roundNames('t1925', 'payout', 'closure');
+      const [setAside, locked, asked] = [park('before', ACCOUNT_LOCK), park('after', CLOSURE_BALANCES), park('before', ACCOUNT_LOCK)];
+      const c = close(l.party, names.closure, setAside, locked);
+      let p: Promise<boolean> | undefined;
+      try {
+        await reached(setAside, c, 'the set-aside');
+        p = (await l.ready('payout'))(side(appDb, names.payout, asked));
+        p.catch(() => undefined);
+        await reached(asked, p, 'the payout asked for the lock of the account');
+        setAside.release();
+        await reached(locked, c, 'the closure had the balance rows');
+        if (endsFirst) {
+          asked.release();
+          // The closure is still parked: the payout needs none of its locks to fail.
+          expect(await p).toBe(false);
+          expect(await status(l.party)).toBe('active');
+        }
+      } finally {
+        setAside.release();
+        locked.release();
+        if (endsFirst) asked.release();
+        await Promise.allSettled([c]);
+      }
+      const view = await c;
+      if (endsFirst) expect(view).toMatchObject({ state: 'closed', refunds: [{ amount: { minor: '80000' }, state: 'settled' }] });
+      else {
+        expect(view).toMatchObject({ state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING' });
+        expect(await status(l.party)).toBe('active');
+        asked.release();
+        expect(await p).toBe(false);
+        expect(await close(l.party, 't1925-next')).toMatchObject({ state: 'closed' });
+      }
       expect(await status(l.party)).toBe('closed');
       expect(await l.balance()).toBe(0n);
       expect(await l.least()).toBe(0n);
+    });
+
+    /** A payout at the bank that took the whole purse, as the service holds it, and its posted journals. */
+    async function sent(l: Awaited<ReturnType<typeof payer>>) {
+      const key = `t1925-${rnd()}`;
+      await l.ask(seed, 40_000n, key);
+      return (await seed.services.transfers.byKey(key))!;
+    }
+    const steps = async (t: { id: string; idempotencyKey: string }) =>
+      (await owner.query<{ k: string }>('select substr(idempotency_key, length($2) + 2) as k from ledger.journal where transfer_id = $1 order by id', [t.id, t.idempotencyKey])).rows.map((r) => r.k);
+    const failOn = (t: Parameters<App['services']['payouts']['fail']>[0], db: Database) => {
+      const f = appOn(db).services.payouts.fail(t, 'PAYOUT_FAILED', NOW);
+      f.catch(() => undefined);
+      return f;
+    };
+
+    // T-1925: the closure read no payout and an empty purse, then 40,000 came in and a payout took it: the bank refuses it beside the closing transaction.
+    it.each(['reversal', 'closure'] as const)('the %s has the user row and the other waits for it: the account is not closed and the money is back in the wallet', async (first) => {
+      const l = await payer('member', 0n);
+      const names = roundNames('t1925', 'reversal', 'closure');
+      const [begun, closing, reversing] = [park('before', CLOSURE_USER), park('after', CLOSURE_USER), park('after', PAYER_SHARE)];
+      const c = close(l.party, names.closure, begun, ...(first === 'closure' ? [closing] : []));
+      let f: ReturnType<typeof failOn> | undefined;
+      try {
+        await reached(begun, c, 'the closure\'s transaction');
+        await l.fund(40_000n);
+        const t = await sent(l);
+        expect(await l.balance()).toBe(0n);
+        if (first === 'reversal') {
+          f = failOn(t, side(appDb, names.reversal, reversing));
+          await reached(reversing, f, 'the reversal had the user row');
+          begun.release();
+          await waitForLockWait(owner, { like: '%identity.user_account%for update%', waiter: names.closure, holder: names.reversal });
+        } else {
+          begun.release();
+          await reached(closing, c, 'the closure had the user row');
+          f = failOn(t, side(appDb, names.reversal));
+          await waitForLockWait(owner, { like: '%identity.user_account%for share%', waiter: names.reversal, holder: names.closure });
+        }
+      } finally {
+        for (const x of [begun, closing, reversing]) x.release();
+        await Promise.allSettled([c, f]);
+      }
+      // First the reversal: the closure reads the money back. First the closure: it reads the payout still open.
+      expect(await c).toMatchObject(first === 'reversal' ? { state: 'open', refunds: [] } : { state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING', refunds: [] });
+      const ended = (await f)!;
+      expect(ended.state).toBe('failed');
+      expect(await steps(ended)).toEqual(['settle', 'settle:reversal']);
+      expect(await status(l.party)).toBe('active');
+      expect(await l.balance()).toBe(40_000n);
+      expect(await l.least()).toBe(0n);
+    });
+
+    // An account closed beside an open payout, which this closure never does: the closing is written by hand, under the closure's lock of the user row.
+    it('a reversal that waits for a closing under way reads the account closed and posts nothing: the money stays out of the wallet, in a case for staff', async () => {
+      const l = await payer('member', 0n);
+      await l.fund(40_000n);
+      const t = await sent(l);
+      const names = roundNames('t1925', 'reversal', 'closing');
+      let commit!: () => void;
+      const gate = new Promise<void>((r) => (commit = r));
+      let locked!: () => void;
+      const taken = new Promise<void>((r) => (locked = r));
+      const closing = side(appDb, names.closing).transaction(async (tx) => {
+        await tx.query('select status from identity.user_account where party_id = $1 for update', [l.party]);
+        await tx.query(`update identity.user_account set status = 'closed' where party_id = $1`, [l.party]);
+        locked();
+        await gate;
+      });
+      closing.catch(() => undefined);
+      let f: ReturnType<typeof failOn> | undefined;
+      try {
+        await Promise.race([taken, closing]);
+        f = failOn(t, side(appDb, names.reversal));
+        await waitForLockWait(owner, { like: '%identity.user_account%for share%', waiter: names.reversal, holder: names.closing });
+      } finally {
+        commit();
+        await Promise.allSettled([closing, f]);
+      }
+      expect((await f)!.state).toBe('submitted');
+      expect(await steps(t)).toEqual(['settle']);
+      expect(await status(l.party)).toBe('closed');
+      expect(await l.balance()).toBe(0n);
+      const cases = await owner.query<{ reason: string }>(`select payload->>'reason' as reason from ops.case where payload->>'transferId' = $1`, [t.id]);
+      expect(cases.rows).toEqual([{ reason: 'account_closed' }]);
     });
   });
 

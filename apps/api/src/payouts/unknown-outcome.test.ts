@@ -1,15 +1,18 @@
 // T-1907 (TST-PO-002, REQ-PO-002): a payout whose outcome at the rail is not known keeps the member's money reserved and is held for a person;
 // only a definite answer from the rail ends it. The payout journal, written before the rail is asked, is what says the rail may have it.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { money, toWire } from '@zuz/domain';
+import { randomBytes } from 'node:crypto';
+import { money, Secret, toWire } from '@zuz/domain';
 import { fixedClock, PayoutError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type NotifySimulator, type Payout, type PayoutSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { OpsCases } from '../admin/cases.ts';
 import { AuditService } from '../audit/service.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { TransferService } from '../transfers/service.ts';
@@ -30,7 +33,7 @@ const advance = (ms: number) => {
 const sim = () => host.simulators.payout as PayoutSimulator;
 const pushes = () => (host.simulators.notify as NotifySimulator).sent;
 
-async function member(): Promise<string> {
+async function member(loaded = 1_000_000n): Promise<string> {
   const s = app.services;
   const phone = `+97250190${String(7000 + ++n)}`;
   const started = await s.otp.start({ phone, locale: 'he' });
@@ -41,7 +44,7 @@ async function member(): Promise<string> {
   const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId, deviceName: 'Noa', response: await device.register(r1.options!) });
   const { partyId } = await s.tokens.verifyAccess(r2.tokens!.accessToken);
   await s.identity.upsertDevice({ partyId, deviceId, firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString(), pushToken: `ExponentPushToken[${deviceId}]` });
-  await runLoad(s.loads, { payerPartyId: partyId, memberPartyId: partyId, method: 'card', amount: money(1_000_000n, 'ILS'), paymentMethodId: 'pm_ok' }, `fund-${partyId}`, now);
+  await runLoad(s.loads, { payerPartyId: partyId, memberPartyId: partyId, method: 'card', amount: money(loaded, 'ILS'), paymentMethodId: 'pm_ok' }, `fund-${partyId}`, now);
   return partyId;
 }
 
@@ -95,7 +98,9 @@ async function held(party: string) {
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost(fixedClock(now.toISOString()) as AdvanceableClock);
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'payouts.nium': true }) });
+  // Members in `identity.user_account`, where the closure and a payout's reversal read them.
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  app = createApp({ pii, identity: new PostgresIdentityRepository(db, pii), db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'payouts.nium': true }) });
 }, 60_000);
 afterAll(async () => db.close());
 let a = '';
@@ -709,5 +714,116 @@ describe('T-2007: a payout is held before its payer is told, and the payer is to
     const elsewhere = new PayoutService({ ...d, transfers: new TransferService(db, 'US') });
     expect((await elsewhere.toBeTold(1000)).map((t) => t.id)).not.toContain(id);
     expect(await due(id)).toBe(true);
+  });
+});
+
+describe('T-1925: closure waits for a payout with no final state (TST-PO-002)', () => {
+  const close = (party: string) => app.services.closure.close(party, now);
+  const status = async (party: string) => (await app.services.identity.findUser(party))!.status;
+  const journals = async () => (await rows<{ n: number }>('select count(*)::int as n from ledger.journal', []))[0]!.n;
+  const BLOCKED = { state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING', refunds: [] };
+  /** An account closed while its payout was still open, as one closed before this rule. */
+  const closedAlready = (party: string) => db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [party]);
+  const closedCases = async (transferId: string) => (await casesFor('payout_outcome_unknown')).filter((c) => c.payload['transferId'] === transferId && c.payload['reason'] === 'account_closed');
+
+  async function sending(party: string) {
+    const key = fresh();
+    railDown();
+    await expect(ask(party, key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    vi.restoreAllMocks();
+    return key;
+  }
+
+  it.each(['held', 'being sent'])('a payout %s that took the whole wallet: the account is not closed', async (how) => {
+    const party = await member(30_000n);
+    if (how === 'held') await held(party);
+    else await sending(party);
+    expect(await available(party)).toBe(0n);
+    const before = await journals();
+    expect(await close(party)).toMatchObject(BLOCKED);
+    expect(await status(party)).toBe('active');
+    expect(await journals()).toBe(before);
+  });
+
+  it.each(['held', 'being sent'])('with money left in the wallet and a payout %s: nothing is refunded and nothing moves', async (how) => {
+    if (how === 'held') await held(a);
+    else await sending(a);
+    const left = await available(a);
+    const before = await journals();
+    const refund = vi.spyOn(host.simulators.funding, 'refund');
+    expect(await close(a)).toMatchObject(BLOCKED);
+    expect(refund).not.toHaveBeenCalled();
+    expect(await available(a)).toBe(left);
+    expect(await journals()).toBe(before);
+  });
+
+  it('a `failed` message before closure returns the money, and the next Close refunds it and closes', async () => {
+    const party = await member(30_000n);
+    const h = await held(party);
+    expect(await close(party)).toMatchObject(BLOCKED);
+    expect((await hook(message(h.payoutId, { status: 'failed' }))).status).toBe(200);
+    expect((await transfer(h.key)).state).toBe('failed');
+    expect(await available(party)).toBe(30_000n);
+    expect(await close(party)).toMatchObject({ state: 'closed' });
+    expect(await available(party)).toBe(0n);
+  });
+
+  it('a `failed` message after closure, for a payout that had ended, credits nothing and is kept', async () => {
+    const party = await member(30_000n);
+    const h = await held(party);
+    await hook(message(h.payoutId, { status: 'settled', eventId: `paid-${h.id}` }));
+    expect(await close(party)).toMatchObject({ state: 'closed' });
+    const before = await journals();
+    expect((await hook(message(h.payoutId, { status: 'failed', eventId: `late-${h.id}` }))).status).toBe(200);
+    expect(await journals()).toBe(before);
+    expect((await casesFor('payout_webhook_unmatched')).filter((c) => c.payload['transferId'] === h.id)).toHaveLength(1);
+    expect(await closedCases(h.id)).toHaveLength(0);
+  });
+
+  it.each(['held', 'being sent'])('a `failed` message for a closed account whose payout is still %s credits nothing: the money is kept for staff', async (how) => {
+    const party = await member(30_000n);
+    let key: string;
+    let payoutId: string;
+    if (how === 'held') ({ key, payoutId } = await held(party));
+    else {
+      key = fresh();
+      const lost = answerLost();
+      await expect(ask(party, key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      payoutId = lost.made!.payoutId;
+    }
+    const { id } = await transfer(key);
+    await closedAlready(party);
+    const before = await journals();
+    for (const eventId of [`one-${id}`, `two-${id}`]) expect((await hook(message(payoutId, { status: 'failed', eventId }))).status).toBe(200);
+    expect(await journals()).toBe(before);
+    expect(await reversals(key)).toBe(0);
+    expect(await available(party)).toBe(0n);
+    expect(['submitted', 'pending']).toContain((await transfer(key)).state);
+    expect((await app.services.payouts.view(await transfer(key))).state).toBe('processing');
+    expect(await app.services.payouts.isHeld(await transfer(key))).toBe(true);
+    expect(await closedCases(id)).toMatchObject([{ payload: { amount: { minor: '30000', currency: 'ILS' } } }]);
+    expect(told(id, FAILED_TEMPLATE)).toBe(0);
+    // The sweep has nothing left to send or end.
+    advance(STRANDED_AFTER_MS);
+    expect((await app.services.payouts.resumable(now, 1000)).map((t) => t.id)).not.toContain(id);
+  });
+
+  it('a payee refusal met by the worker for a closed account credits nothing either', async () => {
+    const party = await member(30_000n);
+    const key = fresh();
+    vi.spyOn(sim(), 'createPayout').mockRejectedValueOnce(new PayoutError('INVALID_PAYEE', 'closed account'));
+    const restart = vi.spyOn(app.services.ledger, 'reverse').mockRejectedValueOnce(new Error('stopped'));
+    await expect(ask(party, key)).rejects.toThrow('stopped');
+    restart.mockRestore();
+    await closedAlready(party);
+    const { id } = await transfer(key);
+    const listed = async () => (await app.services.payouts.resumable(now, 1000)).map((t) => t.id);
+    expect(await listed()).toContain(id);
+    await app.services.payouts.resume(await transfer(key), now);
+    expect(await reversals(key)).toBe(0);
+    expect(await available(party)).toBe(0n);
+    expect(await closedCases(id)).toHaveLength(1);
+    // Held for staff, with nothing the sweep may post: it is not taken up again.
+    expect(await listed()).not.toContain(id);
   });
 });

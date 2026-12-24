@@ -10,6 +10,8 @@
 // load under the key with a number (`:2`, `:3`). A refund submitted before T-2011 has no set-aside and settles from the wallet.
 // A load is refunded only while each of its journals is in force (T-2013), read at the create and at the submit under the lock of the load's row,
 // where a ledger correction of the load looks for the refund. A refund refused at the submit gets its set-aside back and ends `cancelled`.
+// No refund is begun and the account is not closed while a payout of the member has no final state (T-1925, REQ-PO-002): the bank may still
+// return its money. The answer is `blocked` HOLDS_OUTSTANDING, read before the first refund and again inside the closing transaction.
 // The account closes the moment the last purse reads zero (REQ-WAL-005): sessions no longer sign in, auto-reload is off, and the audit
 // chain carries the closure. Money that has no load behind it (received by transfer) cannot be refunded
 // here and waits on a payout (T-0510): the closure reports it as blocked rather than guessing.
@@ -223,6 +225,7 @@ export class ClosureService {
     for (const t of (await this.refundTransfers(partyId)).filter(isOpen)) if ((await this.takeUp(t, now)).state === 'cancelled') cancelled.add(loadOf(t));
     const gated = await this.perDiemBlocked(partyId, now);
     if (gated) return gated;
+    if (await this.payoutOpen(partyId)) return this.blocked(partyId, 'HOLDS_OUTSTANDING', now);
     const found = await this.balances(partyId);
     const reason = blockedBy(found);
     if (reason) return this.blocked(partyId, reason, now);
@@ -601,6 +604,9 @@ export class ClosureService {
    *    return take the refund's row, then the balance rows; its submit takes the refund's row, then the load's; its cancel and its end the refund's
    *    row alone. None takes the user row, and none is open while the vendor is asked. The worker's turn (`follow`, T-2014) takes these same
    *    steps, then this closing; the case of a refund that stays under way (refund-follow.ts) takes the refund's row, then writes its `ops.case` row.
+   *  - a payout's reversal (`payouts/service.ts` `end`, T-1925): its guard takes the payer's `identity.user_account` `for share`, then the payout's
+   *    `ops.transfer` row, then the balance rows, so it reads `closed` and posts nothing, or this closure waits for it. Nothing that holds a payout's
+   *    row takes the user row.
    *  - a ledger correction (`approvals/ledger-correction.ts`, T-1998) is such a posting: the `ops.transfer` row of the transfer its first journal
    *    belongs to, then the `card-hold:` advisory lock when that journal is a card hold's, then the balance rows. It takes no user row, and nothing
    *    that holds a card hold's lock waits for a transfer row. Of a load it reads the refund too (T-2013), with no lock on it: whoever holds a
@@ -616,6 +622,9 @@ export class ClosureService {
    * `refundGuard`) take no user row: `liveGuard` and `returnGuard` write only system-account balance rows (suspense, partner_settlement), which no
    * closure locks, and `failGuard` and `refundGuard` write none. Otherwise no
    * path waits for a lock while holding a balance row it is not about to release. They are row locks, not advisory locks, so the T-1204 P8 table does not change.
+   *
+   * Step 1c (T-1925): then the member's payouts are read on `tx`, with no lock. One with no final state leaves the account open. An ending reverses
+   * the payout's journals before it records the state, so one that reads ended here has its money in the purses already, which step 1b saw.
    *
    * Step 1b (T-1345): under the lock the purse balances are read on `tx`, then the balance rows are locked `for share` (a separate statement:
    * Postgres refuses a locking clause on the nullable side of an outer join) and read AGAIN, because a posting that had written a row but not
@@ -643,7 +652,7 @@ export class ClosureService {
       const read = await this.perDiemRead(partyId);
       if (read.block) return this.perDiemBlockedView(partyId, read.block, read.enrolmentIds, now);
       const known = new Set(read.refs.map(refKey));
-      const outcome = await this.d.db.transaction(async (tx): Promise<'closed' | 'already' | 'recovered' | { block: PerDiemBlock } | { balances: PurseBalance[] }> => {
+      const outcome = await this.d.db.transaction(async (tx): Promise<'closed' | 'already' | 'recovered' | 'payout_open' | { block: PerDiemBlock } | { balances: PurseBalance[] }> => {
         const locked = await tx.query<{ status: string }>(`select status::text as status from identity.user_account where party_id = $1 for update`, [partyId]);
         const row = locked.rows[0];
         if (!row) throw new DomainError('NOT_FOUND', 'Account not found');
@@ -651,6 +660,8 @@ export class ClosureService {
         if (followed && (await this.recoveredSince(tx, followed))) return 'recovered';
         const balances = await this.lockedBalances(tx, partyId);
         if (balances.some((b) => b.balance !== 0n)) return { balances };
+        // T-1925: a payout's money has left the purses before the bank has answered, so empty purses do not say it is over.
+        if (await this.payoutOpen(partyId, tx)) return 'payout_open';
         const now2 = await this.perDiemRefs(partyId, tx);
         const late = now2.refs.filter((r) => !known.has(refKey(r)));
         if (late.length > 0) return { block: { why: 'account_open', enrolmentIds: [...new Set(late.map((r) => r.enrolmentId))] } };
@@ -667,6 +678,7 @@ export class ClosureService {
       });
       // ---- after the commit: no lock is held from here ----
       if (outcome === 'recovered') return this.view(partyId, 'open', now);
+      if (outcome === 'payout_open') return this.blocked(partyId, 'HOLDS_OUTSTANDING', now);
       if (typeof outcome === 'object' && 'balances' in outcome) {
         // T-1345: a load settled between the read above and the lock. Nothing was written; the member presses Close again to have it refunded.
         return (await this.underWay(partyId, outcome.balances, now)) ?? this.view(partyId, 'open', now);
@@ -685,6 +697,11 @@ export class ClosureService {
     // A load can still take what is left (its refund was cancelled in this run): the next Close refunds it.
     for (const currency of CURRENCIES) if (leftToRefund(found, currency) > 0n && (await this.refundableLoads(partyId, currency)).length > 0) return this.view(partyId, 'open', now);
     return this.blocked(partyId, 'NO_REFUND_SOURCE', now);
+  }
+
+  /** T-1925: a payout of the member's own money that is neither settled, failed nor cancelled (nor reversed). Takes no lock. */
+  private async payoutOpen(partyId: string, db: Pick<SqlClient, 'query'> = this.d.db): Promise<boolean> {
+    return (await db.query(`select 1 from ops.transfer where from_party_id = $1 and kind = 'payout' and not (state::text = any($2::text[])) limit 1`, [partyId, [...TERMINAL_STATES]])).rows.length > 0;
   }
 
   /** The answer of balances that are not empty: a hold or an overdraft blocks, a refund's set-aside is `refunding`. */
