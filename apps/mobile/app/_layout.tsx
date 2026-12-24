@@ -120,7 +120,7 @@ export interface UrlSource {
 export const APPEARANCE_HOLD_MS = 1500;
 
 /** Where the member belongs for these segments, or undefined to stay; `resume` replaces Home after sign-in. */
-export function guard(signedIn: boolean, segments: readonly string[], resume?: string, consentPending = false): string | undefined {
+export function guard(signedIn: boolean, segments: readonly string[], resume?: string, consentPending = false, refusedOn?: string): string | undefined {
   const inAuth = segments[0] === '(auth)';
   if (!signedIn) return inAuth && segments[1] !== 'consent' && segments[1] !== 'profile' ? undefined : SIGN_IN_HREF;
   // While a consent is owed (T-0062) every route but the consent screen sends the member there, whatever opened it
@@ -128,7 +128,8 @@ export function guard(signedIn: boolean, segments: readonly string[], resume?: s
   if (consentPending) {
     if (inAuth && segments[1] === 'consent') return undefined;
     // A held token link is not put in an address: it is held, and "/" leads to it (T-1975).
-    const here = segments.length === 0 || inAuth || segments.some((x) => x.startsWith('+') || x.startsWith('[')) ? (resume !== undefined && !isTokenLink(resume) ? resume : '/') : `/${segments.join('/')}`;
+    // T-1754: after a refused action the way back is that step with its parameters, which the segments do not carry.
+    const here = refusedOn ?? (segments.length === 0 || inAuth || segments.some((x) => x.startsWith('+') || x.startsWith('[')) ? (resume !== undefined && !isTokenLink(resume) ? resume : '/') : `/${segments.join('/')}`);
     return `${CONSENT_HREF}?returnTo=${encodeURIComponent(here)}`;
   }
   // An invite link is read signed out and accepted signed in (T-0626), and a funder's invite (T-0309) and a funding link (T-1373) are read and
@@ -153,7 +154,7 @@ export function resumable(segments: readonly string[], params: Readonly<Record<s
 
 export function RootLayoutView({ deps, router, segments, params = {}, ready = true, restoring = false, children }: { deps: RootDeps; router: Router; segments: readonly string[]; params?: Readonly<Record<string, string | undefined>>; ready?: boolean; /** True while the launch restores the stored session (T-1251): the screen stays mounted but covered, and no redirect is made. */ restoring?: boolean; children?: ReactNode }) {
   const signedIn = deps.session.accessToken() !== undefined;
-  const pendingConsent = useStore(deps.consent).pending;
+  const { pending: pendingConsent, returnTo: refusedOn } = useStore(deps.consent);
   // The sign-in screen is finishing a sign-in (T-1975): it walks the steps owed itself, and nothing moves it meanwhile. It is
   // over once the screen has sent the member on and they are seen off the sign-in screen, wherever they went from it before.
   const finishing = useRef<'walking' | 'sent' | undefined>(undefined);
@@ -186,9 +187,11 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
       unansweredAsks.clear();
       forgetNotificationSaves();
       deps.perDiemSends.dropIntents();
+      // The step a member was refused on (T-1754) is theirs, not the next member's.
+      if (deps.consent.get().returnTo !== undefined) deps.consent.set({ pending: deps.consent.get().pending });
     }
     wasSignedIn.current = signedIn;
-  }, [signedIn, entry, deps.perDiemSends]);
+  }, [signedIn, entry, deps.perDiemSends, deps.consent]);
   // The lock of whoever is signed in now, not the last member's (T-1937).
   useEffect(() => void deps.perDiemSends.refresh(), [account, deps.perDiemSends]);
   // A request link (T-1136): held in memory when the app opens on one, claimed once the member is signed in, owes no consent and
@@ -198,7 +201,7 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   useEffect(() => {
     if (entry && settled && account) void entry.settle(account);
   }, [entry, settled, account, received, segments.join('/')]);
-  const target = signedIn && finishing.current ? undefined : guard(signedIn, segments, link.current.held, pendingConsent);
+  const target = signedIn && finishing.current ? undefined : guard(signedIn, segments, link.current.held, pendingConsent, refusedOn);
   // The stored appearance (T-1021): read once per sign-in, held back for at most APPEARANCE_HOLD_MS behind a neutral
   // system-themed frame, and written to the shared store even when it arrives later (the mode then switches once).
   // Signed out there is no account, so the system decides and the store goes back to `system`.
@@ -412,7 +415,7 @@ function useLinkEntry(deps: RootDeps, router: Router, account: { current: string
     const base = deps.linkBase;
     let entry: LinkEntry | undefined;
     if (base) {
-      const model = createRequestLinkModel({ links: deps.api.requestLinks, share: () => Promise.resolve(), router: { push: (h) => latest.current.push(h), replace: (h) => latest.current.replace(h), back: () => latest.current.back(), finish: (h) => finish(latest.current, h) }, linkBase: base, locale: deps.locale });
+      const model = createRequestLinkModel({ links: deps.api.requestLinks, share: () => Promise.resolve(), router: { push: (h) => latest.current.push(h), replace: (h) => latest.current.replace(h), back: () => latest.current.back(), finish: (h) => finish(latest.current, h) }, linkBase: base, locale: deps.locale, gate: deps.consent });
       entry = createLinkEntry({ model, kyc: deps.api.kyc, base, scrub: deps.scrubUrl });
     }
     made.current = { deps, entry };

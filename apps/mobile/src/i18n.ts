@@ -19,6 +19,8 @@ const en = {
   'common.offline': 'You are offline. Showing what we had last time.',
   'common.error.generic': 'Something went wrong. Please try again.',
   'common.error.unavailable': 'This is unavailable right now. Our team is on it.',
+  'common.recoveryHold': 'Your account was recovered, so money actions are paused until {until}. Your balance is safe, and you can still freeze your card.',
+  'common.recoveryHold.noTime': 'Your account was recovered, so money actions are paused for now. Your balance is safe, and you can still freeze your card.',
   'common.support': 'Contact support',
 
   'dev.persona.label': 'Development build: sign in as',
@@ -1534,6 +1536,8 @@ const he: Record<CopyKey, string> = {
   'common.offline': 'אין חיבור. מוצג המידע האחרון שנשמר.',
   'common.error.generic': 'משהו השתבש. נסו שוב.',
   'common.error.unavailable': 'השירות לא זמין כרגע. הצוות שלנו מטפל בזה.',
+  'common.recoveryHold': 'החשבון שוחזר, ולכן פעולות כספיות מושהות עד {until}. היתרה שלך בטוחה, ואפשר עדיין להקפיא את הכרטיס.',
+  'common.recoveryHold.noTime': 'החשבון שוחזר, ולכן פעולות כספיות מושהות כרגע. היתרה שלך בטוחה, ואפשר עדיין להקפיא את הכרטיס.',
   'common.support': 'פנייה לתמיכה',
 
   'dev.persona.label': 'גרסת פיתוח: התחברות בתור',
