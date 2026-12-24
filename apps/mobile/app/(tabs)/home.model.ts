@@ -13,7 +13,7 @@
 // beside the other member's name, which that member chose; one purse loads again when a payment in it has changed. T-1947: the first
 // page of every purse is read, a purse that cannot be read leaves the others, and a page that comes after the next load is dropped.
 import { format, fromWire, money, type Currency, type Money } from '@zuz/domain';
-import { errorIs, type Account, type Capabilities, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ServiceStatus, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
+import { errorIs, type Account, type Card, type CardsApi, type DisplayNameApi, type KycApi, type KycStatus, type PerDiemApi, type ProposalsApi, type QualificationApi, type RecipientProfileApi, type ServiceStatus, type StatusApi, type Transaction, type WalletApi } from '../../src/api.ts';
 import { PROFILE_HREF, PROFILE_SETTINGS_HREF } from '../(auth)/profile.model.ts';
 import { safeReturnTo } from '../../src/consent.ts';
 
@@ -89,8 +89,6 @@ export interface HomeState {
   perDiems: { enrolmentId: string; institutionName: string }[];
   /** T-1361: one Home row per per-diem the member funds, from the first page of the funded listing (at most 50); empty while off, none or the read fails. */
   fundedPerDiems: { enrolmentId: string; institutionName: string; memberName?: string | undefined }[];
-  /** The family and funder rows (T-1173) show only while `billing.stripe` is on in the member's capabilities, the flag the funder writes answer FEATURE_OFF on; off, unknown or any failure hides them. */
-  funderAvailable: boolean;
 }
 
 export interface HomeDeps {
@@ -105,8 +103,6 @@ export interface HomeDeps {
   qualification?: Pick<QualificationApi, 'mine'>;
   /** T-1358: the per-diem rows; `list` is the only read (no report or card on Home). */
   perDiem?: Pick<PerDiemApi, 'list' | 'funded'>;
-  /** The probe for the family and funder rows: the capabilities read the app already makes (flags the client may see). */
-  capabilities?: () => Promise<Pick<Capabilities, 'features'>>;
   router: Router;
   now: () => Date;
   locale?: Locale;
@@ -151,7 +147,7 @@ export function heroOf(accounts: readonly Account[]): Hero {
   return { ils: ils?.available ?? money(0n, 'ILS'), ...(usd ? { usd: usd.available } : {}), empty: rows.every((r) => r.available.minor === 0n && r.holds.minor === 0n) };
 }
 
-/** The four actions under the balance card, in order (T-1946). The card has its tab; the rest stay in the quick-actions list. */
+/** The four actions under the balance card, in order (T-1946). The card has its tab; the rest are rows on Settings (T-2056). */
 export const HERO_ACTIONS: readonly QuickAction[] = ['add', 'send', 'requests', 'convert'];
 export const heroActions = (status: ServiceStatus | undefined): typeof QUICK_ACTIONS => quickActions(status).filter((q) => HERO_ACTIONS.includes(q.action));
 export const listActions = (status: ServiceStatus | undefined): typeof QUICK_ACTIONS => quickActions(status).filter((q) => q.action !== 'card' && !HERO_ACTIONS.includes(q.action));
@@ -382,7 +378,7 @@ export interface HomeModel {
 
 export function createHomeModel(deps: HomeDeps): HomeModel {
   const locale = deps.locale ?? 'en';
-  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, unread: {}, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, perDiems: [], fundedPerDiems: [], funderAvailable: false });
+  const store = createStore<HomeState>({ mode: 'loading', accounts: [], kycOff: false, cards: [], transactions: {}, cursors: {}, activityUnavailable: false, unread: {}, filter: 'all', query: '', busy: false, proposalsWaiting: 0, profileAvailable: false, qualificationAvailable: false, perDiems: [], fundedPerDiems: [] });
   // Every load starts the rows afresh. A page asked for before it is dropped when it comes.
   let loads = 0;
   const reading = new Map<string, Promise<void>>();
@@ -459,15 +455,12 @@ export function createHomeModel(deps: HomeDeps): HomeModel {
         const perDiems = deps.perDiem ? await deps.perDiem.list().then((r) => r.items.map((i) => ({ enrolmentId: i.enrolmentId, institutionName: i.institutionName }))).catch(() => []) : [];
         // And the per-diems the member funds: first page only; off, any problem or a network failure leave no rows.
         const fundedPerDiems = deps.perDiem ? await deps.perDiem.funded().then((r) => r.items.slice(0, 50).map((i) => ({ enrolmentId: i.enrolmentId, institutionName: i.institutionName, ...(i.memberName !== undefined ? { memberName: i.memberName } : {}) }))).catch(() => []) : [];
-        // And the funder surface: its rows show only while the flag reads on; an unknown or failed read hides them.
-        const features = deps.capabilities ? await deps.capabilities().then((c) => c.features, () => undefined) : undefined;
-        const funderAvailable = features?.['billing.stripe'] === true;
         // A newer load has the screen now, or the member has left: these answers neither replace its own nor move anyone (T-1954).
         if (asked !== loads || deps.current?.() === false) return;
         const rows = purseRows(accounts.items);
         const chosen = store.get().selectedAccountId;
         const selected = rows.some((r) => r.accountId === chosen) ? chosen : rows[0]?.accountId;
-        store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName: name?.displayName, firstName: name?.firstName, profileAvailable, qualificationAvailable, perDiems, fundedPerDiems, funderAvailable });
+        store.patch({ mode: 'ready', accounts: [...accounts.items], kyc, kycOff, cards: [...cards.items], selectedAccountId: selected, service, proposalsWaiting: waiting, displayName: name?.displayName, firstName: name?.firstName, profileAvailable, qualificationAvailable, perDiems, fundedPerDiems });
         // T-1947: every purse's first page. One that fails leaves the others; `unread` says which.
         // A purse already read since this load began is not asked again. The steps below do not wait for these.
         const firsts = Promise.allSettled(rows.map((r) => (store.get().transactions[r.accountId] ? undefined : firstPage(r.accountId))));

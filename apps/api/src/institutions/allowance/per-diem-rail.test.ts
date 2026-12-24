@@ -1,7 +1,7 @@
 // TST-INS-029 (T-1291, REQ-INS-029): `payMember` on a per-diem run pays through `creditPerDiem`. Over PGlite, the MemberAccountSimulator
 // (a spy counts its moves) and the real `perDiemHome` over a seeded approved own-entity link. A leg that may still land is `pending`, never
 // `failed`; a bank refusal is final for its key; nothing is ever posted to the ledger. Money asserts compare bigint.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { MemberAccountError, MemberAccountSimulator, type MoveInput, type MoveResult, type MoveStatusView } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -15,13 +15,16 @@ import { createTestDatabase, type TestDatabase } from '../../test-db.ts';
 import { decideKyb } from '../../test-institution.ts';
 import { TransferService } from '../../transfers/service.ts';
 import { PERDIEM_ACCOUNT_REF } from '../../wallet/member-accounts.ts';
+import type { StepUpService } from '../../auth/step-up.ts';
+import { allowanceRunHandlers } from '../allowance-runs.ts';
 import { perDiemHome } from '../../wallet/per-diem-home.ts';
 import { InstitutionCredit } from '../credit.ts';
 import { KybGate } from '../kyb-gate.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { InstitutionUsBanking } from '../us-banking.ts';
 import { PostgresAllowanceActivities, paymentConflictKey, PAYMENT_CONFLICT_CASE } from './activities.ts';
-import { run, transferKey, workflowId } from './workflow.ts';
+import { resumePendingAllowances } from './resume.ts';
+import { preview, run, transferKey, workflowId } from './workflow.ts';
 
 const NOW = new Date('2026-12-08T08:00:00Z');
 const PROVIDER = 'simulator';
@@ -51,6 +54,10 @@ let sim: SpySim;
 let flagOn = true;
 let clock = NOW;
 let n = 0;
+/** The finance stop of a school's schedule: `stopped`, or the refusal's status and reason. */
+let stop: (s: { id: string; scheduleId: string }) => Promise<string>;
+/** One pass of the resume worker, `minutes` after NOW. */
+let resume: () => Promise<unknown>;
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -67,13 +74,22 @@ beforeAll(async () => {
   transfers = new TransferService(db);
   sim = new SpySim();
   const flags = { isOn: async (k: string) => k === 'wallet.perDiem' && flagOn, keys: () => ['wallet.perDiem'] } as unknown as StaticFlags;
-  acts = new PostgresAllowanceActivities(db, ledger, accounts, approvals, transfers, new InstitutionCredit(db, approvals, audit, kyb), () => clock, {
+  const credit = new InstitutionCredit(db, approvals, audit, kyb);
+  const homeOf = perDiemHome({ banking, kyb, provider: PROVIDER });
+  acts = new PostgresAllowanceActivities(db, ledger, accounts, approvals, transfers, credit, () => clock, {
     flags,
     port: sim,
     provider: PROVIDER,
     kyb,
-    homeOf: perDiemHome({ banking, kyb, provider: PROVIDER }),
+    homeOf,
   });
+  stop = async (s) => {
+    const handlers = allowanceRunHandlers({ activities: acts, credit, flags: new StaticFlags(undefined, { 'institutions.money': true }), staffOf: async () => ({ institutionId: s.id, role: 'finance' }), db, identity: { findUsers: async () => new Map() }, stepUp: {} as StepUpService, audit });
+    const r = await handlers.stopAllowanceSchedule({ method: 'POST', path: '', params: { id: s.id, scheduleId: s.scheduleId }, query: {}, headers: {}, body: undefined, principal: { partyId: uuidv7(NOW), roles: ['org_finance'], sessionId: 's', deviceId: 'web' }, traceId: 't', now: clock });
+    const body = r.body as { status?: string | number; reason?: string };
+    return r.status === 200 ? String(body.status) : `${r.status} ${body.reason}`;
+  };
+  resume = () => resumePendingAllowances({ db, flags, transfers, port: sim, provider: PROVIDER, homeOf, payments: acts }, clock);
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -325,5 +341,220 @@ describe('payMember on the per-diem rail (TST-INS-029)', () => {
     const err = await bare.payMember(s.wf, keyOf(s, a), a.party, usd(2_500n)).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).name).not.toBe('PaymentRejected');
+  });
+});
+
+describe('a stop and the per-diem rail (T-2112, TST-INS-029, REQ-INS-029)', () => {
+  const amount = usd(2_500n);
+  const active = async (s: School) => (await db.query<{ active: boolean }>('select active from org.allowance_schedule where id = $1', [s.scheduleId])).rows[0]!.active;
+  const leg = async (key: string) => (await db.query<{ state: string; failure_code: string | null }>('select state, failure_code from ops.transfer where idempotency_key = $1', [key])).rows[0];
+  const inProgress = '409 run_in_progress';
+
+  /** A per-diem payment at the bank and pending, with no payment row, on a run that another attempt's end closed. */
+  async function openLeg(s: School, st: Student): Promise<void> {
+    const p = await preview(acts, s.scheduleId, DATE);
+    const attempt = await acts.startRun(p);
+    sim.pendingPayment(keyOf(s, st));
+    await expect(acts.payMember(s.wf, keyOf(s, st), st.party, amount, attempt)).resolves.toEqual({ status: 'pending' });
+    await db.query(`update org.allowance_run set status = 'failed', completed_at = $2 where workflow_id = $1`, [s.wf, NOW]);
+  }
+
+  it('a payment open at the bank with no row holds the stop; once the bank settles it the stop goes through and nothing moves afterwards', async () => {
+    const s = await school();
+    const a = await student(s);
+    await openLeg(s, a);
+    expect(await payment(s, a)).toBeUndefined();
+    expect(await stop(s)).toBe(inProgress);
+    expect(await active(s)).toBe(true);
+    await expect(acts.payMember(s.wf, keyOf(s, a), a.party, amount, 0)).resolves.toEqual({ status: 'paid' });
+    expect(await stop(s)).toBe('stopped');
+    sim.moves = [];
+    await resume();
+    await expect(acts.payMember(s.wf, keyOf(s, a), a.party, amount, 0)).resolves.toEqual({ status: 'paid' });
+    expect(movesFor(s)).toHaveLength(0);
+    expect(await bal(a.account!)).toBe(2_500n);
+  });
+
+  it('a pending row on a closed run holds the stop; once the bank refuses the payment the stop goes through and nothing moves afterwards', async () => {
+    const s = await school();
+    const a = await student(s);
+    sim.pendingPayment(keyOf(s, a));
+    await go(s);
+    await db.query(`update org.allowance_run set status = 'failed', completed_at = $2 where workflow_id = $1`, [s.wf, NOW]);
+    expect(await payment(s, a)).toMatchObject({ status: 'pending' });
+    expect(await stop(s)).toBe(inProgress);
+    sim.statusOverride = () => ({ status: 'rejected', reason: 'INSUFFICIENT_FUNDS' });
+    try {
+      await resume();
+    } finally {
+      sim.statusOverride = undefined;
+    }
+    expect(await payment(s, a)).toMatchObject({ status: 'failed' });
+    const before = await bal(a.account!);
+    expect(await stop(s)).toBe('stopped');
+    sim.moves = [];
+    await resume();
+    expect(movesFor(s)).toHaveLength(0);
+    expect(await bal(a.account!)).toBe(before);
+    expect(await leg(keyOf(s, a))).toMatchObject({ state: 'failed' });
+  });
+
+  it('a payment of a stopped schedule never starts at the bank: refused, its transfer failed, no move', async () => {
+    const s = await school();
+    const a = await student(s);
+    const p = await preview(acts, s.scheduleId, DATE);
+    await acts.startRun(p);
+    await db.query(`update org.allowance_run set status = 'failed' where workflow_id = $1`, [s.wf]);
+    expect(await stop(s)).toBe('stopped');
+    sim.moves = [];
+    const pay = () => acts.payMember(s.wf, keyOf(s, a), a.party, amount, 0);
+    for (let i = 0; i < 2; i += 1) await expect(pay()).rejects.toMatchObject({ name: 'PaymentRejected', reason: 'schedule_stopped' });
+    expect(await leg(keyOf(s, a))).toEqual({ state: 'failed', failure_code: 'SCHEDULE_STOPPED' });
+    expect(movesFor(s)).toHaveLength(0);
+    expect(await bal(a.account!)).toBe(0n);
+    await acts.recordPayment(s.wf, a.party, keyOf(s, a), 'failed', 1, undefined, 'schedule_stopped', 0);
+    expect(await payment(s, a)).toMatchObject({ status: 'failed', error: 'SCHEDULE_STOPPED' });
+  });
+
+  it('a transfer key or a member that belongs to another payment is a conflict and writes nothing', async () => {
+    const s = await school();
+    const [a, b] = [await student(s), await student(s)];
+    const p = await preview(acts, s.scheduleId, DATE);
+    const attempt = await acts.startRun(p);
+    const record = (st: Student, key: string) => acts.recordPayment(s.wf, st.party, key, 'paid', 1, undefined, undefined, attempt);
+    await acts.recordPayment(s.wf, a.party, keyOf(s, a), 'failed', 1, undefined, 'first', attempt);
+    const before = (await db.query('select * from org.allowance_payment where workflow_id = $1', [s.wf])).rows;
+    await expect(record(b, keyOf(s, a))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(record(a, keyOf(s, b))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await db.query('select * from org.allowance_payment where workflow_id = $1', [s.wf])).rows).toEqual(before);
+  });
+
+  /** A run another attempt's end closed, with the student's leg left `created`: the attempt ended between the create and the submit. */
+  async function createdLeg(s: School, st: Student): Promise<void> {
+    const p = await preview(acts, s.scheduleId, DATE);
+    const attempt = await acts.startRun(p);
+    const spy = vi.spyOn(transfers, 'apply').mockRejectedValueOnce(new Error('the process ended'));
+    try {
+      await expect(acts.payMember(s.wf, keyOf(s, st), st.party, amount, attempt)).rejects.toThrow('the process ended');
+    } finally {
+      spy.mockRestore();
+    }
+    await db.query(`update org.allowance_run set status = 'failed', completed_at = $2 where workflow_id = $1`, [s.wf, NOW]);
+    expect(await leg(keyOf(s, st))).toEqual({ state: 'created', failure_code: null });
+  }
+  const close = (party: string) =>
+    db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $2, 'closed', $3)`, [party, Buffer.from(party.replaceAll('-', ''), 'hex'), NOW]);
+  const ended = { state: 'failed', failure_code: 'SCHEDULE_STOPPED' };
+
+  it('a leg left `created` by a closed member does not block the stop: it ends failed, and a later submit or resume pass asks the bank for nothing', async () => {
+    const s = await school();
+    const a = await student(s);
+    sim.moves = [];
+    await createdLeg(s, a);
+    await close(a.party);
+    await acts.recordPayment(s.wf, a.party, keyOf(s, a), 'failed', 1, undefined, 'the process ended', 0);
+    expect(await payment(s, a)).toMatchObject({ status: 'pending' });
+    expect(await stop(s)).toBe('stopped');
+    expect(await leg(keyOf(s, a))).toEqual(ended);
+    expect(await payment(s, a)).toMatchObject({ status: 'failed' });
+    await expect(acts.payMember(s.wf, keyOf(s, a), a.party, amount, 0)).rejects.toMatchObject({ reason: 'schedule_stopped' });
+    await resume();
+    expect(movesFor(s)).toHaveLength(0);
+    expect(await bal(a.account!)).toBe(0n);
+  });
+
+  it('a submit that arrives after the stop finds its leg failed: refused, and the bank is asked for nothing', async () => {
+    const s = await school();
+    const a = await student(s);
+    await createdLeg(s, a);
+    sim.moves = [];
+    const real = transfers.apply.bind(transfers);
+    let answer = '';
+    const spy = vi.spyOn(transfers, 'apply').mockImplementationOnce(async (...args) => {
+      expect(args[1]).toBe('submit');
+      answer = await stop(s);
+      return real(...args);
+    });
+    try {
+      await expect(acts.payMember(s.wf, keyOf(s, a), a.party, amount, 0)).rejects.toMatchObject({ reason: 'schedule_stopped' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(answer).toBe('stopped');
+    expect(await leg(keyOf(s, a))).toEqual(ended);
+    expect(movesFor(s)).toHaveLength(0);
+  });
+
+  it('a submit that was first holds the stop, and a `created` leg beside it stays as it was', async () => {
+    const s = await school();
+    const [a, b] = [await student(s), await student(s)];
+    await createdLeg(s, a);
+    sim.pendingPayment(keyOf(s, b));
+    await expect(acts.payMember(s.wf, keyOf(s, b), b.party, amount, 0)).resolves.toEqual({ status: 'pending' });
+    expect(await stop(s)).toBe(inProgress);
+    expect(await active(s)).toBe(true);
+    expect(await leg(keyOf(s, a))).toEqual({ state: 'created', failure_code: null });
+    expect(await leg(keyOf(s, b))).toEqual({ state: 'submitted', failure_code: null });
+  });
+
+  it('a leg held by staff has started and not ended: it holds the stop', async () => {
+    const s = await school();
+    const a = await student(s);
+    await openLeg(s, a);
+    const id = (await transfers.byKey(keyOf(s, a)))!.id;
+    await transfers.apply(id, 'hold', NOW);
+    expect(await stop(s)).toBe(inProgress);
+    expect(await leg(keyOf(s, a))).toMatchObject({ state: 'pending_hold' });
+  });
+
+  it('a closed member listed in a later run of the date: the leg ends failed, the run ends, the stop goes through and the bank is never asked', async () => {
+    const s = await school();
+    const a = await student(s);
+    sim.moves = [];
+    // Every try of the first run ends between the create and the submit: the leg stays `created` and the run waits on it.
+    const spy = vi.spyOn(transfers, 'apply').mockRejectedValue(new Error('the process ended'));
+    try {
+      expect(await go(s)).toMatchObject({ status: 'running', pending: 1 });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await leg(keyOf(s, a))).toEqual({ state: 'created', failure_code: null });
+    await close(a.party);
+    expect(await go(s)).toMatchObject({ status: 'failed', pending: 0, failures: 1 });
+    expect(await leg(keyOf(s, a))).toEqual({ state: 'failed', failure_code: 'MEMBER_CLOSED' });
+    expect(await payment(s, a)).toMatchObject({ status: 'failed', error: 'MEMBER_CLOSED' });
+    expect(await runRow(s)).toMatchObject({ status: 'failed' });
+    expect(await stop(s)).toBe('stopped');
+    await resume();
+    expect(movesFor(s)).toHaveLength(0);
+    expect(await bal(a.account!)).toBe(0n);
+  });
+
+  it('a closed member with no leg is refused with no transfer made', async () => {
+    const s = await school();
+    const a = await student(s);
+    await close(a.party);
+    expect(await go(s)).toMatchObject({ status: 'failed', failures: 1 });
+    expect(await payment(s, a)).toMatchObject({ status: 'failed', attempts: 1, error: 'MEMBER_CLOSED' });
+    expect(await leg(keyOf(s, a))).toBeUndefined();
+  });
+
+  it('a leg submitted by the time the closed answer is acted on stays as it is', async () => {
+    const s = await school();
+    const a = await student(s);
+    await createdLeg(s, a);
+    await close(a.party);
+    const real = transfers.apply.bind(transfers);
+    const spy = vi.spyOn(transfers, 'apply').mockImplementationOnce(async (id, event, at, extra) => {
+      expect(event).toBe('fail');
+      await real(id, 'submit', at);
+      return real(id, event, at, extra);
+    });
+    try {
+      await expect(acts.payMember(s.wf, keyOf(s, a), a.party, amount, 0)).rejects.toMatchObject({ reason: 'MEMBER_CLOSED' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await leg(keyOf(s, a))).toEqual({ state: 'submitted', failure_code: null });
   });
 });
