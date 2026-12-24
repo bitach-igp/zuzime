@@ -36,6 +36,9 @@ import { t, type CopyKey } from './i18n.ts';
 import { ACCESS_COOKIE, ACCESS_HEADER, DEVICE_COOKIE, encodeLanding, LANDING_HEADER, REFRESH_COOKIE, STEP_UP_COOKIE } from './session.ts';
 import { beginLink, beginSso, challengeOf, finishReturn, makeVerifier, relayCallback, SSO_VERIFIER_KEY, type SsoResult } from './sso.ts';
 
+// The page waits below allow 10 s for an answer on a loaded runner: the case itself must outlast them.
+vi.setConfig({ testTimeout: 30_000 });
+
 const INSTITUTION = '0192f3a0-0000-7000-8000-000000000001';
 const STATE = 'S'.repeat(43);
 const CODE = 'C'.repeat(43);
