@@ -633,9 +633,11 @@ export function createApp(o: AppOptions): App {
       const p = requirePrincipal(req);
       const items = await s.memberships.forParty(p.partyId);
       const names = await s.displayNames.getMany(items.filter((m) => m.role === 'funder').map((m) => m.memberPartyId));
+      const plans = await s.plans.names(items.map((m) => m.planCode));
       return ok({
         items: items.map((m) => ({
           ...membershipBody(m),
+          ...(plans.has(m.planCode) ? { planName: plans.get(m.planCode) } : {}),
           role: m.role,
           memberPartyId: m.memberPartyId,
           ...(m.role === 'funder' ? { memberName: names.get(m.memberPartyId)?.displayName ?? 'Member' } : {}),

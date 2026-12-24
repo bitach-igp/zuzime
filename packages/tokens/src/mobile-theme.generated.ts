@@ -73,6 +73,9 @@ const lightTheme = {
         ink: "#A3006C",
       },
     },
+    switch: {
+      thumbOff: "#FFFFFF",
+    },
     segment: {
       track: "#E1E8F5",
       thumb: "#FFFFFF",
@@ -393,6 +396,9 @@ export const mobileDark: MobileTheme = {
         fill: "#3B1C5C",
         ink: "#FF8AD6",
       },
+    },
+    switch: {
+      thumbOff: "#EEF1F7",
     },
     segment: {
       track: "#0E1655",

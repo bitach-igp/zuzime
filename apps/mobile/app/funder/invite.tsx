@@ -6,6 +6,7 @@ import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, Screen, SegmentedControl, Skeleton, TextField, Txt } from '../../src/components/index.ts';
 import { Person } from '../../src/components/Person.tsx';
+import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useParams } from '../../src/navigation.ts';
@@ -76,7 +77,7 @@ export function FunderInviteView({ model }: { model: FunderInviteModel }) {
         {s.sent.map((i) => (
           <View key={i.id} style={{ gap: th.space[2] }}>
             {/* The funder's own entry, as they typed it; the contact comes back masked. */}
-            <Person name={i.memberName} title={`${i.memberName} · ${i.contact}`} subtitle={t(stateKey(i), locale)} testID={`funder-invite-${i.id}`} />
+            <Person name={i.memberName} title={`${isolate(oneLine(i.memberName))} · ${i.contact}`} subtitle={t(stateKey(i), locale)} testID={`funder-invite-${i.id}`} />
             {i.status === 'open' ? (
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: th.space[2] }}>
                 <Button label={t('funder.invite.resend', locale)} variant="tertiary" onPress={() => void model.resend(i.id)} disabled={s.busy} testID={`funder-invite-resend-${i.id}`} />

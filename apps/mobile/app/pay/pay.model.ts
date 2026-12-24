@@ -311,6 +311,19 @@ function refused(e: unknown): boolean {
 /** The step-up is taken before the request is sent, so with no passkey answer nothing left the phone. */
 const noStepUp = (e: unknown): boolean => e instanceof PasskeyCancelled || e instanceof NoPasskey;
 
+/**
+ * T-2101: the server keeps answering a key with the transfer it made, so each attempt at paying a request has its own key. A press with
+ * no answer keeps it for the retry; an answer or a refusal ends it. Held in memory with the app's one API client, so another screen's
+ * model retries under the same key.
+ */
+type PayAttempt = { key: string; unanswered: boolean };
+const payAttempts = new WeakMap<PayApi, Map<string, PayAttempt>>();
+function attemptsOf(api: PayApi): Map<string, PayAttempt> {
+  const found = payAttempts.get(api) ?? new Map<string, PayAttempt>();
+  payAttempts.set(api, found);
+  return found;
+}
+
 export const QR_SCHEME = 'zuz://pay';
 export const NOTE_MAX = 140;
 
@@ -392,6 +405,9 @@ export interface InboxView {
   asked: PaymentRequest[];
   history: PaymentRequest[];
 }
+
+/** T-2101: an open request with a transfer is being paid: nothing on it is to be paid, declined or cancelled. */
+export const onItsWay = (r: Pick<PaymentRequest, 'status' | 'transferId'>): boolean => r.status === 'open' && r.transferId !== undefined;
 
 /** Open requests I owe, open requests I asked for, and everything settled, newest first. */
 export function inboxView(items: readonly PaymentRequest[], me: string): InboxView {
@@ -973,8 +989,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       () => false,
     );
     const open = read ? store.get().requests.some((r) => r.id === id && r.status === 'open') : problemOf(e)?.['requestStatus'] === undefined;
-    store.patch({ busy: false, error: open ? stillOpen : { key: 'pay.inbox.gone' } });
+    // Its card says the payment is on its way.
+    store.patch({ busy: false, error: beingPaid(id) ? undefined : open ? stillOpen : { key: 'pay.inbox.gone' } });
   };
+  const beingPaid = (id: string) => store.get().requests.some((r) => r.id === id && onItsWay(r));
 
   /** An open request the member asked for: the only kind they can cancel. */
   const cancellable = (id: string) => store.get().requests.some((r) => r.id === id && r.requesterPartyId === deps.me && r.status === 'open');
@@ -1838,16 +1856,24 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (!(await maySend({ key, to: r.requesterPartyId, amount: r.amount, name: askerOf(r), left: () => here !== visit, press: () => model.payRequest(id) }))) return;
       }
       store.patch({ busy: true, error: undefined, notice: undefined });
+      const attempts = attemptsOf(deps.pay);
+      const slot = `${deps.me} ${id}`;
+      const attempt = attempts.get(slot) ?? { key: deps.newKey(), unanswered: false };
+      attempts.set(slot, attempt);
       try {
         forget();
-        const paid = await guarded(() => deps.pay.payRequest(id, key));
+        const paid = await guarded(() => deps.pay.payRequest(id, attempt.key));
+        attempts.delete(slot);
         const said = answeredAs(paid.transfer.state, { key: 'pay.confirm.sent' });
         store.patch({ busy: false, needsStepUp: false, result: paid.transfer, notice: said.notice });
         await this.load().catch(() => undefined);
         if (said.error) store.patch({ error: said.error });
       } catch (e) {
         if (e instanceof SendBlocked) return store.patch({ busy: false, error: blockedBy(e) });
-        if (!noStepUp(e) && !refused(e)) unansweredSends.add(key);
+        if (!noStepUp(e) && !refused(e)) {
+          unansweredSends.add(key);
+          attempt.unanswered = true;
+        } else if (!attempt.unanswered) attempts.delete(slot);
         if (gated(e, () => '/pay/inbox')) return;
         if (errorIs(e, { status: 409 })) return afterConflict(id, e, { key: 'pay.send.conflict' });
         fail(e);
@@ -1898,7 +1924,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         // Paid, declined or expired meanwhile: the server's list says which.
         // If that load fails too, the row stays as it was and the load's own problem is shown.
         const error = await refreshRequests().then(
-          (): Problem => ({ key: 'pay.inbox.gone' }),
+          (): Problem | undefined => (beingPaid(id) ? undefined : { key: 'pay.inbox.gone' }),
           (x: unknown): Problem => {
             const p = problemFor(x, locale);
             return p === 'stepUp' ? { key: 'common.error.generic' } : p;

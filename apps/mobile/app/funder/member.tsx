@@ -10,6 +10,7 @@ import { finish, useParams, useRouter } from '../../src/navigation.ts';
 import { useSession } from '../../src/session.ts';
 import { useTheme } from '../../src/theme.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
+import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { fmt } from './plans.model.ts';
 import { createMemberModel, type MemberModel, type Row } from './member.model.ts';
 import { rowIcon } from '../(tabs)/activity.model.ts';
@@ -68,7 +69,7 @@ export function MemberView({ model }: { model: MemberModel }) {
   }
   const other = s.shown === 'USD' ? 'ILS' : 'USD';
   return (
-    <Screen title={s.name} headerEnd={<Avatar name={s.name} tone="pink" testID="member-avatar" />} testID="screen-member">
+    <Screen title={isolate(oneLine(s.name))} headerEnd={<Avatar name={s.name} tone="pink" testID="member-avatar" />} testID="screen-member">
       <Card testID="member-spend">
         <SectionTitle title={t('member.spend.title', locale)} action={{ label: t('family.showIn', locale, { currency: other }), onPress: model.toggleCurrency, testID: 'member-currency' }} />
         {s.bars.length === 0 ? <Txt tone="secondary">{t('member.spend.none', locale)}</Txt> : null}

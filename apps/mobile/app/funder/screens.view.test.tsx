@@ -3,12 +3,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type * as ReactNative from 'react-native';
 import { mobileTheme } from '@zuz/tokens';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { ApiProvider, type Api } from '../../src/api.ts';
 import { Person } from '../../src/components/Person.tsx';
 import { fitFontSize } from '../../src/fit-text.ts';
-import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
+import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, ParamsProvider, RouterProvider } from '../../src/navigation.ts';
 import { createFunderInviteModel } from './invite.model.ts';
 import { FunderInviteView } from './invite.tsx';
@@ -341,5 +341,43 @@ describe('plans (T-1955)', () => {
     expect(id('funder-market-IL').getAttribute('aria-label')).toBe(COPY.en['funder.market.IL']);
     await press('funder-market-IL');
     expect(id('funder-market-IL').getAttribute('aria-checked')).toBe('true');
+  });
+});
+
+describe.each(['en', 'he'] as const)('T-2053 a name that ends in a period is its own run (%s)', (locale) => {
+  const run = (v: string) => `\u2068${v}\u2069`;
+  const usd = (minor: string) => ({ minor, currency: 'USD' });
+
+  it('on the family screen', async () => {
+    const family = createFamilyModel({
+      funder: { household: async () => ({ members: [{ partyId: 'p1', displayName: 'Dana E.', membershipStatus: 'active', balances: [usd('0')] }], invites: [{ inviteId: 'i1', memberName: 'Eli C.', planCode: 'family' }] }) },
+      router: {},
+    } as unknown as Deps<typeof createFamilyModel>);
+    await mount(<FamilyView model={family} />, locale);
+    await waitFor(() => screen.getByTestId('family-person-p1'));
+    expect(screen.getByTestId('family-person-p1').textContent).toContain(run('Dana E.'));
+    expect(screen.getByTestId('family-person-i1').textContent).toContain(run('Eli C.'));
+    expect(screen.getByTestId('family-person-p1-avatar').textContent).toBe('D');
+  });
+
+  it('on the member screen’s title', async () => {
+    await mount(<MemberView model={member(() => ({ ...activity, displayName: 'Dana E.' }))} />, locale);
+    await waitFor(() => screen.getByTestId('screen-member'));
+    expect(screen.getAllByRole('heading')[0]!.textContent).toBe(run('Dana E.'));
+  });
+
+  it('on billing, which names the plan and never shows its code', async () => {
+    const items = [
+      { id: 'm1', role: 'funder', memberName: 'Noa B.', planCode: 'demo-club-us', planName: 'Family Club', status: 'active', price: usd('1200') },
+      { id: 'm2', role: 'funder', memberName: 'Ari', planCode: 'demo-club-us', status: 'active', price: usd('1200') },
+    ];
+    const billing = createBillingModel({ funder: { memberships: async () => ({ items }) }, newKey: () => 'k' } as unknown as Deps<typeof createBillingModel>);
+    await mount(<BillingView model={billing} />, locale);
+    await waitFor(() => screen.getByTestId('billing-person-m1'));
+    const first = screen.getByTestId('billing-person-m1').textContent;
+    expect(first).toContain(t('billing.for', locale, { name: run('Noa B.') }));
+    expect(first).toContain(t('billing.plan', locale, { plan: run('Family Club') }));
+    expect(screen.getByTestId('screen-billing').textContent).not.toContain('demo-club-us');
+    expect(screen.getByTestId('billing-person-m2').textContent).toBe(`A${t('billing.for', locale, { name: run('Ari') })}`);
   });
 });
