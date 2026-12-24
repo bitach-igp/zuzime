@@ -10,6 +10,7 @@ import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { AuditService, hashState } from '../audit/service.ts';
 import type { Database } from '../db.ts';
 import { reserveKey, unreserveKey } from '../fx/service.ts';
 import { PostgresLedger } from '../ledger/post.ts';
@@ -116,6 +117,50 @@ describe('POST /v1/admin/ledger-corrections (T-0685)', () => {
     expect((await app.services.audit.list(`journal:${jid}`)).filter((e) => e.action === 'ledger_correction.execute')).toHaveLength(1);
     expect((await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-1')).status).toBe(403); // the proposer still cannot
     expect(await app.services.ledger.reverse(jid, `${id}:reverse`)).toMatchObject({ id: rev.journalId }); // ledger-level replay of the same key
+  });
+
+  it('an audit write that fails leaves no reversal, and a repeat of the approval writes both, once (T-2113)', async () => {
+    const jid = await journal('orig-audit-fails');
+    const id = body(await propose(jid, 'key-audit-fails-1'))['id'] as string;
+    await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-2');
+    const fin3 = { partyId: staffOf(db, 'fin-3').staffId, role: 'finance' };
+    const balance = await app.services.ledger.balance(acct.usd, 'USD');
+    const entries = async () => (await app.services.audit.list(`journal:${jid}`)).filter((e) => e.action === 'ledger_correction.execute');
+    // The entry is written and then the write fails: whatever the entry shares its transaction with goes with it.
+    class Failing extends AuditService {
+      override async record(...args: Parameters<AuditService['record']>): ReturnType<AuditService['record']> {
+        await super.record(...args);
+        throw new Error('the audit write failed');
+      }
+    }
+    const failing = new LedgerCorrections(db, app.services.approvals, app.services.ledger, new Failing(db));
+    await expect(failing.approve(id, fin3, NOW)).rejects.toThrow('the audit write failed');
+    expect(await reversalsOf(jid)).toBe(0);
+    expect(await app.services.ledger.balance(acct.usd, 'USD')).toBe(balance);
+    expect(await entries()).toHaveLength(0);
+    expect(await app.services.approvals.get(id)).toMatchObject({ status: 'approved', approvals: 2 });
+
+    const retry = await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');
+    expect(retry.status).toBe(200);
+    const rev = (body(retry)['reversal'] as { journalId: string }).journalId;
+    expect(await reversalsOf(jid)).toBe(1);
+    expect(await app.services.ledger.balance(acct.usd, 'USD')).toBe(balance - 12_345n);
+    const written = await entries();
+    expect(written).toHaveLength(1);
+    // The person whose approval wrote the reversal, and the fields of the entry.
+    expect(written[0]).toMatchObject({ actorId: staffOf(db, 'fin-4').staffId, actorRole: 'finance', subject: `journal:${jid}`, reason: 'posted to the wrong wallet', at: NOW.toISOString(), beforeHash: hashState({ journalId: jid, reversed: false }), afterHash: hashState({ journalId: jid, reversed: true, reversalJournalId: rev }) });
+    expect(written[0]!.payload).toEqual({ approvalId: id, journalId: jid, reversalJournalId: rev, requestedBy: staffOf(db, 'fin-1').staffId });
+
+    // Repeated after success, by either approver or another: nothing more is written.
+    const all = async () => (await db.query<{ n: string }>('select ((select count(*) from ledger.journal) + (select count(*) from audit.entry))::text as n')).rows[0]!.n;
+    const before = await all();
+    for (const who of ['fin-3', 'fin-4']) {
+      const again = await call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, who);
+      expect(again.status).toBe(200);
+      expect(body(again)['reversal']).toEqual(body(retry)['reversal']);
+    }
+    expect(await all()).toBe(before);
+    expect(await app.services.audit.verify()).toMatchObject({ ok: true });
   });
 
   it('a journal already reversed answers IDEMPOTENCY_CONFLICT at the proposal and at the execution', async () => {
