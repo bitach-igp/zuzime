@@ -65,16 +65,18 @@ describe('a gated action posted to an exempt path fails (TST-AUTH-009 d)', () =>
     vi.doMock('next/headers', () => ({ headers: async () => seen, cookies: async () => ({ get: () => undefined, set: () => undefined }) }));
     const { NextRequest } = await import('next/server');
     const { default: proxy } = await import('../../proxy.ts');
+    const send = (pathname: string, init: { cookie?: string; headers?: Record<string, string> } = {}) =>
+      proxy(new NextRequest(`${BASE}${pathname}`, { method: 'POST', headers: { 'next-action': 'a1b2c3d4e5', ...(init.cookie ? { cookie: init.cookie } : {}), ...init.headers } }));
     /** What the pages see of a request the real proxy handled: Next's override channel, rebuilt into headers. */
     const through = async (pathname: string, init: { cookie?: string; headers?: Record<string, string> } = {}) => {
-      const res = await proxy(new NextRequest(`${BASE}${pathname}`, { method: 'POST', headers: { 'next-action': 'a1b2c3d4e5', ...(init.cookie ? { cookie: init.cookie } : {}), ...init.headers } }));
+      const res = await send(pathname, init);
       expect(res.status).toBe(200);
       const forwarded = new Headers();
       for (const name of (res.headers.get('x-middleware-override-headers') ?? '').split(',').filter(Boolean)) forwarded.set(name, res.headers.get(`x-middleware-request-${name}`) ?? '');
       seen = forwarded;
       return forwarded;
     };
-    return { calls, dataCalls, through };
+    return { calls, dataCalls, send, through };
   }
 
   const FORGED = { 'x-zuz-admin-subject': 'forged', 'x-zuz-admin-roles': 'admin', 'x-zuz-admin-session': 'forged-session' };
@@ -112,13 +114,26 @@ describe('a gated action posted to an exempt path fails (TST-AUTH-009 d)', () =>
     expect(calls).toEqual([]);
 
     // With the cookie the real proxy resolves, the flag-flip handler goes past currentActor and reaches the data layer.
-    const forwarded = await through('/providers/p1/flip', { cookie: `__Host-zuz_admin_staff=${SECRET}` });
+    const forwarded = await through('/providers/p1/flip', { cookie: `__Host-zuz_admin_staff=${SECRET}`, headers: { 'sec-fetch-site': 'same-origin' } });
     expect(forwarded.get('x-zuz-admin-subject')).toBe(STAFF.staffId);
     const { POST } = await import('../../app/providers/[key]/flip/route.ts');
     const res = await POST(formPost(`${BASE}/providers/p1/flip`, 'flip'), { params: Promise.resolve({ key: 'p1' }) });
     expect(res.status).toBe(303);
     expect(dataCalls).toContain('approveFlip');
   });
+
+  // TST-AUTH-006 and TST-AUTH-009 (T-2108): every POST route outside /auth/ takes a post from the console's own pages only.
+  it('at the proxy, a cross-site POST with a good session to any gated POST route is 403 and a same-origin one goes through', async () => {
+    const { send, through } = await boot();
+    const cookie = `__Host-zuz_admin_staff=${SECRET}`;
+    const paths = gatedRoutes().map((f) => rel(f).slice('app'.length, -'/route.ts'.length).replace(/\[(\w+)\]/g, (_m, name: string) => PARAMS[name] ?? `${name}-1`));
+    expect(paths).toEqual(expect.arrayContaining(['/providers/key-1/flip', '/compliance/alerts/id-1', '/institutions/new/actions']));
+    for (const pathname of paths) {
+      expect((await send(pathname, { cookie, headers: { 'sec-fetch-site': 'cross-site' } })).status, pathname).toBe(403);
+      const forwarded = await through(pathname, { cookie, headers: { 'sec-fetch-site': 'same-origin' } });
+      expect(forwarded.get('x-zuz-admin-subject'), pathname).toBe(STAFF.staffId);
+    }
+  }, 60_000);
 });
 
 /**
