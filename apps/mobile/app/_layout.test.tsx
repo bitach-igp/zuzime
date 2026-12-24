@@ -2329,7 +2329,7 @@ const WAYS: Record<string, WayOut> = {
   'connect/[id]': 'back', 'convert/index': 'back', 'fund/add-money': 'back', 'fund/auto-reload': 'back',
   'funder/billing': 'back', 'funder/controls': 'back', 'funder/family': 'back', 'funder/invite': 'back', 'funder/link-invite': 'back', 'funder/member': 'back', 'funder/plans': 'back',
   'help/case': 'back', 'help/cases': 'back', 'help/emergency': 'back',
-  'pay/amount': 'back', 'pay/confirm': 'back', 'pay/inbox': 'back', 'pay/qr': 'back', 'pay/recipient': 'back', 'pay/request': 'back', 'pay/request-link': 'back', 'pay/split': 'back', 'pay/who': 'back',
+  'pay/amount': 'back', 'pay/confirm': 'back', 'pay/inbox': 'back', 'pay/invites': 'back', 'pay/qr': 'back', 'pay/recipient': 'back', 'pay/request': 'back', 'pay/request-link': 'back', 'pay/split': 'back', 'pay/who': 'back',
   'payout/[id]': 'back', 'payout/index': 'back', 'payout/new': 'back',
   'per-diem/fee-authorization': 'back', 'per-diem/index': 'back',
   'settings/appearance': 'back', 'settings/assistants/index': 'back', 'settings/assistants/proposal': 'back', 'settings/close': 'back', 'settings/currency': 'back',
@@ -2668,12 +2668,17 @@ const inviteForm = { memberName: '', kind: 'phone', contact: '+972' };
 const view = <T,>(load: () => Promise<T>, name: keyof T) => async () => (await load())[name] as ComponentType<{ model: never }>;
 const payForm = { currency: 'ILS', amountText: '50', recipient: 'r', note: '', busy: false };
 
+/** A pay model with nothing to say, for a screen that draws its notice beside its own model. */
+const idle = {};
+const quietPay = { store: { get: () => idle, subscribe: () => () => undefined }, diemOpen: () => () => undefined, leave: () => undefined };
+
 const HELD: [route: string, at: string, screen: Held][] = [
   ['pay/confirm', '/pay/confirm', { view: view(() => import('./pay/confirm.tsx'), 'ConfirmView'), ready: sheet({}), extra: () => ({ loadContext: async () => undefined }), writes: { 'a send': { busy: true } } }],
   ['pay/recipient', '/pay/recipient', { view: view(() => import('./pay/recipient.tsx'), 'RecipientView'), ready: { ...payForm, canInvite: true }, writes: { 'an invite': { busy: true } } }],
   ['pay/request', '/pay/request', { view: view(() => import('./pay/request.tsx'), 'RequestView'), ready: payForm, extra: asked, writes: { 'a request': { busy: true } } }],
   ['pay/split', '/pay/split', { view: view(() => import('./pay/split.tsx'), 'SplitView'), ready: { ...payForm, split: { totalText: '10', participants: ['p'] } }, extra: asked, writes: { 'a split': { busy: true } } }],
   ['pay/inbox', '/pay/inbox', { view: view(() => import('./pay/inbox.tsx'), 'InboxView'), ready: { mode: 'ready', busy: false, requests: [{ id: 'q', status: 'open', payerPartyId: 'm', requesterPartyId: 'o', amount: wire('100'), expiresAt: '2026-11-02T00:00:00Z' }] }, empty: { requests: [] }, props: { me: 'm' }, writes: { 'paying, declining or cancelling a request': { busy: true } } }],
+  ['pay/invites', '/pay/invites', { view: view(() => import('./pay/invites.tsx'), 'InvitesView'), ready: { mode: 'ready', items: [], off: false, busy: false }, props: { pay: quietPay }, writes: { 'a claim on its way': { busy: true } } }],
   ['pay/request-link', '/pay/request-link', { view: view(() => import('./pay/request-link.tsx'), 'RequestLinkView'), ready: { loaded: true, off: false, links: [], currency: 'ILS', amountText: '1', note: '', busy: false }, writes: { 'making or cancelling a link': { busy: true } } }],
   ['fund/add-money', '/fund/add-money', {
     view: view(() => import('./fund/add-money.tsx'), 'AddMoneyView'),
