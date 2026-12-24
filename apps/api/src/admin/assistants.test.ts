@@ -1,6 +1,7 @@
 // T-1873 (TST-AGT-003, TST-ADM-001; REQ-AGT-003, REQ-AGT-008, REQ-ADM-001, REQ-AUTH-006): staff list the registered assistant clients
 // and block or unblock one, over dispatch(app) on PGlite with the real migrations. A block is one transaction: the client row, every
 // active grant of that client, one audit row. An unblock gives no grant back.
+// T-1874 (TST-AGT-008, TST-ADM-001; REQ-AGT-009): staff end one member's grant, with one audit row in the same transaction.
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
@@ -61,7 +62,7 @@ const authorizeUrl = (clientId: string, challenge: string) =>
 const authorize = (clientId: string, challenge = createHash('sha256').update('x').digest('base64url')) => dispatch(app, { method: 'GET', url: authorizeUrl(clientId, challenge), headers: {}, rawBody: '', now: NOW });
 
 /** The whole front channel for one member and client: request, approval, code exchange. */
-async function connect(m: Member, clientId: string): Promise<{ grantId: string; access: string }> {
+async function connect(m: Member, clientId: string): Promise<{ grantId: string; access: string; refresh: string }> {
   const verifier = randomBytes(32).toString('base64url');
   const asked = await authorize(clientId, createHash('sha256').update(verifier).digest('base64url'));
   const id = new URL(asked.headers!['location']!).pathname.split('/').pop()!;
@@ -69,14 +70,15 @@ async function connect(m: Member, clientId: string): Promise<{ grantId: string; 
   const code = new URL((approved.body as { redirect: string }).redirect).searchParams.get('code')!;
   const traded = await dispatch(app, { method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' }, rawBody: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: clientId, redirect_uri: redirectOf(clientId) }).toString(), now: NOW });
   const grantId = (await db.query<{ grant_id: string }>('select grant_id from agent.authorization_request where id = $1', [id])).rows[0]!.grant_id;
-  return { grantId, access: (traded.body as { access_token: string }).access_token };
+  const tokens = traded.body as { access_token: string; refresh_token: string };
+  return { grantId, access: tokens.access_token, refresh: tokens.refresh_token };
 }
 
 const mcp = (token: string) => dispatch(app, { method: 'POST', url: '/mcp', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, rawBody: JSON.stringify({ jsonrpc: '2.0', id: ++seq, method: 'tools/list' }), now: NOW });
 
-async function asStaff(who: TestStaff, method: string, url: string, body?: unknown, headers: Record<string, string> = {}) {
+async function asStaff(who: TestStaff, method: string, url: string, body?: unknown, headers: Record<string, string> = {}, at: Date = NOW) {
   const all = await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await who.token(NOW)}`, 'idempotency-key': `staff-${++seq}-key`, ...headers }, NOW);
-  return dispatch(app, { method, url, headers: all, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
+  return dispatch(app, { method, url, headers: all, rawBody: body === undefined ? '' : JSON.stringify(body), now: at });
 }
 const list = async (query = '') => asStaff(cora, 'GET', `/v1/admin/assistant-clients${query}`);
 const items = async (query = '') => ((await list(query)).body as { items: Record<string, unknown>[] }).items;
@@ -279,5 +281,80 @@ describe('a block and an unblock', () => {
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(order.every((i) => i >= 0)).toBe(true);
     expect(transactions).toBe(1);
+  });
+});
+
+describe('a staff revoke of one grant (T-1874)', () => {
+  const THIRD = 'https://third.example/oauth/client.json';
+  const FOURTH = 'https://fourth.example/oauth/client.json';
+  const LATER = new Date(NOW.getTime() + 60_000);
+  type Connected = Awaited<ReturnType<typeof connect>>;
+  let mine: Connected;
+  let other: Connected;
+  let theirs: Connected;
+
+  const revoke = (partyId: string, grantId: string, reason: unknown = 'Asked by the member', headers: Record<string, string> = {}, at: Date = NOW) =>
+    asStaff(cora, 'POST', `/v1/admin/customers/${partyId}/agent-grants/${grantId}/revoke`, { reason }, headers, at);
+  const rows = async () => (await db.query<{ actor_id: string; actor_role: string; action: string; subject: string; reason: string; payload: Record<string, unknown> }>(`select actor_id, actor_role, action, subject, reason, payload from audit.entry where action = 'agent.grant.revoke' order by seq`)).rows;
+  const statusOf = async (grantId: string) => (await db.query<{ status: string }>('select status from agent.grant where id = $1', [grantId])).rows[0]!.status;
+  const refresh = (c: Connected, clientId: string) =>
+    dispatch(app, { method: 'POST', url: '/oauth/token', headers: { 'content-type': 'application/x-www-form-urlencoded' }, rawBody: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: c.refresh, client_id: clientId }).toString(), now: NOW });
+
+  beforeAll(async () => {
+    mine = await connect(dana, THIRD);
+    other = await connect(dana, FOURTH);
+    theirs = await connect(avi, THIRD);
+  });
+
+  it('a grant under another member\'s path, an unknown one and an id that is not one are NOT_FOUND and change nothing', async () => {
+    const paths: [string, string][] = [[avi.partyId, mine.grantId], [dana.partyId, theirs.grantId], [dana.partyId, uuidv7(NOW)], [dana.partyId, 'not-an-id'], ['not-an-id', mine.grantId]];
+    for (const [partyId, grantId] of paths) expect((await revoke(partyId, grantId)).body, `${partyId} ${grantId}`).toMatchObject({ code: 'NOT_FOUND', status: 404 });
+    expect([await statusOf(mine.grantId), await statusOf(theirs.grantId)]).toEqual(['active', 'active']);
+    expect(await rows()).toEqual([]);
+  });
+
+  it('needs a reason of 1 to 500 characters and an Idempotency-Key', async () => {
+    for (const reason of [null, 7, '', '   ', 'x'.repeat(501)]) expect((await revoke(dana.partyId, mine.grantId, reason)).body, String(reason).slice(0, 9)).toMatchObject({ code: 'VALIDATION_FAILED', status: 422 });
+    expect((await revoke(dana.partyId, mine.grantId, 'x', { 'idempotency-key': '' })).body).toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect(await statusOf(mine.grantId)).toBe('active');
+    expect(await rows()).toEqual([]);
+  });
+
+  it('ends the grant: one row with the staff id, the live role and the reason; /mcp is 401 and the refresh token is invalid_grant', async () => {
+    expect((await mcp(mine.access)).status).toBe(200);
+    const r = await revoke(dana.partyId, mine.grantId);
+    expect([r.status, r.body]).toEqual([200, { id: mine.grantId, revokedAt: NOW.toISOString() }]);
+    expect((await mcp(mine.access)).status).toBe(401);
+    expect((await refresh(mine, THIRD)).body).toMatchObject({ error: 'invalid_grant' });
+    expect(await rows()).toEqual([{ actor_id: cora.staffId, actor_role: 'compliance', action: 'agent.grant.revoke', subject: dana.partyId, reason: 'Asked by the member', payload: { grantId: mine.grantId, clientId: THIRD } }]);
+    expect(await app.services.audit.verify()).toMatchObject({ ok: true });
+  });
+
+  it('the member\'s other grants and another member\'s grant of that client stay active', async () => {
+    expect([await statusOf(other.grantId), await statusOf(theirs.grantId)]).toEqual(['active', 'active']);
+    expect((await mcp(other.access)).status).toBe(200);
+    expect((await mcp(theirs.access)).status).toBe(200);
+  });
+
+  it('a repeat answers the same revokedAt and writes no second row', async () => {
+    const r = await revoke(dana.partyId, mine.grantId, 'Again', {}, LATER);
+    expect([r.status, r.body]).toEqual([200, { id: mine.grantId, revokedAt: NOW.toISOString() }]);
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it('the subject is the stored party id however the path spells it, and a reason of 500 characters is kept', async () => {
+    const r = await revoke(avi.partyId.toUpperCase(), theirs.grantId.toUpperCase(), 'x'.repeat(500));
+    expect([r.status, r.body]).toEqual([200, { id: theirs.grantId, revokedAt: NOW.toISOString() }]);
+    expect((await rows())[1]).toMatchObject({ subject: avi.partyId, reason: 'x'.repeat(500), payload: { grantId: theirs.grantId, clientId: THIRD } });
+    expect(await app.services.audit.verify()).toMatchObject({ ok: true });
+  });
+
+  it('Customer 360 shows the ended grant and the row; no row holds a token or a client name', async () => {
+    const r = await asStaff(cora, 'GET', `/v1/admin/customers/${dana.partyId}`);
+    const body = r.body as { grants: { id: string; revokedAt?: string }[]; audit: { action: string }[] };
+    expect(body.grants.find((g) => g.id === mine.grantId)).toMatchObject({ revokedAt: NOW.toISOString() });
+    expect(body.audit.map((a) => a.action)).toContain('agent.grant.revoke');
+    const text = JSON.stringify(await rows());
+    for (const secret of [mine.access, mine.refresh, theirs.access, theirs.refresh, 'Helper at']) expect(text).not.toContain(secret);
   });
 });

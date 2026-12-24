@@ -4468,7 +4468,7 @@ paths:
     delete:
       operationId: revokeAgentGrant
       summary: Revoke a grant; effective within 60 s
-      description: REQ-AGT-008.
+      description: "REQ-AGT-008, REQ-ADM-001 (T-1874). The member's own grant only; writes an audit row. No step-up."
       parameters: [{ $ref: "#/components/parameters/Id" }]
       responses:
         "204":
@@ -6684,6 +6684,44 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AdminCustomer" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/customers/{id}/agent-grants/{grantId}/revoke:
+    post:
+      operationId: revokeAdminAgentGrant
+      tags: [admin]
+      summary: End one member's assistant grant
+      description: >-
+        REQ-AGT-008, REQ-AGT-009, REQ-ADM-001, REQ-AUTH-006 (T-1874). Revokes the grant, with an audit row, in one
+        transaction. A grant already revoked answers its first `revokedAt` and writes nothing; a grant of another member, or
+        an unknown one, is NOT_FOUND. The member's other grants stay. Staff token only, with the compliance or admin role.
+        Requires a staff step-up younger than 5 minutes.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { $ref: "#/components/parameters/StepUp" }
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The revoked grant
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, revokedAt]
+                properties:
+                  id: { type: string, format: uuid }
+                  revokedAt: { type: string, format: date-time }
+        "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
   /admin/customers/{id}/risk-tier:
     get:
