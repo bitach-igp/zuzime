@@ -985,3 +985,40 @@ export interface AdminData {
   /** The same key replays once and answers that attempt. */
   replayWebhookDelivery(messageId: string, endpointId: string, key: string, by: AdminActor): Promise<WebhookAttemptRow>;
 }
+
+// Assistant clients (T-1875): the clients of the assistant surface, as staff see them, and block or unblock one. The name and the
+// URL are the client's own words: shown as text, never followed.
+export type AssistantClientStatus = 'active' | 'blocked';
+export interface AssistantClientRow {
+  /** The client's metadata URL. */
+  clientId: string;
+  clientName: string;
+  status: AssistantClientStatus;
+  blockedReason?: string | undefined;
+  activeGrants: number;
+  lastUsedAt?: string | undefined;
+  /** Tool calls in the last hour, refusals included. */
+  calls: number;
+  /** Those of the last hour answered 429. */
+  rateLimited: number;
+}
+export interface AssistantClientDecision {
+  clientId: string;
+  reason: string;
+  /** The form's attempt key: the Idempotency-Key. */
+  key: string;
+}
+/** A block or an unblock the API gave no clear answer to: it may or may not have been made. */
+export class AssistantClientOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+export interface AdminData {
+  /** Blocked first, then by last use, at most 200. */
+  listAssistantClients(status?: AssistantClientStatus): Promise<AssistantClientRow[]>;
+  /** Compliance or admin. Ends every grant of the client; a blocked one is answered as it is. */
+  blockAssistantClient(input: AssistantClientDecision, by: AdminActor, now: Date): Promise<AssistantClientRow>;
+  /** Compliance or admin. Gives no grant back. */
+  unblockAssistantClient(input: AssistantClientDecision, by: AdminActor, now: Date): Promise<AssistantClientRow>;
+}
