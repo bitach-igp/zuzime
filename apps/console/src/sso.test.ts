@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { createElement, StrictMode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -382,9 +382,8 @@ describe('return', () => {
     window.history.replaceState(null, '', `/sso/return${hash}`);
     render(createElement(StrictMode, null, createElement(Return, { locale: 'en' })));
     const atOnce = window.location.hash;
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    // Wait for the page to finish, however long the answer takes.
+    await waitFor(() => expect(screen.getByRole('status').textContent).not.toBe(t('sso.working', 'en')), { timeout: 10_000 });
     return atOnce;
   };
 
@@ -476,10 +475,9 @@ describe('link', () => {
 
   const press = async () => {
     render(createElement(LinkSso, { locale: 'en' }));
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('team-link-sso'));
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    fireEvent.click(screen.getByTestId('team-link-sso'));
+    // Both kinds of case here end on the alert: wait for it, however long the answer takes.
+    await waitFor(() => screen.getByRole('alert'), { timeout: 10_000 });
   };
 
   it('a cancelled passkey confirmation starts nothing and keeps no attempt', async () => {
@@ -606,9 +604,8 @@ describe('link', () => {
   const open = async (hash: string) => {
     window.history.replaceState(null, '', `/sso/return${hash}`);
     render(createElement(StrictMode, null, createElement(Return, { locale: 'en' })));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    // Wait for the page to finish, however long the answer takes.
+    await waitFor(() => expect(screen.getByRole('status').textContent).not.toBe(t('sso.working', 'en')), { timeout: 10_000 });
   };
 
   it('the return page says the account is linked and leads back to the team page', async () => {
