@@ -6,6 +6,8 @@ import type * as ReactNative from 'react-native';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { ApprovedIntent, MemberIntent, ProposalsApi } from '../../../src/api.ts';
 import { NowProvider } from '../../../src/clock.ts';
+import { mobileTheme } from '@zuz/tokens';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { LocaleProvider, t, type Locale } from '../../../src/i18n.ts';
 import { createProposalModel } from './proposal.model.ts';
 import { ProposalView } from './proposal.tsx';
@@ -336,7 +338,6 @@ describe('where an approved send\'s money is, on the screen (T-1895, TST-AGT-006
   const states = [
     ['settled', { id: 't-1', state: 'settled' }, 'Done. $50.00 was sent to Dana.', 'נשלחו'],
     ['waiting', { id: 't-1', state: 'pending_hold', holdReleasesAt: UNTIL }, `Approved. $50.00 to Dana is on hold until ${new Date(UNTIL).toLocaleString('en-US')}.`, 'מוחזקים עד'],
-    ['failed', { id: 't-1', state: 'failed' }, undefined, undefined],
     ['pending', { id: 't-1', state: 'pending' }, undefined, undefined],
     ['cancelled', { id: 't-1', state: 'cancelled' }, undefined, undefined],
     ['without a transfer', undefined, undefined, undefined],
@@ -363,5 +364,57 @@ describe('where an approved send\'s money is, on the screen (T-1895, TST-AGT-006
     cleanup();
     await mount(p, { locale: 'he' });
     expect(text('proposal-state')).toContain(he ?? 'ההצעה הזו אושרה');
+  });
+});
+
+describe('a send that did not go through, on the screen (T-2107, TST-AGT-006)', () => {
+  const dana: MemberIntent = { ...base, kind: 'send', amount: usd('5000'), untrusted: { recipientName: 'Dana' } };
+  const rgb = (hex: string) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(', ')})`;
+  const fill = (testId: string) => getComputedStyle(screen.getByTestId(testId)).backgroundColor;
+  const warning = rgb(mobileTheme.light.color.status.warningSubtle);
+  const ended = (code: string, status: number) => new ApiError(status, { type: 'about:blank', title: code, status, code, reason: 'send_ended' } as ApiProblem);
+
+  it.each(['en', 'he'] as const)('after send_ended there is no Approve button, both lines show and Decline works (%s)', async (locale) => {
+    const { declines } = await mount(dana, { locale, fail: ended('INSUFFICIENT_FUNDS', 422) });
+    await press('proposal-approve');
+    expect(screen.queryByTestId('proposal-approve')).toBeNull();
+    expect(text('proposal-error')).toBe(t('proposal.insufficient', locale));
+    expect(text('proposal-ended')).toBe(t('proposal.sendEnded', locale));
+    expect(screen.queryByTestId('proposal-off')).toBeNull();
+    await press('proposal-decline');
+    expect(declines).toEqual(['i-1']);
+    expect(screen.queryByTestId('proposal-ended')).toBeNull();
+  });
+
+  it('while a decline is out, the ended line stays and the flag-off words do not show', async () => {
+    const { model } = await mount(dana, { fail: ended('LIMIT_EXCEEDED', 422) });
+    await press('proposal-approve');
+    act(() => model.store.patch({ error: undefined }));
+    expect(text('proposal-ended')).toBe(t('proposal.sendEnded', 'en'));
+    expect(screen.queryByTestId('proposal-off')).toBeNull();
+    expect(screen.queryByTestId('proposal-approve')).toBeNull();
+  });
+
+  it.each([
+    ['en', 'Approved, but the send did not go through.'],
+    ['he', 'אושר, אבל השליחה לא עברה.'],
+  ] as const)('an approved send that failed is a warning, on the answer and when opened later (%s)', async (locale, words) => {
+    await mount(dana, { locale, transfer: { id: 't-1', state: 'failed' } });
+    await press('proposal-approve');
+    expect(text('proposal-done')).toBe(words);
+    expect(fill('proposal-done')).toBe(warning);
+    cleanup();
+    await mount({ ...dana, status: 'approved', transfer: { id: 't-1', state: 'failed' } }, { locale });
+    expect(text('proposal-state')).toBe(words);
+    expect(fill('proposal-state')).toBe(warning);
+  });
+
+  it('a send that settled is not a warning', async () => {
+    await mount(dana, { transfer: { id: 't-1', state: 'settled' } });
+    await press('proposal-approve');
+    expect(fill('proposal-done')).not.toBe(warning);
+    cleanup();
+    await mount({ ...dana, status: 'approved', transfer: { id: 't-1', state: 'settled' } });
+    expect(fill('proposal-state')).not.toBe(warning);
   });
 });

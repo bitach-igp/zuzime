@@ -608,7 +608,7 @@ describe('M35 where an approved send\'s money is (T-1895, TST-AGT-006)', () => {
   });
 
   it.each([
-    ['created'], ['submitted'], ['pending'], ['failed'], ['reversed'], ['cancelled'], ['pending_hold'],
+    ['created'], ['submitted'], ['pending'], ['reversed'], ['cancelled'], ['pending_hold'],
   ] as const)('a send that is %s with no time to go by says only that it was approved', (state) => {
     const p = approvedSend(moved(state));
     expect(sendLine(p, p.transfer, 'en')).toBeUndefined();
@@ -617,8 +617,20 @@ describe('M35 where an approved send\'s money is (T-1895, TST-AGT-006)', () => {
   });
 
   it('a release time on a send that no longer waits is not said', () => {
-    const p = approvedSend(moved('failed', { holdReleasesAt: UNTIL }));
+    const p = approvedSend(moved('cancelled', { holdReleasesAt: UNTIL }));
     expect(sendLine(p, p.transfer, 'en')).toBeUndefined();
+  });
+
+  it('T-2107: a failed send did not go through, in both languages, with or without somebody to name', () => {
+    const nameless = { ...approvedSend(moved('failed', { holdReleasesAt: UNTIL })), recipient: { partyId: 'p-x' }, untrusted: {} };
+    const { amount: _none, ...unpriced } = approvedSend(moved('failed'));
+    for (const p of [approvedSend(moved('failed')), nameless, unpriced]) {
+      expect(words(sendLine(p, p.transfer, 'en'), 'en')).toBe('Approved, but the send did not go through.');
+      expect(words(sendLine(p, p.transfer, 'he'), 'he')).toBe('אושר, אבל השליחה לא עברה.');
+      expect(stateLine(p, NOW, 'en')).toEqual(sendLine(p, p.transfer, 'en'));
+    }
+    const load = { ...approvedSend(moved('failed')), kind: 'load' as const };
+    expect(sendLine(load, load.transfer, 'en')).toBeUndefined();
   });
 
   it('with no transfer, nobody to name, or no amount, the general words stay', () => {
@@ -868,5 +880,54 @@ describe('proposal screen, no dead ends (T-1276)', () => {
     const html = view(w.model);
     expect(html).toContain(t('common.retry', 'en'));
     expect(has(html, 'proposal-none')).toBe(false);
+  });
+});
+
+// T-2107: a send the server answers `send_ended` can never be sent under this proposal, so only Decline is left.
+describe('a proposal whose send ended (T-2107, TST-AGT-006)', () => {
+  const refused = (code: keyof typeof ERROR_CODES, extra: Record<string, unknown> = {}) => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...extra } as ApiProblem);
+
+  it.each([
+    ['INSUFFICIENT_FUNDS', 'proposal.insufficient'],
+    ['LIMIT_EXCEEDED', 'proposal.limit'],
+    ['IDEMPOTENCY_CONFLICT', undefined],
+  ] as const)('%s with send_ended says why, says it cannot be sent, and leaves Decline only', async (code, key) => {
+    const { model, approvals, declines } = setup([send()], { approveErrors: [refused(code, { reason: 'send_ended' })] });
+    await model.load();
+    await model.open('i-send');
+    await model.approve();
+    expect(model.store.get()).toMatchObject({ busy: false, declineOnly: true, needsStepUp: false, ended: { key: 'proposal.sendEnded' }, current: { status: 'pending' } });
+    // A conflict has no words of its own to add: "try again" would contradict the ended line.
+    expect(model.store.get().error?.key).toBe(key);
+    await model.approve();
+    expect(approvals).toHaveLength(1);
+    await model.decline();
+    expect(declines).toEqual(['i-send']);
+  });
+
+  it.each(['INSUFFICIENT_FUNDS', 'LIMIT_EXCEEDED'] as const)('%s without the reason leaves Approve', async (code) => {
+    const { model, approvals } = setup([send()], { approveErrors: [refused(code)] });
+    await model.load();
+    await model.open('i-send');
+    await model.approve();
+    expect(model.store.get().declineOnly).toBeUndefined();
+    expect(model.store.get().ended).toBeUndefined();
+    await model.approve();
+    expect(approvals).toHaveLength(2);
+  });
+
+  it('what ended on one proposal does not follow to the next one opened', async () => {
+    const { model } = setup([send(), send({ id: 'i-two' })], { approveErrors: [refused('INSUFFICIENT_FUNDS', { reason: 'send_ended' })] });
+    await model.load();
+    await model.open('i-send');
+    await model.approve();
+    await model.open('i-two');
+    expect(model.store.get().ended).toBeUndefined();
+    expect(model.store.get().declineOnly).toBeUndefined();
+  });
+
+  it('the line is in both languages', () => {
+    expect(t('proposal.sendEnded', 'en')).toBe('This proposal can no longer be sent. You can ask your assistant for a new one.');
+    expect(t('proposal.sendEnded', 'he')).toBe('אי אפשר יותר לשלוח את ההצעה הזו. אפשר לבקש מהעוזר הצעה חדשה.');
   });
 });

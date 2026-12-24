@@ -4,7 +4,7 @@
 // new-pair hold and the receiving-currency conversion all apply, and a second approval finds the same send.
 // A load intent (T-1009) runs the member's load the same way, paid by the method the approval names.
 // Expiry (T-1010): the sweep and a late approval never expire an intent whose money already started.
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignJWT } from 'jose';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
@@ -778,5 +778,174 @@ describe('where an approved send\'s money is (T-1895, TST-AGT-006)', () => {
     await untouched();
     await intents.expire(clock.now());
     await untouched();
+  });
+});
+
+// T-2107: a send under the intent's key that ended failed with nothing posted can never be sent under that key. The approval
+// answers why, with `reason: send_ended`, on the first press and on every repeat, and the proposal stays pending.
+describe('approving a send that was refused (T-2107, TST-AGT-006)', () => {
+  const ils = (minor: string) => ({ minor, currency: 'ILS' });
+  let sender: { principal: Principal; device: SimPasskeyDevice };
+  let to: string;
+  let other: string;
+  let senders = 0;
+  beforeAll(async () => {
+    to = (await register('+972501234590')).principal.partyId;
+    other = (await register('+972501234591')).principal.partyId;
+  });
+  /** A sender of its own for each test, so one test's sends use none of another's limit. */
+  beforeEach(async () => {
+    sender = await register(`+9725012347${String(++senders).padStart(2, '0')}`);
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const top = (minor: bigint, tag: string) => runLoad(app.services.loads, { payerPartyId: sender.principal.partyId, memberPartyId: sender.principal.partyId, method: 'card', amount: money(minor, 'ILS'), paymentMethodId: 'pm_ok' }, `top-${sender.principal.partyId}-${tag}`, clock.now());
+  const propose = (minor: string) => intents.propose({ grantId, partyId: sender.principal.partyId, kind: 'p2p', payload: { toPartyId: to, amount: ils(minor) } }, clock.now());
+  /** Another send of the same member, made a moment earlier, so the monthly limit counts it ahead of the proposal's. */
+  const sendOther = (minor: string) => app.services.p2p.send(sender.principal.partyId, { toPartyId: other, amount: ils(minor) }, `other-${uuidv7()}`, new Date(clock.now().getTime() - 1_000));
+  /** The send runs for real; `meanwhile` happens after its checks and before the posting takes the wallet lock. */
+  const between = (meanwhile: () => Promise<unknown>) => {
+    const p2p = app.services.p2p;
+    const real = p2p.price.bind(p2p);
+    vi.spyOn(p2p, 'price').mockImplementationOnce(async (input, now) => {
+      await meanwhile();
+      return real(input, now);
+    });
+  };
+  const signIn = async () => (await app.services.tokens.issue({ partyId: sender.principal.partyId, deviceId: sender.principal.deviceId, roles: sender.principal.roles })).accessToken;
+  const approve = async (id: string) => {
+    const accessToken = await signIn();
+    const session = await app.services.tokens.verifyAccess(accessToken);
+    const { options } = await app.services.stepUp.start(session);
+    const { stepUpToken } = await app.services.stepUp.complete(session, await sender.device.authenticate(options));
+    const r = await dispatch(app, { method: 'POST', url: `/v1/intents/${id}/approve`, headers: { authorization: `Bearer ${accessToken}`, 'x-step-up': stepUpToken, 'idempotency-key': `appr-${uuidv7()}` }, rawBody: '', now: clock.now() });
+    return { status: r.status, body: r.body as Record<string, unknown> };
+  };
+  const state = async (id: string) => (await intents.get(id))!.status;
+  const posted = async (id: string) => (await db.query<{ n: number }>('select count(*)::int as n from ledger.journal j join ops.transfer t on t.id = j.transfer_id where t.idempotency_key = $1', [intentKey(id)])).rows[0]!.n;
+  const failed = async (id: string, failureCode: string) => expect(await app.services.transfers.byKey(intentKey(id))).toMatchObject({ state: 'failed', failureCode });
+
+  it('money that leaves between the check and the lock: every approval answers INSUFFICIENT_FUNDS and send_ended, also after the purse is filled again, and nothing is posted', async () => {
+    await top(30_000n, 'a');
+    const i = await propose('20000');
+    between(() => sendOther('20000'));
+    const first = await approve(i.id);
+    expect(first.status).toBe(422);
+    expect(first.body).toMatchObject({ code: 'INSUFFICIENT_FUNDS', reason: 'send_ended' });
+    await failed(i.id, 'INSUFFICIENT_FUNDS');
+    expect(await state(i.id)).toBe('pending');
+    expect(await posted(i.id)).toBe(0);
+
+    for (const filled of [false, true]) {
+      if (filled) await top(50_000n, 'b');
+      const before = await available(sender.principal.partyId);
+      const again = await approve(i.id);
+      expect(again.status).toBe(422);
+      expect(again.body).toMatchObject({ code: 'INSUFFICIENT_FUNDS', reason: 'send_ended' });
+      expect(await state(i.id)).toBe('pending');
+      expect(await posted(i.id)).toBe(0);
+      expect(await available(sender.principal.partyId)).toBe(before);
+    }
+  });
+
+  it('the same for LIMIT_EXCEEDED: the first answer keeps what is left, and room given back changes nothing', async () => {
+    await top(200_000n, 'a');
+    const i = await propose('40000');
+    let held!: string;
+    between(async () => (held = (await sendOther('70000')).id));
+    const first = await approve(i.id);
+    expect(first.status).toBe(422);
+    expect(first.body).toMatchObject({ code: 'LIMIT_EXCEEDED', reason: 'send_ended', remaining: '30000', currency: 'ILS', limitedBy: 'risk' });
+    await failed(i.id, 'LIMIT_EXCEEDED');
+    expect(await state(i.id)).toBe('pending');
+
+    await app.services.p2p.cancel(sender.principal.partyId, held, clock.now());
+    const again = await approve(i.id);
+    expect(again.status).toBe(422);
+    expect(again.body).toMatchObject({ code: 'LIMIT_EXCEEDED', reason: 'send_ended' });
+    expect(await state(i.id)).toBe('pending');
+    expect(await posted(i.id)).toBe(0);
+    expect(await available(sender.principal.partyId)).toBe(200_000n);
+  });
+
+  it('a stored code that is not one of our error codes answers IDEMPOTENCY_CONFLICT with send_ended', async () => {
+    await top(30_000n, 'a');
+    const i = await propose('1000');
+    const t = await app.services.transfers.create({ idempotencyKey: intentKey(i.id), kind: 'p2p', fromPartyId: sender.principal.partyId, toPartyId: to, amount: money(1_000n, 'ILS') }, clock.now());
+    await app.services.transfers.apply(t.id, 'fail', clock.now(), { failureCode: 'RESTART_REQUIRED' });
+    const r = await approve(i.id);
+    expect(r.status).toBe(409);
+    expect(r.body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', reason: 'send_ended' });
+    expect(await state(i.id)).toBe('pending');
+    expect(await posted(i.id)).toBe(0);
+  });
+
+  it('the answer is the code the transfer holds, whatever the run threw, and carries none of another refusal\'s extras', async () => {
+    await top(30_000n, 'a');
+    const i = await propose('1000');
+    const s = app.services;
+    const p2p: IntentMoney['p2p'] = {
+      send: async (fromPartyId, _body, key, now) => {
+        const t = await s.transfers.create({ idempotencyKey: key, kind: 'p2p', fromPartyId, toPartyId: to, amount: money(1_000n, 'ILS') }, now);
+        await s.transfers.apply(t.id, 'fail', now, { failureCode: 'INSUFFICIENT_FUNDS' });
+        throw new DomainError('IDEMPOTENCY_CONFLICT', 'This send has already ended', { field: 'elsewhere' });
+      },
+    };
+    const svc = new IntentService(db, s.transfers, { isFresh: async () => true } as never, { p2p, loads: s.loads, cards: s.cards }, flags);
+    const req = makeRequest({ method: 'POST', path: '/x', headers: {}, principal: sender.principal, now: clock.now() });
+    const refusal = await svc.approve(req, i.id, 'k').then(() => undefined, (e: unknown) => e as DomainError);
+    expect(refusal).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect(refusal!.extra).toEqual({ reason: 'send_ended' });
+  });
+
+  it('a refusal made before a transfer exists carries no reason, and a later approval sends once', async () => {
+    await top(1_000n, 'a');
+    const i = await propose('5000');
+    const refused = await approve(i.id);
+    expect(refused.status).toBe(422);
+    expect(refused.body).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect(refused.body).not.toHaveProperty('reason');
+    expect(await app.services.transfers.byKey(intentKey(i.id))).toBeUndefined();
+    expect(await state(i.id)).toBe('pending');
+
+    await top(10_000n, 'b');
+    expect((await approve(i.id)).body).toMatchObject({ status: 'approved', transfer: { state: 'settled' } });
+    expect((await approve(i.id)).body).toMatchObject({ status: 'approved' });
+    expect(await journals(settleKey(intentKey(i.id)))).toBe(1);
+    expect(await available(sender.principal.partyId)).toBe(6_000n);
+  });
+
+  it('after send_ended the member can decline, and a proposal nobody decides expires', async () => {
+    await top(30_000n, 'a');
+    const declined = await propose('20000');
+    const lapsed = await propose('20000');
+    for (const [n, i] of [declined, lapsed].entries()) {
+      if (n) await top(20_000n, 'b');
+      between(() => sendOther('20000'));
+      expect((await approve(i.id)).body).toMatchObject({ reason: 'send_ended' });
+    }
+    expect((await intents.reject(sender.principal, declined.id, clock.now())).status).toBe('rejected');
+    clock.advance(INTENT_TTL_MS + 1);
+    expect((await intents.getForMember(sender.principal.partyId, lapsed.id, clock.now())).status).toBe('expired');
+    await intents.expire(clock.now());
+    expect(await state(lapsed.id)).toBe('expired');
+  });
+
+  it('a send that failed after its money was held is an approval that ended failed', async () => {
+    await top(100_000n, 'a');
+    const i = await propose('60000');
+    const s = app.services;
+    const p2p: IntentMoney['p2p'] = {
+      send: async (...a) => {
+        const sent = await s.p2p.send(...a);
+        await s.transfers.apply(sent.id, 'fail', clock.now(), { failureCode: 'INSUFFICIENT_FUNDS' });
+        return sent;
+      },
+    };
+    const svc = new IntentService(db, s.transfers, { isFresh: async () => true } as never, { p2p, loads: s.loads, cards: s.cards }, flags);
+    const r = await svc.approve(makeRequest({ method: 'POST', path: '/x', headers: {}, principal: sender.principal, now: clock.now() }), i.id, 'k');
+    expect(r.intent.status).toBe('approved');
+    expect(r.transfer).toMatchObject({ state: 'failed' });
+    expect((await approve(i.id)).body).toMatchObject({ status: 'approved', transfer: { state: 'failed' } });
   });
 });

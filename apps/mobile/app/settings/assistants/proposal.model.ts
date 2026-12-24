@@ -8,8 +8,9 @@
 // An approved send is said to be sent only when its transfer settled (T-1895); an approval alone says no more.
 // T-1276: Approve is left out while the kind's flag reads off, and after a refusal no retry can change; an
 // approved load says what its load came to.
+// T-2107: a refusal marked `send_ended` leaves Decline only; an approved send that failed says it did not go through.
 import { format, fromWire, type Money } from '@zuz/domain';
-import { errorIs, type ApprovedIntent, type MemberIntent, type PayApi, type ProposalsApi, type TransferPreview } from '../../../src/api.ts';
+import { errorIs, problemOf, type ApprovedIntent, type MemberIntent, type PayApi, type ProposalsApi, type TransferPreview } from '../../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../../src/i18n.ts';
 import { createStore, type Store } from '../../../src/model.ts';
 import { href } from '../../../src/navigation.ts';
@@ -35,6 +36,8 @@ export interface ProposalState {
   approved?: ApprovedIntent | undefined;
   /** The opened proposal can only be declined here: its kind's flag is off, or the server refused it for good. */
   declineOnly?: boolean | undefined;
+  /** The opened proposal's send ended: the line that says it can no longer be sent. */
+  ended?: Problem | undefined;
   error?: Problem | undefined;
   notice?: Problem | undefined;
 }
@@ -123,13 +126,16 @@ export function timeLeft(p: MemberIntent, now: Date): { h: number; m: number } |
 }
 
 /**
- * Where an approved send's money is, as far as the server said: sent once settled, or held until the time it goes.
- * Anything else, or nobody or no amount to name, gives no line and the general words stand.
+ * Where an approved send's money is, as far as the server said: sent once settled, held until the time it goes, or
+ * not gone through once failed. Anything else, or for the first two nobody or no amount to name, gives no line and
+ * the general words stand.
  */
 export function sendLine(p: MemberIntent, transfer: MemberIntent['transfer'], locale: Locale): { key: CopyKey; vars: Record<string, string> } | undefined {
   const amount = amountOf(p);
   const to = recipientText(p);
-  if (p.kind !== 'send' || !amount || !to) return undefined;
+  if (p.kind !== 'send') return undefined;
+  if (transfer?.state === 'failed') return { key: 'proposal.sendFailed', vars: {} };
+  if (!amount || !to) return undefined;
   if (transfer?.state === 'settled') return { key: 'proposal.sent', vars: { amount: fmt(amount, locale), to } };
   if (transfer?.state === 'pending_hold' && transfer.holdReleasesAt) return { key: 'proposal.sentWaiting', vars: { amount: fmt(amount, locale), to, until: new Date(transfer.holdReleasesAt).toLocaleString(intlLocale(locale)) } };
   return undefined;
@@ -244,7 +250,7 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
 
     async open(id) {
       const mine = ++turn;
-      store.patch({ current: undefined, preview: undefined, approved: undefined, attemptKey: undefined, declineOnly: undefined, error: undefined, notice: undefined, needsStepUp: false });
+      store.patch({ current: undefined, preview: undefined, approved: undefined, attemptKey: undefined, declineOnly: undefined, ended: undefined, error: undefined, notice: undefined, needsStepUp: false });
       try {
         const current = await deps.proposals.get(id);
         if (mine !== turn) return;
@@ -296,6 +302,9 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
         if (next !== undefined) return store.patch({ needsStepUp: false, error: next === 'routed' ? undefined : next });
         const p = problemFor(e) as Exclude<ReturnType<typeof problemFor>, 'stepUp'>;
         if (p === 'gone') return store.patch({ error: { key: 'proposal.gone' } });
+        // The server's answer is final for this proposal, whatever an earlier attempt left unanswered. A conflict adds
+        // no words of its own: its general words ask to try again, and the ended line says what is left to do.
+        if (problemOf(e)?.['reason'] === 'send_ended') return store.patch({ needsStepUp: false, declineOnly: true, ended: { key: 'proposal.sendEnded' }, error: errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) ? undefined : p });
         if (errorIs(e, { code: 'FEATURE_OFF' })) {
           store.patch({ needsStepUp: false, declineOnly: true, error: undefined });
           // An earlier attempt with no answer may have approved it.
