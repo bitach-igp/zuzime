@@ -90,9 +90,13 @@ export class AiraloClient {
     }
     const headers: Record<string, string> = { accept: 'application/json', authorization: `Bearer ${token}` };
     if (body !== undefined) headers['content-type'] = 'application/x-www-form-urlencoded';
-    const res = await this.send(method, path, headers, body, redirect);
-    if (res.status === 401) this.token = undefined; // next call re-authenticates; this one fails
-    return res.body;
+    try {
+      return (await this.send(method, path, headers, body, redirect)).body;
+    } catch (e) {
+      // A token answered 401 is dropped, so the next request signs in again; a newer one is kept. This request is not sent again.
+      if (e instanceof AiraloApiError && e.status === 401 && this.token?.value === token) this.token = undefined;
+      throw e;
+    }
   }
 
   private async accessToken(): Promise<string> {

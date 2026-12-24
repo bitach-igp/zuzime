@@ -2,11 +2,11 @@
 // share sheet (the share message carries the amount and the link, never the note); the same screen lists the links made so far and
 // cancels an open one. The calls are bound over the SDK in `api.ts` (T-1136). Until the first read answers the screen shows a skeleton, and while the API answers FEATURE_OFF
 // one notice and no control, and `useRequestLinksOn` lets the entries to this screen stay hidden.
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Share } from 'react-native';
 import { surfaceOn, useApi } from '../../src/api.ts';
 import { Banner, Button, Card, ListRow, Screen, Skeleton, TextField, Txt } from '../../src/components/index.ts';
-import { legalBuild } from '../../src/consent.ts';
+import { ConsentGateContext, legalBuild } from '../../src/consent.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
@@ -35,10 +35,12 @@ export default function RequestLinkScreen() {
   const api = useApi();
   const router = useRouter();
   const locale = useLocale();
+  // The app's root always provides it; a screen drawn without one has no consent screen to go to.
+  const gate = useContext(ConsentGateContext);
   const base = legalBuild().webBaseUrl;
   const model = useMemo(
-    () => (base ? createRequestLinkModel({ links: api.requestLinks, share: (message) => Share.share({ message }), router, linkBase: base, locale }) : undefined),
-    [api, router, base, locale],
+    () => (base ? createRequestLinkModel({ links: api.requestLinks, share: (message) => Share.share({ message }), router, gate, linkBase: base, locale }) : undefined),
+    [api, router, gate, base, locale],
   );
   if (!model) {
     return (

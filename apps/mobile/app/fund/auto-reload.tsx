@@ -14,7 +14,7 @@ const CURRENCIES: readonly Currency[] = ['USD', 'ILS'];
 
 export function useAutoReloadModel(): AutoReloadModel {
   const api = useApi();
-  return useMemo(() => createAutoReloadModel({ reload: api.reload, accounts: () => api.wallet.listAccounts(), newKey: uuidv7 }), [api]);
+  return useMemo(() => createAutoReloadModel({ reload: api.reload, accounts: () => api.wallet.listAccounts(), capabilities: () => api.club.getCapabilities(), newKey: uuidv7 }), [api]);
 }
 
 export default function AutoReloadScreen() {
@@ -48,15 +48,25 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
     );
   }
 
+  if (s.mode === 'error') {
+    return (
+      <Screen title={t('reload.title', locale)} testID="screen-auto-reload" footer={<Button label={t('common.retry', locale)} onPress={() => void model.load()} testID="reload-retry" />}>
+        <Banner tone="danger" body={t(s.error?.key ?? 'common.error.generic', locale, s.error?.vars)} testID="reload-error" />
+      </Screen>
+    );
+  }
+
+  // Saving needs a saved method that is listed; a rule that is on can be turned off without one.
+  const canSave = s.savedMethods.length > 0;
   const footer = (
     <>
-      <Button label={t('reload.save', locale)} onPress={() => void model.save()} loading={s.busy} disabled={!s.paymentMethodId} testID="reload-save" />
+      {canSave ? <Button label={t('reload.save', locale)} onPress={() => void model.save()} loading={s.busy} testID="reload-save" /> : null}
       {s.rule?.enabled ? <Button label={t('reload.turnOff', locale)} variant="secondary" onPress={() => void model.turnOff()} disabled={s.busy} testID="reload-turn-off" /> : null}
     </>
   );
 
   return (
-    <Screen writing={s.busy} title={t('reload.title', locale)} subtitle={t('reload.subtitle', locale)} testID="screen-auto-reload" footer={footer}>
+    <Screen writing={s.busy} title={t('reload.title', locale)} subtitle={t('reload.subtitle', locale)} testID="screen-auto-reload" {...(canSave || s.rule?.enabled ? { footer } : {})}>
       {s.needsStepUp ? <Banner tone="info" body={t('reload.stepUp', locale)} testID="reload-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="reload-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="reload-notice" /> : null}
@@ -76,7 +86,7 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
       <Card>
         <Txt variant="caption" tone="secondary">{t('reload.method.label', locale)}</Txt>
         <SegmentedControl plainNames label={t('reload.method.label', locale)} value={s.method} onChange={model.setMethod} options={RELOAD_METHODS.map((m) => ({ value: m, label: t(`fund.method.${m}`, locale), testID: `reload-method-${m}` }))} />
-        {s.savedMethods.length === 0 && !s.paymentMethodId ? (
+        {!canSave && !s.rule?.enabled ? (
           <Banner tone="warning" body={t('reload.method.none', locale)} testID="reload-no-method" />
         ) : (
           <View>

@@ -2979,3 +2979,148 @@ describe('a link that was declined stays declined (T-1949)', () => {
     });
   });
 });
+
+// T-1754: the consent a pay step is refused for is given on the consent screen, and the member is back on that step as it was.
+describe('TST-PAY-001 a consent owed on a pay step, and back (T-1754, REQ-AUTH-003)', () => {
+  const ME = '11111111-1111-7111-8111-111111111111';
+  const BOB = '22222222-2222-7222-8222-222222222222';
+  const START = `/pay/confirm?to=${BOB}&amount=50&currency=ILS&note=${encodeURIComponent('lunch & tea 100%')}`;
+  const signIn = { accessToken: `h.${btoa(JSON.stringify({ sub: ME }))}.s`, refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' };
+  const paramsOf = (address: string) => Object.fromEntries(new URLSearchParams(address.split('?')[1] ?? ''));
+  const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+
+  it('from /pay/confirm through consent and back to the same address, where the member presses again', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { spentFlows } = await import('../src/spent-flows.ts');
+    const { uuidv7 } = await import('@zuz/domain');
+    const { createStore, useStore } = await import('../src/model.ts');
+    const { ApiError } = await import('@zuz/sdk');
+    const { default: Confirm } = await import('./pay/confirm.tsx');
+    const { default: Consent } = await import('./(auth)/consent.tsx');
+    const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok' }).deps;
+    deps.session.signIn(signIn);
+    let accepted = false;
+    const sent: unknown[] = [];
+    const doc = { docKey: 'terms', version: 2, title: { en: 'Terms', he: 'תנאים' }, body: { en: 'The text', he: 'הטקסט' } };
+    const balance = { minor: '100000', currency: 'ILS' };
+    deps.api = {
+      ...deps.api,
+      club: { getCapabilities: async () => ({ entitlements: {}, features: {} }) },
+      // T-1960: what is read before a send; nothing earlier on it.
+      perDiem: { ...deps.api.perDiem, list: async () => ({ items: [] }) },
+      wallet: { ...deps.api.wallet, listTransactions: async () => ({ items: [] }) },
+      legal: { documents: async () => ({ items: [doc] }), mine: async () => ({ accepted: [], pending: accepted ? [] : [{ ...doc, reason: 'material_change' }] }), record: async () => void (accepted = true) },
+      pay: {
+        listAccounts: async () => ({ items: [{ id: 'a', currency: 'ILS', settled: balance, holds: { minor: '0', currency: 'ILS' }, available: balance }] }),
+        listRequests: async () => ({ items: [] }),
+        resolveRecipient: async () => ({ partyId: BOB, displayName: 'Bob E.', canReceive: true }),
+        preview: async (i: { amount: unknown }) => ({ amount: i.amount, received: i.amount }),
+        send: async (i: { amount: unknown }) => {
+          if (!accepted) throw new ApiError(403, { type: 'about:blank', title: 'CONSENT_REQUIRED', status: 403, code: 'CONSENT_REQUIRED' } as never);
+          sent.push(i);
+          return { id: 't', state: 'settled', amount: i.amount };
+        },
+      },
+    } as never;
+    // As the app writes the address of the step: with the id of its pass through the flow (T-1957).
+    const flow = uuidv7();
+    spentFlows.issue(ME, flow);
+    const start = `${START}&flow=${flow}`;
+    const router = memoryRouter(start);
+    const moved = createStore(0);
+    const step = (go: (to: string) => void) => (to: string) => {
+      go(to);
+      moved.set((n) => n + 1);
+    };
+    const live = { ...router, push: step(router.push), replace: step(router.replace), finish: step(router.finish) };
+    const read = new Map<string, Record<string, string>>();
+    function App() {
+      useStore(moved);
+      const at = router.current();
+      const path = at.split('?')[0]!;
+      if (!read.has(at)) read.set(at, paramsOf(at));
+      return (
+        <RootLayoutView deps={deps} router={live} segments={path.split('/').filter(Boolean)} params={read.get(at)!}>
+          {path === '/pay/confirm' ? <Confirm /> : path === '/(auth)/consent' ? <Consent /> : null}
+        </RootLayoutView>
+      );
+    }
+    render(<App />);
+    await flush();
+    fireEvent.click(screen.getByTestId('confirm-send'));
+    await flush();
+    expect(router.current().startsWith('/(auth)/consent?returnTo=')).toBe(true);
+    expect(sent).toEqual([]);
+    fireEvent.click(screen.getByTestId('consent-accept-terms'));
+    fireEvent.click(screen.getByTestId('consent-continue'));
+    await flush();
+    const back = router.current();
+    expect([back.split('?')[0], paramsOf(back)]).toEqual(['/pay/confirm', paramsOf(start)]);
+    // Back on the step: the sheet is as it was, and nothing was sent by itself.
+    expect(screen.getByTestId('confirm-amount').textContent).toContain('50');
+    expect(sent).toEqual([]);
+    fireEvent.click(screen.getByTestId('confirm-send'));
+    await flush();
+    expect(sent).toEqual([{ toPartyId: BOB, amount: { minor: '5000', currency: 'ILS' }, note: 'lunch & tea 100%' }]);
+  });
+
+  it('a request link made or opened in the app with a consent owed goes to the consent screen', async () => {
+    vi.stubEnv('EXPO_PUBLIC_LEGAL_BASE_URL', 'https://app.example.test');
+    const { ApiError } = await import('@zuz/sdk');
+    const owed = () => Promise.reject(new ApiError(403, { type: 'about:blank', title: 'CONSENT_REQUIRED', status: 403, code: 'CONSENT_REQUIRED' } as never));
+    for (const way of ['made', 'opened'] as const) {
+      const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+      const { default: RequestLink } = await import('./pay/request-link.tsx');
+      const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok' }).deps;
+      deps.session.signIn(signIn);
+      deps.api = { ...deps.api, kyc: { status: async () => ({ status: 'approved' }) as never }, requestLinks: { list: async () => ({ items: [] }), create: owed, claim: owed } } as never;
+      deps.linkBase = 'https://app.example.test';
+      deps.urls = { initial: async () => (way === 'opened' ? `https://app.example.test/r#${'a'.repeat(43)}` : undefined), subscribe: () => () => undefined };
+      const at = way === 'made' ? ['pay', 'request-link'] : ['(tabs)', 'home'];
+      const router = memoryRouter(`/${at.join('/')}`);
+      render(
+        <RootLayoutView deps={deps} router={router} segments={at}>
+          {way === 'made' ? <RequestLink /> : null}
+        </RootLayoutView>,
+      );
+      await flush();
+      if (way === 'made') {
+        fireEvent.change(screen.getByTestId('request-link-amount'), { target: { value: '5' } });
+        fireEvent.click(screen.getByTestId('request-link-create'));
+        await flush();
+      }
+      expect([way, router.current()]).toEqual([way, `/(auth)/consent?returnTo=${encodeURIComponent(way === 'made' ? '/pay/request-link' : '/(tabs)/home')}`]);
+      cleanup();
+    }
+  });
+
+  it('where the route follows a moment later, the guard goes to the same way back', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const { ApiError } = await import('@zuz/sdk');
+    const { createRefusals } = await import('../src/refusals.ts');
+    const deps = withTabReads(withStoredAppearance(createRootDeps(config)), { card: 'ok', p2p: 'ok' }).deps;
+    deps.session.signIn(signIn);
+    const router = memoryRouter(START);
+    // The segments stay those of the pay step while the gate is already held.
+    render(<RootLayoutView deps={deps} router={router} segments={['pay', 'confirm']} />);
+    await flush();
+    await act(async () => void createRefusals({ gate: deps.consent, router, locale: 'en' }).handle(new ApiError(403, { type: 'about:blank', title: 'x', status: 403, code: 'CONSENT_REQUIRED' } as never), START));
+    await flush();
+    expect(router.current()).toBe(`/(auth)/consent?returnTo=${encodeURIComponent(START)}`);
+  });
+
+  it('the way back of one member is not kept for the next', async () => {
+    const { RootLayoutView, createRootDeps } = await layoutFor('preview');
+    const deps = withStoredAppearance(createRootDeps(config));
+    deps.session.signIn(signIn);
+    deps.consent.set({ pending: true, returnTo: START });
+    const router = memoryRouter('/(auth)/consent');
+    const view = <RootLayoutView deps={deps} router={router} segments={['(auth)', 'consent']} />;
+    const { rerender } = render(view);
+    await flush();
+    deps.session.signOut();
+    rerender(<RootLayoutView deps={deps} router={router} segments={['(auth)', 'consent']} />);
+    await flush();
+    expect(deps.consent.get().returnTo).toBeUndefined();
+  });
+});

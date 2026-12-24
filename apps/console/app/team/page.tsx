@@ -1,10 +1,11 @@
 // I11 team and roles (T-0644, REQ-INS-020): the staff with role and state — active, removed, open invites — and
 // a finance or admin raise waiting for a second admin. Every staff role reads; admins manage: they invite, change
 // a role and remove, a removal confirmed once; the raises go through the T-0643 API, and the person whose party id
-// the grant names or who proposed it sees no Approve.
+// the grant names or who proposed it sees no Approve. While `auth.orgSso` is on, every staff member can link their own account to
+// their institution's sign-in (T-1815).
 import { redirect } from 'next/navigation';
 import type { Schemas } from '@zuz/sdk';
-import { codeOf, institutionApi } from '../../src/api.ts';
+import { codeOf, institutionApi, memberApi } from '../../src/api.ts';
 import { getConfig } from '../../src/config.ts';
 import { t } from '../../src/i18n.ts';
 import { requestContext } from '../../src/request.ts';
@@ -21,7 +22,17 @@ import {
   statusKey,
   who,
 } from '../../src/team.ts';
+import { LinkSso } from './LinkSso.tsx';
 import { Approve, ChangeRole, Invite, Remove } from './Team.tsx';
+
+/** While the capabilities say the flag is on; an answer that cannot be read offers nothing. */
+async function offersLink(baseUrl: string, access: string): Promise<boolean> {
+  try {
+    return (await memberApi(baseUrl, access).capabilities(AbortSignal.timeout(5_000))).features['auth.orgSso'] === true;
+  } catch {
+    return false;
+  }
+}
 
 const dayOf = (iso: string): string => new Date(iso).toISOString().slice(0, 10);
 
@@ -36,11 +47,13 @@ export default async function TeamPage() {
     if (!codeOf(e)) throw e;
     return <div className="card" role="status" data-testid="team-unavailable">{t('dash.unavailable', locale)}</div>;
   }
+  const link = await offersLink(getConfig().CONSOLE_API_URL, access);
   const me = partyIdOf(access);
   const rows = rowsOf(team);
   return (
     <>
       <h1>{t('team.title', locale)}</h1>
+      {link ? <LinkSso locale={locale} /> : null}
       {manage ? <Invite locale={locale} /> : null}
       <h2>{t('team.people', locale)}</h2>
       <table data-testid="team-table">

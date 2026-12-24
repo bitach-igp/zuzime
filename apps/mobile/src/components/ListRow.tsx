@@ -4,6 +4,7 @@
 // of squeezing it. A long word of a title or subtitle gets smaller and is never broken inside itself (T-1946), and so does
 // an amount under the title. An amount is one line, and a long one is under the title at any size: a number never breaks (T-1947).
 import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from 'react-native';
+import { fitFontSize, wordsOf } from '../fit-text.ts';
 import { useLocale } from '../i18n.ts';
 import { useTheme } from '../theme.ts';
 import { useWholeWords, WHOLE_WORDS } from '../whole-words.ts';
@@ -43,9 +44,12 @@ const drawn = (text: string): number => text.replace(/[\s\u2066-\u2069]/g, '').l
 /** A browser may break a line after a sign and before a currency; a phone has a size that fits instead. A plain object wins over the text's own class. */
 const ONE_LINE = Platform.OS === 'web' ? ({ whiteSpace: 'nowrap' } as object) : null;
 
+/** A word with figures or a currency sign is sized by the widest glyphs (`fitFontSize`), not by the usual letter (T-2042). */
+const FIGURES = /[\d₪$]/;
+
 /**
  * The row's words, and other large figures (T-1951). With large text one too long for the line gets a smaller size, never below the
- * usual size on the screen.
+ * usual size on the screen. An amount gets it at any text size that would cut it.
  */
 export function Words({ text, room, whole = false, variant = 'body', style, ...rest }: Omit<TxtProps, 'children'> & { text: string; room: number; whole?: boolean }) {
   const th = useTheme();
@@ -53,9 +57,13 @@ export function Words({ text, room, whole = false, variant = 'body', style, ...r
   const ref = useWholeWords();
   const type = th.typography[variant];
   const scale = Math.min(Math.max(fontScale, 1), MAX_FONT_SCALE);
+  const min = Math.ceil(type.fontSize / scale);
+  const sizeFor = (word: string): number => {
+    if (whole || FIGURES.test(word)) return fitFontSize({ text: word, base: type.fontSize, width: room, fontScale, min });
+    return scale > 1.3 ? Math.min(type.fontSize, Math.max(min, Math.floor(room / (drawn(word) * LETTER * scale)))) : type.fontSize;
+  };
   // `whole`: the text is one word, spaces and all.
-  const longest = whole ? drawn(text) : Math.max(...text.split(/\s+/).map(drawn));
-  const size = scale > 1.3 ? Math.max(Math.ceil(type.fontSize / scale), Math.floor(room / (longest * LETTER * scale))) : type.fontSize;
+  const size = Math.min(...(whole ? [text] : wordsOf(text)).map(sizeFor));
   const smaller = size < type.fontSize ? { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale) } : null;
   return (
     <Txt ref={ref} variant={variant} style={[style, smaller, WHOLE_WORDS, whole ? ONE_LINE : null]} {...rest}>

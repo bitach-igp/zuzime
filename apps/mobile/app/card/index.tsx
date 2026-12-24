@@ -1,6 +1,5 @@
-// M20 card home: status, last four digits, wallets, freeze or unfreeze, lost or stolen, controls,
-// details (through the processor's component) and physical ordering or activation. Nothing on this
-// screen is card data.
+// M20 card home: status, last four digits, wallets, freeze or unfreeze, lost or stolen, controls
+// and physical ordering or activation. Nothing on this screen is card data.
 import { useEffect, useMemo } from 'react';
 import { Platform, StyleSheet, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
@@ -14,14 +13,14 @@ import { href, useRouter } from '../../src/navigation.ts';
 import { useSession } from '../../src/session.ts';
 import { useTheme, useThemeMode } from '../../src/theme.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
-import { cardArt, createCardModel, holdsPhysical, lateReport, newCardOffered, orderRowShown, shippingView, statusBanner, type CardModel } from './card.model.ts';
+import { cardArt, createCardModel, holdsPhysical, lateReport, newCardOffered, orderRowShown, shippingView, statusBanner, walletOffered, type CardModel } from './card.model.ts';
 
 export function useCardModel(): CardModel {
   const api = useApi();
   const router = useRouter();
   const device = useDevice();
   const session = useSession();
-  return useMemo(() => createCardModel({ cards: api.cards, me: partyIdOf(session.accessToken()) ?? '', capabilities: () => api.club.getCapabilities(), router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}` }), [api, router, device, session]);
+  return useMemo(() => createCardModel({ cards: api.cards, me: partyIdOf(session.accessToken()) ?? '', capabilities: () => api.club.getCapabilities(), router, newKey: uuidv7, deviceId: () => `${device.info.platform}:${device.info.osVersion}`, platform: device.info.platform }), [api, router, device, session]);
 }
 
 /** Selects the card named by the `card` route param once the cards have loaded; any other value leaves the default. */
@@ -99,6 +98,15 @@ export function CardHomeView({ model }: { model: CardModel }) {
       </Screen>
     );
   }
+  // Cards that could not be read are not a member with no card: nothing is said about one, and the read can be made again.
+  if (s.mode === 'error' && !card) {
+    return (
+      <Screen title={t('card.title', locale)} testID="screen-card">
+        <Banner tone="danger" body={t(s.error ?? 'common.error.generic', locale)} action={{ label: t('common.retry', locale), onPress: () => void model.load() }} testID="card-error" />
+        {lateBanner}
+      </Screen>
+    );
+  }
   // Cards that are all closed, with no new one on offer, are not a member who never had one (T-1972).
   if (s.mode === 'none' && !offered && s.cards.length > 0) {
     return (
@@ -116,6 +124,11 @@ export function CardHomeView({ model }: { model: CardModel }) {
       </Screen>
     );
   }
+
+  // A closed card has no controls to change and nothing to report.
+  const open = card.status !== 'closed';
+  const order = orderRowShown(s);
+  const wallet = walletOffered(s, card);
 
   return (
     <Screen
@@ -136,27 +149,30 @@ export function CardHomeView({ model }: { model: CardModel }) {
       {/* One primary button: with "Unfreeze" in the footer the offer is the second. */}
       <NewCardOffer model={model} {...(card.status === 'frozen' ? { variant: 'secondary' as const } : {})} />
       <Card>
-        <ListRow title={t(`card.status.${card.status}`, locale)} trailing={card.last4} icon={{ name: 'credit-card', tint: 'blue' }} />
+        <ListRow title={t(`card.status.${card.status}`, locale)} trailing={card.last4} icon={{ name: 'credit-card', tint: 'blue' }} last={!open && !order} />
         {shipping?.shipped && !shipping.activated ? <ListRow title={t('card.physical.ordered', locale)} {...(shipping.trackingUrl ? { subtitle: shipping.trackingUrl } : {})} icon={{ name: 'calendar-days', tint: 'orange' }} /> : null}
         {shipping && !shipping.activated ? <ListRow title={t('card.activate.title', locale)} icon={{ name: 'check', tint: 'green' }} onPress={() => router.push(href('/card/activate', { card: card.id }))} /> : null}
-        {orderRowShown(s) ? <ListRow title={t('card.physical.title', locale)} icon={{ name: 'credit-card', tint: 'orange' }} onPress={() => router.push('/card/physical')} /> : null}
-        <ListRow title={t('card.controls', locale)} icon={{ name: 'shield-check', tint: 'blue' }} onPress={() => router.push(href('/card/controls', { card: card.id }))} />
-        <ListRow title={t('card.details', locale)} icon={{ name: 'file-text', tint: 'blue' }} onPress={() => void model.showDetails()} />
-        <ListRow title={t('card.lost', locale)} icon={{ name: 'lock', tint: 'pink' }} onPress={() => router.push(href('/card/lost', { card: card.id }))} last />
+        {order ? <ListRow title={t('card.physical.title', locale)} icon={{ name: 'credit-card', tint: 'orange' }} onPress={() => router.push('/card/physical')} last={!open} /> : null}
+        {open ? (
+          <>
+            <ListRow title={t('card.controls', locale)} icon={{ name: 'shield-check', tint: 'blue' }} onPress={() => router.push(href('/card/controls', { card: card.id }))} />
+            <ListRow title={t('card.lost', locale)} icon={{ name: 'lock', tint: 'pink' }} onPress={() => router.push(href('/card/lost', { card: card.id }))} last />
+          </>
+        ) : null}
       </Card>
-      <SectionTitle title={t('card.tokens.title', locale)} />
-      <Card>
-        {card.tokens.length === 0 ? <ListRow title={t('card.tokens.none', locale)} last /> : null}
-        {card.tokens.map((tok, i) => (
-          <ListRow key={`${tok.wallet}-${tok.deviceId}`} title={tok.deviceId} icon={{ name: 'smartphone', tint: 'blue' }} trailing={t(`card.tokens.${tok.status}`, locale)} last={i === card.tokens.length - 1} />
-        ))}
-      </Card>
-      {card.status === 'active' ? (
+      {/* A wallet that holds the card is listed also while adding one is off. */}
+      {wallet || card.tokens.length > 0 ? (
         <>
-          <Button label={t('card.addToWallet.apple', locale)} variant="secondary" onPress={() => void model.addToWallet('apple')} disabled={s.busy} testID="card-wallet-apple" />
-          <Button label={t('card.addToWallet.google', locale)} variant="secondary" onPress={() => void model.addToWallet('google')} disabled={s.busy} testID="card-wallet-google" />
+          <SectionTitle title={t('card.tokens.title', locale)} />
+          <Card>
+            {card.tokens.length === 0 ? <ListRow title={t('card.tokens.none', locale)} last /> : null}
+            {card.tokens.map((tok, i) => (
+              <ListRow key={`${tok.wallet}-${tok.deviceId}`} title={t(`card.tokens.${tok.wallet}`, locale)} icon={{ name: 'smartphone', tint: 'blue' }} trailing={t(`card.tokens.${tok.status}`, locale)} last={i === card.tokens.length - 1} />
+            ))}
+          </Card>
         </>
       ) : null}
+      {wallet ? <Button label={t(`card.addToWallet.${wallet}`, locale)} variant="secondary" onPress={() => void model.addToWallet(wallet)} disabled={s.busy} testID={`card-wallet-${wallet}`} /> : null}
       {s.cards.length > 1 ? (
         <Card>
           {s.cards.map((c, i) => (
