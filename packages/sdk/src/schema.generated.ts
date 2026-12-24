@@ -161,11 +161,71 @@ export interface paths {
         };
         /**
          * One add-on order with its history
-         * @description REQ-MKT-001, REQ-ADM-005 (T-1839). Staff token with the `support`, `ops` or `finance` role. The list's fields plus the order's events in order, the ids of its charge and refund journals, its failure code, the time of its purchase attempt and the id of its open case. `vendorOrderId` is answered to `ops` and `finance`, who search the vendor's own list by it, and `cost` to `finance` only. An order of another market, an unknown id and a malformed one answer the same NOT_FOUND.
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1839). Staff token with the `support`, `ops` or `finance` role. The list's fields plus the order's events in order, the ids of its charge and refund journals, its failure code, the time of its purchase attempt and the id of its open case. `vendorOrderId` is answered to `ops` and `finance`, who search the vendor's own list by it, and `cost` to `finance` only. `proposal` is present while a proposal to settle the order waits for its second finance member (T-1840), with the same rule for its `vendorOrderId`. An order of another market, an unknown id and a malformed one answer the same NOT_FOUND.
          */
         readonly get: operations["getAdminAddonOrder"];
         readonly put?: never;
         readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/addon-orders/{id}/resolution": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose what happened to an eSIM order whose purchase outcome is unknown
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1840). Staff token with the `finance` role. For an eSIM order in `fulfilling` with an open `addon_fulfilment_unknown` case; any other order answers 409. `not_purchased` takes a note alone. `purchased` takes the vendor's order id, the ICCID, the activation code and a note; an order id or ICCID already on another order answers 409. The proposal is the first of two approvals and moves nothing; one is open per order. The activation code is stored sealed and is not part of any staff answer, and a note that quotes it is refused. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited.
+         */
+        readonly post: operations["proposeAdminAddonResolution"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/addon-orders/{id}/resolution/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve the open proposal of an eSIM order, which settles the order
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1840). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. The order is read again under a lock: one that is no longer in an unknown outcome answers 409 and the proposal stays open. `not_purchased` moves the order to `failed` and refunds it, restoring the credit; a closed account leaves it `failed` with an `addon_refund_closed` case. `purchased` moves it to `fulfilled` with the eSIM's data. The case is resolved with the order. A repeat on an approved proposal moves nothing more and finishes a refund that was interrupted. A `proposalId` that is not one of this order's answers 404. Audited.
+         */
+        readonly post: operations["approveAdminAddonResolution"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/addon-orders/{id}/resolution/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Reject the open proposal of an eSIM order; nothing moves
+         * @description REQ-ADM-005 (T-1840). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being rejected, as for an approval. The order and its case stay as they are and a new proposal can be made. Audited.
+         */
+        readonly post: operations["rejectAdminAddonResolution"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -531,7 +591,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Resolve or dismiss an ops case with a note; final
-         * @description REQ-ADM-005 (T-0930). Ops or finance staff; support answers 403. A decided case answers 409. A suspense credit is resolved only by recording it against an institution (T-0631), so resolving one here answers 422 `resolve_through_deposit`; it may be dismissed when the money went back to its sender. Resolving a `per_diem_open_unconfirmed` case records that the bank has no account for the attempt (T-1338, REQ-WAL-010); it answers 409 when the account now exists or the open was retried or answered, and the case stays open. With a `version`, the decision is taken only while the case still has it; otherwise 409 with reason `case_changed` and nothing is written: read the case again, then decide (T-2001). Audited.
+         * @description REQ-ADM-005 (T-0930). Ops or finance staff; support answers 403. A decided case answers 409. A suspense credit is resolved only by recording it against an institution (T-0631), so resolving one here answers 422 `resolve_through_deposit`; it may be dismissed when the money went back to its sender. Resolving a `per_diem_open_unconfirmed` case records that the bank has no account for the attempt (T-1338, REQ-WAL-010); it answers 409 when the account now exists or the open was retried or answered, and the case stays open. With a `version`, the decision is taken only while the case still has it; otherwise 409 with reason `case_changed` and nothing is written: read the case again, then decide (T-2001). An `addon_fulfilment_unknown` case is settled on its order by two finance members (`proposeAdminAddonResolution`, T-1840): while the order is still `fulfilling` a decision here answers 422 `settle_on_order`. Once the order has finished, as when the vendor answers late, it is decided here. Audited.
          */
         readonly post: operations["decideAdminCase"];
         readonly delete?: never;
@@ -5571,6 +5631,30 @@ export interface components {
             readonly quantity: number;
             readonly sku: string;
         };
+        /** @description A proposal to settle the order that waits for a second finance member (T-1840) */
+        readonly AdminAddonOpenProposal: {
+            /** Format: date-time */
+            readonly expiresAt: string;
+            readonly iccidLast4?: string;
+            /**
+             * Format: uuid
+             * @description What approve and reject name as proposalId
+             */
+            readonly id: string;
+            /** @description Staff-entered text. Show it as plain text */
+            readonly note: string;
+            /** @enum {string} */
+            readonly outcome: "purchased" | "not_purchased";
+            /** Format: date-time */
+            readonly requestedAt: string;
+            /**
+             * Format: uuid
+             * @description The proposer
+             */
+            readonly requestedBy: string;
+            /** @description Answered to the ops and finance roles only */
+            readonly vendorOrderId?: string;
+        };
         /** @description An add-on order as staff see it */
         readonly AdminAddonOrder: {
             /** @description Answered to the finance role only */
@@ -5622,6 +5706,7 @@ export interface components {
                 readonly to: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
             }[];
             readonly failureCode?: string;
+            readonly proposal?: components["schemas"]["AdminAddonOpenProposal"];
             /** Format: uuid */
             readonly refundJournalId?: string;
             /** @description The provider's own order id, answered to the ops and finance roles only */
@@ -5630,6 +5715,28 @@ export interface components {
         readonly AdminAddonOrderPage: {
             readonly items: readonly components["schemas"]["AdminAddonOrder"][];
             readonly nextCursor?: string;
+        };
+        readonly AdminAddonResolution: {
+            readonly approvals: number;
+            /** Format: date-time */
+            readonly expiresAt: string;
+            readonly iccidLast4?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @description Staff-entered text. Show it as plain text */
+            readonly note: string;
+            /** Format: uuid */
+            readonly orderId: string;
+            /** @enum {string} */
+            readonly orderState: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+            /** @enum {string} */
+            readonly outcome: "purchased" | "not_purchased";
+            /** Format: uuid */
+            readonly requestedBy: string;
+            readonly required: number;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+            readonly vendorOrderId?: string;
         };
         readonly AdminAlert: {
             /** Format: date-time */
@@ -9039,6 +9146,122 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AdminAddonOrderDetail"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminAddonResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description Required when purchased, refused otherwise */
+                    readonly iccid?: string;
+                    /** @description The activation code, LPA:1$server$matching-id. Required when purchased, refused otherwise */
+                    readonly lpa?: string;
+                    readonly note: string;
+                    /** @enum {string} */
+                    readonly outcome: "purchased" | "not_purchased";
+                    /** @description Required when purchased, refused otherwise */
+                    readonly vendorOrderId?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, waiting for a second finance member */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAddonResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminAddonResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal after the decision, with the state of the order */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAddonResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminAddonResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAddonResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };

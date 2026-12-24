@@ -1,13 +1,15 @@
 // Staff reads of the market's add-on orders (T-1839, REQ-MKT-001, REQ-ADM-005): a filtered list, and one order with its history. The member
 // is named by party id alone; the 360 page is where staff look one up. An answer is built field by field, and the query takes the last four
 // digits of the ICCID out of `fulfilment` and nothing else, so the activation data is never read here. No flag applies: a paid order is
-// looked after whatever is on sale.
+// looked after whatever is on sale. The one-order read also answers the open proposal to settle it (T-1840), which the second finance
+// member reads before deciding: its fields are taken from the request by name, never the sealed one.
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
 import type { Market } from '@zuz/ports';
 import { ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE, type OrderState } from '../addons/orders.ts';
 import type { Database } from '../db.ts';
 import { ok, route, type Handler, type Principal } from '../http.ts';
 import { refOf } from '../ops/external-ref.ts';
+import { ADDON_RESOLUTION_KIND } from './addon-resolution.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import { requireStaff } from './staff-token.ts';
 
@@ -117,7 +119,7 @@ export class AdminAddonOrderReads {
   }
 
   /** One of this market's orders. Another market's, an unknown id and a malformed one are the same NOT_FOUND. */
-  async get(id: string, p: Principal) {
+  async get(id: string, p: Principal, now: Date) {
     const r = isUuidShape(id) ? (await this.db.query<Row>(`${SELECT} where addon_order.id = $1 and market = $2`, [id, this.market])).rows[0] : undefined;
     if (!r) throw new DomainError('NOT_FOUND', 'Order not found');
     const events = await this.db.query<{ from_state: OrderState | null; to_state: OrderState; reason: string | null; at: string | Date }>(
@@ -131,7 +133,9 @@ export class AdminAddonOrderReads {
       [[ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE].map((kind) => `${kind}:${r.id}`)],
     );
     // The vendor's own list is searched by its order id, by ops and finance.
-    const vendorOrderId = p.roles.includes('ops') || p.roles.includes('finance') ? await refOf(this.db, 'addon_order', r.id, r.provider) : undefined;
+    const searches = p.roles.includes('ops') || p.roles.includes('finance');
+    const vendorOrderId = searches ? await refOf(this.db, 'addon_order', r.id, r.provider) : undefined;
+    const proposal = await this.openProposal(r.id, searches, now);
     return {
       ...toSummary(r, p),
       events: events.rows.map((e) => ({ ...(e.from_state ? { from: e.from_state } : {}), to: e.to_state, ...(e.reason ? { reason: e.reason } : {}), at: iso(e.at) })),
@@ -141,6 +145,31 @@ export class AdminAddonOrderReads {
       ...(attemptedAt ? { attemptedAt } : {}),
       ...(open.rows[0] ? { caseId: open.rows[0].id } : {}),
       ...(vendorOrderId ? { vendorOrderId } : {}),
+      ...(proposal ? { proposal } : {}),
+    };
+  }
+
+  /** The proposal waiting for its second finance member, while it is in time. */
+  private async openProposal(orderId: string, searches: boolean, now: Date) {
+    const x = (
+      await this.db.query<{ id: string; outcome: string; note: string; vendor_order_id: string | null; iccid_last4: string | null; requested_by: string; created_at: string | Date; expires_at: string | Date }>(
+        `select id::text as id, payload->>'outcome' as outcome, payload->>'note' as note, payload->>'vendorOrderId' as vendor_order_id,
+                payload->>'iccidLast4' as iccid_last4, requested_by::text as requested_by, created_at, expires_at
+           from ops.approval_request
+          where kind = $1 and payload->>'orderId' = $2 and status in ('pending', 'awaiting_second_approval') and expires_at > $3`,
+        [ADDON_RESOLUTION_KIND, orderId, now],
+      )
+    ).rows[0];
+    if (!x) return undefined;
+    return {
+      id: x.id,
+      outcome: x.outcome,
+      note: x.note,
+      ...(searches && x.vendor_order_id ? { vendorOrderId: x.vendor_order_id } : {}),
+      ...(x.iccid_last4 ? { iccidLast4: x.iccid_last4 } : {}),
+      requestedBy: x.requested_by,
+      requestedAt: iso(x.created_at),
+      expiresAt: iso(x.expires_at),
     };
   }
 }
@@ -155,7 +184,7 @@ export function adminAddonOrderHandlers(reads: AdminAddonOrderReads): Record<str
     }),
     getAdminAddonOrder: route(async (req) => {
       const p = requireStaff(req, ...READERS);
-      return ok(await reads.get(req.params['id'] ?? '', p));
+      return ok(await reads.get(req.params['id'] ?? '', p, req.now));
     }),
   };
 }
