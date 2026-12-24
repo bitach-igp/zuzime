@@ -9,6 +9,8 @@ import { format, fromWire, type Money } from '@zuz/domain';
 import { errorIs, type ApprovedIntent, type MemberIntent, type PayApi, type ProposalsApi, type TransferPreview } from '../../../src/api.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../../src/i18n.ts';
 import { createStore, type Store } from '../../../src/model.ts';
+import { href } from '../../../src/navigation.ts';
+import type { Refusals } from '../../../src/refusals.ts';
 import { needsPasskey } from '../../card/card.model.ts';
 
 export interface Problem {
@@ -37,6 +39,8 @@ export interface ProposalDeps {
   pay?: Pick<PayApi, 'preview'>;
   newKey: () => string;
   now: () => Date;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals;
 }
 
 export const fmt = (m: Money, locale: Locale): string => format(m, intlLocale(locale));
@@ -138,6 +142,8 @@ export interface ProposalModel {
   approve(): Promise<void>;
   decline(): Promise<void>;
   stepUpDone(): void;
+  /** The screen is up; the returned call says it was left: a refusal of an earlier press then moves nobody. */
+  attach(): () => void;
 }
 
 export function createProposalModel(deps: ProposalDeps): ProposalModel {
@@ -146,6 +152,8 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
   const opened = (id: string) => store.get().current?.id === id;
   /** A proposal that is no longer waiting leaves the list; if it is the opened one, it shows its new state. */
   const settled = (p: MemberIntent) => store.set((s) => ({ ...s, current: s.current?.id === p.id ? p : s.current, items: s.items.filter((x) => x.id !== p.id || p.status === 'pending') }));
+  /** Moves each time the screen is left. */
+  let screen = 0;
   /** The attempt key of an approval that got no answer. */
   let unanswered: string | undefined;
 
@@ -169,6 +177,12 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
 
   return {
     store,
+
+    attach() {
+      return () => {
+        screen += 1;
+      };
+    },
 
     async refresh() {
       await reread();
@@ -211,6 +225,7 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
       const key = s.attemptKey ?? deps.newKey();
       store.patch({ busy: true, attemptKey: key, error: undefined, notice: undefined });
       turn++;
+      const from = screen;
       try {
         // A load proposal names no funding method; the member's card pays, as on Add money.
         const approved = await deps.proposals.approve(id, key, kind === 'load' ? { method: 'card' } : undefined);
@@ -227,6 +242,8 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
         // The passkey comes before the approval is sent; an earlier attempt that got no answer is still unanswered.
         if (needsPasskey(e) && current.status !== 'pending') return;
         if (needsPasskey(e)) return store.patch({ needsStepUp: true, ...(unanswered === key ? { error: { key: 'proposal.unknown' } } : {}) });
+        const next = from === screen ? deps.refusals?.handle(e, href('/settings/assistants/proposal', { id })) : undefined;
+        if (next !== undefined) return store.patch({ needsStepUp: false, error: next === 'routed' ? undefined : next });
         const p = problemFor(e) as Exclude<ReturnType<typeof problemFor>, 'stepUp'>;
         if (p === 'gone') return store.patch({ error: { key: 'proposal.gone' } });
         if (errorIs(e, { code: 'FORBIDDEN' }) && current.change?.action === 'set_daily_limit') return store.patch({ needsStepUp: false, current: { ...current, change: { ...current.change, lockedByFunder: true } } });

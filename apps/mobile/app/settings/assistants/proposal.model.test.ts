@@ -2,8 +2,13 @@
 // expired one offers neither button; a declined one leaves the list; approving twice is one approval; the
 // assistant's note and name stay text, never parsed.
 import { describe, expect, it } from 'vitest';
+import { ERROR_CODES } from '@zuz/domain';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { ApprovedIntent, MemberIntent, ProposalsApi } from '../../../src/api.ts';
+import { createConsentGate } from '../../../src/consent.ts';
 import { t } from '../../../src/i18n.ts';
+import { memoryRouter } from '../../../src/navigation.ts';
+import { createRefusals, type Refusals } from '../../../src/refusals.ts';
 import { NoPasskey, PasskeyCancelled } from '../../../src/passkeys.ts';
 import { actionable, canApprove, createProposalModel, limitNow, recipientText, sentence, stateLine, timeLeft } from './proposal.model.ts';
 
@@ -39,7 +44,7 @@ const noRecipient = (p: MemberIntent): MemberIntent => {
   return rest;
 };
 
-function setup(items: MemberIntent[], opts: { approveErrors?: Error[] } = {}) {
+function setup(items: MemberIntent[], opts: { approveErrors?: Error[]; refusals?: Refusals; onApprove?: () => void } = {}) {
   const approvals: { id: string; key: string; funding: unknown }[] = [];
   const declines: string[] = [];
   const errors = [...(opts.approveErrors ?? [])];
@@ -54,6 +59,7 @@ function setup(items: MemberIntent[], opts: { approveErrors?: Error[] } = {}) {
     },
     async approve(id, key, funding) {
       approvals.push({ id, key, funding });
+      opts.onApprove?.();
       await Promise.resolve();
       const e = errors.shift();
       if (e) throw e;
@@ -64,7 +70,7 @@ function setup(items: MemberIntent[], opts: { approveErrors?: Error[] } = {}) {
       return { ...byId.get(id)!, status: 'rejected', decidedAt: NOW.toISOString() };
     },
   };
-  const model = createProposalModel({ proposals, pay: { preview: async (i) => ({ amount: i.amount, received: { minor: '18500', currency: 'ILS' }, rate: '3.7', rateVersion: 4 }) }, newKey: () => `key-${++n}`, now: () => NOW });
+  const model = createProposalModel({ proposals, pay: { preview: async (i) => ({ amount: i.amount, received: { minor: '18500', currency: 'ILS' }, rate: '3.7', rateVersion: 4 }) }, newKey: () => `key-${++n}`, now: () => NOW, ...(opts.refusals ? { refusals: opts.refusals } : {}) });
   return { model, approvals, declines };
 }
 
@@ -571,5 +577,82 @@ describe('M35 what an answer may say (T-1868, TST-AGT-006)', () => {
     expect(approvals).toEqual([]);
     await model.decline();
     expect(declines).toEqual(['i-send']);
+  });
+});
+
+describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const gatedBy = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  function helper() {
+    const gate = createConsentGate();
+    const router = memoryRouter('/here');
+    return { gate, router, refusals: createRefusals({ gate, router, locale: 'en' }) };
+  }
+  const BACK = '/settings/assistants/proposal?id=i-send';
+
+  async function opened(opts: Parameters<typeof setup>[1]) {
+    const s = setup([send()], opts);
+    await s.model.load();
+    await s.model.open('i-send');
+    const kept = () => {
+      const x = s.model.store.get();
+      return [x.current, x.preview, x.items, x.approved, x.busy, x.needsStepUp, x.notice];
+    };
+    return { ...s, kept };
+  }
+
+  it('a consent owed goes to the consent screen once and keeps the proposal; pressed again after, it is approved under the same key', async () => {
+    const h = helper();
+    const w = await opened({ refusals: h.refusals, approveErrors: [gatedBy('CONSENT_REQUIRED')] });
+    const before = w.kept();
+    await w.model.approve();
+    expect(w.kept()).toEqual(before);
+    expect([w.model.store.get().error, w.approvals.length]).toEqual([undefined, 1]);
+    expect(h.gate.get()).toEqual({ pending: true, returnTo: BACK });
+    expect(h.router.history).toEqual([consentAt(BACK)]);
+    h.gate.set({ pending: false });
+    await w.model.approve();
+    expect(w.approvals.map((a) => a.key)).toEqual(['key-1', 'key-1']);
+    expect(w.model.store.get().approved).toMatchObject({ status: 'approved' });
+  });
+
+  it('a recovery hold reads as the hold sentence and keeps the proposal', async () => {
+    const h = helper();
+    const w = await opened({ refusals: h.refusals, approveErrors: [gatedBy('RECOVERY_HOLD')] });
+    const before = w.kept();
+    await w.model.approve();
+    expect(w.kept()).toEqual(before);
+    expect(w.model.store.get().error).toEqual({ key: 'common.recoveryHold', vars: { until } });
+    expect([w.approvals.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
+  });
+
+  it('the step-up stays the screen\'s own business', async () => {
+    const h = helper();
+    const w = await opened({ refusals: h.refusals, approveErrors: [new Problem('STEP_UP_REQUIRED', 401)] });
+    await w.model.approve();
+    expect([w.model.store.get().needsStepUp, h.router.history]).toEqual([true, ['/here']]);
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('%s that arrives after the screen was left moves nobody and reads as refused; back on the screen, a press has its next step', async (code) => {
+    const h = helper();
+    let leave = () => {};
+    const w = await opened({ refusals: h.refusals, approveErrors: [gatedBy(code), gatedBy(code)], onApprove: () => leave() });
+    leave = w.model.attach();
+    await w.model.approve();
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
+    const x = w.model.store.get();
+    expect([x.error, x.approved, x.busy, x.current?.status, x.items.length]).toEqual([{ key: 'common.error.generic' }, undefined, false, 'pending', 1]);
+    leave = () => {};
+    w.model.attach();
+    await w.model.approve();
+    expect(code === 'CONSENT_REQUIRED' ? h.router.history : w.model.store.get().error).toEqual(code === 'CONSENT_REQUIRED' ? [consentAt(BACK)] : { key: 'common.recoveryHold', vars: { until } });
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('without the helper %s is answered in the screen\'s own words', async (code) => {
+    const w = await opened({ approveErrors: [gatedBy(code)] });
+    await w.model.approve();
+    expect(w.model.store.get()).toMatchObject({ busy: false, error: { key: 'common.error.generic' } });
   });
 });

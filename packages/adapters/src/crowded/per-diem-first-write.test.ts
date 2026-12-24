@@ -351,3 +351,122 @@ describe('CrowdedPerDiemAccounts where the first write wins (T-2040)', () => {
     expect(w.posts()).toBe(1);
   });
 });
+
+// ---- the mobile of an enrolment (T-2044) ------------------------------------------------------------------------
+
+/** The store, dead from its `n`th write on (0 is the first): that write and every later one throws, as for a process that stopped there. */
+function diesAtWrite(inner: KeyLedger, n: number) {
+  const state = { writes: 0 };
+  const live = () => {
+    if (state.writes++ >= n) throw new Error('stopped');
+  };
+  const ledger: KeyLedger = {
+    get: (k) => inner.get(k),
+    put: async (k, e) => (live(), inner.put(k, e)),
+    putIfAbsent: async (k, e) => (live(), inner.putIfAbsent!(k, e)),
+  };
+  return { ledger, state };
+}
+
+describe('CrowdedPerDiemAccounts, the mobile of an enrolment where the first write wins (T-2044)', () => {
+  function home() {
+    const fake = new FakeCrowded({ token: TOKEN });
+    const chapter = fake.seedChapter('Home');
+    const store = firstWrite();
+    const adapter = (ledger: KeyLedger = store.ledger) => new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: fake.fetch }), hmacKey: MAC_KEY, ledger });
+    const enrol = (n: number, mobile: string) => ({ subjectId: `enrol-${n}`, homeRef: `h:${chapter}`, owner: { firstName: 'Dovid', lastName: `Levi${n}`, email: `s${n}@example.test`, mobile } });
+    const open = (a: CrowdedPerDiemAccounts, n: number, key = `open-key-000${n}`, mobile = '+14155551001') => a.openAccount(enrol(n, mobile), key);
+    const subjects = () => [...store.rows.keys()].filter((k) => k.startsWith('perdiem:subject:')).length;
+    return { fake, store, adapter, open, subjects };
+  }
+
+  it('M1 two processes opening two enrolments with one mobile at once: one gets the account, the other DUPLICATE_MOBILE', async () => {
+    const h = home();
+    const got = await Promise.allSettled([h.open(h.adapter(), 1), h.open(h.adapter(), 2)]);
+    expect(got.map((r) => r.status).sort()).toEqual(['fulfilled', 'rejected']);
+    expect(got.find((r) => r.status === 'rejected')).toMatchObject({ reason: { code: 'DUPLICATE_MOBILE' } });
+    expect([h.fake.count('contacts'), h.fake.count('perdiem'), h.subjects()]).toEqual([1, 1, 1]);
+  });
+
+  it('M2 one enrolment asked for twice at once under two keys answers both with the same account', async () => {
+    const h = home();
+    const [a, b] = await Promise.all([h.open(h.adapter(), 1, 'open-key-000a'), h.open(h.adapter(), 1, 'open-key-000b')]);
+    expect(a).toEqual(b);
+    expect([h.fake.count('contacts'), h.fake.count('perdiem'), h.subjects()]).toEqual([1, 1, 1]);
+  });
+
+  it('M3 an open that stops at any ledger write leaves the mobile with at most one enrolment', async () => {
+    const clean = home();
+    const counted = diesAtWrite(clean.store.ledger, Number.MAX_SAFE_INTEGER);
+    await clean.open(clean.adapter(counted.ledger), 1);
+    expect(counted.state.writes).toBeGreaterThan(2);
+    for (let n = 0; n < counted.state.writes; n++) {
+      const h = home();
+      await expect(h.open(h.adapter(diesAtWrite(h.store.ledger, n).ledger), 1), `write ${n}`).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      const reached = h.fake.count('contacts') > 0;
+      const calls = h.fake.calls.length;
+      const other = await h.open(h.adapter(), 2).then(
+        () => 'opened',
+        (e: unknown) => (e as { code?: string }).code,
+      );
+      // Once the vendor holds a contact for the first enrolment, no other enrolment takes its mobile, and none is asked about it.
+      if (reached) expect([other, h.fake.calls.length], `write ${n}`).toEqual(['DUPLICATE_MOBILE', calls]);
+      const first = await h.open(h.adapter(), 1).then(
+        () => 'opened',
+        (e: unknown) => (e as { code?: string }).code,
+      );
+      expect([first, other].sort(), `write ${n}`).toEqual(['DUPLICATE_MOBILE', 'opened']);
+      expect([h.fake.count('contacts'), h.fake.count('perdiem'), h.subjects()], `write ${n}`).toEqual([1, 1, 1]);
+    }
+  });
+
+  it('M4 the mobile stays with the enrolment that asked first when the vendor did not answer', async () => {
+    const h = home();
+    const down: Fetch = async () => {
+      throw new TypeError('network');
+    };
+    const offline = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: down }), hmacKey: MAC_KEY, ledger: h.store.ledger });
+    await expect(h.open(offline, 1)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(h.open(h.adapter(), 2)).rejects.toMatchObject({ code: 'DUPLICATE_MOBILE' });
+    expect(await h.open(h.adapter(), 1)).toMatchObject({ status: 'open' });
+  });
+
+  it('M5 the mobile stays with an enrolment whose details the vendor refused with a 422, and that enrolment may ask again', async () => {
+    const h = home();
+    const refusing: Fetch = async (input, init) => (init?.method === 'POST' && String(input).endsWith('/contacts') ? new Response('{"message":"Refused"}', { status: 422 }) : h.fake.fetch(input, init));
+    const refused = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: refusing }), hmacKey: MAC_KEY, ledger: h.store.ledger });
+    await expect(h.open(refused, 1)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect([h.fake.count('contacts'), h.subjects()]).toEqual([0, 0]);
+    const calls = h.fake.calls.length;
+    await expect(h.open(h.adapter(), 2)).rejects.toMatchObject({ code: 'DUPLICATE_MOBILE' });
+    expect(h.fake.calls.length).toBe(calls);
+    expect(await h.open(h.adapter(), 1)).toMatchObject({ status: 'open' });
+  });
+
+  /** Enrolment 1 opened, then its mobile's claim removed: the enrolment is bound and nothing holds its mobile. */
+  async function unclaimed() {
+    const h = home();
+    await h.open(h.adapter(), 1);
+    h.store.rows.delete([...h.store.rows.keys()].find((k) => k.startsWith('perdiem:mobile:'))!);
+    return h;
+  }
+
+  it('M6 an enrolment already bound with no claim on its mobile claims it on its next open, before any request', async () => {
+    const h = await unclaimed();
+    const down: Fetch = async () => {
+      throw new TypeError('network');
+    };
+    const offline = new CrowdedPerDiemAccounts({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: down }), hmacKey: MAC_KEY, ledger: h.store.ledger });
+    await expect(h.open(offline, 1)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    const calls = h.fake.calls.length;
+    await expect(h.open(h.adapter(), 2)).rejects.toMatchObject({ code: 'DUPLICATE_MOBILE' });
+    expect(h.fake.calls.length).toBe(calls);
+  });
+
+  it('M7 a bound enrolment asked with other details claims the mobile its contact holds, not the one in the call', async () => {
+    const h = await unclaimed();
+    await h.open(h.adapter(), 1, 'open-key-000a', '+14155551002');
+    await expect(h.open(h.adapter(), 2)).rejects.toMatchObject({ code: 'DUPLICATE_MOBILE' });
+    expect(await h.open(h.adapter(), 3, 'open-key-0003', '+14155551002')).toMatchObject({ status: 'open' });
+  });
+});

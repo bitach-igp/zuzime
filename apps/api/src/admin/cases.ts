@@ -176,7 +176,8 @@ function summaryOf(r: Row): string {
       case 'deposit_not_on_statement':
         return [money(p['amount']), str(p['rail']), str(p['bankReference']), `value date ${str(p['valueDate'])}`];
       case 'fx_conversion_unclear':
-        return [money(p['from']), str(p['provider']), ...(p['reason'] === 'reserve_returned' ? ['reserve returned'] : [str(p['reason']).replace(/_/g, ' '), 'reserve held'])];
+        if (p['reason'] === 'filled_after_end') return [money(p['from']), str(p['provider']), 'filled after the conversion ended'];
+        return [money(p['from']), str(p['provider']), ...(p['reason'] === 'reserve_returned' ? ['reserve returned', p['vendorFill'] ? 'vendor filled' : ''] : [str(p['reason']).replace(/_/g, ' '), 'reserve held'])];
       case MOVE_STUCK_CASE:
         return [money(p['amount']), `${str(p['leg'])} leg`, spaced(p['why'])];
       case MOVE_RESUME_BLOCKED_CASE:

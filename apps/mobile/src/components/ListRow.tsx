@@ -49,9 +49,9 @@ const FIGURES = /[\d₪$]/;
 
 /**
  * The row's words, and other large figures (T-1951). With large text one too long for the line gets a smaller size, never below the
- * usual size on the screen. An amount gets it at any text size that would cut it.
+ * usual size on the screen. An amount gets it at any text size that would cut it. A line with figures has them one width each.
  */
-export function Words({ text, room, whole = false, variant = 'body', style, ...rest }: Omit<TxtProps, 'children'> & { text: string; room: number; whole?: boolean }) {
+export function Words({ text, room, whole = false, variant = 'body', tabular = false, style, ...rest }: Omit<TxtProps, 'children'> & { text: string; room: number; whole?: boolean }) {
   const th = useTheme();
   const { fontScale } = useWindowDimensions();
   const ref = useWholeWords();
@@ -66,7 +66,7 @@ export function Words({ text, room, whole = false, variant = 'body', style, ...r
   const size = Math.min(...(whole ? [text] : wordsOf(text)).map(sizeFor));
   const smaller = size < type.fontSize ? { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale) } : null;
   return (
-    <Txt ref={ref} variant={variant} style={[style, smaller, WHOLE_WORDS, whole ? ONE_LINE : null]} {...rest}>
+    <Txt ref={ref} variant={variant} tabular={tabular || /\d/.test(text)} style={[style, smaller, WHOLE_WORDS, whole ? ONE_LINE : null]} {...rest}>
       {text}
     </Txt>
   );

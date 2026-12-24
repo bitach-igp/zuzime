@@ -562,9 +562,9 @@ describe('Stripe and notification bindings (T-0041)', () => {
     expect(load.status).not.toBe('failed');
     const billing = registry.resolve<BillingPort>('billing', 'US');
     const customer = await billing.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'cust-key-0001');
-    const sub = await billing.createSubscription({ customerId: customer.customerId, planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10 }, 'sub-key-0001');
+    const sub = await billing.createSubscription({ customerId: customer.customerId, planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10, startedAt: '2026-11-01T09:00:00.000Z' }, 'sub-key-0001');
     expect(sub.planCode).toBe('club');
-    await expect(billing.createSubscription({ customerId: customer.customerId, planCode: 'nope', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10 }, 'sub-key-0002')).rejects.toMatchObject({ code: 'UNKNOWN_PLAN' });
+    await expect(billing.createSubscription({ customerId: customer.customerId, planCode: 'nope', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10, startedAt: '2026-11-01T09:00:00.000Z' }, 'sub-key-0002')).rejects.toMatchObject({ code: 'UNKNOWN_PLAN' });
   });
 
   it('during a rotation a Stripe webhook signed with the previous secret verifies, with the current one too, and a third secret does not', async () => {
@@ -584,7 +584,7 @@ describe('Stripe and notification bindings (T-0041)', () => {
     // Billing takes the same pair.
     const billing = registry.resolve<BillingPort>('billing', 'US');
     const c = await billing.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'cust-key-0002');
-    const s = await billing.createSubscription({ customerId: c.customerId, planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10 }, 'sub-key-0003');
+    const s = await billing.createSubscription({ customerId: c.customerId, planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10, startedAt: '2026-11-01T09:00:00.000Z' }, 'sub-key-0003');
     const invoice = old.failInvoice(s.subscriptionId);
     expect((await billing.parseWebhook(invoice.headers, invoice.rawBody)).type).toBe('invoice.payment_failed');
     const forged = { headers: third.sign(invoice.rawBody), rawBody: invoice.rawBody };
@@ -1048,7 +1048,7 @@ describe('Stripe override and webhook secrets (T-0771 slice 3)', () => {
       const funding = registry.resolve<FundingPort>('funding', 'US');
       const billing = registry.resolve<BillingPort>('billing', 'US');
       const customer = await billing.createCustomer({ partyId: `p${secrets.length}`, email: 'f@example.com' }, `cust-key-${secrets.length}000`);
-      const sub = await billing.createSubscription({ customerId: customer.customerId, planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10 }, `sub-key-${secrets.length}000`);
+      const sub = await billing.createSubscription({ customerId: customer.customerId, planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10, startedAt: '2026-11-01T09:00:00.000Z' }, `sub-key-${secrets.length}000`);
       let i = 0;
       for (const signer of [STRIPE_CURRENT, STRIPE_PREVIOUS, OLDER, OTHER]) {
         const signedBy = new FakeStripe({ secretKey: STRIPE_KEY, webhookSecret: signer, clock });

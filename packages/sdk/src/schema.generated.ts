@@ -664,6 +664,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/customers/{id}/agent-grants/{grantId}/revoke": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * End one member's assistant grant
+         * @description REQ-AGT-008, REQ-AGT-009, REQ-ADM-001, REQ-AUTH-006 (T-1874). Revokes the grant, with an audit row, in one transaction. A grant already revoked answers its first `revokedAt` and writes nothing; a grant of another member, or an unknown one, is NOT_FOUND. The member's other grants stay. Staff token only, with the compliance or admin role. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["revokeAdminAgentGrant"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/customers/{id}/risk-tier": {
         readonly parameters: {
             readonly query?: never;
@@ -782,6 +802,70 @@ export interface paths {
          * @description REQ-ADM-002. A second, distinct admin approves through approveFlagFlip; the flip applies then and is audited. Staff token only.
          */
         readonly post: operations["proposeFlagFlip"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/fx/conversion-ends": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The requests to end a conversion, newest 50, optionally of one conversion
+         * @description REQ-FX-001, REQ-ADM-002 (T-1970). Staff token with the finance role.
+         */
+        readonly get: operations["listAdminFxConversionEnds"];
+        readonly put?: never;
+        /**
+         * Ask to end a conversion whose reserve was returned; two other finance users must approve
+         * @description REQ-FX-001, REQ-LED-001, REQ-ADM-002 (T-1970). Only for a `submitted` conversion with an `fx_conversion_unclear` case of reason `reserve_returned`, else IDEMPOTENCY_CONFLICT. The second approval ends it as the ledger says (failed, or settled when its settlement journal is posted), resolves the case and posts nothing. A fill that no journal books opens a follow-up case. Staff token with the finance role. Replaying the Idempotency-Key returns the same request.
+         */
+        readonly post: operations["proposeAdminFxConversionEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/fx/conversion-ends/{id}/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve ending a conversion; the second distinct approval ends it
+         * @description REQ-FX-001, REQ-ADM-002 (T-1970). A finance user other than the proposer, once each. Repeating it on an approved request finishes the end or returns it; a conversion that ended another way answers IDEMPOTENCY_CONFLICT and nothing changes.
+         */
+        readonly post: operations["approveAdminFxConversionEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/fx/conversion-ends/{id}/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Turn down or withdraw a request to end a conversion
+         * @description REQ-FX-001, REQ-ADM-002 (T-1970). Finance; the proposer may withdraw. Nothing is changed.
+         */
+        readonly post: operations["rejectAdminFxConversionEnd"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1884,7 +1968,7 @@ export interface paths {
         readonly post?: never;
         /**
          * Revoke a grant; effective within 60 s
-         * @description REQ-AGT-008.
+         * @description REQ-AGT-008, REQ-ADM-001 (T-1874). The member's own grant only; writes an audit row. No step-up.
          */
         readonly delete: operations["revokeAgentGrant"];
         readonly options?: never;
@@ -2305,7 +2389,7 @@ export interface paths {
         };
         /**
          * Add-ons the member can buy (eSIM, insurance, …) with prices from price rules
-         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty.
+         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty. REQ-ESIM-002 (T-1835): an item the member's plan credit covers carries priceAfterCredit; asking consumes no credit.
          */
         readonly get: operations["listCatalogue"];
         readonly put?: never;
@@ -6225,7 +6309,7 @@ export interface components {
             readonly release?: readonly string[];
         };
         readonly CatalogueItem: {
-            /** @description True when a monthly entitlement credit would cover it (REQ-ESIM-002) */
+            /** @description True when the member's monthly entitlement credit would cover it, in full or in part; priceAfterCredit is then set (REQ-ESIM-002) */
             readonly creditApplies?: boolean;
             readonly disclosures?: {
                 readonly commissionDisclosure?: string;
@@ -6236,6 +6320,8 @@ export interface components {
             /** @enum {string} */
             readonly kind: "esim" | "insurance" | "concierge";
             readonly price: components["schemas"]["Money"];
+            /** @description What an order of one unit made now charges after the credit. Absent when no credit touches the item (REQ-ESIM-002). */
+            readonly priceAfterCredit?: components["schemas"]["Money"];
             readonly sku: string;
             readonly title: string;
         };
@@ -6560,6 +6646,29 @@ export interface components {
             /** @enum {string} */
             readonly status: "settled" | "failed";
             readonly total: components["schemas"]["Money"];
+        };
+        readonly FxConversionEnd: {
+            readonly approvals: number;
+            /** @description How the conversion ended, once this request has ended it */
+            readonly ended?: {
+                /** Format: date-time */
+                readonly at: string;
+                /** @enum {string} */
+                readonly state: "settled" | "failed";
+            };
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            readonly reason: string;
+            readonly requestedBy: string;
+            readonly required: number;
+            readonly statementReference: string;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+            /** Format: uuid */
+            readonly transferId: string;
+            readonly vendorFilled: boolean;
         };
         readonly FxConversionListItem: {
             /** Format: date-time */
@@ -7095,6 +7204,11 @@ export interface components {
             readonly reason: string;
             readonly requestedBy: string;
             readonly required: number;
+            /**
+             * Format: uuid
+             * @description A reversed conversion settlement whose reserve is still out: the reserve journal, to correct next
+             */
+            readonly reserveToCorrect?: string;
             /** @description The reversing journal, present once the correction has executed */
             readonly reversal?: {
                 /** Format: date-time */
@@ -9649,6 +9763,47 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly revokeAdminAgentGrant: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly grantId: string;
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The revoked grant */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        /** Format: uuid */
+                        readonly id: string;
+                        /** Format: date-time */
+                        readonly revokedAt: string;
+                    };
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly getAdminRiskTier: {
         readonly parameters: {
             readonly query?: never;
@@ -9852,6 +10007,129 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["ApprovalRequest"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminFxConversionEnds: {
+        readonly parameters: {
+            readonly query?: {
+                readonly transferId?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The requests */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["FxConversionEnd"][];
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminFxConversionEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                    readonly statementReference: string;
+                    /** Format: uuid */
+                    readonly transferId: string;
+                    /** @description Whether the vendor's statement shows a fill */
+                    readonly vendorFilled: boolean;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The request, waiting for two approvers */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FxConversionEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminFxConversionEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The request */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FxConversionEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminFxConversionEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The request, rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FxConversionEnd"];
                 };
             };
             readonly 401: components["responses"]["Problem"];

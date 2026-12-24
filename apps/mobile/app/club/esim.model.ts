@@ -1,6 +1,6 @@
 // eSIM view model for M26 plans, M27 install and M28 usage (T-0713, REQ-ESIM-001). Buying is an
 // add-on order (T-0711) charged to the wallet or covered by the monthly credit (REQ-ESIM-002).
-import { fromWire, money, type Money } from '@zuz/domain';
+import { fromWire, type Money } from '@zuz/domain';
 import type { EsimUsage } from '@zuz/ports';
 import { definiteRefusal, errorIs, type AddonOrder, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
@@ -8,6 +8,7 @@ import { unitName, type CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { finish, href, type Router } from '../../src/navigation.ts';
+import type { Refusals } from '../../src/refusals.ts';
 import { createAskGate, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 
 export interface PlanRow {
@@ -16,18 +17,22 @@ export interface PlanRow {
   price: Money;
   dataGb: number | undefined;
   days: number | undefined;
-  covered: boolean;
+  /** What the server says an order charges now, where the member's credit covers the plan in full or in part (T-1835). */
+  priceAfterCredit?: Money | undefined;
 }
 
 export interface Checkout {
   plan: PlanRow;
   creditApplied: boolean;
+  /** The price shown to agree to: the server's after credit, else the list price. */
   total: Money;
-  /** When the credit applies: the data it covers and what that is worth. */
-  units?: number | undefined;
-  credit?: Money | undefined;
-  /** Credit is left and the server applies it at the purchase, but what this plan will cost after it is not known here (T-1972). */
-  unstated?: number | undefined;
+}
+
+/** What a charged order says of itself. `changed`: the charge is not the price shown when it was bought. */
+export interface Receipt {
+  charged: Money;
+  credit: Money;
+  changed: boolean;
 }
 
 export interface OrderView {
@@ -37,6 +42,7 @@ export interface OrderView {
   installUrl?: string | undefined;
   /** The plan's title, to tell two held orders apart. */
   plan?: string | undefined;
+  receipt?: Receipt | undefined;
 }
 
 export interface InstallView {
@@ -76,6 +82,8 @@ export interface EsimState {
   usage?: UsageView | undefined;
   copied: boolean;
   error?: CopyKey | undefined;
+  /** The values of `error`'s sentence, where it has any: the end of a recovery hold. */
+  errorVars?: Record<string, string> | undefined;
 }
 
 export interface EsimDeps {
@@ -89,6 +97,8 @@ export interface EsimDeps {
   /** The signed-in party, whose keys these are. */
   member?: () => string;
   asks?: UnansweredAsks;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals;
 }
 
 const GB = /(\d+(?:\.\d+)?)\s*GB/i;
@@ -97,7 +107,16 @@ const DAYS = /(\d+)\s*(?:days?|d)\b/i;
 export function planRow(item: CatalogueItem): PlanRow {
   const gb = GB.exec(item.title)?.[1];
   const days = DAYS.exec(item.title)?.[1];
-  return { sku: item.sku, title: item.title, price: fromWire(item.price), dataGb: gb ? Number(gb) : undefined, days: days ? Number(days) : undefined, covered: item.creditApplies === true };
+  const after = item.priceAfterCredit ? { priceAfterCredit: fromWire(item.priceAfterCredit) } : {};
+  return { sku: item.sku, title: item.title, price: fromWire(item.price), dataGb: gb ? Number(gb) : undefined, days: days ? Number(days) : undefined, ...after };
+}
+
+/** Only a charged order has one: `created` has taken no money, and the failed states gave it back. */
+function receiptOf(o: AddonOrder, shown: Money): Receipt | undefined {
+  if (o.state !== 'charged' && o.state !== 'fulfilling' && o.state !== 'fulfilled') return undefined;
+  if (!o.price || !o.creditApplied) return undefined;
+  const charged = fromWire(o.price);
+  return { charged, credit: fromWire(o.creditApplied), changed: charged.minor !== shown.minor || charged.currency !== shown.currency };
 }
 
 /** iOS universal links carry the LPA string in `carddata`; Android links may carry it in `lpa` or be the LPA itself. */
@@ -110,17 +129,6 @@ export function lpaFromInstallUrl(url: string): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/**
- * The whole GB of a plan that the credit pays for, by the server's rule (apps/api addons/credit.ts). Undefined where this cannot be
- * said: no credit left, a plan the catalogue does not mark, or a size the title does not give.
- */
-export function creditCover(plan: PlanRow, left: number): { units: number; whole: boolean; worth: Money } | undefined {
-  const size = Math.trunc(plan.dataGb ?? 0);
-  const units = Math.min(Math.trunc(left), size);
-  if (!plan.covered || units <= 0) return undefined;
-  return { units, whole: units === size, worth: money((plan.price.minor * BigInt(units)) / BigInt(size), plan.price.currency) };
 }
 
 const DAY_MS = 86_400_000;
@@ -287,10 +295,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       const plan = store.get().plans.find((p) => p.sku === sku);
       if (!plan) return store.patch({ error: 'checkout.notFound' });
       checkoutKey = deps.newKey();
-      const left = store.get().credit?.remaining ?? 0;
-      const cover = creditCover(plan, left);
-      const total = cover ? money(plan.price.minor - cover.worth.minor, plan.price.currency) : plan.price;
-      const checkout: Checkout = { plan, creditApplied: cover !== undefined, total, units: cover?.units, credit: cover?.worth, unstated: !cover && left > 0 ? left : undefined };
+      const checkout: Checkout = { plan, creditApplied: plan.priceAfterCredit !== undefined, total: plan.priceAfterCredit ?? plan.price };
       store.patch({ checkout, error: undefined, order: undefined, install: undefined });
     },
 
@@ -338,6 +343,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         heldPurchases.set({ orders: [...rest, entry].sort((a, b) => b.n - a.n), open: unseen ? cur.open : order.id });
       };
       const plan = s.checkout.plan.title;
+      const shown = s.checkout.total;
       const quoted = checkoutKey;
       try {
         const o = await asks.send(
@@ -357,7 +363,8 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
             },
           },
         );
-        const order: OrderView = { id: o.id, state: o.state, plan, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}) };
+        const receipt = receiptOf(o, shown);
+        const order: OrderView = { id: o.id, state: o.state, plan, ...(o.fulfilment?.iccid ? { iccid: o.fulfilment.iccid } : {}), ...(o.fulfilment?.installUrl ? { installUrl: o.fulfilment.installUrl } : {}), ...(receipt ? { receipt } : {}) };
         if (o.state === 'failed' || o.state === 'refunded') {
           // Nothing was bought, so the next press is a new purchase, once this has been read.
           if (checkoutKey !== undefined) checkoutKey = deps.newKey();
@@ -376,6 +383,9 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
           if (checkoutKey !== undefined) checkoutKey = deps.newKey();
           gate.pause();
         }
+        // A screen that was left moves nobody.
+        const next = current() ? deps.refusals?.handle(e, '/club/esim') : undefined;
+        if (next !== undefined) return store.patch({ busy: false, ...(next === 'routed' ? { error: undefined } : { error: next.key, errorVars: next.vars }) });
         // With the key open, the screen's own line says there was no answer, here or on return.
         const open = asks.keyOf(ask) !== undefined && !definiteRefusal(e);
         // Another try may have answered it meanwhile: its word is what to say.

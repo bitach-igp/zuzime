@@ -872,6 +872,8 @@ export interface LedgerCorrectionRow {
   requestedBy: string;
   expiresAt: string;
   reversal?: { journalId: string; effectiveAt: string } | undefined;
+  /** T-1970: a conversion's settlement was reversed and its reserve is still out: the reserve journal, to correct next. */
+  reserveToCorrect?: string | undefined;
 }
 export interface LedgerCorrectionInput {
   journalId: string;
@@ -901,6 +903,37 @@ export interface AdminData {
   /** The last approval needed also posts. On an approved correction that is not posted it posts, and counts nobody's approval. */
   approveLedgerCorrection(id: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
   rejectLedgerCorrection(id: string, reason: string, by: AdminActor, now: Date): Promise<LedgerCorrectionRow>;
+}
+
+// Ending a conversion whose reserve a correction returned (T-1970). One finance person asks, two others approve; the last approval ends it.
+export interface FxConversionEndRow {
+  id: string;
+  transferId: string;
+  /** Staff text, as is the statement reference: shown as text. */
+  reason: string;
+  vendorFilled: boolean;
+  statementReference: string;
+  status: LedgerCorrectionStatus;
+  approvals: number;
+  required: number;
+  requestedBy: string;
+  expiresAt: string;
+  ended?: { state: 'settled' | 'failed'; at: string } | undefined;
+}
+export interface FxConversionEndInput {
+  transferId: string;
+  reason: string;
+  vendorFilled: boolean;
+  statementReference: string;
+  /** The form's attempt key. */
+  key: string;
+}
+/** Zuz finance only. A second decision by one person is SAME_APPROVER; no clear answer to a write is UNAVAILABLE. */
+export interface AdminData {
+  listFxConversionEnds(transferId: string, by: AdminActor): Promise<FxConversionEndRow[]>;
+  proposeFxConversionEnd(input: FxConversionEndInput, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
+  approveFxConversionEnd(id: string, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
+  rejectFxConversionEnd(id: string, reason: string, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
 }
 
 // Outbound webhook deliveries (A16, T-1829, REQ-NOT-002): every institution's messages with the attempts per endpoint, and a replay
@@ -951,4 +984,41 @@ export interface AdminData {
   listWebhookDeliveries(filter: WebhookDeliveryFilter, cursor: string | undefined, by: AdminActor): Promise<WebhookDeliveryPage>;
   /** The same key replays once and answers that attempt. */
   replayWebhookDelivery(messageId: string, endpointId: string, key: string, by: AdminActor): Promise<WebhookAttemptRow>;
+}
+
+// Assistant clients (T-1875): the clients of the assistant surface, as staff see them, and block or unblock one. The name and the
+// URL are the client's own words: shown as text, never followed.
+export type AssistantClientStatus = 'active' | 'blocked';
+export interface AssistantClientRow {
+  /** The client's metadata URL. */
+  clientId: string;
+  clientName: string;
+  status: AssistantClientStatus;
+  blockedReason?: string | undefined;
+  activeGrants: number;
+  lastUsedAt?: string | undefined;
+  /** Tool calls in the last hour, refusals included. */
+  calls: number;
+  /** Those of the last hour answered 429. */
+  rateLimited: number;
+}
+export interface AssistantClientDecision {
+  clientId: string;
+  reason: string;
+  /** The form's attempt key: the Idempotency-Key. */
+  key: string;
+}
+/** A block or an unblock the API gave no clear answer to: it may or may not have been made. */
+export class AssistantClientOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+export interface AdminData {
+  /** Blocked first, then by last use, at most 200. */
+  listAssistantClients(status?: AssistantClientStatus): Promise<AssistantClientRow[]>;
+  /** Compliance or admin. Ends every grant of the client; a blocked one is answered as it is. */
+  blockAssistantClient(input: AssistantClientDecision, by: AdminActor, now: Date): Promise<AssistantClientRow>;
+  /** Compliance or admin. Gives no grant back. */
+  unblockAssistantClient(input: AssistantClientDecision, by: AdminActor, now: Date): Promise<AssistantClientRow>;
 }

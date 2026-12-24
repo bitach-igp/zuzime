@@ -212,6 +212,15 @@ describe('BillingEventsJob (T-0795)', () => {
     expect(await lateJob.run()).toMatchObject({ attempted: 0 });
   });
 
+  it('an event for a subscription not linked yet waits at least 24 hours, longer than a request can take to be finished (T-2025)', async () => {
+    await deliver(failedBody('evt_day', 'sub_later', 1));
+    const day = new BillingEventsJob(store, dunning, async () => true, () => new Date(NOW.getTime() + 24 * 3_600_000));
+    expect(await day.run()).toMatchObject({ skipped: 0, failed: [{ eventId: 'evt_day' }] });
+    expect(await pendingIds()).toContain('evt_day');
+    await lateJob.run();
+    expect(await pendingIds()).toEqual([]);
+  });
+
   it('an event that arrives before the membership row is applied once the row exists (the create gap)', async () => {
     const sub = `sub_gap_${uuidv7()}`;
     await deliver(paidBody('evt_gap', sub));

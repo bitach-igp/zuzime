@@ -199,6 +199,17 @@ describe('step-up when asked (TST-AUTH-006)', () => {
     expect(operationHeaders).not.toHaveProperty('get /admin/assistant-clients');
   });
 
+  it('revoking one member\'s assistant grant sends the step-up and a key, with both ids in the path (T-1874)', async () => {
+    const { fetch, calls } = fakeFetch(() => ({ status: 200, body: { id: 'g-1', revokedAt: '2026-12-24T09:00:00.000Z' } }));
+    const api = createClient({ baseUrl: 'https://api.zuz.example/v1', fetch, getAccessToken: () => 'tok', getStepUpToken: () => 'su-secret-1', newIdempotencyKey: () => 'generated-key' });
+    const r = await api.post('/admin/customers/{id}/agent-grants/{grantId}/revoke', { path: { id: ID, grantId: 'g-1' }, body: { reason: 'Reported' } });
+    expect(r.revokedAt).toBe('2026-12-24T09:00:00.000Z');
+    expect(calls[0]!.url).toBe(`https://api.zuz.example/v1/admin/customers/${ID}/agent-grants/g-1/revoke`);
+    expect(headersOf(calls[0]!)).toMatchObject({ 'x-step-up': 'su-secret-1', 'idempotency-key': 'generated-key' });
+    expect(JSON.parse(calls[0]!.init.body as string)).toEqual({ reason: 'Reported' });
+    expect(operationHeaders['post /admin/customers/{id}/agent-grants/{grantId}/revoke']).toEqual({ idempotency: true, stepUp: true });
+  });
+
   it('stepUp: true with no getStepUpToken on a when-asked operation rejects before any fetch', async () => {
     const { api, calls } = setup({ withToken: false });
     await expect(api.post('/cards/{id}/status', { path: { id: ID }, body: { status: 'active' }, stepUp: true })).rejects.toThrow(/step-up/);
