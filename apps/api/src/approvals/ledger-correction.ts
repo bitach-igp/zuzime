@@ -9,7 +9,8 @@
 // from, and put back in force after it. A conversion's reserve is stricter (T-1968): once any journal has reversed it, it stays returned, so
 // a correction of that reversal is refused, and so is one that would put the settlement back in force. Lock order: the transfer's row, then
 // the hold's lock when the journal is also a card hold's (the card steps post no transfer id today; both rules apply to one that has both),
-// then the balance rows.
+// then the balance rows. One open transfer is the exception (T-1970): the reserve of a `submitted` conversion whose settlement was reversed
+// is corrected, because no step of the conversion settles, returns or fails it any more.
 // The journals of a load (T-2013) are not corrected while a refund of that load is under way or once it was made (wallet/load-refunds.ts). The
 // load's row is the turn: a correction holds it and only reads the refund, never waiting for the refund's row; the create of a closure's refund
 // takes the load's row, and its submit the refund's row, then the load's. Each looks there at what the other committed.
@@ -20,7 +21,7 @@ import type { AuditService } from '../audit/service.ts';
 import { CLEARING_JOURNAL_KIND, lockHold } from '../cards/settlement.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
-import { reserveKey, reserveOf } from '../fx/service.ts';
+import { inForce, reserveKey, reserveOf, settlementOf } from '../fx/service.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import type { TransferKind } from '../transfers/service.ts';
@@ -36,18 +37,8 @@ const refuse = (message: string): never => {
   throw new DomainError('IDEMPOTENCY_CONFLICT', message);
 };
 
-/**
- * A journal is in force while no journal in force reverses it. `reverses_id` is unique, so the corrections of a journal form one
- * line, and the journal is in force when that line is of even length.
- */
-export async function inForce(db: SqlClient, journalId: string): Promise<boolean> {
-  const r = await db.query<{ in_force: boolean }>(
-    `with recursive line(id, n) as (select $1::uuid, 0 union all select j.id, l.n + 1 from line l join ledger.journal j on j.reverses_id = l.id)
-     select max(n) % 2 = 0 as in_force from line`,
-    [journalId],
-  );
-  return r.rows[0]!.in_force;
-}
+// Whether a journal is in force: the conversion's steps ask it too, so it lives with them (T-1970).
+export { inForce };
 
 interface FirstJournal {
   kind: string;
@@ -116,7 +107,9 @@ const transferRule = (root: FirstJournal, transferId: string): Rule => ({
     const aside = stepOf(ASIDE, t.key, root.key);
     const over = stepOf(OVER, t.key, root.key);
     if (conversion && aside && root.depth > 0) refuse('The correction of a conversion reserve is final');
-    if (!TERMINAL_STATES.has(t.state)) refuse(`The transfer of this journal is ${t.state} and has not ended: wait for its end, then correct the journal`);
+    // T-1970: an open conversion whose settlement was reversed has no step left that would return its reserve: that correction is its way out.
+    const onHold = conversion && aside !== undefined && !putsBack && t.state === 'submitted' && (await settlementOf(at, t.key))?.standing === false;
+    if (!TERMINAL_STATES.has(t.state) && !onHold) refuse(`The transfer of this journal is ${t.state} and has not ended: wait for its end, then correct the journal`);
     const refund = t.kind === 'load' ? await refundOfLoad(at, { id: transferId, partyId: t.member }) : undefined;
     if (refund && TERMINAL_STATES.has(refund.state)) refuse(`A refund of this load was made (${refund.id}): its journals stay as they are`);
     if (refund) refuse(`A refund of this load is under way (${refund.id}): wait for its end`);
@@ -173,6 +166,8 @@ export interface LedgerCorrection {
   expiresAt: string;
   /** The reversing journal, once the second approval has executed it. */
   reversal?: { journalId: string; effectiveAt: string; totals: { currency: Currency; minor: bigint }[] };
+  /** T-1970: a conversion's settlement was reversed and its reserve is still out: the reserve journal, to correct next. */
+  reserveToCorrect?: string;
 }
 
 const PAGE = 50;
@@ -323,11 +318,20 @@ export class LedgerCorrections {
          from ledger.journal j join ledger.posting p on p.journal_id = j.id where j.idempotency_key = any($1::text[]) group by j.id, p.currency order by p.currency`,
       [requests.map((q) => reverseKey(q.id))],
     );
+    // T-1970: of the corrected journals that are a conversion's settlement, those whose reserve no journal has reversed.
+    const next = await this.db.query<{ settle: string; reserve: string }>(
+      `select s.id as settle, a.id as reserve
+         from ledger.journal s join ops.transfer t on t.id = s.transfer_id and t.kind = 'fx' and s.idempotency_key = t.idempotency_key || ':settle'
+         join ledger.journal a on a.idempotency_key = t.idempotency_key || ':reserve'
+        where s.id = any($1::uuid[]) and not exists (select 1 from ledger.journal x where x.reverses_id = a.id)`,
+      [requests.map((q) => (q.payload as { journalId: string }).journalId).filter(isUuidShape)],
+    );
     return requests.map((q) => {
       const { journalId, reason } = q.payload as { journalId: string; reason: string };
+      const reserve = next.rows.find((x) => x.settle === journalId)?.reserve;
       const legs = r.rows.filter((x) => x.key === reverseKey(q.id));
       const reversal = legs[0] && { journalId: legs[0].id, effectiveAt: iso(legs[0].effective_at), totals: legs.map((x) => ({ currency: x.currency, minor: BigInt(x.minor) })) };
-      return { id: q.id, journalId, reason, status: q.status, approvals: q.approvals, required: q.required, requestedBy: q.requestedBy, expiresAt: q.expiresAt, ...(reversal ? { reversal } : {}) };
+      return { id: q.id, journalId, reason, status: q.status, approvals: q.approvals, required: q.required, requestedBy: q.requestedBy, expiresAt: q.expiresAt, ...(reversal ? { reversal, ...(reserve ? { reserveToCorrect: reserve } : {}) } : {}) };
     });
   }
 }
