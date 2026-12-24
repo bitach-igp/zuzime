@@ -1008,7 +1008,7 @@ describe.each(['en', 'he'] as const)('an organization list that fails beside a p
   it.each([
     ['an account of this kind', { list: 'per_diem', enrolmentId: DIEM, institutionName: 'The School' }, 'pay.org.notLoaded'],
     ['the list of these accounts', { list: 'per_diems' }, 'pay.org.notLoaded'],
-    ['only a purse', { list: 'purse', currency: 'ILS' }, 'pay.org.failed'],
+    ['only the purses', { list: 'purses' }, 'pay.org.failed'],
   ] as const)('a question with no sends, and unread: %s', async (_name, unread, key) => {
     const w = await world();
     w.list.fails = true;
