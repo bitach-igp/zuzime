@@ -33,6 +33,8 @@ export const AREAS: readonly Area[] = [
   { code: 'A15', label: 'Club FX rates', href: '/rates' },
   // listAdminWebhookDeliveries and replayAdminWebhookDelivery ask requireStaff(req, 'admin') (T-1828, T-1829).
   { code: 'A16', label: 'Webhooks', href: '/webhooks', roles: ['admin'] },
+  // listAdminAssistantClients reads for these (T-1873); the block and unblock forms are for compliance and admin (T-1875).
+  { code: 'A17', label: 'Assistant clients', href: '/assistants', roles: ['support', 'ops', 'finance', 'compliance', 'admin'] },
 ];
 
 export const areaLabel = (code: string): string | undefined => AREAS.find((a) => a.code === code)?.label;

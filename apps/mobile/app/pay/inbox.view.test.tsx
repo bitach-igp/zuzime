@@ -118,7 +118,7 @@ describe.each(['en', 'he'] as const)('InboxView who is asking (T-1751, REQ-PAY-0
     const long = `${'א'.repeat(40)} ב.`;
     const r = { ...row('owed', BOB), requesterName: long };
     await mount(locale, [r]);
-    const line = screen.getByText(askLine(r, locale));
+    const line = screen.getByText(askLine(r, locale), { normalizer: (t) => t });
     expect(plain(line.textContent)).toContain(long);
     expect(plain(line.textContent).endsWith(amount)).toBe(true);
     const style = getComputedStyle(line);

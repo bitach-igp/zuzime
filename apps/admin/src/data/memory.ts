@@ -4,7 +4,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxConversionEndRow, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type FxConversionEndRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -690,6 +690,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
 
     ...memoryTeam(log),
     ...memoryWebhooks(log),
+    ...memoryAssistants(log),
     ...memoryLegal(log),
     ...memoryFxEnds(opsCases, log),
     ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log),
@@ -1245,6 +1246,41 @@ function memoryWebhooks(log: (actor: AdminActor, action: string, subject: string
         log(by, 'ops.webhook.replay', messageId, now, endpointId);
       }
       return { ...made };
+    },
+  };
+}
+
+// Assistant clients (T-1875): the API's rules for them (T-1873): any staff reads; compliance or admin blocks, which ends every
+// grant, or unblocks, which gives none back. A client already in the asked state is answered as it is.
+function memoryAssistants(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listAssistantClients' | 'blockAssistantClient' | 'unblockAssistantClient'> {
+  const clients: AssistantClientRow[] = [
+    { clientId: 'https://helper.example/client.json', clientName: 'Budget Helper (demo)', status: 'blocked', blockedReason: 'Demo seed', activeGrants: 0, lastUsedAt: '2026-10-20T08:00:00Z', calls: 0, rateLimited: 0 },
+    { clientId: 'https://planner.example/client.json', clientName: 'Trip Planner', status: 'active', activeGrants: 1, lastUsedAt: '2026-10-31T20:00:00Z', calls: 14, rateLimited: 2 },
+  ];
+  const decide = (input: AssistantClientDecision, status: AssistantClientStatus, by: AdminActor, now: Date): AssistantClientRow => {
+    if (!by.roles.includes('compliance') && !by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Needs one of: compliance, admin');
+    const reason = input.reason.trim();
+    if (input.key.length < 8 || input.key.length > 128 || !reason || reason.length > 500) throw new AdminDataError('INVALID', 'An idempotency key and a reason of 1 to 500 characters are required');
+    const c = clients.find((x) => x.clientId === input.clientId);
+    if (!c) throw new AdminDataError('NOT_FOUND', 'No such assistant client');
+    if (c.status !== status) {
+      c.status = status;
+      if (status === 'blocked') Object.assign(c, { blockedReason: reason, activeGrants: 0 });
+      else delete c.blockedReason;
+      log(by, status === 'blocked' ? 'agent.client.block' : 'agent.client.unblock', c.clientId, now, reason);
+    }
+    return { ...c };
+  };
+  return {
+    async listAssistantClients(status) {
+      const listed = clients.filter((c) => !status || c.status === status);
+      return structuredClone(listed.sort((a, b) => Number(b.status === 'blocked') - Number(a.status === 'blocked') || (b.lastUsedAt ?? '').localeCompare(a.lastUsedAt ?? '')));
+    },
+    async blockAssistantClient(input, by, now) {
+      return decide(input, 'blocked', by, now);
+    },
+    async unblockAssistantClient(input, by, now) {
+      return decide(input, 'active', by, now);
     },
   };
 }

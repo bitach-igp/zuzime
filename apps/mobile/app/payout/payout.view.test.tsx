@@ -91,7 +91,7 @@ describe('payout screen (T-1775)', () => {
   it.each(['en', 'he'] as const)('reviews name, IBAN, amount and reference, then opens the payout (%s)', async (locale) => {
     const { router } = await mount(locale);
     await fill();
-    for (const value of ['Dana Levi', 'IL620108000000099999999', locale === 'en' ? '₪1,250.50' : '1,250.50 ₪', 'Rent', t('payout.review.wait', locale)]) expect(shown()).toContain(value);
+    for (const value of ['Dana Levi', 'IL620108000000099999999', locale === 'en' ? '₪1,250.50' : '1,250.50\u00a0₪', 'Rent', t('payout.review.wait', locale)]) expect(shown()).toContain(value);
     expect(getComputedStyle(screen.getByTestId('payout-review-iban')).direction).toBe('ltr');
     await press('payout-confirm');
     expect(router.current()).toBe('/payout/p1?from=new');
@@ -110,7 +110,7 @@ describe('payout screen (T-1775)', () => {
   });
 
   it.each(['en', 'he'] as const)('for an edited payout, and after reopening, says Confirm sends another one (%s)', async (locale) => {
-    const earlier = t('payout.earlier', locale, { amount: locale === 'en' ? '₪1,250.50' : '1,250.50 ₪' });
+    const earlier = t('payout.earlier', locale, { amount: locale === 'en' ? '₪1,250.50' : '1,250.50\u00a0₪' });
     const { view } = await mount(locale, 'ok', [new TypeError('network')]);
     await fill();
     await press('payout-confirm');
@@ -186,7 +186,7 @@ async function open(locale: Locale, path: '/payout' | '/payout/p1', payouts: Par
 describe('payout list and detail screens (T-1776)', () => {
   it.each(['en', 'he'] as const)('the list shows each payout and opens it (%s)', async (locale) => {
     const router = await open(locale, '/payout', { list: async () => ({ items: [mine()], nextCursor: 'c' }) as never });
-    for (const value of ['Dana Levi', t('payout.state.cooling_off', locale), locale === 'en' ? '₪1,250.50' : '1,250.50 ₪', t('payout.list.more', locale)]) expect(shown()).toContain(value);
+    for (const value of ['Dana Levi', t('payout.state.cooling_off', locale), locale === 'en' ? '₪1,250.50' : '1,250.50\u00a0₪', t('payout.list.more', locale)]) expect(shown()).toContain(value);
     expect(shown()).not.toContain(IBAN);
     await press('payout-row-p1');
     expect(router.current()).toBe('/payout/p1');
@@ -318,7 +318,7 @@ describe('telling payouts apart, and a cancel in flight (T-1776)', () => {
     for (const [id, at] of [['p1', NEW], ['p2', OLD]] as const) {
       const el = screen.getByTestId(`payout-row-${id}`);
       expect(el.textContent).toContain(when(at, locale));
-      for (const value of ['Dana Levi', t('payout.state.settled', locale), locale === 'en' ? '₪1,250.50' : '1,250.50 ₪', when(at, locale)]) expect(el.getAttribute('aria-label')).toContain(value);
+      for (const value of ['Dana Levi', t('payout.state.settled', locale), locale === 'en' ? '₪1,250.50' : '1,250.50\u00a0₪', when(at, locale)]) expect(el.getAttribute('aria-label')).toContain(value);
     }
   });
 

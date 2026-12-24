@@ -16,7 +16,7 @@ async function firstIds(host: SimulatorHost): Promise<Record<string, string>> {
   const load = await s.funding.createLoad({ customerId: 'c', method: 'card', amount: usd(500n), paymentMethodId: 'pm_ok' }, 'u-load-0001');
   const refund = await s.funding.refund({ loadId: load.loadId, amount: usd(100n) }, 'u-refund-0001');
   const customer = await s.billing.createCustomer({ partyId: 'p-1', email: 'a@example.test' }, 'u-cus-0001');
-  const sub = await s.billing.createSubscription({ customerId: customer.customerId, planCode: 'club', price: usd(4_900n), termMonths: 10 }, 'u-sub-0001');
+  const sub = await s.billing.createSubscription({ customerId: customer.customerId, planCode: 'club', price: usd(4_900n), termMonths: 10, startedAt: '2026-11-01T09:00:00.000Z' }, 'u-sub-0001');
   const kyc = await s.kyc.start({ partyId: 'p-1', tier: 'T2', market: 'IL' }, 'u-kyc-0001');
   const holder = await s['card-issuing'].createCardholder({ partyId: 'p-1', kycSessionId: kyc.sessionId }, 'u-holder-0001');
   const card = await s['card-issuing'].issueCard({ cardholderId: holder.cardholderId, type: 'virtual', controls }, 'u-card-0001');

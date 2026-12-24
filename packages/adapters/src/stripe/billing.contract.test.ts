@@ -31,12 +31,13 @@ billingContract('stripe', make, {
 
 describe('StripeBillingAdapter specifics', () => {
   const price = money(4900n, 'USD');
+  const startedAt = '2026-09-01T09:00:00.000Z';
 
   it('sends Stripe an Idempotency-Key and a 10-month cancel_at, and locks the plan price inline', async () => {
     const clock = fixedClock('2026-09-01T09:00:00Z') as AdvanceableClock;
     const { fake, port } = harness(clock);
     const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'cust-key');
-    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10 }, 'sub-key');
+    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt }, 'sub-key');
     const call = fake.calls.find((x) => x.path === '/v1/subscriptions' && x.method === 'POST')!;
     expect(call.idempotencyKey).toBe('sub-key');
     expect(call.form['cancel_at']).toBe(String(Math.floor(Date.UTC(2027, 6, 1, 9) / 1000)));
@@ -47,10 +48,47 @@ describe('StripeBillingAdapter specifics', () => {
     expect(s.cancelAt).toBeUndefined(); // the term end is not a member cancellation
   });
 
+  it('the term ends from the recorded start: a later call with the key, from another process, sends the same parameters and gets the same subscription', async () => {
+    const clock = fixedClock(startedAt) as AdvanceableClock;
+    const { fake, port } = harness(clock);
+    const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
+    const input = { customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt };
+    const first = await port.createSubscription(input, 'sub-again');
+    clock.advance(22 * 3_600_000);
+    const other = new StripeBillingAdapter({ secretKey, webhookSecret, planProducts: { club: 'prod_club' }, fetch: fake.fetch, clock });
+    expect((await other.createSubscription(input, 'sub-again')).subscriptionId).toBe(first.subscriptionId);
+    const [one, two] = fake.calls.filter((x) => x.path === '/v1/subscriptions');
+    expect(two!.form).toEqual(one!.form);
+    expect(one!.form['cancel_at']).toBe(String(Math.floor(Date.UTC(2027, 6, 1, 9) / 1000)));
+  });
+
+  it.each([
+    ['invalid input (400)', 400, 'invalid_request_error', 'parameter_invalid', 'INVALID_REQUEST'],
+    ['a payment the vendor would not start (402)', 402, 'invalid_request_error', 'request_failed', 'INVALID_REQUEST'],
+    ['the key used with other parameters', 400, 'idempotency_error', undefined, 'INVALID_STATE'],
+    ['the key still in use', 409, 'invalid_request_error', 'idempotency_key_in_use', 'INVALID_STATE'],
+    ['a conflict with another request', 409, 'invalid_request_error', 'lock_conflict', 'INVALID_STATE'],
+    ['a refused API key', 401, 'invalid_request_error', 'api_key_invalid', 'INVALID_STATE'],
+    ['a permission refusal', 403, 'invalid_request_error', undefined, 'INVALID_STATE'],
+    ['too many requests', 429, 'invalid_request_error', 'rate_limit', 'PROVIDER_UNAVAILABLE'],
+    ['a server error', 500, 'api_error', undefined, 'PROVIDER_UNAVAILABLE'],
+  ])('starting a subscription, %s', async (_name, status, type, code, expected) => {
+    const fetch = (async () => new Response(JSON.stringify({ error: { type, ...(code ? { code } : {}), message: 'no' } }), { status })) as typeof globalThis.fetch;
+    const port = new StripeBillingAdapter({ secretKey, webhookSecret, planProducts: { club: 'prod_club' }, fetch });
+    await expect(port.createSubscription({ customerId: 'cus_1', planCode: 'club', price, termMonths: 10, startedAt }, 'k')).rejects.toMatchObject({ name: 'BillingError', code: expected });
+  });
+
+  it('a term, price or start that cannot be sent is INVALID_REQUEST and never reaches Stripe', async () => {
+    const { fake, port } = harness();
+    const good = { customerId: 'cus_1', planCode: 'club', price, termMonths: 10, startedAt };
+    for (const bad of [{ price: money(0n, 'USD') }, { termMonths: 0 }, { startedAt: 'not a time' }]) await expect(port.createSubscription({ ...good, ...bad }, 'k')).rejects.toMatchObject({ code: 'INVALID_REQUEST' });
+    expect(fake.calls).toHaveLength(0);
+  });
+
   it('unknown plan codes never reach Stripe', async () => {
     const { fake, port } = harness();
     const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
-    await expect(port.createSubscription({ customerId: c.customerId, planCode: 'gold', price, termMonths: 10 }, 'k2')).rejects.toMatchObject({ code: 'UNKNOWN_PLAN' });
+    await expect(port.createSubscription({ customerId: c.customerId, planCode: 'gold', price, termMonths: 10, startedAt }, 'k2')).rejects.toMatchObject({ code: 'UNKNOWN_PLAN' });
     expect(fake.calls.filter((x) => x.path === '/v1/subscriptions')).toHaveLength(0);
   });
 
@@ -68,7 +106,7 @@ describe('StripeBillingAdapter specifics', () => {
   it('cancel now goes through DELETE and reports cancelled; a second cancel is INVALID_STATE', async () => {
     const { fake, port } = harness();
     const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
-    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10 }, 'k2');
+    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt }, 'k2');
     const cancelled = await port.cancel(s.subscriptionId, 'now', 'k3');
     expect(cancelled.status).toBe('cancelled');
     expect(cancelled.cancelAt).toBeTruthy();
@@ -80,7 +118,7 @@ describe('StripeBillingAdapter specifics', () => {
   it('pause uses pause_collection and resume clears it', async () => {
     const { fake, port } = harness();
     const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
-    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10 }, 'k2');
+    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt }, 'k2');
     await port.pause(s.subscriptionId, 'k3');
     await expect(port.pause(s.subscriptionId, 'k3b')).rejects.toMatchObject({ code: 'INVALID_STATE' });
     await port.resume(s.subscriptionId, 'k4');
@@ -92,7 +130,7 @@ describe('StripeBillingAdapter specifics', () => {
   it('a paid-invoice webhook carries the amount as Money and subscription events map the subscription', async () => {
     const { fake, port } = harness();
     const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
-    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10 }, 'k2');
+    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt }, 'k2');
     const paid = await port.parseWebhook(...tuple(fake.payInvoice(s.subscriptionId)));
     expect(paid).toMatchObject({ type: 'invoice.paid', subscriptionId: s.subscriptionId, amount: price });
     const updated = await port.parseWebhook(...tuple(fake.subscriptionUpdated(s.subscriptionId)));
@@ -103,7 +141,7 @@ describe('StripeBillingAdapter specifics', () => {
   it('stale webhooks (older than 5 minutes) and unhandled event types are refused', async () => {
     const { fake, port } = harness();
     const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
-    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10 }, 'k2');
+    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt }, 'k2');
     const hook = fake.payInvoice(s.subscriptionId);
     await expect(port.parseWebhook(fake.sign(hook.rawBody, 301), hook.rawBody)).rejects.toMatchObject({ code: 'BAD_SIGNATURE' });
     const odd = JSON.stringify({ id: 'evt_odd', type: 'charge.refunded', data: { object: { id: 'ch_1' } } });
