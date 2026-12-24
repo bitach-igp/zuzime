@@ -16,7 +16,8 @@
 // - A contact create takes no key, so identity at Crowded is the MOBILE: the contact is found by exact mobile before a create (an answer that
 //   was lost is adopted), and our own records say which ENROLMENT a mobile belongs to: a second enrolment asking for it in the same home is
 //   `DUPLICATE_MOBILE` with no request. The mobile's entry is claimed by insert-if-absent before the first request and then read back
-//   (T-2044), so of two enrolments asking at once one holds it, and it stays with that enrolment whatever the vendor answers. The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
+//   (T-2044), so of two enrolments asking at once one holds it, and it stays with that enrolment whatever the vendor answers. A bound
+//   enrolment claims its mobile too, where no claim is held (T-2050). The account create takes a body `idempotencyKey` (a UUID v4 of the contact id) and `accountCreated: false`
 //   is success. One account per (home, enrolment): a new key for a known enrolment answers its refs and the vendor's CURRENT status.
 // - Keys are bound to a keyed hash. The KeyLedger holds HMAC-SHA256 values under a secret `hmacKey` (32+ characters, per instance, no default)
 //   and vendor ids only: no name, mobile, email, date of birth, memo, amount or ref is stored in clear. Not in an error or a log line either.
@@ -292,12 +293,14 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
     const keyK = `perdiem:key:${key}`;
     const subjectMac = this.mac('subject', v.chapter, v.subjectId);
     const subjectK = `perdiem:subject:${subjectMac}`;
-    const accountK = `perdiem:account:${subjectMac}`;
-    const mobileK = `perdiem:mobile:${this.mac('mobile', v.chapter, v.mobile)}`;
+    const mobileK = this.mobileKey(v.chapter, v.mobile);
 
     const bound = await this.ledger.get(keyK);
     if (bound && bound.body !== inputMac) return fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
-    let binding = (await this.ledger.get(subjectK))?.result as Binding | undefined;
+    const subject = await this.ledger.get(subjectK);
+    let binding = subject?.result as Binding | undefined;
+    // With the details it was bound with, the call's mobile is the bound one: an enrolment recorded with no claim gets one now (T-2050).
+    if (binding && subject?.body === dataMac) await this.claim(mobileK, { body: '', result: subjectMac });
     if (!binding) {
       // The mobile is claimed BEFORE any request, and the entry is read back: the first enrolment to write it keeps it (T-2044).
       await this.claim(mobileK, { body: '', result: subjectMac });
@@ -306,18 +309,26 @@ export class CrowdedPerDiemAccounts implements MemberAccountPort {
       binding = { contactId };
       await this.ledger.put(subjectK, { body: dataMac, result: binding });
     }
-    const result = await this.resolve(v.chapter, binding, accountK);
+    const result = await this.resolve(v.chapter, binding, subjectMac);
     if (!bound) await this.ledger.put(keyK, { body: inputMac, result: null });
     return result;
   }
 
+  private mobileKey(chapter: string, mobile: string): string {
+    return `perdiem:mobile:${this.mac('mobile', chapter, mobile)}`;
+  }
+
   /** The contact's and account's current state, creating the account when there is none yet. */
-  private async resolve(chapter: string, binding: Binding, accountK: string): Promise<OpenedMemberAccount> {
+  private async resolve(chapter: string, binding: Binding, subjectMac: string): Promise<OpenedMemberAccount> {
+    const accountK = `perdiem:account:${subjectMac}`;
     const ownerRef = perDiemRef('o', chapter, binding.contactId);
     const scope = this.scope(chapter);
     try {
       const contact = await this.call(() => this.c.get(chapterPath(chapter, `contacts/${binding.contactId}`)));
       if (!isRecord(contact.data)) return fail('PROVIDER_UNAVAILABLE', UNAVAILABLE);
+      // The contact's own mobile is claimed too: a later call may carry other details, so it is the one known to be bound (T-2050).
+      const held = contact.data['mobile'];
+      if (typeof held === 'string' && E164.test(held)) await this.claim(this.mobileKey(chapter, held), { body: '', result: subjectMac });
       const status = low(contact.data['status']);
       if (status === 'failed') return { ownerRef, status: 'owner_rejected' };
       // An archived contact, or a status we do not know, takes no account: it is the vendor's trouble, not a state of ours.
