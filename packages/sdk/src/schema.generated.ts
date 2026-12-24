@@ -3859,7 +3859,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Approve an agent's pending intent with a passkey step-up
-         * @description REQ-AGT-006. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Idempotent: the money runs under the key `intent:{id}`, the same path as POST /transfers or POST /loads, so a refusal leaves the intent pending and a second approval replays the first. A load intent names no funding method, so its approval carries one (T-1009); a second approval reuses the first approval's choice.
+         * @description REQ-AGT-006. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Idempotent: the money runs under the key `intent:{id}`, the same path as POST /transfers or POST /loads, so a refusal leaves the intent pending and a second approval replays the first. A load intent names no funding method, so its approval carries one (T-1009); a second approval reuses the first approval's choice. A send that ended failed with nothing posted refuses the approval with the code its transfer holds (IDEMPOTENCY_CONFLICT when that is not an error code) and `reason: send_ended`, on that approval and on each repeat: the key is fixed, so the proposal cannot send, and it stays pending until declined or expired. A refusal without that reason can be tried again. A send that failed after its money was held is an approval: 200, with `transfer.state` failed.
          */
         readonly post: operations["approveIntent"];
         readonly delete?: never;

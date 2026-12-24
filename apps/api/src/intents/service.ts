@@ -8,9 +8,11 @@
 // A card proposal (unfreeze, daily limit) names its card when proposed and is applied by CardService as the
 // approving member, so the funder's locks hold; once approved it is not applied again. Carrying anything out
 // needs the grant active and its client not blocked, except a card purchase, which has no grant row.
-// A refusal leaves the intent pending. Expiry (T-1010): past 24 h a pending intent is hidden, refused and
-// swept to expired, unless its money already started under its key (an approval that crashed before its
-// status write): that one is the member's approval, finished as such by a late approval or by the sweep.
+// A refusal leaves the intent pending. A send that ended failed with nothing posted is refused with its stored code and
+// `reason: send_ended` on every approval (T-2107): the key is fixed, so that proposal cannot send.
+// Expiry (T-1010): past 24 h a pending intent is hidden, refused and swept to expired, unless its money already
+// started under its key (an approval that crashed before its status write): that one is the member's approval,
+// finished as such by a late approval or by the sweep.
 // The member's view reads it as approved past the deadline, swept or not, a decline of it is refused at any
 // time, and an approved send answers where its money is (T-1895).
 // One decision per intent (T-2100): money moves only for an intent that ends approved, and one whose money moved
@@ -20,7 +22,7 @@
 // being applied holds the intent for CARD_CHANGE_WINDOW_MS at most. The request that comes second answers
 // IDEMPOTENCY_CONFLICT and changes nothing.
 import { createHash } from 'node:crypto';
-import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
+import { DomainError, ERROR_CODES, fromWire, isUuidShape, toWire, uuidv7, type ErrorCode, type Money } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
 import { clientHost } from '../mcp/cimd.ts';
 import type { HttpRequest, Principal } from '../http.ts';
@@ -245,11 +247,18 @@ export class IntentService {
     // The effect first: a refusal (limit, balance, eligibility, a funder's lock) throws before the intent is marked approved.
     if (isCardChange(intent) && !(await this.applyCardChange(intent, idempotencyKey, req.now))) return { intent: (await this.get(intentId))! };
     // The intent id is the money key; the HTTP key only dedupes the approval call and, for a card, its processor call.
-    const executed = await this.execute(intent, choice, req.now).catch(async (e: unknown) => {
-      // A decline or an expiry that came first: the answer is the intent's state.
-      await this.refuseClosed(intentId);
-      throw e;
-    });
+    const executed = await this.execute(intent, choice, req.now).then(
+      async (done) => {
+        await this.refuseEndedSend(intent);
+        return done;
+      },
+      async (e: unknown) => {
+        // A decline or an expiry that came first: the answer is the intent's state.
+        await this.refuseClosed(intentId);
+        await this.refuseEndedSend(intent, e);
+        throw e;
+      },
+    );
     await this.db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3, applying_until = null, payload = payload || $4::jsonb where id = $1 and status = 'pending'`, [intentId, decidedAt, principal.partyId, JSON.stringify(choice ? { approval: choice } : {})]);
     await this.refuseClosed(intentId);
     return { intent: (await this.get(intentId))!, ...executed };
@@ -530,6 +539,20 @@ export class IntentService {
   private async moneyStartedAt(client: SqlClient, id: string): Promise<Date | undefined> {
     const r = await client.query<{ created_at: string | Date }>(`select t.created_at from ops.transfer t where t.idempotency_key = $1 and ${MONEY_STARTED}`, [intentKey(id)]);
     return r.rows[0] ? new Date(r.rows[0].created_at) : undefined;
+  }
+
+  /**
+   * A send whose transfer under the intent's key failed with nothing posted refuses the approval with the code the
+   * transfer holds. A refusal of that same code keeps its own extras (what is left, what is available).
+   */
+  private async refuseEndedSend(intent: PendingIntent, thrown?: unknown): Promise<void> {
+    if (intent.kind !== 'p2p') return;
+    const r = await this.db.query<{ failure_code: string | null }>(`select t.failure_code from ops.transfer t where t.idempotency_key = $1 and not ${MONEY_STARTED}`, [intentKey(intent.id)]);
+    if (!r.rows[0]) return;
+    const stored = r.rows[0].failure_code ?? '';
+    const code: ErrorCode = Object.hasOwn(ERROR_CODES, stored) ? (stored as ErrorCode) : 'IDEMPOTENCY_CONFLICT';
+    const own = thrown instanceof DomainError && thrown.code === code ? thrown : undefined;
+    throw new DomainError(code, own?.message ?? 'This send did not go through', { ...own?.extra, reason: 'send_ended' });
   }
 
   private async refuseClosed(id: string): Promise<void> {
