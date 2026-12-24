@@ -34,7 +34,7 @@ export function ClubHubView({ model }: { model: HubModel }) {
   // On native the tile mirrors with I18nManager; react-native-web needs the direction.
   const webDirection = Platform.OS === 'web' ? { direction: isRtl(locale) ? ('rtl' as const) : ('ltr' as const) } : null;
   useEffect(() => void model.load(), [model]);
-  const nothing = s.status === 'ready' && s.entitlements.length === 0 && s.addons.length === 0;
+  const nothing = s.status === 'ready' && s.entitlements.length === 0 && s.addons.length === 0 && !s.hasOrders;
   return (
     <Screen title={t('hub.title', locale)} subtitle={t('hub.subtitle', locale)} testID="screen-club-hub">
       {s.status === 'loading' || s.status === 'idle' ? <Skeleton /> : null}
@@ -64,6 +64,11 @@ export function ClubHubView({ model }: { model: HubModel }) {
             ))}
           </View>
         </View>
+      ) : null}
+      {s.hasOrders ? (
+        <Card>
+          <ListRow title={t('orders.title', locale)} icon={{ name: 'receipt', tint: 'blue' }} onPress={model.openOrders} testID="hub-orders" last />
+        </Card>
       ) : null}
     </Screen>
   );
