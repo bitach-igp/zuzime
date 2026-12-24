@@ -1214,7 +1214,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1830](T-1830.md) | MKT | The catalogue and new add-on orders follow the flag of the item's provider, and an eSIM order is for one eSIM (after T-0710, T-0711; reviewer-money) | REQ-MKT-001, REQ-ESIM-001 | later · BUILT 2026-12-23 (#1466). |
 | [T-1831](T-1831.md) | ESIM | An eSIM port error says whether the vendor refused the purchase or its outcome is unknown (after T-0701; reviewer-money) | REQ-ESIM-001 | later · BUILT 2026-12-22 (#1256). |
 | [T-1832](T-1832.md) | ESIM | eSIM fulfilment: a charged order ends fulfilled, or failed and refunded, with one vendor purchase at most (after T-1830, T-1831; reviewer-money) | REQ-MKT-001, REQ-ESIM-001 | later · BUILT 2026-12-24 (#1489). |
-| [T-1833](T-1833.md) | ESIM | The worker runs eSIM fulfilment every 10 seconds, and its case shows in the ops queue (after T-1832; reviewer-money) | REQ-ESIM-001, REQ-ADM-005 | later · READY 2026-12-22 (build-ready). |
+| [T-1833](T-1833.md) | ESIM | The worker runs eSIM fulfilment every 10 seconds, and its case shows in the ops queue (after T-1832; reviewer-money) | REQ-ESIM-001, REQ-ADM-005 | later · BUILT 2026-12-24 (#1500). |
 | [T-1834](T-1834.md) | MKT | A member reads their own add-on orders: a list and one order (after T-1830; reviewer-money) | REQ-MKT-001, REQ-ESIM-001 | later · BUILT 2026-12-24 (#1484). |
 | [T-1835](T-1835.md) | MKT | The price after the member's credit comes from the server, for every plan (after T-1830; reviewer-money) | REQ-ESIM-002 | later · BUILT 2026-12-24 (#1496). |
 | [T-1836](T-1836.md) | ESIM | After a purchase the install screen follows the order until the eSIM is ready, or says it was refunded (after T-1834, T-1835; reviewer) | REQ-ESIM-001 | later · BUILT 2026-12-24 (#1508). |
@@ -1391,5 +1391,6 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2052](T-2052.md) | WAL | Staff release a claimed mobile from the console API (after T-2051; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · SLICED 2026-12-24. |
 | [T-2101](T-2101.md) | PAY | A money request reads paid only when its money has reached the payee (after T-1281; reviewer-money) | REQ-PAY-003 | phase 1 · BUILT 2026-12-24 (#1516). |
 | [T-2053](T-2053.md) | UX | The amount reads with two decimals, an off switch shows in dark mode, names keep their period in Hebrew, billing names the plan (after T-1956) | REQ-UX-001 | phase 1 · CODED 2026-12-24 (#1515); the review is owed. |
+| [T-2054](T-2054.md) | FX | A conversion that another request settles at the same moment answers as settled (after T-1970; reviewer-money) | REQ-FX-001 | phase 1 · CODED 2026-12-24 (#1522); the review is owed. |
 | [T-2055](T-2055.md) | WAL | A load that was reversed reads reversed in the activity list (after T-1891; reviewer-money) | REQ-WAL-008 | phase 1 · CODED 2026-12-24 (#1523); the review is owed. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |

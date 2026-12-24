@@ -42,6 +42,7 @@ locals {
     "notice-release"        = { cycle_s = 60, money = false }
     "monitoring"            = { cycle_s = 3600, money = false }
     "card-release-holds"    = { cycle_s = 3600, money = true }
+    "addon-fulfil"          = { cycle_s = 10, money = true }
     "esim-usage"            = { cycle_s = 3600, money = false }
     "projection-card-sweep" = { cycle_s = 21600, money = false }
     "directory-drift"       = { cycle_s = 600, money = false }
