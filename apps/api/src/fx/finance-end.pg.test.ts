@@ -227,7 +227,7 @@ run('T-1970 finance ending a conversion on real Postgres (two connections as clu
           ending.release();
         }
         expect(await end).toMatchObject({ ended: { state: 'failed' } });
-        expect(await late).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        expect(await late).toMatchObject({ code: 'QUOTE_EXPIRED' });
       },
     );
     expect(await facts(r)).toEqual({ ...ended, cases: ['filled_after_end open', 'reserve_returned resolved'] });
@@ -331,7 +331,7 @@ run('T-1970 finance ending a conversion on real Postgres (two connections as clu
       const id = await asked(r.b, r);
       expect(await r.b.ends.approve(id, finance(), NOW)).toMatchObject({ ended: { state: 'failed' } });
       release();
-      expect(await late).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await late).toMatchObject({ code: 'QUOTE_EXPIRED' });
     });
     expect(await kept(r)).toEqual({ rows: 1, onCases: ['filled_after_end'] });
     expect(await facts(r)).toEqual({ ...ended, cases: ['filled_after_end open', 'reserve_returned resolved'] });

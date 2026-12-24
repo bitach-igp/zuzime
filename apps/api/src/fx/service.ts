@@ -364,6 +364,8 @@ export class FxService {
       // The settle guard refuses a transfer that is not submitted: another request settled it between our journal check and our lock.
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return this.settledView(cur);
+      // Ended as not converted while this request was at the vendor (T-1970).
+      if (cur?.state === 'failed') throw await this.failedReplay(cur);
       // The vendor filled and the reserve is gone: the fill is kept, so this is a case for finance.
       if (e instanceof NoReserve) {
         // It may have ended since it was read above (T-1970): the member is answered as a replay is.
@@ -381,7 +383,9 @@ export class FxService {
       await this.settle(t.id, journal.id, now);
     } catch (e) {
       // Two retries of one key can both reach here (one fill, one journal): the loser finds the transfer settled already.
-      if ((await this.d.transfers.get(t.id))?.state !== 'settled') {
+      const cur = await this.d.transfers.get(t.id);
+      if (cur?.state === 'failed') throw await this.failedReplay(cur);
+      if (cur?.state !== 'settled') {
         // The key's journal was there already and a correction has it out of force: finance's.
         if (e instanceof SettlementReversed) await this.flagUnclear(t.id, 'settlement_reversed', now);
         throw e;
@@ -469,7 +473,8 @@ export class FxService {
     if (e instanceof FxError && e.code !== 'PROVIDER_UNAVAILABLE' && !(stage === 'convert' && e.code === 'UNKNOWN_QUOTE')) {
       const closed = await this.close(t, e.code, `vendor rejected: ${e.message}`.slice(0, 200), now, refusedAttempt);
       if (!closed) return REPLAY;
-      if (closed.state === 'settled') return new Resolved(closed);
+      // Settled, or failed by another request for another reason: the member is answered as a replay is (T-1970).
+      if (closed.state === 'settled' || closed.failureCode !== e.code) return new Resolved(closed);
       return mapFxError(e);
     }
     // A fill may exist or be in flight: the amount stays reserved and the same attempt is replayed, never re-quoted (an unknown quote is not a refusal).
@@ -522,7 +527,7 @@ export class FxService {
   /**
    * GET /fx/conversions (T-1966): every unfinished conversion of the member, then the newest FINISHED_LISTED finished ones, newest first in
    * each. One statement, so a state and its journals are read together. `setAside` is what the ledger says: the reserve posted, and neither
-   * reversed (under any key, as a ledger correction does) nor paid out. The amount to receive is the one of the quote the key spent (as `spentQuoteId`), absent without one.
+   * reversed (under any key, as a ledger correction does) nor paid out by a settlement in force (T-1970). The amount to receive is the one of the quote the key spent (as `spentQuoteId`), absent without one.
    */
   async list(partyId: string): Promise<{ items: FxConversionListItem[] }> {
     const r = await this.d.db.query<{ id: string; state: string; amount_minor: string; currency: Currency; created_at: string | Date; set_aside: boolean; total_minor: string | null; to_currency: Currency | null }>(
@@ -536,7 +541,10 @@ export class FxService {
        select m.id, m.state, m.amount_minor::text, m.currency, m.created_at, q.total_minor::text, q.to_currency,
               exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':reserve'
                         and not exists (select 1 from ledger.journal r where r.reverses_id = j.id))
-              and not exists (select 1 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':settle') as set_aside
+              and not exists (with recursive line(id, n) as (
+                                select j.id, 0 from ledger.journal j where j.idempotency_key = m.idempotency_key || ':settle'
+                                union all select r.id, l.n + 1 from line l join ledger.journal r on r.reverses_id = l.id)
+                              select 1 from line having max(n) % 2 = 0) as set_aside
          from mine m
          left join lateral (select total_minor, to_currency from ops.fx_quote where party_id = $1 and spent_key = m.idempotency_key order by spent_at, id limit 1) q on true
         order by m.unfinished desc, m.created_at desc, m.id desc`,
@@ -766,6 +774,7 @@ export class FxService {
       }
       // The earlier case says something else about the same money: it is dismissed with the opening of this one, so one is left to work.
       // T-1970: whoever was working the earlier case keeps the new one, and the audit log names it.
+      const note = supersededBy(reason);
       await this.d.db.transaction(async (tx) => {
         // T-1970: taken by `keepFill` too, so a fill is either read here or finds this case.
         await lockFill(tx, transferId);
@@ -778,7 +787,7 @@ export class FxService {
           await tx.query<{ id: string; assigned_to: string | null; assigned_at: string | Date | null }>(
             `update ops.case set status = 'dismissed', decided_by = 'system', decided_at = $2, decision_note = $3, resolved_at = $2, resolution = $3
               where dedupe_key = any($1::text[]) and status in ('open', 'investigating') returning id, assigned_to, assigned_at`,
-            [replaced, now, SUPERSEDED],
+            [replaced, now, note],
           )
         ).rows;
         if (!old.length) return;
@@ -786,7 +795,7 @@ export class FxService {
         const worked = old.find((c) => c.assigned_to);
         if (fresh && worked) await tx.query(`update ops.case set assigned_to = $2, assigned_at = $3, status = 'investigating' where id = $1`, [next, worked.assigned_to, worked.assigned_at]);
         const inTx: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-        for (const c of old) await new AuditService(inTx).record({ ...SYSTEM_ACTOR, action: 'case.supersede', subject: c.id, reason: SUPERSEDED, payload: { kind: opened.kind, supersededBy: next, transferId } }, now);
+        for (const c of old) await new AuditService(inTx).record({ ...SYSTEM_ACTOR, action: 'case.supersede', subject: c.id, reason: note, payload: { kind: opened.kind, supersededBy: next, transferId } }, now);
       });
     } catch {
       // The case is retried on the next lap.
@@ -843,12 +852,17 @@ export class FxService {
           if (settlement) throw new CloseRefused(settlement.standing ? 'settled' : 'reversed');
           if ((await tx.query('select 1 from ops.fx_hedge_attempt where transfer_id = $1 and attempt > $2', [t.id, refusedAttempt])).rowCount > 0) throw new CloseRefused('attempt');
           if (code === 'INSUFFICIENT_FUNDS' && (await reserveOf(tx, key))) throw new CloseRefused('reserved');
+          // T-1970: a kept fill that no journal books gets its case in the same transaction as the failure. `keepFill` takes this row lock
+          // too, so a fill is either read here or finds the transfer failed.
+          if (await knownFill(tx, t.id)) await openFillCase(tx, t, now);
         },
       });
     } catch (e) {
       if (e instanceof CloseRefused) {
         if (e.why !== 'settled') return undefined;
-        return settled((await standingSettlement(this.d.db, key))!);
+        // Reversed since the guard read it (T-1970): the caller goes on and finds it reversed.
+        const again = await standingSettlement(this.d.db, key);
+        return again ? settled(again) : undefined;
       }
       const cur = await this.d.transfers.get(t.id);
       if (cur?.state === 'settled') return cur;
@@ -1216,7 +1230,7 @@ export async function reopenCase(tx: SqlClient, transferId: string, dedupeKey: s
 
 const reserveInForce = async (db: Pick<SqlClient, 'query'>, key: string): Promise<boolean> => (await reserveOf(db, key))?.returned === false;
 
-const SUPERSEDED = 'Superseded by the reserve_returned case of this conversion';
+const supersededBy = (reason: UnclearReason): string => `Superseded by the ${reason} case of this conversion`;
 
 /**
  * T-1970: the one case for a fill that no journal books, of a conversion that ended as not converted: finance says so from the vendor's

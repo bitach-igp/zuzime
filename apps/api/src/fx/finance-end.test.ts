@@ -246,9 +246,82 @@ describe("the vendor's late answer (T-1970)", () => {
     const c = await unanswered();
     vendor.during = { key: c.key, run: endMeanwhile(c.key) };
     if (who === 'the sweep') await sweep();
-    else await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
+    else expect(await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now))).toMatchObject({ name: 'DomainError', code: 'QUOTE_EXPIRED' });
     expect([await stateOf(c.key), await journalId(settleKey(c.key))]).toEqual(['failed', undefined]);
     expect(await casesOf(c.id)).toMatchObject([{ reason: 'filled_after_end', status: 'open' }, { reason: 'reserve_returned', status: 'resolved' }]);
+  });
+});
+
+describe('an end met by a request that was at the vendor (T-1970)', () => {
+  const endIt = async (key: string) => {
+    await correct(key);
+    await other.voidStale(new Date(now.getTime() + STALE_CONVERSION_MS + 1));
+    expect(body(await end((await app.services.transfers.byKey(key))!.id))).toMatchObject({ ended: { state: 'failed' } });
+  };
+
+  it('a refusal that arrives after the end is answered as a replay is', async () => {
+    const c = await unanswered();
+    vendor.during = {
+      key: c.key,
+      run: async () => {
+        await endIt(c.key);
+        vendor.refused.add(c.key);
+      },
+    };
+    expect(await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now))).toMatchObject({ name: 'DomainError', code: 'QUOTE_EXPIRED' });
+  });
+
+  it('an end between the journal and the settlement is answered as a replay is', async () => {
+    const c = await unanswered();
+    const { transfers } = app.services;
+    const apply = transfers.apply.bind(transfers);
+    const get = transfers.get.bind(transfers);
+    // The settlement posts, is reversed, its amount is returned and finance ends it, all before this request settles the transfer.
+    transfers.apply = async (id, event, when, extra) => {
+      if (event !== 'settle') return apply(id, event, when, extra);
+      transfers.apply = apply;
+      await app.services.ledger.reverse((await journalId(settleKey(c.key)))!, `${uuidv7(now)}:reverse`, { effectiveAt: now });
+      await correct(c.key);
+      await other.voidStale(new Date(now.getTime() + STALE_CONVERSION_MS + 1));
+      expect(body(await end(c.id, { vendorFilled: true }))).toMatchObject({ ended: { state: 'failed' } });
+      return apply(id, event, when, extra);
+    };
+    try {
+      expect(await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now))).toMatchObject({ name: 'DomainError', code: 'QUOTE_EXPIRED' });
+    } finally {
+      transfers.apply = apply;
+      transfers.get = get;
+    }
+  });
+});
+
+describe('a kept fill and a later refusal (T-1970)', () => {
+  /** The vendor fills, the fill is kept, and the process stops before the journal. */
+  async function keptNotPosted() {
+    const c = await unanswered();
+    const before = (await usd()) + 1000n;
+    const { ledger } = app.services;
+    const post = ledger.post.bind(ledger);
+    ledger.post = async (journal, ...rest) => {
+      if (journal.idempotencyKey === settleKey(c.key)) throw new Error('the process stopped');
+      return post(journal, ...rest);
+    };
+    try {
+      await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
+    } finally {
+      ledger.post = post;
+    }
+    expect([await fills(c.id).then((f) => f.length), await journalId(settleKey(c.key))]).toEqual([1, undefined]);
+    return { ...c, before };
+  }
+
+  it.each(['the member\'s retry', 'the sweep'])('refused to %s: failed, the amount returned once, and one case carries the fill', async (who) => {
+    const c = await keptNotPosted();
+    vendor.refused.add(c.key);
+    if (who === 'the sweep') await fresh().voidStale(new Date(now.getTime() + STALE_CONVERSION_MS + 1), STALE_CONVERSION_MS, 100, 1000);
+    else expect(await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now))).toMatchObject({ name: 'DomainError', code: 'VALIDATION_FAILED' });
+    expect([await stateOf(c.key), await usd()]).toEqual(['failed', c.before]);
+    expect(await caseRow(c.id, 'filled_after_end')).toMatchObject({ status: 'open', payload: { reason: 'filled_after_end', vendorFill: FILL } });
   });
 });
 
@@ -560,6 +633,46 @@ describe('a settlement reversed while the amount is still set aside (T-1970)', (
     it('a refusal does not fail it and strand the amount', () => run('refuses'));
   });
 
+  it('the member is shown the amount as still set aside', async () => {
+    const c = await posted();
+    const setAside = async () => (await svc.list(member)).items.find((x) => x.id === c.id)!.setAside;
+    expect(await setAside()).toBe(false);
+    const reversal = await reverse(settleKey(c.key));
+    expect(await setAside()).toBe(true);
+    // The reversal reversed: the settlement is in force again and the amount is paid out.
+    await app.services.ledger.reverse(reversal.id, `${uuidv7(now)}:reverse`, { effectiveAt: now });
+    expect(await setAside()).toBe(false);
+  });
+
+  it('reversed between the refused close and the read of it: nothing is settled and nothing is failed', async () => {
+    const c = await unanswered();
+    const { transfers } = app.services;
+    const apply = transfers.apply.bind(transfers);
+    let raced = false;
+    vendor.refused.add(c.key);
+    transfers.apply = async (id, event, when, extra) => {
+      if (id !== c.id || event !== 'fail' || raced) return apply(id, event, when, extra);
+      raced = true;
+      // Another worker's replay is filled and posts the settlement after this close found none, and stops there.
+      vendor.refused.delete(c.key);
+      await stoppingAtSettle(() => quiet(sweepAll()));
+      vendor.refused.add(c.key);
+      try {
+        return await apply(id, event, when, extra);
+      } catch (e) {
+        await reverse(settleKey(c.key));
+        throw e;
+      }
+    };
+    try {
+      await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
+    } finally {
+      transfers.apply = apply;
+    }
+    expect([raced, await journalId(settleKey(c.key)) !== undefined]).toEqual([true, true]);
+    expect([await stateOf(c.key), await journalId(`${c.key}:unreserve`)]).toEqual(['submitted', undefined]);
+  });
+
   it('finance then returns the amount by a correction and ends it: the member has what they had, once', async () => {
     const c = await reversed();
     await sweepAll();
@@ -569,6 +682,8 @@ describe('a settlement reversed while the amount is still set aside (T-1970)', (
     expect([await usd(), await ils(), await stateOf(c.key)]).toEqual([c.before.usd, c.before.ils, 'submitted']);
     await sweepAll();
     expect([(await caseRow(c.id, 'settlement_reversed')).status, (await caseRow(c.id)).status]).toEqual(['dismissed', 'open']);
+    const superseded = (await db.query<{ reason: string }>(`select reason from audit.entry where action = 'case.supersede' and subject = $1`, [(await caseRow(c.id, 'settlement_reversed')).id])).rows;
+    expect(superseded).toEqual([{ reason: 'Superseded by the reserve_returned case of this conversion' }]);
     expect(body(await end(c.id, { vendorFilled: true }))).toMatchObject({ ended: { state: 'failed' } });
     await sweepAll();
     await quiet(svc.convert(member, { quoteId: c.quoteId }, c.key, now));
@@ -580,6 +695,16 @@ describe('a settlement reversed while the amount is still set aside (T-1970)', (
     const c = await posted();
     const refused = await call('POST', '/v1/admin/ledger-corrections', { journalId: await journalId(reserveKey(c.key)), reason: 'too soon' }, 'fin-1', ['finance'], { 'idempotency-key': `corr-key-${++seq}` });
     expect([refused.status, body(refused)['detail']]).toEqual([409, expect.stringContaining('has not ended')]);
+  });
+
+  it('its case replaces the ordinary one, and says so in the audit log', async () => {
+    const c = await unanswered();
+    await unansweredSweep();
+    const first = (await db.query<{ id: string }>('select id from ops.case where dedupe_key = $1', [`fx_conversion_unclear:${c.id}`])).rows[0]!.id;
+    await stoppingAtSettle(() => quiet(sweepAll()));
+    await reverse(settleKey(c.key));
+    await sweepAll();
+    expect((await db.query<{ reason: string }>(`select reason from audit.entry where action = 'case.supersede' and subject = $1`, [first])).rows).toEqual([{ reason: 'Superseded by the settlement_reversed case of this conversion' }]);
   });
 
   it('a case for it that was closed by hand is opened again', async () => {
