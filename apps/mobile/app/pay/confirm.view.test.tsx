@@ -839,9 +839,9 @@ describe.each(['en', 'he'] as const)('an organization list that fails beside a p
   const failed = copy['pay.org.failed']!;
 
   /** A sheet whose `who` step is done. `orgs` then holds every later read of the list until `fail` is called. */
-  async function world(over: Parameters<typeof diemWorld>[0] = {}) {
+  async function world(over: Parameters<typeof diemWorld>[0] = {}, locks: 'one_screen' | WebLocks = 'one_screen') {
     const d = diemWorld(over);
-    const sends = d.run();
+    const sends = d.run(locks);
     let done = false;
     const waiting: (() => void)[] = [];
     const list = { fails: false };
@@ -969,6 +969,52 @@ describe.each(['en', 'he'] as const)('an organization list that fails beside a p
     expect(screen.getByTestId('diem-unwritable')).toBeTruthy();
     expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
     expect(text()).not.toContain(failed);
+  });
+
+  it.each([
+    ['confirm', 'clearable'],
+    ['confirm', 'not clearable'],
+    ['who', 'clearable'],
+    ['who', 'not clearable'],
+  ] as const)('a record that cannot be read, on the %s screen, %s: the words are not said', async (view, kind) => {
+    const w = await world();
+    if (kind === 'clearable') w.d.items.set(`zuz.openSend.${ME}`, 'not a record');
+    else
+      w.d.items.get = () => {
+        throw new Error('no storage');
+      };
+    w.list.fails = true;
+    await w.mountView(view);
+    expect(w.sends.refresh()).toMatchObject({ state: 'unreadable', clearable: kind === 'clearable' });
+    expect(screen.getByTestId(`${view}-org-unavailable`).textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  const tab: WebLocks = { request: (name, _o, callback) => callback({ name }) };
+  it.each([
+    ['confirm', 'look first', tab, 'pay.org.notLoaded'],
+    ['who', 'look first', tab, 'pay.org.notLoaded'],
+    ['confirm', 'plain', 'one_screen', 'pay.org.failed'],
+    ['who', 'plain', 'one_screen', 'pay.org.failed'],
+  ] as const)('a kept "nothing was sent", on the %s screen, %s', async (view, _name, locks, key) => {
+    const w = await world({ send: new ApiError(422, { type: 'about:blank', title: 'INSUFFICIENT_FUNDS', status: 422, code: 'INSUFFICIENT_FUNDS' }) }, locks);
+    expect(await w.earlier()).toMatchObject({ kind: 'nothing_sent' });
+    w.list.fails = true;
+    await w.mountView(view);
+    expect(screen.getByTestId('diem-kept').textContent!.includes(copy['pay.perDiem.lookFirst']!)).toBe(key === 'pay.org.notLoaded');
+    expect(screen.getByTestId(`${view}-org-unavailable`).textContent).toBe(copy[key]);
+  });
+
+  it.each([
+    ['an account of this kind', { list: 'per_diem', enrolmentId: DIEM, institutionName: 'The School' }, 'pay.org.notLoaded'],
+    ['the list of these accounts', { list: 'per_diems' }, 'pay.org.notLoaded'],
+    ['only a purse', { list: 'purse', currency: 'ILS' }, 'pay.org.failed'],
+  ] as const)('a question with no sends, and unread: %s', async (_name, unread, key) => {
+    const w = await world();
+    w.list.fails = true;
+    const model = await w.mountView('confirm', 'purse');
+    await act(async () => model.store.patch({ repeat: { amount: { minor: '5000', currency: 'ILS' }, sends: [], unread: [unread] } as never }));
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy[key]);
   });
 
   it('the inbox shows the payment and no words about the list', async () => {

@@ -478,14 +478,18 @@ export const fromPerDiem = (s: Pick<PayState, 'source'>): boolean => s.source !=
 
 /**
  * T-2041: a per-diem payment beside this screen has left the device, or may have: one the service is sending or holds without an
- * answer, one whose outcome is shown, or one listed before another send. No words beside it say nothing was sent. The sheet whose
- * own send is over shows no organization banner at all (confirm.tsx).
+ * answer, one an unreadable record may have lost, one whose outcome is shown, or one listed, or not read, before another send.
+ * No words beside it say nothing was sent. The sheet whose own send is over shows no organization banner at all (confirm.tsx).
  */
 export function diemLeft(s: Pick<PayState, 'diemOthers' | 'repeat' | 'lock'>): boolean {
-  if (s.diemOthers?.length || s.repeat?.sends.length) return true;
+  if (s.diemOthers?.length || s.repeat?.sends.length || s.repeat?.unread.some((u) => u.list === 'per_diem' || u.list === 'per_diems')) return true;
   const { lock } = s;
   if (!lock || lock.state === 'signed_out') return false;
-  return lock.state === 'busy' || lock.state === 'locked' || lock.state === 'unwritable' || (lock.kept !== undefined && lock.kept.outcome.kind !== 'nothing_sent');
+  // Any state but `free`: an unreadable record may have lost an open key.
+  if (lock.state !== 'free') return true;
+  const kept = lock.kept?.outcome;
+  // A "nothing was sent" that asks the member to look first cannot rule out another payment.
+  return kept !== undefined && (kept.kind !== 'nothing_sent' || kept.lookFirst === true);
 }
 
 /** The words for an organization list that is failed or empty. */
