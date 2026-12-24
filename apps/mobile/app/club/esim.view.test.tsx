@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // T-1274 (REQ-ESIM-001): the eSIM plans empty state offers Try again, as the error state does. Pressing it reloads the catalogue.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ReactElement } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type * as ReactNative from 'react-native';
 import { ApiError } from '@zuz/sdk';
@@ -1116,8 +1117,9 @@ describe('the Hebrew club names every unit in Hebrew (T-1972)', () => {
   });
 });
 
-describe('what the plans and the checkout say of the credit (T-1972, REQ-ESIM-002)', () => {
-  async function plans(remaining: string, item: CatalogueItem, locale: Locale = 'en') {
+describe('what the plans and the checkout say of the credit (T-1972, T-1835, REQ-ESIM-002)', () => {
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  async function plans(item: CatalogueItem, locale: Locale = 'en', remaining = '5') {
     const club = { listCatalogue: async () => ({ items: [item] }), getCapabilities: async () => ({ features: {}, entitlements: { 'esim.dataGb': { remaining, limit: '20', unit: 'gb' } } }) } as unknown as ClubApi;
     const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
     render(
@@ -1129,55 +1131,150 @@ describe('what the plans and the checkout say of the credit (T-1972, REQ-ESIM-00
     return async () => act(async () => void fireEvent.click(screen.getByTestId(`plan-${item.sku}`)));
   }
   const text = () => document.body.textContent ?? '';
-  const covered: CatalogueItem = { ...plan, creditApplies: true };
+  const row = () => screen.getByTestId(`plan-${plan.sku}`);
+  const partly: CatalogueItem = { ...plan, creditApplies: true, priceAfterCredit: usd('900') };
+  const covered: CatalogueItem = { ...plan, creditApplies: true, priceAfterCredit: usd('0') };
+
+  it.each([
+    ['en', '$15.00', '$9.00'],
+    ['he', '15.00 $', '9.00 $'],
+  ] as const)('both prices render, the list price announced as the full price (%s)', async (locale, full, after) => {
+    const open = await plans(partly, locale);
+    expect(row().textContent).toContain(t('esim.row.fullPrice', locale, { price: full }));
+    expect(row().textContent).toContain(after);
+    const label = row().getAttribute('aria-label') ?? '';
+    expect(label).toContain(t('esim.row.fullPrice', locale, { price: full }));
+    expect(label).toContain(t('esim.row.after', locale, { price: after }));
+    await open();
+    // Each figure beside its own name.
+    expect(text()).toContain(`${t('checkout.fullPrice', locale)}${full}`);
+    expect(text()).toContain(`${t('checkout.total', locale)}${after}`);
+    expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buy', locale));
+  });
 
   it('a plan covered in part is not called covered or free', async () => {
-    const open = await plans('2', covered);
+    const open = await plans(partly);
     expect(text()).toContain(t('esim.credit.part', 'en'));
     expect(text()).not.toContain(t('esim.credit.badge', 'en'));
-    expect(text()).not.toContain(t('checkout.buyFree', 'en'));
+    expect(row().textContent).not.toContain(t('esim.row.free', 'en'));
     await open();
-    expect(text()).toContain(t('checkout.credit', 'en', { n: 2, unit: 'GB' }));
-    expect(text()).toContain('-$6.00');
-    expect(text()).toContain('$9.00');
+    expect(text()).toContain(t('esim.credit.part', 'en'));
     expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buy', 'en'));
   });
 
-  it('a plan covered in whole is free', async () => {
-    const open = await plans('5', covered);
-    expect(text()).toContain(t('esim.credit.badge', 'en'));
+  it.each(['en', 'he'] as const)('a plan covered in whole is free, beside its full price (%s)', async (locale) => {
+    const full = locale === 'he' ? '15.00 $' : '$15.00';
+    const open = await plans(covered, locale);
+    expect(text()).toContain(t('esim.credit.badge', locale));
     // The row ends in one short word: the button's phrase squeezes the plan's name with large text.
-    const row = screen.getByTestId(`plan-${covered.sku}`).textContent ?? '';
-    expect(row).toContain(t('esim.row.free', 'en'));
-    expect(row).not.toContain(t('checkout.buyFree', 'en'));
+    expect(row().textContent).toContain(t('esim.row.free', locale));
+    expect(row().textContent).not.toContain(t('checkout.buyFree', locale));
+    expect(row().getAttribute('aria-label')).toContain(t('esim.row.fullPrice', locale, { price: full }));
+    expect(row().getAttribute('aria-label')).toContain(t('esim.row.free', locale));
     await open();
-    expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buyFree', 'en'));
+    expect(text()).toContain(`${t('checkout.fullPrice', locale)}${full}`);
+    expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buyFree', locale));
   });
 
   it('a Hebrew plan row keeps the data figure with its unit, apart from the days', async () => {
-    await plans('0', plan, 'he');
+    await plans(plan, 'he', '0');
     // Without the isolate a right-to-left line draws the two figures together, before the unit.
     expect(text()).toContain('\u20685 GB\u2069 · 30');
   });
 
-  it('with no credit left a plan is not called covered', async () => {
-    await plans('0', covered);
-    expect(text()).not.toContain(t('esim.credit.badge', 'en'));
-    expect(text()).not.toContain(t('esim.credit.part', 'en'));
-  });
-
-  it.each(['en', 'he'] as const)('when the catalogue does not say, the checkout says the charge may be lower (%s)', async (locale) => {
-    const open = await plans('5', plan, locale);
+  it.each(['en', 'he'] as const)('a plan no credit touches shows one price, the list price (%s)', async (locale) => {
+    const full = locale === 'he' ? '15.00 $' : '$15.00';
+    const open = await plans(plan, locale);
+    expect(row().textContent).toContain(full);
+    expect(text()).not.toContain(t('esim.row.fullPrice', locale, { price: full }));
+    expect(text()).not.toContain(t('esim.credit.badge', locale));
+    expect(text()).not.toContain(t('esim.credit.part', locale));
     await open();
-    expect(screen.getByTestId('checkout-credit-unstated').textContent).toContain(t('checkout.credit.unstated', locale, { n: 5, unit: 'GB' }));
+    expect(text()).toContain(`${t('checkout.price', locale)}${full}`);
+    expect(text()).toContain(`${t('checkout.total', locale)}${full}`);
+    expect(text()).not.toContain(t('checkout.fullPrice', locale));
     expect(screen.getByTestId('esim-buy').textContent).toBe(t('checkout.buy', locale));
   });
 });
 
-describe('the Hebrew checkout keeps a figure beside its unit (T-2023)', () => {
-  it.each(['checkout.credit', 'checkout.credit.unstated'] as const)('%s', (key) => {
-    // A first-strong isolate: without it a right-to-left line draws "GB 5".
-    expect(t(key, 'he', { n: 5, unit: 'GB' })).toContain('\u20685 GB\u2069');
+describe('the receipt of an eSIM order (T-1835, REQ-ESIM-002)', () => {
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  const installUrl = 'https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA%3A1%24smdp.example%24ABC-123';
+  function buying(shown: string, charged: string, credit: string) {
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    const club = {
+      listCatalogue: async () => ({ items: [{ ...plan, creditApplies: true, priceAfterCredit: usd(shown) }] }),
+      getCapabilities: async () => ({ features: {}, entitlements: {} }),
+      createAddonOrder: async () => {
+        await answered;
+        return { id: 'o1', sku: plan.sku, state: 'fulfilled', price: usd(charged), creditApplied: usd(credit), fulfilment: { iccid: '899', installUrl } } satisfies AddonOrder;
+      },
+    } as unknown as ClubApi;
+    const fresh = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
+    return { fresh, answer: () => act(async () => answer()) };
+  }
+  const on = (locale: Locale, node: ReactElement) =>
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={memoryRouter('/club/esim')}>{node}</RouterProvider>
+      </LocaleProvider>,
+    );
+  const text = () => document.body.textContent ?? '';
+  beforeEach(() => {
+    forgetEsimPurchase();
+    unansweredAsks.clear();
+  });
+  async function buy(fresh: () => ReturnType<typeof createEsimModel>) {
+    const model = fresh();
+    await model.loadPlans();
+    model.select(plan.sku);
+    void model.buy();
+    return model;
+  }
+
+  it.each([
+    ['en', '$15.00', '$0.00'],
+    ['he', '15.00 $', '0.00 $'],
+  ] as const)('shows what was charged and the credit applied, and says a charge that differs (%s)', async (locale, charged, credit) => {
+    const { fresh, answer } = buying('0', '1500', '0');
+    await buy(fresh);
+    await answer();
+    on(locale, <EsimInstallView model={fresh()} />);
+    expect(text()).toContain(`${t('esim.receipt.paid', locale)}${charged}`);
+    expect(text()).toContain(`${t('esim.receipt.credit', locale)}${credit}`);
+    expect(screen.getByTestId('esim-charge-changed').textContent).toContain(t('esim.receipt.changed', locale, { price: charged }));
+  });
+
+  it('a charge as shown is a receipt with nothing more said', async () => {
+    const { fresh, answer } = buying('700', '700', '800');
+    await buy(fresh);
+    await answer();
+    on('en', <EsimInstallView model={fresh()} />);
+    expect(text()).toContain(`${t('esim.receipt.paid', 'en')}$7.00`);
+    expect(text()).toContain(`${t('esim.receipt.credit', 'en')}$8.00`);
+    expect(screen.queryByTestId('esim-charge-changed')).toBeNull();
+  });
+
+  it.each([
+    ['1500', true],
+    ['0', false],
+  ] as const)('answered after the plans closed, the next plans screen says a differing charge (charged %s)', async (charged, said) => {
+    const { fresh, answer } = buying('0', charged, '0');
+    const first = await buy(fresh);
+    first.close();
+    await answer();
+    on('en', <EsimPlansView model={fresh()} />);
+    await act(async () => undefined);
+    expect(screen.getByTestId('esim-late')).toBeTruthy();
+    expect(screen.queryByTestId('esim-charge-changed') !== null).toBe(said);
+    if (said) expect(screen.getByTestId('esim-charge-changed').textContent).toContain(t('esim.receipt.changed', 'en', { price: '$15.00' }));
+  });
+});
+
+describe('the Hebrew price lines keep a figure beside its sign (T-2023, T-1835)', () => {
+  it.each(['esim.row.fullPrice', 'esim.row.after', 'esim.receipt.changed'] as const)('%s', (key) => {
+    expect(t(key, 'he', { price: '15.00 $' })).toContain('\u206815.00 $\u2069');
   });
 });
 

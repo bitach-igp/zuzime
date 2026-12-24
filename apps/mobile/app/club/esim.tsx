@@ -1,6 +1,6 @@
 // M26 eSIM plans + checkout confirm. Edge: device not eSIM-capable; empty; feature off.
 import { useEffect, useMemo } from 'react';
-import { format } from '@zuz/domain';
+import { format, type Money } from '@zuz/domain';
 import { subjectOf, useApi } from '../../src/api.ts';
 import { useSession } from '../../src/session.ts';
 import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Txt } from '../../src/components/index.ts';
@@ -12,7 +12,7 @@ import { useStore } from '../../src/model.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { useFlowEnd } from '../../src/flow-end.ts';
-import { createEsimModel, creditCover, heldPurchases, type EsimModel, type HeldOrder } from './esim.model.ts';
+import { createEsimModel, heldPurchases, type EsimModel, type HeldOrder, type Receipt } from './esim.model.ts';
 import { uuidv7 } from '@zuz/domain';
 
 export function useEsimModel(): EsimModel {
@@ -30,6 +30,25 @@ export function useEsimModel(): EsimModel {
 
 export default function EsimPlansScreen() {
   return <EsimPlansView model={useEsimModel()} />;
+}
+
+/** Says the amount charged when it is not the price that was shown. */
+function ChargeChanged({ charged }: { charged: Money }) {
+  const locale = useLocale();
+  return <Banner tone="warning" body={t('esim.receipt.changed', locale, { price: format(charged, intlLocale(locale)) })} testID="esim-charge-changed" />;
+}
+
+export function EsimReceipt({ receipt }: { receipt: Receipt }) {
+  const locale = useLocale();
+  return (
+    <>
+      {receipt.changed ? <ChargeChanged charged={receipt.charged} /> : null}
+      <Card testID="esim-receipt">
+        <ListRow title={t('esim.receipt.paid', locale)} trailing={format(receipt.charged, intlLocale(locale))} />
+        <ListRow title={t('esim.receipt.credit', locale)} trailing={format(receipt.credit, intlLocale(locale))} last />
+      </Card>
+    </>
+  );
 }
 
 export function EsimPlansView({ model }: { model: EsimModel }) {
@@ -52,6 +71,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
   const bought = (
     <>
       {held.orders.some((h) => h.unseen) ? <Banner tone="success" body={t('esim.late.bought', locale)} testID="esim-late" /> : null}
+      {held.orders.map((h) => (h.unseen && h.order.receipt?.changed ? <ChargeChanged key={h.order.id} charged={h.order.receipt.charged} /> : null))}
       {late
         .filter((w) => w.word !== 'esim.was.bought')
         .map((w) => {
@@ -86,15 +106,10 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
         {bought}
         {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
         <Card>
-          <ListRow title={t('checkout.price', locale)} trailing={format(c.plan.price, intlLocale(locale))} />
-          {c.credit ? <ListRow title={t('checkout.credit', locale, { n: c.units ?? '', unit: s.credit?.unit ?? 'GB' })} trailing={`-${format(c.credit, intlLocale(locale))}`} /> : null}
+          <ListRow title={t(c.creditApplied ? 'checkout.fullPrice' : 'checkout.price', locale)} trailing={format(c.plan.price, intlLocale(locale))} />
           <ListRow title={t('checkout.total', locale)} trailing={format(c.total, intlLocale(locale))} last />
         </Card>
-        {c.unstated !== undefined ? (
-          <Txt tone="secondary" testID="checkout-credit-unstated">
-            {t('checkout.credit.unstated', locale, { n: c.unstated, unit: s.credit?.unit ?? 'GB' })}
-          </Txt>
-        ) : null}
+        {c.creditApplied ? <Txt tone="secondary">{t(c.total.minor === 0n ? 'esim.credit.badge' : 'esim.credit.part', locale)}</Txt> : null}
         {s.busy ? <Txt tone="secondary">{t('checkout.buying', locale)}</Txt> : null}
       </Screen>
     );
@@ -117,17 +132,23 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
       {s.status === 'ready' ? (
         <Card>
           {s.plans.map((p, i) => {
-            const cover = creditCover(p, s.credit?.remaining ?? 0);
-            const covered = cover ? t(cover.whole ? 'esim.credit.badge' : 'esim.credit.part', locale) : undefined;
+            const after = p.priceAfterCredit;
+            const covered = after ? t(after.minor === 0n ? 'esim.credit.badge' : 'esim.credit.part', locale) : undefined;
+            const price = after ? (after.minor === 0n ? t('esim.row.free', locale) : format(after, intlLocale(locale))) : format(p.price, intlLocale(locale));
+            const full = after ? t('esim.row.fullPrice', locale, { price: format(p.price, intlLocale(locale)) }) : undefined;
             // Isolated, so a Hebrew line keeps the figure beside its unit, apart from the days (T-1972).
             const data = p.dataGb ? `\u2068${t('esim.row.data', locale, { gb: p.dataGb })}\u2069` : undefined;
+            const subtitle = [data, p.days ? t('esim.row.days', locale, { days: p.days }) : undefined, covered, full].filter(Boolean).join(' · ');
+            // The row's spoken name does not take in the figure at its end, so the price to pay is named there too.
+            const spoken = after ? [p.title, subtitle, after.minor === 0n ? price : t('esim.row.after', locale, { price })].join('. ') : undefined;
             return (
               <ListRow
                 key={p.sku}
                 title={p.title}
                 icon={{ name: 'smartphone', tint: 'blue' }}
-                subtitle={[data, p.days ? t('esim.row.days', locale, { days: p.days }) : undefined, covered].filter(Boolean).join(' · ')}
-                trailing={cover?.whole ? t('esim.row.free', locale) : format(p.price, intlLocale(locale))}
+                subtitle={subtitle}
+                trailing={price}
+                {...(spoken ? { accessibilityLabel: spoken } : {})}
                 onPress={() => model.select(p.sku)}
                 testID={`plan-${p.sku}`}
                 last={i === s.plans.length - 1}

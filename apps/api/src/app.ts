@@ -641,7 +641,7 @@ export function createApp(o: AppOptions): App {
       const p = requirePrincipal(req);
       return ok(membershipBody(await s.memberships.cancel(req.params['id'] ?? '', p.partyId, requireIdempotencyKey(req))));
     }),
-    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, stepUp: s.stepUp, flags: s.flags }),
+    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, credit: new CreditService(s.entitlements), stepUp: s.stepUp, flags: s.flags }),
     importRoster: importRosterHandler({ roster: s.roster, staffOf, beforeCommit: s.webLinks.requireMemberApp, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
     ...inviteHandlers(s.invites),
     ...collectionsHandlers(s.collections, s.stepUp, staffOf),
