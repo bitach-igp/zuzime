@@ -1391,5 +1391,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2052](T-2052.md) | WAL | Staff release a claimed mobile from the console API (after T-2051; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · SLICED 2026-12-24. |
 | [T-2101](T-2101.md) | PAY | A money request reads paid only when its money has reached the payee (after T-1281; reviewer-money) | REQ-PAY-003 | phase 1 · BUILT 2026-12-24 (#1516). |
 | [T-2053](T-2053.md) | UX | The amount reads with two decimals, an off switch shows in dark mode, names keep their period in Hebrew, billing names the plan (after T-1956) | REQ-UX-001 | phase 1 · CODED 2026-12-24 (#1515); the review is owed. |
-| [T-2054](T-2054.md) | FX | A conversion that another request settles at the same moment answers as settled (after T-1970; reviewer-money) | REQ-FX-001 | phase 1 · CODED 2026-12-24; the review is owed. |
+| [T-2054](T-2054.md) | FX | A conversion that another request settles at the same moment answers as settled (after T-1970; reviewer-money) | REQ-FX-001 | phase 1 · CODED 2026-12-24 (#1522); the review is owed. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |
