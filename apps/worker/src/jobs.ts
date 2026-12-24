@@ -26,6 +26,7 @@ import { CROWDED_PROVIDER } from '@zuz/api/webhooks/crowded';
 import { FundingError, type BankPort, type BillingPort, type EsimPort, type EventsPort, type FundingPort, type FundingStatementPort, type FederatedIdPPort, type FxPort, type InstitutionBankingPort, type InsurancePort, type KybPort, type Market, type MemberAccountPort, type NotifyPort, NotifyService, type OrgIdPPort, type ProviderRegistry } from '@zuz/ports';
 import { guarded, minorToNumber, stdoutMetrics, type Metrics } from '@zuz/domain';
 import { z } from 'zod';
+import { EsimFulfiller } from './addons/fulfil.ts';
 import { EXPIRE_INTENTS_CYCLE_MS, ExpireIntentsJob } from './agent/expire-intents.ts';
 import { CardHoldReleaseJob, CYCLE_MS as CARD_HOLD_RELEASE_CYCLE_MS } from './cards/release-holds.ts';
 import { CYCLE_MS as TOKEN_EVENTS_CYCLE_MS, TokenEventsJob } from './cards/token-events.ts';
@@ -74,6 +75,8 @@ export const NOTICE_RELEASE_CYCLE_MS = 60_000;
 export const NOTICE_RELEASE_BATCH = 200;
 /** Transaction monitoring looks back over its rule windows each run; hourly keeps alerts same-hour. */
 export const MONITORING_CYCLE_MS = 60 * 60_000;
+/** eSIM fulfilment (T-1833): a paid order is taken up within seconds. */
+export const ADDON_FULFIL_CYCLE_MS = 10_000;
 /** eSIM usage: the 20% and 3-day thresholds move slowly; hourly is ahead of either. */
 export const ESIM_USAGE_CYCLE_MS = 60 * 60_000;
 
@@ -340,6 +343,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // Closure steps owed (T-1350): the same revoker, erasure and audit the closure service runs with, built from the app's own services.
   const closureMend = new ClosureMendJob({ db, audit: s.audit, revoker: new SocialTokenRevoker({ db, links: s.socialLinks, port: () => registry.resolve<FederatedIdPPort>('federated-idp', market) }), erasure: s.erasure, flags: s.flags }, clock);
   const providerOf = (capability: string): string => registry.bindingFor(capability, market)?.provider ?? 'simulator';
+  // eSIM fulfilment (T-1832): this market's paid orders, through its own `esim` binding, read when the run starts. Buying follows the API's flags; refunds and cases run whatever they say.
+  const addonFulfil = () => new EsimFulfiller(db, s.orders, { provider: providerOf('esim'), port: registry.resolve<EsimPort>('esim', market) }, s.flags, market).run(clock());
   const rescreen = new KybRescreen(db, s.institutionKyb, s.flags, registry.resolve<KybPort>('kyb', market), providerOf('kyb'), market, clock);
   const refresh = new KybRefresh(s.institutionKyb, clock);
   // Resolved when it runs: a market with no bank bound yet (ADR-006) keeps the feed off and never asks.
@@ -425,6 +430,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     // Once per 6-hour bucket across the club (T-1465), not once per worker timer: the club lock only keeps two runs from going at once.
     cycle({ name: 'projection-card-sweep', scope: 'club', everyMs: PROJECTION_CARD_SWEEP_CYCLE_MS, run: () => projectionCardSweep.run(), recorded: cardSweepRecorded }, pgCycleLog(db), clock),
     { name: 'projection-backfill', scope: 'market', everyMs: PROJECTION_BACKFILL_CYCLE_MS, run: () => projectionBackfill.run() },
+    { name: 'addon-fulfil', scope: 'market', everyMs: ADDON_FULFIL_CYCLE_MS, run: addonFulfil },
     { name: 'esim-usage', scope: 'market', everyMs: ESIM_USAGE_CYCLE_MS, run: () => esim.poll(clock()) },
     daily({ name: 'balance-proof', scope: 'club', at: NIGHTLY['balance-proof'], run: (now) => proof.run(now) }, runs, clock),
     daily(
@@ -465,5 +471,4 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
 /** Job-like modules the table leaves out, each with the reason. A path is relative to `apps/worker/src`. */
 export const JOB_EXCLUSIONS: Readonly<Record<string, string>> = {
   'cards/issue-workflow.ts': 'started by a KYC approval, not on a cycle',
-  'addons/fulfil.ts': 'T-1833 puts it in the table with its alarm',
 };

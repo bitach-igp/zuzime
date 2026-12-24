@@ -107,6 +107,7 @@ describe('buildJobs (T-0022)', () => {
       'projection-backfill': 600,
       'projection-card-sweep': 21_600,
       'esim-usage': 3600,
+      'addon-fulfil': 10,
       'directory-drift': 600,
       'sso-marker-purge': 900,
       'founding-alert': 60,
@@ -120,7 +121,7 @@ describe('buildJobs (T-0022)', () => {
 
   it('gives every job a scope: market jobs sweep their own market\'s rows, club jobs run one at a time in the club (T-0028)', () => {
     const byScope = (scope: string) => jobs.filter((j) => j.scope === scope).map((j) => j.name).sort();
-    expect(byScope('market')).toEqual(['ach-release-holds', 'allowance-pending', 'auto-reload', 'billing-events', 'card-token-events', 'catalogue-sync', 'deposit-reconcile', 'directory-drift', 'directory-report', 'esim-usage', 'hosted-load-recon', 'kyb-rescreen', 'load-sweep', 'metrics-market', 'p2p-release-holds', 'partner-recon', 'payout-sweep', 'per-diem-moves', 'per-diem-notices', 'projection-backfill', 'projection-recon', 'refund-recon', 'us-banking-recon', 'us-funding-sweep', 'webhook-replay']);
+    expect(byScope('market')).toEqual(['ach-release-holds', 'addon-fulfil', 'allowance-pending', 'auto-reload', 'billing-events', 'card-token-events', 'catalogue-sync', 'deposit-reconcile', 'directory-drift', 'directory-report', 'esim-usage', 'hosted-load-recon', 'kyb-rescreen', 'load-sweep', 'metrics-market', 'p2p-release-holds', 'partner-recon', 'payout-sweep', 'per-diem-moves', 'per-diem-notices', 'projection-backfill', 'projection-recon', 'refund-recon', 'us-banking-recon', 'us-funding-sweep', 'webhook-replay']);
     expect(byScope('club')).toEqual(['agent-expire-intents', 'agent-notify-intents', 'auth-event-deliver', 'balance-proof', 'card-release-holds', 'closure-mend', 'founding-alert', 'fx-refresh-rates', 'fx-void-stale', 'kyb-refresh', 'metrics-recon', 'monitoring', 'notice-release', 'outbox-publish', 'p2p-expire-invites', 'p2p-expire-requests', 'projection-card-sweep', 'send-sweep', 'sso-marker-purge']);
     expect(jobs.every((j) => j.scope === 'market' || j.scope === 'club')).toBe(true);
   });
@@ -1077,5 +1078,61 @@ describe('the eSIM usage and billing jobs tell through the gate (T-1854)', () =>
     }
     for (const applied of [2, 0]) expect(await run('billing-events')).toMatchObject({ active: true, applied, failed: [] });
     expect(sent.map((n) => [n.template, n.to]).sort()).toEqual(told.tokens.map((to) => ['billing.payment_failed', to]));
+  });
+});
+
+// ---- T-1833 (REQ-ESIM-001): the `addon-fulfil` job of the composed app buys through this market's eSIM binding, under the API's flags ----
+describe('addon-fulfil (T-1833, TST-ESIM-001)', () => {
+  const NOW = new Date('2026-11-01T10:00:00Z');
+  const on = new Set<string>();
+  const flags: FeatureFlags = { isOn: (key) => on.has(key), keys: () => loadRegistry().map((r) => r.key) };
+  const esim = new EsimSimulator(() => NOW);
+  let adb: TestDatabase;
+  let app: ReturnType<typeof createApp>;
+  let jobs: Job[];
+  let bought: ReturnType<typeof vi.spyOn>;
+  const run = () => jobs.find((j) => j.name === 'addon-fulfil')!.run();
+
+  beforeAll(async () => {
+    adb = await createTestDatabase();
+    const { registry } = createRegistry('sim');
+    // IL alone is bound to this double: the job must buy from its own market's binding, under that provider's name.
+    registry.register('esim', 't1833-esim', () => esim);
+    registry.bind({ capability: 'esim', market: 'IL', provider: 't1833-esim', mode: 'sim' });
+    app = createApp({ db: adb, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags });
+    jobs = buildJobs({ app, db: adb, registry, market: 'IL', clock: () => NOW, runs: pgRunLog(adb), catalogue: loadCatalogueConfig() });
+    await adb.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, cost_minor, price_minor, currency, synced_at) values ('esim:t1833', 'esim', 't1833-esim', 'IL-5GB-30D', 'IL 5 GB', 950, 1199, 'USD', $1)`, [NOW]);
+    bought = vi.spyOn(esim, 'order');
+  }, 60_000);
+  afterAll(async () => adb.close());
+  beforeEach(() => void bought.mockClear());
+
+  /** A paid eSIM order of a new member, made while the flag is on. */
+  async function charged() {
+    on.add('esim.airalo');
+    const { accounts, ledger, orders } = app.services;
+    const memberPartyId = uuidv7();
+    await accounts.provisionMember(memberPartyId);
+    const wallet = await accounts.memberAccount(memberPartyId, 'wallet', 'USD');
+    const partner = await accounts.systemAccount('partner_settlement', 'USD');
+    await ledger.post({ idempotencyKey: `fund:${memberPartyId}`, kind: 'load', postings: [{ accountId: partner, currency: 'USD', amountMinor: 2_000n }, { accountId: wallet, currency: 'USD', amountMinor: -2_000n }] });
+    const order = await orders.create({ idempotencyKey: `t1833-${memberPartyId}`, memberPartyId, sku: 'esim:t1833' }, NOW);
+    expect(order.state).toBe('charged');
+    return order;
+  }
+
+  it('with the flag on a charged order is fulfilled by the job on the simulator', async () => {
+    const order = await charged();
+    expect(await run()).toEqual({ bought: 1, refunded: 0, cases: 0, skipped: 0, errors: 0 });
+    expect(bought.mock.calls).toEqual([['IL-5GB-30D', `addon:${order.id}:0`]]);
+    expect((await app.services.orders.get(order.id))?.state).toBe('fulfilled');
+  });
+
+  it('with the flag off it is not bought', async () => {
+    const order = await charged();
+    on.clear();
+    expect(await run()).toEqual({ bought: 0, refunded: 0, cases: 0, skipped: 1, errors: 0 });
+    expect(bought).not.toHaveBeenCalled();
+    expect((await app.services.orders.get(order.id))?.state).toBe('charged');
   });
 });
