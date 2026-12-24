@@ -727,6 +727,7 @@ describe('TST-UX-001 the buttons are followed by recent activity; the three rows
   ] as const;
   const STATES = (['ok', 'degraded', 'off', 'unknown'] as const).flatMap((payouts) => [true, false].map((funder) => [payouts, funder] as const));
 
+  // Each case renders eight screens, several seconds on a loaded CI runner.
   it.each(STATES)('payouts %s, membership billing %s', async (payouts, funder) => {
     const w: World = { caps: payouts === 'unknown' ? 'unknown' : { payouts }, funder };
     const shown = { 'home-quick-payout': payouts === 'ok', 'home-family': funder, 'home-funder-entry': funder };
@@ -749,7 +750,7 @@ describe('TST-UX-001 the buttons are followed by recent activity; the three rows
         cleanup();
       }
     }
-  });
+  }, 20_000);
 
   it('with the usual services on, the four buttons are followed by recent activity', async () => {
     await home({ funder: true });
