@@ -2,7 +2,7 @@
 // T-1357 TST-WAL-013: the per-diem screen over the T-1356 model and a fake PerDiemApi, in English and Hebrew.
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport } from '../../src/api.ts';
+import type { PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport, PerDiemSend } from '../../src/api.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { NowProvider } from '../../src/clock.ts';
@@ -324,5 +324,140 @@ describe('PerDiemView rows as the activity rows (T-1953, TST-UX-001)', () => {
     await settle();
     expect(screen.getByTestId('per-diem-row-0').textContent).toContain('\u2066-3.00\u00a0₪\u2069');
     expect(screen.getByTestId('per-diem-row-1').textContent).toContain('\u2066+100.00\u00a0₪\u2069');
+  });
+});
+
+// T-1739: Send, the sends on their way, and the other person and note on the rows.
+function mountSends(locale: Locale, opts: { sends?: PerDiemSend[] | 'fail'; rows?: PerDiemReport['rows']; status?: 'open' | 'frozen' | 'closed'; p2p?: boolean; funder?: boolean } = {}) {
+  const asked: string[] = [];
+  let items = opts.sends === 'fail' ? [] : (opts.sends ?? []);
+  let failing = opts.sends === 'fail';
+  const base = report('USD');
+  const api: PerDiemApi = {
+    list: async () => ({ items: [{ enrolmentId: 'e1', institutionId: 'i1', institutionName: 'Yeshiva', hasCard: false }] }),
+    card: async () => ({ status: 'active' }),
+    report: async (_id, month) => ({ ...base, month, account: { ...base.account, status: opts.status ?? 'open' }, rows: opts.rows ?? base.rows }),
+    funded: async () => ({ items: [{ enrolmentId: 'e1', institutionName: 'Yeshiva' }] }),
+    funder: async () => ({ candidates: [] }),
+    setFunder: async () => ({ candidates: [] }),
+    removeFunder: async () => ({ removed: false, candidates: [] }),
+    setCardStatus: async (_id, status) => ({ status }),
+  };
+  const router = memoryRouter('/per-diem?enrolment=e1');
+  const viewer = opts.funder ? ('funder' as const) : ('member' as const);
+  const model = createPerDiemModel({
+    perDiem: api,
+    viewer,
+    router,
+    now: () => NOW,
+    newKey: () => 'key-0123456789',
+    enrolmentId: 'e1',
+    send: {
+      api: {
+        sends: async () => {
+          asked.push('sends');
+          if (failing) throw new Error('lost');
+          return { items, serverTime: NOW.toISOString() };
+        },
+        cancelSend: async (_id, sendId) => {
+          asked.push(`cancel:${sendId}`);
+          const done = { ...items.find((x) => x.id === sendId)!, state: 'cancelled' as const };
+          items = items.filter((x) => x.id !== sendId);
+          return done;
+        },
+      },
+      p2pOn: async () => opts.p2p ?? true,
+    },
+  });
+  render(
+    <LocaleProvider value={locale}>
+      <RouterProvider value={router}>
+        <NowProvider value={() => NOW}>
+          <PerDiemView model={model} viewer={viewer} />
+        </NowProvider>
+      </RouterProvider>
+    </LocaleProvider>,
+  );
+  return { asked, router, heal: () => void (failing = false) };
+}
+const usdSend = (id: string, state: PerDiemSend['state'], extra: Partial<PerDiemSend> = {}): PerDiemSend => ({ id, state, amount: { minor: '500', currency: 'USD' }, createdAt: '2026-12-08T09:00:00Z', ...extra });
+
+describe('PerDiemView sends (T-1739, TST-WAL-008)', () => {
+  for (const locale of ['en', 'he'] as const) {
+    const c = COPY[locale];
+
+    it(`${locale}: Send opens the pay flow from this account`, async () => {
+      const { router } = mountSends(locale);
+      await settle();
+      expect(screen.getByTestId('per-diem-send').textContent).toContain(c['pay.home.send']);
+      expect(screen.queryByTestId('per-diem-sends')).toBeNull();
+      fireEvent.click(screen.getByTestId('per-diem-send'));
+      expect(router.current()).toBe('/pay/recipient?from=e1&currency=USD');
+    });
+
+    it(`${locale}: a held send has its release time and a cancel; a nameless one says a member`, async () => {
+      const { asked } = mountSends(locale, { sends: [usdSend('h', 'held', { recipientName: 'Cal R.', holdReleasesAt: '2026-12-10T09:00:00Z' }), usdSend('p', 'pending')] });
+      await settle();
+      const [held, pending] = [0, 1].map((i) => screen.getByTestId(`per-diem-send-${i}`).textContent ?? '');
+      expect(held).toContain('Cal R.');
+      expect(held).toContain('5.00');
+      expect(held).toContain(new Date('2026-12-10T09:00:00Z').toLocaleString(locale === 'he' ? 'he-IL' : 'en-US'));
+      expect(pending).toContain(c['pay.perDiem.onWay.member']);
+      expect(pending).toContain(c['pay.perDiem.pending'].split('{amount}')[1]);
+      expect(screen.queryByTestId('per-diem-send-cancel-p')).toBeNull();
+      expect(screen.getByTestId('per-diem-send-cancel-h').textContent).toContain(c['pay.perDiem.cancel']);
+      fireEvent.click(screen.getByTestId('per-diem-send-cancel-h'));
+      await settle();
+      expect(asked).toContain('cancel:h');
+      expect(screen.getByTestId('per-diem-sends-notice').textContent).toContain(c['pay.perDiem.cancelled']);
+      expect(screen.queryByText('Cal R.')).toBeNull();
+    });
+
+    it(`${locale}: a list that fails has its line and retry in the section, and the account stays`, async () => {
+      const { heal } = mountSends(locale, { sends: 'fail' });
+      await settle();
+      expect(screen.getByTestId('per-diem-sends-failed').textContent).toContain(c['pay.perDiem.onWay.failed']);
+      expect(screen.getByTestId('per-diem-balance')).toBeTruthy();
+      expect(screen.getByTestId('per-diem-row-0')).toBeTruthy();
+      heal();
+      fireEvent.click(screen.getByTestId('per-diem-sends-retry'));
+      await settle();
+      expect(screen.queryByTestId('per-diem-sends')).toBeNull();
+    });
+
+    it(`${locale}: name and note on a debit, a credit and a reversal; a link stays text`, async () => {
+      const row = (kind: 'credit' | 'debit', leg: 'p2p_out' | 'p2p_in' | 'reversal', note: string) => ({ kind, leg, amount: { minor: '100', currency: 'USD' as const }, postedAt: '2026-12-08T09:00:00Z', counterparty: 'Cal R.', untrusted: { note } });
+      mountSends(locale, { rows: [row('debit', 'p2p_out', 'https://evil.example <b>x</b>'), row('credit', 'p2p_in', 'for lunch'), row('credit', 'reversal', 'back')] });
+      await settle();
+      const text = [0, 1, 2].map((i) => screen.getByTestId(`per-diem-row-${i}`).textContent ?? '');
+      (['pay.perDiem.report.sentTo', 'pay.perDiem.report.receivedFrom', 'pay.perDiem.report.reversalOf'] as const).forEach((k, i) => expect(text[i]).toContain(c[k].replace('{name}', '\u2068Cal R.\u2069')));
+      expect(text[0]).toContain('https://evil.example <b>x</b>');
+      expect(text[1]).toContain('for lunch');
+      expect(document.querySelector('a')).toBeNull();
+      expect(document.querySelector('b')).toBeNull();
+    });
+  }
+
+  it('a p2p row with no name keeps the plain words, with its note', async () => {
+    mountSends('en', { rows: [{ kind: 'debit', leg: 'p2p_out', amount: { minor: '100', currency: 'USD' }, postedAt: '2026-12-08T09:00:00Z', untrusted: { note: 'for lunch' } }] });
+    await settle();
+    const row = screen.getByTestId('per-diem-row-0').textContent ?? '';
+    expect(row).toContain(COPY.en['member.tx.p2p.out']);
+    expect(row).toContain('for lunch');
+  });
+
+  it.each([['a frozen account', { status: 'frozen' as const }], ['a closed account', { status: 'closed' as const }], ['p2p off', { p2p: false }]])('%s has no Send button', async (_n, opts) => {
+    mountSends('en', opts);
+    await settle();
+    expect(screen.getByTestId('per-diem-balance')).toBeTruthy();
+    expect(screen.queryByTestId('per-diem-send')).toBeNull();
+  });
+
+  it('a funder has no Send button and no section, and the list is not asked for', async () => {
+    const { asked } = mountSends('en', { funder: true, sends: [usdSend('h', 'held')] });
+    await settle();
+    expect(screen.queryByTestId('per-diem-send')).toBeNull();
+    expect(screen.queryByTestId('per-diem-sends')).toBeNull();
+    expect(asked).toEqual([]);
   });
 });

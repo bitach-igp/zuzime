@@ -5,11 +5,13 @@
 // T-1363 (REQ-WAL-014, REQ-WAL-015): member mode also holds "who can see this account": the funder set, or the candidates the member
 // may confirm (each with its source and verified status). A confirm takes the passkey; neither it nor a removal changes what is
 // shown until the server answers. A failed funder read hides that section and leaves the account shown.
+// T-1739 (REQ-PAY-003): for the member, also Send (into the pay flow with this account as the source) and the sends on their way,
+// with a held one's cancel. A failed list of sends is that section's own; a funder's screen never asks for it.
 import { fromWire, type Money } from '@zuz/domain';
-import { errorIs, problemOf, type FeeAuthorizationApi, type FundedPerDiem, type MyPerDiem, type PerDiemApi, type PerDiemCard, type PerDiemFunderView, type PerDiemReport } from '../../src/api.ts';
+import { definiteRefusal, errorIs, problemOf, type FeeAuthorizationApi, type FundedPerDiem, type MyPerDiem, type PerDiemApi, type PerDiemCard, type PerDiemFunderView, type PerDiemReport, type PerDiemSend, type PerDiemSendApi } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
-import type { Router } from '../../src/navigation.ts';
+import { href, type Router } from '../../src/navigation.ts';
 
 export type PerDiemMode = 'loading' | 'ready' | 'unavailable' | 'off' | 'missing' | 'error';
 export type PerDiemCardStatus = PerDiemCard['status'] | 'none';
@@ -32,7 +34,13 @@ export interface PerDiemRow {
   memo?: string | undefined;
   /** T-1686: what our own booking says a row is, for a row that is one of our legs (the member only): the app shows its own copy for it, never a memo. */
   leg?: 'p2p_out' | 'p2p_in' | 'allowance' | 'reversal' | undefined;
+  /** T-1739: on a row of a send between members, the other person's name and the sender's note: member text, the member only. */
+  counterparty?: string | undefined;
+  note?: string | undefined;
 }
+
+/** T-1739: the sends shown under "On the way"; `failed`: the list could not be read. */
+export type PerDiemSendList = { status: 'ready'; items: PerDiemSend[] } | { status: 'failed' };
 
 export type FunderCandidate = PerDiemFunderView['candidates'][number];
 export interface FunderState {
@@ -71,6 +79,13 @@ export interface PerDiemState {
   funderError?: CopyKey | undefined;
   notice?: CopyKey | undefined;
   error?: CopyKey | undefined;
+  /** T-1739: `p2p.enabled` as the capabilities answered; no answer is off. */
+  p2p?: boolean | undefined;
+  sends?: PerDiemSendList | undefined;
+  /** The send whose cancel is out. */
+  cancelling?: string | undefined;
+  /** What the last cancel led to. */
+  sendsNotice?: CopyKey | undefined;
 }
 
 export interface PerDiemDeps {
@@ -84,6 +99,8 @@ export interface PerDiemDeps {
   homeHref?: string;
   /** T-1538: what the fee authorization entry row needs (member mode only): whether `billing.monthlyFee` is on, and the read that tells a live authorization. */
   fee?: { feeAuthorization: FeeAuthorizationApi; flagOn: () => Promise<boolean> };
+  /** T-1739: the sends of this account and whether one may be started (member mode only). */
+  send?: { api: Pick<PerDiemSendApi, 'sends' | 'cancelSend'>; p2pOn: () => Promise<boolean> };
 }
 
 export interface PerDiemModel {
@@ -103,6 +120,25 @@ export interface PerDiemModel {
   removeFunder(): Promise<void>;
   retry(): Promise<void>;
   goHome(): void;
+  /** T-1739: into the pay flow with this account as the source; nothing while it is not open or `p2p.enabled` is not on. */
+  send(): void;
+  /** A held send of the list, under one key until the server answers. */
+  cancelSend(sendId: string): Promise<void>;
+  /** Reads the list of sends again, and nothing else. */
+  retrySends(): Promise<void>;
+}
+
+/** How long a failed or returned send stays in the section. */
+const ENDED_SHOWN_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * T-1739: on the way is any send not over, a state this app does not know included; one that failed or came back stays for a week.
+ * A send carries no time it ended, so the week is counted from when it was made, by the server's clock; with no server time it stays.
+ */
+function inSection(s: PerDiemSend, serverNow: number): boolean {
+  if (s.state === 'settled' || s.state === 'cancelled') return false;
+  if (s.state !== 'failed' && s.state !== 'returned') return true;
+  return !(serverNow - Date.parse(s.createdAt) > ENDED_SHOWN_MS);
 }
 
 /** Most listing pages followed while looking for one funded enrolment. */
@@ -188,6 +224,60 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     if (confirmed?.enrolmentId === id) store.patch({ feeEntry });
   };
 
+  // T-1739. The newest read of the list is the one kept; a cancel key lasts until the server answers it.
+  let sendsSeq = 0;
+  const cancelKeys = new Map<string, string>();
+  /** Answers every send read, shown or not; undefined when the list could not be read. */
+  const readSends = async (id: string): Promise<PerDiemSend[] | undefined> => {
+    if (funder || !deps.send) return undefined;
+    const mine = ++sendsSeq;
+    try {
+      const r = await deps.send.api.sends(id);
+      const serverNow = r.serverTime === undefined ? Number.NaN : Date.parse(r.serverTime);
+      const items = r.items.filter((x) => inSection(x, serverNow));
+      if (mine === sendsSeq) store.patch({ sends: { status: 'ready', items } });
+      return [...r.items];
+    } catch {
+      if (mine === sendsSeq) store.patch({ sends: { status: 'failed' } });
+      return undefined;
+    }
+  };
+  const readP2p = async (id: string): Promise<void> => {
+    if (funder || !deps.send) return;
+    const p2p = await deps.send.p2pOn().catch(() => false);
+    if (confirmed?.enrolmentId === id) store.patch({ p2p });
+  };
+
+  const cancelSend = async (sendId: string) => {
+    const s = store.get();
+    const send = s.sends?.status === 'ready' ? s.sends.items.find((x) => x.id === sendId) : undefined;
+    if (funder || !deps.send || !confirmed || s.cancelling !== undefined || send?.state !== 'held') return;
+    const id = confirmed.enrolmentId;
+    const key = cancelKeys.get(sendId) ?? deps.newKey();
+    cancelKeys.set(sendId, key);
+    store.patch({ cancelling: sendId, sendsNotice: undefined });
+    try {
+      await deps.send.api.cancelSend(id, sendId, key);
+    } catch (e) {
+      if (definiteRefusal(e) || errorIs(e, { status: 409 })) cancelKeys.delete(sendId);
+      if (!errorIs(e, { status: 409 })) {
+        store.patch({ cancelling: undefined, sendsNotice: 'pay.perDiem.cancelFailed' });
+        if (definiteRefusal(e)) await readSends(id);
+        return;
+      }
+      // No longer held: it left, or was cancelled already. The list says which; unread, it can only be said that it left.
+      const now = (await readSends(id))?.find((x) => x.id === sendId)?.state;
+      const notice = now === 'cancelled' ? 'pay.perDiem.cancelled' : now === 'failed' || now === 'returned' ? undefined : 'pay.perDiem.onWay.left';
+      store.patch({ cancelling: undefined, sendsNotice: notice });
+      return;
+    }
+    cancelKeys.delete(sendId);
+    const list = store.get().sends;
+    store.patch({ cancelling: undefined, sendsNotice: 'pay.perDiem.cancelled', ...(list?.status === 'ready' ? { sends: { status: 'ready', items: list.items.filter((x) => x.id !== sendId) } } : {}) });
+    // A read asked before the cancel may still be out: this one is newer.
+    await readSends(id);
+  };
+
   const withMonth = (month: string): Pick<PerDiemState, 'month' | 'canNext'> => ({ month, canNext: month < current() });
 
   /** No amount survives a failed read. */
@@ -203,7 +293,7 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
         error: undefined,
         account: { status: r.account.status, balance: fromWire(r.account.balance), available: fromWire(r.account.available) },
         totals: { in: fromWire(r.totals.in), out: fromWire(r.totals.out), count: r.totals.count },
-        rows: r.rows.map((x) => ({ kind: x.kind, amount: fromWire(x.amount), postedAt: x.postedAt, ...(!funder && x.memo !== undefined ? { memo: x.memo } : {}), ...(!funder && x.leg !== undefined ? { leg: x.leg } : {}) })),
+        rows: r.rows.map((x) => ({ kind: x.kind, amount: fromWire(x.amount), postedAt: x.postedAt, ...(!funder && x.memo !== undefined ? { memo: x.memo } : {}), ...(!funder && x.leg !== undefined ? { leg: x.leg } : {}), ...(!funder && x.counterparty !== undefined ? { counterparty: x.counterparty } : {}), ...(!funder && x.untrusted?.['note'] !== undefined ? { note: x.untrusted['note'] } : {}) })),
         truncated: r.truncated === true,
       });
     } catch (e) {
@@ -250,7 +340,7 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     confirmed = undefined;
     // A freeze or unfreeze still in flight stays in flight: `busy` survives a reload so a second press cannot overlap it.
     funderSeq++;
-    store.set({ mode: 'loading', ...withMonth(month), truncated: false, card: 'none', busy: store.get().busy, needsStepUp: false, funderBusy: store.get().funderBusy, funderNeedsStepUp: false });
+    store.set({ mode: 'loading', ...withMonth(month), truncated: false, card: 'none', busy: store.get().busy, needsStepUp: false, funderBusy: store.get().funderBusy, funderNeedsStepUp: false, ...(store.get().cancelling !== undefined ? { cancelling: store.get().cancelling } : {}) });
     let item: Pick<MyPerDiem, 'enrolmentId'> & { institutionName: string; hasCard: boolean; memberName?: string | undefined } | undefined;
     try {
       if (funder) {
@@ -270,7 +360,7 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     if (!item) return store.patch({ mode: 'missing' });
     confirmed = item;
     store.patch({ institutionName: item.institutionName, ...(funder ? { memberName: item.memberName } : {}) });
-    const [, cardOff] = await Promise.all([readReport(item.enrolmentId, month), item.hasCard ? readCard(item.enrolmentId) : undefined, funder ? undefined : readFunder(item.enrolmentId), readFeeEntry(item.enrolmentId)]);
+    const [, cardOff] = await Promise.all([readReport(item.enrolmentId, month), item.hasCard ? readCard(item.enrolmentId) : undefined, funder ? undefined : readFunder(item.enrolmentId), readFeeEntry(item.enrolmentId), readSends(item.enrolmentId), readP2p(item.enrolmentId)]);
     if (cardOff === 'off') store.patch({ mode: 'off', ...noAmounts });
   };
 
@@ -385,6 +475,17 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     confirmFunder,
     removeFunder,
     retry: load,
+    send() {
+      const s = store.get();
+      if (funder || !confirmed || s.mode !== 'ready' || !s.p2p || s.account?.status !== 'open') return;
+      deps.router.push(href('/pay/recipient', { from: confirmed.enrolmentId, currency: 'USD' }));
+    },
+    cancelSend,
+    async retrySends() {
+      if (!confirmed) return;
+      store.patch({ sendsNotice: undefined });
+      await readSends(confirmed.enrolmentId);
+    },
     goHome() {
       deps.router.replace(deps.homeHref ?? '/(tabs)/home');
     },
