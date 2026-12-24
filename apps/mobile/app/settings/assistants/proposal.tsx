@@ -4,7 +4,7 @@
 // A card change is named with its values, or offers Decline only; a purchase's shop is unchecked text (T-1868).
 // What became of a proposal follows its status, and it is read again when its deadline passes here.
 // An approved send says where its money is only as far as the server said (T-1895).
-import { useEffect, useMemo, useState } from 'react';
+import { useContext, useEffect, useMemo, useState } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { fromWire, uuidv7 } from '@zuz/domain';
 import { useApi } from '../../../src/api.ts';
@@ -13,14 +13,19 @@ import { Banner, Button, Card, ListRow, Screen, Skeleton, Txt } from '../../../s
 import { Words } from '../../../src/components/ListRow.tsx';
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
-import { useParams } from '../../../src/navigation.ts';
+import { useParams, useRouter } from '../../../src/navigation.ts';
+import { ConsentGateContext } from '../../../src/consent.ts';
+import { createRefusals } from '../../../src/refusals.ts';
 import { useTheme } from '../../../src/theme.ts';
 import { actionable, canApprove, createProposalModel, fmt, limitNow, nameable, namedChange, sendLine, sentence, stateLine, timeLeft, type ProposalModel } from './proposal.model.ts';
 
 export function useProposalModel(): ProposalModel {
   const api = useApi();
   const now = useNow();
-  return useMemo(() => createProposalModel({ proposals: api.proposals, pay: api.pay, newKey: uuidv7, now }), [api, now]);
+  const router = useRouter();
+  const gate = useContext(ConsentGateContext);
+  const locale = useLocale();
+  return useMemo(() => createProposalModel({ refusals: createRefusals({ gate, router, locale }), proposals: api.proposals, pay: api.pay, newKey: uuidv7, now }), [api, now, router, gate, locale]);
 }
 
 export default function ProposalScreen() {
@@ -34,6 +39,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
   const now = useNow()();
   const th = useTheme();
   const { width } = useWindowDimensions();
+  useEffect(() => model.attach(), [model]);
   useEffect(() => {
     void model.load().then(() => (initialId ? model.open(initialId) : undefined));
   }, [model, initialId]);

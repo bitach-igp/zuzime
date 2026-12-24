@@ -7,6 +7,7 @@ import { money, parseMajor, toDecimal, toWire, type Currency } from '@zuz/domain
 import { errorIs, type Account, type AutoReloadApi, type AutoReloadRule, type SavedPaymentMethod } from '../../src/api.ts';
 import type { CopyKey } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
+import type { Refusals } from '../../src/refusals.ts';
 
 export type ReloadMethod = AutoReloadRule['method'];
 export const RELOAD_METHODS: readonly ReloadMethod[] = ['card', 'apple_pay', 'google_pay'];
@@ -41,6 +42,8 @@ export interface AutoReloadDeps {
   accounts: () => Promise<{ items: readonly Account[] }>;
   newKey: () => string;
   capabilities?: () => Promise<{ features: Readonly<Record<string, boolean>> }>;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals;
 }
 
 export function problemFor(e: unknown): Problem | 'stepUp' | 'off' | 'none' {
@@ -65,10 +68,14 @@ export interface AutoReloadModel {
   /** Saves the rule as off, with its amounts kept. */
   turnOff(): Promise<void>;
   stepUpDone(): void;
+  /** The screen is up; the returned call says it was left: a refusal of an earlier press then moves nobody. */
+  attach(): () => void;
 }
 
 export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
   const store = createStore<AutoReloadState>({ mode: 'loading', accounts: [], purse: 'USD', thresholdText: '', targetText: '', method: 'card', savedMethods: [], enabled: false, busy: false, needsStepUp: false });
+  /** Moves each time the screen is left. */
+  let screen = 0;
   const accountFor = (c: Currency): Account | undefined => store.get().accounts.find((a) => a.currency === c);
   /** An edit is a new attempt. */
   const edited = (patch: Partial<AutoReloadState>) => store.patch({ ...patch, attemptKey: undefined, error: undefined, notice: undefined, needsStepUp: false });
@@ -114,11 +121,14 @@ export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
     if (!account) return store.patch({ error: { key: 'common.error.generic' } });
     const key = s.attemptKey ?? deps.newKey();
     store.patch({ busy: true, attemptKey: key, error: undefined, notice: undefined });
+    const asked = screen;
     try {
       const rule = await deps.reload.set(account.id, { enabled, method: s.method, paymentMethodId: s.paymentMethodId, threshold: toWire(threshold), target: toWire(target) }, key);
       show(rule);
       store.patch({ busy: false, needsStepUp: false, attemptKey: undefined, notice: { key: enabled ? 'reload.saved.on' : 'reload.saved.off' } });
     } catch (e) {
+      const next = asked === screen ? deps.refusals?.handle(e, '/fund/auto-reload') : undefined;
+      if (next !== undefined) return store.patch({ busy: false, error: next === 'routed' ? undefined : next });
       const p = problemFor(e);
       if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
       if (p === 'off') return store.patch({ busy: false, mode: 'off' });
@@ -166,6 +176,12 @@ export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
 
     save: () => submit(true),
     turnOff: () => submit(false),
+
+    attach() {
+      return () => {
+        screen += 1;
+      };
+    },
 
     stepUpDone() {
       store.patch({ needsStepUp: false });

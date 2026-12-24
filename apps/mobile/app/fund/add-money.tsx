@@ -1,11 +1,13 @@
 // P07 add money, one-time (T-0524): who, how much, which purse, how to pay; the club-rate quote when the
 // purse is the other currency; the receipt with both amounts, the rate version and, for ACH, the hold.
-import { useEffect, useMemo } from 'react';
+import { useContext, useEffect, useMemo } from 'react';
 import { View } from 'react-native';
 import { uuidv7, type Currency } from '@zuz/domain';
 import { subjectOf, useApi, type Load } from '../../src/api.ts';
 import { onAppActive } from '../../src/app-active.ts';
 import { pendingLoad } from '../../src/pending-load.ts';
+import { ConsentGateContext } from '../../src/consent.ts';
+import { createRefusals } from '../../src/refusals.ts';
 import { useSession } from '../../src/session.ts';
 import { useParams, useRouter } from '../../src/navigation.ts';
 import { FLOW_HOME, useFlowEnd } from '../../src/flow-end.ts';
@@ -34,7 +36,10 @@ export function useAddMoneyModel(): AddMoneyModel {
   const now = useNow();
   const opener = useOpener();
   const session = useSession();
-  return useMemo(() => createAddMoneyModel({ fund: api.fund, perDiem: api.perDiem, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()), onActive: (listener) => onAppActive(listener) }), [api, now, opener, session]);
+  const router = useRouter();
+  const gate = useContext(ConsentGateContext);
+  const locale = useLocale();
+  return useMemo(() => createAddMoneyModel({ refusals: createRefusals({ gate, router, locale }), fund: api.fund, perDiem: api.perDiem, fx: api.fx, capabilities: () => api.club.getCapabilities(), opener, newKey: uuidv7, now, pending: pendingLoad, partyId: () => subjectOf(session.accessToken()), onActive: (listener) => onAppActive(listener) }), [api, now, opener, session, router, gate, locale]);
 }
 
 export default function AddMoneyScreen() {

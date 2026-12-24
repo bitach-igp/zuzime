@@ -1,5 +1,5 @@
 // M26 eSIM plans + checkout confirm. Edge: device not eSIM-capable; empty; feature off.
-import { useEffect, useMemo } from 'react';
+import { useContext, useEffect, useMemo } from 'react';
 import { format, type Money } from '@zuz/domain';
 import { subjectOf, useApi } from '../../src/api.ts';
 import { useSession } from '../../src/session.ts';
@@ -12,6 +12,8 @@ import { useStore } from '../../src/model.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { useFlowEnd } from '../../src/flow-end.ts';
+import { ConsentGateContext } from '../../src/consent.ts';
+import { createRefusals } from '../../src/refusals.ts';
 import { createEsimModel, heldPurchases, type EsimModel, type HeldOrder, type Receipt } from './esim.model.ts';
 import { uuidv7 } from '@zuz/domain';
 
@@ -22,9 +24,11 @@ export function useEsimModel(): EsimModel {
   const router = useRouter();
   const now = useNow();
   const session = useSession();
+  const gate = useContext(ConsentGateContext);
+  const locale = useLocale();
   return useMemo(
-    () => createEsimModel({ club: api.club, esim: api.esim, device, opener, router, now, newKey: uuidv7, member: () => subjectOf(session.accessToken()) ?? '' }),
-    [api, device, opener, router, now, session],
+    () => createEsimModel({ refusals: createRefusals({ gate, router, locale }), club: api.club, esim: api.esim, device, opener, router, now, newKey: uuidv7, member: () => subjectOf(session.accessToken()) ?? '' }),
+    [api, device, opener, router, now, session, gate, locale],
   );
 }
 
@@ -104,7 +108,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
         }
       >
         {bought}
-        {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
+        {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} /> : null}
         <Card>
           <ListRow title={t(c.creditApplied ? 'checkout.fullPrice' : 'checkout.price', locale)} trailing={format(c.plan.price, intlLocale(locale))} />
           <ListRow title={t('checkout.total', locale)} trailing={format(c.total, intlLocale(locale))} last />
