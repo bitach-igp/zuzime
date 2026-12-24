@@ -22,6 +22,7 @@ const MIN = 60_000;
 const HOUR = 60 * MIN;
 const DAY = 24 * HOUR;
 const IBAN = 'IL620108000000099999999';
+const OTHER_IBAN = 'IL070108000000012345678';
 const FUNDS = 2_000_000n;
 /** One approver, no cool-off needed once the payee is known. */
 const SMALL = 100_000n;
@@ -66,8 +67,8 @@ function service(stopAfter = 0): { payouts: PayoutService; stopped: () => boolea
   return { stopped: () => stopped, payouts: new PayoutService({ db: base, port, ledger, accounts: new AccountService(base, ledger), transfers: new TransferService(base, 'IL'), approvals: new ApprovalService(base), noticeGate, flags, provider: 'simulator', kyb: s.kybGate, payoutAccounts: s.payoutAccounts, identity: s.identity, staffOf: s.staffOf }) };
 }
 
-type Block = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed';
-const BLOCKS: Block[] = ['recovery_hold', 'not_finance_staff', 'kyb_closed'];
+type Block = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed' | 'account_changed';
+const BLOCKS: Block[] = ['recovery_hold', 'not_finance_staff', 'kyb_closed', 'account_changed'];
 const restrict = (partyId: string, ms: number) => app.services.identity.setRestriction(partyId, new Date(now.getTime() + ms).toISOString(), 'otp_recovery');
 
 /** A payer with money: an institution with two finance members, or a member; and the one payout asked for. */
@@ -108,11 +109,13 @@ async function start(minor = SMALL, o: { member?: boolean; known?: boolean } = {
     block: async (kind: Block) => {
       if (kind === 'recovery_hold') await restrict(requester, 30 * DAY);
       else if (kind === 'not_finance_staff') await db.query(`update org.staff set role = 'admin' where party_id = $1`, [a]);
+      else if (kind === 'account_changed') await verifiedPayoutAccount(db, party, OTHER_IBAN, 'Yeshivat Example');
       else await decideKyb(db, party, 'rejected');
     },
     unblock: async (kind: Block) => {
       if (kind === 'recovery_hold') await restrict(requester, -MIN);
       else if (kind === 'not_finance_staff') await db.query(`update org.staff set role = 'finance' where party_id = $1`, [a]);
+      else if (kind === 'account_changed') await verifiedPayoutAccount(db, party, IBAN, 'Yeshivat Example');
       else await decideKyb(db, party);
     },
     request: async () => app.services.approvals.find('payout', (await live()).id),
@@ -384,5 +387,151 @@ describe('one that waits for a check with money set aside goes to a person once 
     advance(31 * MIN);
     await expect(p.sweep()).resolves.toMatchObject({ waiting: 'review' });
     expect((await p.cases()).map((c) => c['reason']).sort()).toEqual(['no_answer', 'not_allowed']);
+  });
+});
+
+/** A later payout account record that no second compliance member has approved yet. */
+const waitingAccount = (party: string, iban: string) =>
+  db.query(`insert into org.payout_account (id, institution_id, idempotency_key, currency, iban, holder_name, evidence_ref, recorded_by, recorded_at) values ($1, $2, $3, 'ILS', $4, 'Yeshivat Example', 'test fixture', $5, now())`, [uuidv7(), party, `t2102-${uuidv7()}`, iban, uuidv7()]);
+const attempts = async (p: Payout) => (await rows<{ n: number }>(`select count(*)::int as n from ops.workflow_marker where kind = 'payout_attempt' and subject_id = $1`, [(await p.live()).id]))[0]!.n;
+
+describe('an institution payout goes only to the account verified when it is sent (T-2102, TST-INS-012)', () => {
+  it.each([IBAN, OTHER_IBAN])('nothing is sent while a later account record waits for its second approval (%s)', async (iban) => {
+    const p = await unsent();
+    await waitingAccount(p.party, iban);
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed', blocked: 'account_changed' });
+    expect([p.asked(), await p.journals(), await p.balances()]).toEqual([0, [], { institution_master: FUNDS }]);
+  });
+
+  it('one with nothing set aside ends after a day while another account is verified, with no money moved', async () => {
+    const p = await unsent();
+    await p.block('account_changed');
+    advance(24 * HOUR);
+    expect(await p.sweep()).toMatchObject({ transfer: { state: 'failed', failureCode: 'PAYOUT_FAILED' } });
+    expect([p.asked(), await p.journals(), await p.balances()]).toEqual([0, [], { institution_master: FUNDS }]);
+  });
+});
+
+/** The payout journal is posted and the rail has not been asked: a run stopped between the two. */
+const posted = (minor = SMALL, member = false) =>
+  stopWhen(() => start(minor, { member, known: true }), async (p) => (await p.journals()).includes('settle') && (await attempts(p)) === 0);
+
+describe('a posted payout the rail was never asked for goes only after the checks and the flag (T-2102, TST-PO-002)', () => {
+  const sentOnce = async (p: Payout) => {
+    advance(6 * MIN);
+    await p.sweep();
+    await p.sweep();
+    expect([p.asked(), (await p.journals()).filter((k) => k === 'settle')]).toEqual([1, ['settle']]);
+  };
+
+  it.each(BLOCKS)('%s: the sweep and a repeat send nothing while it does not hold, then it goes once', async (kind) => {
+    const p = await posted();
+    await p.block(kind);
+    if (kind === 'kyb_closed') await expect(p.ask(p.b)).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    else await p.ask(p.b);
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed', blocked: kind });
+    expect([p.asked(), await p.journals()]).toEqual([0, ['settle']]);
+    await p.unblock(kind);
+    await sentOnce(p);
+  });
+
+  it.each([true, false])('with payouts.nium off it waits; with it on it goes once (member: %s)', async (member) => {
+    const p = await posted(SMALL, member);
+    on = false;
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'switched_off' });
+    expect([p.asked(), await p.journals()]).toEqual([0, ['settle']]);
+    on = true;
+    await sentOnce(p);
+  });
+
+  it('one that waits for a check a day after its journal, with no reserve, goes to a person once', async () => {
+    const p = await posted();
+    await p.block('account_changed');
+    advance(23 * HOUR);
+    await p.sweep();
+    expect(await p.cases()).toEqual([]);
+    advance(HOUR);
+    await p.sweep();
+    await p.sweep();
+    expect(await p.cases()).toMatchObject([{ reason: 'not_allowed', check: 'account_changed' }]);
+    expect([p.asked(), await p.journals()]).toEqual([0, ['settle']]);
+  });
+});
+
+describe('the case of a payout not allowed, and one with no requester (T-2102, TST-PO-002)', () => {
+  /** Runs `during` at the read of the journal's provider, the last one before the case takes the payout's row. */
+  const beforeTheCase = async (during: () => Promise<unknown>, turn: () => Promise<unknown>) => {
+    const query = db.query.bind(db);
+    let ran = false;
+    const spy = vi.spyOn(db, 'query').mockImplementation(async (t: string, args?: readonly unknown[]) => {
+      if (!ran && t.includes(`metadata->>'provider'`)) {
+        ran = true;
+        await during();
+      }
+      return query(t, args);
+    });
+    try {
+      await turn();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(ran).toBe(true);
+  };
+
+  it('no case is opened for a payout another run sent before the case took the row', async () => {
+    const p = await start(BIG);
+    await p.ask();
+    await p.block('not_finance_staff');
+    await p.decide(p.b);
+    advance(DAY);
+    await beforeTheCase(async () => {
+      await p.unblock('not_finance_staff');
+      await service().payouts.resume(await p.live(), now);
+    }, p.sweep);
+    expect([p.asked(), await p.journals()]).toEqual([1, ['reserve', 'settle']]);
+    expect(await p.cases()).toEqual([]);
+  });
+
+  it('no case is opened for a payout whose money went back before the case took the row', async () => {
+    const p = await start(COOLS, { member: true });
+    await p.ask();
+    await p.block('recovery_hold');
+    advance(COOL_OFF_MS);
+    // The member's cancel stops once the reserve is back, before the state is recorded.
+    await beforeTheCase(async () => service(1).payouts.cancel((await p.live()).id, p.party, now).catch(() => undefined), p.sweep);
+    expect([await p.journals(), (await p.live()).state]).toEqual([['reserve', 'unreserve'], 'pending_hold']);
+    expect(await p.cases()).toEqual([]);
+  });
+
+  /** A payout with no requester recorded, cooling off. */
+  const nobodys = async () => {
+    const p = await start(BIG);
+    const t = await app.services.transfers.create({ idempotencyKey: p.key, kind: 'payout', fromPartyId: p.party, amount: p.amount, note: 'roof' }, now);
+    await putMarker(db, { kind: 'payout_payee', subjectId: t.id, value: p.payeeId });
+    const held = await service().payouts.coolOff(t, now);
+    return { p, held };
+  };
+
+  it('with its money set aside it goes to a person once, a day after that, and no money moves', async () => {
+    const { p, held } = await nobodys();
+    await service().payouts.reserve(held, p.input(), now);
+    advance(23 * HOUR);
+    await p.sweep();
+    expect(await p.cases()).toEqual([]);
+    advance(HOUR);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed' });
+    await p.sweep();
+    expect(await p.cases()).toMatchObject([{ reason: 'not_allowed', check: 'no_requester' }]);
+    expect([p.asked(), await p.journals(), await p.balances()]).toEqual([0, ['reserve'], { institution_master: FUNDS - BIG, payout_reserve: BIG }]);
+  });
+
+  it('cooling off with nothing set aside it ends after a day, with no money moved', async () => {
+    const { p } = await nobodys();
+    advance(24 * HOUR);
+    expect(await p.sweep()).toMatchObject({ transfer: { state: 'failed', failureCode: 'PAYOUT_FAILED' } });
+    expect([p.asked(), await p.journals(), await p.cases(), await p.balances()]).toEqual([0, [], [], { institution_master: FUNDS }]);
   });
 });

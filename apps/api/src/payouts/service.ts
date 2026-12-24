@@ -25,7 +25,8 @@
 // A payout the bank has is also read by the worker until it ends (T-2020, `follow.ts`): a final answer goes through `answer`, the path of a message.
 //
 // An institution's payout keeps the person who asked for it, written with its transfer (T-2026); no later step takes another. A payout not yet sent
-// (it has no payout journal) goes only while the checks of its request hold, read again by the run that would send it: `blocked`.
+// (the rail was never asked for it: `asked`) goes only while the checks of its request hold, read again by the run that would send it: `blocked`.
+// An institution's also goes only to the payout account verified then (T-2102).
 //
 // `runPayout` is the deterministic body over `PayoutActivities`, so the scheduler (ADR-002) runs it
 // and tests drive it without a vendor; `PayoutService` is both the activities and the HTTP-facing entry.
@@ -89,7 +90,7 @@ export const HELD_CASE = 'payout_outcome_unknown';
  */
 export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs' | 'not_allowed';
 /** A check of a payout's request that does not hold now (T-2026). */
-export type SendBlock = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed';
+export type SendBlock = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed' | 'account_changed';
 /** A payout that waits for one of them this long after its money was set aside goes to a person. */
 export const NOT_ALLOWED_AFTER_MS = 24 * 60 * 60_000;
 /** An error's code as a case may carry it: letters and underscores, or a five-character SQLSTATE; never the error's text. */
@@ -383,7 +384,7 @@ interface Deps {
   /** An institution's payout waits on its KYB decision (T-0621); a member's does not. */
   kyb: Pick<KybGate, 'require' | 'allows'>;
   /** An institution pays out only to its own verified account (T-0623, REQ-INS-012). */
-  payoutAccounts: Pick<PayoutAccounts, 'requirePayee'>;
+  payoutAccounts: Pick<PayoutAccounts, 'requirePayee' | 'active'>;
   /** The requester's account recovery hold, and for an institution's payout their staff row, read before it is sent (T-2026). */
   identity: Pick<IdentityRepository, 'getRestriction'>;
   staffOf: StaffOf;
@@ -595,7 +596,25 @@ export class PayoutService implements PayoutActivities {
     if (source.kind === 'member') return undefined;
     const staff = await this.d.staffOf(requester);
     if (staff?.institutionId !== institutionId || staff.role !== 'finance') return 'not_finance_staff';
-    return (await this.d.kyb.allows(institutionId, 'payouts')) ? undefined : 'kyb_closed';
+    if (!(await this.d.kyb.allows(institutionId, 'payouts'))) return 'kyb_closed';
+    return (await this.toVerifiedAccount(institutionId, transfer.id)) ? undefined : 'account_changed';
+  }
+
+  /** The payout's payee is the institution's verified payout account as it stands now. A payout with no payee recorded cannot be sent at all. */
+  private async toVerifiedAccount(institutionId: string, transferId: string): Promise<boolean> {
+    const payeeId = await this.payeeIdOf(transferId);
+    if (payeeId === undefined) return true;
+    const payee = (await this.d.db.query<{ iban: string }>('select iban from ops.payee where id = $1', [payeeId])).rows[0];
+    return payee?.iban === (await this.d.payoutAccounts.active(institutionId))?.iban;
+  }
+
+  /** The rail was asked for this payout (an attempt is recorded before each call) or has it: from then it is followed whatever the checks and the flag say. */
+  private async asked(transfer: Transfer, db: Pick<SqlClient, 'query'> = this.d.db): Promise<boolean> {
+    const r = await db.query<{ asked: boolean }>(
+      `select exists (select 1 from ops.workflow_marker where kind = $1 and subject_id = $2) or exists (select 1 from ops.external_ref where entity_type = 'transfer' and entity_id = $3) as asked`,
+      [ATTEMPT_KIND, transfer.id, transfer.id],
+    );
+    return r.rows[0]!.asked;
   }
 
   async atRail(transfer: Transfer): Promise<boolean> {
@@ -676,13 +695,14 @@ export class PayoutService implements PayoutActivities {
    * `not_allowed`, so that none hides another. `none`, and nothing opened, for a payout that has ended, or whose last step (its row's, a journal's, the end of its cool-off, its approval's
    * decision or expiry) is younger than `after`. A case that is there already, open or decided, stands (`there`). `reference`: the rail's id of the payout.
    */
-  async openHeldCase(transfer: Transfer, reason: HeldReason, now: Date, about: { error?: unknown; after?: number; reference?: string; check?: SendBlock } = {}): Promise<'opened' | 'there' | 'none'> {
+  async openHeldCase(transfer: Transfer, reason: HeldReason, now: Date, about: { error?: unknown; after?: number; reference?: string; check?: SendBlock | 'no_requester' } = {}): Promise<'opened' | 'there' | 'none'> {
     const { after = 0, reference, check } = about;
     const provider = (await this.providerOf(transfer)) ?? this.d.provider;
     const code = (about.error as { code?: unknown } | undefined)?.code;
     return this.d.db.transaction(async (tx) => {
-      const { state } = await lockedPayout(tx, transfer);
+      const { state, posted } = await lockedPayout(tx, transfer);
       if (state === 'missing' || TERMINAL_STATES.has(state)) return 'none';
+      if (reason === 'not_allowed' && !(await this.waitsSetAside(tx, transfer, posted, now))) return 'none';
       if (after > 0) {
         const last = await tx.query<{ at: string | Date }>(
           `select greatest(t.updated_at, t.hold_releases_at, a.decided_at, case when a.expires_at <= $3 then a.expires_at end,
@@ -701,6 +721,17 @@ export class PayoutService implements PayoutActivities {
       });
       return opened ? 'opened' : 'there';
     });
+  }
+
+  /**
+   * A payout not allowed goes to a person when its money has been set aside for a day and the rail was never asked for it (T-2026). Read under
+   * the payout's row lock: one sent, or whose ending began, since the caller's look gets no case.
+   */
+  private async waitsSetAside(tx: SqlClient, transfer: Transfer, posted: PayoutJournals, now: Date): Promise<boolean> {
+    const aside = posted.reserve ?? posted.settle;
+    if (!standing(aside) || posted.settle?.reversed || (await this.asked(transfer, tx))) return false;
+    const at = (await tx.query<{ effective_at: string | Date }>('select effective_at from ledger.journal where id = $1', [aside.id])).rows[0]!.effective_at;
+    return now.getTime() - new Date(at).getTime() >= NOT_ALLOWED_AFTER_MS;
   }
 
   /**
@@ -912,8 +943,8 @@ export class PayoutService implements PayoutActivities {
 
   async submit(transfer: Transfer, input: PayoutInput, workflowId: string, now: Date, answersRequest = false): Promise<{ transfer: Transfer; payout?: VendorPayout; blocked?: SendBlock }> {
     let t = transfer;
-    // The payout journal is what makes it sent: one that has it is followed and finished whatever the checks say (T-2026).
-    const blocked = (await payoutJournals(this.d.db, t)).settle ? undefined : await this.blocked(t, now);
+    // One the rail was asked for is followed and finished whatever the checks say (T-2026); a posted journal alone does not send it (T-2102).
+    const blocked = (await this.asked(t)) ? undefined : await this.blocked(t, now);
     if (blocked) return { transfer: (await this.d.transfers.get(t.id))!, blocked };
     const sent = await this.postPayout(t, input, now);
     // It ended before the journal (another run's cancel, refusal or expiry), or while an earlier journal was being answered: the rail is not asked.
@@ -1460,8 +1491,9 @@ export class PayoutService implements PayoutActivities {
     const posted = await payoutJournals(this.d.db, t);
     const source = await this.sourceOf(t);
     // Nothing was set aside for a member's, for an institution's that has no approval yet, or for an approved one that a check keeps from being sent:
-    // it goes on for a day while its payee is known, and else ends, unless another run has reserved or sent it.
-    if (!posted.settle && !posted.reserve && t.state !== 'pending_hold') {
+    // it goes on for a day while its payee is known, and else ends, unless another run has reserved or sent it. One with no requester never goes on,
+    // so it ends after that day from a cool-off too.
+    if (!posted.settle && !posted.reserve && (t.state !== 'pending_hold' || !source)) {
       const req = source?.kind === 'institution' ? await this.d.approvals.find('payout', t.id) : undefined;
       const stays = req?.approvals && !(req.status === 'approved' && (await this.blocked(t, now)));
       if (!stays && (now.getTime() - Date.parse(t.createdAt) >= GOES_ON_WITHIN_MS || (await this.payeeIdOf(t.id)) === undefined)) {
@@ -1472,23 +1504,20 @@ export class PayoutService implements PayoutActivities {
     // An ending that is due comes first: a run would ask for an approval that has run out once more.
     const ended = (await this.finishReturned(t, now)) ?? (posted.settle ? undefined : await this.expireIfDue(t, now));
     if (ended) return { workflowId, transfer: ended, replayed: true };
-    // No requester is recorded: it waits for the day's end above.
-    if (!source) return { workflowId, transfer: t, waiting: 'not_allowed', replayed: true };
-    if (askRail && (posted.settle || (await this.d.flags.isOn(PAYOUT_FLAG)))) {
+    // No requester is recorded: it waits for the day's end above, and with its money set aside a person looks at it.
+    if (!source) {
+      await this.openHeldCase(t, 'not_allowed', now, { check: 'no_requester' });
+      return { workflowId, transfer: t, waiting: 'not_allowed', replayed: true };
+    }
+    if (askRail && ((await this.asked(t)) || (await this.d.flags.isOn(PAYOUT_FLAG)))) {
       const run = await runPayout(this, await this.inputFor(t), workflowId, now);
-      if (run.blocked) await this.openNotAllowed(run.transfer, run.blocked, now);
+      // No money moves by the case (T-2026).
+      if (run.blocked) await this.openHeldCase(run.transfer, 'not_allowed', now, { check: run.blocked });
       return run;
     }
     // The rail is down, or payouts are off and this one was not sent: it waits where it stands, and a reserve that is due is posted.
     const gone = t.state === 'pending_hold' ? await this.reserve(t, await this.inputFor(t), now) : undefined;
     return { workflowId, transfer: gone ?? t, ...(gone ? {} : { waiting: askRail ? ('switched_off' as const) : ('rail_down' as const) }), replayed: true };
-  }
-
-  /** One that waits for a check of its request a day after its money was set aside goes to a person, once. No money moves by the case (T-2026). */
-  private async openNotAllowed(transfer: Transfer, check: SendBlock, now: Date): Promise<void> {
-    const aside = await this.d.db.query<{ effective_at: string | Date }>(`select effective_at from ledger.journal where idempotency_key = $1`, [reserveKey(transfer.idempotencyKey)]);
-    if (!aside.rows[0] || now.getTime() - new Date(aside.rows[0].effective_at).getTime() < NOT_ALLOWED_AFTER_MS) return;
-    await this.openHeldCase(transfer, 'not_allowed', now, { check });
   }
 
   private async payeeIdOf(transferId: string): Promise<string | undefined> {
