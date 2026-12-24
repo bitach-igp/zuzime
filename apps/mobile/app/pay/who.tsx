@@ -9,7 +9,7 @@ import { Banner, Button, Card, ListRow, Screen, TextField, Txt } from '../../src
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { PerDiemNotice, usePayModel } from './index.tsx';
-import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, QUALIFICATION_BASES, WHO_NAME_MAX, whoStepsOf, type PayModel } from './pay.model.ts';
+import { CONTEXT_CATEGORIES, CONTEXT_CONNECTION_MAX, orgProblemKey, QUALIFICATION_BASES, WHO_NAME_MAX, whoStepsOf, type PayModel } from './pay.model.ts';
 
 export default function WhoScreen() {
   return <WhoView model={usePayModel()} />;
@@ -111,7 +111,7 @@ export function WhoView({ model }: { model: PayModel }) {
         ) : null}
         {orgs.status === 'failed' || (orgs.status === 'ready' && orgs.items.length === 0) ? (
           <>
-            <Banner tone="warning" body={t(orgs.status === 'failed' ? 'pay.org.failed' : 'pay.org.empty', locale)} testID="who-org-unavailable" />
+            <Banner tone="warning" body={t(orgProblemKey(s), locale)} testID="who-org-unavailable" />
             <Button label={t('pay.org.retry', locale)} variant="secondary" onPress={() => void model.loadOrganizations()} testID="who-org-retry" />
           </>
         ) : null}

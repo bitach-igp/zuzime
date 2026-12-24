@@ -832,3 +832,159 @@ describe.each(['en', 'he'] as const)('the summary of the steps is a line of labe
     expect(Array.from(summary.children).map((e) => e.textContent)).toEqual(['Avi', COPY[locale]['profile.category.camper'], COPY[locale]['pay.basis.volunteering'], 'Org A', formatMoney({ minor: '5000', currency: 'ILS' }, locale)]);
   });
 });
+
+// T-2041: `pay.org.failed` says nothing was sent, so it is never beside a per-diem payment that has left.
+describe.each(['en', 'he'] as const)('an organization list that fails beside a per-diem payment (T-2041, %s)', (locale) => {
+  const copy = COPY[locale] as Record<string, string>;
+  const failed = copy['pay.org.failed']!;
+
+  /** A sheet whose `who` step is done. `orgs` then holds every later read of the list until `fail` is called. */
+  async function world(over: Parameters<typeof diemWorld>[0] = {}) {
+    const d = diemWorld(over);
+    const sends = d.run();
+    let done = false;
+    const waiting: (() => void)[] = [];
+    const list = { fails: false };
+    const organizations = async () => {
+      if (!done) return { items: [{ id: ORG_A, name: 'Org A' }] };
+      if (!list.fails) await new Promise<void>((resolve) => waiting.push(resolve));
+      throw new Error('down');
+    };
+    const pay = { organizations, listAccounts: async () => ({ items: [] }), listRequests: async () => ({ items: [] }), resolveRecipient: async () => ({ partyId: BOB, displayName: 'Bob E.', canReceive: true }), preview: async (i: { amount: unknown }) => ({ amount: i.amount }), send: async () => Promise.reject(new Error('never')) } as unknown as PayApi;
+    const router = memoryRouter('/pay/who');
+    const handoff = createWhoHandoff();
+    const mountView = async (view: 'confirm' | 'who' | 'inbox', source: string | undefined = DIEM) => {
+      done = false;
+      const model = createPayModel({ pay, router, newKey: () => 'k-1', now: () => new Date(), me: ME, whoHandoff: handoff, capabilities: wizard, locale, perDiem: { api: d.api, sends }, names: new Map() }, { recipient: BOB, amountText: '50', currency: source ? 'USD' : 'ILS', ...(source ? { source } : {}) });
+      await model.loadContext();
+      await model.loadOrganizations();
+      model.setWhoName('Avi');
+      model.setContextCategory('camper');
+      model.setContextConnection('Camp');
+      model.setQualificationBasis('volunteering');
+      model.goWhoNext();
+      done = true;
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={router}>{view === 'confirm' ? <ConfirmView model={model} /> : view === 'who' ? <WhoView model={model} /> : <InboxView model={model} me={ME} />}</RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      return model;
+    };
+    const fail = async () => {
+      list.fails = true;
+      await act(async () => void waiting.splice(0).forEach((f) => f()));
+    };
+    const earlier = () => sends.send({ enrolmentId: DIEM, body: { toPartyId: BOB, amount: { minor: '100', currency: 'USD' } } });
+    return { d, sends, list, mountView, fail, earlier };
+  }
+
+  it('before anything is sent, the sheet says it as it is', async () => {
+    const w = await world();
+    w.list.fails = true;
+    await w.mountView('confirm');
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(failed);
+  });
+
+  it.each([
+    ['settled', sendAt('settled')],
+    ['pending', sendAt('pending')],
+    ['held', sendAt('held', { holdReleasesAt: '2026-12-25T09:00:00Z' })],
+    ['unanswered', 'lost'],
+  ] as const)('this sheet\'s own send, %s: the banner is gone when the list fails after it left', async (_name, send) => {
+    const w = await world({ send });
+    await w.mountView('confirm');
+    await press('confirm-send');
+    expect(w.d.calls).toContain('send');
+    await w.fail();
+    expect(screen.queryByTestId('confirm-org-unavailable')).toBeNull();
+    expect(text()).not.toContain(failed);
+  });
+
+  it('while the send is out, the words are not said', async () => {
+    const w = await world({ send: 'waits' });
+    await w.mountView('confirm');
+    await press('confirm-send');
+    await w.fail();
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it.each([
+    ['the per-diem sheet', 'confirm', DIEM, 'confirm'],
+    ['a purse sheet', 'confirm', 'purse', 'confirm'],
+    ['the who screen', 'who', DIEM, 'who'],
+  ] as const)('an earlier payment shown on %s: the list is still reported and retried, without the words', async (_name, view, source, id) => {
+    const w = await world();
+    await w.earlier();
+    w.list.fails = true;
+    await w.mountView(view, source);
+    expect(screen.getByTestId('diem-kept')).toBeTruthy();
+    expect(screen.getByTestId(`${id}-org-unavailable`).textContent).toBe(copy['pay.org.notLoaded']);
+    expect(screen.getByTestId(`${id}-org-retry`)).toBeTruthy();
+    expect(text()).not.toContain(failed);
+    // Once the member has closed it, no payment is beside the banner.
+    await press('diem-dismiss');
+    expect(screen.getByTestId(`${id}-org-unavailable`).textContent).toBe(failed);
+  });
+
+  it.each(['confirm', 'who'] as const)('a payment with no answer, found on the %s screen: the words are not said', async (view) => {
+    const w = await world({ send: 'lost' });
+    await w.earlier();
+    w.list.fails = true;
+    await w.mountView(view);
+    expect(screen.getByTestId('diem-locked')).toBeTruthy();
+    expect(screen.getByTestId(`${view}-org-unavailable`).textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it('payments listed as still on their way, before another one: the words are not said', async () => {
+    const w = await world();
+    w.d.api.sends = async () => ({ items: [sendAt('pending') as never] });
+    await w.mountView('confirm');
+    await press('confirm-send');
+    await w.fail();
+    expect(screen.getByTestId('diem-others')).toBeTruthy();
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it('earlier sends shown before another one: the words are not said', async () => {
+    const w = await world();
+    w.list.fails = true;
+    const model = await w.mountView('confirm');
+    await act(async () => model.store.patch({ repeat: { amount: { minor: '5000', currency: 'USD' }, sends: [{ id: 's0', state: 'settled', amount: { minor: '5000', currency: 'USD' }, at: '2026-12-24T00:00:00Z' }], unread: [] } as never }));
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it('an answered payment the record could not let go of: the words are not said', async () => {
+    const w = await world();
+    await w.earlier();
+    w.d.items.set = () => w.d.items;
+    await w.sends.acknowledge(1);
+    w.list.fails = true;
+    await w.mountView('confirm');
+    expect(screen.getByTestId('diem-unwritable')).toBeTruthy();
+    expect(screen.getByTestId('confirm-org-unavailable').textContent).toBe(copy['pay.org.notLoaded']);
+    expect(text()).not.toContain(failed);
+  });
+
+  it('the inbox shows the payment and no words about the list', async () => {
+    const w = await world();
+    await w.earlier();
+    w.list.fails = true;
+    const model = await w.mountView('inbox');
+    await act(() => model.loadOrganizations());
+    expect(model.store.get().who.organizations.status).toBe('failed');
+    expect(screen.getByTestId('diem-kept')).toBeTruthy();
+    expect(text()).not.toContain(failed);
+  });
+
+  it('the words that replace it say nothing about a send', () => {
+    expect(copy['pay.org.notLoaded']).toBeTruthy();
+    expect(failed.startsWith(copy['pay.org.notLoaded']!.split('.')[0]!)).toBe(true);
+    expect(copy['pay.org.notLoaded']).not.toContain(copy['pay.perDiem.nothing']!.replace('.', ''));
+  });
+});

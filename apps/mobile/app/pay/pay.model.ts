@@ -476,6 +476,22 @@ export interface LateAsk {
 /** True when the source is a per-diem, not a purse. */
 export const fromPerDiem = (s: Pick<PayState, 'source'>): boolean => s.source !== undefined && s.source !== 'purse';
 
+/**
+ * T-2041: a per-diem payment beside this screen has left the device, or may have: one the service is sending or holds without an
+ * answer, one whose outcome is shown, or one listed before another send. No words beside it say nothing was sent. The sheet whose
+ * own send is over shows no organization banner at all (confirm.tsx).
+ */
+export function diemLeft(s: Pick<PayState, 'diemOthers' | 'repeat' | 'lock'>): boolean {
+  if (s.diemOthers?.length || s.repeat?.sends.length) return true;
+  const { lock } = s;
+  if (!lock || lock.state === 'signed_out') return false;
+  return lock.state === 'busy' || lock.state === 'locked' || lock.state === 'unwritable' || (lock.kept !== undefined && lock.kept.outcome.kind !== 'nothing_sent');
+}
+
+/** The words for an organization list that is failed or empty. */
+export const orgProblemKey = (s: Parameters<typeof diemLeft>[0] & { who: Pick<PayState['who'], 'organizations'> }): CopyKey =>
+  s.who.organizations.status !== 'failed' ? 'pay.org.empty' : diemLeft(s) ? 'pay.org.notLoaded' : 'pay.org.failed';
+
 const FAILURES = ['INSUFFICIENT_FUNDS', 'SENDER_ACCOUNT_UNAVAILABLE', 'RECIPIENT_UNAVAILABLE', 'NOT_SENT', 'RECOVERY_HOLD'] as const;
 
 /** A problem of the per-diem as copy. */
