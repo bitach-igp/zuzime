@@ -10,6 +10,8 @@ import type { AdminActor, DepositRail, OpsCase, OpsCaseFilter, OpsCaseKind, OpsC
 export const KINDS: readonly OpsCaseKind[] = ['suspense', 'deposit_not_on_statement', 'payout_account_mismatch',
   // T-2003: the US fee payments and funding requests a person has to check.
   'us_fee_collection', 'us_funding_failed',
+  // T-1832: an eSIM purchase and its refund that a person has to check.
+  'addon_fulfilment_unknown', 'addon_refund_closed',
   // T-1766: a fee charge and a subscription a person has to check, then the payouts older rows have.
   'platform_fee_charge_unconfirmed', 'membership_orphan_subscription', 'payout_stranded',
   // T-1907: payouts a person has to check.
@@ -77,6 +79,8 @@ export const KIND_WORDS: Record<OpsCaseKind, { label: string; hint: string }> = 
   load_member_closed_returned: { label: 'Closed member load returned', hint: 'The provider reported the payment returned or failed on a load refused for a closed member. The refund state in the payload is where our own refund stood at that report: if it was submitted or settled, the payer may get the money twice. Compare the return and the refund at the provider, with finance. Resolving and dismissing only close this review: no journal is reversed and no refund is cancelled. A new report of a return reopens it; a report that only confirms our own refund does not.' },
   load_account_conflict: { label: 'Funding account conflict', hint: "The provider would not set up a payer's funding account because the details conflict with what it holds. The code in the payload says how: DUPLICATE_MOBILE, the mobile number belongs to another contact; PARTY_CONFLICT or IDEMPOTENCY_CONFLICT, the same person was sent before with different details. The person's loads through the payment page are refused while the conflict stands. Correct the account link with the provider. Resolving and dismissing only close this review and correct nothing. This case is not reopened for the same person, even if a later try is refused, so decide it only once the account link is corrected." },
   subaccount_owner_failed: { label: 'Member owner refused', hint: 'The vendor refused a member sub-account owner, so loads to it wait uncredited. Fix or re-invite the owner at the vendor, then resolve this case: that lets the loads be credited. Dismissing keeps them blocked and the case reopens when the next load is blocked.' },
+  addon_fulfilment_unknown: { label: 'Travel eSIM purchase, outcome unknown', hint: "An eSIM purchase has no known answer. Check the vendor's own order list for the description addon:{orderId}:0, with the order id of this case. Do not buy again." },
+  addon_refund_closed: { label: 'Travel eSIM refund, closed account', hint: "The member's account is closed, so the refund was not posted. Finance decides with the member." },
 };
 
 export const STATUS_WORDS: Record<OpsCaseStatus, string> = { open: 'Open', investigating: 'Being worked', resolved: 'Resolved', dismissed: 'Dismissed' };
