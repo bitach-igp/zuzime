@@ -16,6 +16,7 @@ export type PasskeyAuthenticateResult = Schemas['PasskeyAuthenticateResult'];
 export type CatalogueItem = Schemas['CatalogueItem'];
 export type AddonOrder = Schemas['AddonOrder'];
 export type AgentGrant = Schemas['AgentGrant'];
+export type AgentActivity = Schemas['AgentActivityItem'];
 export type AgentConsent = Schemas['AgentConsent'];
 export type Capabilities = Schemas['Capabilities'];
 export type Card = Schemas['Card'];
@@ -196,6 +197,8 @@ export interface AgentApi {
 export interface GrantsApi {
   listAgentGrants(): Promise<{ items: readonly AgentGrant[] }>;
   revokeAgentGrant(id: string): Promise<void>;
+  /** What the assistant did under one grant, newest first, 90 days back (T-1877). */
+  activity(id: string, cursor?: string): Promise<{ items: readonly AgentActivity[]; nextCursor?: string }>;
 }
 
 export type HelpCase = Schemas['HelpCase'];
@@ -948,6 +951,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     grants: {
       listAgentGrants: () => client.get('/agent-grants'),
       revokeAgentGrant: (id) => client.delete('/agent-grants/{id}', { path: { id } }),
+      activity: (id, cursor) => client.get('/agent-grants/{id}/activity', { path: { id }, ...(cursor ? { query: { cursor } } : {}) }),
     },
     funder: {
       plans: (market) => client.get('/plans', { query: { market } }),

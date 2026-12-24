@@ -1,4 +1,4 @@
-// Assistants: every agent grant with client, scopes and last use; one-tap revoke (T-1006).
+// Assistants: every agent grant with client, scopes and last use; one-tap revoke (T-1006); on request, what it did (T-1878).
 import { useEffect, useMemo } from 'react';
 import { Platform, useWindowDimensions, View } from 'react-native';
 import { useApi } from '../../../src/api.ts';
@@ -8,7 +8,7 @@ import { useNow } from '../../../src/clock.ts';
 import { t, useLocale } from '../../../src/i18n.ts';
 import { useStore } from '../../../src/model.ts';
 import { useTheme } from '../../../src/theme.ts';
-import { createGrantsModel, relativeTime, scopeCopy, type GrantsModel } from './grants.model.ts';
+import { createGrantsModel, outcomeCopy, relativeTime, scopeCopy, toolCopy, type GrantActivity, type GrantsModel } from './grants.model.ts';
 
 export default function AssistantsScreen() {
   const api = useApi();
@@ -34,6 +34,7 @@ export function AssistantsView({ model }: { model: GrantsModel }) {
       {s.grants.map((g) => {
         const used = relativeTime(g.lastUsedAt, now());
         const connected = relativeTime(g.createdAt, now());
+        const activity = s.activity[g.id];
         return (
           <Card key={g.id} testID={`grant-${g.id}`}>
             {/* Client name is text supplied by the agent's metadata: rendered as data only. */}
@@ -65,10 +66,44 @@ export function AssistantsView({ model }: { model: GrantsModel }) {
                 );
               })}
             </View>
+            <Button label={t('grants.activity.show', locale)} variant="tertiary" onPress={() => void model.toggleActivity(g.id)} testID={`activity-${g.id}`} />
+            {activity ? <Activity id={g.id} list={activity} onMore={() => void model.moreActivity(g.id)} /> : null}
             <Button label={t(g.revoking ? 'grants.revoking' : 'grants.revoke', locale)} variant="destructive" onPress={() => void model.revoke(g.id)} loading={g.revoking} testID={`revoke-${g.id}`} />
           </Card>
         );
       })}
     </Screen>
+  );
+}
+
+function Activity({ id, list, onMore }: { id: string; list: GrantActivity; onMore: () => void }) {
+  const locale = useLocale();
+  const now = useNow();
+  const th = useTheme();
+  return (
+    <View testID={`grant-${id}-activity`} style={{ gap: th.space[3] }}>
+      {list.items.map((call, i) => {
+        const when = relativeTime(call.at, now());
+        const outcome = outcomeCopy(call.outcome);
+        return (
+          // Calls have no id of their own, and the list only grows at its end.
+          <View key={i} testID={`grant-${id}-call-${i}`}>
+            <Txt variant="body">{t(toolCopy(call.tool), locale)}</Txt>
+            <Txt variant="caption" tone="secondary">
+              {outcome ? `${t(outcome, locale)} · ` : ''}
+              {t(when.key, locale, when.vars)}
+            </Txt>
+          </View>
+        );
+      })}
+      {list.loading && list.items.length === 0 ? <Skeleton /> : null}
+      {!list.loading && !list.error && list.items.length === 0 ? (
+        <Txt variant="caption" tone="secondary" testID={`grant-${id}-activity-empty`}>
+          {t('grants.activity.empty', locale)}
+        </Txt>
+      ) : null}
+      {list.error ? <Banner tone={list.error === 'grants.rateLimited' ? 'warning' : 'danger'} body={t(list.error, locale)} action={{ label: t('common.retry', locale), onPress: onMore }} testID={`grant-${id}-activity-error`} /> : null}
+      {list.cursor !== undefined && !list.error ? <Button label={t('grants.activity.more', locale)} variant="tertiary" onPress={onMore} loading={list.loading} testID={`activity-more-${id}`} /> : null}
+    </View>
   );
 }
