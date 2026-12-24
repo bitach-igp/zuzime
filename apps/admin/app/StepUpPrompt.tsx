@@ -16,6 +16,9 @@ const asksForStepUp = async (res: Response): Promise<boolean> => {
   return body.code === STEP_UP_ERROR;
 };
 
+// A control takes the place of the form property that shares its name (`action`, `method`, `getAttribute`), so attributes are read through Element (T-2029).
+const formAttribute = (form: HTMLFormElement, name: string): string => Element.prototype.getAttribute.call(form, name) ?? '';
+
 export function StepUpPrompt() {
   const [message, setMessage] = useState<string | undefined>();
   const [offer, setOffer] = useState(false);
@@ -29,8 +32,8 @@ export function StepUpPrompt() {
     const onSubmit = (event: Event) => {
       const form = event.target;
       if (!(form instanceof HTMLFormElement) || event.defaultPrevented) return;
-      if (form.method.toLowerCase() !== 'post') return;
-      const action = new URL(form.action, window.location.href);
+      if (formAttribute(form, 'method').toLowerCase() !== 'post') return;
+      const action = new URL(formAttribute(form, 'action'), window.location.href); // no attribute: the current page
       if (action.pathname === '/auth/sign-out') dropKeptNotes(); // the next person on this tab starts without them (T-2001)
       if (action.origin !== window.location.origin || action.pathname.startsWith('/auth/')) return;
       event.preventDefault();
