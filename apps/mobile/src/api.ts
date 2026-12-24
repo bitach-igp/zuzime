@@ -454,7 +454,7 @@ export interface FunderApi {
   cancelMembership(id: string, idempotencyKey: string): Promise<Schemas['Membership']>;
 }
 
-export type MembershipRow = Schemas['Membership'] & { role: 'funder' | 'member'; memberPartyId: string; memberName?: string };
+export type MembershipRow = Schemas['Membership'] & { role: 'funder' | 'member'; memberPartyId: string; memberName?: string; planName?: string };
 
 /** Roster invite links (M04, T-0626): the preview is public, the accept needs the member signed in. */
 export interface InvitesApi {

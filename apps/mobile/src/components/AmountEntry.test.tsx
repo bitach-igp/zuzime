@@ -2,9 +2,10 @@
 // T-1948 (TST-PAY-001, REQ-UX-001): the large amount of the send and request screens. One input that passes on what is typed, the
 // sign before it, sized so that a long amount stays on one line, the currency control only with two purses, and a problem announced.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import * as ReactNative from 'react-native';
-import { AccessibilityInfo, Platform } from 'react-native';
+import { AccessibilityInfo, Keyboard, Platform } from 'react-native';
+import { parseMajor } from '@zuz/domain';
 import { mobileTheme } from '@zuz/tokens';
 import { fitFontSize } from '../fit-text.ts';
 import { COPY, LocaleProvider, type Locale } from '../i18n.ts';
@@ -139,6 +140,54 @@ describe('the currency control', () => {
   });
 });
 
+describe('a finished amount reads with two decimals (T-2053)', () => {
+  const PADDED: [string, string][] = [['50', '50.00'], ['50.5', '50.50'], ['50.55', '50.55'], ['0', '0.00'], ['1,234', '1,234.00'], ['1234567.5', '1234567.50']];
+  const LEFT = ['', '50.', '.5', '12.345', '1,50', '$50', '1 234', '12x'];
+
+  it.each(PADDED)('"%s" reads "%s" once the input is left, and the amount it stands for is the same', (value, shown) => {
+    const onChangeText = vi.fn();
+    show({ value, onChangeText });
+    expect(input().value).toBe(shown);
+    expect(parseMajor(shown, 'USD')).toBe(parseMajor(value, 'USD'));
+    expect(onChangeText).not.toHaveBeenCalled();
+  });
+
+  it.each(LEFT)('"%s" is left as typed', (value) => {
+    show({ value });
+    expect(input().value).toBe(value);
+  });
+
+  it('is as typed while the input has the focus, and padded again when it loses it', () => {
+    const onChangeText = vi.fn();
+    show({ value: '50', onChangeText });
+    fireEvent.focus(input());
+    expect(input().value).toBe('50');
+    fireEvent.blur(input());
+    expect(input().value).toBe('50.00');
+    expect(onChangeText).not.toHaveBeenCalled();
+  });
+
+  it('leaves the input when the phone’s keyboard is put away, which alone does not', () => {
+    const remove = vi.fn();
+    const listen = vi.spyOn(Keyboard, 'addListener').mockReturnValue({ remove } as unknown as ReturnType<typeof Keyboard.addListener>);
+    show({ autoFocus: true });
+    const [event, hidden] = listen.mock.calls[0]!;
+    expect(event).toBe('keyboardDidHide');
+    expect(document.activeElement).toBe(input());
+    act(() => (hidden as () => void)());
+    expect(document.activeElement).not.toBe(input());
+    cleanup();
+    expect(remove).toHaveBeenCalled();
+    listen.mockRestore();
+  });
+
+  it('is sized by what it shows', () => {
+    window(320, 2);
+    show({ value: '123456' });
+    expect(size()).toBe(amountSize('$123456.00', mobileTheme.light.typography.moneyEntry.fontSize, 320 - 40 - 4, 2));
+  });
+});
+
 describe('under the amount', () => {
   const web = Platform.OS;
   beforeEach(() => vi.spyOn(AccessibilityInfo, 'announceForAccessibility'));
@@ -172,15 +221,17 @@ describe.each(['en', 'he'] as const)('a long amount is shown grouped below (%s, 
   const grouped = () => screen.queryByTestId('amount-grouped');
 
   it.each([
-    ['12345678901234567', '$12,345,678,901,234,567'],
-    ['1234567.5', '$1,234,567.5'],
-    ['1,234,567', '$1,234,567'],
-    ['1000000', '$1,000,000'],
+    ['12345678901234567', '$12,345,678,901,234,567.00'],
+    ['1234567.', '$1,234,567.'],
+    ['1234567.5', '$1,234,567.50'],
+    ['1,234,567', '$1,234,567.00'],
+    ['1000000', '$1,000,000.00'],
   ])('%s reads as %s, left to right', (value, shown) => {
     show({ value }, locale);
     expect(grouped()!.textContent).toBe(shown);
     expect(getComputedStyle(grouped()!).direction).toBe('ltr');
-    // What is typed is left as typed.
+    // What is typed is left as typed while it is being typed.
+    fireEvent.focus(input());
     expect(input().value).toBe(value);
   });
 
@@ -193,7 +244,7 @@ describe.each(['en', 'he'] as const)('a long amount is shown grouped below (%s, 
     window(320, 2);
     show({ value: '12345678901234567', problem: 'Too much' }, locale);
     const size = parseFloat(getComputedStyle(grouped()!).fontSize);
-    expect(size).toBe(amountSize('$12,345,678,901,234,567', mobileTheme.light.typography.label.fontSize, 320 - 40, 2));
+    expect(size).toBe(amountSize('$12,345,678,901,234,567.00', mobileTheme.light.typography.label.fontSize, 320 - 40, 2));
     expect(screen.getByText('Too much')).toBeTruthy();
   });
 });
