@@ -18,6 +18,7 @@ export type AddonOrder = Schemas['AddonOrder'];
 export type AddonOrderDetail = Schemas['AddonOrderDetail'];
 export type AddonOrderPage = Schemas['AddonOrderPage'];
 export type AgentGrant = Schemas['AgentGrant'];
+export type AgentActivity = Schemas['AgentActivityItem'];
 export type AgentConsent = Schemas['AgentConsent'];
 export type Capabilities = Schemas['Capabilities'];
 export type Card = Schemas['Card'];
@@ -202,6 +203,8 @@ export interface AgentApi {
 export interface GrantsApi {
   listAgentGrants(): Promise<{ items: readonly AgentGrant[] }>;
   revokeAgentGrant(id: string): Promise<void>;
+  /** What the assistant did under one grant, newest first, 90 days back (T-1877). */
+  activity(id: string, cursor?: string): Promise<{ items: readonly AgentActivity[]; nextCursor?: string }>;
 }
 
 export type HelpCase = Schemas['HelpCase'];
@@ -451,7 +454,7 @@ export interface FunderApi {
   cancelMembership(id: string, idempotencyKey: string): Promise<Schemas['Membership']>;
 }
 
-export type MembershipRow = Schemas['Membership'] & { role: 'funder' | 'member'; memberPartyId: string; memberName?: string };
+export type MembershipRow = Schemas['Membership'] & { role: 'funder' | 'member'; memberPartyId: string; memberName?: string; planName?: string };
 
 /** Roster invite links (M04, T-0626): the preview is public, the accept needs the member signed in. */
 export interface InvitesApi {
@@ -595,8 +598,8 @@ export interface PerDiemSendApi {
    * otherwise, only `definiteRefusal` is an answer.
    */
   send(enrolmentId: string, input: Schemas['TransferRequest'], idempotencyKey: string, partyId: string): Promise<PerDiemSend>;
-  /** The newest 50 sends of one enrolment. */
-  sends(enrolmentId: string): Promise<{ items: readonly PerDiemSend[] }>;
+  /** The newest 50 sends of one enrolment, and the server's time of the answer (T-2049); an older API sends no time. */
+  sends(enrolmentId: string): Promise<{ items: readonly PerDiemSend[]; serverTime?: string }>;
   getSend(enrolmentId: string, sendId: string): Promise<PerDiemSend>;
   cancelSend(enrolmentId: string, sendId: string, idempotencyKey: string): Promise<PerDiemSend>;
 }
@@ -986,6 +989,7 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     grants: {
       listAgentGrants: () => client.get('/agent-grants'),
       revokeAgentGrant: (id) => client.delete('/agent-grants/{id}', { path: { id } }),
+      activity: (id, cursor) => client.get('/agent-grants/{id}/activity', { path: { id }, ...(cursor ? { query: { cursor } } : {}) }),
     },
     funder: {
       plans: (market) => client.get('/plans', { query: { market } }),

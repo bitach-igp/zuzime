@@ -361,6 +361,18 @@ describe('per-diem binding (T-1355)', () => {
     expect(stepUps()).toBe(0);
   });
 
+  it('a grant\'s activity is GET /agent-grants/{id}/activity, the cursor in the query, with no key and no step-up (T-1878)', async () => {
+    const { api, seen, stepUps } = wire({ status: 200, body: { items: [] } });
+    await api.grants.activity('g1');
+    await api.grants.activity('g1', 'c+1');
+    expect(seen.map((s) => [s.method, s.url, s.search, s.body])).toEqual([
+      ['GET', '/v1/agent-grants/g1/activity', '', undefined],
+      ['GET', '/v1/agent-grants/g1/activity', '?cursor=c%2B1', undefined],
+    ]);
+    for (const s of seen) expect(noHeaders(s)).toEqual([]);
+    expect(stepUps()).toBe(0);
+  });
+
   it('funded() and funded(cursor) call GET /funded-per-diems with no key and no step-up (T-1360)', async () => {
     const { api, seen, stepUps } = wire();
     await api.perDiem.funded();
