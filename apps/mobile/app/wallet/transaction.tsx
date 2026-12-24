@@ -4,6 +4,7 @@
 // T-1773: a card purchase shows its category and its country, each only when it is one the app knows how to say.
 // T-1951: the row's icon and signed amount at the top, its words for what this build does not know, its 24-hour time, and every
 // word a merchant or a member wrote in its own run.
+// A transaction that could not be read has Try again; with the wallet off it says activity is not available (T-1278).
 import { useEffect, useMemo, useState } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
@@ -59,6 +60,7 @@ export function TransactionView({ model, hold, id, accountId }: { model: HomeMod
   const th = useTheme();
   const { width } = useWindowDimensions();
   const [searched, setSearched] = useState(false);
+  const [tries, setTries] = useState(0);
   useEffect(() => {
     setSearched(false);
     // T-1947: the row's own purse, chosen before anything is read: a conversion has a row of this id in each.
@@ -70,7 +72,7 @@ export function TransactionView({ model, hold, id, accountId }: { model: HomeMod
       await model.locate(id, accountId);
       setSearched(true);
     })();
-  }, [model, accountId, id]);
+  }, [model, accountId, id, tries]);
   const tx = model.transaction(id);
   const waiting = tx !== undefined && onHold(tx) && !h.passed;
   useEffect(() => {
@@ -86,9 +88,16 @@ export function TransactionView({ model, hold, id, accountId }: { model: HomeMod
     );
   }
   if (!tx) {
+    const off = s.service?.capabilities.wallet === 'off';
+    const footer = (
+      <>
+        {off ? null : <Button label={t('common.retry', locale)} onPress={() => setTries((n) => n + 1)} testID="tx-retry" />}
+        <Button label={t('common.back', locale)} variant="secondary" onPress={router.back} />
+      </>
+    );
     return (
-      <Screen title={t('tx.title', locale)} testID="screen-tx-missing" footer={<Button label={t('common.back', locale)} variant="secondary" onPress={router.back} />}>
-        <Banner tone="warning" body={t('common.error.generic', locale)} />
+      <Screen title={t('tx.title', locale)} testID="screen-tx-missing" footer={footer}>
+        <Banner tone="warning" body={t(off ? 'home.unavailable' : 'common.error.generic', locale)} />
       </Screen>
     );
   }

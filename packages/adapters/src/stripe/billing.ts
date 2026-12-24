@@ -70,12 +70,12 @@ export class StripeBillingAdapter implements BillingPort {
     return { clientSecret, wallets: { applePay: wallets.applePay, googlePay: wallets.googlePay } };
   }
 
-  async createSubscription(input: { customerId: string; planCode: string; price: Money; termMonths: number }, idempotencyKey: string): Promise<Subscription> {
+  async createSubscription(input: { customerId: string; planCode: string; price: Money; termMonths: number; startedAt: string }, idempotencyKey: string): Promise<Subscription> {
     const product = this.planProducts[input.planCode];
     if (!product) throw new BillingError('UNKNOWN_PLAN', input.planCode);
-    if (input.price.minor <= 0n || !Number.isInteger(input.termMonths) || input.termMonths <= 0) throw new BillingError('INVALID_STATE', 'Price and term must be positive');
+    const start = new Date(input.startedAt);
+    if (input.price.minor <= 0n || !Number.isInteger(input.termMonths) || input.termMonths <= 0 || Number.isNaN(start.getTime())) throw new BillingError('INVALID_REQUEST', 'Price and term must be positive, and the start a time');
     return (await this.idem.run(idempotencyKey, async () => {
-      const start = this.clock.now();
       const termEnd = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + input.termMonths, start.getUTCDate(), start.getUTCHours(), start.getUTCMinutes(), start.getUTCSeconds()));
       const termEndsAt = isoToUnix(termEnd);
       const s = await this.call(
@@ -91,7 +91,7 @@ export class StripeBillingAdapter implements BillingPort {
             },
             idempotencyKey,
           ),
-        { missing: () => new BillingError('UNKNOWN_CUSTOMER', input.customerId) },
+        { missing: () => new BillingError('UNKNOWN_CUSTOMER', input.customerId), refused: (why) => new BillingError('INVALID_REQUEST', why) },
       );
       return mapSubscription(s);
     })) as Subscription;
@@ -189,8 +189,8 @@ export class StripeBillingAdapter implements BillingPort {
     return { missing: () => new BillingError('UNKNOWN_SUBSCRIPTION', id) };
   }
 
-  /** Runs one vendor call and maps vendor failures to BillingError. Never retries. */
-  private async call(fn: () => Promise<Record<string, unknown>>, map: { missing?: () => BillingError } = {}): Promise<Record<string, unknown>> {
+  /** Runs one vendor call and maps vendor failures to BillingError. Never retries. `refused` names a request the vendor would not run (400, 402). */
+  private async call(fn: () => Promise<Record<string, unknown>>, map: { missing?: () => BillingError; refused?: (why: string) => BillingError } = {}): Promise<Record<string, unknown>> {
     try {
       return await fn();
     } catch (e) {
@@ -201,7 +201,9 @@ export class StripeBillingAdapter implements BillingPort {
         if (e.isMissing && map.missing) throw map.missing();
         if (e.type === 'card_error') throw new BillingError('CARD_DECLINED', e.declineCode ?? e.code ?? 'card_declined');
         if (e.code === 'idempotency_key_in_use' || e.type === 'idempotency_error') throw new BillingError('INVALID_STATE', 'Idempotency key reused with different parameters');
-        throw new BillingError('INVALID_STATE', `Stripe refused the request (${e.code ?? e.type})`);
+        const why = `Stripe refused the request (${e.code ?? e.type})`;
+        if (map.refused && (e.status === 400 || e.status === 402)) throw map.refused(why);
+        throw new BillingError('INVALID_STATE', why);
       }
       throw new BillingError('PROVIDER_UNAVAILABLE', 'Unexpected failure talking to Stripe');
     }

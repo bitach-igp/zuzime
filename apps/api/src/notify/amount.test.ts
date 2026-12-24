@@ -9,8 +9,8 @@ describe('REQ-NOT-001: the amount in a notice', () => {
   it('dollars and shekels in both languages', () => {
     expect(noticeAmount(money(123_450n, 'USD'), 'en')).toBe('$1,234.50');
     expect(noticeAmount(money(123_450n, 'ILS'), 'en')).toBe('\u20aa1,234.50');
-    expect(noticeAmount(money(123_450n, 'USD'), 'he')).toBe(he('1,234.50 $'));
-    expect(noticeAmount(money(123_450n, 'ILS'), 'he')).toBe(he('1,234.50 \u20aa'));
+    expect(noticeAmount(money(123_450n, 'USD'), 'he')).toBe(he('1,234.50\u00a0$'));
+    expect(noticeAmount(money(123_450n, 'ILS'), 'he')).toBe(he('1,234.50\u00a0\u20aa'));
   });
 
   it('thousands, one minor unit, zero and the largest bigint amount are exact', () => {
@@ -26,13 +26,13 @@ describe('REQ-NOT-001: the amount in a notice', () => {
     ];
     for (const [minor, text] of cases) {
       expect(noticeAmount(money(minor, 'USD'), 'en')).toBe(`$${text}`);
-      expect(noticeAmount(money(minor, 'ILS'), 'he')).toBe(he(`${text} \u20aa`));
+      expect(noticeAmount(money(minor, 'ILS'), 'he')).toBe(he(`${text}\u00a0\u20aa`));
     }
   });
 
   it('the Hebrew text holds its isolates and the English none', () => {
     for (const currency of ['USD', 'ILS'] as const) {
-      expect(noticeAmount(money(5_000n, currency), 'he')).toMatch(/^\u2067[\d,.]+ [$\u20aa]\u2069$/);
+      expect(noticeAmount(money(5_000n, currency), 'he')).toMatch(/^\u2067[\d,.]+\u00a0[$\u20aa]\u2069$/);
       // Plain ASCII but for the shekel sign.
       expect(noticeAmount(money(5_000n, currency), 'en')).toMatch(/^[$\u20aa][\d,.]+$/);
     }

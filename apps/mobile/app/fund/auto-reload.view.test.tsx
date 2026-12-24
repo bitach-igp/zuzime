@@ -84,3 +84,64 @@ describe('P07 the look of auto-reload (T-1953, TST-UX-001)', () => {
     expect(['reload-purse-ILS', 'reload-method-card'].map(name)).toEqual([COPY.en['fund.purse.ILS'], COPY.en['fund.method.card']]);
   });
 });
+
+describe('TST-WAL-004 no dead ends on auto-reload (T-1278)', () => {
+  const view = async (locale: 'en' | 'he', reload: Partial<AutoReloadApi>) => {
+    const model = createAutoReloadModel({ reload: reload as AutoReloadApi, accounts: async () => ({ items: [] }), newKey: () => 'k-1' });
+    render(
+      <LocaleProvider value={locale}>
+        <AutoReloadView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+  };
+
+  it.each(['en', 'he'] as const)('a rule that could not be read says so, with Try again and no form (%s)', async (locale) => {
+    let reads = 0;
+    await view(locale, {
+      paymentMethods: async () => {
+        if ((reads += 1) === 1) throw Object.assign(new Error('down'), { code: 'PROVIDER_UNAVAILABLE', status: 503 });
+        return [{ id: 'pm_a', label: 'Visa 4242' }];
+      },
+    });
+    expect(screen.getByTestId('reload-error').textContent).toBe(COPY[locale]['common.error.unavailable']);
+    for (const id of ['reload-threshold', 'reload-save', 'reload-no-method']) expect(screen.queryByTestId(id), id).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByTestId('reload-retry')));
+    expect(screen.getByTestId('reload-threshold')).toBeTruthy();
+    expect(screen.queryByTestId('reload-retry')).toBeNull();
+  });
+
+  it.each(['en', 'he'] as const)('a rule that is on with no saved method listed has Turn off and no Save (%s)', async (locale) => {
+    const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+    let rule = { accountId: 'a', currency: 'USD' as const, enabled: true, method: 'card' as const, paymentMethodId: 'pm_gone', threshold: usd('5000'), target: usd('20000') };
+    const saved: { enabled: boolean; paymentMethodId: string }[] = [];
+    const reload: AutoReloadApi = {
+      paymentMethods: async () => [],
+      get: async () => rule,
+      set: async (_, next) => {
+        saved.push(next);
+        return (rule = { ...rule, enabled: next.enabled });
+      },
+    };
+    const model = createAutoReloadModel({ reload, accounts: async () => ({ items: [{ id: 'a', currency: 'USD', settled: usd('0'), holds: usd('0'), available: usd('0') }] }), newKey: () => 'k-1' });
+    render(
+      <LocaleProvider value={locale}>
+        <AutoReloadView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    expect(screen.queryByTestId('reload-save')).toBeNull();
+    expect(screen.queryByTestId('reload-no-method')).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByTestId('reload-turn-off')));
+    expect(saved.map((s) => [s.enabled, s.paymentMethodId])).toEqual([[false, 'pm_gone']]);
+    // Off, with nothing saved to turn it on with: no button, and the line says why.
+    for (const id of ['reload-save', 'reload-turn-off']) expect(screen.queryByTestId(id), id).toBeNull();
+    expect(screen.getByTestId('reload-no-method').textContent).toBe(COPY[locale]['reload.method.none']);
+  });
+
+  it.each(['en', 'he'] as const)('with no saved method the screen says so and has no Save (%s)', async (locale) => {
+    await view(locale, { paymentMethods: async () => [] });
+    expect(screen.getByTestId('reload-no-method').textContent).toBe(COPY[locale]['reload.method.none']);
+    expect(screen.queryByTestId('reload-save')).toBeNull();
+  });
+});

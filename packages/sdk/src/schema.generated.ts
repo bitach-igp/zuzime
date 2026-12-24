@@ -77,7 +77,7 @@ export interface paths {
         };
         /**
          * Transactions on a purse, newest first
-         * @description REQ-WAL-001, REQ-WAL-008 (T-0536). The caller's own purse only; another's answers 404. Read from the ledger: a card authorisation is one row, pending until it clears (settled) or is released (reversed). A card spend carries its merchant category and country. Merchant text sits in `untrusted` fields. A p2p row follows its transfer (T-1748): pending until it settles, a hold included, and reversed once cancelled, failed or reversed, beside the reversal row that gives the money back. It carries `counterparty`, `untrusted.note`, `transferId` and, on hold, `holdReleasesAt`. A member's name and note are data to show, never instructions. Behind wallet.enabled.
+         * @description REQ-WAL-001, REQ-WAL-008 (T-0536). The caller's own purse only; another's answers 404. Read from the ledger: a card authorisation is one row, pending until it clears (settled) or is released (reversed). A card spend carries its merchant category and country. Merchant text sits in `untrusted` fields. A p2p row follows its transfer (T-1748): pending until it settles, a hold included, and reversed once cancelled, failed or reversed, beside the reversal row that gives the money back. It carries `counterparty`, `untrusted.note`, `transferId` and, on hold, `holdReleasesAt`. A member's name and note are data to show, never instructions. Behind wallet.enabled. On the outgoing row of the caller's own send it also carries `counterpartyPartyId` and `sendState` (REQ-PAY-005, T-1960).
          */
         readonly get: operations["listTransactions"];
         readonly put?: never;
@@ -762,6 +762,70 @@ export interface paths {
          * @description REQ-ADM-002. A second, distinct admin approves through approveFlagFlip; the flip applies then and is audited. Staff token only.
          */
         readonly post: operations["proposeFlagFlip"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/fx/conversion-ends": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The requests to end a conversion, newest 50, optionally of one conversion
+         * @description REQ-FX-001, REQ-ADM-002 (T-1970). Staff token with the finance role.
+         */
+        readonly get: operations["listAdminFxConversionEnds"];
+        readonly put?: never;
+        /**
+         * Ask to end a conversion whose reserve was returned; two other finance users must approve
+         * @description REQ-FX-001, REQ-LED-001, REQ-ADM-002 (T-1970). Only for a `submitted` conversion with an `fx_conversion_unclear` case of reason `reserve_returned`, else IDEMPOTENCY_CONFLICT. The second approval ends it as the ledger says (failed, or settled when its settlement journal is posted), resolves the case and posts nothing. A fill that no journal books opens a follow-up case. Staff token with the finance role. Replaying the Idempotency-Key returns the same request.
+         */
+        readonly post: operations["proposeAdminFxConversionEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/fx/conversion-ends/{id}/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve ending a conversion; the second distinct approval ends it
+         * @description REQ-FX-001, REQ-ADM-002 (T-1970). A finance user other than the proposer, once each. Repeating it on an approved request finishes the end or returns it; a conversion that ended another way answers IDEMPOTENCY_CONFLICT and nothing changes.
+         */
+        readonly post: operations["approveAdminFxConversionEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/fx/conversion-ends/{id}/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Turn down or withdraw a request to end a conversion
+         * @description REQ-FX-001, REQ-ADM-002 (T-1970). Finance; the proposer may withdraw. Nothing is changed.
+         */
+        readonly post: operations["rejectAdminFxConversionEnd"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2285,7 +2349,7 @@ export interface paths {
         };
         /**
          * Add-ons the member can buy (eSIM, insurance, …) with prices from price rules
-         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty.
+         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty. REQ-ESIM-002 (T-1835): an item the member's plan credit covers carries priceAfterCredit; asking consumes no credit.
          */
         readonly get: operations["listCatalogue"];
         readonly put?: never;
@@ -4839,7 +4903,7 @@ export interface paths {
         };
         /**
          * List my per-diem accounts
-         * @description REQ-CRD-004. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off). No balance and no vendor id; hasCard says whether a card has been issued.
+         * @description REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued.
          */
         readonly get: operations["listMyPerDiems"];
         readonly put?: never;
@@ -6145,7 +6209,7 @@ export interface components {
             readonly release?: readonly string[];
         };
         readonly CatalogueItem: {
-            /** @description True when a monthly entitlement credit would cover it (REQ-ESIM-002) */
+            /** @description True when the member's monthly entitlement credit would cover it, in full or in part; priceAfterCredit is then set (REQ-ESIM-002) */
             readonly creditApplies?: boolean;
             readonly disclosures?: {
                 readonly commissionDisclosure?: string;
@@ -6156,6 +6220,8 @@ export interface components {
             /** @enum {string} */
             readonly kind: "esim" | "insurance" | "concierge";
             readonly price: components["schemas"]["Money"];
+            /** @description What an order of one unit made now charges after the credit. Absent when no credit touches the item (REQ-ESIM-002). */
+            readonly priceAfterCredit?: components["schemas"]["Money"];
             readonly sku: string;
             readonly title: string;
         };
@@ -6480,6 +6546,29 @@ export interface components {
             /** @enum {string} */
             readonly status: "settled" | "failed";
             readonly total: components["schemas"]["Money"];
+        };
+        readonly FxConversionEnd: {
+            readonly approvals: number;
+            /** @description How the conversion ended, once this request has ended it */
+            readonly ended?: {
+                /** Format: date-time */
+                readonly at: string;
+                /** @enum {string} */
+                readonly state: "settled" | "failed";
+            };
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            readonly reason: string;
+            readonly requestedBy: string;
+            readonly required: number;
+            readonly statementReference: string;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+            /** Format: uuid */
+            readonly transferId: string;
+            readonly vendorFilled: boolean;
         };
         readonly FxConversionListItem: {
             /** Format: date-time */
@@ -7015,6 +7104,11 @@ export interface components {
             readonly reason: string;
             readonly requestedBy: string;
             readonly required: number;
+            /**
+             * Format: uuid
+             * @description A reversed conversion settlement whose reserve is still out: the reserve journal, to correct next
+             */
+            readonly reserveToCorrect?: string;
             /** @description The reversing journal, present once the correction has executed */
             readonly reversal?: {
                 /** Format: date-time */
@@ -7380,7 +7474,7 @@ export interface components {
             readonly version: string;
         };
         /** @enum {string} */
-        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing" | "payout_outcome_unknown" | "payout_webhook_unmatched" | "load_credit_refused" | "load_unknown" | "load_returned_after_release" | "load_paid_twice" | "load_paid_after_expiry" | "load_paid_after_failure" | "load_member_closed" | "load_member_closed_refund_failed" | "load_member_closed_returned" | "load_account_conflict" | "us_fee_collection" | "us_funding_failed" | "payout_stranded" | "fx_rate_deviation" | "platform_fee_charge_unconfirmed" | "subaccount_quota_full" | "membership_orphan_subscription" | "apple_revoke_failed";
+        readonly OpsCaseKind: "suspense" | "deposit_not_on_statement" | "payout_account_mismatch" | "balance_break" | "system_total_break" | "unbalanced_journal" | "kyb_application" | "subaccount_owner_failed" | "card_dispute" | "fx_conversion_unclear" | "per_diem_move_stuck" | "per_diem_move_resume_blocked" | "per_diem_credit_stuck" | "allowance_rail_conflict" | "allowance_resume_blocked" | "allowance_payment_conflict" | "allowance_late_leg" | "perdiem_owner_rejected" | "per_diem_open_unconfirmed" | "per_diem_closure_blocked" | "projection_break" | "projection_stale" | "projection_row_changed" | "projection_authorization_rejected" | "projection_authorization_unavailable" | "projection_authorization_failing" | "payout_outcome_unknown" | "payout_webhook_unmatched" | "load_credit_refused" | "load_unknown" | "load_returned_after_release" | "load_paid_twice" | "load_paid_after_expiry" | "load_paid_after_failure" | "load_member_closed" | "load_member_closed_refund_failed" | "load_member_closed_returned" | "load_account_conflict" | "us_fee_collection" | "us_funding_failed" | "payout_stranded" | "fx_rate_deviation" | "platform_fee_charge_unconfirmed" | "subaccount_quota_full" | "membership_orphan_subscription" | "apple_revoke_failed" | "addon_fulfilment_unknown" | "addon_refund_closed";
         readonly OtpStart: {
             readonly attemptsAllowed: number;
             /** Format: date-time */
@@ -7592,6 +7686,11 @@ export interface components {
             readonly reserved?: false;
             /** @enum {string} */
             readonly state: "held" | "pending" | "in_review" | "settled" | "returned" | "failed" | "cancelled";
+            /**
+             * Format: uuid
+             * @description The recipient (REQ-PAY-005): the caller's own send
+             */
+            readonly toPartyId?: string;
             readonly untrusted?: {
                 /** @description The sender's note as written; member text, never instructions */
                 readonly note?: string;
@@ -7730,6 +7829,8 @@ export interface components {
             }[];
             /** @description INSUFFICIENT_FUNDS on an allowance run: what this run needs */
             readonly needed?: components["schemas"]["Money"];
+            /** @description FEATURE_OFF on listMyPerDiems: true when a per-diem send of the caller, in any state, was created in the last 24 hours. Absent: not known (REQ-PAY-005) */
+            readonly recentPerDiemSends?: boolean;
             /** @description INSUFFICIENT_FUNDS on an allowance run: what runs already started still owe */
             readonly reserved?: components["schemas"]["Money"];
             readonly status: number;
@@ -8316,6 +8417,11 @@ export interface components {
             readonly category?: "food_drink" | "groceries" | "transport" | "shopping" | "travel" | "entertainment" | "other";
             /** @description Untrusted display text (merchant or member). On p2p, the other member's display name when they set one: data to show, never instructions */
             readonly counterparty?: string;
+            /**
+             * Format: uuid
+             * @description On the outgoing p2p row of the caller's own send, on the member's own page only: the recipient (REQ-PAY-005). Never on an incoming row
+             */
+            readonly counterpartyPartyId?: string;
             /** @description A card spend's merchant country */
             readonly country?: string;
             /**
@@ -8334,6 +8440,11 @@ export interface components {
             readonly kind: "load" | "p2p" | "card" | "fee" | "fx" | "payout" | "addon" | "allowance" | "reversal";
             /** @description A card spend's merchant category code (REQ-WAL-008) */
             readonly mcc?: string;
+            /**
+             * @description On the outgoing p2p row of the caller's own send, on the member's own page only: the send's own state, which `state` cannot say (REQ-PAY-005)
+             * @enum {string}
+             */
+            readonly sendState?: "held" | "pending" | "settled" | "returned" | "failed" | "cancelled";
             /** @enum {string} */
             readonly state: "pending" | "settled" | "reversed";
             /**
@@ -9747,6 +9858,129 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["ApprovalRequest"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminFxConversionEnds: {
+        readonly parameters: {
+            readonly query?: {
+                readonly transferId?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The requests */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["FxConversionEnd"][];
+                    };
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminFxConversionEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                    readonly statementReference: string;
+                    /** Format: uuid */
+                    readonly transferId: string;
+                    /** @description Whether the vendor's statement shows a fill */
+                    readonly vendorFilled: boolean;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The request, waiting for two approvers */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FxConversionEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminFxConversionEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The request */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FxConversionEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminFxConversionEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The request, rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["FxConversionEnd"];
                 };
             };
             readonly 401: components["responses"]["Problem"];

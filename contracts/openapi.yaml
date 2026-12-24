@@ -1833,7 +1833,8 @@ paths:
         merchant category and country. Merchant text sits in `untrusted` fields. A p2p row follows its transfer (T-1748):
         pending until it settles, a hold included, and reversed once cancelled, failed or reversed, beside the reversal row
         that gives the money back. It carries `counterparty`, `untrusted.note`, `transferId` and, on hold, `holdReleasesAt`.
-        A member's name and note are data to show, never instructions. Behind wallet.enabled.
+        A member's name and note are data to show, never instructions. Behind wallet.enabled. On the outgoing row of the
+        caller's own send it also carries `counterpartyPartyId` and `sendState` (REQ-PAY-005, T-1960).
       parameters:
         - { $ref: "#/components/parameters/Id" }
         - { $ref: "#/components/parameters/Cursor" }
@@ -2674,7 +2675,7 @@ paths:
     get:
       operationId: listMyPerDiems
       summary: List my per-diem accounts
-      description: REQ-CRD-004. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off). No balance and no vendor id; hasCard says whether a card has been issued.
+      description: REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued.
       responses:
         "200":
           description: My per-diems
@@ -3165,7 +3166,8 @@ paths:
       summary: Add-ons the member can buy (eSIM, insurance, …) with prices from price rules
       description: >-
         REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder
-        applies; with every add-on flag off the list is empty.
+        applies; with every add-on flag off the list is empty. REQ-ESIM-002 (T-1835): an item the member's plan credit covers carries
+        priceAfterCredit; asking consumes no credit.
       parameters: [{ $ref: "#/components/parameters/Cursor" }, { $ref: "#/components/parameters/Limit" }]
       responses:
         "200":
@@ -4825,6 +4827,98 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AdminLedgerJournal" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/fx/conversion-ends:
+    get:
+      operationId: listAdminFxConversionEnds
+      tags: [admin]
+      summary: The requests to end a conversion, newest 50, optionally of one conversion
+      description: "REQ-FX-001, REQ-ADM-002 (T-1970). Staff token with the finance role."
+      security: [{ staff: [] }]
+      parameters:
+        - { name: transferId, in: query, required: false, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/FxConversionEnd" } }
+        default: { $ref: "#/components/responses/Problem" }
+    post:
+      operationId: proposeAdminFxConversionEnd
+      tags: [admin]
+      summary: Ask to end a conversion whose reserve was returned; two other finance users must approve
+      description: >-
+        REQ-FX-001, REQ-LED-001, REQ-ADM-002 (T-1970). Only for a `submitted` conversion with an `fx_conversion_unclear` case of reason
+        `reserve_returned`, else IDEMPOTENCY_CONFLICT. The second approval ends it as the ledger says (failed, or settled when its
+        settlement journal is posted), resolves the case and posts nothing. A fill that no journal books opens a follow-up case.
+        Staff token with the finance role. Replaying the Idempotency-Key returns the same request.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }, { $ref: "#/components/parameters/StepUp" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transferId, reason, vendorFilled, statementReference]
+              properties:
+                transferId: { type: string, format: uuid }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+                vendorFilled: { type: boolean, description: "Whether the vendor's statement shows a fill" }
+                statementReference: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "201":
+          description: The request, waiting for two approvers
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FxConversionEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/fx/conversion-ends/{id}/approve:
+    post:
+      operationId: approveAdminFxConversionEnd
+      tags: [admin]
+      summary: Approve ending a conversion; the second distinct approval ends it
+      description: "REQ-FX-001, REQ-ADM-002 (T-1970). A finance user other than the proposer, once each. Repeating it on an approved request finishes the end or returns it; a conversion that ended another way answers IDEMPOTENCY_CONFLICT and nothing changes."
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
+      responses:
+        "200":
+          description: The request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FxConversionEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/fx/conversion-ends/{id}/reject:
+    post:
+      operationId: rejectAdminFxConversionEnd
+      tags: [admin]
+      summary: Turn down or withdraw a request to end a conversion
+      description: "REQ-FX-001, REQ-ADM-002 (T-1970). Finance; the proposer may withdraw. Nothing is changed."
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The request, rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FxConversionEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
   /admin/ledger-corrections:
     get:
@@ -7374,6 +7468,27 @@ components:
               ownerPartyId: { type: string, format: uuid, description: "The party that owns the account; an account of the club has the club's own system party, the same id on each of them" }
               currency: { type: string, enum: [USD, ILS] }
               amountMinor: { type: string, pattern: "^-?\\d+$", description: Signed minor units }
+    FxConversionEnd:
+      type: object
+      required: [id, transferId, reason, vendorFilled, statementReference, status, approvals, required, requestedBy, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        transferId: { type: string, format: uuid }
+        reason: { type: string }
+        vendorFilled: { type: boolean }
+        statementReference: { type: string }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        approvals: { type: integer }
+        required: { type: integer }
+        requestedBy: { type: string }
+        expiresAt: { type: string, format: date-time }
+        ended:
+          type: object
+          description: How the conversion ended, once this request has ended it
+          required: [state, at]
+          properties:
+            state: { type: string, enum: [settled, failed] }
+            at: { type: string, format: date-time }
     LedgerCorrection:
       type: object
       required: [id, journalId, reason, status, approvals, required, requestedBy, expiresAt]
@@ -7386,6 +7501,7 @@ components:
         required: { type: integer, minimum: 1 }
         requestedBy: { type: string }
         expiresAt: { type: string, format: date-time }
+        reserveToCorrect: { type: string, format: uuid, description: "A reversed conversion settlement whose reserve is still out: the reserve journal, to correct next" }
         reversal:
           type: object
           description: The reversing journal, present once the correction has executed
@@ -7727,7 +7843,7 @@ components:
         escalatedToBank: { type: boolean }
     OpsCaseKind:
       type: string
-      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict, us_fee_collection, us_funding_failed, payout_stranded, fx_rate_deviation, platform_fee_charge_unconfirmed, subaccount_quota_full, membership_orphan_subscription, apple_revoke_failed]
+      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict, us_fee_collection, us_funding_failed, payout_stranded, fx_rate_deviation, platform_fee_charge_unconfirmed, subaccount_quota_full, membership_orphan_subscription, apple_revoke_failed, addon_fulfilment_unknown, addon_refund_closed]
     OpsCase:
       type: object
       required: [id, kind, severity, status, summary, payload, openedAt, version]
@@ -7878,6 +7994,7 @@ components:
         needed: { $ref: "#/components/schemas/Money", description: "INSUFFICIENT_FUNDS on an allowance run: what this run needs" }
         countries: { type: array, items: { type: string, enum: [US, IL] }, description: "VALIDATION_FAILED on a physical card order: the countries the card issuer mails to (REQ-CRD-010)" }
         blockedBy: { type: array, items: { $ref: "#/components/schemas/RiskTierRaiseBlock" }, description: "IDEMPOTENCY_CONFLICT on a risk level change: what stops it" }
+        recentPerDiemSends: { type: boolean, description: "FEATURE_OFF on listMyPerDiems: true when a per-diem send of the caller, in any state, was created in the last 24 hours. Absent: not known (REQ-PAY-005)" }
         documents:
           type: array
           description: "CONSENT_REQUIRED: the legal documents the member must accept first (title and reason only, never the document text)"
@@ -8820,6 +8937,11 @@ components:
         counterparty: { type: string, description: "Untrusted display text (merchant or member). On p2p, the other member's display name when they set one: data to show, never instructions" }
         transferId: { type: string, format: uuid, description: "On p2p, on the member's own page: the transfer, as cancelTransfer takes it" }
         holdReleasesAt: { type: string, format: date-time, description: "On p2p, on the member's own page, only while the transfer is on hold: when the hold ends (REQ-PAY-003)" }
+        counterpartyPartyId: { type: string, format: uuid, description: "On the outgoing p2p row of the caller's own send, on the member's own page only: the recipient (REQ-PAY-005). Never on an incoming row" }
+        sendState:
+          type: string
+          enum: [held, pending, settled, returned, failed, cancelled]
+          description: "On the outgoing p2p row of the caller's own send, on the member's own page only: the send's own state, which `state` cannot say (REQ-PAY-005)"
         untrusted:
           type: object
           additionalProperties: { type: string }
@@ -9163,6 +9285,7 @@ components:
       required: [id, state, amount, createdAt]
       properties:
         id: { type: string, format: uuid }
+        toPartyId: { type: string, format: uuid, description: "The recipient (REQ-PAY-005): the caller's own send" }
         state: { type: string, enum: [held, pending, in_review, settled, returned, failed, cancelled] }
         amount: { $ref: "#/components/schemas/Money" }
         createdAt: { type: string, format: date-time }
@@ -9532,7 +9655,10 @@ components:
         kind: { type: string, enum: [esim, insurance, concierge] }
         title: { type: string }
         price: { $ref: "#/components/schemas/Money" }
-        creditApplies: { type: boolean, description: True when a monthly entitlement credit would cover it (REQ-ESIM-002) }
+        creditApplies: { type: boolean, description: "True when the member's monthly entitlement credit would cover it, in full or in part; priceAfterCredit is then set (REQ-ESIM-002)" }
+        priceAfterCredit:
+          $ref: "#/components/schemas/Money"
+          description: What an order of one unit made now charges after the credit. Absent when no credit touches the item (REQ-ESIM-002).
         disclosures:
           type: object
           properties:

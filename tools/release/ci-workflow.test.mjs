@@ -344,6 +344,42 @@ test('the *.pg.test.ts guard fails when vitest ran nothing, skipped a suite, or 
   }
 });
 
+// T-1832: the worker's real-Postgres suites run in the same job, guarded the same way.
+const workerPgRun = () => pgSteps.findIndex((s) => /pnpm --filter @zuz\/worker exec vitest run \.pg\.test\.ts/.test(s.run));
+
+test("the postgres job runs the worker's *.pg.test.ts suites after the API's, one file at a time, and then their guard", () => {
+  const api = pgSteps.findIndex((s) => /pnpm --filter @zuz\/api exec vitest run \.pg\.test\.ts/.test(s.run));
+  const worker = workerPgRun();
+  assert.ok(api >= 0 && worker > api, "the worker suites run after the API's");
+  const step = pgSteps[worker];
+  assert.match(step.run, /--no-file-parallelism/);
+  assert.match(step.run, /--reporter=json --outputFile\.json="\$GITHUB_WORKSPACE\/vitest-pg-worker\.json/);
+  assert.equal(step.text.includes('TEST_PG_URL'), false, 'the database URLs come from the job env, not a per-step copy');
+  const guard = pgSteps.findIndex((s) => /worker \*\.pg\.test\.ts suites ran and none was skipped/.test(s.name));
+  assert.equal(guard, worker + 1, 'the guard is the next step');
+  for (const s of [pgSteps[worker], pgSteps[guard]]) assert.doesNotMatch(s.text, /^ {8}(if|continue-on-error):/m, 'neither step is optional');
+});
+
+test("the worker's *.pg.test.ts guard fails when vitest ran nothing, skipped for a missing database, failed or missed a file", () => {
+  const guard = stepNamed(/worker \*\.pg\.test\.ts suites ran and none was skipped/);
+  assert.ok(guard, 'a guard step after the worker vitest run');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ci-guard-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'apps/worker/src/a'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'apps/api/src'), { recursive: true });
+    for (const f of ['apps/worker/src/a/one.pg.test.ts', 'apps/worker/src/two.pg.test.ts', 'apps/api/src/other.pg.test.ts']) fs.writeFileSync(path.join(dir, f), '');
+    const report = (over = {}, files = ['/x/one.pg.test.ts', '/x/two.pg.test.ts']) => ({ numTotalTests: 2, numPassedTests: 2, numPendingTests: 0, numTodoTests: 0, numFailedTests: 0, testResults: files.map((name) => ({ name })), ...over });
+    const verdict = (r) => { fs.writeFileSync(path.join(dir, 'vitest-pg-worker.json'), JSON.stringify(r)); return runStep(guard, dir, { GITHUB_WORKSPACE: dir }).status; };
+    assert.equal(verdict(report()), 0, "every one of the worker's *.pg.test.ts ran and passed");
+    assert.notEqual(verdict(report({ numTotalTests: 0, numPassedTests: 0 }, [])), 0, 'no test ran');
+    assert.notEqual(verdict(report({ numPassedTests: 0, numPendingTests: 2 })), 0, 'the suites skipped themselves, as they do with no database URL');
+    assert.notEqual(verdict(report({ numPassedTests: 1, numFailedTests: 1 })), 0, 'a failure');
+    assert.notEqual(verdict(report({}, ['/x/one.pg.test.ts'])), 0, 'a file did not run');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // T-1202: path-scoped CI. A `changes` job classifies the PR's paths with tools/release/ci-changes.mjs (no third-party action)
 // and every other job, or the heavy steps of `checks`, gates on its outputs. Gates read `!= 'false'`, so a missing output runs
 // the job; the step runs under pipefail and refuses to finish without all six outputs.

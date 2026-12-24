@@ -5,7 +5,10 @@
 // - A contact create takes no idempotency key and no external id, so identity at Crowded is the MOBILE. Before a create the
 //   adapter looks the contact up (`GET /contacts?search=<mobile>`, matched on the exact mobile) and adopts what it finds (a
 //   create whose answer was lost). Our own records (the KeyLedger) say which PARTY a mobile belongs to: a different party
-//   asking for it is DUPLICATE_MOBILE with no request sent. If the ledger is lost, a contact found by mobile is adopted
+//   asking for it is DUPLICATE_MOBILE with no request sent. The mobile's entry is claimed by insert-if-absent before the first request
+//   and then read back (T-2050), so of two parties asking at once one holds it, and it stays with that party whatever the vendor answers.
+//   A party already bound claims it on its next call. A store may keep the first write of a key only, so the account id, learnt
+//   after the party is bound, has an entry of its own: `member:account:<party>` (T-2044). One held inside the party entry is read too. If the ledger is lost, a contact found by mobile is adopted
 //   whoever it was made for: the vendor holds no party, so that case cannot be told apart.
 // - An account create takes a body `idempotencyKey` (a UUID v4, `uuidFromKey` of the contact id, so a retry sends the same one)
 //   and answers `accountCreated: false` for a contact that already has the product: both are success. A per-item `error: true`
@@ -50,6 +53,7 @@ export interface CrowdedMemberAccountsOptions {
 /** A row that carries the vendor's collect payment id when it has one (the port's row has no such field, T-0698). */
 export type CrowdedFundingTransaction = FundingTransaction & { collectPaymentId?: string };
 
+/** A party's vendor ids. `accountId` is only read here: it is written to an entry of its own (T-2044). */
 interface Binding {
   contactId: string;
   accountId?: string;
@@ -112,23 +116,31 @@ export class CrowdedMemberAccounts implements FundingAccountPort {
 
     const bound = await this.ledger.get(keyK);
     if (bound && bound.body !== inputMac) return fail('IDEMPOTENCY_CONFLICT', 'The idempotency key was used with different input');
-    let party = await this.ledger.get(partyK);
+    const party = await this.ledger.get(partyK);
     if (!bound && party && party.body !== dataMac) return fail('PARTY_CONFLICT', 'The party already has a contact with different details');
 
     let binding = party?.result as Binding | undefined;
     if (!binding) {
-      const owner = await this.ledger.get(mobileK);
-      if (owner && owner.result !== v.partyId) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
+      // The mobile is claimed BEFORE any request, and the entry is read back: the first party to write it keeps it (T-2050).
+      await this.claim(mobileK, { body: '', result: v.partyId });
+      if ((await this.ledger.get(mobileK))?.result !== v.partyId) return fail('DUPLICATE_MOBILE', 'The mobile number belongs to another contact');
       const contactId = await this.call(() => findOrCreateContact(this.scope, v), { refusal: true });
       binding = { contactId };
-      party = { body: dataMac, result: binding };
-      await this.ledger.put(partyK, party);
-      await this.ledger.put(mobileK, { body: '', result: v.partyId });
+      await this.ledger.put(partyK, { body: dataMac, result: binding });
+    } else {
+      // A bound party's mobile is the one in this call (its details matched above). A party recorded with no claim gets one (T-2050).
+      await this.claim(mobileK, { body: '', result: v.partyId });
     }
 
-    const result = await this.call(() => this.resolve(binding!, partyK, dataMac));
+    const result = await this.call(() => this.resolve(binding!, `member:account:${v.partyId}`));
     if (!bound) await this.ledger.put(keyK, { body: inputMac, result: null });
     return result;
+  }
+
+  /** Insert if absent; a ledger without the atomic form reads, then writes. */
+  private async claim(k: string, entry: { body: string; result: unknown }): Promise<void> {
+    if (this.ledger.putIfAbsent) await this.ledger.putIfAbsent(k, entry);
+    else if (!(await this.ledger.get(k))) await this.ledger.put(k, entry);
   }
 
   private validate(input: EnsureAccountInput, key: string): Required<Omit<EnsureAccountInput, 'dateOfBirth'>> & { dateOfBirth?: string } {
@@ -150,7 +162,7 @@ export class CrowdedMemberAccounts implements FundingAccountPort {
   }
 
   /** The contact's and account's current state, creating the wallet account when there is none yet. */
-  private async resolve(binding: Binding, partyK: string, dataMac: string): Promise<EnsuredAccount> {
+  private async resolve(binding: Binding, accountK: string): Promise<EnsuredAccount> {
     const contactRef = fundingRef('c', binding.contactId);
     const contact = await this.c.get(this.path(`contacts/${binding.contactId}`));
     if (!isRecord(contact.data)) return fail('PROVIDER_UNAVAILABLE', 'The funding provider sent an unreadable contact');
@@ -159,11 +171,11 @@ export class CrowdedMemberAccounts implements FundingAccountPort {
     if (status === 'archived') return { contactRef, status: 'archived' };
     if (status !== 'active') return fail('PROVIDER_UNAVAILABLE', 'The funding provider sent a contact status we do not know');
 
-    let accountId = binding.accountId;
+    let accountId = binding.accountId ?? ((await this.ledger.get(accountK))?.result as string | undefined);
     if (!accountId) {
       accountId = await createAccount(this.scope, binding.contactId);
-      binding.accountId = accountId;
-      await this.ledger.put(partyK, { body: dataMac, result: binding });
+      // The vendor's create is keyed by the contact, so a concurrent call has the same id to write.
+      await this.ledger.put(accountK, { body: '', result: accountId });
     }
     const view = await readAccount(this.scope, accountId);
     return { contactRef, accountRef: fundingRef('a', accountId), status: view.status };

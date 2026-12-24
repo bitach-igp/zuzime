@@ -126,6 +126,16 @@ describe('the corrections page, the journal page and their actions (T-1810)', ()
   const words = async (res: Response) => ((await res.json()) as { detail: string }).detail;
   const conflict = (message: string, field?: string) => new types.AdminDataError('CONFLICT', message, field);
 
+  it('T-1970: after a conversion\'s settlement is reversed with its reserve still out, says to correct the reserve next, with its journal', async () => {
+    const reserve = '01932e5a-0000-7000-8000-0000000e3123';
+    items = [{ ...open, approvals: 2, status: 'approved', reversal: { journalId: '01932e5a-0000-7000-8000-0000000e0002', effectiveAt: '2026-12-23T09:00:00Z' }, reserveToCorrect: reserve }];
+    const html = await page();
+    expect(html).toContain('Correct the reserve next');
+    expect(html).toContain(`href="/ledger/${reserve}"`);
+    items = [{ ...items[0]!, reserveToCorrect: undefined }];
+    expect(await page()).not.toContain('Correct the reserve next');
+  });
+
   it('is linked from the explorer, and lists each correction with its journal, reason as text, proposer, approvals and expiry', async () => {
     const explorer = renderToStaticMarkup(await (await import('../../app/ledger/page.tsx')).default({ searchParams: Promise.resolve({}) }));
     expect(explorer).toContain(`href="${back}"`);

@@ -1,5 +1,5 @@
 // TST-MKT-001 (T-1830): GET /catalogue lists, and POST /addon-orders sells, only an item whose own flag is on.
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -73,7 +73,7 @@ describe('the catalogue follows the flags (T-1830)', () => {
   it('with esim.airalo off the catalogue lists no Airalo item, on it does', async () => {
     expect(await catalogue()).toEqual([]);
     on.add('esim.airalo');
-    expect(await catalogue()).toEqual([{ sku: AIRALO, kind: 'esim', title: 'Israel 5 GB', price: { minor: '2500', currency: 'USD' } }]);
+    expect(await catalogue()).toEqual([{ sku: AIRALO, kind: 'esim', title: 'Israel 5 GB', price: { minor: '2500', currency: 'USD' }, creditApplies: true, priceAfterCredit: { minor: '0', currency: 'USD' } }]);
   });
 
   it('a holafly item follows esim.holafly', async () => {
@@ -128,5 +128,102 @@ describe('a new order follows the flag of its item (T-1830)', () => {
       expect((await order(AIRALO, 't1830-http-stepup', {})).body).toMatchObject({ status: 401, code: 'STEP_UP_REQUIRED' });
     }
     expect(await written()).toEqual(before);
+  });
+});
+
+// REQ-ESIM-002 (T-1835): the price after the member's credit is the server's, and it is the price an order then charges.
+describe('the price after credit comes from the server (T-1835, REQ-ESIM-002)', () => {
+  const TEN = 'esim:airalo:IL-10GB-30D';
+  let phones = 0;
+
+  beforeAll(async () => {
+    await db.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, attributes, cost_minor, price_minor, currency, synced_at) values ($1, 'esim', 'airalo', 'IL-10GB-30D', 'Israel 10 GB', '{"dataGb": 10}', 3200, 3999, 'USD', now())`, [TEN]);
+  });
+  afterAll(async () => void (await db.query('delete from addons.catalogue_item where sku = $1 and not exists (select 1 from addons.addon_order where sku = $1)', [TEN])));
+  beforeEach(() => {
+    on.add('esim.airalo');
+    on.add('insurance.coverGenius');
+  });
+
+  /** A new signed-in member with a funded wallet, and by default a plan with 5 GB of data a month. */
+  async function member(plan = true) {
+    const s = app.services;
+    phones += 1;
+    const started = await s.otp.start({ phone: `+9725010018${String(phones).padStart(2, '0')}`, locale: 'he' });
+    const verified = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
+    const device = new SimPasskeyDevice();
+    const session = { otpSessionToken: verified.otpSessionToken!, deviceId: `phone-${phones}`, deviceName: 'Noa' };
+    const r1 = await s.passkeys.register(session);
+    const token = (await s.passkeys.register({ ...session, response: await device.register(r1.options!) })).tokens!.accessToken;
+    const principal = await s.tokens.verifyAccess(token);
+    const stepped = (await s.stepUp.complete(principal, await device.authenticate((await s.stepUp.start(principal)).options))).stepUpToken;
+    const id = principal.partyId;
+    await s.accounts.provisionMember(id);
+    const wallet = await s.accounts.memberAccount(id, 'wallet', 'USD');
+    const partner = await s.accounts.systemAccount('partner_settlement', 'USD');
+    await s.ledger.post({ idempotencyKey: `fund:${id}`, kind: 'load', postings: [{ accountId: partner, currency: 'USD', amountMinor: 10_000n }, { accountId: wallet, currency: 'USD', amountMinor: -10_000n }] });
+    if (plan) await s.memberships.create({ idempotencyKey: `m:${id}`, memberPartyId: id, funderPartyId: uuidv7(), funderEmail: 'f@example.com', planCode: 'club' }, T);
+    const page = async () => {
+      const r = await dispatch(app, { method: 'GET', url: '/v1/catalogue', headers: { authorization: `Bearer ${token}` }, rawBody: '', now: T });
+      expect(r.status).toBe(200);
+      return (r.body as { items: { sku: string; price: unknown; creditApplies?: boolean; priceAfterCredit?: unknown }[] }).items;
+    };
+    const item = async (sku: string) => (await page()).find((i) => i.sku === sku)!;
+    const buy = (sku: string) => dispatch(app, { method: 'POST', url: '/v1/addon-orders', headers: { authorization: `Bearer ${token}`, 'idempotency-key': `t1835-${phones}-${sku}`, 'x-step-up': stepped }, rawBody: JSON.stringify({ sku }), now: T });
+    const left = async () => (await s.entitlements.can((await s.memberships.forMember(id))!, 'esim.dataGb', 1n, T)).remaining;
+    return { page, item, buy, left };
+  }
+  const usd = (minor: string) => ({ minor, currency: 'USD' });
+
+  it('a plan the credit covers in full answers 0 after credit', async () => {
+    const m = await member();
+    const reads = vi.spyOn(app.services.memberships, 'forMember');
+    try {
+      const items = await m.page();
+      expect(items.find((i) => i.sku === AIRALO)).toMatchObject({ price: usd('2500'), creditApplies: true, priceAfterCredit: usd('0') });
+      expect(reads).toHaveBeenCalledTimes(1);
+      const insurance = items.find((i) => i.sku === INSURANCE)!;
+      expect([insurance.creditApplies, insurance.priceAfterCredit]).toEqual([undefined, undefined]);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
+  it('a 10 GB plan with 5 GB left answers half', async () => {
+    const m = await member();
+    // The credit is the whole minor units of half the price, as the order computes it.
+    expect(await m.item(TEN)).toMatchObject({ price: usd('3999'), creditApplies: true, priceAfterCredit: usd('2000') });
+  });
+
+  it('no membership and no credit left answer neither field', async () => {
+    const none = await member(false);
+    const used = await member();
+    expect((await used.buy(AIRALO)).status).toBe(201);
+    expect(await used.left()).toBe(0n);
+    for (const m of [none, used]) {
+      const items = await m.page();
+      expect(items.map((i) => i.sku)).toContain(TEN);
+      for (const i of items) {
+        expect(i).not.toHaveProperty('creditApplies');
+        expect(i).not.toHaveProperty('priceAfterCredit');
+      }
+    }
+  });
+
+  it('the quote consumes nothing: the same page twice is equal and the entitlement is unchanged', async () => {
+    const m = await member();
+    const before = await written();
+    const first = await m.page();
+    expect(await m.page()).toEqual(first);
+    expect(await m.left()).toBe(5n);
+    expect(await written()).toEqual(before);
+  });
+
+  it('the price after credit equals the price of an order made right after', async () => {
+    for (const [sku, after, credit] of [[AIRALO, '0', '2500'], [TEN, '2000', '1999']] as const) {
+      const m = await member();
+      expect((await m.item(sku)).priceAfterCredit).toEqual(usd(after));
+      expect((await m.buy(sku)).body).toMatchObject({ sku, price: usd(after), creditApplied: usd(credit) });
+    }
   });
 });

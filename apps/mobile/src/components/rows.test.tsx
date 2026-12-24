@@ -4,7 +4,9 @@
 import type { ReactNode } from 'react';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { format, money } from '@zuz/domain';
 import { mobileTheme } from '@zuz/tokens';
+import { wordsOf } from '../fit-text.ts';
 
 const phone = vi.hoisted(() => ({ width: 390, fontScale: 1 }));
 vi.mock('react-native', async (original) => ({
@@ -479,7 +481,7 @@ describe('TST-UX-001 money is sized by the widest glyphs of the bundled fonts (T
   /** The widest advance of any weight of Inter or Rubik, as a share of the size (tabular figures), the space included. */
   const widest = (text: string) =>
     [...text.replace(/[\u200e\u200f\u2066-\u2069]/g, '')].reduce((sum, ch) => sum + (ch === '₪' ? 0.971 : ch === ',' || ch === '.' ? 0.284 : /\s/.test(ch) ? 0.281 : 0.668), 0);
-  /** As Hebrew writes it: direction marks, and a space that does not break before the symbol. */
+  /** A right-to-left amount with the direction marks a text may carry, which `format` does not write, and its no-break space before the symbol. */
   const AMOUNT = '\u200f\u200e+1,240.50\u00a0\u200f₪';
   const fits = (el: Element, text: string, fontScale: number, room: number) => expect(parseFloat(css(el).fontSize) * fontScale * widest(text)).toBeLessThanOrEqual(room);
   /** As written: the default matcher turns a no-break space into a plain one. */
@@ -512,6 +514,20 @@ describe('TST-UX-001 money is sized by the widest glyphs of the bundled fonts (T
     const text = `Back to you: ${amount}`;
     show(<Words text={text} room={150} variant="title2" />);
     fits(drawnText(text), amount, 2, 150);
+  });
+
+  it.each([
+    [`Back to you: ${format(money(124050n, 'ILS'), 'he-IL')}`, 'tabular-nums'],
+    ['3 members', 'tabular-nums'],
+    ['Back to you', 'normal'],
+    ['₪ and $', 'normal'],
+  ])('a line with figures has them one width each, which its size counts on: %s', (text, variant) => {
+    show(<Words text={text} room={card} />);
+    expect(css(drawnText(text)).fontVariant).toBe(variant);
+  });
+
+  it('the amount format writes in Hebrew is one word to the line that sizes it', () => {
+    expect(wordsOf(`שילמתם ${format(money(124050n, 'ILS'), 'he-IL')}`)).toEqual(['שילמתם', '1,240.50\u00a0₪']);
   });
 
   it('a button keeps the symbol with its number when it sizes the label', () => {

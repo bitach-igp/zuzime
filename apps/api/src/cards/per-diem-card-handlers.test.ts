@@ -1,7 +1,7 @@
 // TST-CRD-004 per-diem card routes (T-1222, REQ-CRD-004, REQ-CRD-005): list my per-diems, read my card, freeze and unfreeze (a fresh step-up to
 // unfreeze), behind `wallet.perDiem`, over dispatch(app), PGlite and the MemberCardSimulator.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { money, uuidv7 } from '@zuz/domain';
 import { MemberCardSimulator, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
@@ -12,6 +12,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PERDIEM_ACCOUNT_REF } from '../wallet/member-accounts.ts';
+import { insertSend, mintSendIds, moveSend } from '../wallet/per-diem-send-store.ts';
 import { PERDIEM_CARD_REF } from './per-diem-card.ts';
 
 const NOW = new Date('2026-12-07T09:00:00Z');
@@ -181,5 +182,50 @@ describe('per-diem card routes (T-1222, TST-CRD-004)', () => {
     const r = await setStatus(on, noa, w.enrolment, 'frozen');
     expect([r.status, (r.body as { code: string }).code]).toEqual([503, 'PROVIDER_UNAVAILABLE']);
     expect(JSON.stringify(r.body)).not.toContain(w.ref!);
+  });
+});
+
+// T-1960: with per-diem off, the refusal of the list still says whether a repeat could be one of them.
+describe('GET /per-diem refused: recentPerDiemSends (TST-PAY-005, T-1960)', () => {
+  const HOURS_24 = 24 * 3_600_000;
+  const answer = async (who: Person) => {
+    const r = await call(off, who, 'GET', '/v1/per-diem');
+    expect([r.status, (r.body as { code: string }).code]).toEqual([404, 'FEATURE_OFF']);
+    return (r.body as { recentPerDiemSends?: unknown }).recentPerDiemSends;
+  };
+  const sent = async (from: Person, age: number, state: 'held' | 'started' = 'started') => {
+    const at = new Date(NOW.getTime() - age);
+    const w = await enrol(from.partyId, { card: false });
+    return db.transaction((tx) =>
+      insertSend(tx, mintSendIds(at), { fromPartyId: from.partyId, idempotencyKey: `recent-${uuidv7()}`, senderEnrolmentId: w.enrolment, recipientEnrolmentId: uuidv7(), toPartyId: uuidv7(), amount: money(100n, 'USD'), market: 'IL', state, ...(state === 'held' ? { holdReleasesAt: new Date(at.getTime() + 7_200_000) } : {}), now: at }),
+    );
+  };
+
+  it('is true for a send of the caller created inside 24 hours, both edges included, and false otherwise', async () => {
+    const caller = await person(on, '+972501222101');
+    const other = await person(on, '+972501222102');
+    expect(await answer(caller)).toBe(false);
+    await sent(other, 0);
+    await sent(caller, HOURS_24 + 1);
+    expect(await answer(caller)).toBe(false);
+    await sent(caller, HOURS_24);
+    expect(await answer(caller)).toBe(true);
+    expect(await answer(other)).toBe(true);
+  });
+
+  it('counts a send in any state', async () => {
+    for (const [i, end] of (['cancelled', 'failed', 'returned', 'settled'] as const).entries()) {
+      const caller = await person(on, `+97250122220${i}`);
+      const send = await sent(caller, 60_000, end === 'cancelled' ? 'held' : 'started');
+      await db.transaction((tx) => moveSend(tx, send.id, end === 'cancelled' ? 'held' : 'started', end, { now: NOW }));
+      expect([end, await answer(caller)]).toEqual([end, true]);
+    }
+  });
+
+  it('is on the refusal of the list only, not of a card', async () => {
+    const caller = await person(on, '+972501222103');
+    const w = await enrol(caller.partyId);
+    const r = await call(off, caller, 'GET', `/v1/per-diem/${w.enrolment}/card`);
+    expect(r.body).not.toHaveProperty('recentPerDiemSends');
   });
 });

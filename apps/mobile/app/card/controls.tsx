@@ -42,7 +42,8 @@ export function CardControlsView({ model }: { model: CardModel }) {
       </Screen>
     );
   }
-  const rows = controlRows(card, locale);
+  // Assistant purchases are listed only while they are on.
+  const rows = controlRows(card, locale).filter((r) => r.key !== 'agentPurchases' || s.agenticOn);
   return (
     <Screen writing={s.busy} title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}`} testID="screen-card-controls">
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="controls-error" /> : null}
@@ -51,14 +52,14 @@ export function CardControlsView({ model }: { model: CardModel }) {
         {rows
           .filter((r) => r.key === 'atm' || r.key === 'online')
           .map((r) => (
-            <Toggle key={r.key} label={t(r.label, locale)} {...(r.locked ? { hint: t('card.locked.hint', locale) } : {})} value={r.value === true} onChange={(v) => void (r.locked || s.busy ? undefined : model.setToggle(r.key as 'atm' | 'online', v))} testID={`control-${r.key}`} />
+            <Toggle key={r.key} label={t(r.label, locale)} {...(r.locked ? { hint: t('card.locked.hint', locale) } : {})} value={r.value === true} onChange={(v) => void (s.busy ? undefined : model.setToggle(r.key as 'atm' | 'online', v))} disabled={r.locked} testID={`control-${r.key}`} />
           ))}
       </Card>
       <Card>
         {rows
           .filter((r) => r.key !== 'atm' && r.key !== 'online')
           .map((r, i, all) => (
-            <ListRow key={r.key} title={t(r.label, locale)} {...(r.locked ? { subtitle: t('card.locked.hint', locale) } : {})} trailing={typeof r.value === 'string' && r.value ? r.value : t('card.controls.noLimit', locale)} last={i === all.length - 1} testID={`control-${r.key}`} />
+            <ListRow key={r.key} title={t(r.label, locale)} {...(r.locked ? { subtitle: t('card.locked.hint', locale) } : {})} trailing={r.text ? t(r.text.key, locale, r.text.params) : typeof r.value === 'string' && r.value ? r.value : t('card.controls.noLimit', locale)} last={i === all.length - 1} testID={`control-${r.key}`} />
           ))}
       </Card>
       {card.lockedByFunder.length ? <Txt tone="secondary">{t('card.locked.refused', locale)}</Txt> : null}

@@ -11,6 +11,7 @@ import { authHandlers, bearerMiddleware } from './auth/handlers.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
 import { adminHandlers } from './admin/handlers.ts';
 import { fxAdminHandlers } from './fx/admin.ts';
+import { FxConversionEnds, fxConversionEndHandlers } from './fx/finance-end.ts';
 import { addonHandlers } from './addons/handlers.ts';
 import { PriceRules, priceRuleHandlers } from './addons/price-rules.ts';
 import { LegalService } from './legal/service.ts';
@@ -643,7 +644,7 @@ export function createApp(o: AppOptions): App {
       const p = requirePrincipal(req);
       return ok(membershipBody(await s.memberships.cancel(req.params['id'] ?? '', p.partyId, requireIdempotencyKey(req))));
     }),
-    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, stepUp: s.stepUp, flags: s.flags }),
+    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, credit: new CreditService(s.entitlements), stepUp: s.stepUp, flags: s.flags }),
     importRoster: importRosterHandler({ roster: s.roster, staffOf, beforeCommit: s.webLinks.requireMemberApp, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
     ...inviteHandlers(s.invites),
     ...collectionsHandlers(s.collections, s.stepUp, staffOf),
@@ -655,6 +656,7 @@ export function createApp(o: AppOptions): App {
     ...payoutAccountHandlers(s.payoutAccounts),
     ...kybHandlers(s.institutionKyb, new KybChecks({ db: o.db, kyb: s.institutionKyb, flags: s.flags, port: (m) => o.registry.resolve<KybPort>('kyb', m), provider: (m) => o.registry.bindingFor('kyb', m)?.provider ?? 'simulator' })),
     ...fxAdminHandlers(s.rates),
+    ...fxConversionEndHandlers(new FxConversionEnds(o.db, s.approvals, s.audit, o.market)),
     ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit)),
     ...ledgerReadHandlers(new LedgerReads(o.db)),
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),

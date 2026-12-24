@@ -10,6 +10,8 @@ export class BillingSimulator implements BillingPort {
   private readonly customers = new Map<string, BillingCustomer>();
   private readonly subs = new Map<string, Subscription>();
   private readonly idem = new IdempotencyStore<unknown>();
+  /** Subscriptions by key, read and written with no await between, so two calls at once make one. */
+  private readonly started = new Map<string, Subscription>();
   private readonly events = new Map<string, BillingEvent>();
   private readonly ids = new Sequence('cus');
   private readonly subIds = new Sequence('sub');
@@ -34,23 +36,24 @@ export class BillingSimulator implements BillingPort {
     return { clientSecret: `seti_${customerId}_secret_sim`, wallets };
   }
 
-  async createSubscription(input: { customerId: string; planCode: string; price: Money; termMonths: number }, idempotencyKey: string): Promise<Subscription> {
+  async createSubscription(input: { customerId: string; planCode: string; price: Money; termMonths: number; startedAt: string }, idempotencyKey: string): Promise<Subscription> {
     const c = this.customers.get(input.customerId);
     if (!c) throw new BillingError('UNKNOWN_CUSTOMER', input.customerId);
     if (c.email.endsWith('@declined.example')) throw new BillingError('CARD_DECLINED', 'Simulated decline');
-    return (await this.idem.run(idempotencyKey, async () => {
-      const s: Subscription = {
-        subscriptionId: this.subIds.next(),
-        customerId: input.customerId,
-        planCode: input.planCode,
-        status: 'active',
-        price: input.price,
-        termMonths: input.termMonths,
-        currentPeriodEnd: addMs(this.clock.now(), 30 * DAY).toISOString(),
-      };
-      this.subs.set(s.subscriptionId, s);
-      return s;
-    })) as Subscription;
+    const prior = this.started.get(idempotencyKey);
+    if (prior) return prior;
+    const s: Subscription = {
+      subscriptionId: this.subIds.next(),
+      customerId: input.customerId,
+      planCode: input.planCode,
+      status: 'active',
+      price: input.price,
+      termMonths: input.termMonths,
+      currentPeriodEnd: addMs(this.clock.now(), 30 * DAY).toISOString(),
+    };
+    this.started.set(idempotencyKey, s);
+    this.subs.set(s.subscriptionId, s);
+    return s;
   }
 
   async pause(id: string, key: string): Promise<Subscription> {
