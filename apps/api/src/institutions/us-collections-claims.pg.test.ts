@@ -1,5 +1,5 @@
-// T-2002 (TST-INS-023, REQ-INS-023) on real Postgres, as `club_app` over separate connections: overlapping requests for one US fee and for one batch reach
-// the provider once, no transaction or lock is held while it is asked, and of many requests that find one stopped claim a single one resolves it.
+// T-2002, T-2105 (TST-INS-023, REQ-INS-023) on real Postgres, as `club_app` over separate connections: overlapping requests for one US fee and for one batch
+// reach the provider once for each fee's collection and page, no transaction or lock is held while it is asked, and of many requests that find one stopped claim a single one resolves it.
 // T-2015: two payments of one fee recorded at the same moment take turns on the fee's row, so one counts and the other opens its case.
 // Runs only when TEST_PG_URL (owner) and TEST_PG_URL_APP name a migrated Postgres 16; CI's `postgres` job runs it.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -119,23 +119,23 @@ run('T-2002 one payment page for one US fee on real Postgres', () => {
     expect(page.paymentUrl).toMatch(/^https:/);
   }, 30_000);
 
-  it('one batch, the first request held at the collection: one collection', async () => {
+  it('the first request held at a fee\'s collection: a second makes no call for that fee, and another fee of the batch goes through', async () => {
     const [a, b] = [processOf(), processOf()];
-    const { batch, funders } = await batchOf(2);
+    const { batch, fees, funders } = await batchOf(2);
     reset();
     const gate = hold('collection');
     const first = collect(a, batch, [funders[0]!]);
     await gate.entered;
-    await expect(collect(b, batch, [funders[1]!])).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(collect(b, batch, [funders[0]!])).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await collect(b, batch, [funders[1]!]);
     gate.release();
     await first;
-    await collect(b, batch, [funders[1]!]);
-    expect(sim.collections_).toBe(1);
+    expect(sim.collections_).toBe(2);
     expect(sim.creates).toBe(2);
-    expect(await links('fee_batch_us_collection', batch)).toBe(1);
+    for (const f of fees) expect(await links('fee_item_us_collection', f)).toBe(1);
   }, 30_000);
 
-  it('eight requests at once, over and over: one collection and one page for each fee', async () => {
+  it('eight requests at once for one batch, over and over: one collection and one page for each fee', async () => {
     const svcs = Array.from({ length: 8 }, () => processOf());
     for (let round = 0; round < 5; round++) {
       const { batch, fees, funders } = await batchOf(3);
@@ -150,9 +150,9 @@ run('T-2002 one payment page for one US fee on real Postgres', () => {
         done = out.filter((o) => o.status === 'fulfilled').length;
       }
       expect(urls.size).toBe(3);
-      expect(sim.collections_).toBe(1);
+      expect(sim.collections_).toBe(3);
       expect(sim.creates).toBe(3);
-      for (const f of fees) expect(await links('fee_item_us_intent', f)).toBe(1);
+      for (const f of fees) expect([await links('fee_item_us_collection', f), await links('fee_item_us_intent', f)]).toEqual([1, 1]);
     }
   }, 60_000);
 
