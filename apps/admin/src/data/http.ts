@@ -414,9 +414,10 @@ const webhookDelivery = (d: Schemas['AdminWebhookDelivery']): WebhookDeliveryRow
   sentAt: d.sentAt,
   endpoints: d.endpoints.map((e) => ({ endpointId: e.endpointId, ...(e.url ? { url: e.url } : {}), active: e.active, attempts: e.attempts.map(webhookAttempt) })),
 });
-/** Outbound webhooks switched off, told apart from an outage. */
-const webhooksOff = (e: ApiError): void => {
+/** A refusal A16 words on its own: outbound webhooks switched off (not an outage), and an ended session (not a missing role). */
+const webhookRefusal = (e: ApiError): void => {
   if (e.problem.code === 'FEATURE_OFF') throw new AdminDataError('UNAVAILABLE', e.message, 'off');
+  if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
 };
 
 const restrictedLogs = new WeakSet<object>();
@@ -552,7 +553,7 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     } catch (e) {
       if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new WebhookReplayOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
       if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
-      webhooksOff(e);
+      webhookRefusal(e);
       return mapError(e);
     }
   };
@@ -989,7 +990,7 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
         return { items: r.items.map(webhookDelivery), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
       } catch (e) {
         if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new AdminDataError('UNAVAILABLE', 'The webhook deliveries could not be read');
-        webhooksOff(e);
+        webhookRefusal(e);
         return mapError(e);
       }
     },

@@ -48,7 +48,8 @@ export const DONE_WORDS: Record<string, string> = {
 };
 
 const ERROR_WORDS: Record<string, string> = {
-  OUTCOME_UNKNOWN: 'There was no clear answer, so the receiver may or may not have been sent it. Check the attempts listed below before replaying it again.',
+  OUTCOME_UNKNOWN: 'There was no clear answer, so the receiver may or may not have been sent it. An attempt that is not listed below may still have been sent, and another replay carries the same webhook-id.',
+  SESSION_ENDED: 'Your session has ended. Sign in again, then replay it. Nothing was sent.',
   NOT_FOUND: 'That message or endpoint is not there, or the endpoint is no longer active. Nothing was sent.',
   FORBIDDEN: 'Only Zuz admins replay a webhook. Nothing was sent.',
   CONFLICT: 'The API refused this replay. Nothing was sent.',

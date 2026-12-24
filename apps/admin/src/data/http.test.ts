@@ -1673,6 +1673,10 @@ describe('the webhook delivery calls (T-1829)', () => {
       expect(e, code).toMatchObject(mapped);
       expect(e, code).not.toBeInstanceOf(WebhookReplayOutcomeUnknownError);
     }
+    answer = async () => problemOf(401, 'UNAUTHENTICATED', 'Sign in');
+    for (const call of [list, replay]) await expect(call()).rejects.toMatchObject({ code: 'FORBIDDEN', field: 'session' });
+    answer = async () => problemOf(403, 'FORBIDDEN', 'Needs one of: admin');
+    for (const call of [list, replay]) expect(((await call().catch((x: unknown) => x)) as AdminDataError).field).toBeUndefined();
     answer = async () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
     await expect(replay()).rejects.toBeInstanceOf(StepUpRequiredError);
   });

@@ -27,7 +27,7 @@ async function post(request: Request): Promise<Response> {
     return to(`done=${attempt.status === 'succeeded' ? 'delivered' : attempt.status === 'pending' ? 'pending' : 'not_delivered'}`);
   } catch (e) {
     if (e instanceof WebhookReplayOutcomeUnknownError) return to('error=OUTCOME_UNKNOWN');
-    if (e instanceof AdminDataError) return to(`error=${e.code === 'CONFLICT' && e.field === 'rate' ? 'RATE_LIMITED' : e.code}`);
+    if (e instanceof AdminDataError) return to(`error=${e.code === 'CONFLICT' && e.field === 'rate' ? 'RATE_LIMITED' : e.code === 'FORBIDDEN' && e.field === 'session' ? 'SESSION_ENDED' : e.code}`);
     throw e;
   }
 }

@@ -90,9 +90,13 @@ describe('the filters and words (T-1829)', () => {
   });
 
   it('has words for every code the route sends, and none for anything else', () => {
-    for (const code of ['NOT_FOUND', 'FORBIDDEN', 'CONFLICT', 'INVALID', 'UNAVAILABLE', 'STEP_UP_REQUIRED', 'RATE_LIMITED', 'OUTCOME_UNKNOWN']) expect(errorWords(code), code).toBeTruthy();
+    for (const code of ['NOT_FOUND', 'FORBIDDEN', 'CONFLICT', 'INVALID', 'UNAVAILABLE', 'STEP_UP_REQUIRED', 'RATE_LIMITED', 'OUTCOME_UNKNOWN', 'SESSION_ENDED']) expect(errorWords(code), code).toBeTruthy();
     expect(errorWords('OUTCOME_UNKNOWN')).toContain('may or may not');
     expect(errorWords('OUTCOME_UNKNOWN')).not.toContain('Nothing was sent');
+    // The list of attempts does not settle it, and another replay is the same message to the receiver.
+    expect(errorWords('OUTCOME_UNKNOWN')).toContain('An attempt that is not listed below may still have been sent');
+    expect(errorWords('OUTCOME_UNKNOWN')).toContain('another replay carries the same webhook-id');
+    expect(errorWords('SESSION_ENDED')).toBe('Your session has ended. Sign in again, then replay it. Nothing was sent.');
     expect([errorWords(undefined), errorWords('constructor'), problemWords('constructor')]).toEqual([undefined, undefined, undefined]);
     expect(Object.keys(DONE_WORDS)).toEqual(['delivered', 'not_delivered', 'pending']);
     expect(problemWords('form')).toContain('Nothing was sent');
@@ -154,6 +158,8 @@ describe('the webhooks route (T-1829)', () => {
       [new WebhookReplayOutcomeUnknownError('no answer'), 'OUTCOME_UNKNOWN'],
       [new AdminDataError('CONFLICT', 'x', 'rate'), 'RATE_LIMITED'],
       [new AdminDataError('CONFLICT', 'x'), 'CONFLICT'],
+      [new AdminDataError('FORBIDDEN', 'x', 'session'), 'SESSION_ENDED'],
+      [new AdminDataError('FORBIDDEN', 'x'), 'FORBIDDEN'],
       [new AdminDataError('UNAVAILABLE', 'off', 'off'), 'UNAVAILABLE'],
     ] as const) {
       h.data = {
@@ -224,6 +230,15 @@ describe('the webhooks page (T-1829)', () => {
     expect(html).toContain('Only Zuz admins see webhook deliveries.');
     expect(html).not.toContain('<form');
     expect(html).not.toContain('hooks.');
+  });
+
+  it('says the session ended, not that the role is missing, and keeps the outcome words', async () => {
+    h.data = failing(new AdminDataError('FORBIDDEN', 'x', 'session'));
+    const html = await page({ error: 'OUTCOME_UNKNOWN' });
+    expect(html).toContain('may or may not');
+    expect(html).toContain('Your session has ended. Sign in again.');
+    expect(html).not.toContain('Only Zuz admins');
+    expect(html).not.toContain('<form');
   });
 
   it('keeps the unknown-outcome words when the list cannot be read afterwards', async () => {

@@ -23,7 +23,8 @@ export default async function WebhooksPage({ searchParams }: { searchParams: Pro
     if (!(e instanceof AdminDataError)) throw e;
     failed = e;
   }
-  if (failed?.field === 'off' || failed?.code === 'FORBIDDEN') {
+  // An ended session falls through: the words of a replay just made stay on the page.
+  if (failed?.field === 'off' || (failed?.code === 'FORBIDDEN' && failed.field !== 'session')) {
     return (
       <>
         <h1>Webhooks</h1>
@@ -52,7 +53,11 @@ export default async function WebhooksPage({ searchParams }: { searchParams: Pro
         </p>
       ) : null}
 
-      {!page ? (
+      {failed?.field === 'session' ? (
+        <p className="tag red" role="alert">
+          Your session has ended. Sign in again.
+        </p>
+      ) : !page ? (
         <p className="tag red" role="alert">
           The deliveries could not be read. <Link href="/webhooks">Start from the newest</Link>
         </p>
