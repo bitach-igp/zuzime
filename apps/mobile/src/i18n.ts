@@ -2217,8 +2217,6 @@ const he: Record<CopyKey, string> = {
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
   'pay.repeat.unread.purses': 'לא נבדקו: תשלומים מהארנקים שלך.',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
-  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
-  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
   'pay.repeat.keep': 'לא לשלוח',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
   'pay.repeat.tryAgain': 'לא הצלחנו לבדוק את התשלומים הקודמים שלך, ולכן התשלום הזה לא נשלח. אפשר לנסות שוב.',

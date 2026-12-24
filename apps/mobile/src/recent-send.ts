@@ -68,14 +68,14 @@ const moneyOf = (v: unknown): MoneyWire => {
   const m = fields(v);
   return { minor: text(m['minor']), currency: text(m['currency']) } as MoneyWire;
 };
-/** How long ago, in milliseconds. */
-const ageOf = (at: string, now: Date): number => {
+const timeOf = (at: string): number => {
   const then = Date.parse(at);
   if (Number.isNaN(then)) throw unreadable();
-  return now.getTime() - then;
+  return then;
 };
 
-export async function readRecentSends(lists: RecentLists, query: RecentQuery, now: Date): Promise<RecentSends> {
+/** No device time is taken: how long ago a send was is the server's to say (T-2049). */
+export async function readRecentSends(lists: RecentLists, query: RecentQuery): Promise<RecentSends> {
   const to = query.toPartyId.toLowerCase();
   const found = new Map<string, RecentSend>();
   const unread: Unread[] = [];
@@ -100,11 +100,17 @@ export async function readRecentSends(lists: RecentLists, query: RecentQuery, no
     await Promise.all(
       held.map(async (p) => {
         try {
-          const sends = itemsOf(await inTime(lists.perDiem.sends(p.enrolmentId)));
+          const answer = await inTime(lists.perDiem.sends(p.enrolmentId));
+          const sends = itemsOf(answer);
+          // The server's time of this answer. With none to go by, every send it answers counts as inside the window (T-2049).
+          const stated = fields(answer)['serverTime'];
+          const serverNow = typeof stated === 'string' ? Date.parse(stated) : Number.NaN;
           let inside = 0;
           for (const s of sends) {
             const at = text(s['createdAt']);
-            if (ageOf(at, now) > RECENT_SEND_WINDOW_MS) continue;
+            const then = timeOf(at);
+            // False when `serverNow` is not a number, so nothing is left out then.
+            if (serverNow - then > RECENT_SEND_WINDOW_MS) continue;
             inside += 1;
             match({ id: text(s['id']), source: 'per_diem', state: text(s['state']), at }, s['toPartyId'], s['amount']);
           }
@@ -128,7 +134,7 @@ export async function readRecentSends(lists: RecentLists, query: RecentQuery, no
         const page = await inTime(lists.pay.listSends(cursor));
         for (const s of itemsOf(page)) {
           const at = text(s['createdAt']);
-          if (Number.isNaN(Date.parse(at))) throw unreadable();
+          timeOf(at);
           match({ id: text(s['id']), source: 'purse', state: text(s['state']), at }, s['toPartyId'], s['amount']);
         }
         const next = fields(page)['nextCursor'];

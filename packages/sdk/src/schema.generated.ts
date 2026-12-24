@@ -5135,7 +5135,7 @@ export interface paths {
         };
         /**
          * My sends from one per-diem
-         * @description REQ-PAY-001 (T-1735). The caller's own sends through the enrolment `{id}`, in any enrolment status, newest first, 50 at most. Another member's enrolment and an unknown one are NOT_FOUND. Behind `wallet.perDiem`.
+         * @description REQ-PAY-001 (T-1735). The caller's own sends through the enrolment `{id}`, in any enrolment status, newest first, 50 at most. Another member's enrolment and an unknown one are NOT_FOUND. Behind `wallet.perDiem`. `serverTime` (T-2049) is the server's time of this answer, by the clock that records `createdAt`: how long ago a send was is judged from the two, never from the device's clock.
          */
         readonly get: operations["listPerDiemSends"];
         readonly put?: never;
@@ -17156,6 +17156,8 @@ export interface operations {
                 content: {
                     readonly "application/json": {
                         readonly items: readonly components["schemas"]["PerDiemSend"][];
+                        /** Format: date-time */
+                        readonly serverTime: string;
                     };
                 };
             };

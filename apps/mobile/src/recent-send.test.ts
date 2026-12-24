@@ -16,23 +16,26 @@ const row = (id: string, extra: Record<string, unknown> = {}) => ({ id, state: '
 interface World {
   perDiems: unknown;
   sends: Record<string, unknown>;
+  /** The server's time on a per-diem `sends` answer; `undefined` for a server that sends none. */
+  serverTime: unknown;
   /** The pages of the caller's own purse sends, in order. */
   pages: unknown[];
 }
 function lists(over: Partial<World> = {}) {
-  const world: World = { perDiems: { items: [] }, sends: {}, pages: [{ items: [] }], ...over };
+  const world: World = { perDiems: { items: [] }, sends: {}, serverTime: NOW.toISOString(), pages: [{ items: [] }], ...over };
+  const timed = (v: unknown) => (v instanceof Error || typeof v !== 'object' || v === null || world.serverTime === undefined ? v : { serverTime: world.serverTime, ...v });
   const calls: string[] = [];
   const answer = (v: unknown) => (v instanceof Error ? Promise.reject(v) : v === 'never' ? new Promise<never>(() => undefined) : Promise.resolve(v));
   const api = {
     perDiem: {
       list: () => (calls.push('per-diem'), answer(world.perDiems)),
-      sends: (id: string) => (calls.push(`sends ${id}`), answer(world.sends[id] ?? { items: [] })),
+      sends: (id: string) => (calls.push(`sends ${id}`), answer(timed(world.sends[id] ?? { items: [] }))),
     },
     pay: { listSends: (cursor?: string) => (calls.push(`page ${cursor ?? 0}`), answer(world.pages[Number(cursor ?? 0)])) },
   } as unknown as RecentLists;
   return { api, calls };
 }
-const read = (api: RecentLists, amount = usd('5000'), toPartyId = BOB) => readRecentSends(api, { toPartyId, amount }, NOW);
+const read = (api: RecentLists, amount = usd('5000'), toPartyId = BOB) => readRecentSends(api, { toPartyId, amount });
 const ids = async (api: RecentLists, amount = usd('5000'), toPartyId = BOB) => (await read(api, amount, toPartyId)).sends.map((s) => s.id);
 const two = { items: [{ enrolmentId: 'e1', institutionName: 'School 1' }, { enrolmentId: 'e2', institutionName: 'School 2' }] };
 
@@ -52,6 +55,37 @@ describe('the window (TST-PAY-005)', () => {
   it('takes every purse send the server answers, whatever the device clock says', async () => {
     const { api } = lists({ pages: [{ items: [row('p', { createdAt: ago(RECENT_SEND_WINDOW_MS * 2) })] }] });
     expect(await ids(api)).toEqual(['p']);
+  });
+});
+
+// T-2049: a per-diem's sends are judged by the server's time, which its answer carries.
+describe('the window does not depend on the device clock (TST-PAY-005)', () => {
+  const DAY = RECENT_SEND_WINDOW_MS;
+  const at = (id: string, age: number) => diem(id, { createdAt: ago(age) });
+  const all = { items: [at('now', 0), at('edge', DAY), at('old', DAY + 1)] };
+
+  it.each([['a day ahead', DAY], ['a day behind', -DAY]])('a device clock %s: inside by the server\'s time at both edges, and none older', async (_name, skew) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(NOW.getTime() + skew);
+    const { api } = lists({ perDiems: two, sends: { e1: all } });
+    const got = await read(api);
+    expect([got.sends.map((s) => s.id), got.unread]).toEqual([['now', 'edge'], []]);
+  });
+
+  it.each([
+    ['none', undefined],
+    ['one that cannot be read', 'soon'],
+    ['one that is not text', 12345],
+  ])('with no server time (%s) every send answered counts as inside', async (_name, serverTime) => {
+    const { api } = lists({ perDiems: two, serverTime, sends: { e1: all } });
+    const got = await read(api);
+    expect([got.sends.map((s) => s.id), got.unread]).toEqual([['now', 'edge', 'old'], []]);
+  });
+
+  it('with no server time a full answer was not read to the end, however old its sends', async () => {
+    const items = Array.from({ length: 50 }, (_, i) => at(`d${i}`, DAY * 3));
+    const { api } = lists({ perDiems: two, serverTime: undefined, sends: { e1: { items } } });
+    expect((await read(api)).unread.map(unreadKey)).toEqual(['per_diem e1']);
   });
 });
 
