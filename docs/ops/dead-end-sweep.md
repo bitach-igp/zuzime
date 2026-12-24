@@ -132,3 +132,14 @@ Date: 2026-12-24. Every file in `apps/mobile/app/wallet/*.tsx` and `apps/mobile/
 | `ADDON_ROUTES.insurance` points at `/club/insurance`, and no such screen exists under `app/club/`. The tile is hidden while `insurance.coverGenius` is off, but it would lead nowhere if the flag turned on (concierge points at `/help`, which exists) | `app/club/hub.model.ts` | new card needed: T-1272 (needs owner) |
 | Entitlement keys other than `esim.dataGb` and `concierge.calls` (for example `p2p.monthlyLimitMinor` in plan templates) are dropped from the hub by design: they have no member copy. A new member-visible entitlement needs a copy key in `ENTITLEMENT_COPY` and both locales | `app/club/hub.model.ts` | ok (by design) |
 | Not walked: wallet, fund, pay (send, split, inbox, QR), funder and assistant screens. They are off in phase 1 or gated by money flags and belong to the sweep of the card that turns them on | `app/wallet`, `app/fund`, `app/pay`, `app/funder`, `app/settings/assistants` | new card needed (when each flag is approved): T-1276 assistants, T-1278 wallet and fund, T-1281 pay; funder in T-1273, card in T-1277, convert in T-1279. The Pay tab's home with p2p off, only reachable if the request-link or invite flag order is broken, is T-1280 (defensive) |
+
+## After the redesign (T-1956, 2026-12-24)
+
+Method: `tools/screenshots/look.mjs` over every screen it lists, rendered in a browser against the local stack with every flag on, in light and dark, English and Hebrew, at 390 and 320 points, at text size 1 and 2. No device was used; the phone pass is `handoff/desktop/T-1956-redesign-on-phones.md`.
+
+| What | Verdict |
+|---|---|
+| A way out on each screen pictured: a tab bar, a back button, or a button in the screen (sign-in, the invite and link screens, the first-time choice) | ok |
+| Not shown by the browser run: the passkey enrolment step, the consent and first-time profile screens, identity verification, a payout's detail, eSIM install and usage (the seeded data cannot reach them) | not walked here; each has its own card's view tests |
+| The Balance screen's filter chips scroll sideways, which the tool reports as a failed width. It is the intended row | ok |
+
