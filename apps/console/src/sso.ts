@@ -2,16 +2,21 @@
 // with a cookie that returns only to the origin that set it, so the console relays both ends: it sets that cookie when it starts a
 // sign-in, and sends it on from its own /v1/sso/callback. A verifier stays in the starting tab: only its SHA-256 is sent at the start,
 // and the exchange code is redeemed only together with it. No code, state, verifier or cookie is logged here or by the callers.
+// The one-time link of a signed-in staff member (T-1815) takes the same path, with the tab's attempt marked as a link.
 // Web APIs only: the browser, the proxy and the server each use a part of this file.
 
 /** The one sessionStorage key of the verifier, in the tab that began the sign-in. */
 export const SSO_VERIFIER_KEY = 'zuz_console_sso_verifier';
+/** Set beside the verifier while the pending attempt is a link; the two are written and removed together. */
+const SSO_LINK_KEY = 'zuz_console_sso_link';
 /** Where the API's callback sends the browser on: {CONSOLE_WEB_ORIGIN}/sso/return (apps/api main.ts). */
 export const SSO_RETURN_PATH = '/sso/return';
 
 /** What a page says of a sign-in that did not happen. None of them gives a reason. */
 export type SsoError = 'refused' | 'unavailable' | 'off';
-export type SsoResult<T = object> = ({ ok: true } & T) | { ok: false; error: SsoError };
+/** What the team page says of a link that did not start. */
+export type LinkError = SsoError | 'already' | 'tooMany' | 'cancelled';
+export type SsoResult<T = object, E = SsoError> = ({ ok: true } & T) | { ok: false; error: E };
 
 const base64url = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
 const sha256 = async (text: string): Promise<Uint8Array> => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
@@ -46,26 +51,54 @@ export function isIdpAddress(url: string, environment: string): boolean {
   return protocol === 'https:' || (environment === 'local' && protocol === 'http:');
 }
 
-/** The browser's half of the start: the verifier stays in `storage`, its challenge goes to `start`, and `go` follows the answer. */
-export async function beginSso(
+const endAttempt = (storage: Pick<Storage, 'removeItem'>): void => {
+  storage.removeItem(SSO_VERIFIER_KEY);
+  storage.removeItem(SSO_LINK_KEY);
+};
+
+/** The browser's half of a start: the verifier stays in `storage`, its challenge goes to `start`, and `go` follows the answer. */
+async function begin<E>(
+  link: boolean,
+  start: (challenge: string) => Promise<SsoResult<{ url: string }, E>>,
+  storage: Pick<Storage, 'setItem' | 'removeItem'>,
+  go: (url: string) => void,
+): Promise<E | 'unavailable' | undefined> {
+  const verifier = makeVerifier();
+  // A new attempt takes nothing over from one the tab left.
+  endAttempt(storage);
+  storage.setItem(SSO_VERIFIER_KEY, verifier);
+  if (link) storage.setItem(SSO_LINK_KEY, '1');
+  const started = await start(await challengeOf(verifier)).catch((): SsoResult<{ url: string }, 'unavailable'> => ({ ok: false, error: 'unavailable' }));
+  if (started.ok) return void go(started.url);
+  endAttempt(storage);
+  return started.error;
+}
+
+/** A sign-in through `institution`. */
+export const beginSso = (
   institution: string,
   start: (institution: string, challenge: string) => Promise<SsoResult<{ url: string }>>,
   storage: Pick<Storage, 'setItem' | 'removeItem'>,
   go: (url: string) => void,
-): Promise<SsoError | undefined> {
-  const verifier = makeVerifier();
-  storage.setItem(SSO_VERIFIER_KEY, verifier);
-  const started = await start(institution, await challengeOf(verifier)).catch((): SsoResult<{ url: string }> => ({ ok: false, error: 'unavailable' }));
-  if (started.ok) return void go(started.url);
-  storage.removeItem(SSO_VERIFIER_KEY);
-  return started.error;
+): Promise<SsoError | undefined> => begin(false, (challenge) => start(institution, challenge), storage, go);
+
+/** A link of the signed-in person's own account: the passkey is confirmed first, and without it nothing starts. */
+export async function beginLink(d: {
+  stepUp: () => Promise<boolean>;
+  start: (challenge: string) => Promise<SsoResult<{ url: string }, LinkError>>;
+  storage: Pick<Storage, 'setItem' | 'removeItem'>;
+  go: (url: string) => void;
+}): Promise<LinkError | undefined> {
+  if (!(await d.stepUp().catch(() => false))) return 'cancelled';
+  return begin(true, d.start, d.storage, d.go);
 }
 
-export type ReturnOutcome = 'signed_in' | 'start_again' | SsoError;
+export type ReturnOutcome = 'signed_in' | 'linked' | 'link_refused' | 'link_unavailable' | 'link_unconfirmed' | 'start_again' | SsoError;
 
 /**
  * What /sso/return does with its fragment. A `code` is exchanged only with the verifier this tab holds. The verifier ends with any
- * answer, before the call, so it serves once.
+ * answer, before the call, so it serves once. The outcome of a link attempt is a link's own; the API writes the link before it issues
+ * the code, so a link attempt whose code is not exchanged is neither linked nor refused but unconfirmed.
  */
 export async function finishReturn(d: {
   hash: string;
@@ -77,14 +110,19 @@ export async function finishReturn(d: {
   const error = fragment.get('error');
   if (!code && !error) return 'start_again';
   const verifier = d.storage.getItem(SSO_VERIFIER_KEY);
-  d.storage.removeItem(SSO_VERIFIER_KEY);
-  if (!code) return error === 'unavailable' ? 'unavailable' : 'refused';
+  const link = verifier !== null && d.storage.getItem(SSO_LINK_KEY) !== null;
+  endAttempt(d.storage);
+  if (!code) {
+    const reason = error === 'unavailable' ? 'unavailable' : 'refused';
+    return link ? `link_${reason}` : reason;
+  }
   if (!verifier) return 'start_again';
   try {
     const answer = await d.exchange(code, verifier);
-    return answer.ok ? 'signed_in' : answer.error;
+    if (answer.ok) return link ? 'linked' : 'signed_in';
+    return link ? 'link_unconfirmed' : answer.error;
   } catch {
-    return 'unavailable';
+    return link ? 'link_unconfirmed' : 'unavailable';
   }
 }
 
