@@ -43,6 +43,7 @@
 // (with `releasedAt`) on `GET /collect-payments`. This is the fake's model of a rule Crowded has not confirmed ("all held funds are
 // consolidated"), not a verified one. A release over the pool answers 201 `Rejected` / `InsufficientFunds`; the key is a UUID v4 and a
 // repeat of the same body replays the first answer. `loseNextResponse()` also drops the answer of the next release (it is processed).
+// `replaysReleaseKeys = false` takes every release request as a new one, a reused key included (T-2111).
 // `autoSettlePendingBook = true` settles a Pending book payment at the start of the second request after it (it then moves its money).
 // Per-diem accounts (T-1167, for the per-diem adapter T-1161; the vendor facts are OWNER-REPORTED and UNCONFIRMED in writing): the bulk account create
 // takes `product: 'perdiem'` beside `wallet`, and a contact may hold one of each. A per-diem account is stored beside the wallets (the same id
@@ -224,6 +225,8 @@ export class FakeCrowded {
   fundHolding = false;
   /** Every request to `release-funds`, a refused or replayed one too (the 403 counts: the adapter must not send one when holding is off). */
   releaseRequests = 0;
+  /** False: `release-funds` does not replay a reused key, each request releases on its own (T-2111). */
+  replaysReleaseKeys = true;
   /** A Pending book payment settles at the start of the second request after the one that made it. */
   autoSettlePendingBook = false;
 
@@ -1030,7 +1033,7 @@ export class FakeCrowded {
       this.armDrop = false;
       this.dropNextResponse = true;
     }
-    return this.keyed(d['idempotencyKey'], d, () => {
+    const release = (): Response => {
       const amount = cents(d['amount']);
       const checking = this.accountOf(ch.id);
       const rejected = (reasonCode: string): Response => ok({ chapterId: ch.id, sourceAccountId: 'held', destinationAccountId: checking.id, amount: wire(amount), transactionId: this.id('rel'), status: 'Rejected', reason: reasonCode, reasonCode }, 201);
@@ -1043,7 +1046,8 @@ export class FakeCrowded {
       this.releases.push({ chapterId: ch.id, amount, key: String(d['idempotencyKey']), at: this.now() });
       this.credit(checking, amount, 'Release of held funds');
       return ok({ chapterId: ch.id, sourceAccountId: 'held', destinationAccountId: checking.id, amount: wire(amount), transactionId: this.id('rel'), status: 'Sent' }, 201);
-    });
+    };
+    return this.replaysReleaseKeys ? this.keyed(d['idempotencyKey'], d, release) : release();
   }
 
   // ---- book payments: the route (T-0719) ----------------------------------------------------------------------

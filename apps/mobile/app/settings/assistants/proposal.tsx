@@ -5,6 +5,7 @@
 // What became of a proposal follows its status, and it is read again when its deadline passes here.
 // An approved send says where its money is only as far as the server said (T-1895).
 // T-1276: an approved load says what its load came to; a list that could not be read can be read again.
+// T-2107: a send that ended says it can no longer be sent; an approved send that failed is a warning.
 import { useContext, useEffect, useMemo, useState } from 'react';
 import { useWindowDimensions, View } from 'react-native';
 import { fromWire, uuidv7 } from '@zuz/domain';
@@ -81,7 +82,10 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
     const amount = p.amount ? fmt(fromWire(p.amount), locale) : '';
     const change = namedChange(p);
     const line = sendLine(p, s.approved.transfer, locale);
-    if (line) done = t(line.key, locale, line.vars);
+    if (line) {
+      if (line.key === 'proposal.sendFailed') doneTone = 'warning';
+      done = t(line.key, locale, line.vars);
+    }
     else if (p.kind === 'send') done = t('proposal.approvedOther', locale);
     else if (p.kind === 'load') {
       const added = loadLine(amount, s.approved.load, locale);
@@ -119,8 +123,9 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
           {canApprove(p, now) && !s.approved && !s.declineOnly && p.kind === 'card_purchase' && p.approvalValidMinutes !== undefined ? <Txt testID="proposal-minutes">{t('proposal.minutesToBuy', locale, { m: p.approvalValidMinutes })}</Txt> : null}
           {canAct && p.change?.lockedByFunder ? <Banner tone="warning" body={t('proposal.funderLocked', locale)} testID="proposal-funder-locked" /> : null}
           {canAct && !nameable(p) ? <Banner tone="warning" body={t('proposal.unnamed', locale)} testID="proposal-unnamed" /> : null}
-          {canAct && s.declineOnly && !s.error ? <Banner tone="warning" body={t('proposal.off', locale)} testID="proposal-off" /> : null}
-          {state ? <Banner tone={p.status === 'approved' || p.status === 'rejected' ? 'info' : 'warning'} body={t(state.key, locale, state.vars)} testID="proposal-state" /> : null}
+          {canAct && s.declineOnly && !s.error && !s.ended ? <Banner tone="warning" body={t('proposal.off', locale)} testID="proposal-off" /> : null}
+          {canAct && s.ended ? <Banner tone="warning" body={t(s.ended.key, locale, s.ended.vars)} testID="proposal-ended" /> : null}
+          {state ? <Banner tone={(p.status === 'approved' && state.key !== 'proposal.sendFailed') || p.status === 'rejected' ? 'info' : 'warning'} body={t(state.key, locale, state.vars)} testID="proposal-state" /> : null}
         </Card>
       ) : null}
       {merchant ? (
