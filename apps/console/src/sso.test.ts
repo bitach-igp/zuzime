@@ -1,18 +1,21 @@
 // TST-AUTH-008 (T-1814): staff sign in through their institution's IdP. The console relays the API's browser binding at both ends
 // (the start and the callback), keeps the verifier in the starting tab, and writes the token pair only for the tab that holds it.
+// T-1815: an active staff member links their own account to their institution identity from the team page, over the same path.
 // @vitest-environment jsdom
 import { createHash } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { createElement, StrictMode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const jar = vi.hoisted(() => ({ values: new Map<string, string>(), writes: [] as [string, string, Record<string, unknown>][] }));
+/** What the proxy put on the request, and the answer of the passkey ceremony. */
+const page = vi.hoisted(() => ({ headers: {} as Record<string, string>, stepUp: async (): Promise<boolean> => true }));
 
 vi.mock('next/headers', () => ({
-  headers: async () => new Headers(),
+  headers: async () => new Headers(page.headers),
   cookies: async () => ({
     get: (name: string) => (jar.values.has(name) ? { name, value: jar.values.get(name)! } : undefined),
     set: (name: string, value: string, options: Record<string, unknown>) => {
@@ -21,14 +24,17 @@ vi.mock('next/headers', () => ({
     },
   }),
 }));
-vi.mock('next/navigation', () => ({ redirect: vi.fn() }));
+vi.mock('next/navigation', () => ({ redirect: vi.fn(), useRouter: () => ({ refresh: vi.fn() }) }));
+vi.mock('../app/step-up-flow.ts', () => ({ passkeyStepUp: () => page.stepUp() }));
 
 import { Return } from '../app/sso/return/Return.tsx';
-import { exchangeSso, startSso } from '../app/sso/actions.ts';
+import { exchangeSso, startSso, startSsoLink } from '../app/sso/actions.ts';
 import SignInPage from '../app/sign-in/page.tsx';
-import { t } from './i18n.ts';
-import { ACCESS_COOKIE, DEVICE_COOKIE, REFRESH_COOKIE } from './session.ts';
-import { beginSso, challengeOf, finishReturn, makeVerifier, relayCallback, SSO_VERIFIER_KEY, type SsoResult } from './sso.ts';
+import { LinkSso } from '../app/team/LinkSso.tsx';
+import TeamPage from '../app/team/page.tsx';
+import { t, type CopyKey } from './i18n.ts';
+import { ACCESS_COOKIE, ACCESS_HEADER, DEVICE_COOKIE, encodeLanding, LANDING_HEADER, REFRESH_COOKIE, STEP_UP_COOKIE } from './session.ts';
+import { beginLink, beginSso, challengeOf, finishReturn, makeVerifier, relayCallback, SSO_VERIFIER_KEY, type SsoResult } from './sso.ts';
 
 const INSTITUTION = '0192f3a0-0000-7000-8000-000000000001';
 const STATE = 'S'.repeat(43);
@@ -61,6 +67,8 @@ beforeEach(() => {
   jar.writes.length = 0;
   reply = 'down';
   window.sessionStorage.clear();
+  page.headers = {};
+  page.stepUp = async () => true;
   vi.stubEnv('CONSOLE_ENVIRONMENT', 'local');
   vi.stubEnv('CONSOLE_API_URL', 'http://localhost:3000/v1');
   vi.stubGlobal('fetch', fakeApi);
@@ -418,5 +426,213 @@ describe('return', () => {
     expect(await exchangeSso({} as never, VERIFIER)).toEqual({ ok: false, error: 'refused' });
     expect(await exchangeSso(CODE, undefined as never)).toEqual({ ok: false, error: 'refused' });
     expect(calls).toEqual([]);
+  });
+});
+
+describe('link', () => {
+  const ROLES = ['staff', 'finance', 'admin'] as const;
+  const ME = '0192f3a0-0000-7000-8000-0000000000aa';
+  const ACCESS = `h.${Buffer.from(JSON.stringify({ sub: ME })).toString('base64url')}.s`;
+  const signedInAs = (role: (typeof ROLES)[number]) => {
+    page.headers = { [LANDING_HEADER]: encodeLanding({ kind: 'dashboard', institution: { id: INSTITUTION, name: 'Institution' }, role } as never), [ACCESS_HEADER]: ACCESS };
+    jar.values.set(STEP_UP_COOKIE, 'step-up-1');
+  };
+  const started = (url = IDP, setCookie = [bindingOf(STATE, 'b'.repeat(43), 300)]) => ({ status: 200, body: { url, state: STATE, expiresAt: '2099-01-01T00:00:00.000Z' }, setCookie });
+
+  const teamPage = async (capabilities: () => Response) => {
+    vi.stubGlobal('fetch', (async (url: unknown) => {
+      if (String(url).endsWith('/me/capabilities')) return capabilities();
+      return Response.json({ staff: [{ partyId: ME, role: 'admin', active: true }], invites: [], pendingGrants: [] });
+    }) as typeof fetch);
+    return renderToStaticMarkup(await TeamPage());
+  };
+  const flags = (on: unknown) => () => Response.json({ features: { 'auth.orgSso': on }, entitlements: {}, membership: null });
+
+  it.each(ROLES)('the team page offers it to active staff (%s) while the flag is on, and says what follows', async (role) => {
+    signedInAs(role);
+    const html = await teamPage(flags(true));
+    expect(html).toContain('data-testid="team-link-sso"');
+    expect(html).toContain(t('sso.link.button', 'en'));
+    expect(html).toContain(t('sso.link.note', 'en').replaceAll("'", '&#x27;'));
+  });
+
+  it.each([
+    ['off', flags(false)],
+    ['absent', () => Response.json({ features: {}, entitlements: {}, membership: null })],
+    ['not a boolean', flags('true')],
+    ['unreadable', () => Response.json({ type: 'about:blank', title: 't', status: 503, code: 'PROVIDER_UNAVAILABLE' }, { status: 503 })],
+  ])('the team page offers nothing while the flag is %s', async (_name, capabilities) => {
+    signedInAs('admin');
+    const html = await teamPage(capabilities);
+    expect(html).toContain('data-testid="team-table"');
+    expect(html).not.toContain('team-link-sso');
+    expect(html).not.toContain(t('sso.link.note', 'en').replaceAll("'", '&#x27;'));
+  });
+
+  it('the control names nobody: it has no field', () => {
+    const html = renderToStaticMarkup(createElement(LinkSso, { locale: 'en' }));
+    expect(html).not.toMatch(/<(input|select|textarea)/);
+  });
+
+  const press = async () => {
+    render(createElement(LinkSso, { locale: 'en' }));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('team-link-sso'));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+  };
+
+  it('a cancelled passkey confirmation starts nothing and keeps no attempt', async () => {
+    signedInAs('staff');
+    reply = started();
+    page.stepUp = async () => false;
+    await press();
+    expect(screen.getByRole('alert').textContent).toBe(t('sso.link.cancelled', 'en'));
+    expect(calls).toEqual([]);
+    expect(window.sessionStorage.length).toBe(0);
+    expect((screen.getByTestId('team-link-sso') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it.each([
+    [problem(409, 'IDEMPOTENCY_CONFLICT'), 'sso.link.already'],
+    [problem(429, 'RATE_LIMITED'), 'sso.link.tooMany'],
+    [problem(404, 'FEATURE_OFF'), 'sso.link.off'],
+    [problem(404, 'NOT_FOUND'), 'sso.link.off'],
+    [problem(503, 'PROVIDER_UNAVAILABLE'), 'sso.link.unavailable'],
+    ['down' as const, 'sso.link.unavailable'],
+    [problem(401, 'STEP_UP_REQUIRED'), 'sso.link.refused'],
+    [problem(422, 'VALIDATION_FAILED'), 'sso.link.refused'],
+  ] as const)('an answer of %j reads as the line %s, and keeps no attempt', async (answered, key) => {
+    signedInAs('staff');
+    reply = answered;
+    await press();
+    expect(screen.getByRole('alert').textContent).toBe(t(key as CopyKey, 'en'));
+    expect(calls).toHaveLength(1);
+    expect(jar.writes).toEqual([]);
+    expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it('confirms the passkey first, then starts for the signed-in person with the bearer, the step-up and the challenge', async () => {
+    signedInAs('finance');
+    const order: string[] = [];
+    let sent: Headers | undefined;
+    vi.stubGlobal('fetch', (async (url: unknown, init?: RequestInit) => {
+      order.push('start');
+      sent = new Headers(init?.headers);
+      reply = started();
+      return fakeApi(url as string, init);
+    }) as typeof fetch);
+    const go = vi.fn();
+    expect(await beginLink({ stepUp: async () => (order.push('step-up'), true), start: startSsoLink, storage: window.sessionStorage, go })).toBeUndefined();
+    const verifier = window.sessionStorage.getItem(SSO_VERIFIER_KEY)!;
+    expect(order).toEqual(['step-up', 'start']);
+    expect(calls).toEqual([{ url: `http://localhost:3000/v1/institutions/${INSTITUTION}/sso/link/start`, method: 'POST', body: { challenge: createHash('sha256').update(verifier).digest('base64url') } }]);
+    expect([sent?.get('authorization'), sent?.get('x-step-up')]).toEqual([`Bearer ${ACCESS}`, 'step-up-1']);
+    expect(jar.writes).toEqual([[nameOf(STATE), 'b'.repeat(43), { maxAge: 300, path: '/', secure: true, httpOnly: true, sameSite: 'lax' }]]);
+    expect(go.mock.calls).toEqual([[IDP]]);
+  });
+
+  it.each([
+    ['an IdP address that is not https', started('javascript:alert(1)')],
+    ['no binding cookie', started(IDP, [])],
+  ])('an answer with %s sets nothing and is refused', async (_name, answered) => {
+    signedInAs('staff');
+    reply = answered;
+    expect(await startSsoLink(CHALLENGE)).toEqual({ ok: false, error: 'refused' });
+    expect(jar.writes).toEqual([]);
+  });
+
+  it('the action makes no call without a staff session or with a challenge that is not one', async () => {
+    reply = started();
+    expect(await startSsoLink(CHALLENGE)).toEqual({ ok: false, error: 'refused' });
+    page.headers = { [LANDING_HEADER]: encodeLanding({ kind: 'no_access' }), [ACCESS_HEADER]: ACCESS };
+    expect(await startSsoLink(CHALLENGE)).toEqual({ ok: false, error: 'refused' });
+    signedInAs('staff');
+    expect(await startSsoLink('short')).toEqual({ ok: false, error: 'refused' });
+    expect(await startSsoLink({} as never)).toEqual({ ok: false, error: 'refused' });
+    expect(calls).toEqual([]);
+    expect(jar.writes).toEqual([]);
+  });
+
+  const begin = () => beginLink({ stepUp: async () => true, start: async () => ({ ok: true, url: IDP }), storage: window.sessionStorage, go: () => {} });
+  const finish = (hash: string) => finishReturn({ hash, storage: window.sessionStorage, exchange: exchangeSso });
+  const exchanged = { status: 200, body: { tokens: PAIR, institutionId: INSTITUTION } };
+
+  it('the return of a link attempt replaces the pair and reads as linked; the attempt serves once', async () => {
+    await begin();
+    reply = exchanged;
+    expect(await finish(`#code=${CODE}`)).toBe('linked');
+    expect(jar.writes.map(([n, v]) => [n, v])).toEqual([
+      [ACCESS_COOKIE, 'access-1'],
+      [REFRESH_COOKIE, 'refresh-1'],
+    ]);
+    expect(window.sessionStorage.length).toBe(0);
+    expect(await finish(`#code=${CODE}`)).toBe('start_again');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('a return with a verifier and no link attempt is a sign-in, also after a link attempt the tab left', async () => {
+    reply = exchanged;
+    window.sessionStorage.setItem(SSO_VERIFIER_KEY, 'v'.repeat(43));
+    expect(await finish(`#code=${CODE}`)).toBe('signed_in');
+    await begin();
+    await beginSso(INSTITUTION, async () => ({ ok: true, url: IDP }), window.sessionStorage, () => {});
+    expect(await finish(`#code=${CODE}`)).toBe('signed_in');
+    expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it.each([
+    ['#error=refused', 'down' as const, 'link_refused'],
+    ['#error=unavailable', 'down' as const, 'link_unavailable'],
+    [`#code=${CODE}`, problem(401, 'UNAUTHENTICATED'), 'link_unconfirmed'],
+    [`#code=${CODE}`, problem(429, 'RATE_LIMITED'), 'link_unconfirmed'],
+    [`#code=${CODE}`, problem(404, 'FEATURE_OFF'), 'link_unconfirmed'],
+    [`#code=${CODE}`, problem(503, 'PROVIDER_UNAVAILABLE'), 'link_unconfirmed'],
+    [`#code=${CODE}`, 'down' as const, 'link_unconfirmed'],
+  ])('a link attempt that returns %s reads as its own line', async (hash, answered, outcome) => {
+    await begin();
+    reply = answered;
+    expect(await finish(hash)).toBe(outcome);
+    expect(window.sessionStorage.length).toBe(0);
+    expect(jar.writes).toEqual([]);
+  });
+
+  it('a link attempt whose exchange call does not arrive reads as not confirmed', async () => {
+    await begin();
+    expect(await finishReturn({ hash: `#code=${CODE}`, storage: window.sessionStorage, exchange: async () => Promise.reject(new TypeError('offline')) })).toBe('link_unconfirmed');
+    expect(window.sessionStorage.length).toBe(0);
+  });
+
+  const open = async (hash: string) => {
+    window.history.replaceState(null, '', `/sso/return${hash}`);
+    render(createElement(StrictMode, null, createElement(Return, { locale: 'en' })));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+  };
+
+  it('the return page says the account is linked and leads back to the team page', async () => {
+    await begin();
+    reply = exchanged;
+    await open(`#code=${CODE}`);
+    expect(screen.getByRole('status').textContent).toBe(t('sso.link.done', 'en'));
+    expect(screen.getByText(t('sso.link.note', 'en'))).toBeTruthy();
+    expect(screen.getByTestId('sso-team').getAttribute('href')).toBe('/team');
+    expect(screen.queryByTestId('sso-sign-in')).toBeNull();
+    expect(calls.map((c) => c.url)).toEqual(['http://localhost:3000/v1/sso/exchange']);
+  });
+
+  it.each([
+    ['#error=refused', 'down' as const, 'sso.link.refused'],
+    ['#error=unavailable', 'down' as const, 'sso.link.unavailable'],
+    [`#code=${CODE}`, problem(401, 'UNAUTHENTICATED'), 'sso.link.unconfirmed'],
+    [`#code=${CODE}`, 'down' as const, 'sso.link.unconfirmed'],
+  ])('the return page of a link attempt with %s, answered %j, says %s and leads back to the team page', async (hash, answered, key) => {
+    await begin();
+    reply = answered;
+    await open(hash);
+    expect(screen.getByRole('status').textContent).toBe(t(key as CopyKey, 'en'));
+    expect(screen.queryByText(t('sso.link.note', 'en'))).toBeNull();
+    expect(screen.getByTestId('sso-team').getAttribute('href')).toBe('/team');
   });
 });
