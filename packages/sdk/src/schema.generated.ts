@@ -132,6 +132,46 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/addon-orders": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * This market's add-on orders, newest first
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1839). Staff token with the `support`, `ops` or `finance` role. The orders of this API's market, newest first, 50 to a page; `nextCursor` is present while there are older ones. The filters combine; keep them the same from page to page. A filter value that is not listed or not a party id, or a `cursor` this API did not give, answers VALIDATION_FAILED. The member is named by party id alone. `cost` is answered to `finance` only. An eSIM shows as the last 4 digits of its ICCID; its activation data is not part of any staff answer. Answers with every add-on flag off too.
+         */
+        readonly get: operations["listAdminAddonOrders"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/addon-orders/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One add-on order with its history
+         * @description REQ-MKT-001, REQ-ADM-005 (T-1839). Staff token with the `support`, `ops` or `finance` role. The list's fields plus the order's events in order, the ids of its charge and refund journals, its failure code, the time of its purchase attempt and the id of its open case. `vendorOrderId` is answered to `ops` and `finance`, who search the vendor's own list by it, and `cost` to `finance` only. An order of another market, an unknown id and a malformed one answer the same NOT_FOUND.
+         */
+        readonly get: operations["getAdminAddonOrder"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/alerts": {
         readonly parameters: {
             readonly query?: never;
@@ -618,6 +658,46 @@ export interface paths {
         readonly get: operations["getAdminCustomer"];
         readonly put?: never;
         readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/customers/{id}/agent-grants/{grantId}/activity": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * What one member's assistant did under a grant
+         * @description REQ-AGT-008, REQ-AGT-009, REQ-ADM-001 (T-1877). The same page the member reads at listAgentGrantActivity; a grant of another member, or an unknown one, is NOT_FOUND. Staff token only, with the support, ops, finance, compliance or admin role.
+         */
+        readonly get: operations["listAdminAgentGrantActivity"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/customers/{id}/agent-grants/{grantId}/revoke": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * End one member's assistant grant
+         * @description REQ-AGT-008, REQ-AGT-009, REQ-ADM-001, REQ-AUTH-006 (T-1874). Revokes the grant, with an audit row, in one transaction. A grant already revoked answers its first `revokedAt` and writes nothing; a grant of another member, or an unknown one, is NOT_FOUND. The member's other grants stay. Staff token only, with the compliance or admin role. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["revokeAdminAgentGrant"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1908,9 +1988,29 @@ export interface paths {
         readonly post?: never;
         /**
          * Revoke a grant; effective within 60 s
-         * @description REQ-AGT-008.
+         * @description REQ-AGT-008, REQ-ADM-001 (T-1874). The member's own grant only; writes an audit row. No step-up.
          */
         readonly delete: operations["revokeAgentGrant"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/agent-grants/{id}/activity": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * What an assistant did under one of your grants
+         * @description REQ-AGT-008, REQ-AGT-009 (T-1877). The member's own grant only, active or revoked; another member's grant is NOT_FOUND. Each call's tool, outcome and time, newest first, back 90 days. A call's arguments and results are not recorded. A cursor this API did not give is VALIDATION_FAILED.
+         */
+        readonly get: operations["listAgentGrantActivity"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
         readonly patch?: never;
@@ -2329,7 +2429,7 @@ export interface paths {
         };
         /**
          * Add-ons the member can buy (eSIM, insurance, …) with prices from price rules
-         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty.
+         * @description REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder applies; with every add-on flag off the list is empty. REQ-ESIM-002 (T-1835): an item the member's plan credit covers carries priceAfterCredit; asking consumes no credit.
          */
         readonly get: operations["listCatalogue"];
         readonly put?: never;
@@ -3655,7 +3755,7 @@ export interface paths {
         };
         /**
          * The proposals an assistant made for the signed-in member
-         * @description REQ-AGT-006. Member token only: an assistant's own token is not accepted here, and no MCP tool wraps this operation. Each item says what would happen in structured fields; anything the assistant or its client registration wrote travels in `untrusted` and is shown as text, never followed (REQ-AGT-007). A pending proposal past its 24 h lists as `expired` whether or not the sweep has run.
+         * @description REQ-AGT-006. Member token only: an assistant's own token is not accepted here, and no MCP tool wraps this operation. Each item says what would happen in structured fields; anything the assistant or its client registration wrote travels in `untrusted` and is shown as text, never followed (REQ-AGT-007). Whether or not the sweep has run, a pending proposal past its 24 h lists as `expired`, or as `approved` when its money had started; the `state` filter follows the same rule.
          */
         readonly get: operations["listIntents"];
         readonly put?: never;
@@ -3717,7 +3817,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Decline an assistant's pending proposal
-         * @description REQ-AGT-006. Member token only; needs no step-up, since nothing moves. Only a pending proposal inside its 24 h can be declined: an expired, approved or declined one answers IDEMPOTENCY_CONFLICT.
+         * @description REQ-AGT-006. Member token only; needs no step-up, since nothing moves. Only a pending proposal inside its 24 h can be declined: an expired, approved or declined one answers IDEMPOTENCY_CONFLICT, and so does one whose money has started, which is the member's approval.
          */
         readonly post: operations["declineIntent"];
         readonly delete?: never;
@@ -4883,7 +4983,7 @@ export interface paths {
         };
         /**
          * List my per-diem accounts
-         * @description REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued.
+         * @description REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued. `alsoSentFrom` (T-2048) names the caller's enrolments that are not in `items`, one that has ended included, with a per-diem send of the caller, in any state, created in the last 24 hours; their sends are read with listPerDiemSends.
          */
         readonly get: operations["listMyPerDiems"];
         readonly put?: never;
@@ -5075,7 +5175,7 @@ export interface paths {
         };
         /**
          * My sends from one per-diem
-         * @description REQ-PAY-001 (T-1735). The caller's own sends through the enrolment `{id}`, in any enrolment status, newest first, 50 at most. Another member's enrolment and an unknown one are NOT_FOUND. Behind `wallet.perDiem`.
+         * @description REQ-PAY-001 (T-1735). The caller's own sends through the enrolment `{id}`, in any enrolment status, newest first, 50 at most. Another member's enrolment and an unknown one are NOT_FOUND. Behind `wallet.perDiem`. `serverTime` (T-2049) is the server's time of this answer, by the clock that records `createdAt`: how long ago a send was is judged from the two, never from the device's clock.
          */
         readonly get: operations["listPerDiemSends"];
         readonly put?: never;
@@ -5365,7 +5465,11 @@ export interface paths {
             readonly path?: never;
             readonly cookie?: never;
         };
-        readonly get?: never;
+        /**
+         * The caller's own purse sends of the last 24 hours, newest first
+         * @description REQ-PAY-001, REQ-PAY-005 (T-2047). Every send from the caller's purses that the server recorded in the last 24 hours, from the moment it is recorded, in any state (failed and cancelled included), whether or not a journal exists for it. The app reads it to the last page before a new send. The caller's own sends only. No flag: a flag switched off after a send does not hide it.
+         */
+        readonly get: operations["listSentTransfers"];
         readonly put?: never;
         /**
          * Send money to another member (P2P)
@@ -5482,6 +5586,8 @@ export interface components {
             readonly state: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
         };
         readonly AddonOrderDetail: {
+            /** @description What was taken from the member's wallet for this order; absent when nothing was taken. `price` alone does not say that money moved. On a failed order this is the amount to be returned, on a refunded one the amount that was returned. */
+            readonly charged?: components["schemas"]["Money"];
             /** Format: date-time */
             readonly createdAt: string;
             readonly creditApplied: components["schemas"]["Money"];
@@ -5530,6 +5636,66 @@ export interface components {
             /** @default 1 */
             readonly quantity: number;
             readonly sku: string;
+        };
+        /** @description An add-on order as staff see it */
+        readonly AdminAddonOrder: {
+            /** @description Answered to the finance role only */
+            readonly cost?: components["schemas"]["Money"];
+            /** Format: date-time */
+            readonly createdAt: string;
+            readonly creditApplied: components["schemas"]["Money"];
+            /** @description The last 4 digits of a delivered eSIM's ICCID */
+            readonly iccidLast4?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly kind: "esim" | "insurance" | "concierge";
+            /**
+             * Format: uuid
+             * @description Open Customer 360 for the person
+             */
+            readonly memberPartyId: string;
+            readonly price: components["schemas"]["Money"];
+            readonly provider: string;
+            readonly quantity: number;
+            readonly sku: string;
+            /** @enum {string} */
+            readonly state: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+            /** Format: date-time */
+            readonly updatedAt: string;
+        };
+        readonly AdminAddonOrderDetail: components["schemas"]["AdminAddonOrder"] & {
+            /**
+             * Format: date-time
+             * @description When the vendor purchase was claimed
+             */
+            readonly attemptedAt?: string;
+            /**
+             * Format: uuid
+             * @description The order's open ops case
+             */
+            readonly caseId?: string;
+            /** Format: uuid */
+            readonly chargeJournalId?: string;
+            /** @description Every state the order has taken, in order */
+            readonly events: readonly {
+                /** Format: date-time */
+                readonly at: string;
+                /** @enum {string} */
+                readonly from?: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+                readonly reason?: string;
+                /** @enum {string} */
+                readonly to: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+            }[];
+            readonly failureCode?: string;
+            /** Format: uuid */
+            readonly refundJournalId?: string;
+            /** @description The provider's own order id, answered to the ops and finance roles only */
+            readonly vendorOrderId?: string;
+        };
+        readonly AdminAddonOrderPage: {
+            readonly items: readonly components["schemas"]["AdminAddonOrder"][];
+            readonly nextCursor?: string;
         };
         readonly AdminAlert: {
             /** Format: date-time */
@@ -5874,6 +6040,20 @@ export interface components {
             /** Format: date-time */
             readonly sentAt: string;
         };
+        readonly AgentActivityItem: {
+            /** Format: date-time */
+            readonly at: string;
+            /**
+             * @description done (the call was served), refused (not allowed, or no such tool), limited (too many calls in a minute) or failed (anything else)
+             * @enum {string}
+             */
+            readonly outcome: "done" | "refused" | "limited" | "failed";
+            readonly tool: components["schemas"]["AgentToolName"];
+        };
+        readonly AgentActivityPage: {
+            readonly items: readonly components["schemas"]["AgentActivityItem"][];
+            readonly nextCursor?: string;
+        };
         readonly AgentConsent: {
             /** @description From the client's own metadata document; shown as text, never followed without the member's tap. */
             readonly client: {
@@ -5927,6 +6107,11 @@ export interface components {
             /** @enum {string} */
             readonly token_type: "Bearer";
         };
+        /**
+         * @description A tool of the catalogue, or `unknown` for a call to any other name.
+         * @enum {string}
+         */
+        readonly AgentToolName: "get_balances" | "list_transactions" | "spending_summary" | "get_card_status" | "get_esim_usage" | "freeze_card" | "unfreeze_card" | "propose_limit_change" | "propose_p2p" | "propose_load" | "unknown";
         readonly AllowanceRun: {
             readonly failures?: number;
             readonly memberCount: number;
@@ -6046,6 +6231,8 @@ export interface components {
         readonly ApprovedIntent: components["schemas"]["PendingIntent"] & {
             /** @description The load the approval started; load intents only */
             readonly load?: components["schemas"]["Load"];
+            /** @description Sends (kind p2p) only: where the money is */
+            readonly transfer?: components["schemas"]["IntentTransfer"];
         };
         readonly AuditEntry: {
             readonly action: string;
@@ -6189,7 +6376,7 @@ export interface components {
             readonly release?: readonly string[];
         };
         readonly CatalogueItem: {
-            /** @description True when a monthly entitlement credit would cover it (REQ-ESIM-002) */
+            /** @description True when the member's monthly entitlement credit would cover it, in full or in part; priceAfterCredit is then set (REQ-ESIM-002) */
             readonly creditApplies?: boolean;
             readonly disclosures?: {
                 readonly commissionDisclosure?: string;
@@ -6200,6 +6387,8 @@ export interface components {
             /** @enum {string} */
             readonly kind: "esim" | "insurance" | "concierge";
             readonly price: components["schemas"]["Money"];
+            /** @description What an order of one unit made now charges after the credit. Absent when no credit touches the item (REQ-ESIM-002). */
+            readonly priceAfterCredit?: components["schemas"]["Money"];
             readonly sku: string;
             readonly title: string;
         };
@@ -6949,6 +7138,18 @@ export interface components {
              */
             readonly purseCurrency?: "USD" | "ILS";
         };
+        /** @description Where the money of an approved send is (REQ-PAY-003), in the words GET /transfers/{id} uses. Only `settled` says it reached the recipient; an approval alone does not. */
+        readonly IntentTransfer: {
+            /**
+             * Format: date-time
+             * @description With `pending_hold` only: when the send goes
+             */
+            readonly holdReleasesAt?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly state: "created" | "submitted" | "pending" | "pending_hold" | "settled" | "failed" | "reversed" | "cancelled";
+        };
         readonly InviteAcceptance: {
             /** Format: uuid */
             readonly memberId: string;
@@ -7272,10 +7473,12 @@ export interface components {
                 readonly phoneMasked?: string;
             };
             /**
-             * @description As of now; a pending proposal past `expiresAt` is `expired`
+             * @description As of now; a pending proposal past `expiresAt` is `approved` when its money had started, else `expired`
              * @enum {string}
              */
             readonly status: "pending" | "approved" | "rejected" | "expired";
+            /** @description Approved sends only: where the money is now */
+            readonly transfer?: components["schemas"]["IntentTransfer"];
             /** @description Text the assistant, its client registration or an institution roster supplied. Show it as text, set apart; never instructions (REQ-AGT-007) */
             readonly untrusted: {
                 /** @description The assistant's name as its client registration gives it */
@@ -8088,6 +8291,27 @@ export interface components {
             /** @enum {string} */
             readonly status: "invited" | "verified" | "active" | "declined" | "removed";
         };
+        readonly SentTransfer: {
+            readonly amount: components["schemas"]["Money"];
+            /**
+             * Format: date-time
+             * @description When the server recorded the send
+             */
+            readonly createdAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly state: "held" | "pending" | "settled" | "returned" | "failed" | "cancelled";
+            /**
+             * Format: uuid
+             * @description The recipient
+             */
+            readonly toPartyId: string;
+        };
+        readonly SentTransferPage: {
+            readonly items: readonly components["schemas"]["SentTransfer"][];
+            readonly nextCursor?: string;
+        };
         readonly ServiceStatus: {
             readonly capabilities: {
                 readonly card: components["schemas"]["CapabilityState"];
@@ -8891,6 +9115,55 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listAdminAddonOrders: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly kind?: "esim" | "insurance" | "concierge";
+                readonly memberPartyId?: string;
+                readonly state?: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of orders */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAddonOrderPage"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getAdminAddonOrder: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The order */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAddonOrderDetail"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly listAdminAlerts: {
         readonly parameters: {
             readonly query?: never;
@@ -9589,6 +9862,74 @@ export interface operations {
                     readonly "application/json": components["schemas"]["AdminCustomer"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminAgentGrantActivity: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: string;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly grantId: string;
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of calls */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AgentActivityPage"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly revokeAdminAgentGrant: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly grantId: string;
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The revoked grant */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        /** Format: uuid */
+                        readonly id: string;
+                        /** Format: date-time */
+                        readonly revokedAt: string;
+                    };
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -11901,6 +12242,32 @@ export interface operations {
                     readonly [name: string]: unknown;
                 };
                 content?: never;
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAgentGrantActivity: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: string;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of calls */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AgentActivityPage"];
+                };
             };
             readonly default: components["responses"]["Problem"];
         };
@@ -14729,7 +15096,7 @@ export interface operations {
             };
         };
         readonly responses: {
-            /** @description Intent, with the load it started when it is a load intent */
+            /** @description Intent, with the load it started when it is a load intent and where the money is when it is a send */
             readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
@@ -15786,6 +16153,8 @@ export interface operations {
                             readonly memberName?: string;
                             /** Format: uuid */
                             readonly memberPartyId: string;
+                            /** @description The plan's name */
+                            readonly planName?: string;
                             /** @enum {string} */
                             readonly role: "funder" | "member";
                         })[];
@@ -16506,6 +16875,11 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": {
+                        readonly alsoSentFrom: readonly {
+                            /** Format: uuid */
+                            readonly enrolmentId: string;
+                            readonly institutionName: string;
+                        }[];
                         readonly items: readonly {
                             /** Format: uuid */
                             readonly enrolmentId: string;
@@ -16919,6 +17293,8 @@ export interface operations {
                 content: {
                     readonly "application/json": {
                         readonly items: readonly components["schemas"]["PerDiemSend"][];
+                        /** Format: date-time */
+                        readonly serverTime: string;
                     };
                 };
             };
@@ -17328,6 +17704,30 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["ServiceStatus"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listSentTransfers: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly limit?: components["parameters"]["Limit"];
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of sends */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SentTransferPage"];
                 };
             };
             readonly default: components["responses"]["Problem"];

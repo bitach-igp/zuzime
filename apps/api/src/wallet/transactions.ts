@@ -15,9 +15,16 @@
 // rows a funder (REQ-WAL-009) or an assistant reads are of another type and their query reads none of it. The name and
 // the note are another person's words: untrusted data, answered as stored. A card row there also has the word for its
 // merchant category code (T-1773), from the table the funder's spend by category uses.
+//
+// A load row reads reversed while its journal is out of force (T-2055): a correction, or a failure, gave the money back.
+// The journal that did stays a row of its own, so such a load row still counts in the sum above.
+//
+// The one read here that is not the ledger's is the member's own recent sends (T-2047): a send is recorded before it has a journal,
+// and one that failed or was cancelled may never have one.
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
+import { RECENT_SEND_MS } from '../cards/per-diem-card-handlers.ts';
 import { CLEARING_JOURNAL_KIND, RELEASE_JOURNAL_KIND } from '../cards/settlement.ts';
 import type { Database } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler } from '../http.ts';
@@ -54,6 +61,8 @@ export const FOLDED: readonly string[] = [CLEARING_JOURNAL_KIND, RELEASE_JOURNAL
 export const OFF_WALLET: readonly string[] = ['load_hold', 'load_member_closed', 'deposit'];
 /** The journals whose state is their transfer's. */
 const P2P = Object.keys(KIND).filter((k) => KIND[k] === 'p2p');
+/** The journals that credit a load to the wallet. */
+const LOADS = Object.keys(KIND).filter((k) => KIND[k] === 'load');
 
 /**
  * What ended the card authorisation whose hold is the journal `hold`, as `s`: whether it cleared, whether it was
@@ -140,6 +149,8 @@ interface Row {
   released: boolean;
   /** A P2P journal's transfer; null on every other row. */
   transfer_state: TransferState | null;
+  /** A load journal that is out of force; false on every other row. */
+  corrected: boolean;
 }
 
 interface MemberRow extends Row {
@@ -165,7 +176,7 @@ function decodeCursor(cursor: string | undefined): { at: Date; id: string } | un
 function toTransaction(r: Row): Transaction {
   const signed = BigInt(r.amount_minor);
   const kind: TransactionKind = r.reverses_id ? 'reversal' : (KIND[r.kind] ?? 'reversal');
-  const state: Transaction['state'] = r.kind === 'auth_hold' ? (r.cleared ? 'settled' : r.released ? 'reversed' : 'pending') : r.transfer_state ? P2P_STATE[r.transfer_state] : 'settled';
+  const state: Transaction['state'] = r.kind === 'auth_hold' ? (r.cleared ? 'settled' : r.released ? 'reversed' : 'pending') : r.transfer_state ? P2P_STATE[r.transfer_state] : r.corrected ? 'reversed' : 'settled';
   const mcc = typeof r.metadata['mcc'] === 'string' ? r.metadata['mcc'] : undefined;
   const country = typeof r.metadata['country'] === 'string' ? r.metadata['country'] : undefined;
   return {
@@ -197,6 +208,15 @@ function toMemberTransaction(r: MemberRow, ownerPartyId: string, counterparty: s
   };
 }
 
+/** One of the caller's own purse sends as it was recorded (T-2047). */
+export interface SentTransfer {
+  id: string;
+  toPartyId: string;
+  amount: ReturnType<typeof toWire>;
+  createdAt: string;
+  state: SendState;
+}
+
 interface Page<T> {
   items: T[];
   nextCursor?: string;
@@ -212,6 +232,32 @@ export class TransactionService {
     this.flags = flags;
     this.identity = identity;
     this.names = names;
+  }
+
+  /**
+   * Every send from the caller's purses recorded in the last 24 hours, newest first, in any state, with a journal or none
+   * (T-2047, REQ-PAY-005): read before a new send. No flag: one switched off after a send must not hide it. A per-diem leg is a
+   * `p2p` transfer with one party and is not a purse send.
+   */
+  async sentSince(fromPartyId: string, now: Date, cursor: string | undefined, limit = PAGE): Promise<Page<SentTransfer>> {
+    const after = decodeCursor(cursor);
+    const r = await this.db.query<{ id: string; to_party_id: string; amount_minor: string; currency: Currency; state: TransferState; created_at: string | Date }>(
+      `select id, to_party_id, amount_minor::text as amount_minor, currency, state, created_at from ops.transfer
+        where from_party_id = $1 and to_party_id is not null and kind = 'p2p' and created_at >= $2
+          and ($3::timestamptz is null or (created_at, id) < ($3::timestamptz, $4::uuid))
+        order by created_at desc, id desc
+        limit $5`,
+      [fromPartyId, new Date(now.getTime() - RECENT_SEND_MS), after?.at ?? null, after?.id ?? null, limit + 1],
+    );
+    const items = r.rows.slice(0, limit).map((t) => ({
+      id: t.id,
+      toPartyId: t.to_party_id,
+      amount: toWire(money(BigInt(t.amount_minor), t.currency)),
+      createdAt: new Date(t.created_at).toISOString(),
+      state: SEND_STATE[t.state],
+    }));
+    const last = items.at(-1);
+    return { items, ...(r.rows.length > limit && last ? { nextCursor: encodeCursor(last.createdAt, last.id) } : {}) };
   }
 
   /** The member's own purse for an assistant they allowed (T-1869): the rows without the other side of a send. */
@@ -261,9 +307,13 @@ export class TransactionService {
   /** `columns` is SQL of this file, never input. */
   private async read<R extends Row>(accountId: string, cursor: string | undefined, limit: number, since?: Date, columns = ''): Promise<Page<R>> {
     const after = decodeCursor(cursor);
-    // One query whatever the page holds: the page's rows first, then the card and transfer lookups for those rows alone.
+    // One query whatever the page holds: the page's rows first, then the card, transfer and correction lookups for those rows alone.
+    // A journal is out of force when the chain of reversals on it is of odd length: a reversal taken back puts it in force again.
     const r = await this.db.query<R>(
-      `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released, t.state as transfer_state${columns}
+      `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released, t.state as transfer_state,
+              case when p.kind = any($8::text[]) and p.reverses_id is null then
+                (with recursive line(id, n) as (select p.id, 0 union all select r.id, l.n + 1 from line l join ledger.journal r on r.reverses_id = l.id) select max(n) % 2 = 1 from line)
+              else false end as corrected${columns}
          from (select j.id, j.idempotency_key, j.kind, j.reverses_id, j.transfer_id, j.effective_at, j.metadata, p.amount_minor, p.currency
                  from ledger.journal j join ledger.posting p on p.journal_id = j.id
                 where p.account_id = $1 and j.kind <> all($2::text[])
@@ -274,7 +324,7 @@ export class TransactionService {
          ${cardEnd('p', '$1')}
          left join ops.transfer t on p.kind = any($7::text[]) and t.id = p.transfer_id
         order by p.effective_at desc, p.id desc`,
-      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null, P2P],
+      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null, P2P, LOADS],
     );
     const rows = r.rows.slice(0, limit);
     const last = rows.at(-1);
@@ -282,13 +332,20 @@ export class TransactionService {
   }
 }
 
+const pageSize = (asked: string | undefined): number => {
+  const n = Number(asked ?? PAGE);
+  return Number.isInteger(n) && n >= 1 && n <= 100 ? n : PAGE;
+};
+
 export function transactionHandlers(transactions: TransactionService): Record<string, Handler> {
   return {
     listTransactions: route(async (req) => {
       const p = requirePrincipal(req);
-      const asked = Number(req.query['limit'] ?? PAGE);
-      const limit = Number.isInteger(asked) && asked >= 1 && asked <= 100 ? asked : PAGE;
-      return ok(await transactions.memberPage(req.params['id'] ?? '', p.partyId, req.query['cursor'], limit));
+      return ok(await transactions.memberPage(req.params['id'] ?? '', p.partyId, req.query['cursor'], pageSize(req.query['limit'])));
+    }),
+    listSentTransfers: route(async (req) => {
+      const p = requirePrincipal(req);
+      return ok(await transactions.sentSince(p.partyId, req.now, req.query['cursor'], pageSize(req.query['limit'])));
     }),
   };
 }

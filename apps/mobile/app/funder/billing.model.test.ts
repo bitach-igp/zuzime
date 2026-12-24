@@ -47,7 +47,7 @@ describe('T-0311 P13 billing in funder mode', () => {
     await model.load();
     const s = model.store.get();
     expect(s.mode).toBe('ready');
-    expect(s.rows).toEqual([{ id: 'm-dana', name: 'Dana E.', planCode: 'demo-club-us', price: money(4_900n, 'USD'), status: 'active', line: { key: 'billing.renewsOn', date: PERIOD_END }, cancellable: true }]);
+    expect(s.rows).toEqual([{ id: 'm-dana', name: 'Dana E.', price: money(4_900n, 'USD'), status: 'active', line: { key: 'billing.renewsOn', date: PERIOD_END }, cancellable: true }]);
   });
 
   it('two taps to cancel: the first asks and sends nothing, Keep it backs out, the second cancels', async () => {

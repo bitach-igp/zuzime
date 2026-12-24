@@ -157,12 +157,15 @@ describe('one outcome per request: the held send (T-1885, REQ-PAY-003, REQ-PAY-0
     return { a, b, req, key, input };
   }
   const rowOf = async (id: string) => (await requests.get(id))!;
+  /** The row the claim wrote; what the request reads as goes by the transfer's state (T-2101). */
+  const storedOf = async (id: string) => (await db.query<{ status: string; transfer_id: string | null }>('select status, transfer_id from ops.payment_request where id = $1', [id])).rows[0]!;
 
-  it('a held send marks its request paid in the transaction that places the hold', async () => {
+  it('a held send claims its request in the transaction that places the hold', async () => {
     const { b, req, key, input } = await open();
     const run = await runSend(send, input, key, NOW);
     expect(run).toMatchObject({ held: true, transfer: { state: 'pending_hold' } });
-    expect(await rowOf(req.id)).toMatchObject({ status: 'paid', transferId: run.transfer.id });
+    expect(await storedOf(req.id)).toEqual({ status: 'paid', transfer_id: run.transfer.id });
+    expect(await rowOf(req.id)).toMatchObject({ status: 'open', transferId: run.transfer.id });
     expect(await purse(b)).toEqual({ available: 40_000n, holds: HELD });
   });
 
@@ -210,7 +213,8 @@ describe('one outcome per request: the held send (T-1885, REQ-PAY-003, REQ-PAY-0
     expect(await journals(holdKey(key))).toBe(1);
     expect(await journals(settleKey(key))).toBe(0);
     expect(await purse(b)).toEqual({ available: 39_000n, holds: HELD });
-    expect(await rowOf(req.id)).toMatchObject({ status: 'paid', transferId: run.transfer.id });
+    expect(await storedOf(req.id)).toEqual({ status: 'paid', transfer_id: run.transfer.id });
+    expect(await rowOf(req.id)).toMatchObject({ status: 'open', transferId: run.transfer.id });
   });
 
   it('a send with a hold journal is never also posted, and is not failed by a refusal', async () => {

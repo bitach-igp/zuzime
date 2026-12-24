@@ -13,7 +13,7 @@ import type { Database } from '../db.ts';
 import { AccountService } from '../ledger/accounts.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { decideKyb } from '../test-institution.ts';
+import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { TransferService } from '../transfers/service.ts';
 import { followPayouts } from './follow.ts';
 import { COOL_OFF_MS, FAILED_TEMPLATE, PayoutService, runPayout, type PayoutInput } from './service.ts';
@@ -101,6 +101,7 @@ async function start(minor = SMALL, o: { institution?: boolean } = {}) {
   if (o.institution) {
     await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
     await decideKyb(db, party);
+    await verifiedPayoutAccount(db, party, IBAN, 'Yeshivat Example');
     await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [finance, party]);
   } else {
     await app.services.identity.createUser({ partyId: party, phone: `+97250200${String(1000 + seq)}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });

@@ -7,6 +7,7 @@ import { Banner, Button, Card, EmptyState, Screen, Skeleton, Txt } from '../../s
 import { Person } from '../../src/components/Person.tsx';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
+import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { fmt } from './plans.model.ts';
 import { createBillingModel, dateText, type BillingModel } from './billing.model.ts';
 
@@ -55,8 +56,8 @@ export function BillingView({ model }: { model: BillingModel }) {
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="billing-notice" /> : null}
       {s.rows.map((r) => (
         <Card key={r.id} testID={`billing-${r.id}`}>
-          {/* The member's own display name, shown as written. */}
-          <Person name={r.name} title={r.name ? t('billing.for', locale, { name: r.name }) : t('billing.someone', locale)} subtitle={t('billing.plan', locale, { plan: r.planCode })} testID={`billing-person-${r.id}`} />
+          {/* The member's name and the plan's, each its own run. */}
+          <Person name={r.name} title={r.name ? t('billing.for', locale, { name: isolate(oneLine(r.name)) }) : t('billing.someone', locale)} {...(r.planName ? { subtitle: t('billing.plan', locale, { plan: isolate(oneLine(r.planName)) }) } : {})} testID={`billing-person-${r.id}`} />
           <Txt variant="title2" tabular>
             {fmt(r.price, locale)}
           </Txt>

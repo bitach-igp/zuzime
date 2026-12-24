@@ -108,7 +108,7 @@ const box = (payload: string, { locale = 'en' as Locale, mode = undefined as The
 async function install(lpa: string, locale: Locale, mode: ThemeMode) {
   const plan: CatalogueItem = { sku: 'esim-il-5', kind: 'esim', title: 'Israel 5 GB', dataGb: 5, days: 30, price: { minor: '1500', currency: 'USD' } } as CatalogueItem;
   const order = { id: 'o1', state: 'fulfilled', fulfilment: { iccid: '899', installUrl: lpa } } as unknown as AddonOrder;
-  const club = { listCatalogue: async () => ({ items: [plan] }), getCapabilities: async () => ({ features: {}, entitlements: {} }), createAddonOrder: async () => order } as unknown as ClubApi;
+  const club = { listCatalogue: async () => ({ items: [plan] }), getCapabilities: async () => ({ features: {}, entitlements: {} }), createAddonOrder: async () => order, getAddonOrder: async () => ({ ...order, kind: 'esim', price: plan.price, creditApplied: { minor: '0', currency: 'USD' } }) } as unknown as ClubApi;
   const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
   await model.loadPlans();
   model.select(plan.sku);
@@ -117,7 +117,7 @@ async function install(lpa: string, locale: Locale, mode: ThemeMode) {
     <ThemeOverrideProvider value={mode}>
       <LocaleProvider value={locale}>
         <RouterProvider value={memoryRouter('/club/esim/install')}>
-          <EsimInstallView model={model} />
+          <EsimInstallView model={model} orderId="o1" />
         </RouterProvider>
       </LocaleProvider>
     </ThemeOverrideProvider>,

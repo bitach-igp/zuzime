@@ -27,7 +27,7 @@ const refusal = (code: ApiProblem['code'], status: number, extra: Record<string,
 const usd = (minor: string) => ({ minor, currency: 'USD' as const });
 const account = (currency: 'ILS' | 'USD') => ({ id: currency, currency, settled: { minor: '100000', currency }, holds: { minor: '0', currency }, available: { minor: '100000', currency } });
 const recently = () => new Date(Date.now() - 60_000).toISOString();
-const paid = (id: string, extra: Record<string, unknown> = {}) => ({ id, kind: 'p2p', direction: 'out', amount: usd('5000'), at: recently(), state: 'settled', sendState: 'settled', counterpartyPartyId: BOB, ...extra });
+const paid = (id: string, extra: Record<string, unknown> = {}) => ({ id, state: 'settled', toPartyId: BOB, amount: usd('5000'), createdAt: recently(), ...extra });
 const diemPaid = (id: string, extra: Record<string, unknown> = {}) => ({ id, state: 'settled', toPartyId: BOB, amount: usd('5000'), createdAt: recently(), ...extra });
 
 type Bad = Error | 'no' | undefined;
@@ -38,16 +38,21 @@ interface World {
   purse: Bad;
   rows: unknown[];
   diemRows: unknown[];
+  /** The enrolment has ended: the list names it in `alsoSentFrom` only (T-2048). */
+  ended: boolean;
   send: Error | undefined;
   pay: Error | undefined;
 }
 
 function setup(over: Partial<World> = {}) {
-  const world: World = { diemList: undefined, diemSends: undefined, purse: undefined, rows: [], diemRows: [], send: undefined, pay: undefined, ...over };
+  const world: World = { diemList: undefined, diemSends: undefined, purse: undefined, rows: [], diemRows: [], ended: false, send: undefined, pay: undefined, ...over };
   const calls: string[] = [];
   const answer = <T>(bad: Bad, ok: T): Promise<T> => (bad === undefined ? Promise.resolve(ok) : bad instanceof Error ? Promise.reject(bad) : Promise.resolve('<html>' as T));
   const perDiemApi = {
-    list: async () => answer(world.diemList, { items: [{ enrolmentId: E1, institutionId: 'i', institutionName: 'School 1', hasCard: false }] }),
+    list: async () => {
+      const mine = [{ enrolmentId: E1, institutionId: 'i', institutionName: 'School 1', hasCard: false }];
+      return answer(world.diemList, world.ended ? { items: [], alsoSentFrom: mine } : { items: mine, alsoSentFrom: [] });
+    },
     sends: async () => answer(world.diemSends, { items: world.diemRows }),
     resolveRecipient: async () => ({ partyId: BOB }),
     send: async (_: string, __: unknown, key: string) => {
@@ -73,8 +78,8 @@ function setup(over: Partial<World> = {}) {
       return { transfer: { id: 't', state: 'settled' } };
     },
   } as unknown as PayApi;
-  const wallet = { listTransactions: async () => answer(world.purse, { items: world.rows }) };
-  const recent = { perDiem: perDiemApi, pay, wallet } as unknown as RecentLists;
+  Object.assign(pay, { listSends: async () => answer(world.purse, { items: world.rows }) });
+  const recent = { perDiem: perDiemApi, pay } as unknown as RecentLists;
   const items = new Map<string, string>();
   const session = memorySession('d');
   session.signIn({ accessToken: jwt(ME), refreshToken: 'r', accessExpiresAt: '2099-01-01T00:00:00Z' });
@@ -85,7 +90,7 @@ function setup(over: Partial<World> = {}) {
     m.diemOpen();
     return m;
   };
-  return { world, make, sends, calls, recent, perDiemApi, pay, wallet, session };
+  return { world, make, sends, calls, recent, perDiemApi, pay, session };
 }
 
 const sheet = async (over: Partial<World> = {}, source = 'purse') => {
@@ -113,6 +118,16 @@ const flows = [
 describe.each(flows)('$name asks before its call (TST-PAY-005)', ({ open, press, call }) => {
   const made = (calls: string[]) => calls.filter((c) => call.test(c)).length;
 
+  // A per-diem send cannot start from an ended enrolment, so here it is another, current one that pays.
+  it('a send from a per-diem that has since ended is shown and confirmed first', async () => {
+    const w = await open({ diemRows: [diemPaid('gone')] });
+    w.world.ended = true;
+    await press(w.m);
+    expect([made(w.calls), shown(w.m.store.get())]).toEqual([0, ['gone']]);
+    await w.m.confirmRepeat();
+    expect(made(w.calls)).toBe(1);
+  });
+
   it('with nothing alike on the lists, it goes at once', async () => {
     const w = await open({ rows: [paid('p', { amount: usd('900') })], diemRows: [diemPaid('d', { toPartyId: ME })] });
     await press(w.m);
@@ -120,7 +135,7 @@ describe.each(flows)('$name asks before its call (TST-PAY-005)', ({ open, press,
   });
 
   it('a send alike on either list is shown, and no call is made until confirmed', async () => {
-    const w = await open({ rows: [paid('p', { sendState: 'failed' })], diemRows: [diemPaid('d', { state: 'returned' })] });
+    const w = await open({ rows: [paid('p', { state: 'failed' })], diemRows: [diemPaid('d', { state: 'returned' })] });
     await press(w.m);
     expect([made(w.calls), shown(w.m.store.get())?.sort(), w.m.store.get().busy]).toEqual([0, ['d', 'p'], false]);
     // A second press is no confirmation.
@@ -128,6 +143,15 @@ describe.each(flows)('$name asks before its call (TST-PAY-005)', ({ open, press,
     expect(made(w.calls)).toBe(0);
     await w.m.confirmRepeat();
     expect([made(w.calls), w.m.store.get().repeat]).toEqual([1, undefined]);
+  });
+
+  // T-2047: a send is read from when it is recorded. `created` reads as `pending`; neither need have a journal.
+  it('a created and a failed send with no journal are shown and confirmed first', async () => {
+    const w = await open({ rows: [paid('created', { state: 'pending' }), paid('failed', { state: 'failed' })] });
+    await press(w.m);
+    expect([made(w.calls), w.m.store.get().repeat?.sends.map((s) => s.state).sort()]).toEqual([0, ['failed', 'pending']]);
+    await w.m.confirmRepeat();
+    expect(made(w.calls)).toBe(1);
   });
 
   it('one that appeared since is shown again', async () => {
@@ -165,7 +189,7 @@ const failures: Record<string, Bad> = {
 const places = [
   { list: 'GET /per-diem', key: 'diemList', unread: 'per_diems' },
   { list: 'a sends read', key: 'diemSends', unread: 'per_diem' },
-  { list: 'a purse list', key: 'purse', unread: 'purse' },
+  { list: 'a purse list', key: 'purse', unread: 'purses' },
 ] as const;
 
 describe.each(places)('when $list cannot be read (TST-PAY-005)', ({ key, unread }) => {
@@ -198,7 +222,7 @@ describe('a list that fails (TST-PAY-005)', () => {
     const w = await sheet({ purse: new Error('lost'), diemRows: [diemPaid('d')] });
     await w.m.send();
     await w.m.send();
-    expect([shown(w.m.store.get()), missed(w.m.store.get())]).toEqual([['d'], ['purse']]);
+    expect([shown(w.m.store.get()), missed(w.m.store.get())]).toEqual([['d'], ['purses']]);
   });
 
   it('a second list that fails after the confirmation is shown too', async () => {
@@ -207,7 +231,7 @@ describe('a list that fails (TST-PAY-005)', () => {
     await w.m.send();
     w.world.diemSends = new Error('lost');
     await w.m.confirmRepeat();
-    expect([w.calls, missed(w.m.store.get())]).toEqual([[], ['per_diem', 'purse']]);
+    expect([w.calls, missed(w.m.store.get())]).toEqual([[], ['per_diem', 'purses']]);
     await w.m.confirmRepeat();
     expect(w.calls).toHaveLength(1);
   });
@@ -248,7 +272,7 @@ describe('a confirmation is for one payment (TST-PAY-005)', () => {
     await w.m.payRequest('r2');
     expect([w.calls.length, w.m.store.get().error?.key]).toEqual([1, 'pay.repeat.tryAgain']);
     await w.m.payRequest('r2');
-    expect([w.calls.length, missed(w.m.store.get())]).toEqual([1, ['purse']]);
+    expect([w.calls.length, missed(w.m.store.get())]).toEqual([1, ['purses']]);
     await w.m.confirmRepeat();
     expect(w.calls).toEqual(['pay.request r1', 'pay.request r2']);
   });
@@ -325,14 +349,14 @@ describe('a confirmation is for one payment (TST-PAY-005)', () => {
     await w.m.payRequest('r1');
     w.world.diemSends = lost();
     await w.m.confirmRepeat();
-    expect([w.calls, missed(w.m.store.get())]).toEqual([[], ['per_diem', 'purse']]);
+    expect([w.calls, missed(w.m.store.get())]).toEqual([[], ['per_diem', 'purses']]);
     return w;
   };
   const noCall = async (w: Awaited<ReturnType<typeof inbox>>, id: string, calls: string[] = []) => {
     await w.m.payRequest(id);
     expect([w.calls, w.m.store.get().error?.key, w.m.store.get().repeat]).toEqual([calls, 'pay.repeat.tryAgain', undefined]);
     await w.m.payRequest(id);
-    expect([w.calls, missed(w.m.store.get())]).toEqual([calls, ['purse']]);
+    expect([w.calls, missed(w.m.store.get())]).toEqual([calls, ['purses']]);
   };
 
   it.each(['r1', 'r2'])('"Don\'t send" drops what was confirmed: %s then starts with a first press', async (next) => {
@@ -377,7 +401,7 @@ describe('a confirmation is for one payment (TST-PAY-005)', () => {
     await w.m.send();
     expect([w.calls, w.m.store.get().error?.key]).toEqual([[], 'pay.repeat.tryAgain']);
     await w.m.send();
-    expect([w.calls, missed(w.m.store.get())]).toEqual([[], ['purse']]);
+    expect([w.calls, missed(w.m.store.get())]).toEqual([[], ['purses']]);
   });
 
   it('on a per-diem sheet "Don\'t send" drops the sends that were confirmed', async () => {
@@ -482,7 +506,7 @@ const press = async (id: string) => {
 describe.each(['en', 'he'] as const)('the question on the screens (%s)', (locale) => {
   it('the confirm sheet shows each send with its state and time, and what could not be read', async () => {
     const at = recently();
-    const w = setup({ rows: [paid('p', { sendState: 'held', at })], diemSends: new Error('lost') });
+    const w = setup({ rows: [paid('p', { state: 'held', createdAt: at })], diemSends: new Error('lost') });
     const m = w.make({ recipient: BOB, amountText: '50', currency: 'USD' }, locale);
     render(el(locale, () => createElement(ConfirmView, { model: m })));
     await act(async () => undefined);
@@ -530,7 +554,7 @@ describe.each(['en', 'he'] as const)('the question on the screens (%s)', (locale
 describe('the app gives the screens the lists', () => {
   it('a screen\'s model reads them before it sends', async () => {
     const w = setup({ rows: [paid('p')] });
-    const api = { pay: w.pay, wallet: w.wallet, perDiem: w.perDiemApi, club: { getCapabilities: async () => ({ features: {}, entitlements: {} }) } } as unknown as Api;
+    const api = { pay: w.pay, perDiem: w.perDiemApi, club: { getCapabilities: async () => ({ features: {}, entitlements: {} }) } } as unknown as Api;
     const wrapper = ({ children }: { children?: React.ReactNode }) =>
       createElement(ApiProvider, { value: api }, createElement(RouterProvider, { value: memoryRouter('/pay/confirm') }, createElement(DeviceProvider, { value: fakeDevice() }, createElement(SessionProvider, { value: w.session }, createElement(PerDiemSendsProvider, { value: w.sends }, createElement(ParamsProvider, { value: params }, children))))));
     const params = { to: BOB, currency: 'USD' };

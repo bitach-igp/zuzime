@@ -2,10 +2,15 @@
 // expired one offers neither button; a declined one leaves the list; approving twice is one approval; the
 // assistant's note and name stay text, never parsed.
 import { describe, expect, it } from 'vitest';
+import { ERROR_CODES } from '@zuz/domain';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { ApprovedIntent, MemberIntent, ProposalsApi } from '../../../src/api.ts';
+import { createConsentGate } from '../../../src/consent.ts';
 import { t } from '../../../src/i18n.ts';
+import { memoryRouter } from '../../../src/navigation.ts';
+import { createRefusals, type Refusals } from '../../../src/refusals.ts';
 import { NoPasskey, PasskeyCancelled } from '../../../src/passkeys.ts';
-import { actionable, canApprove, createProposalModel, limitNow, recipientText, sentence, stateLine, timeLeft } from './proposal.model.ts';
+import { actionable, canApprove, createProposalModel, limitNow, recipientText, sendLine, sentence, stateLine, timeLeft } from './proposal.model.ts';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const at = (ms: number) => new Date(NOW.getTime() + ms).toISOString();
@@ -39,7 +44,7 @@ const noRecipient = (p: MemberIntent): MemberIntent => {
   return rest;
 };
 
-function setup(items: MemberIntent[], opts: { approveErrors?: Error[] } = {}) {
+function setup(items: MemberIntent[], opts: { approveErrors?: Error[]; refusals?: Refusals; onApprove?: () => void } = {}) {
   const approvals: { id: string; key: string; funding: unknown }[] = [];
   const declines: string[] = [];
   const errors = [...(opts.approveErrors ?? [])];
@@ -54,6 +59,7 @@ function setup(items: MemberIntent[], opts: { approveErrors?: Error[] } = {}) {
     },
     async approve(id, key, funding) {
       approvals.push({ id, key, funding });
+      opts.onApprove?.();
       await Promise.resolve();
       const e = errors.shift();
       if (e) throw e;
@@ -64,7 +70,7 @@ function setup(items: MemberIntent[], opts: { approveErrors?: Error[] } = {}) {
       return { ...byId.get(id)!, status: 'rejected', decidedAt: NOW.toISOString() };
     },
   };
-  const model = createProposalModel({ proposals, pay: { preview: async (i) => ({ amount: i.amount, received: { minor: '18500', currency: 'ILS' }, rate: '3.7', rateVersion: 4 }) }, newKey: () => `key-${++n}`, now: () => NOW });
+  const model = createProposalModel({ proposals, pay: { preview: async (i) => ({ amount: i.amount, received: { minor: '18500', currency: 'ILS' }, rate: '3.7', rateVersion: 4 }) }, newKey: () => `key-${++n}`, now: () => NOW, ...(opts.refusals ? { refusals: opts.refusals } : {}) });
   return { model, approvals, declines };
 }
 
@@ -571,5 +577,144 @@ describe('M35 what an answer may say (T-1868, TST-AGT-006)', () => {
     expect(approvals).toEqual([]);
     await model.decline();
     expect(declines).toEqual(['i-send']);
+  });
+});
+
+// T-1895: an approved send is said to be sent only once it settled, and a waiting one says until when it waits.
+type SendTransfer = NonNullable<MemberIntent['transfer']>;
+const UNTIL = '2026-11-01T11:00:00.000Z';
+const moved = (state: SendTransfer['state'], over: Partial<SendTransfer> = {}): SendTransfer => ({ id: 't-1', state, ...over });
+const approvedSend = (transfer?: SendTransfer): MemberIntent => send({ status: 'approved', decidedAt: at(-60_000), ...(transfer ? { transfer } : {}) });
+const until = (locale: 'en' | 'he') => new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US');
+
+describe('M35 where an approved send\'s money is (T-1895, TST-AGT-006)', () => {
+  it('a settled send was sent, in both languages', () => {
+    const p = approvedSend(moved('settled'));
+    expect(words(sendLine(p, p.transfer, 'en'), 'en')).toBe('Done. $50.00 was sent to Dana.');
+    // The money is the formatter's own, the same string the proposal's sentence says.
+    expect(words(sendLine(p, p.transfer, 'he'), 'he')).toBe(`בוצע. ${sentence(p, 'he').vars['amount']} נשלחו אל Dana.`);
+    expect(stateLine(p, NOW, 'en')).toEqual(sendLine(p, p.transfer, 'en'));
+    expect(stateLine(p, NOW, 'he')).toEqual(sendLine(p, p.transfer, 'he'));
+  });
+
+  it('a waiting send says until when it is held, in both languages, and never that it was sent', () => {
+    const p = approvedSend(moved('pending_hold', { holdReleasesAt: UNTIL }));
+    expect(words(sendLine(p, p.transfer, 'en'), 'en')).toBe(`Approved. $50.00 to Dana is on hold until ${until('en')}.`);
+    expect(words(sendLine(p, p.transfer, 'he'), 'he')).toBe(`אושר. ${sentence(p, 'he').vars['amount']} אל Dana מוחזקים עד ${until('he')}.`);
+    expect(stateLine(p, NOW, 'en')).toEqual(sendLine(p, p.transfer, 'en'));
+  });
+
+  it.each([
+    ['created'], ['submitted'], ['pending'], ['failed'], ['reversed'], ['cancelled'], ['pending_hold'],
+  ] as const)('a send that is %s with no time to go by says only that it was approved', (state) => {
+    const p = approvedSend(moved(state));
+    expect(sendLine(p, p.transfer, 'en')).toBeUndefined();
+    expect(words(stateLine(p, NOW, 'en'), 'en')).toContain('This proposal was approved on ');
+    expect(words(stateLine(p, NOW, 'he'), 'he')).toContain('ההצעה הזו אושרה');
+  });
+
+  it('a release time on a send that no longer waits is not said', () => {
+    const p = approvedSend(moved('failed', { holdReleasesAt: UNTIL }));
+    expect(sendLine(p, p.transfer, 'en')).toBeUndefined();
+  });
+
+  it('with no transfer, nobody to name, or no amount, the general words stay', () => {
+    expect(sendLine(approvedSend(), undefined, 'en')).toBeUndefined();
+    expect(words(stateLine(approvedSend(), NOW, 'en'), 'en')).toContain('This proposal was approved on ');
+    const nameless = { ...approvedSend(moved('settled')), recipient: { partyId: 'p-x' }, untrusted: {} };
+    expect(sendLine(nameless, nameless.transfer, 'en')).toBeUndefined();
+    const { amount: _none, ...unpriced } = approvedSend(moved('settled'));
+    expect(sendLine(unpriced, unpriced.transfer, 'en')).toBeUndefined();
+  });
+
+  it('only a send is said to be sent', () => {
+    for (const kind of ['load', 'card_purchase', 'limit_change'] as const) {
+      const p = { ...approvedSend(moved('settled')), kind };
+      expect(sendLine(p, p.transfer, 'en')).toBeUndefined();
+    }
+  });
+
+  it('only an approved proposal speaks of its transfer', () => {
+    for (const status of ['pending', 'rejected', 'expired'] as const) {
+      const p = send({ status, transfer: moved('settled') });
+      expect(stateLine(p, NOW, 'en')?.key).not.toBe('proposal.sent');
+    }
+  });
+});
+
+describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const gatedBy = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  function helper() {
+    const gate = createConsentGate();
+    const router = memoryRouter('/here');
+    return { gate, router, refusals: createRefusals({ gate, router, locale: 'en' }) };
+  }
+  const BACK = '/settings/assistants/proposal?id=i-send';
+
+  async function opened(opts: Parameters<typeof setup>[1]) {
+    const s = setup([send()], opts);
+    await s.model.load();
+    await s.model.open('i-send');
+    const kept = () => {
+      const x = s.model.store.get();
+      return [x.current, x.preview, x.items, x.approved, x.busy, x.needsStepUp, x.notice];
+    };
+    return { ...s, kept };
+  }
+
+  it('a consent owed goes to the consent screen once and keeps the proposal; pressed again after, it is approved under the same key', async () => {
+    const h = helper();
+    const w = await opened({ refusals: h.refusals, approveErrors: [gatedBy('CONSENT_REQUIRED')] });
+    const before = w.kept();
+    await w.model.approve();
+    expect(w.kept()).toEqual(before);
+    expect([w.model.store.get().error, w.approvals.length]).toEqual([undefined, 1]);
+    expect(h.gate.get()).toEqual({ pending: true, returnTo: BACK });
+    expect(h.router.history).toEqual([consentAt(BACK)]);
+    h.gate.set({ pending: false });
+    await w.model.approve();
+    expect(w.approvals.map((a) => a.key)).toEqual(['key-1', 'key-1']);
+    expect(w.model.store.get().approved).toMatchObject({ status: 'approved' });
+  });
+
+  it('a recovery hold reads as the hold sentence and keeps the proposal', async () => {
+    const h = helper();
+    const w = await opened({ refusals: h.refusals, approveErrors: [gatedBy('RECOVERY_HOLD')] });
+    const before = w.kept();
+    await w.model.approve();
+    expect(w.kept()).toEqual(before);
+    expect(w.model.store.get().error).toEqual({ key: 'common.recoveryHold', vars: { until } });
+    expect([w.approvals.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
+  });
+
+  it('the step-up stays the screen\'s own business', async () => {
+    const h = helper();
+    const w = await opened({ refusals: h.refusals, approveErrors: [new Problem('STEP_UP_REQUIRED', 401)] });
+    await w.model.approve();
+    expect([w.model.store.get().needsStepUp, h.router.history]).toEqual([true, ['/here']]);
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('%s that arrives after the screen was left moves nobody and reads as refused; back on the screen, a press has its next step', async (code) => {
+    const h = helper();
+    let leave = () => {};
+    const w = await opened({ refusals: h.refusals, approveErrors: [gatedBy(code), gatedBy(code)], onApprove: () => leave() });
+    leave = w.model.attach();
+    await w.model.approve();
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
+    const x = w.model.store.get();
+    expect([x.error, x.approved, x.busy, x.current?.status, x.items.length]).toEqual([{ key: 'common.error.generic' }, undefined, false, 'pending', 1]);
+    leave = () => {};
+    w.model.attach();
+    await w.model.approve();
+    expect(code === 'CONSENT_REQUIRED' ? h.router.history : w.model.store.get().error).toEqual(code === 'CONSENT_REQUIRED' ? [consentAt(BACK)] : { key: 'common.recoveryHold', vars: { until } });
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('without the helper %s is answered in the screen\'s own words', async (code) => {
+    const w = await opened({ approveErrors: [gatedBy(code)] });
+    await w.model.approve();
+    expect(w.model.store.get()).toMatchObject({ busy: false, error: { key: 'common.error.generic' } });
   });
 });

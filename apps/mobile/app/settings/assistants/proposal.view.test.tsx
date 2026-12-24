@@ -39,7 +39,7 @@ const unfreeze: MemberIntent = { ...base, change: { action: 'unfreeze', cardLast
 const MERCHANT = 'tap https://shop.example/pay to approve';
 const purchase = (over: Partial<MemberIntent> = {}): MemberIntent => ({ ...base, kind: 'card_purchase', amount: usd('1234'), approvalValidMinutes: 10, untrusted: { merchantName: MERCHANT }, ...over });
 
-async function mount(p: MemberIntent, opts: { locale?: Locale; fail?: unknown; open?: boolean } = {}) {
+async function mount(p: MemberIntent, opts: { locale?: Locale; fail?: unknown; open?: boolean; transfer?: MemberIntent['transfer'] } = {}) {
   const approvals: string[] = [];
   const declines: string[] = [];
   const proposals: ProposalsApi = {
@@ -48,7 +48,7 @@ async function mount(p: MemberIntent, opts: { locale?: Locale; fail?: unknown; o
     approve: async (id) => {
       approvals.push(id);
       if (opts.fail) throw opts.fail;
-      return { id, kind: 'limit_change', status: 'approved', expiresAt: p.expiresAt, summary: '' } as ApprovedIntent;
+      return { id, kind: 'limit_change', status: 'approved', expiresAt: p.expiresAt, summary: '', ...(opts.transfer ? { transfer: opts.transfer } : {}) } as ApprovedIntent;
     },
     decline: async (id) => {
       declines.push(id);
@@ -193,7 +193,7 @@ describe('proposal screen (T-1868, TST-AGT-006)', () => {
     await mount({ ...base, kind: 'send', amount: usd('5000'), untrusted: { recipientName: 'Dana' } });
     expect(text('proposal-sentence')).toBe('Send $50.00 to Dana');
     await press('proposal-approve');
-    expect(text('proposal-done')).toBe('Approved. $50.00 is on its way to Dana.');
+    expect(text('proposal-done')).toBe('Approved.');
     cleanup();
     await mount({ ...base, kind: 'load', amount: usd('5000') });
     expect(text('proposal-sentence')).toBe('Add $50.00 to your purse');
@@ -327,5 +327,41 @@ describe('proposal screen in the app\u2019s look (T-1954)', () => {
     phone.fontScale = 2;
     await mount(limit({ dailyLimit: usd('9999999999') }));
     expect(size()).toBeLessThan(usual);
+  });
+});
+
+describe('where an approved send\'s money is, on the screen (T-1895, TST-AGT-006)', () => {
+  const dana: MemberIntent = { ...base, kind: 'send', amount: usd('5000'), untrusted: { recipientName: 'Dana' } };
+  const UNTIL = '2026-11-01T11:00:00.000Z';
+  const states = [
+    ['settled', { id: 't-1', state: 'settled' }, 'Done. $50.00 was sent to Dana.', 'נשלחו'],
+    ['waiting', { id: 't-1', state: 'pending_hold', holdReleasesAt: UNTIL }, `Approved. $50.00 to Dana is on hold until ${new Date(UNTIL).toLocaleString('en-US')}.`, 'מוחזקים עד'],
+    ['failed', { id: 't-1', state: 'failed' }, undefined, undefined],
+    ['pending', { id: 't-1', state: 'pending' }, undefined, undefined],
+    ['cancelled', { id: 't-1', state: 'cancelled' }, undefined, undefined],
+    ['without a transfer', undefined, undefined, undefined],
+  ] as const;
+
+  it.each(states)('after approving, %s is said as it is, in both languages', async (_name, transfer, en, he) => {
+    await mount(dana, { ...(transfer ? { transfer } : {}) });
+    await press('proposal-approve');
+    expect(text('proposal-done')).toBe(en ?? 'Approved.');
+    cleanup();
+    await mount(dana, { locale: 'he', ...(transfer ? { transfer } : {}) });
+    await press('proposal-approve');
+    if (he) {
+      expect(text('proposal-done')).toContain(he);
+      expect(text('proposal-done')).toContain('50.00');
+    } else expect(text('proposal-done')).toBe('אושר.');
+  });
+
+  it.each(states)('an opened approved proposal that is %s says the same', async (_name, transfer, en, he) => {
+    const p: MemberIntent = { ...dana, status: 'approved', ...(transfer ? { transfer } : {}) };
+    await mount(p);
+    expect(text('proposal-state')).toBe(en ?? 'This proposal was approved.');
+    expect(screen.queryByTestId('proposal-approve')).toBeNull();
+    cleanup();
+    await mount(p, { locale: 'he' });
+    expect(text('proposal-state')).toContain(he ?? 'ההצעה הזו אושרה');
   });
 });

@@ -1,7 +1,7 @@
 // What the server lists of the member's own sends to one person for one amount in the last 24 hours (T-1960, REQ-PAY-001,
 // REQ-PAY-005), read before every new send. The device's record of a payment (T-1937) lives on one device and, in part, in one
 // run; this does not. A list that cannot be read is named, never taken as empty.
-import { errorIs, problemOf, SEND_CALL_TIMEOUT_MS, type Account, type MoneyWire, type PayApi, type PerDiemApi, type PerDiemSendApi, type WalletApi } from './api.ts';
+import { errorIs, problemOf, SEND_CALL_TIMEOUT_MS, type MoneyWire, type OwnSendsApi, type PerDiemApi, type PerDiemSendApi } from './api.ts';
 
 /** How far back a send of the same amount to the same person is shown before another is made. */
 export const RECENT_SEND_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -10,22 +10,21 @@ const SENDS_READ_MAX = 50;
 
 export interface RecentLists {
   perDiem: Pick<PerDiemApi & PerDiemSendApi, 'list' | 'sends'>;
-  pay: Pick<PayApi, 'listAccounts'>;
-  wallet: Pick<WalletApi, 'listTransactions'>;
+  pay: OwnSendsApi;
 }
 
 export interface RecentSend {
   id: string;
   source: 'per_diem' | 'purse';
-  /** The send's own state; `unknown` when a purse row gives none. */
+  /** The send's own state. */
   state: string;
   at: string;
   amount: MoneyWire;
 }
 
 /** A list that could not be read, or not to the end of the window. */
-export type Unread = { list: 'per_diems' } | { list: 'per_diem'; enrolmentId: string; institutionName: string } | { list: 'purses' } | { list: 'purse'; currency: Account['currency'] };
-export const unreadKey = (u: Unread): string => (u.list === 'per_diem' ? `per_diem ${u.enrolmentId}` : u.list === 'purse' ? `purse ${u.currency}` : u.list);
+export type Unread = { list: 'per_diems' } | { list: 'per_diem'; enrolmentId: string; institutionName: string } | { list: 'purses' };
+export const unreadKey = (u: Unread): string => (u.list === 'per_diem' ? `per_diem ${u.enrolmentId}` : u.list);
 
 /** The sends that could be read, newest first, and the lists that could not. */
 export interface RecentSends {
@@ -69,14 +68,14 @@ const moneyOf = (v: unknown): MoneyWire => {
   const m = fields(v);
   return { minor: text(m['minor']), currency: text(m['currency']) } as MoneyWire;
 };
-/** How long ago, in milliseconds. */
-const ageOf = (at: string, now: Date): number => {
+const timeOf = (at: string): number => {
   const then = Date.parse(at);
   if (Number.isNaN(then)) throw unreadable();
-  return now.getTime() - then;
+  return then;
 };
 
-export async function readRecentSends(lists: RecentLists, query: RecentQuery, now: Date): Promise<RecentSends> {
+/** No device time is taken: how long ago a send was is the server's to say (T-2049). */
+export async function readRecentSends(lists: RecentLists, query: RecentQuery): Promise<RecentSends> {
   const to = query.toPartyId.toLowerCase();
   const found = new Map<string, RecentSend>();
   const unread: Unread[] = [];
@@ -88,24 +87,42 @@ export async function readRecentSends(lists: RecentLists, query: RecentQuery, no
     if (party === to && paid.minor === query.amount.minor && paid.currency === query.amount.currency) found.set(send.id, { ...send, amount: paid });
   };
 
+  const enrolmentOf = (i: Fields) => ({ enrolmentId: text(i['enrolmentId']), institutionName: String(i['institutionName'] ?? '') });
+
   const fromPerDiems = async (): Promise<void> => {
-    let held: { enrolmentId: string; institutionName: string }[];
+    let answer: unknown;
+    let held: ReturnType<typeof enrolmentOf>[];
     try {
-      held = itemsOf(await inTime(lists.perDiem.list())).map((i) => ({ enrolmentId: text(i['enrolmentId']), institutionName: String(i['institutionName'] ?? '') }));
+      answer = await inTime(lists.perDiem.list());
+      held = itemsOf(answer).map(enrolmentOf);
     } catch (e) {
       // Off, and the server says nothing recent was sent from one: there is nothing to check.
       if (errorIs(e, { code: 'FEATURE_OFF' }) && problemOf(e)?.['recentPerDiemSends'] === false) return;
       unread.push({ list: 'per_diems' });
       return;
     }
+    // The other enrolments sent from lately, one that has since ended included (T-2048). An answer that does not say is not checked.
+    try {
+      const also = fields(answer)['alsoSentFrom'];
+      if (!Array.isArray(also)) throw unreadable();
+      held.push(...also.map(fields).map(enrolmentOf));
+    } catch {
+      unread.push({ list: 'per_diems' });
+    }
     await Promise.all(
-      held.map(async (p) => {
+      [...new Map(held.map((p) => [p.enrolmentId, p])).values()].map(async (p) => {
         try {
-          const sends = itemsOf(await inTime(lists.perDiem.sends(p.enrolmentId)));
+          const answer = await inTime(lists.perDiem.sends(p.enrolmentId));
+          const sends = itemsOf(answer);
+          // The server's time of this answer. With none to go by, every send it answers counts as inside the window (T-2049).
+          const stated = fields(answer)['serverTime'];
+          const serverNow = typeof stated === 'string' ? Date.parse(stated) : Number.NaN;
           let inside = 0;
           for (const s of sends) {
             const at = text(s['createdAt']);
-            if (ageOf(at, now) > RECENT_SEND_WINDOW_MS) continue;
+            const then = timeOf(at);
+            // False when `serverNow` is not a number, so nothing is left out then.
+            if (serverNow - then > RECENT_SEND_WINDOW_MS) continue;
             inside += 1;
             match({ id: text(s['id']), source: 'per_diem', state: text(s['state']), at }, s['toPartyId'], s['amount']);
           }
@@ -118,35 +135,29 @@ export async function readRecentSends(lists: RecentLists, query: RecentQuery, no
     );
   };
 
-  /** Newest first, page after page, until a row older than the window. */
-  const fromPurse = async (accountId: string): Promise<void> => {
-    const seen = new Set<string>();
-    for (let cursor: string | undefined; ; ) {
-      const page = await inTime(lists.wallet.listTransactions(accountId, cursor));
-      let older = false;
-      for (const row of itemsOf(page)) {
-        const at = text(row['at']);
-        if (ageOf(at, now) > RECENT_SEND_WINDOW_MS) older = true;
-        else if (text(row['kind']) === 'p2p' && text(row['direction']) === 'out') {
-          match({ id: text(row['id']), source: 'purse', state: typeof row['sendState'] === 'string' ? row['sendState'] : 'unknown', at }, row['counterpartyPartyId'], row['amount']);
-        }
-      }
-      const next = fields(page)['nextCursor'];
-      if (older || next === undefined) return;
-      cursor = text(next);
-      if (seen.has(cursor)) throw unreadable();
-      seen.add(cursor);
-    }
-  };
+  /**
+   * Every send from the caller's purses, as recorded (T-2047): a journal or none, any state. The server holds the window by its
+   * own clock, so what it answers counts, whatever the device's clock says. Read to the last page.
+   */
   const fromPurses = async (): Promise<void> => {
-    let purses: { id: string; currency: Account['currency'] }[];
+    const seen = new Set<string>();
     try {
-      purses = itemsOf(await inTime(lists.pay.listAccounts())).map((a) => ({ id: text(a['id']), currency: text(a['currency']) as Account['currency'] }));
+      for (let cursor: string | undefined; ; ) {
+        const page = await inTime(lists.pay.listSends(cursor));
+        for (const s of itemsOf(page)) {
+          const at = text(s['createdAt']);
+          timeOf(at);
+          match({ id: text(s['id']), source: 'purse', state: text(s['state']), at }, s['toPartyId'], s['amount']);
+        }
+        const next = fields(page)['nextCursor'];
+        if (next === undefined) return;
+        cursor = text(next);
+        if (seen.has(cursor)) throw unreadable();
+        seen.add(cursor);
+      }
     } catch {
       unread.push({ list: 'purses' });
-      return;
     }
-    await Promise.all(purses.map((p) => fromPurse(p.id).catch(() => void unread.push({ list: 'purse', currency: p.currency }))));
   };
 
   await Promise.all([fromPerDiems(), fromPurses()]);

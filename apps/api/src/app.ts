@@ -72,7 +72,10 @@ import { CustomerReadModel } from './admin/customers.ts';
 import { ComplaintService } from './admin/complaints.ts';
 import { AlertService } from './admin/alerts.ts';
 import { AssistantClientAdmin, assistantClientHandlers } from './admin/assistants.ts';
+import { memberGrantHandlers } from './oauth/grants.ts';
+import { memberActivityHandlers } from './oauth/activity.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
+import { adminAddonOrderHandlers, AdminAddonOrderReads } from './admin/addon-orders.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
 import { dashboardHandlers, InstitutionDashboard } from './institutions/dashboard.ts';
@@ -175,7 +178,7 @@ import { simulatorFlagViolations } from './config.ts';
 import { webLinks as webLinksOf, type WebOrigins } from './web-links.ts';
 import { FlagService } from './flags/service.ts';
 import { CROWDED_PROVIDER, CrowdedWebhook, projectionAccountLookup, projectionHint, refuseAllVerifier, subAccountChapters, type CrowdedHandlers, type CrowdedWebhookDeps } from './webhooks/crowded.ts';
-import { INTENT_STATES, IntentService, type IntentStatus } from './intents/service.ts';
+import { INTENT_STATES, IntentService, intentTransfer, type IntentStatus } from './intents/service.ts';
 import { parseEumSmsEvent, parseSesEvent } from '@zuz/adapters';
 import { deliveryEventsBinding, type DeliveryEventsOptions } from './notify/delivery-events.ts';
 import { DeliveryStatusStore } from './notify/delivery-status.ts';
@@ -630,9 +633,11 @@ export function createApp(o: AppOptions): App {
       const p = requirePrincipal(req);
       const items = await s.memberships.forParty(p.partyId);
       const names = await s.displayNames.getMany(items.filter((m) => m.role === 'funder').map((m) => m.memberPartyId));
+      const plans = await s.plans.names(items.map((m) => m.planCode));
       return ok({
         items: items.map((m) => ({
           ...membershipBody(m),
+          ...(plans.has(m.planCode) ? { planName: plans.get(m.planCode) } : {}),
           role: m.role,
           memberPartyId: m.memberPartyId,
           ...(m.role === 'funder' ? { memberName: names.get(m.memberPartyId)?.displayName ?? 'Member' } : {}),
@@ -643,7 +648,7 @@ export function createApp(o: AppOptions): App {
       const p = requirePrincipal(req);
       return ok(membershipBody(await s.memberships.cancel(req.params['id'] ?? '', p.partyId, requireIdempotencyKey(req))));
     }),
-    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, stepUp: s.stepUp, flags: s.flags }),
+    ...addonHandlers({ db: o.db, orders: s.orders, memberships: s.memberships, credit: new CreditService(s.entitlements), stepUp: s.stepUp, flags: s.flags }),
     importRoster: importRosterHandler({ roster: s.roster, staffOf, beforeCommit: s.webLinks.requireMemberApp, onCommitted: (importId, now) => s.invites.fanOut(importId, now) }),
     ...inviteHandlers(s.invites),
     ...collectionsHandlers(s.collections, s.stepUp, staffOf),
@@ -659,6 +664,7 @@ export function createApp(o: AppOptions): App {
     ...ledgerCorrectionHandlers(new LedgerCorrections(o.db, s.approvals, s.ledger, s.audit)),
     ...ledgerReadHandlers(new LedgerReads(o.db)),
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),
+    ...adminAddonOrderHandlers(new AdminAddonOrderReads(o.db, o.market)),
     ...planCatalogueHandlers(s.planCatalogue),
     ...funderInviteHandlers(s.funderInvites),
     ...fundingLinkInviteHandlers(s.fundingLinkInvites),
@@ -713,19 +719,15 @@ export function createApp(o: AppOptions): App {
     approveIntent: route(async (req) => {
       const key = requireIdempotencyKey(req);
       const r = await s.intents.approve(req, req.params['id'] ?? '', key);
-      return ok({ id: r.intent.id, kind: r.intent.kind, status: r.intent.status, expiresAt: r.intent.expiresAt, summary: r.intent.summary, ...(r.load ? { load: r.load } : {}) });
+      return ok({ id: r.intent.id, kind: r.intent.kind, status: r.intent.status, expiresAt: r.intent.expiresAt, summary: r.intent.summary, ...(r.load ? { load: r.load } : {}), ...(r.intent.kind === 'p2p' && r.transfer ? { transfer: intentTransfer(r.transfer) } : {}) });
     }),
     listAgentGrants: route(async (req) => {
       const p = requirePrincipal(req);
       const r = await o.db.query<{ id: string; client_id: string; name: string; scopes: string[]; created_at: string | Date; last_used_at: string | Date | null }>(`select g.id, g.client_id, c.name, g.scopes, g.created_at, g.last_used_at from agent.grant g join agent.client c on c.client_id = g.client_id where g.party_id = $1 and g.status = 'active' order by g.created_at desc`, [p.partyId]);
       return ok({ items: r.rows.map((g) => ({ id: g.id, clientName: g.name, clientId: g.client_id, ...(clientHost(g.client_id) ? { clientHost: clientHost(g.client_id) } : {}), scopes: g.scopes, createdAt: new Date(g.created_at).toISOString(), ...(g.last_used_at ? { lastUsedAt: new Date(g.last_used_at).toISOString() } : {}) })) });
     }),
-    revokeAgentGrant: route(async (req) => {
-      const p = requirePrincipal(req);
-      const r = await o.db.query(`update agent.grant set status = 'revoked', revoked_at = $3 where id = $1 and party_id = $2 and status = 'active'`, [req.params['id'], p.partyId, req.now]);
-      if (r.rowCount === 0) throw new DomainError('NOT_FOUND', 'Grant not found');
-      return { status: 204 };
-    }),
+    ...memberGrantHandlers(o.db, s.audit),
+    ...memberActivityHandlers(o.db),
     providerWebhook: s.webhooks.handler() as Handler,
     crowdedWebhook: s.crowdedWebhook.handler(),
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ auth: s.staffAuthServices.auth, stepUp: s.staffAuthServices.stepUp, jwks: o.staffJwks, clock: s.clock }) : {}),

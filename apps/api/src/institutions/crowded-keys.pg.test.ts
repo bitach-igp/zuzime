@@ -7,7 +7,7 @@
 // see handoff/desktop/T-1458-funding-make-race.md. A skip is a failure there. Every key, and the ledger's provider name, is random per run, so
 // a rerun on one database does not meet the last run's rows.
 import { randomBytes } from 'node:crypto';
-import { CrowdedClient, CrowdedHostedFunding, CrowdedPerDiemAccounts, FakeCrowded, InMemoryKeyLedger } from '@zuz/adapters';
+import { CrowdedClient, CrowdedHostedFunding, CrowdedMemberAccounts, CrowdedPerDiemAccounts, FakeCrowded, InMemoryKeyLedger } from '@zuz/adapters';
 import { money } from '@zuz/domain';
 import type { Load } from '@zuz/ports';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -87,6 +87,42 @@ run('one key, one Crowded intent, across two processes on real Postgres (T-1458)
       // A retry of either router replays the winner.
       for (const r of routers) expect((await start(r)).loadId, `key ${i}: replay`).toBe(loads[0]!.loadId);
       expect(fake.count('intents') - before, `key ${i}: intents after the replays`).toBe(1);
+    }
+  });
+
+  it('T-2050: two member adapters on two ledgers, two parties and one mobile at once: one contact and account, the other DUPLICATE_MOBILE', async () => {
+    const fake = new FakeCrowded({ token: TOKEN });
+    const chapterId = fake.seedChapter('Platform');
+    const client = new CrowdedClient({ baseUrl: 'https://sandbox.fake.invalid/api/v1', token: TOKEN, fetch: fake.fetch });
+    const adapters = ledgers().map((ledger) => new CrowdedMemberAccounts({ client, chapterId, hmacKey: MAC_KEY, ledger }));
+    const run3 = rnd();
+    for (let i = 0; i < KEYS; i++) {
+      // The mobile and the parties are new on every run and pair: the ledger keeps its rows.
+      const mobile = `+1${BigInt(`0x${run3}`).toString().slice(0, 9)}${i}`;
+      const settled = await Promise.allSettled(adapters.map((a, n) => a.ensureAccount({ partyId: `p-${run3}-${i}-${n}`, firstName: 'Sarah', lastName: 'Cohen', email: `m${n}-${run3}-${i}@example.test`, mobile }, `ensure-${run3}-${i}-${n}`)));
+      expect(settled.map((s) => s.status).sort(), `pair ${i}`).toEqual(['fulfilled', 'rejected']);
+      expect(settled.find((s) => s.status === 'rejected'), `pair ${i}`).toMatchObject({ reason: { code: 'DUPLICATE_MOBILE' } });
+      expect([fake.count('contacts'), fake.count('accounts')], `pair ${i}`).toEqual([i + 1, i + 1]);
+    }
+  });
+
+  it('T-2051: a mobile released on one pool, then claimed by two parties on two pools at once: one is bound', async () => {
+    const fake = new FakeCrowded({ token: TOKEN });
+    const chapterId = fake.seedChapter('Platform');
+    const refusing = (async (url: string, init?: RequestInit) => (init?.method === 'POST' && String(url).endsWith('/contacts') ? new Response('{}', { status: 422 }) : fake.fetch(url, init))) as typeof fake.fetch;
+    const make = (ledger: PostgresVendorKeyLedger, fetch: typeof fake.fetch) => new CrowdedMemberAccounts({ client: new CrowdedClient({ baseUrl: 'https://sandbox.fake.invalid/api/v1', token: TOKEN, fetch }), chapterId, hmacKey: MAC_KEY, ledger });
+    // A provider name of its own: this fake numbers its contacts from 1 again, and a contact has one owner in a ledger (T-2051).
+    const [la, lb] = [new PostgresVendorKeyLedger(dbA, `${provider}-release`), new PostgresVendorKeyLedger(dbB, `${provider}-release`)];
+    const run4 = rnd();
+    for (let i = 0; i < KEYS; i++) {
+      const mobile = `+2${BigInt(`0x${run4}`).toString().slice(0, 9)}${i}`;
+      const who = (n: string) => ({ partyId: `p-${run4}-${i}-${n}`, firstName: 'Sarah', lastName: 'Cohen', email: `${n}-${run4}-${i}@example.test`, mobile });
+      await expect(make(la, refusing).ensureAccount(who('a'), `ensure-${run4}-${i}-a`)).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect(await make(lb, fake.fetch).releaseMobile({ partyId: who('a').partyId, mobile }), `pair ${i}`).toEqual({ released: true });
+      const settled = await Promise.allSettled([make(la, fake.fetch).ensureAccount(who('b'), `ensure-${run4}-${i}-b`), make(lb, fake.fetch).ensureAccount(who('c'), `ensure-${run4}-${i}-c`)]);
+      expect(settled.map((s) => s.status).sort(), `pair ${i}`).toEqual(['fulfilled', 'rejected']);
+      expect(settled.find((s) => s.status === 'rejected'), `pair ${i}`).toMatchObject({ reason: { code: 'DUPLICATE_MOBILE' } });
+      expect(fake.count('contacts'), `pair ${i}`).toBe(i + 1);
     }
   });
 });
