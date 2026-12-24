@@ -24,6 +24,10 @@ export function SplitView({ model }: { model: PayModel }) {
   // The button is greyed out without a total, so the field says why.
   const totalProblem = s.split.totalText.trim() && 'problem' in parsed ? parsed.problem : undefined;
   const made = s.split.created !== undefined;
+  // T-1281: with a total that reads, a greyed out button says what is missing.
+  const why = preview || 'problem' in parsed ? undefined : n === 0 ? 'pay.split.noOthers' : 'pay.split.tooSmall';
+  // The member a split cannot name is one asked to pay, not one being paid.
+  const error = s.error?.key === 'pay.confirm.recipientGone' ? { key: 'pay.split.memberGone' as const } : s.error;
   const leave = useFlowEnd(made ? { href: FLOW_HOME } : {});
   const router = useRouter();
   useStore(model.asks);
@@ -34,7 +38,7 @@ export function SplitView({ model }: { model: PayModel }) {
   return (
     <Screen writing={s.busy} title={t('pay.split.title', locale)} testID="screen-pay-split" footer={made ? <Button label={t('common.done', locale)} onPress={leave} testID="flow-done" /> : <Button label={t('pay.split.action', locale, { n })} onPress={() => void model.createSplit()} loading={s.busy} disabled={!preview} testID="split-create" />}>
       <PerDiemNotice model={model} />
-      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} {...(s.error.key.startsWith('pay.ask.') ? { action: toInbox } : {})} testID="split-error" /> : null}
+      {error ? <Banner tone="danger" body={t(error.key, locale, s.error?.vars)} {...(error.key.startsWith('pay.ask.') ? { action: toInbox } : {})} testID="split-error" /> : null}
       {late.map((w) => <Banner key={w.id} tone="warning" body={problemWords(w, locale)} action={toInbox} testID={w.word === 'made' ? 'split-landed' : 'split-refused'} />)}
       {unanswered ? <Banner tone={s.heldBack ? 'warning' : 'info'} body={t(model.sameAsk('split') ? 'pay.ask.unanswered' : 'pay.ask.unanswered.other', locale)} action={toInbox} testID="split-unanswered" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="split-notice" /> : null}
@@ -46,6 +50,11 @@ export function SplitView({ model }: { model: PayModel }) {
         ))}
         <TextField label={t('pay.split.add', locale)} value={draft} onChangeText={setDraft} autoCapitalize="none" autoCorrect={false} onSubmitEditing={() => (model.addParticipant(draft), setDraft(''))} testID="split-add" />
       </Card>
+      {why ? (
+        <Txt tone="secondary" testID="split-why">
+          {t(why, locale)}
+        </Txt>
+      ) : null}
       {preview ? (
         <Txt tone="secondary" testID="split-preview">
           {t('pay.split.share', locale, { n, share: formatMoney(preview.share, locale) })} · {t('pay.split.yours', locale, { share: formatMoney(preview.yours, locale) })}

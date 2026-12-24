@@ -122,6 +122,24 @@ Date: 2026-12-24. Every file in `apps/mobile/app/wallet/*.tsx` and `apps/mobile/
 | Home and the family view offer Add money while the wallet is `ok` also when no method can be offered (no payment sheet is bound, and `funding.ach` is off); the screen then says adding money is not available here | `app/(tabs)/home.model.ts`, `app/funder/family.tsx` | new card needed, before `wallet.enabled` turns on |
 | Auto-reload offers Apple Pay and Google Pay on every platform, apart from the saved method chosen | `app/fund/auto-reload.tsx` | new card needed, before `wallet.enabled` turns on |
 
+## Pay screens (T-1281)
+
+Date: 2026-12-24. `recipient.tsx`, `amount.tsx`, `confirm.tsx`, `request.tsx`, `split.tsx`, `inbox.tsx`, `qr.tsx` and `pay.model.ts` in `apps/mobile/app/pay/` were read in full. Nothing was rendered on a device; the new Hebrew is unreviewed. The tests are the `T-1281` blocks of `pay.model.test.ts` and `confirm.view.test.tsx`. No flag changed.
+
+| Route | File | Buttons and links | What each reaches | Verdict |
+|---|---|---|---|---|
+| `/pay/recipient` | `app/pay/recipient.tsx` | Continue, Invite, Pick from contacts, Scan a code, Open settings | Continue goes to `/pay/who` while the send wizard is on, otherwise `/pay/amount`. Invite, contacts and scan show only while their flag is on. The help under the field names contacts and scanning only while that button is there | fixed in T-1281 |
+| `/pay/amount` | `app/pay/amount.tsx` | Change, purse and account rows, Try again, Continue, Request it instead | Change goes to `/pay/recipient`, Continue to `/pay/confirm`, Request it instead to `/pay/request`. An account that cannot pay says why on its row | ok |
+| `/pay/confirm` | `app/pay/confirm.tsx` | Change, Send, Done, Cancel payment, context rows, Back to the questions, Try again, Choose where to pay from, repeat confirm | A held send says until when and offers Cancel. A refused cancel says the payment can no longer be cancelled and leaves Done. Sent and received amounts follow the transfer's state: a cancelled one says cancelled. A conflict on a send points to the activity. The context card and the wizard's summary show only while their flags are on | fixed in T-1281 |
+| `/pay/request` | `app/pay/request.tsx` | Change, currency, Send request, Share a request link, Check your requests, Done | Check your requests goes to `/pay/inbox`; the link button shows only while request links answer | ok |
+| `/pay/split` | `app/pay/split.tsx` | Total, add and remove members, Send requests, Check your requests, Done | With a total and no one added, or a total too small to share, a line says why the button is off. A member who cannot be asked: the words say to remove them | fixed in T-1281 |
+| `/pay/inbox` | `app/pay/inbox.tsx` | Pay, Decline, Cancel request, Ask again, Cancel payment, Try again, repeat confirm | A paid request that is held says until when and offers Cancel. A request found closed on Pay or Decline is read again. An inbox that could not be read has Try again. An expired request the member asked for has Ask again (the request screen, filled in); one they were asked to pay says to ask for a new one | fixed in T-1281 |
+| `/pay/qr` | `app/pay/qr.tsx` | Copy code (when the code cannot be drawn), amount | With `p2p.scanCode` off there is no code: the screen says to be paid to the phone number. A flags read that fails leaves the code | fixed in T-1281 |
+
+| What | Where | Verdict |
+|---|---|---|
+| The My code row of the Pay home shows whatever `p2p.scanCode` says; with it off the row opens the line above | `app/pay/index.tsx` | new card needed, if the row is to be hidden |
+
 ## Found, not fixed here
 
 | What | Where | Verdict |
