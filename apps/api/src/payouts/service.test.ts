@@ -1175,6 +1175,7 @@ describe.each(['member', 'institution'] as const)('a %s payout ends once, and it
     if (who === 'institution') {
       await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [party]);
       await decideKyb(db, party);
+      await verifiedPayoutAccount(db, party, IL, 'Yeshivat Example');
       await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [asker, party]);
     }
     const own = who === 'institution' ? await accounts.institutionAccount(party, 'ILS') : await accounts.memberAccount(party, 'wallet', 'ILS');

@@ -1,7 +1,7 @@
 // M33-ish Assistants settings (T-1006): every agent grant with client name, scopes and last use;
 // one-tap revoke, effective within 60 s (REQ-AGT-008). 429s from the gateway explain the 60/min
-// per-grant limit (REQ-AGT-009) instead of retrying.
-import { errorIs, type AgentGrant, type GrantsApi } from '../../../src/api.ts';
+// per-grant limit (REQ-AGT-009) instead of retrying. T-1878: a grant's recent activity, read only when asked.
+import { errorIs, type AgentActivity, type AgentGrant, type GrantsApi } from '../../../src/api.ts';
 import type { CopyKey } from '../../../src/i18n.ts';
 import { createStore, type Store } from '../../../src/model.ts';
 
@@ -16,12 +16,53 @@ export interface GrantRow {
   revoking: boolean;
 }
 
+/** One grant's open list of calls. */
+export interface GrantActivity {
+  items: readonly AgentActivity[];
+  loading: boolean;
+  /** Where the next page starts; absent on the last one. */
+  cursor?: string | undefined;
+  error?: CopyKey | undefined;
+}
+
 export interface GrantsState {
   status: 'idle' | 'loading' | 'ready' | 'error';
   grants: GrantRow[];
   notice?: CopyKey | undefined;
   error?: CopyKey | undefined;
+  /** By grant id; a grant has an entry while its list is open. */
+  activity: Readonly<Record<string, GrantActivity>>;
 }
+
+/** The tools with a phrase of their own: `grants.activity.tool.*` says it was done, `grants.activity.tried.*` that it was tried. */
+const TOOLS = new Set<string>(
+  Object.keys({
+    get_balances: true,
+    list_transactions: true,
+    spending_summary: true,
+    get_card_status: true,
+    get_esim_usage: true,
+    freeze_card: true,
+    unfreeze_card: true,
+    propose_limit_change: true,
+    propose_p2p: true,
+    propose_load: true,
+  } satisfies Record<Exclude<AgentActivity['tool'], 'unknown'>, true>),
+);
+
+const OUTCOME_COPY = new Map<string, CopyKey>(
+  Object.entries({
+    refused: 'grants.activity.outcome.refused',
+    limited: 'grants.activity.outcome.limited',
+    failed: 'grants.activity.outcome.failed',
+  } satisfies Record<Exclude<AgentActivity['outcome'], 'done'>, CopyKey>),
+);
+
+/** A call in the member's words: the deed only for one that was done. A name this version does not list gets the general phrase. */
+export const toolCopy = (tool: string, outcome: string): CopyKey => (TOOLS.has(tool) ? (`grants.activity.${outcome === 'done' ? 'tool' : 'tried'}.${tool}` as CopyKey) : 'grants.activity.tool.unknown');
+
+/** Said beside a call that was not done; nothing for one that was. */
+export const outcomeCopy = (outcome: string): CopyKey | undefined => (outcome === 'done' ? undefined : (OUTCOME_COPY.get(outcome) ?? 'grants.activity.outcome.failed'));
 
 const SCOPE_COPY = new Set<string>(['balances:read', 'transactions:read', 'card:status:read', 'esim:read', 'card:freeze', 'limits:propose', 'p2p:propose', 'load:propose']);
 
@@ -44,15 +85,42 @@ export interface GrantsModel {
   store: Store<GrantsState>;
   load(): Promise<void>;
   revoke(id: string): Promise<void>;
+  /** Opens a grant's recent activity and reads its first page, or closes it. */
+  toggleActivity(id: string): Promise<void>;
+  /** The next page of an open list, or again the read that failed. */
+  moreActivity(id: string): Promise<void>;
 }
 
 export function createGrantsModel(deps: { grants: GrantsApi }): GrantsModel {
-  const store = createStore<GrantsState>({ status: 'idle', grants: [] });
+  const store = createStore<GrantsState>({ status: 'idle', grants: [], activity: {} });
   const limited = (e: unknown) => errorIs(e, { code: 'RATE_LIMITED' }) || errorIs(e, { status: 429 });
   /** Revokes with no answer yet: a reload keeps them marked (T-1954). */
   const out = new Set<string>();
   /** Grants revoked here. A revoked one never comes back, so a list asked before the answer does not bring it back. */
   const gone = new Set<string>();
+  /** A mark for each open list. An answer counts only while the list that asked for it is still the open one. */
+  const open = new Map<string, symbol>();
+  const show = (id: string, list: GrantActivity) => store.set((s) => ({ ...s, activity: { ...s.activity, [id]: list } }));
+  const close = (id: string) => {
+    open.delete(id);
+    store.set((s) => {
+      const activity = { ...s.activity };
+      delete activity[id];
+      return { ...s, activity };
+    });
+  };
+  async function read(id: string, list: GrantActivity) {
+    const mark = open.get(id);
+    show(id, { ...list, loading: true, error: undefined });
+    try {
+      const page = await deps.grants.activity(id, list.cursor);
+      if (open.get(id) !== mark) return;
+      show(id, { items: [...list.items, ...page.items], loading: false, cursor: page.nextCursor });
+    } catch (e) {
+      if (open.get(id) !== mark) return;
+      show(id, { ...list, loading: false, error: limited(e) ? 'grants.rateLimited' : 'common.error.generic' });
+    }
+  }
   return {
     store,
     async load() {
@@ -73,11 +141,22 @@ export function createGrantsModel(deps: { grants: GrantsApi }): GrantsModel {
         await deps.grants.revokeAgentGrant(id);
         out.delete(id);
         gone.add(id);
+        close(id);
         store.set((s) => ({ ...s, notice: 'grants.revoked', grants: s.grants.filter((x) => x.id !== id) }));
       } catch (e) {
         out.delete(id);
         store.set((s) => ({ ...s, error: limited(e) ? 'grants.rateLimited' : 'grants.revokeFailed', grants: s.grants.map((x) => (x.id === id ? { ...x, revoking: false } : x)) }));
       }
+    },
+    async toggleActivity(id) {
+      if (open.has(id)) return close(id);
+      open.set(id, Symbol(id));
+      await read(id, { items: [], loading: false });
+    },
+    async moreActivity(id) {
+      const list = store.get().activity[id];
+      if (!list || list.loading || (!list.error && list.cursor === undefined)) return;
+      await read(id, list);
     },
   };
 }

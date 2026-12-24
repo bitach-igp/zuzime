@@ -6,7 +6,7 @@
 //   (T-0622).
 // - The account takes effect only when a different compliance member approves it: changing where an
 //   institution's money goes is the classic fraud, so it is never one person's call.
-// - A replacement waits the same way, and payouts stop until it is approved.
+// - A replacement waits the same way, and payouts stop until it is approved. A replaced record is not approved.
 // - A payout to any other account is refused and opens a compliance case.
 import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, type Currency } from '@zuz/domain';
@@ -99,18 +99,23 @@ export class PayoutAccounts {
     return (await this.list(institutionId)).find((a) => a.id === id)!;
   }
 
-  /** A different compliance member approves; then the account is where payouts go. */
+  /** A different compliance member approves the latest record; then the account is where payouts go. */
   async approve(accountId: string, actor: Approver, now: Date): Promise<PayoutAccount> {
     const r = isUuidShape(accountId) ? (await this.db.query<Row>(`${SELECT} where a.id = $1`, [accountId])).rows[0] : undefined;
     if (!r) throw new DomainError('NOT_FOUND', 'Payout account not found');
     if (r.approved_by) return (await this.list(r.institution_id)).find((a) => a.id === accountId)!;
     if (r.recorded_by === actor.partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The member who recorded the account cannot approve it');
-    try {
-      await this.db.query('insert into org.payout_account_approval (account_id, approved_by, approved_at) values ($1, $2, $3)', [accountId, actor.partyId, now]);
-    } catch (e) {
-      if (!isPgError(e, PG.UNIQUE_VIOLATION)) throw e;
-    }
-    await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.payout_account.approve', subject: r.institution_id, reason: `Payout account ••••${r.iban.slice(-4)} approved`, payload: { accountId, recordedBy: r.recorded_by, approvedBy: actor.partyId } }, now);
+    const wrote = await this.db.transaction(async (tx) => {
+      // A record's insert takes a key-share lock on its institution's row (the foreign key), which this lock excludes: the record read
+      // as the latest stays the latest until the approval commits.
+      await tx.query('select 1 from org.institution where id = $1 for update', [r.institution_id]);
+      if ((await tx.query('select 1 from org.payout_account_approval where account_id = $1', [accountId])).rows.length) return false;
+      const latest = (await tx.query<{ id: string }>('select id from org.payout_account where institution_id = $1 and currency = $2 order by seq desc limit 1', [r.institution_id, r.currency])).rows[0]!;
+      if (latest.id !== accountId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A newer record has replaced this payout account', { reason: 'replaced' });
+      await tx.query('insert into org.payout_account_approval (account_id, approved_by, approved_at) values ($1, $2, $3)', [accountId, actor.partyId, now]);
+      return true;
+    });
+    if (wrote) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.payout_account.approve', subject: r.institution_id, reason: `Payout account ••••${r.iban.slice(-4)} approved`, payload: { accountId, recordedBy: r.recorded_by, approvedBy: actor.partyId } }, now);
     return (await this.list(r.institution_id)).find((a) => a.id === accountId)!;
   }
 
@@ -120,11 +125,10 @@ export class PayoutAccounts {
     return latest?.approved_by ? { iban: latest.iban, holderName: latest.holder_name } : undefined;
   }
 
-  /** What the institution's own finance staff see (T-0625): the masked active account, and whether a change waits. */
+  /** What the institution's own finance staff see (T-0625), from the latest record: its account, masked, once approved; else that a change waits. */
   async summary(institutionId: string): Promise<{ account?: { ibanMasked: string; holderName: string }; changePending: boolean }> {
-    const rows = await this.rows(institutionId, 'ILS');
-    const active = rows.find((r) => r.approved_by);
-    return { ...(active ? { account: { ibanMasked: maskIban(active.iban), holderName: active.holder_name } } : {}), changePending: !!rows[0] && !rows[0].approved_by };
+    const [latest] = await this.rows(institutionId, 'ILS');
+    return latest?.approved_by ? { account: { ibanMasked: maskIban(latest.iban), holderName: latest.holder_name }, changePending: false } : { changePending: !!latest };
   }
 
   /**
