@@ -1107,18 +1107,19 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     }
   };
 
-  // T-1960. A confirmation is for one payment: the sends and the unread lists shown, used up when its call is made.
-  const confirmedFor = new Map<string, Set<string>>();
-  const intentOf = (to: string, amount: MoneyWire) => `${to.toLowerCase()} ${amount.minor} ${amount.currency}`;
+  // T-1960. A confirmation is for one payment (a request, or a sheet's key, with its person and amount): the sends and the unread
+  // lists shown. It holds only along that payment's own presses. Another payment's press, a call going out and "Don't send" drop
+  // it, since what could not be read may by then hold a newer payment.
+  let confirmed: { payment: string; seen: Set<string> } | undefined;
   /** The payments a press of which made no call because a list could not be read. */
   const failedOnce = new Set<string>();
+  const forget = () => {
+    confirmed = undefined;
+    failedOnce.clear();
+  };
   /** The keys of purse sends, and of paid requests, whose call has no answer: a press under one again is a retry. */
   const unansweredSends = new Set<string>();
-  let asking: { intent: string; repeat: Repeat; press: () => Promise<void> } | undefined;
-  const used = (to: string, amount: MoneyWire) => {
-    confirmedFor.delete(intentOf(to, amount));
-    failedOnce.delete(intentOf(to, amount));
-  };
+  let asking: { payment: string; repeat: Repeat; press: () => Promise<void> } | undefined;
   const dropRepeat = () => {
     asking = undefined;
     store.patch({ repeat: undefined });
@@ -1128,9 +1129,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
    * True: the call may be made now. Otherwise the screen says why not: it asks (`repeat`), and `press` goes on once confirmed, or
    * the lists could not be checked. `left`: the screen this was pressed on is gone.
    */
-  const maySend = async (p: { to: string; amount: MoneyWire; name?: string | undefined; perDiem?: boolean; left: () => boolean; press: () => Promise<void> }): Promise<boolean> => {
+  const maySend = async (p: { key: string; to: string; amount: MoneyWire; name?: string | undefined; perDiem?: boolean; left: () => boolean; press: () => Promise<void> }): Promise<boolean> => {
     if (!deps.recent) return true;
-    const intent = intentOf(p.to, p.amount);
+    const payment = `${p.key} ${p.to.toLowerCase()} ${p.amount.minor} ${p.amount.currency}`;
+    if (confirmed?.payment !== payment) confirmed = undefined;
     asking = undefined;
     store.patch({ busy: true, repeat: undefined, error: undefined, notice: undefined, diemSaid: undefined, diemOthers: undefined });
     const found = await readRecentSends(deps.recent, { toPartyId: p.to, amount: p.amount }, deps.now());
@@ -1139,16 +1141,14 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     if (found.unread.length) {
       // A per-diem send does not start without every list. Another payment makes no call the first time, and is asked after that.
       if (p.perDiem) return no({ diemSaid: { key: 'pay.perDiem.checkFailed' } });
-      if (!failedOnce.has(intent)) return failedOnce.add(intent), no({ error: { key: 'pay.repeat.tryAgain' } });
+      if (!failedOnce.has(payment)) return failedOnce.add(payment), no({ error: { key: 'pay.repeat.tryAgain' } });
     }
-    const seen = confirmedFor.get(intent);
+    const seen = confirmed?.seen;
     if (found.sends.some((x) => !seen?.has(x.id)) || found.unread.some((u) => !seen?.has(unreadKey(u)))) {
-      asking = { intent, press: p.press, repeat: { ...(p.name ? { to: p.name } : {}), amount: p.amount, sends: found.sends, unread: found.unread } };
+      asking = { payment, press: p.press, repeat: { ...(p.name ? { to: p.name } : {}), amount: p.amount, sends: found.sends, unread: found.unread } };
       return no({ repeat: asking.repeat });
     }
     store.patch({ busy: false });
-    // A per-diem service may answer with a question of its own and no call: its confirmation is used up after the call.
-    if (!p.perDiem) used(p.to, p.amount);
     return true;
   };
 
@@ -1158,13 +1158,14 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       // With a key open the service retries it or refuses: neither is a new send.
       if (deps.recent && deps.perDiem && deps.perDiem.sends.refresh().state !== 'locked') {
         const sheet = sheetNo;
-        if (!(await maySend({ to: body.toPartyId, amount: body.amount as MoneyWire, name: store.get().recipientName, perDiem: true, left: () => sheet !== sheetNo, press: () => model.send() }))) return;
+        if (!(await maySend({ key: store.get().confirmKey ?? store.get().flow, to: body.toPartyId, amount: body.amount as MoneyWire, name: store.get().recipientName, perDiem: true, left: () => sheet !== sheetNo, press: () => model.send() }))) return;
         if (paidElsewhere()) return;
       }
       const flow = leaving();
       await diemPress('send', async (sends) => {
         const o = await sends.send({ enrolmentId, body }, confirmed);
-        if (o.kind !== 'confirm') used(body.toPartyId, body.amount as MoneyWire);
+        // The service may answer with a question of its own and no call: the confirmation is kept for that.
+        if (o.kind !== 'confirm') forget();
         if (o.kind === 'sent') sentFrom.set(o.send.id, enrolmentId);
         return o;
       }, flow, body.amount as MoneyWire);
@@ -1611,7 +1612,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       // T-1960: a new send is checked against the server's lists; one again under a key with no answer is the same send.
       if (deps.recent && !unansweredSends.has(key)) {
         const sheet = sheetNo;
-        if (!(await maySend({ to: body.toPartyId, amount: body.amount, name: s.recipientName, left: () => sheet !== sheetNo, press: () => model.send() }))) return;
+        if (!(await maySend({ key, to: body.toPartyId, amount: body.amount, name: s.recipientName, left: () => sheet !== sheetNo, press: () => model.send() }))) return;
         if (paidElsewhere()) return;
       }
       store.patch({ busy: true, error: undefined, notice: undefined });
@@ -1626,6 +1627,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const askAgain = () => void (retired && sheet === sheetNo && stillMe() && askPreview(true));
       const flow = leaving();
       try {
+        forget();
         const t = await guarded(() => deps.pay.send(body, key));
         // T-1283: a 201 can answer a failed transfer (a retry under the kept key after a timeout): never "sent". The key is spent either way.
         if (t.state === 'failed') {
@@ -1778,10 +1780,11 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         // Without the request there is nothing to check it against.
         if (!r) return store.patch({ error: { key: 'common.error.generic' } });
         const here = visit;
-        if (!(await maySend({ to: r.requesterPartyId, amount: r.amount, name: askerOf(r), left: () => here !== visit, press: () => model.payRequest(id) }))) return;
+        if (!(await maySend({ key, to: r.requesterPartyId, amount: r.amount, name: askerOf(r), left: () => here !== visit, press: () => model.payRequest(id) }))) return;
       }
       store.patch({ busy: true, error: undefined, notice: undefined });
       try {
+        forget();
         const paid = await guarded(() => deps.pay.payRequest(id, key));
         store.patch({ busy: false, needsStepUp: false, result: paid.transfer, notice: paid.transfer.state === 'pending_hold' ? undefined : { key: 'pay.confirm.sent' } });
         await this.load().catch(() => undefined);
@@ -1796,14 +1799,17 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const ask = asking;
       if (!ask || store.get().busy) return;
       // Send ids and unread lists have no spelling in common.
-      const seen = confirmedFor.get(ask.intent) ?? new Set<string>();
+      const seen = confirmed?.payment === ask.payment ? confirmed.seen : new Set<string>();
       ask.repeat.sends.forEach((x) => seen.add(x.id));
       ask.repeat.unread.forEach((u) => seen.add(unreadKey(u)));
-      confirmedFor.set(ask.intent, seen);
+      confirmed = { payment: ask.payment, seen };
       dropRepeat();
       await ask.press();
     },
-    keepRepeat: dropRepeat,
+    keepRepeat() {
+      forget();
+      dropRepeat();
+    },
     async declineRequest(id) {
       store.patch({ busy: true, error: undefined, notice: undefined });
       try {

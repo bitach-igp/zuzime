@@ -285,6 +285,16 @@ describe('a confirmation is for one payment (TST-PAY-005)', () => {
     expect(new Set(w.calls).size).toBe(2);
   });
 
+  it('a refused purse send keeps its key, and the next press under it asks again', async () => {
+    const w = await sheet({ purse: lost(), send: refusal('LIMIT_EXCEEDED', 422) });
+    await w.m.send();
+    await w.m.send();
+    await w.m.confirmRepeat();
+    w.world.send = undefined;
+    await w.m.send();
+    expect([w.calls.length, w.m.store.get().error?.key]).toEqual([1, 'pay.repeat.tryAgain']);
+  });
+
   it('a confirmed call with no answer goes again under its key without a question', async () => {
     for (const open of [() => sheet({ purse: lost(), send: lost() }), () => inbox({ purse: lost(), pay: lost() })]) {
       const w = await open();
@@ -306,6 +316,79 @@ describe('a confirmation is for one payment (TST-PAY-005)', () => {
     w.world.send = undefined;
     await w.m.send();
     expect([w.calls.length, shown(w.m.store.get())]).toEqual([1, ['p']]);
+  });
+
+  /** r1 confirmed with the purse list unreadable; reading again, the per-diem's sends fail too, so the question returns. */
+  const askedTwice = async () => {
+    const w = await inbox({ purse: lost() });
+    await w.m.payRequest('r1');
+    await w.m.payRequest('r1');
+    w.world.diemSends = lost();
+    await w.m.confirmRepeat();
+    expect([w.calls, missed(w.m.store.get())]).toEqual([[], ['per_diem', 'purse']]);
+    return w;
+  };
+  const noCall = async (w: Awaited<ReturnType<typeof inbox>>, id: string, calls: string[] = []) => {
+    await w.m.payRequest(id);
+    expect([w.calls, w.m.store.get().error?.key, w.m.store.get().repeat]).toEqual([calls, 'pay.repeat.tryAgain', undefined]);
+    await w.m.payRequest(id);
+    expect([w.calls, missed(w.m.store.get())]).toEqual([calls, ['purse']]);
+  };
+
+  it.each(['r1', 'r2'])('"Don\'t send" drops what was confirmed: %s then starts with a first press', async (next) => {
+    const w = await askedTwice();
+    w.m.keepRepeat();
+    w.world.diemSends = undefined;
+    await noCall(w, next);
+  });
+
+  it('pressing another request drops what was confirmed for this one', async () => {
+    const w = await askedTwice();
+    w.world.diemSends = undefined;
+    await noCall(w, 'r2');
+    await w.m.confirmRepeat();
+    expect(w.calls).toEqual(['pay.request r2']);
+    // r2's payment may be on the list that cannot be read: r1 is asked about again.
+    await noCall(w, 'r1', ['pay.request r2']);
+  });
+
+  it('a retry of another request, which is not checked, drops it too', async () => {
+    const twice = ['pay.request r2', 'pay.request r2'];
+    const w = await inbox({ pay: lost() });
+    await w.m.payRequest('r2');
+    Object.assign(w.world, { pay: undefined, purse: lost() });
+    await w.m.payRequest('r1');
+    await w.m.payRequest('r1');
+    w.world.diemSends = lost();
+    await w.m.confirmRepeat();
+    await w.m.payRequest('r2');
+    w.world.diemSends = undefined;
+    await noCall(w as Awaited<ReturnType<typeof inbox>>, 'r1', twice);
+  });
+
+  it('on the confirm sheet "Don\'t send" drops it: the next press makes no call', async () => {
+    const w = await sheet({ purse: lost() });
+    await w.m.send();
+    await w.m.send();
+    w.world.diemSends = lost();
+    await w.m.confirmRepeat();
+    w.m.keepRepeat();
+    w.world.diemSends = undefined;
+    await w.m.send();
+    expect([w.calls, w.m.store.get().error?.key]).toEqual([[], 'pay.repeat.tryAgain']);
+    await w.m.send();
+    expect([w.calls, missed(w.m.store.get())]).toEqual([[], ['purse']]);
+  });
+
+  it('on a per-diem sheet "Don\'t send" drops the sends that were confirmed', async () => {
+    const w = await sheet({ rows: [paid('p')] }, E1);
+    await w.m.send();
+    w.world.diemRows = [diemPaid('d')];
+    await w.m.confirmRepeat();
+    w.m.keepRepeat();
+    w.world.diemRows = [];
+    await w.m.send();
+    expect([w.calls, shown(w.m.store.get())]).toEqual([[], ['p']]);
   });
 
   it('the service\'s own question about a per-diem send under way does not ask this one again', async () => {
