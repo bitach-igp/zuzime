@@ -207,7 +207,9 @@ describe('funded per-diems listing (T-1359, TST-WAL-014)', () => {
     q.mockRestore();
     const mine = await get(unbound, funder, '/v1/per-diem');
     const { traceId: _a, ...rb } = r.body as Record<string, unknown>;
-    const { traceId: _b, ...mb } = mine.body as Record<string, unknown>;
+    // T-1960: the member's own list also says whether they sent from a per-diem lately.
+    const { traceId: _b, recentPerDiemSends, ...mb } = mine.body as Record<string, unknown>;
+    expect(recentPerDiemSends).toBe(false);
     expect([r.status, rb]).toEqual([mine.status, mb]);
     expect(r.status).toBe(404);
     expect((r.body as { code: string }).code).toBe('FEATURE_OFF');
