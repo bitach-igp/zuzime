@@ -1155,7 +1155,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     if (confirmed?.payment !== payment) confirmed = undefined;
     asking = undefined;
     store.patch({ busy: true, repeat: undefined, error: undefined, notice: undefined, diemSaid: undefined, diemOthers: undefined });
-    const found = await readRecentSends(deps.recent, { toPartyId: p.to, amount: p.amount }, deps.now());
+    const found = await readRecentSends(deps.recent, { toPartyId: p.to, amount: p.amount });
     const no = (patch: Partial<PayState> = {}) => (store.patch({ busy: false, ...patch }), false);
     if (p.left() || !stillMe()) return no();
     if (found.unread.length) {
