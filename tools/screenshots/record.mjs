@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { demoRequire, loadManifest, ROOT } from './lib.mjs';
+import { loadScreens, openRoute, runSteps, selectorOf, signIn } from './look-lib.mjs';
 import { startStack, URLS } from './stack.mjs';
 
 // Playwright lives under apps/demo, not here (T-1657): its own `playwright` package is not linked there under pnpm, so this takes the
@@ -256,7 +257,7 @@ const SCENARIOS = [
   },
   {
     id: 'add-money',
-    title: 'Member app: add money, the quote and the receipt (Dana, T-0524)',
+    title: 'Member app: add money and the quote (Dana, T-0524)',
     async run() {
       const { context, page } = await open('T-0524-add-money-form.png');
       await memberSignIn(page, 'dana');
@@ -267,14 +268,10 @@ const SCENARIOS = [
       await page.getByTestId('fund-amount').fill('100');
       await page.getByTestId('fund-currency-USD').click();
       await page.getByTestId('fund-purse-ILS').click();
-      await page.getByTestId('fund-method-card').click();
       const quote = page.getByTestId('fund-quote-card');
-      if (!(await quote.isVisible())) await page.getByTestId('fund-quote').click();
       await quote.waitFor({ timeout: 30_000 });
       await shoot(page, 'T-0524-add-money-quote.png');
-      await page.getByTestId('fund-confirm').click();
-      await page.getByTestId('fund-receipt').waitFor({ timeout: 60_000 });
-      await shoot(page, 'T-0524-add-money-receipt-ils.png');
+      // No receipt here: the web build pays on the bank's own page, which the local stack does not serve (the manifest says so).
       await context.close();
     },
   },
@@ -311,6 +308,25 @@ const SCENARIOS = [
       await page.getByTestId('close-closed').waitFor({ timeout: 60_000 });
       await shoot(page, 'T-0526-after.png');
       await context.close();
+    },
+  },
+  {
+    id: 'redesign',
+    title: 'Member app: the redesigned Home in both modes and in Hebrew, Settings and the amount step (Dana, T-1956)',
+    async run() {
+      // The steps to each screen are the look tool's (look-screens.json), so the two cannot come apart.
+      const screens = loadScreens();
+      for (const [file, key] of [['T-1956-home-light.png', 'home'], ['T-1956-home-dark.png', 'home'], ['T-1956-home-hebrew.png', 'home'], ['T-1956-settings.png', 'settings'], ['T-1956-send.png', 'amount']]) {
+        const screen = screens.find((s) => s.key === key);
+        const { context, page } = await open(file);
+        await signIn(page, URLS.member, 'dana');
+        await openRoute(page, screen.route);
+        await runSteps(page, screen.steps);
+        await page.locator(selectorOf(screen.wait)).first().waitFor({ timeout: 60_000 });
+        await page.waitForTimeout(1500); // the screen's own reads
+        await shoot(page, file);
+        await context.close();
+      }
     },
   },
   {
