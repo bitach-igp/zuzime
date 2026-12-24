@@ -3,7 +3,7 @@
 // step-up makes it active and records the PIN as set, never the PIN. Also the card list and the
 // details token under step-up (REQ-CRD-002).
 import { inspect } from 'node:util';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { CardIssuingError, CardIssuingSimulator, SIM_OTP_CODE, SimPasskeyDevice, type Card } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -154,6 +154,63 @@ describe('lost or stolen (REQ-CRD-004/009)', () => {
     expect(replacement.status).toBe(201);
     expect((replacement.body as CardBody).id).not.toBe(physical.id);
     expect((await call('GET', '/v1/cards')).body).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id: physical.id, status: 'closed' }), expect.objectContaining({ id: (replacement.body as CardBody).id, status: 'inactive' })]) });
+  });
+});
+
+describe('an activation answered late (TST-CRD-009)', () => {
+  let cards = 0;
+  const status = (id: string, body: unknown, key: string) => call('POST', `/v1/cards/${id}/status`, body, { 'idempotency-key': key, 'x-step-up': stepUpToken });
+  const activate = (c: CardBody, key: string) => call('POST', `/v1/cards/${c.id}/activate`, { last4: c.last4 }, { 'idempotency-key': key, 'x-step-up': stepUpToken });
+  const stored = async (id: string) => (await db.query<{ status: string }>(`select status from cards.card where id = $1`, [id])).rows[0]!.status;
+
+  /** A new physical card on its way, the only open one. */
+  const onItsWay = async (): Promise<CardBody> => {
+    const n = ++cards;
+    await db.query(`update cards.card set status = 'closed' where party_id = $1 and type = 'physical'`, [member]);
+    const ordered = await order(IL, `late-order-${n}`);
+    expect(ordered).toMatchObject({ status: 201, body: { status: 'inactive' } });
+    return ordered.body as CardBody;
+  };
+
+  /** Runs `meanwhile` inside the issuer's answer to the next activation: after the issuer has activated, before the service hears of it. */
+  const inTheAnswer = (meanwhile: () => Promise<void>) => {
+    const sim = host.simulators['card-issuing'];
+    const real = sim.activate.bind(sim);
+    vi.spyOn(sim, 'activate').mockImplementationOnce(async (...args) => {
+      const answer = await real(...args);
+      await meanwhile();
+      return answer;
+    });
+  };
+  afterEach(() => void vi.restoreAllMocks());
+
+  it('a card closed as stolen meanwhile is refused and stays closed with its tokens deleted; a new one can be ordered', async () => {
+    const card = await onItsWay();
+    await db.query(`insert into cards.card_token (token_id, card_id, wallet, device_id, status) values ('dpan_late', $1, 'apple', 'iphone-1', 'active')`, [card.id]);
+    inTheAnswer(async () => expect((await status(card.id, { status: 'closed', reason: 'stolen' }, 'late-close')).status).toBe(200));
+    expect(await activate(card, 'late-activate-1')).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', detail: 'Card is closed' } });
+    expect(await stored(card.id)).toBe('closed');
+    expect((await db.query<{ status: string }>(`select status from cards.card_token where token_id = 'dpan_late'`)).rows).toEqual([{ status: 'deleted' }]);
+    expect((await order(IL, 'late-replacement')).status).toBe(201);
+  });
+
+  it('a card activated and then frozen meanwhile is answered frozen and stays frozen', async () => {
+    const card = await onItsWay();
+    inTheAnswer(async () => {
+      expect((await activate(card, 'late-activate-2')).body).toMatchObject({ status: 'active' });
+      expect((await status(card.id, { status: 'frozen' }, 'late-freeze')).status).toBe(200);
+    });
+    expect(await activate(card, 'late-activate-2')).toMatchObject({ status: 200, body: { status: 'frozen' } });
+    expect(await stored(card.id)).toBe('frozen');
+  });
+
+  it('a card activated meanwhile is answered active to both', async () => {
+    const card = await onItsWay();
+    let first: unknown;
+    inTheAnswer(async () => void (first = await activate(card, 'late-activate-3')));
+    const late = await activate(card, 'late-activate-3');
+    for (const r of [first, late]) expect(r).toMatchObject({ status: 200, body: { status: 'active', shipping: { pinSet: true } } });
+    expect(await stored(card.id)).toBe('active');
   });
 });
 
