@@ -1,12 +1,17 @@
 // Collections (T-0606, REQ-INS-006): a member pays an institution's fee item from their purse. The
-// payment is a transfer of kind 'fee' whose idempotency key is `fee:{feeItemId}`, so it shows in the
-// purse's activity and in monitoring like any other movement; its one journal, wallet → the
-// institution's own account (T-0613), is keyed the same and tagged with the institution, the member and the fee item,
-// so the monthly export reads it straight off the ledger. The journal is the fact: the fee item's
-// status and the transfer's state follow it, and a replay after a crash finishes whatever is left.
+// payment is a transfer of kind 'fee', so it shows in the purse's activity and in monitoring like any
+// other movement; the idempotency key of each attempt is `fee:{feeItemId}`, then `fee:{feeItemId}:2`
+// and so on. Its one journal, wallet → the institution's own account (T-0613), is keyed `fee:{feeItemId}`
+// whatever the attempt, so a fee is paid once, and it is tagged with the institution, the member and the
+// fee item, so the monthly export reads it straight off the ledger. The journal is the fact: the fee
+// item's status and the state of the transfer the journal names follow it, in one transaction, and a
+// replay after a crash finishes whatever is left.
 // The receipt number is derived from the journal, so the same payment always has the same receipt.
-// The journal takes only what the purse holds (T-2012): the balance is read under the wallet's lock, in the posting transaction; short of it nothing
-// is posted, the fee stays due and its transfer open. Lock order: the wallet's advisory `wallet:{id}` lock, then the balance rows in account-id order.
+// The journal takes only what the purse holds (T-2012) for a fee that is still due and has no payment page, under an attempt that is still
+// submitted: all of it is read under locks, in the posting transaction. A payment refused there posts nothing and ends its transfer `failed`
+// before the member is answered; the fee can be paid again.
+// Lock order (T-2103): the wallet's advisory `wallet:{id}` lock, the transfer's row, the fee's row, the balance rows in account-id order.
+// `collect` and `record` in `us-collections.ts` take the fee's row and none of the others after it.
 // Staff list a month's collections for their institution. Descriptions and roster names are data.
 import { DomainError, money, toWire, type Currency } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
@@ -87,10 +92,11 @@ interface FeeWithJournal extends FeeRow {
   effective_at: string | Date | null;
 }
 
-/** What the receipt needs of a journal: the posted journal, or the row read back by key. */
+/** What the receipt and the bookkeeping need of a journal: the posted journal, or the row read back by key. */
 interface JournalRef {
   id: string;
   effectiveAt: string | Date;
+  transferId?: string;
 }
 
 const FEE_COLUMNS = 'f.id, f.institution_id, i.name as institution_name, f.member_party_id, f.description, f.amount_minor::text, f.currency, f.status, f.due_at';
@@ -106,6 +112,15 @@ export function receiptNumber(journalId: string, effectiveAt: Date): string {
 }
 
 const notEnough = (extra: Record<string, unknown> | undefined): DomainError => new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse for this fee', extra);
+
+/** Why the purse does not pay a fee with no journal, if it does not. */
+function refusal(status: FeeRow['status'], hasPage: boolean): DomainError | undefined {
+  const why = status === 'waived' ? 'This fee was waived' : hasPage ? 'This fee is collected through its payment page' : status === 'paid' ? 'This fee is marked paid without a payment on the ledger' : undefined;
+  return why ? new DomainError('IDEMPOTENCY_CONFLICT', why) : undefined;
+}
+
+/** Thrown by a guard to leave a transfer as it is: nothing is written. */
+const LEAVE = new Error('the transfer is left as it is');
 
 export class CollectionsService {
   private readonly db: Database;
@@ -147,10 +162,8 @@ export class CollectionsService {
     // The journal is the fact. If it exists, the fee is paid, whatever the row says: finish the bookkeeping and answer.
     const posted = await this.journal(row.id);
     if (posted) return this.finish(row, posted, now);
-    if (row.status === 'waived') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This fee was waived');
-    // Collected on the provider's payment page (T-0652): paying it from the purse too would be paid twice.
-    if ((await this.db.query('select 1 from org.fee_us_collect where fee_item_id = $1', [row.id])).rows.length > 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This fee is collected through its payment page');
-    if (row.status === 'paid') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This fee is marked paid without a payment on the ledger');
+    const closed = refusal(row.status, await this.hasPage(this.db, row.id));
+    if (closed) throw closed;
     const amount = money(BigInt(row.amount_minor), row.currency);
     const purse = (await this.accounts.purses(memberPartyId)).find((p) => p.currency === amount.currency)!;
     if (purse.available.minor < amount.minor) {
@@ -162,21 +175,39 @@ export class CollectionsService {
     const transfer = await this.transfer(row, amount, now);
     const wallet = await this.accounts.memberAccount(memberPartyId, 'wallet', amount.currency);
     const master = await this.accounts.institutionAccount(row.institution_id, amount.currency);
-    const journal = await this.ledger
-      .postNoOverdraft({
-        idempotencyKey: feeKey(row.id),
-        kind: FEE_JOURNAL_KIND,
-        effectiveAt: now,
-        transferId: transfer.id,
-        postings: [
-          { accountId: wallet, currency: amount.currency, amountMinor: amount.minor },
-          { accountId: master, currency: amount.currency, amountMinor: -amount.minor },
-        ],
-        metadata: { institutionId: row.institution_id, memberPartyId, feeItemId: row.id, description: row.description },
-      })
-      .catch((e: unknown) => {
-        throw e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS' ? notEnough(e.extra) : e;
-      });
+    let refused: DomainError | undefined;
+    /** In the posting transaction, under the wallet's lock: the attempt is still open and the fee still takes a purse payment. */
+    const stillOwed = async (tx: SqlClient): Promise<void> => {
+      const attempt = await tx.query<{ state: string }>('select state from ops.transfer where id = $1 for update', [transfer.id]);
+      if (attempt.rows[0]?.state !== 'submitted') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This payment attempt has ended: pay again');
+      const fee = await tx.query<{ status: FeeRow['status'] }>('select status from org.fee_item where id = $1 for update', [row.id]);
+      refused = refusal(fee.rows[0]!.status, await this.hasPage(tx, row.id));
+      if (refused) throw refused;
+    };
+    let journal: JournalRef;
+    try {
+      journal = await this.ledger.postNoOverdraft(
+        {
+          idempotencyKey: feeKey(row.id),
+          kind: FEE_JOURNAL_KIND,
+          effectiveAt: now,
+          transferId: transfer.id,
+          postings: [
+            { accountId: wallet, currency: amount.currency, amountMinor: amount.minor },
+            { accountId: master, currency: amount.currency, amountMinor: -amount.minor },
+          ],
+          metadata: { institutionId: row.institution_id, memberPartyId, feeItemId: row.id, description: row.description },
+        },
+        stillOwed,
+      );
+    } catch (e) {
+      // Only a refusal of this payment ends its attempt; any other error leaves it as it is.
+      const answer = e instanceof DomainError && e.code === 'INSUFFICIENT_FUNDS' ? notEnough(e.extra) : e === refused ? refused : undefined;
+      if (!answer) throw e;
+      const since = await this.endRefused(transfer.id, row.id, answer.code, now);
+      if (since) return this.finish(row, since, now);
+      throw answer;
+    }
     return this.finish(row, journal, now);
   }
 
@@ -207,43 +238,78 @@ export class CollectionsService {
     return { month, items, total: sumByCurrency(r.rows), owed, owedTotal: sumByCurrency(o.rows) };
   }
 
-  /** The transfer for a fee: created and submitted once, found again on a replay. */
+  /**
+   * The transfer of this payment: the first attempt that is not `failed`, created and submitted once, found again on a replay.
+   * A transfer under an attempt's key that is not this member's fee payment is not used.
+   */
   private async transfer(row: FeeRow, amount: ReturnType<typeof money>, now: Date): Promise<Transfer> {
-    const t = await this.transfers.create({ idempotencyKey: feeKey(row.id), kind: 'fee', fromPartyId: row.member_party_id, amount }, now);
-    if (t.state !== 'created') return t;
-    try {
-      return await this.transfers.apply(t.id, 'submit', now);
-    } catch (e) {
-      // The same fee, paid twice at once: the other request submitted it first, and may have settled it. The journal's key keeps it paid once.
-      const cur = await this.transfers.get(t.id);
-      if (cur?.state !== 'submitted' && cur?.state !== 'settled') throw e;
-      return cur;
+    for (let attempt = 1; ; attempt += 1) {
+      const idempotencyKey = attempt === 1 ? feeKey(row.id) : `${feeKey(row.id)}:${attempt}`;
+      const t = await this.transfers.create({ idempotencyKey, kind: 'fee', fromPartyId: row.member_party_id, amount }, now);
+      if (t.kind !== 'fee' || t.fromPartyId !== row.member_party_id || t.state === 'failed') continue;
+      if (t.state !== 'created') return t;
+      try {
+        return await this.transfers.apply(t.id, 'submit', now);
+      } catch (e) {
+        // The same fee, paid twice at once: the other request submitted it first, and may have settled it. The journal's key keeps it paid once.
+        const cur = await this.transfers.get(t.id);
+        if (cur?.state !== 'submitted' && cur?.state !== 'settled') throw e;
+        return cur;
+      }
     }
   }
 
-  /** After the journal exists: settle the transfer and mark the fee paid if a crash left either undone, then the receipt. */
+  /**
+   * Ends the attempt of a refused payment, under its row's lock, while it is `submitted` and the fee has no journal. A posting holds that lock
+   * until it commits, so its journal is seen here. Answers the fee's journal if there is one by then.
+   */
+  private async endRefused(transferId: string, feeItemId: string, failureCode: string, now: Date): Promise<JournalRef | undefined> {
+    const guard = async (tx: SqlClient, t: Transfer): Promise<void> => {
+      if (t.state !== 'submitted' || (await this.journal(feeItemId, tx))) throw LEAVE;
+    };
+    await this.transfers.apply(transferId, 'fail', now, { failureCode, reason: 'fee payment refused', guard }).catch((e: unknown) => {
+      if (e !== LEAVE) throw e;
+    });
+    return this.journal(feeItemId);
+  }
+
+  /**
+   * After the journal exists: settle the transfer it names, mark the fee paid and write `collection.paid`, in one transaction, whatever a crash
+   * left undone, then the receipt. A journal with no transfer, or whose transfer is not open, marks the fee all the same.
+   */
   private async finish(row: FeeRow, journal: JournalRef, now: Date): Promise<Receipt> {
-    const t = await this.transfers.byKey(feeKey(row.id));
-    if (t && (t.state === 'submitted' || t.state === 'pending')) {
-      await this.transfers.apply(t.id, 'settle', now, { journalId: journal.id }).catch(async (e: unknown) => {
-        // The same fee, paid twice at once: the other request settled it with this journal.
-        if ((await this.transfers.get(t.id))?.state !== 'settled') throw e;
-      });
+    // The journal has taken the money, so any status but `paid` becomes `paid`. Of two callers at once, the one whose update moves the row writes the event.
+    const markPaid = async (tx: SqlClient): Promise<void> => {
+      const moved = await tx.query(`update org.fee_item set status = 'paid' where id = $1 and status <> 'paid'`, [row.id]);
+      if (moved.rowCount > 0) await feePaidEvent(tx, row.institution_id, row.id);
+    };
+    let settled = false;
+    if (journal.transferId) {
+      const guard = async (tx: SqlClient, t: Transfer): Promise<void> => {
+        // Settled already, by an earlier call or by the same fee paid twice at once.
+        if (t.state !== 'submitted' && t.state !== 'pending') throw LEAVE;
+        await markPaid(tx);
+      };
+      try {
+        await this.transfers.apply(journal.transferId, 'settle', now, { journalId: journal.id, guard });
+        settled = true;
+      } catch (e) {
+        if (e !== LEAVE) throw e;
+      }
     }
-    if (row.status !== 'paid') {
-      // Its own transaction, after the settle's: it takes the fee's row lock and no other. Of two callers at once, the one whose update moves the row writes the event.
-      // The journal has taken the money, so any status but `paid` becomes `paid`.
-      await this.db.transaction(async (tx) => {
-        const moved = await tx.query(`update org.fee_item set status = 'paid' where id = $1 and status <> 'paid'`, [row.id]);
-        if (moved.rowCount > 0) await feePaidEvent(tx, row.institution_id, row.id);
-      });
-    }
+    if (!settled && row.status !== 'paid') await this.db.transaction(markPaid);
     return this.toReceipt(row, journal.id, new Date(journal.effectiveAt));
   }
 
-  private async journal(feeItemId: string): Promise<JournalRef | undefined> {
-    const j = await this.db.query<{ id: string; effective_at: string | Date }>('select id, effective_at from ledger.journal where idempotency_key = $1', [feeKey(feeItemId)]);
-    return j.rows[0] ? { id: j.rows[0].id, effectiveAt: j.rows[0].effective_at } : undefined;
+  private async journal(feeItemId: string, db: SqlClient = this.db): Promise<JournalRef | undefined> {
+    const j = await db.query<{ id: string; effective_at: string | Date; transfer_id: string | null }>('select id, effective_at, transfer_id from ledger.journal where idempotency_key = $1', [feeKey(feeItemId)]);
+    const row = j.rows[0];
+    return row ? { id: row.id, effectiveAt: row.effective_at, ...(row.transfer_id ? { transferId: row.transfer_id } : {}) } : undefined;
+  }
+
+  /** Collected on the provider's payment page (T-0652): the purse does not pay it too. */
+  private async hasPage(db: SqlClient, feeItemId: string): Promise<boolean> {
+    return (await db.query('select 1 from org.fee_us_collect where fee_item_id = $1', [feeItemId])).rows.length > 0;
   }
 
   private async fee(id: string): Promise<FeeRow | undefined> {
