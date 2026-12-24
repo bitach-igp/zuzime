@@ -10,6 +10,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 
 const T = new Date('2026-11-10T09:00:00Z');
+// Opaque on purpose: a sku is the catalogue's own name, returned as the catalogue and purchase answers return it.
 const SKU = 'opaque:plan-a';
 const COVER = 'opaque:cover-b';
 const ICCID = '8997200000000000017';
