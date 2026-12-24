@@ -62,8 +62,11 @@ describe('KYB over HTTP (T-0620, TST-INS-011)', () => {
     expect((empty.body as { blocking: string[] }).blocking).toContain('no_control_person');
 
     const person = await ready(inst);
-    const again = await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/people`, { fullName: 'Head of School', roles: ['control'] }, `person-${inst}`);
+    const added = (await call(SAM, 'GET', `/v1/admin/institutions/${inst}/kyb`)).body as { people: { id: string; partyId: string }[] };
+    const again = await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/people`, { fullName: 'Head of School', roles: ['signatory', 'control'], partyId: added.people[0]!.partyId }, `person-${inst}`);
     expect((again.body as { id: string }).id).toBe(person);
+    const different = await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/people`, { fullName: 'Head of School', roles: ['control'], partyId: added.people[0]!.partyId }, `person-${inst}`);
+    expect(different).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
 
     const hit = (await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/checks`, { kind: 'sanctions', personId: person, result: 'hit', evidenceRef: 'screening/case-17' })).body as { id: string };
     const refused = await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/decisions`, { status: 'approved', risk: 'low', reasons: ['All clear'] }, `decide-${inst}-1`);
@@ -76,7 +79,7 @@ describe('KYB over HTTP (T-0620, TST-INS-011)', () => {
     expect((await call(SAM, 'POST', `/v1/admin/institutions/${inst}/kyb/decisions`, { status: 'approved', risk: 'low' }, `decide-${inst}-sam`)).status).toBe(403);
     const approved = await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/decisions`, { status: 'approved', risk: 'low', reasons: ['All clear'] }, `decide-${inst}-2`);
     expect(approved).toMatchObject({ status: 201, body: { decision: { status: 'approved', risk: 'low' } } });
-    expect((await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/decisions`, { status: 'approved', risk: 'low' }, `decide-${inst}-2`)).body).toMatchObject({ decision: { status: 'approved' } });
+    expect((await call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/decisions`, { status: 'approved', risk: 'low', reasons: ['All clear'] }, `decide-${inst}-2`)).body).toMatchObject({ decision: { status: 'approved' } });
     const record = (await call(SAM, 'GET', `/v1/admin/institutions/${inst}/kyb`)).body as { blocking: string[]; people: { kycTier?: string }[]; checks: { kind: string; result: string; provider: string }[] };
     expect(record.blocking).toEqual([]);
     // Each person reads with the tier the linked member passed (T-0926).
@@ -97,6 +100,24 @@ describe('KYB over HTTP (T-0620, TST-INS-011)', () => {
     expect((await call(CLEO, 'POST', `/v1/admin/kyb/decisions/${approval.id}/approve`)).status).toBe(409);
     const second = await call(CARL, 'POST', `/v1/admin/kyb/decisions/${approval.id}/approve`);
     expect(second).toMatchObject({ status: 200, body: { approval: { status: 'approved' }, decision: { status: 'approved', risk: 'high' } } });
+  });
+
+  it('a proposal a later decision ended answers 409 to its second review, and another body under a key answers 409 (T-2115)', async () => {
+    const inst = await institution();
+    await ready(inst);
+    const decide = (body: unknown, key: string) => call(CLEO, 'POST', `/v1/admin/institutions/${inst}/kyb/decisions`, body, `${key}-${inst}`);
+    const conflict = { status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } };
+    const high = { status: 'approved', risk: 'high', reasons: ['EDD complete'] };
+    const approval = ((await decide(high, 't2115-high')).body as { approval: { id: string } }).approval;
+    const rejection = { status: 'rejected', reasons: ['Closed'] };
+    const rejected = await decide(rejection, 't2115-no');
+    expect(await call(CARL, 'POST', `/v1/admin/kyb/decisions/${approval.id}/approve`)).toMatchObject(conflict);
+    expect(await decide(high, 't2115-high')).toMatchObject({ status: 201, body: { approval: { id: approval.id } } });
+    expect(await decide(rejection, 't2115-no')).toMatchObject({ status: 201, body: rejected.body as object });
+    expect(await decide({ ...high, reasons: [] }, 't2115-high')).toMatchObject(conflict);
+    expect(await decide({ ...rejection, reasons: ['Closed for good'] }, 't2115-no')).toMatchObject(conflict);
+    expect((await call(SAM, 'GET', `/v1/admin/institutions/${inst}/kyb`)).body).toMatchObject({ decision: { status: 'rejected' } });
+    expect((await call(SAM, 'GET', `/v1/admin/institutions/${inst}/kyb`)).body).not.toHaveProperty('pendingApproval');
   });
 
   it('refuses bad input before writing, and an unknown institution or check is 404', async () => {
