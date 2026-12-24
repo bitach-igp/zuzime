@@ -1,13 +1,20 @@
 // TST-ESIM-001 (REQ-ESIM-001): buy, one-tap install (iOS 17.4+ universal link; Android link or QR) and usage.
 import { beforeEach, describe, expect, it } from 'vitest';
-import { ApiError } from '@zuz/sdk';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { ERROR_CODES } from '@zuz/domain';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { AddonOrder, CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
 import { fakeDevice, supportsOneTapInstall } from '../../src/device.ts';
 import { recordingOpener } from '../../src/linking.ts';
-import { memoryRouter } from '../../src/navigation.ts';
+import { t } from '../../src/i18n.ts';
+import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { createConsentGate } from '../../src/consent.ts';
+import { createRefusals, type Refusals } from '../../src/refusals.ts';
 import { unansweredAsks } from '../../src/unanswered-asks.ts';
 import { createUnansweredAsks, READ_MS } from '../../src/unanswered-asks.ts';
 import { createEsimModel, forgetEsimPurchase, lpaFromInstallUrl, usageView, heldPurchases } from './esim.model.ts';
+import { EsimPlansView } from './esim.tsx';
 
 const INSTALL = 'https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=LPA%3A1%24smdp.example%24ABC-123';
 
@@ -455,5 +462,84 @@ describe('TST-ESIM-001 the price after credit is the server\'s (T-1835, REQ-ESIM
     await model.buy();
     expect(model.store.get().order).toMatchObject({ state: 'created' });
     expect(model.store.get().order?.receipt).toBeUndefined();
+  });
+});
+
+describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const gatedBy = (code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD') => new ApiError(ERROR_CODES[code], { type: 'about:blank', title: code, status: ERROR_CODES[code], code, ...(code === 'RECOVERY_HOLD' ? { restrictedUntil: UNTIL } : {}) } as ApiProblem);
+  const until = new Date(UNTIL).toLocaleString('en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const consentAt = (back: string) => `/(auth)/consent?returnTo=${encodeURIComponent(back)}`;
+  function helper() {
+    const gate = createConsentGate();
+    const router = memoryRouter('/here');
+    return { gate, router, refusals: createRefusals({ gate, router, locale: 'en' }) };
+  }
+  beforeEach(() => forgetEsimPurchase());
+
+  /** A checkout for one plan; the first order call is refused with `code`. */
+  async function checkout(code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD', refusals: Refusals | undefined, onOrder: () => void = () => {}) {
+    const { club, esim, orders } = fakeClub();
+    const sent: string[] = [];
+    let n = 0;
+    const router = memoryRouter('/club/esim');
+    const api: ClubApi = {
+      ...club,
+      createAddonOrder: async (input, key) => {
+        sent.push(key);
+        onOrder();
+        if (sent.length === 1) throw gatedBy(code);
+        return club.createAddonOrder(input, key);
+      },
+    };
+    const model = createEsimModel({ club: api, esim, device: fakeDevice(), opener: recordingOpener(), router, now, newKey: () => `key-${++n}`, asks: createUnansweredAsks(), ...(refusals ? { refusals } : {}) });
+    await model.loadPlans();
+    model.select('esim-il-20gb-30d');
+    const kept = () => {
+      const s = model.store.get();
+      return [s.checkout, s.plans, s.busy, s.order];
+    };
+    return { model, router, orders, sent, kept: () => [...kept(), model.openLine()] };
+  }
+
+  it('a consent owed goes to the consent screen once and keeps the checkout; pressed again after, one order is made', async () => {
+    const h = helper();
+    const w = await checkout('CONSENT_REQUIRED', h.refusals);
+    const before = w.kept();
+    await w.model.buy();
+    expect(w.kept()).toEqual(before);
+    expect([w.model.store.get().error, w.sent.length]).toEqual([undefined, 1]);
+    expect(h.gate.get()).toEqual({ pending: true, returnTo: '/club/esim' });
+    expect(h.router.history).toEqual([consentAt('/club/esim')]);
+    h.gate.set({ pending: false });
+    await w.model.buy();
+    expect([w.sent, w.orders.size]).toEqual([['key-1', 'key-1'], 1]);
+  });
+
+  it('a recovery hold reads as the hold sentence, on the screen too, and keeps the checkout', async () => {
+    const h = helper();
+    const w = await checkout('RECOVERY_HOLD', h.refusals);
+    const before = w.kept();
+    await w.model.buy();
+    expect(w.kept()).toEqual(before);
+    expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until } });
+    expect([w.sent.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
+    const html = renderToStaticMarkup(createElement(RouterProvider, { value: w.router }, createElement(EsimPlansView, { model: w.model })));
+    expect(html).toContain(t('common.recoveryHold', 'en', { until }));
+  });
+
+  it('an answer that arrives after the screen closed moves nobody', async () => {
+    const h = helper();
+    let leave = () => {};
+    const w = await checkout('CONSENT_REQUIRED', h.refusals, () => leave());
+    leave = () => w.model.close();
+    await w.model.buy();
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('without the helper %s is answered in the screen\'s own words', async (code) => {
+    const w = await checkout(code, undefined);
+    await w.model.buy();
+    expect(w.model.store.get()).toMatchObject({ busy: false, error: 'common.error.generic' });
   });
 });

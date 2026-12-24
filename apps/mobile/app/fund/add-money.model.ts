@@ -15,9 +15,11 @@ import { errorIs, problemOf, type FundApi, type FundMember, type FxApi, type Loa
 import type { Opener } from '../../src/linking.ts';
 import { intlLocale, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
+import { href } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createPendingLoadStore, type PendingLoad, type PendingLoadStore } from '../../src/pending-load.ts';
 import { hold, secondsLeft, type HeldQuote } from '../../src/quote-lock.ts';
+import type { Refusals } from '../../src/refusals.ts';
 
 export type Method = 'card' | 'apple_pay' | 'google_pay' | 'ach' | 'hosted';
 export const METHODS: readonly Method[] = ['card', 'apple_pay', 'google_pay', 'ach', 'hosted'];
@@ -120,6 +122,8 @@ export interface AddMoneyDeps {
   partyId?: () => string | undefined;
   /** Calls the listener each time the app comes back to the front; returns its remover. */
   onActive?: (listener: () => void) => () => void;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals;
 }
 
 export function parseAmount(text: string, currency: Currency): { amount: Money } | { problem: CopyKey } {
@@ -404,6 +408,14 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     store.patch({ held: heldFrom(record, true), attemptKey: record.key, pending: undefined, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false });
   };
 
+  /** T-1755: the next step of a refusal that has one, while the screen is open. False: the screen's own words go on. */
+  const gated = (e: unknown, record: PendingLoad): boolean => {
+    const next = closed ? undefined : deps.refusals?.handle(e, href('/fund/add-money', { member: record.body.memberPartyId }));
+    if (next === undefined) return false;
+    store.patch({ busy: false, error: next === 'routed' ? undefined : next });
+    return true;
+  };
+
   /** A first post refused after its bound, showing nothing was sent, lets the record go when it is the key's only request and no load is recorded. */
   const unsent = (record: PendingLoad, e: unknown) => {
     const stored = pending.peek();
@@ -413,6 +425,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     pending.done(record.key);
     if (kept?.key !== record.key) return;
     release();
+    if (gated(e, record)) return;
     const p = problemFor(e, record.body.method, record.body.enrolmentId !== undefined);
     if (p === 'stepUp') store.patch({ error: undefined, needsStepUp: true });
     else if (p !== 'expired') refused(p, record);
@@ -471,6 +484,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
         release();
         if (!first) store.patch({ attemptKey: undefined });
       } else store.patch({ held: heldFrom(record, store.get().held?.restored ?? false, true) });
+      if (gated(e, record)) return;
       if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
       if (p === 'expired') {
         // A payment still held shows no form and a closed screen none either, so no fresh quote is made or spoken of.
