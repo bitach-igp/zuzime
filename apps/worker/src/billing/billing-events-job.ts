@@ -12,11 +12,11 @@ export const BILLING_EVENTS_CYCLE_MS = 30_000;
 export const BILLING_EVENTS_PROVIDER = 'stripe';
 
 /**
- * ASSUMED (not from a spec): how long an event for an unknown subscription may wait before it is given up on. `MembershipService.create`
- * calls the vendor before it writes `ops.external_ref`, so the first invoice.paid can arrive in that gap. Within the grace the event stays
- * pending with the error recorded; after it, NOT_FOUND is permanent and the event is skipped.
+ * ASSUMED (not from a spec): how long an event for an unknown subscription may wait before it is given up on. A subscription is linked
+ * to its membership when the request is finished (T-2025), which may be up to 23 hours after the request, so every such event waits at
+ * least 24 hours. Within the grace the event stays pending with the error recorded; after it, NOT_FOUND is permanent and it is skipped.
  */
-export const NOT_FOUND_GRACE_MS = 60 * 60_000;
+export const NOT_FOUND_GRACE_MS = 24 * 60 * 60_000;
 
 export interface BillingEventsReport {
   ranAt: string;

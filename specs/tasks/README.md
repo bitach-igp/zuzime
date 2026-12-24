@@ -1368,6 +1368,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2014](T-2014.md) | WAL | The worker brings a refund of a load that stopped part way to its end (after T-2011, T-2013; reviewer-money) | REQ-WAL-005, REQ-LED-001 | phase 1 · BUILT 2026-12-23 (#1455). |
 | [T-2022](T-2022.md) | OPS | The worker's app seals, opens and indexes personal data under the configured keys (after T-0022, T-0024; reviewer-money) | — | phase 1 · BUILT 2026-12-23 (#1438). |
 | [T-2024](T-2024.md) | WAL | A load whose request got no answer is looked up by its key and ended; auto-reload waits for its last load (after T-1421, T-1460; reviewer-money) | REQ-WAL-001, REQ-WAL-005 | phase 1 · BUILT 2026-12-23 (#1467). |
+| [T-2025](T-2025.md) | BIL | One membership subscription per request, also after an answer that never came (after T-0313, T-0770; reviewer-money) | REQ-BIL-002, REQ-BIL-003 | phase 1 · BUILT 2026-12-24 (#1497). |
 | [T-2027](T-2027.md) | PLT | Each request to the payment, eSIM, insurance and concierge providers has a time limit (after T-1995; reviewer-money) | REQ-WAL-001, REQ-ESIM-001 | phase 1 · BUILT 2026-12-23 (#1461). |
 | [T-2028](T-2028.md) | ESIM | A sign-in token the eSIM provider rejects is not used again (after T-2027; reviewer-money) | REQ-ESIM-001 | phase 1 · BUILT 2026-12-24 (#1485). |
 | [T-2030](T-2030.md) | AGT | An assistant grant and its audit record are written together (after T-1873; reviewer-money) | REQ-AGT-001, REQ-ADM-002 | phase 1 · BUILT 2026-12-24 (#1492). |
@@ -1380,6 +1381,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2040](T-2040.md) | WAL | The per-diem adapter reads its state back from a key ledger that keeps the first write (after T-1909; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · CODED 2026-12-24 (#1472); the review is owed. |
 | [T-2042](T-2042.md) | UX | The app carries the two fonts its theme names, Inter and Rubik (needs a new native build) | REQ-UX-001 | phase 1 · CODED 2026-12-24 (#1477); the review is owed. |
 | [T-2044](T-2044.md) | WAL | The member adapters keep what they learn in entries of their own, and a mobile is claimed before the first request (after T-2040; reviewer-money) | REQ-INS-022, REQ-PAY-001 | phase 1 · CODED 2026-12-24 (#1490); the review is owed. |
+| [T-2045](T-2045.md) | UX | The shekel sign stays on the line of its number, and a sentence with figures sizes them as it draws them (after T-2042; reviewer-money) | REQ-UX-001 | phase 1 · CODED 2026-12-24 (#1498); the review is owed. |
 | [T-2047](T-2047.md) | API | Every recorded purse send is read before a new send, from the moment it is recorded (after T-1960; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · SLICED 2026-12-24. |
 | [T-2048](T-2048.md) | API | A send from a per-diem that has since ended is still read before a new send (after T-1960; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · SLICED 2026-12-24. |
 | [T-2049](T-2049.md) | APP | The window of a recent send does not depend on the device's clock (after T-1960; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · SLICED 2026-12-24. |

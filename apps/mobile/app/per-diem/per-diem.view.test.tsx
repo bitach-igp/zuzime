@@ -107,7 +107,7 @@ describe('PerDiemView', () => {
     await settle();
     expect(screen.getByText(COPY.he['perDiem.card.title'])).toBeTruthy();
     expect(screen.getByText('42.50 ₪')).toBeTruthy();
-    expect(screen.getByTestId('per-diem-available').textContent).toContain('40.00 ₪');
+    expect(screen.getByTestId('per-diem-available').textContent).toContain('40.00\u00a0₪');
     expect(document.body.textContent).not.toMatch(/\bperDiem\.|\bcard\.freeze\b/);
   });
 
@@ -322,7 +322,7 @@ describe('PerDiemView rows as the activity rows (T-1953, TST-UX-001)', () => {
   it('keeps the sign in front of the number in Hebrew', async () => {
     mount('he', { currency: 'ILS' });
     await settle();
-    expect(screen.getByTestId('per-diem-row-0').textContent).toContain('\u2066-3.00 ₪\u2069');
-    expect(screen.getByTestId('per-diem-row-1').textContent).toContain('\u2066+100.00 ₪\u2069');
+    expect(screen.getByTestId('per-diem-row-0').textContent).toContain('\u2066-3.00\u00a0₪\u2069');
+    expect(screen.getByTestId('per-diem-row-1').textContent).toContain('\u2066+100.00\u00a0₪\u2069');
   });
 });

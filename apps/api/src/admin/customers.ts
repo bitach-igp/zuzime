@@ -6,6 +6,7 @@ import { isUuidShape, toWire, type Currency } from '@zuz/domain';
 import type { AuditService } from '../audit/service.ts';
 import type { IdentityRepository, UserAccount } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
+import { A_MEMBERSHIP } from '../billing/memberships.ts';
 import type { Database } from '../db.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
@@ -160,7 +161,7 @@ export class CustomerReadModel {
       this.d.db.query<{ member_name: string }>(`select member_name from org.member where member_party_id = $1 order by updated_at desc limit 1`, [u.partyId]),
       this.d.db.query<{ locale: 'en' | 'he' }>(`select locale from legal.consent where party_id = $1 order by accepted_at desc limit 1`, [u.partyId]),
       this.d.db.query<{ as_member: boolean; as_funder: boolean }>(
-        `select exists(select 1 from billing.membership where member_party_id = $1) as as_member, exists(select 1 from billing.membership where funder_party_id = $1) as as_funder`,
+        `select exists(select 1 from billing.membership where member_party_id = $1 and ${A_MEMBERSHIP}) as as_member, exists(select 1 from billing.membership where funder_party_id = $1 and ${A_MEMBERSHIP}) as as_funder`,
         [u.partyId],
       ),
     ]);
@@ -174,7 +175,7 @@ export class CustomerReadModel {
     const r = await this.d.db.query<{ id: string; plan_code: string; status: Customer360['memberships'][number]['status']; member_party_id: string; funder_party_id: string; current_period_end: string | Date | null; institution_name: string | null }>(
       `select m.id, m.plan_code, m.status, m.member_party_id, m.funder_party_id, m.current_period_end,
               (select i.name from org.member om join org.institution i on i.id = om.institution_id where om.member_party_id = m.member_party_id order by om.updated_at desc limit 1) as institution_name
-         from billing.membership m where m.member_party_id = $1 or m.funder_party_id = $1 order by m.created_at desc`,
+         from billing.membership m where (m.member_party_id = $1 or m.funder_party_id = $1) and ${A_MEMBERSHIP} order by m.created_at desc`,
       [partyId],
     );
     return r.rows.map((m) => ({

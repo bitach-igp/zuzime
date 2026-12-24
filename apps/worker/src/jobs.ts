@@ -385,7 +385,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'metrics-market', scope: 'market', everyMs: METRICS_SWEEP_CYCLE_MS, run: async () => ({ lagMs: await s.inbound.reportLag(clock()), stuck: (await s.transfers.reportStuck(clock())).length }) },
     { name: 'metrics-recon', scope: 'club', everyMs: METRICS_SWEEP_CYCLE_MS, run: () => reportReconBreaks(db, metrics, clock()) },
     { name: 'card-token-events', scope: 'market', everyMs: TOKEN_EVENTS_CYCLE_MS, run: () => tokenEvents.run() },
-    { name: 'billing-events', scope: 'market', everyMs: BILLING_EVENTS_CYCLE_MS, run: () => billingEvents.run() },
+    // The membership requests no answer reached first (T-2025), whatever the events gate says, so their subscriptions are linked when the events are applied.
+    { name: 'billing-events', scope: 'market', everyMs: BILLING_EVENTS_CYCLE_MS, run: async () => { const requests = await s.memberships.finishUnfinished(clock()); return { ...(await billingEvents.run()), requests }; } },
     // The publish first: the delivery step starts only after it answered and never throws (T-1826).
     { name: 'outbox-publish', scope: 'club', everyMs: OUTBOX_PUBLISH_CYCLE_MS, run: async () => ({ ...(await outbox.publishBatch()), ...(await webhookDelivery.run()) }) },
     // New-device and passkey-added alerts from the durable auth-event outbox (T-1127); counts and error classes only.

@@ -772,7 +772,7 @@ describe('TST-WAL-008 recent activity (T-1947)', () => {
 
   it.each([
     ['en', 'Today, 9:00', '\u2066+$250.00\u2069'],
-    ['he', 'היום, 9:00', '\u2066+250.00 $\u2069'],
+    ['he', 'היום, 9:00', '\u2066+250.00\u00a0$\u2069'],
   ] as const)('%s: says when, writes the sign in front and speaks the amount', async (locale, when, amount) => {
     await show(locale, { usd: [{ ...row('m', 9, 'USD'), kind: 'load', direction: 'in', amount: { minor: '25000', currency: 'USD' }, counterparty: 'From Mom' }] });
     const line = screen.getByTestId('home-tx-m');
