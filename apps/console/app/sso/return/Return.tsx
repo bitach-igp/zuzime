@@ -14,7 +14,7 @@ const LINES: Record<Exclude<ReturnOutcome, 'signed_in'>, CopyKey> = {
   off: 'sso.off',
   link_refused: 'sso.link.refused',
   link_unavailable: 'sso.link.unavailable',
-  link_off: 'sso.link.off',
+  link_unconfirmed: 'sso.link.unconfirmed',
 };
 
 export function Return({ locale }: { locale: Locale }) {

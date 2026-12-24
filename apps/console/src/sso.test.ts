@@ -584,15 +584,23 @@ describe('link', () => {
   it.each([
     ['#error=refused', 'down' as const, 'link_refused'],
     ['#error=unavailable', 'down' as const, 'link_unavailable'],
-    [`#code=${CODE}`, problem(401, 'UNAUTHENTICATED'), 'link_refused'],
-    [`#code=${CODE}`, problem(404, 'FEATURE_OFF'), 'link_off'],
-    [`#code=${CODE}`, 'down' as const, 'link_unavailable'],
+    [`#code=${CODE}`, problem(401, 'UNAUTHENTICATED'), 'link_unconfirmed'],
+    [`#code=${CODE}`, problem(429, 'RATE_LIMITED'), 'link_unconfirmed'],
+    [`#code=${CODE}`, problem(404, 'FEATURE_OFF'), 'link_unconfirmed'],
+    [`#code=${CODE}`, problem(503, 'PROVIDER_UNAVAILABLE'), 'link_unconfirmed'],
+    [`#code=${CODE}`, 'down' as const, 'link_unconfirmed'],
   ])('a link attempt that returns %s reads as its own line', async (hash, answered, outcome) => {
     await begin();
     reply = answered;
     expect(await finish(hash)).toBe(outcome);
     expect(window.sessionStorage.length).toBe(0);
     expect(jar.writes).toEqual([]);
+  });
+
+  it('a link attempt whose exchange call does not arrive reads as not confirmed', async () => {
+    await begin();
+    expect(await finishReturn({ hash: `#code=${CODE}`, storage: window.sessionStorage, exchange: async () => Promise.reject(new TypeError('offline')) })).toBe('link_unconfirmed');
+    expect(window.sessionStorage.length).toBe(0);
   });
 
   const open = async (hash: string) => {
@@ -615,10 +623,13 @@ describe('link', () => {
   });
 
   it.each([
-    ['#error=refused', 'sso.link.refused'],
-    ['#error=unavailable', 'sso.link.unavailable'],
-  ])('the return page of a link attempt with %s says %s and leads back to the team page', async (hash, key) => {
+    ['#error=refused', 'down' as const, 'sso.link.refused'],
+    ['#error=unavailable', 'down' as const, 'sso.link.unavailable'],
+    [`#code=${CODE}`, problem(401, 'UNAUTHENTICATED'), 'sso.link.unconfirmed'],
+    [`#code=${CODE}`, 'down' as const, 'sso.link.unconfirmed'],
+  ])('the return page of a link attempt with %s, answered %j, says %s and leads back to the team page', async (hash, answered, key) => {
     await begin();
+    reply = answered;
     await open(hash);
     expect(screen.getByRole('status').textContent).toBe(t(key as CopyKey, 'en'));
     expect(screen.queryByText(t('sso.link.note', 'en'))).toBeNull();

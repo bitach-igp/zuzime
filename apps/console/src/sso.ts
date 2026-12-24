@@ -93,11 +93,12 @@ export async function beginLink(d: {
   return begin(true, d.start, d.storage, d.go);
 }
 
-export type ReturnOutcome = 'signed_in' | 'linked' | 'start_again' | SsoError | `link_${SsoError}`;
+export type ReturnOutcome = 'signed_in' | 'linked' | 'link_refused' | 'link_unavailable' | 'link_unconfirmed' | 'start_again' | SsoError;
 
 /**
  * What /sso/return does with its fragment. A `code` is exchanged only with the verifier this tab holds. The verifier ends with any
- * answer, before the call, so it serves once. The outcome of a link attempt is a link's own.
+ * answer, before the call, so it serves once. The outcome of a link attempt is a link's own; the API writes the link before it issues
+ * the code, so a link attempt whose code is not exchanged is neither linked nor refused but unconfirmed.
  */
 export async function finishReturn(d: {
   hash: string;
@@ -111,15 +112,17 @@ export async function finishReturn(d: {
   const verifier = d.storage.getItem(SSO_VERIFIER_KEY);
   const link = verifier !== null && d.storage.getItem(SSO_LINK_KEY) !== null;
   endAttempt(d.storage);
-  const failed = (e: SsoError): ReturnOutcome => (link ? `link_${e}` : e);
-  if (!code) return failed(error === 'unavailable' ? 'unavailable' : 'refused');
+  if (!code) {
+    const reason = error === 'unavailable' ? 'unavailable' : 'refused';
+    return link ? `link_${reason}` : reason;
+  }
   if (!verifier) return 'start_again';
   try {
     const answer = await d.exchange(code, verifier);
-    if (!answer.ok) return failed(answer.error);
-    return link ? 'linked' : 'signed_in';
+    if (answer.ok) return link ? 'linked' : 'signed_in';
+    return link ? 'link_unconfirmed' : answer.error;
   } catch {
-    return failed('unavailable');
+    return link ? 'link_unconfirmed' : 'unavailable';
   }
 }
 
