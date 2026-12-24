@@ -127,6 +127,8 @@ export function AddMoneyView({ model }: { model: AddMoneyModel }) {
   if (s.off && !s.held && !s.receipt) {
     return (
       <Screen title={t('fund.title', locale)} testID="screen-add-money">
+        {/* How a kept payment ended is still said; the off line is not said twice. */}
+        {s.error && s.error.key !== 'fund.off' ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="fund-error" /> : null}
         <Banner tone="info" body={t('fund.off', locale)} testID="fund-off" />
       </Screen>
     );

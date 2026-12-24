@@ -162,9 +162,17 @@ describe.each(['en', 'he'] as const)('no dead ends on the wallet screens (T-1278
     return p;
   }
 
+  /** A failed read does not look like an empty wallet. */
+  const notEmpty = () => {
+    const text = screen.getByTestId('screen-wallet').textContent;
+    expect(text).toContain(locale === 'en' ? 'Activity not shown' : 'הפעילות לא מוצגת');
+    expect(text).not.toContain(copy['wallet.empty.title']);
+  };
+
   it.each(['ok', 'degraded'] as const)('activity that could not be read has Try again, and no search or filters over nothing (wallet %s)', async (wallet) => {
     const p = await list(wallet);
     expect(screen.getByTestId('screen-wallet').textContent).toContain(copy['home.unavailable']);
+    notEmpty();
     for (const id of ['wallet-search', 'wallet-filters']) expect(screen.queryByTestId(id), id).toBeNull();
     p.up();
     await press('wallet-unread-retry');
@@ -175,6 +183,7 @@ describe.each(['en', 'he'] as const)('no dead ends on the wallet screens (T-1278
   it('with the wallet off there is no Try again', async () => {
     await list('off');
     expect(screen.getByTestId('screen-wallet').textContent).toContain(copy['home.unavailable']);
+    notEmpty();
     expect(screen.queryByTestId('wallet-unread-retry')).toBeNull();
   });
 

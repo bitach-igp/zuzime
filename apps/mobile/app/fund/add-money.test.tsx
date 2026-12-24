@@ -743,6 +743,41 @@ describe('TST-WAL-002 no dead ends on Add money (T-1278)', () => {
     expect(screen.queryByTestId('fund-off')).toBeNull();
   });
 
+  it.each([
+    ['card', 'fund.declined'],
+    ['hosted', 'fund.hosted.failed'],
+  ] as const)('with the wallet off a kept %s payment the server answers as failed says so beside the off line', async (method, key) => {
+    const pending = createPendingLoadStore();
+    pending.write('p1', { partyId: 'p1', key: 'earlier-key', body: { memberPartyId: 'p1', amount: { minor: '5000', currency: 'USD' }, method, purseCurrency: 'USD' } });
+    mount({ ...settled, state: 'failed' }, { capabilities: walletOff, pending });
+    expect((await screen.findByTestId('fund-error')).textContent).toBe(COPY.en[key]);
+    expect(screen.getByTestId('fund-off').textContent).toBe(COPY.en['fund.off']);
+  });
+
+  it('with the wallet off a kept payment the refusal lets go of shows the off line once', async () => {
+    const pending = createPendingLoadStore();
+    const sent = mount(
+      () => {
+        throw new Error('network');
+      },
+      { ach: true, sheet: false, pending },
+    );
+    await screen.findByTestId('fund-hosted-consent');
+    await act(async () => sent.setAmount('50'));
+    await act(async () => sent.setConsent(true));
+    await act(async () => sent.confirm());
+    cleanup();
+    mount(
+      () => {
+        throw new ApiError(404, { type: 'about:blank', title: 'FEATURE_OFF', status: 404, code: 'FEATURE_OFF' } as ApiProblem);
+      },
+      { capabilities: walletOff, pending },
+    );
+    await screen.findByTestId('fund-off');
+    expect(screen.queryByTestId('fund-error')).toBeNull();
+    expect(screen.queryByTestId('fund-hosted-check')).toBeNull();
+  });
+
   it.each(['en', 'he'] as const)('a screen that could not be loaded says so, with Try again and no form (%s)', async (locale) => {
     let reads = 0;
     mount(settled, {

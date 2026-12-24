@@ -111,6 +111,34 @@ describe('TST-WAL-004 no dead ends on auto-reload (T-1278)', () => {
     expect(screen.queryByTestId('reload-retry')).toBeNull();
   });
 
+  it.each(['en', 'he'] as const)('a rule that is on with no saved method listed has Turn off and no Save (%s)', async (locale) => {
+    const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+    let rule = { accountId: 'a', currency: 'USD' as const, enabled: true, method: 'card' as const, paymentMethodId: 'pm_gone', threshold: usd('5000'), target: usd('20000') };
+    const saved: { enabled: boolean; paymentMethodId: string }[] = [];
+    const reload: AutoReloadApi = {
+      paymentMethods: async () => [],
+      get: async () => rule,
+      set: async (_, next) => {
+        saved.push(next);
+        return (rule = { ...rule, enabled: next.enabled });
+      },
+    };
+    const model = createAutoReloadModel({ reload, accounts: async () => ({ items: [{ id: 'a', currency: 'USD', settled: usd('0'), holds: usd('0'), available: usd('0') }] }), newKey: () => 'k-1' });
+    render(
+      <LocaleProvider value={locale}>
+        <AutoReloadView model={model} />
+      </LocaleProvider>,
+    );
+    await act(async () => undefined);
+    expect(screen.queryByTestId('reload-save')).toBeNull();
+    expect(screen.queryByTestId('reload-no-method')).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByTestId('reload-turn-off')));
+    expect(saved.map((s) => [s.enabled, s.paymentMethodId])).toEqual([[false, 'pm_gone']]);
+    // Off, with nothing saved to turn it on with: no button, and the line says why.
+    for (const id of ['reload-save', 'reload-turn-off']) expect(screen.queryByTestId(id), id).toBeNull();
+    expect(screen.getByTestId('reload-no-method').textContent).toBe(COPY[locale]['reload.method.none']);
+  });
+
   it.each(['en', 'he'] as const)('with no saved method the screen says so and has no Save (%s)', async (locale) => {
     await view(locale, { paymentMethods: async () => [] });
     expect(screen.getByTestId('reload-no-method').textContent).toBe(COPY[locale]['reload.method.none']);

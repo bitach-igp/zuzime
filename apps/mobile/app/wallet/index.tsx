@@ -116,7 +116,7 @@ export function WalletView({ model, accountId }: { model: HomeModel; accountId: 
       )}
       {empty ? (
         <EmptyState
-          title={t('wallet.empty.title', locale)}
+          title={t(unread ? 'wallet.unread.title' : 'wallet.empty.title', locale)}
           body={t(unread ? 'home.unavailable' : 'wallet.empty.body', locale)}
           action={unread && s.service?.capabilities.wallet !== 'off' ? <Button label={t('common.retry', locale)} variant="secondary" onPress={() => void model.load()} testID="wallet-unread-retry" /> : null}
         />
