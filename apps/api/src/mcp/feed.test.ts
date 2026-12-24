@@ -169,7 +169,7 @@ describe('list_transactions from the ledger feed (TST-AGT-007, T-1869)', () => {
     expect(route.length).toBe(recent.length + 2); // the old load and the old send are the member's, on the route
     const got = await items(noa, { accountId: noa.wallet.ILS });
     // What a member reads about the other side of a send is theirs alone (T-1748), and the word for a card spend's code is their screen's (T-1773).
-    expect(got).toEqual(recent.map(({ category: _w, counterparty: _c, untrusted: _u, transferId: _t, holdReleasesAt: _h, ...row }) => row));
+    expect(got).toEqual(recent.map(({ category: _w, counterparty: _c, untrusted: _u, transferId: _t, holdReleasesAt: _h, counterpartyPartyId: _p, sendState: _s, ...row }) => row));
     expect(got.map((t) => `${t.kind} ${t.direction} ${t.amount.minor} ${t.state}`).sort()).toEqual(
       ['card out 1800 settled', 'card out 700 reversed', 'load in 500000 settled', 'p2p out 5000 settled', 'payout out 200000 settled', 'reversal in 200000 settled'].sort(),
     );

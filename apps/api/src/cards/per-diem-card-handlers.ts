@@ -2,6 +2,7 @@
 // unfreezes it, over PerDiemCardService (T-1221), behind `wallet.perDiem`. Freeze needs no step-up; unfreeze needs one younger than 5 minutes
 // (REQ-AUTH-006). Not consent-gated: freezing and unfreezing move no money. The flag is checked first on every route, so FEATURE_OFF answers
 // before a missing step-up. Answers carry no vendor id, no card ref and no balance.
+// T-1960: the refusal of the list says whether the member sent from a per-diem lately, so that switching per-diem off makes no repeat silent.
 import { DomainError } from '@zuz/domain';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -9,6 +10,9 @@ import type { SqlClient } from '../db.ts';
 import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
 import { PER_DIEM_FLAG, perDiemAccountOf } from '../wallet/member-accounts.ts';
 import type { PerDiemCardService } from './per-diem-card.ts';
+
+/** T-1960: how long a per-diem send is recent; the app's `RECENT_SEND_WINDOW_MS`. */
+export const RECENT_SEND_MS = 24 * 60 * 60 * 1000;
 
 export interface PerDiemCardHandlerDeps {
   db: SqlClient;
@@ -25,11 +29,18 @@ export function perDiemCardHandlers(d: PerDiemCardHandlerDeps): Record<string, H
   const requireOn = async (): Promise<void> => {
     if (!(await d.flags.isOn(PER_DIEM_FLAG))) throw new DomainError('FEATURE_OFF', 'Per-diem cards are not enabled');
   };
+  /** The list's refusal. In any state of a send; with no answer from the database the member is left out, and the app takes that as not checked. */
+  const listOff = async (partyId: string, now: Date, detail: string): Promise<DomainError> => {
+    const recent = await d.db
+      .query('select 1 from ops.per_diem_send where from_party_id = $1 and created_at >= $2 limit 1', [partyId, new Date(now.getTime() - RECENT_SEND_MS)])
+      .then((r) => r.rows.length > 0, () => undefined);
+    return new DomainError('FEATURE_OFF', detail, recent === undefined ? {} : { recentPerDiemSends: recent });
+  };
   return {
     listMyPerDiems: route(async (req) => {
       const p = requirePrincipal(req);
-      await requireOn();
-      if (!d.accountProvider) throw new DomainError('FEATURE_OFF', 'Per-diem accounts are not enabled');
+      if (!(await d.flags.isOn(PER_DIEM_FLAG))) throw await listOff(p.partyId, req.now, 'Per-diem cards are not enabled');
+      if (!d.accountProvider) throw await listOff(p.partyId, req.now, 'Per-diem accounts are not enabled');
       const rows = (
         await d.db.query<{ id: string; institution_id: string; name: string }>(
           `select m.id, m.institution_id, i.name from org.member m join org.institution i on i.id = m.institution_id
