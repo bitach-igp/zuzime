@@ -664,6 +664,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/customers/{id}/agent-grants/{grantId}/activity": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * What one member's assistant did under a grant
+         * @description REQ-AGT-008, REQ-AGT-009, REQ-ADM-001 (T-1877). The same page the member reads at listAgentGrantActivity; a grant of another member, or an unknown one, is NOT_FOUND. Staff token only, with the support, ops, finance, compliance or admin role.
+         */
+        readonly get: operations["listAdminAgentGrantActivity"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/customers/{id}/agent-grants/{grantId}/revoke": {
         readonly parameters: {
             readonly query?: never;
@@ -1971,6 +1991,26 @@ export interface paths {
          * @description REQ-AGT-008, REQ-ADM-001 (T-1874). The member's own grant only; writes an audit row. No step-up.
          */
         readonly delete: operations["revokeAgentGrant"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/agent-grants/{id}/activity": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * What an assistant did under one of your grants
+         * @description REQ-AGT-008, REQ-AGT-009 (T-1877). The member's own grant only, active or revoked; another member's grant is NOT_FOUND. Each call's tool, outcome and time, newest first, back 90 days. A call's arguments and results are not recorded. A cursor this API did not give is VALIDATION_FAILED.
+         */
+        readonly get: operations["listAgentGrantActivity"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
         readonly patch?: never;
@@ -4943,7 +4983,7 @@ export interface paths {
         };
         /**
          * List my per-diem accounts
-         * @description REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued.
+         * @description REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued. `alsoSentFrom` (T-2048) names the caller's enrolments that are not in `items`, one that has ended included, with a per-diem send of the caller, in any state, created in the last 24 hours; their sends are read with listPerDiemSends.
          */
         readonly get: operations["listMyPerDiems"];
         readonly put?: never;
@@ -5546,6 +5586,8 @@ export interface components {
             readonly state: "created" | "charged" | "fulfilling" | "fulfilled" | "failed" | "refunded";
         };
         readonly AddonOrderDetail: {
+            /** @description What was taken from the member's wallet for this order; absent when nothing was taken. `price` alone does not say that money moved. On a failed order this is the amount to be returned, on a refunded one the amount that was returned. */
+            readonly charged?: components["schemas"]["Money"];
             /** Format: date-time */
             readonly createdAt: string;
             readonly creditApplied: components["schemas"]["Money"];
@@ -5998,6 +6040,20 @@ export interface components {
             /** Format: date-time */
             readonly sentAt: string;
         };
+        readonly AgentActivityItem: {
+            /** Format: date-time */
+            readonly at: string;
+            /**
+             * @description done (the call was served), refused (not allowed, or no such tool), limited (too many calls in a minute) or failed (anything else)
+             * @enum {string}
+             */
+            readonly outcome: "done" | "refused" | "limited" | "failed";
+            readonly tool: components["schemas"]["AgentToolName"];
+        };
+        readonly AgentActivityPage: {
+            readonly items: readonly components["schemas"]["AgentActivityItem"][];
+            readonly nextCursor?: string;
+        };
         readonly AgentConsent: {
             /** @description From the client's own metadata document; shown as text, never followed without the member's tap. */
             readonly client: {
@@ -6051,6 +6107,11 @@ export interface components {
             /** @enum {string} */
             readonly token_type: "Bearer";
         };
+        /**
+         * @description A tool of the catalogue, or `unknown` for a call to any other name.
+         * @enum {string}
+         */
+        readonly AgentToolName: "get_balances" | "list_transactions" | "spending_summary" | "get_card_status" | "get_esim_usage" | "freeze_card" | "unfreeze_card" | "propose_limit_change" | "propose_p2p" | "propose_load" | "unknown";
         readonly AllowanceRun: {
             readonly failures?: number;
             readonly memberCount: number;
@@ -9788,6 +9849,33 @@ export interface operations {
             readonly default: components["responses"]["Problem"];
         };
     };
+    readonly listAdminAgentGrantActivity: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: string;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly grantId: string;
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of calls */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AgentActivityPage"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
     readonly revokeAdminAgentGrant: {
         readonly parameters: {
             readonly query?: never;
@@ -12138,6 +12226,32 @@ export interface operations {
                     readonly [name: string]: unknown;
                 };
                 content?: never;
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAgentGrantActivity: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: string;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of calls */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AgentActivityPage"];
+                };
             };
             readonly default: components["responses"]["Problem"];
         };
@@ -16743,6 +16857,11 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": {
+                        readonly alsoSentFrom: readonly {
+                            /** Format: uuid */
+                            readonly enrolmentId: string;
+                            readonly institutionName: string;
+                        }[];
                         readonly items: readonly {
                             /** Format: uuid */
                             readonly enrolmentId: string;

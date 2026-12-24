@@ -73,6 +73,7 @@ import { ComplaintService } from './admin/complaints.ts';
 import { AlertService } from './admin/alerts.ts';
 import { AssistantClientAdmin, assistantClientHandlers } from './admin/assistants.ts';
 import { memberGrantHandlers } from './oauth/grants.ts';
+import { memberActivityHandlers } from './oauth/activity.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
 import { adminAddonOrderHandlers, AdminAddonOrderReads } from './admin/addon-orders.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
@@ -724,6 +725,7 @@ export function createApp(o: AppOptions): App {
       return ok({ items: r.rows.map((g) => ({ id: g.id, clientName: g.name, clientId: g.client_id, ...(clientHost(g.client_id) ? { clientHost: clientHost(g.client_id) } : {}), scopes: g.scopes, createdAt: new Date(g.created_at).toISOString(), ...(g.last_used_at ? { lastUsedAt: new Date(g.last_used_at).toISOString() } : {}) })) });
     }),
     ...memberGrantHandlers(o.db, s.audit),
+    ...memberActivityHandlers(o.db),
     providerWebhook: s.webhooks.handler() as Handler,
     crowdedWebhook: s.crowdedWebhook.handler(),
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ auth: s.staffAuthServices.auth, stepUp: s.staffAuthServices.stepUp, jwks: o.staffJwks, clock: s.clock }) : {}),

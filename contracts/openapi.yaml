@@ -2694,7 +2694,7 @@ paths:
     get:
       operationId: listMyPerDiems
       summary: List my per-diem accounts
-      description: REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued.
+      description: REQ-CRD-004, REQ-PAY-005. The caller's own enrolments that hold a per-diem account, behind wallet.perDiem (FEATURE_OFF while it is off, with `recentPerDiemSends`). No balance and no vendor id; hasCard says whether a card has been issued. `alsoSentFrom` (T-2048) names the caller's enrolments that are not in `items`, one that has ended included, with a per-diem send of the caller, in any state, created in the last 24 hours; their sends are read with listPerDiemSends.
       responses:
         "200":
           description: My per-diems
@@ -2702,7 +2702,7 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [items, alsoSentFrom]
                 properties:
                   items:
                     type: array
@@ -2714,6 +2714,14 @@ paths:
                         institutionId: { type: string, format: uuid }
                         institutionName: { type: string }
                         hasCard: { type: boolean }
+                  alsoSentFrom:
+                    type: array
+                    items:
+                      type: object
+                      required: [enrolmentId, institutionName]
+                      properties:
+                        enrolmentId: { type: string, format: uuid }
+                        institutionName: { type: string }
         default: { $ref: "#/components/responses/Problem" }
   /funded-per-diems:
     get:
@@ -4496,6 +4504,25 @@ paths:
       responses:
         "204":
           description: Revoked
+        default: { $ref: "#/components/responses/Problem" }
+  /agent-grants/{id}/activity:
+    get:
+      operationId: listAgentGrantActivity
+      summary: What an assistant did under one of your grants
+      description: >-
+        REQ-AGT-008, REQ-AGT-009 (T-1877). The member's own grant only, active or revoked; another member's grant is
+        NOT_FOUND. Each call's tool, outcome and time, newest first, back 90 days. A call's arguments and results are not
+        recorded. A cursor this API did not give is VALIDATION_FAILED.
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 200 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: A page of calls
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentActivityPage" }
         default: { $ref: "#/components/responses/Problem" }
   /intents:
     get:
@@ -6759,6 +6786,28 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AdminCustomer" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/customers/{id}/agent-grants/{grantId}/activity:
+    get:
+      operationId: listAdminAgentGrantActivity
+      tags: [admin]
+      summary: What one member's assistant did under a grant
+      description: >-
+        REQ-AGT-008, REQ-AGT-009, REQ-ADM-001 (T-1877). The same page the member reads at listAgentGrantActivity; a grant
+        of another member, or an unknown one, is NOT_FOUND. Staff token only, with the support, ops, finance, compliance or
+        admin role.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Id" }
+        - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 200 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: A page of calls
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentActivityPage" }
         default: { $ref: "#/components/responses/Problem" }
   /admin/customers/{id}/agent-grants/{grantId}/revoke:
     post:
@@ -9794,6 +9843,11 @@ components:
         state: { type: string, enum: [created, charged, fulfilling, fulfilled, failed, refunded] }
         price: { $ref: "#/components/schemas/Money" }
         creditApplied: { $ref: "#/components/schemas/Money" }
+        charged:
+          $ref: "#/components/schemas/Money"
+          description: >-
+            What was taken from the member's wallet for this order; absent when nothing was taken. `price` alone does not say that
+            money moved. On a failed order this is the amount to be returned, on a refunded one the amount that was returned.
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
         refundedAt: { type: string, format: date-time, description: Present on a refunded order }
@@ -10222,6 +10276,23 @@ components:
         scopes: { type: array, items: { type: string } }
         createdAt: { type: string, format: date-time }
         lastUsedAt: { type: string, format: date-time }
+    AgentToolName:
+      type: string
+      description: A tool of the catalogue, or `unknown` for a call to any other name.
+      enum: [get_balances, list_transactions, spending_summary, get_card_status, get_esim_usage, freeze_card, unfreeze_card, propose_limit_change, propose_p2p, propose_load, unknown]
+    AgentActivityItem:
+      type: object
+      required: [tool, outcome, at]
+      properties:
+        tool: { $ref: "#/components/schemas/AgentToolName" }
+        outcome: { type: string, enum: [done, refused, limited, failed], description: "done (the call was served), refused (not allowed, or no such tool), limited (too many calls in a minute) or failed (anything else)" }
+        at: { type: string, format: date-time }
+    AgentActivityPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AgentActivityItem" } }
+        nextCursor: { type: string }
     IntentApprovalRequest:
       type: object
       description: How an approved load intent is paid; required for load intents, ignored for the others.

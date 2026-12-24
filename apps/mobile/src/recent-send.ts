@@ -87,18 +87,30 @@ export async function readRecentSends(lists: RecentLists, query: RecentQuery): P
     if (party === to && paid.minor === query.amount.minor && paid.currency === query.amount.currency) found.set(send.id, { ...send, amount: paid });
   };
 
+  const enrolmentOf = (i: Fields) => ({ enrolmentId: text(i['enrolmentId']), institutionName: String(i['institutionName'] ?? '') });
+
   const fromPerDiems = async (): Promise<void> => {
-    let held: { enrolmentId: string; institutionName: string }[];
+    let answer: unknown;
+    let held: ReturnType<typeof enrolmentOf>[];
     try {
-      held = itemsOf(await inTime(lists.perDiem.list())).map((i) => ({ enrolmentId: text(i['enrolmentId']), institutionName: String(i['institutionName'] ?? '') }));
+      answer = await inTime(lists.perDiem.list());
+      held = itemsOf(answer).map(enrolmentOf);
     } catch (e) {
       // Off, and the server says nothing recent was sent from one: there is nothing to check.
       if (errorIs(e, { code: 'FEATURE_OFF' }) && problemOf(e)?.['recentPerDiemSends'] === false) return;
       unread.push({ list: 'per_diems' });
       return;
     }
+    // The other enrolments sent from lately, one that has since ended included (T-2048). An answer that does not say is not checked.
+    try {
+      const also = fields(answer)['alsoSentFrom'];
+      if (!Array.isArray(also)) throw unreadable();
+      held.push(...also.map(fields).map(enrolmentOf));
+    } catch {
+      unread.push({ list: 'per_diems' });
+    }
     await Promise.all(
-      held.map(async (p) => {
+      [...new Map(held.map((p) => [p.enrolmentId, p])).values()].map(async (p) => {
         try {
           const answer = await inTime(lists.perDiem.sends(p.enrolmentId));
           const sends = itemsOf(answer);

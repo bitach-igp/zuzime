@@ -22,10 +22,12 @@ interface Row {
   created_at: string | Date;
   updated_at: string | Date;
   refunded_at: string | Date | null;
+  charge_posted: boolean;
 }
 
 const SELECT = `select o.id, o.sku, o.kind, c.title, o.state, o.price_minor::text as price_minor, o.credit_minor::text as credit_minor, o.currency, o.fulfilment, o.created_at, o.updated_at,
-       (select max(e.at) from addons.addon_order_event e where e.order_id = o.id and e.to_state = 'refunded') as refunded_at
+       (select max(e.at) from addons.addon_order_event e where e.order_id = o.id and e.to_state = 'refunded') as refunded_at,
+       exists (select 1 from ledger.journal j where j.idempotency_key = 'addon:' || o.id || ':charge') as charge_posted
   from addons.addon_order o join addons.catalogue_item c on c.sku = o.sku`;
 
 const iso = (at: string | Date): string => new Date(at).toISOString();
@@ -70,6 +72,8 @@ function toSummary(r: Row) {
     state: r.state,
     price: toWire(money(BigInt(r.price_minor), r.currency)),
     creditApplied: toWire(money(BigInt(r.credit_minor), r.currency)),
+    // The price is what the order asks; "charged" is what left the wallet, which the ledger's charge journal alone says (T-1836).
+    ...(r.charge_posted && BigInt(r.price_minor) > 0n ? { charged: toWire(money(BigInt(r.price_minor), r.currency)) } : {}),
     createdAt: iso(r.created_at),
     updatedAt: iso(r.updated_at),
     ...(r.refunded_at ? { refundedAt: iso(r.refunded_at) } : {}),
