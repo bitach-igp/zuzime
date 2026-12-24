@@ -5,7 +5,7 @@
 // Runs only when TEST_PG_URL (owner: ends backends) and TEST_PG_URL_APP name a migrated Postgres 16; CI's `postgres` job runs it.
 import { randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { FakeCrowded } from '@zuz/adapters';
+import { bookWireKey, FakeCrowded } from '@zuz/adapters';
 import { money, Secret, uuidv7 } from '@zuz/domain';
 import { fixedClock, InstitutionBankingSimulator, MemberAccountSimulator, type AdvanceableClock, type MemberAccountPort, type ProviderRegistry } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
@@ -44,11 +44,20 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
   let gate: { at: 'before' | 'after'; entered: () => void; wait: Promise<void>; once: boolean } | undefined;
   let delayMs = 0;
   let bookPosts = 0;
+  /** Every request made to the bank, reads included. */
+  let bankCalls = 0;
+  /** The next book payment is booked and its answer never arrives, nor does the answer of the list read that follows it. */
+  let blind: 'answer' | 'list' | undefined;
   const bankFetch: typeof globalThis.fetch = async (input, init) => {
     const book = init?.method === 'POST' && /\/payments$/.test(new URL(String(input)).pathname);
     const held = book ? gate : undefined;
     if (held?.once) gate = undefined;
+    bankCalls += 1;
     if (book) bookPosts += 1;
+    if (blind === 'list' && !book && /\/payments$/.test(new URL(String(input)).pathname)) {
+      blind = undefined;
+      return new Response('{"message":"Unavailable"}', { status: 503 });
+    }
     if (book && delayMs) await new Promise((r) => setTimeout(r, delayMs));
     if (held?.at === 'before') {
       held.entered();
@@ -58,6 +67,10 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
     if (held?.at === 'after') {
       held.entered();
       await held.wait;
+    }
+    if (book && blind === 'answer') {
+      blind = 'list';
+      throw new TypeError('the connection was lost');
     }
     return res;
   };
@@ -106,7 +119,6 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
   const newKey = () => `t1905:${uuidv7()}`;
   /** What left the chapter's checking account since `before`, in payments of `AMOUNT`. */
   const paid = (before: bigint) => (before - fake.checkingBalance(chapter)) / AMOUNT;
-  const stateOf = async (key: string) => (await admin.query<{ state: string }>('select state::text as state from ops.transfer where idempotency_key = $1', [key])).rows[0]?.state;
   /** Ends the backend holding the claim of the named process, as a restart or a failover would. */
   const endClaim = async (name: string) => {
     const r = await admin.query(`select pg_terminate_backend(pid) from pg_stat_activity where application_name = $1 and state = 'idle in transaction'`, [name]);
@@ -182,29 +194,118 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
     expect(after.map((r) => r.rows[0]!.v)).toEqual(['300ms', '300ms', '300ms', '300ms']);
   }, 30_000);
 
-  for (const at of ['before', 'after'] as const) {
-    it(`survives a claim connection ended ${at} the bank books the payment, and the replay pays once in total`, async () => {
-      const p = processOf();
-      const toRef = await account(p.port);
-      const before = fake.checkingBalance(chapter);
-      const key = newKey();
-      const held = hold(at);
-      const first = leg(p, key, toRef).then(
-        (r) => r,
-        (e: unknown) => e,
-      );
-      await held.entered;
+  /** What the database holds for a leg: a per-diem leg posts no journal, so there must be none for it under either name. */
+  const recordOf = async (key: string) => {
+    const t = (await admin.query<{ id: string; state: string; journal_id: string | null; reversal_journal_id: string | null }>('select id, state::text as state, journal_id, reversal_journal_id from ops.transfer where idempotency_key = $1', [key])).rows[0]!;
+    const count = async (sql: string, params: unknown[]) => Number((await admin.query<{ n: string }>(`select count(*)::text as n from ${sql}`, params)).rows[0]!.n);
+    return {
+      state: t.state,
+      journalId: t.journal_id,
+      reversalJournalId: t.reversal_journal_id,
+      journals: await count('ledger.journal where transfer_id = $1 or starts_with(idempotency_key, $2)', [t.id, key]),
+      settles: await count(`ops.transfer_event where transfer_id = $1 and to_state = 'settled'`, [t.id]),
+      refs: (await admin.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'perdiem_payment' and entity_id = $1`, [t.id])).rows.map((r) => r.external_id),
+    };
+  };
+  const unsettled = { state: 'submitted', journalId: null, reversalJournalId: null, journals: 0, settles: 0 };
+  const settledOnce = (ref: string) => ({ state: 'settled', journalId: null, reversalJournalId: null, journals: 0, settles: 1, refs: [ref] });
+  /** The answers on record in the vendor key ledger for a leg's key. */
+  const onRecord = async (key: string) => (await admin.query<{ key: string }>(`select key from ops.vendor_idempotency where key = any($1) order by key`, [[`perdiem:sent:${key}`, `perdiem:rejected:${key}`]])).rows.map((r) => r.key);
+  /** The bank's payments made since `known`. */
+  const newPayments = (known: number) => fake.bookPaymentIds(chapter).slice(known);
+
+  /** A leg whose claim connection is ended while its book payment is held `at` the bank. */
+  async function lostClaim(at: 'before' | 'after') {
+    const p = processOf();
+    const toRef = await account(p.port);
+    const before = fake.checkingBalance(chapter);
+    const known = fake.bookPaymentIds(chapter).length;
+    const posts = bookPosts;
+    const key = newKey();
+    const held = hold(at);
+    const first = leg(p, key, toRef).then(
+      (r) => r,
+      (e: unknown) => e,
+    );
+    await held.entered;
+    const release = async () => {
       await endClaim(p.name);
       held.release();
       expect(await first).toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
-      expect(await stateOf(key)).toBe('submitted');
-      // The replay reads the payment back under its key and takes its ref; the next run reads that ref's status.
-      await expect(leg(p, key, toRef)).resolves.toMatchObject({ state: 'pending' });
-      await expect(leg(p, key, toRef)).resolves.toMatchObject({ state: 'settled' });
-      expect(await stateOf(key)).toBe('settled');
-      expect(paid(before)).toBe(1n);
+      expect(await recordOf(key)).toEqual({ ...unsettled, refs: [] });
+    };
+    return { p, toRef, key, release, again: () => leg(p, key, toRef), payments: () => newPayments(known), ref: () => `p:${chapter}:${newPayments(known)[0]!.id}`, posted: () => bookPosts - posts, sent: () => paid(before) };
+  }
+
+  for (const at of ['before', 'after'] as const) {
+    it(`survives a claim connection ended ${at} the bank books the payment, and the replay pays once in total`, async () => {
+      const w = await lostClaim(at);
+      await w.release();
+      // The bank answered `Sent` to the post after the claim was gone, and the adapter wrote that down on its own connection.
+      expect(await onRecord(w.key)).toEqual([`perdiem:sent:${w.key}`]);
+      expect(w.payments()).toEqual([expect.objectContaining({ status: 'sent' })]);
+      const calls = bankCalls;
+      // So the replay settles from the record: no request to the bank, the payment's ref taken, one settle event and no journal.
+      await expect(w.again()).resolves.toMatchObject({ state: 'settled' });
+      expect(bankCalls).toBe(calls);
+      expect(await recordOf(w.key)).toEqual(settledOnce(w.ref()));
+      await expect(w.again()).resolves.toMatchObject({ state: 'settled' });
+      expect(bankCalls).toBe(calls);
+      expect(await recordOf(w.key)).toEqual(settledOnce(w.ref()));
+      expect(w.posted()).toBe(1);
+      expect(w.sent()).toBe(1n);
     }, 30_000);
   }
+
+  it('stays pending on a replay while the bank has not finished the payment, with no sent on record, and settles once it has', async () => {
+    const p = processOf();
+    const toRef = await account(p.port);
+    const before = fake.checkingBalance(chapter);
+    const known = fake.bookPaymentIds(chapter).length;
+    const posts = bookPosts;
+    const key = newKey();
+    fake.bookStatus(bookWireKey('perdiem:move:', key), 'Pending');
+    const held = hold('after');
+    const first = leg(p, key, toRef).then(
+      (r) => r,
+      (e: unknown) => e,
+    );
+    await held.entered;
+    await endClaim(p.name);
+    held.release();
+    expect(await first).toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
+    expect(await onRecord(key)).toEqual([]);
+    const ref = `p:${chapter}:${newPayments(known)[0]!.id}`;
+    // Twice: by the payment id on record first, then by the ref the leg took.
+    for (let i = 0; i < 2; i++) {
+      await expect(leg(p, key, toRef)).resolves.toMatchObject({ state: 'pending' });
+      expect(await recordOf(key)).toEqual({ ...unsettled, refs: [ref] });
+      expect(await onRecord(key)).toEqual([]);
+    }
+    expect(paid(before)).toBe(0n);
+    fake.settleBook(newPayments(known)[0]!.id);
+    await expect(leg(p, key, toRef)).resolves.toMatchObject({ state: 'settled' });
+    expect(await recordOf(key)).toEqual(settledOnce(ref));
+    expect(bookPosts - posts).toBe(1);
+    expect(paid(before)).toBe(1n);
+  }, 30_000);
+
+  it('reads the payment back as pending, then settles it, when the first run got no answer and recorded none', async () => {
+    const w = await lostClaim('after');
+    blind = 'answer';
+    await w.release();
+    expect(blind).toBeUndefined();
+    expect(await onRecord(w.key)).toEqual([]);
+    // The replay finds the payment on the bank's list: a match, so pending, with its ref, and nothing posted.
+    await expect(w.again()).resolves.toMatchObject({ state: 'pending' });
+    expect(await recordOf(w.key)).toEqual({ ...unsettled, refs: [w.ref()] });
+    expect(await onRecord(w.key)).toEqual([]);
+    // The next run reads that ref's status at the bank.
+    await expect(w.again()).resolves.toMatchObject({ state: 'settled' });
+    expect(await recordOf(w.key)).toEqual(settledOnce(w.ref()));
+    expect(w.posted()).toBe(1);
+    expect(w.sent()).toBe(1n);
+  }, 30_000);
 
   it('makes one payment when another process replays while the first bank call is still out after its claim was lost', async () => {
     const one = processOf();
