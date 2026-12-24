@@ -327,7 +327,8 @@ describe('a payout is sent only while the checks of its request hold (T-2026, TS
     expect(await p.journals()).toEqual(['reserve']);
   });
 
-  it.each(BLOCKS)('%s: a payout already sent is followed and finished as before', async (kind) => {
+  // A changed account keeps an unanswered one from being asked again (T-2102, below).
+  it.each(BLOCKS.filter((k) => k !== 'account_changed'))('%s: a payout already sent is followed and finished as before', async (kind) => {
     // One the rail answered, and one whose journal is posted and whose call had no answer.
     const answered = await start(SMALL);
     await answered.ask();
@@ -410,6 +411,85 @@ describe('an institution payout goes only to the account verified when it is sen
     advance(24 * HOUR);
     expect(await p.sweep()).toMatchObject({ transfer: { state: 'failed', failureCode: 'PAYOUT_FAILED' } });
     expect([p.asked(), await p.journals(), await p.balances()]).toEqual([0, [], { institution_master: FUNDS }]);
+  });
+});
+
+/** Asked once, with no usable answer: no reference is recorded. */
+async function unanswered(minor = SMALL): Promise<Payout> {
+  const p = await unsent(minor);
+  vi.mocked(sim().createPayout).mockImplementationOnce(async (_i, k) => {
+    asked.push(k);
+    throw new PayoutError('PROVIDER_UNAVAILABLE', 'timeout');
+  });
+  await expect(p.ask()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+  return p;
+}
+
+describe('the account is read again before each call of the rail, and a payout with no reference goes only to the verified one (T-2102, TST-INS-012)', () => {
+  const changes = { replaced: (p: Payout) => p.block('account_changed'), waiting: (p: Payout) => waitingAccount(p.party, OTHER_IBAN) };
+
+  it.each(['replaced', 'waiting'] as const)('account %s: the sweep and a repeat hold it for a person, with nothing asked again and nothing returned', async (change) => {
+    for (const again of ['sweep', 'ask'] as const) {
+      const p = await unanswered();
+      await changes[change](p);
+      advance(6 * MIN);
+      if (again === 'sweep') expect(await p.sweep()).toMatchObject({ waiting: 'review' });
+      else expect(await p.ask(p.b)).toMatchObject({ state: 'processing', beingChecked: true });
+      expect(await p.cases()).toMatchObject([{ reason: 'account_changed' }]);
+      // Held: it is not asked again, also once the account is verified again.
+      await p.unblock('account_changed');
+      advance(6 * MIN);
+      await p.sweep();
+      await p.ask(p.b);
+      expect([p.asked(), await p.journals(), (await p.live()).state, await p.balances()]).toEqual([1, ['settle'], 'submitted', { institution_master: FUNDS - SMALL }]);
+    }
+  });
+
+  it('with its money taken from the reserve, it is held the same way', async () => {
+    const p = await start(BIG);
+    await p.ask();
+    vi.mocked(sim().createPayout).mockImplementationOnce(async (_i, k) => {
+      asked.push(k);
+      throw new PayoutError('PROVIDER_UNAVAILABLE', 'timeout');
+    });
+    await expect(p.decide(p.b)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await p.block('account_changed');
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'review' });
+    expect([p.asked(), await p.journals(), await p.balances()]).toEqual([1, ['reserve', 'settle'], { institution_master: FUNDS - BIG }]);
+  });
+
+  it('an account replaced after the checks and before the call: the rail is not asked, and a person looks at it', async () => {
+    const p = await unsent();
+    advance(6 * MIN);
+    // The read of the journal's provider comes after the checks and the journal, before the call.
+    const query = db.query.bind(db);
+    let ran = false;
+    const spy = vi.spyOn(db, 'query').mockImplementation(async (t: string, args?: readonly unknown[]) => {
+      if (!ran && t.includes(`metadata->>'provider'`)) {
+        ran = true;
+        await p.block('account_changed');
+      }
+      return query(t, args);
+    });
+    try {
+      expect(await p.sweep()).toMatchObject({ waiting: 'review' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect([ran, p.asked(), await p.journals(), await p.balances()]).toEqual([true, 0, ['settle'], { institution_master: FUNDS - SMALL }]);
+    expect(await p.cases()).toMatchObject([{ reason: 'account_changed' }]);
+  });
+
+  it('one with a reference is followed and finished as before', async () => {
+    const p = await start(SMALL);
+    await p.ask();
+    await p.block('account_changed');
+    advance(6 * MIN);
+    await p.sweep();
+    const [ref] = await rows<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'transfer' and entity_id = $1`, [(await p.live()).id]);
+    await service().payouts.answer(await p.live(), { payoutId: ref!.external_id, status: 'settled' }, now);
+    expect([(await p.live()).state, p.asked(), await p.cases()]).toEqual(['settled', 1, []]);
   });
 });
 

@@ -26,7 +26,8 @@
 //
 // An institution's payout keeps the person who asked for it, written with its transfer (T-2026); no later step takes another. A payout not yet sent
 // (the rail was never asked for it: `asked`) goes only while the checks of its request hold, read again by the run that would send it: `blocked`.
-// An institution's also goes only to the payout account verified then (T-2102).
+// An institution's also goes only to the payout account verified then (T-2102): one asked for with no reference is repeated only to that account,
+// and else is held for a person.
 //
 // `runPayout` is the deterministic body over `PayoutActivities`, so the scheduler (ADR-002) runs it
 // and tests drive it without a vendor; `PayoutService` is both the activities and the HTTP-facing entry.
@@ -86,9 +87,10 @@ export const HELD_CASE = 'payout_outcome_unknown';
  * Why a payout is put in front of a person: no answer from the rail for 30 minutes; refused on a later attempt; asked of a provider that is not the bound
  * one; an unanswered attempt too old to repeat; or a payout that keeps failing with an error (`stopped`, T-2005). Or one the bank has that reading does
  * not end (T-2020): still not final after days, a reference the provider does not know, or an answer about another payout or amount. Or one not sent
- * that waits for a check of its request with its money set aside (`not_allowed`, T-2026).
+ * that waits for a check of its request with its money set aside (`not_allowed`, T-2026). Or an institution's with its journal and no reference, whose
+ * account, read right before the call, is no longer the verified one (`account_changed`, T-2102).
  */
-export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs' | 'not_allowed';
+export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs' | 'not_allowed' | 'account_changed';
 /** A check of a payout's request that does not hold now (T-2026). */
 export type SendBlock = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed' | 'account_changed';
 /** A payout that waits for one of them this long after its money was set aside goes to a person. */
@@ -957,6 +959,11 @@ export class PayoutService implements PayoutActivities {
     // An unanswered attempt made on one provider is never made on another: a person decides.
     if (((await this.providerOf(t)) ?? this.d.provider) !== this.d.provider) {
       return { transfer: await this.hold(t, 'other_provider', now) };
+    }
+    // Read again right before the call. With no reference, an attempt recorded before may have reached the bank: a payout whose account is no longer
+    // the verified one is neither asked for nor returned; a person decides.
+    if (input.source.kind === 'institution' && !(await this.toVerifiedAccount(input.partyId, t.id))) {
+      return { transfer: await this.hold(t, 'account_changed', now) };
     }
     const attempt = await this.takeAttempt(t, now.getTime() - Date.parse(journal.effectiveAt) < ASK_AGAIN_WITHIN_MS, now);
     // Refused and closed by another run since the check above.
