@@ -16,6 +16,9 @@
 // the note are another person's words: untrusted data, answered as stored. A card row there also has the word for its
 // merchant category code (T-1773), from the table the funder's spend by category uses.
 //
+// A load row reads reversed while its journal is out of force (T-2055): a correction, or a failure, gave the money back.
+// The journal that did stays a row of its own, so such a load row still counts in the sum above.
+//
 // The one read here that is not the ledger's is the member's own recent sends (T-2047): a send is recorded before it has a journal,
 // and one that failed or was cancelled may never have one.
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
@@ -58,6 +61,8 @@ export const FOLDED: readonly string[] = [CLEARING_JOURNAL_KIND, RELEASE_JOURNAL
 export const OFF_WALLET: readonly string[] = ['load_hold', 'load_member_closed', 'deposit'];
 /** The journals whose state is their transfer's. */
 const P2P = Object.keys(KIND).filter((k) => KIND[k] === 'p2p');
+/** The journals that credit a load to the wallet. */
+const LOADS = Object.keys(KIND).filter((k) => KIND[k] === 'load');
 
 /**
  * What ended the card authorisation whose hold is the journal `hold`, as `s`: whether it cleared, whether it was
@@ -144,6 +149,8 @@ interface Row {
   released: boolean;
   /** A P2P journal's transfer; null on every other row. */
   transfer_state: TransferState | null;
+  /** A load journal that is out of force; false on every other row. */
+  corrected: boolean;
 }
 
 interface MemberRow extends Row {
@@ -169,7 +176,7 @@ function decodeCursor(cursor: string | undefined): { at: Date; id: string } | un
 function toTransaction(r: Row): Transaction {
   const signed = BigInt(r.amount_minor);
   const kind: TransactionKind = r.reverses_id ? 'reversal' : (KIND[r.kind] ?? 'reversal');
-  const state: Transaction['state'] = r.kind === 'auth_hold' ? (r.cleared ? 'settled' : r.released ? 'reversed' : 'pending') : r.transfer_state ? P2P_STATE[r.transfer_state] : 'settled';
+  const state: Transaction['state'] = r.kind === 'auth_hold' ? (r.cleared ? 'settled' : r.released ? 'reversed' : 'pending') : r.transfer_state ? P2P_STATE[r.transfer_state] : r.corrected ? 'reversed' : 'settled';
   const mcc = typeof r.metadata['mcc'] === 'string' ? r.metadata['mcc'] : undefined;
   const country = typeof r.metadata['country'] === 'string' ? r.metadata['country'] : undefined;
   return {
@@ -300,9 +307,13 @@ export class TransactionService {
   /** `columns` is SQL of this file, never input. */
   private async read<R extends Row>(accountId: string, cursor: string | undefined, limit: number, since?: Date, columns = ''): Promise<Page<R>> {
     const after = decodeCursor(cursor);
-    // One query whatever the page holds: the page's rows first, then the card and transfer lookups for those rows alone.
+    // One query whatever the page holds: the page's rows first, then the card, transfer and correction lookups for those rows alone.
+    // A journal is out of force when the chain of reversals on it is of odd length: a reversal taken back puts it in force again.
     const r = await this.db.query<R>(
-      `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released, t.state as transfer_state${columns}
+      `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released, t.state as transfer_state,
+              case when p.kind = any($8::text[]) and p.reverses_id is null then
+                (with recursive line(id, n) as (select p.id, 0 union all select r.id, l.n + 1 from line l join ledger.journal r on r.reverses_id = l.id) select max(n) % 2 = 1 from line)
+              else false end as corrected${columns}
          from (select j.id, j.idempotency_key, j.kind, j.reverses_id, j.transfer_id, j.effective_at, j.metadata, p.amount_minor, p.currency
                  from ledger.journal j join ledger.posting p on p.journal_id = j.id
                 where p.account_id = $1 and j.kind <> all($2::text[])
@@ -313,7 +324,7 @@ export class TransactionService {
          ${cardEnd('p', '$1')}
          left join ops.transfer t on p.kind = any($7::text[]) and t.id = p.transfer_id
         order by p.effective_at desc, p.id desc`,
-      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null, P2P],
+      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null, P2P, LOADS],
     );
     const rows = r.rows.slice(0, limit);
     const last = rows.at(-1);

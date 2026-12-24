@@ -634,8 +634,11 @@ describe('one outcome per request: the posting transaction (T-1885, REQ-PAY-004,
     const spy = vi.spyOn(app.services.p2p, 'settle').mockRejectedValueOnce(new Error('process died'));
     await expect(runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, NOW)).rejects.toThrow('process died');
     spy.mockRestore();
-    expect(await rowOf(req.id)).toMatchObject({ status: 'paid' });
+    // Claimed with the journal; it reads paid once the transfer is settled (T-2101).
+    const claimed = (await app.services.transfers.byKey(key))!.id;
+    expect(await rowOf(req.id)).toMatchObject({ status: 'open', transferId: claimed });
     expect((await runSend(app.services.p2p, input(b.partyId, a.partyId, 5_000n), key, NOW)).transfer.state).toBe('settled');
+    expect(await rowOf(req.id)).toMatchObject({ status: 'paid', transferId: claimed });
     expect(await journalsOf(key)).toBe(1);
     expect(await available(b.partyId)).toBe(15_000n);
   });

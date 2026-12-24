@@ -46,6 +46,9 @@
         "ink": { "$value": "#A3006C", "$extensions": { "club.zuz.modes": { "dark": "#FF8AD6" } } }
       }
     },
+    "switch": {
+      "thumbOff": { "$value": "#FFFFFF", "$description": "The knob of a switch that is off", "$extensions": { "club.zuz.modes": { "dark": "#EEF1F7" } } }
+    },
     "segment": {
       "track": { "$value": "#E1E8F5", "$extensions": { "club.zuz.modes": { "dark": "#0E1655" } } },
       "thumb": { "$value": "#FFFFFF", "$extensions": { "club.zuz.modes": { "dark": "#24358F" } } },

@@ -66,6 +66,14 @@ describe('Your name', () => {
     fireEvent.change(screen.getByTestId('name-first'), { target: { value: '' } });
     await waitFor(() => expect(avatar().querySelector('img[src*="user-round"]')).not.toBeNull());
   });
+
+  it.each(['en', 'he'] as const)('%s: T-2053: a name ending in a period is its own run, as it is now and as it will be', async (locale) => {
+    await show(<NameView model={createNameModel({ displayName })} />, locale);
+    await waitFor(() => screen.getByTestId('name-current'));
+    const run = '\u2068Avi E.\u2069';
+    expect(screen.getByTestId('name-current').textContent).toBe(COPY[locale]['name.current'].replace('{name}', run));
+    expect(screen.getByTestId('name-preview').textContent).toBe(COPY[locale]['name.preview'].replace('{name}', run));
+  });
 });
 
 describe('Assistants', () => {
@@ -73,7 +81,7 @@ describe('Assistants', () => {
 
   for (const locale of ['en', 'he'] as const) {
     it(`${locale}: each thing an assistant can do is marked by an icon, not a character`, async () => {
-      await show(<AssistantsView model={createGrantsModel({ grants: { listAgentGrants: async () => ({ items: [grant] }), revokeAgentGrant: async () => undefined } })} />, locale);
+      await show(<AssistantsView model={createGrantsModel({ grants: { listAgentGrants: async () => ({ items: [grant] }), revokeAgentGrant: async () => undefined, activity: async () => ({ items: [] }) } })} />, locale);
       for (const scope of grant.scopes) {
         const id = `grant-g1-scope-${scope}`;
         expect(screen.getByTestId(id).textContent).toBe(COPY[locale][`grants.scope.${scope}` as keyof (typeof COPY)['en']]);
@@ -83,7 +91,7 @@ describe('Assistants', () => {
     });
 
     it(`${locale}: T-1971: the name stands with its host, when the server gives one`, async () => {
-      await show(<AssistantsView model={createGrantsModel({ grants: { listAgentGrants: async () => ({ items: [{ ...grant, clientHost: 'a.example' }, { ...grant, id: 'g2' }] }), revokeAgentGrant: async () => undefined } })} />, locale);
+      await show(<AssistantsView model={createGrantsModel({ grants: { listAgentGrants: async () => ({ items: [{ ...grant, clientHost: 'a.example' }, { ...grant, id: 'g2' }] }), revokeAgentGrant: async () => undefined, activity: async () => ({ items: [] }) } })} />, locale);
       expect(screen.getByTestId('grant-g1-host').textContent).toBe(COPY[locale]['connect.host'].replace('{host}', '\u2066a.example\u2069'));
       expect(screen.queryByTestId('grant-g2-host')).toBeNull();
     });
