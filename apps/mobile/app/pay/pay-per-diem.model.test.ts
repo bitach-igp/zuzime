@@ -878,3 +878,52 @@ describe('the third review of #1420', () => {
     expect([w.m.store.get().amountText, w.m.store.get().diemOthers]).toEqual(['', undefined]);
   });
 });
+
+// T-1739: the flow the account screen opens (`from` and `currency=USD`, nothing typed yet) keeps that account through the steps.
+describe('a flow opened from the account screen (T-1739, TST-PAY-001)', () => {
+  const seed = () => seedFromAddress({ from: E2, currency: 'USD' });
+  const address = (href: string) => Object.fromEntries(new URLSearchParams(href.slice(href.indexOf('?') + 1)));
+
+  it('keeps its source through the recipient, the questions and the amount', async () => {
+    const router = memoryRouter('/per-diem');
+    const capabilities = async () => ({ features: { 'phase1.recipientContext': true, 'phase1.sendWizard': true } });
+    const w = setup({ perDiems: [E1, E2] }, {}, { router, capabilities });
+    const step = async (from: ReturnType<typeof seed>) => {
+      const m = createPayModel({ pay: w.pay, router, newKey: () => 'k-step', now: () => new Date(), me: ME, perDiem: { api: w.perDiemApi, sends: w.sends }, names: new Map(), whoHandoff: createWhoHandoff(), capabilities }, from);
+      await m.load();
+      return m;
+    };
+    const who = await step(seed());
+    who.setRecipient(BOB);
+    await who.goAmount();
+    expect(router.current()).toMatch(/^\/pay\/who\?/);
+    expect(address(router.current())).toMatchObject({ from: E2, currency: 'USD' });
+
+    const questions = await step(seedFromAddress(address(router.current())));
+    await questions.loadContext();
+    await questions.loadPerDiems();
+    expect(questions.store.get().source).toBe(E2);
+
+    const amount = await step(seedFromAddress(address(router.current())));
+    await amount.loadPerDiems();
+    // The second account stays, though the first reaches the person too.
+    expect(amount.store.get()).toMatchObject({ source: E2, currency: 'USD' });
+    amount.setAmount('12');
+    amount.goConfirm();
+    expect(router.current()).toMatch(/^\/pay\/confirm\?/);
+    expect(address(router.current())).toMatchObject({ from: E2, currency: 'USD', amount: '12' });
+  });
+
+  // A shekel code must never be read as dollars from the account: the code's currency wins, as T-1933 has it.
+  it.each([
+    ['ILS', { amount: '5.00', currency: 'ILS' }, undefined],
+    ['USD', { amount: '5.00', currency: 'USD' }, E2],
+  ] as const)('a scanned code with a %s amount never becomes dollars it was not', async (currency, expected, from) => {
+    const router = memoryRouter('/pay/recipient');
+    const camera = { scanOnce: async () => ({ status: 'ok' as const, payload: `zuz://pay?to=${BOB}&amount=500&currency=${currency}` }) };
+    const w = setup({ perDiems: [E1, E2] }, seed(), { router, camera: camera as never });
+    await w.m.scan();
+    expect(address(router.current())).toMatchObject(expected);
+    expect(address(router.current())['from']).toBe(from);
+  });
+});

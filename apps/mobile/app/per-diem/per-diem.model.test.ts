@@ -1,7 +1,7 @@
 // T-1356 TST-WAL-013: the per-diem view model over a fake PerDiemApi: bigint amounts in the API's order, UTC months that
 // never pass the current one, no amount while the bank is unreadable, and one pending idempotency key per intent.
 import { describe, expect, it } from 'vitest';
-import type { FeeAuthorizationApi, FundedPerDiem, MyPerDiem, PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport } from '../../src/api.ts';
+import type { FeeAuthorizationApi, FundedPerDiem, MyPerDiem, PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport, PerDiemSend } from '../../src/api.ts';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { memoryRouter } from '../../src/navigation.ts';
 import { createPerDiemModel } from './per-diem.model.ts';
@@ -789,5 +789,198 @@ describe('T-1538 fee authorization entry row (per-diem model)', () => {
     await model.load();
     expect(model.store.get().feeEntry).toBe('on');
     expect(gets).toEqual([]);
+  });
+});
+
+// T-1739: the sends on their way, their cancel, and the Send button.
+const SERVER_NOW = '2026-12-09T10:00:00.000Z';
+const WEEK = 7 * 24 * 60 * 60 * 1000;
+const sendOf = (id: string, state: string, ageMs = 0, extra: Partial<PerDiemSend> = {}): PerDiemSend => ({
+  id,
+  state: state as PerDiemSend['state'],
+  amount: { minor: '500', currency: 'USD' },
+  createdAt: new Date(Date.parse(SERVER_NOW) - ageMs).toISOString(),
+  ...extra,
+});
+
+function withSends(sends: PerDiemSend[] = [sendOf('s1', 'held')], opts: { p2p?: boolean | 'down'; status?: 'open' | 'frozen' | 'closed'; viewer?: 'funder' } = {}) {
+  const base = setup({ report: { ...REPORT, account: { ...REPORT.account, status: opts.status ?? 'open' } } });
+  const f: { list?: Error; cancel?: Error; after?: PerDiemSend[] } = {};
+  const calls: string[] = [];
+  const keys: string[] = [];
+  let items = sends;
+  let n = 0;
+  const router = memoryRouter('/per-diem');
+  const api: PerDiemApi = opts.viewer === 'funder' ? { ...base.api, funded: async () => ({ items: [{ enrolmentId: ID, institutionName: 'Yeshiva' }] }) } : base.api;
+  const model = createPerDiemModel({
+    perDiem: api,
+    router,
+    now: () => NOW,
+    newKey: () => `key-${++n}-00000`,
+    enrolmentId: ID,
+    ...(opts.viewer ? { viewer: opts.viewer } : {}),
+    send: {
+      api: {
+        async sends(id) {
+          calls.push(`sends:${id}`);
+          if (f.list) throw f.list;
+          return { items, serverTime: SERVER_NOW };
+        },
+        async cancelSend(id, sendId, key) {
+          calls.push(`cancel:${id}:${sendId}`);
+          keys.push(key);
+          await Promise.resolve();
+          if (f.cancel) {
+            if (f.after) items = f.after;
+            throw f.cancel;
+          }
+          const done = { ...items.find((s) => s.id === sendId)!, state: 'cancelled' as const };
+          items = items.map((s) => (s.id === sendId ? done : s));
+          return done;
+        },
+      },
+      p2pOn: async () => {
+        if (opts.p2p === 'down') throw new Error('lost');
+        return opts.p2p ?? true;
+      },
+    },
+  });
+  const shown = () => {
+    const s = model.store.get().sends;
+    return s?.status === 'ready' ? s.items.map((x) => x.id) : s?.status;
+  };
+  return { model, router, calls, keys, f, shown };
+}
+
+describe('TST-WAL-013 the sends on their way (T-1739)', () => {
+  it('each state is in or out, with the 7-day edge for failed and returned', async () => {
+    const t = withSends([
+      sendOf('held', 'held', 30 * WEEK),
+      sendOf('pending', 'pending', 30 * WEEK),
+      sendOf('review', 'in_review', 30 * WEEK),
+      sendOf('future', 'something_new'),
+      sendOf('failed-edge', 'failed', WEEK),
+      sendOf('failed-old', 'failed', WEEK + 1),
+      sendOf('returned-edge', 'returned', WEEK),
+      sendOf('returned-old', 'returned', WEEK + 1),
+      sendOf('settled', 'settled'),
+      sendOf('cancelled', 'cancelled'),
+    ]);
+    await t.model.load();
+    expect(t.shown()).toEqual(['held', 'pending', 'review', 'future', 'failed-edge', 'returned-edge']);
+  });
+
+  it('a failing list keeps the account, the rows and the card; its own retry reads only the list', async () => {
+    const t = withSends();
+    t.f.list = new Error('lost');
+    await t.model.load();
+    const s = t.model.store.get();
+    expect([s.mode, s.account?.balance.minor, s.rows?.length, s.card, t.shown()]).toEqual(['ready', 4250n, 3, 'active', 'failed']);
+    delete t.f.list;
+    t.calls.length = 0;
+    await t.model.retrySends();
+    expect([t.shown(), t.calls]).toEqual([['s1'], [`sends:${ID}`]]);
+  });
+
+  it('a funder asks for no list and no capability, and cannot cancel or send', async () => {
+    const t = withSends(undefined, { viewer: 'funder' });
+    await t.model.load();
+    await t.model.cancelSend('s1');
+    await t.model.retrySends();
+    t.model.send();
+    expect([t.calls, t.shown(), t.model.store.get().p2p, t.router.current()]).toEqual([[], undefined, undefined, '/per-diem']);
+  });
+
+  it('Send opens the pay flow from this account while it is open and p2p is on, and not otherwise', async () => {
+    const on = withSends();
+    await on.model.load();
+    on.model.send();
+    expect(on.router.current()).toBe(`/pay/recipient?from=${ID}&currency=USD`);
+    for (const opts of [{ p2p: false }, { p2p: 'down' as const }, { status: 'frozen' as const }, { status: 'closed' as const }]) {
+      const off = withSends(undefined, opts);
+      await off.model.load();
+      off.model.send();
+      expect(off.router.current()).toBe('/per-diem');
+    }
+  });
+});
+
+describe('TST-PAY-003 cancel a held send from the account screen (T-1739)', () => {
+  it('once: the send leaves the section and the screen says so', async () => {
+    const t = withSends();
+    await t.model.load();
+    await t.model.cancelSend('s1');
+    expect([t.shown(), t.keys.length, t.model.store.get().sendsNotice, t.model.store.get().cancelling]).toEqual([[], 1, 'pay.perDiem.cancelled', undefined]);
+  });
+
+  it('twice before the answer: one call', async () => {
+    const t = withSends();
+    await t.model.load();
+    await Promise.all([t.model.cancelSend('s1'), t.model.cancelSend('s1')]);
+    expect(t.keys).toHaveLength(1);
+  });
+
+  it('after a lost answer the same key goes again, and the send is still offered', async () => {
+    const t = withSends();
+    await t.model.load();
+    t.f.cancel = new Error('lost');
+    await t.model.cancelSend('s1');
+    expect([t.shown(), t.model.store.get().sendsNotice]).toEqual([['s1'], 'pay.perDiem.cancelFailed']);
+    delete t.f.cancel;
+    await t.model.cancelSend('s1');
+    expect(t.keys).toEqual(['key-1-00000', 'key-1-00000']);
+  });
+
+  it('a server answer ends the key', async () => {
+    const t = withSends();
+    await t.model.load();
+    t.f.cancel = refusal('NOT_FOUND', 404);
+    await t.model.cancelSend('s1');
+    await t.model.cancelSend('s1');
+    expect(t.keys).toEqual(['key-1-00000', 'key-2-00000']);
+  });
+
+  it('a 409 reads the list again and says it is already on its way', async () => {
+    const t = withSends();
+    await t.model.load();
+    t.f.cancel = refusal('IDEMPOTENCY_CONFLICT', 409);
+    t.f.after = [sendOf('s1', 'pending')];
+    t.calls.length = 0;
+    await t.model.cancelSend('s1');
+    const s = t.model.store.get();
+    expect(t.calls).toEqual([`cancel:${ID}:s1`, `sends:${ID}`]);
+    expect([s.sends?.status === 'ready' && s.sends.items[0]?.state, s.sendsNotice]).toEqual(['pending', 'perDiem.sends.left']);
+  });
+
+  it('a 409 about a send that reads cancelled says cancelled, not on its way', async () => {
+    const t = withSends();
+    await t.model.load();
+    t.f.cancel = refusal('IDEMPOTENCY_CONFLICT', 409);
+    t.f.after = [sendOf('s1', 'cancelled')];
+    await t.model.cancelSend('s1');
+    expect([t.shown(), t.model.store.get().sendsNotice]).toEqual([[], 'pay.perDiem.cancelled']);
+  });
+
+  it('only a held send of the list is cancelled', async () => {
+    const t = withSends([sendOf('s1', 'pending')]);
+    await t.model.load();
+    await t.model.cancelSend('s1');
+    await t.model.cancelSend('unknown');
+    expect(t.keys).toEqual([]);
+  });
+});
+
+describe('TST-WAL-008 the other person and the note (T-1739)', () => {
+  const rows: PerDiemReport['rows'] = [{ kind: 'debit', amount: { minor: '1', currency: 'USD' }, postedAt: SERVER_NOW, leg: 'p2p_out', counterparty: 'Cal R.', untrusted: { note: 'rent' } }];
+
+  it('are kept for the member and dropped for a funder', async () => {
+    const member = setup({ report: { ...REPORT, rows } });
+    const { model } = member.make();
+    await model.load();
+    expect(model.store.get().rows?.[0]).toMatchObject({ counterparty: 'Cal R.', note: 'rent' });
+    const funderApi: PerDiemApi = { ...member.api, funded: async () => ({ items: [{ enrolmentId: ID, institutionName: 'Yeshiva' }] }) };
+    const funder = createPerDiemModel({ perDiem: funderApi, viewer: 'funder', router: memoryRouter('/per-diem'), now: () => NOW, newKey: () => 'key-00000000', enrolmentId: ID });
+    await funder.load();
+    expect(JSON.stringify(funder.store.get().rows, (_, v) => (typeof v === 'bigint' ? String(v) : v))).not.toMatch(/Cal R|rent/);
   });
 });
