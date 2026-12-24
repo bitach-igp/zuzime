@@ -785,7 +785,7 @@ describe('mutation gaps the reviewers proved survive (TST-AUTH-008, T-1124: D24,
     let fail = true;
     const dp = deprovisioner([I], {
       tokens: { revokeAll: async (p, r) => { if (p === party) throw new Error('simulated failure'); return app.services.tokens.revokeAll(p, r); } },
-      sessions: { listSessions: async (p) => { if (fail && p === party) throw new Error('session store down'); return app.services.identity.listSessions(p); }, revokeSession: (...a) => app.services.identity.revokeSession(...a) },
+      sessions: Object.assign(Object.create(app.services.identity) as typeof app.services.identity, { listSessions: async (p: string) => { if (fail && p === party) throw new Error('session store down'); return app.services.identity.listSessions(p); } }),
     });
     const drift = job([I], { deprovision: dp, resume: { maxAttempts: 2 } });
     await expect(drift.run()).rejects.toBeInstanceOf(DriftCycleFailed);

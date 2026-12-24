@@ -836,7 +836,7 @@ describe('device registration and the new-device alert (TST-AUTH-008, T-1121)', 
     let fail = true;
     const issued: string[] = [];
     const svc = mk({
-      identity: { findSession: (i) => app.services.identity.findSession(i), findUser: (i) => app.services.identity.findUser(i), listDevices: (i) => app.services.identity.listDevices(i), upsertDevice: async (d) => { if (fail) { fail = false; throw new Error('device store down'); } return app.services.identity.upsertDevice(d); } },
+      identity: { findSession: (i) => app.services.identity.findSession(i), findUser: (i) => app.services.identity.findUser(i), listDevices: (i) => app.services.identity.listDevices(i), getRestriction: (i) => app.services.identity.getRestriction(i), withTransaction: (fn) => app.services.identity.withTransaction(fn), upsertDevice: async (d) => { if (fail) { fail = false; throw new Error('device store down'); } return app.services.identity.upsertDevice(d); } },
       tokens: { issue: async (i) => { issued.push(i.deviceId); return app.services.tokens.issue(i); } },
     });
     const p = pair();
@@ -1378,7 +1378,7 @@ describe('mutation gaps the reviewers proved survive (TST-AUTH-008, T-1124)', ()
     for (const which of ['findSession', 'findUser'] as const) {
       const party = await staffer(`t1124-o30-${which}`, OHR, 'staff');
       const id = app.services.identity;
-      const svc = mk({ identity: { findSession: which === 'findSession' ? async () => { throw new Error('identity store down'); } : (i) => id.findSession(i), findUser: which === 'findUser' ? async () => { throw new Error('identity store down'); } : (i) => id.findUser(i), listDevices: (i) => id.listDevices(i), upsertDevice: (d) => id.upsertDevice(d) } });
+      const svc = mk({ identity: { findSession: which === 'findSession' ? async () => { throw new Error('identity store down'); } : (i) => id.findSession(i), findUser: which === 'findUser' ? async () => { throw new Error('identity store down'); } : (i) => id.findUser(i), listDevices: (i) => id.listDevices(i), getRestriction: (i) => id.getRestriction(i), withTransaction: (fn) => id.withTransaction(fn), upsertDevice: (d) => id.upsertDevice(d) } });
       const s = await svc.startLink({ partyId: party, sessionId: people[`t1124-o30-${which}`]!.sessionId, deviceId: 'web' }, OHR, { challenge: pair().challenge }, NOW);
       lines.length = 0;
       expect((await svc.callback({ code: idp(`idp-t1124-o30-${which}`), state: s.body.state }, s.setCookie.split(';')[0], NOW)).location, which).toBe(`${CONSOLE}#error=unavailable`);
@@ -1835,4 +1835,140 @@ describe('T-1133 a flood of unauthenticated sign-in starts cannot evict a login 
       sim.startSso = orig;
     }
   }, 60_000);
+});
+
+describe('a link is made and used only by the session, the account and the link it began with (TST-AUTH-008, T-2110)', () => {
+  let n = 0;
+  const REFUSED = `${CONSOLE}#error=refused`;
+  const DAY = 24 * 3_600_000;
+  const principalOf = (party: string, sessionId: string) => ({ partyId: party, sessionId, deviceId: 'web' });
+  const start = async (svc: StaffSso, party: string, sessionId: string, inviteToken?: string, p = pair(), now = NOW) => {
+    const s = await svc.startLink(principalOf(party, sessionId), OHR, { challenge: p.challenge, ...(inviteToken ? { inviteToken } : {}) }, now);
+    return { p, state: s.body.state, cookie: s.setCookie.split(';')[0]! };
+  };
+  const back = async (svc: StaffSso, subject: string, s: { state: string; cookie: string }, now = NOW) => (await svc.callback({ code: idp(subject), state: s.state }, s.cookie, now)).location;
+  /** A StaffSso that runs `act` after the checks made before the link's transaction, and before that transaction opens. */
+  const between = (act: () => Promise<unknown>, over: Partial<StaffSsoDeps> = {}) =>
+    mk({ db: { query: (t: string, p?: readonly unknown[]) => db.query(t, p), transaction: (async (fn: Parameters<Database['transaction']>[0]) => { await act(); return db.transaction(fn); }) as Database['transaction'] } as Database, ...over });
+  /** A signed-in person holding a pending staff invite. */
+  async function holder() {
+    const name = `t2110-inv${n++}`;
+    await person(name, ['member']);
+    await app.services.team.invite(OHR, people['rivka']!.partyId, { role: 'staff', email: `${name}@example.com` }, `key-${name}-invite`, NOW);
+    const token = String(host.simulators.notify.sent.filter((m) => m.to === `${name}@example.com`).at(-1)!.data['inviteUrl']).split('token=')[1]!;
+    const party = people[name]!.partyId;
+    const accepted = async () => (await db.query('select 1 from org.staff_invite_acceptance a join org.staff_invite i on i.id = a.invite_id where i.token_hash = $1', [createHash('sha256').update(token).digest('hex')])).rows.length;
+    const written = async () => [await accepted(), (await db.query('select 1 from org.staff where party_id = $1', [party])).rows.length, (await db.query("select 1 from audit.entry where subject = $1 and action like 'institution.staff.%'", [party])).rows.length, await linkRows(party)];
+    return { name, party, token, sessionId: people[name]!.sessionId, accepted, written };
+  }
+  const session = async (party: string) => (await app.services.tokens.verifyAccess((await app.services.tokens.issue({ partyId: party, deviceId: 'web' })).accessToken)).sessionId;
+
+  it.each([
+    ['a closed account', (party: string) => app.services.identity.setUserStatus(party, 'closed'), (party: string) => app.services.identity.setUserStatus(party, 'active')],
+    ['an ended session', (party: string) => app.services.tokens.revokeAll(party, 'test'), async () => undefined],
+    ['a held account', (party: string) => app.services.identity.setRestriction(party, at(DAY).toISOString(), 'otp_recovery'), (party: string) => app.services.identity.setRestriction(party, at(-1).toISOString(), 'otp_recovery')],
+  ] as const)('%s at completion is the uniform refusal: nothing is written and the invite stays open', async (_name, change, restore) => {
+    const h = await holder();
+    const s = await start(mk(), h.party, h.sessionId, h.token);
+    const codes = await markerCount('sso_code');
+    expect(await back(between(() => change(h.party)), `idp-${h.name}`, s)).toBe(REFUSED);
+    expect(await h.written()).toEqual([0, 0, 0, 0]);
+    expect(await markerCount('sso_code')).toBe(codes);
+    await restore(h.party);
+    const again = await start(mk(), h.party, await session(h.party), h.token);
+    expect(await back(mk(), `idp-${h.name}`, again)).toMatch(/#code=/);
+    expect(await h.accepted()).toBe(1);
+  });
+
+  it("another party's session at completion is the uniform refusal, with nothing written", async () => {
+    const h = await holder();
+    const id = app.services.identity;
+    const other: StaffSsoDeps['identity'] = Object.assign(Object.create(id) as typeof id, {
+      withTransaction: <T,>(fn: Parameters<typeof id.withTransaction<T>>[0]) =>
+        id.withTransaction((repo, sql) => fn(Object.assign(Object.create(repo) as typeof repo, { findSession: async (s: string) => ({ ...(await repo.findSession(s))!, partyId: uuidv7() }) }), sql)),
+    });
+    const s = await start(mk(), h.party, h.sessionId, h.token);
+    expect(await back(mk({ identity: other }), `idp-${h.name}`, s)).toBe(REFUSED);
+    expect(await h.written()).toEqual([0, 0, 0, 0]);
+  });
+
+  it('a link made and ended after the start refuses that start at completion; the invite stays open', async () => {
+    const h = await holder();
+    const s = await start(mk(), h.party, h.sessionId, h.token);
+    const act = async () => {
+      await db.query("insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', true)", [h.party, OHR]);
+      await links.link(OHR, `idp-${h.name}-other`, h.party, SYSTEM, NOW);
+      await links.unlinkParty(OHR, h.party, SYSTEM, NOW, 'test');
+    };
+    expect(await back(between(act), `idp-${h.name}`, s)).toBe(REFUSED);
+    expect([await h.accepted(), await linkRows(h.party)]).toEqual([0, 0]);
+    expect(await links.find(OHR, `idp-${h.name}`)).toBeUndefined();
+  });
+
+  it('a live link written between the first reads and the transaction refuses the completion, the same pair too', async () => {
+    const name = `t2110-l${n++}`;
+    const party = await staffer(name, OHR);
+    const s = await start(mk(), party, people[name]!.sessionId);
+    const codes = await markerCount('sso_code');
+    expect(await back(between(() => links.link(OHR, `idp-${name}`, party, SYSTEM, NOW)), `idp-${name}`, s)).toBe(REFUSED);
+    expect(await markerCount('sso_code')).toBe(codes);
+    expect(await linkRows(party)).toBe(1);
+  });
+
+  it('an unlink ends a start made before it though its session is live; a start made after it completes', async () => {
+    const name = `t2110-s${n++}`;
+    const party = await staffer(name, OHR);
+    const sessionId = people[name]!.sessionId;
+    const earlier = await start(mk(), party, sessionId);
+    await links.link(OHR, `idp-${name}-a`, party, SYSTEM, NOW);
+    await links.unlinkParty(OHR, party, SYSTEM, NOW, 'test');
+    expect((await app.services.identity.findSession(sessionId))?.revokedAt).toBeUndefined();
+    expect(await back(mk(), `idp-${name}`, earlier)).toBe(REFUSED);
+    expect(await linkRows(party)).toBe(0);
+    expect(await back(mk(), `idp-${name}`, await start(mk(), party, sessionId))).toMatch(/#code=/);
+    expect(await linkRows(party)).toBe(1);
+  });
+
+  /** A linked staff member and the one-time code of a sign-in (`sign_in`) or of the link that made it (`link`). */
+  async function coded(mode: 'sign_in' | 'link') {
+    const name = `t2110-c${n++}`;
+    const subject = `idp-${name}`;
+    const party = await staffer(name, OHR, 'staff', mode === 'sign_in' ? subject : undefined);
+    const p = pair();
+    const code = mode === 'sign_in' ? (await signIn(OHR, idp(subject), p)).f.slice(5) : (await back(mk(), subject, await start(mk(), party, people[name]!.sessionId, undefined, p))).split('#code=')[1]!;
+    const sessions = async () => (await app.services.identity.listSessions(party)).length;
+    const stored = async () => JSON.parse((await db.query<{ value: string }>("select value from ops.workflow_marker where kind = 'sso_code' and claim = $1", [createHash('sha256').update(code).digest('hex')])).rows[0]!.value) as Record<string, unknown>;
+    const live = async () => (await db.query<{ id: string }>('select id from org.staff_idp_link where party_id = $1 and unlinked_at is null', [party])).rows[0]!.id;
+    return { party, subject, p, code, sessions, stored, live };
+  }
+
+  it.each(['sign_in', 'link'] as const)('a %s code names its live link and gives one session', async (mode) => {
+    const c = await coded(mode);
+    expect((await c.stored())['link']).toBe(await c.live());
+    const before = await c.sessions();
+    expect((await ex(c.code, c.p.verifier)).status).toBe(200);
+    expect((await ex(c.code, c.p.verifier)).status).toBe(401);
+    expect(await c.sessions()).toBe(before + 1);
+  });
+
+  it.each(['sign_in', 'link'] as const)('a %s code whose link was ended and made again is refused', async (mode) => {
+    const c = await coded(mode);
+    await links.unlinkParty(OHR, c.party, SYSTEM, NOW, 'test');
+    await links.link(OHR, c.subject, c.party, SYSTEM, NOW);
+    const before = await c.sessions();
+    expect((await ex(c.code, c.p.verifier)).status).toBe(401);
+    expect(await c.sessions()).toBe(before);
+  });
+
+  it('a code with no link id is refused as stale', async () => {
+    const c = await coded('sign_in');
+    const { link: _link, ...rest } = await c.stored();
+    const code = rand43();
+    await db.query("insert into ops.workflow_marker (kind, subject_id, seq, value, claim) values ('sso_code', $1, 0, $2, $3)", [uuidv7(), JSON.stringify(rest), createHash('sha256').update(code).digest('hex')]);
+    const before = await c.sessions();
+    lines.length = 0;
+    await expect(mk().exchange({ code, verifier: c.p.verifier }, NOW)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(lines.map((l) => (JSON.parse(l) as { reason?: string }).reason)).toContain('exchange_stale');
+    expect(await c.sessions()).toBe(before);
+  });
 });

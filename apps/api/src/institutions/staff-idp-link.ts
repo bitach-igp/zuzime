@@ -6,10 +6,11 @@
 //   sit in two institutions. A repeat of the same link is a no-op.
 // - Insert-only: unlink sets `unlinked_at`; a later link is a new row. The grants allow nothing else.
 // - Every link and unlink writes an audit row. The subject is not copied into it, only the party and institution.
+import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import { inTx } from '../admin/institutions.ts';
 import type { AuditService } from '../audit/service.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { iso } from '../dates.ts';
 
 export interface StaffIdpLink {
@@ -49,6 +50,10 @@ export const checkedSubject = (subject: string): string => {
   if (!isValidSubject(subject)) throw new DomainError('VALIDATION_FAILED', 'The IdP subject must be 1 to 255 characters, without control characters');
   return subject;
 };
+
+/** A transaction-level advisory key in the one-bigint keyspace (apart from the audit chain's two-int4 key): the first 64 bits of a SHA-256. */
+export const linkLockKey = (kind: 'subject' | 'party', ...parts: string[]): string =>
+  BigInt.asIntN(64, BigInt(`0x${createHash('sha256').update(`staff-sso-link:${kind}:${parts.join('\n')}`).digest('hex').slice(0, 16)}`)).toString();
 
 const notLinkedHere = (): DomainError => new DomainError('NOT_FOUND', 'No IdP link of this person at this institution');
 
@@ -98,17 +103,34 @@ export class StaffIdpLinks {
     return true;
   }
 
+  /** Holds the party's link key to the end of `tx`. A link completion takes it before the account row, and so does every other holder of both. */
+  async lockParty(tx: SqlClient, partyId: string): Promise<void> {
+    await tx.query('select pg_advisory_xact_lock($1::bigint)', [linkLockKey('party', partyId.toLowerCase())]);
+  }
+
+  /**
+   * Ends the party's live link in this institution inside `tx`, whose caller holds the party's link key, and answers what writes the end's audit
+   * row, for the caller to run last; undefined when no link was live. The link ends no earlier than it began.
+   */
+  async endLive(institutionId: string, partyId: string, actor: LinkActor, now: Date, reason: string, tx: SqlClient): Promise<(() => Promise<unknown>) | undefined> {
+    const [inst, party] = [institutionId.toLowerCase(), partyId.toLowerCase()];
+    const ended = (await tx.query<{ id: string }>('update org.staff_idp_link set unlinked_at = greatest(linked_at, $3) where institution_id = $1 and party_id = $2 and unlinked_at is null returning id', [inst, party, now])).rows[0];
+    return ended && (() => this.d.audit.record({ actorId: actor.actorId, actorRole: actor.actorRole, action: 'institution.staff.idp_unlink', subject: party, reason, payload: { institutionId: inst, linkId: ended.id } }, now, inTx(tx)));
+  }
+
   /**
    * Ends the party's live link in this institution, whatever its subject, with its audit row in one transaction (T-1816). False when the link
    * was ended before, and then nothing is written; NOT_FOUND when the party never had one here. The link ends no earlier than it began.
+   * The party's link key comes first (T-2110): a link completion holds it, so this waits for one under way and then ends the link it wrote.
    */
   async unlinkParty(institutionId: string, partyId: string, actor: LinkActor, now: Date, reason: string): Promise<boolean> {
     if (!isUuidShape(institutionId) || !isUuidShape(partyId)) throw notLinkedHere();
     const [inst, party] = [institutionId.toLowerCase(), partyId.toLowerCase()];
     return this.d.db.transaction(async (tx) => {
-      const ended = (await tx.query<{ id: string }>('update org.staff_idp_link set unlinked_at = greatest(linked_at, $3) where institution_id = $1 and party_id = $2 and unlinked_at is null returning id', [inst, party, now])).rows[0];
-      if (ended) {
-        await this.d.audit.record({ actorId: actor.actorId, actorRole: actor.actorRole, action: 'institution.staff.idp_unlink', subject: party, reason, payload: { institutionId: inst, linkId: ended.id } }, now, inTx(tx));
+      await this.lockParty(tx, party);
+      const record = await this.endLive(inst, party, actor, now, reason, tx);
+      if (record) {
+        await record();
         return true;
       }
       if (!(await tx.query('select 1 from org.staff_idp_link where institution_id = $1 and party_id = $2 limit 1', [inst, party])).rowCount) throw notLinkedHere();
