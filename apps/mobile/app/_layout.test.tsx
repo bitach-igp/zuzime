@@ -3006,6 +3006,9 @@ describe('TST-PAY-001 a consent owed on a pay step, and back (T-1754, REQ-AUTH-0
     deps.api = {
       ...deps.api,
       club: { getCapabilities: async () => ({ entitlements: {}, features: {} }) },
+      // T-1960: what is read before a send; nothing earlier on it.
+      perDiem: { ...deps.api.perDiem, list: async () => ({ items: [] }) },
+      wallet: { ...deps.api.wallet, listTransactions: async () => ({ items: [] }) },
       legal: { documents: async () => ({ items: [doc] }), mine: async () => ({ accepted: [], pending: accepted ? [] : [{ ...doc, reason: 'material_change' }] }), record: async () => void (accepted = true) },
       pay: {
         listAccounts: async () => ({ items: [{ id: 'a', currency: 'ILS', settled: balance, holds: { minor: '0', currency: 'ILS' }, available: balance }] }),

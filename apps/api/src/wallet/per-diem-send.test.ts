@@ -243,7 +243,7 @@ describe('TST-PAY-001: one record, two bank legs', () => {
     const key = newKey();
     const out = await send(2_500n, key, { note: 'lunch' });
     const r = await row(key);
-    expect(out).toEqual({ id: r.id, state: 'settled', amount: money(2_500n, 'USD'), createdAt: NOW, recipientName: 'Dov L.', note: 'lunch' });
+    expect(out).toEqual({ id: r.id, toPartyId: b.party, state: 'settled', amount: money(2_500n, 'USD'), createdAt: NOW, recipientName: 'Dov L.', note: 'lunch' });
     expect(sim.calls).toEqual(['account', 'move:out', 'move:in']);
     expect([await balance(a), await balance(b)]).toEqual([97_500n, 2_500n]);
     expect(r.state).toBe('settled');
@@ -633,7 +633,7 @@ describe('TST-PAY-003: the sender cancels a held send (T-1924)', () => {
     flags.clear();
 
     const cancelled = await service.cancel(a.party, held.id, later);
-    expect(cancelled).toEqual({ id: held.id, state: 'cancelled', amount: money(20_000n, 'USD'), createdAt: NOW, note: 'rent' });
+    expect(cancelled).toEqual({ id: held.id, toPartyId: b.party, state: 'cancelled', amount: money(20_000n, 'USD'), createdAt: NOW, note: 'rent' });
     expect(await row(key)).toMatchObject({ state: 'cancelled', endedAt: later });
     expect((await row(key)).failureCode).toBeUndefined();
     expect(await service.cancel(a.party, held.id, new Date(later.getTime() + 1_000))).toEqual(cancelled);
@@ -738,7 +738,9 @@ describe('the sender reads their own sends (T-1924)', () => {
     expect(listed).toEqual([second, made]);
     expect(await service.get(a.party, a.enrolment.toUpperCase(), made.id.toUpperCase())).toEqual(made);
     expect(sim.calls).toEqual([]);
-    const text = JSON.stringify(listed, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v));
+    // T-1960: the recipient is named by id, as `toPartyId` and nowhere else.
+    expect([made, ...listed, await service.get(a.party, a.enrolment, made.id)].map((s) => s.toPartyId)).toEqual([b.party, b.party, b.party, b.party]);
+    const text = JSON.stringify(listed, (k, v: unknown) => (k === 'toPartyId' ? undefined : typeof v === 'bigint' ? v.toString() : v));
     const r = await row(key);
     for (const hidden of [a.party, b.party, a.enrolment, b.enrolment, a.account, b.account, r.workflowId, key]) expect(text).not.toContain(hidden);
   });
