@@ -30,7 +30,7 @@ class Problem extends Error {
 
 const ruleFrom = (accountId: string, r: AutoReloadRuleRequest, extra: Partial<AutoReloadRule> = {}): AutoReloadRule => ({ accountId, currency: r.target.currency, enabled: r.enabled, method: r.method, paymentMethodId: r.paymentMethodId, threshold: r.threshold, target: r.target, ...extra });
 
-function setup(opts: { rules?: Record<string, AutoReloadRule>; getError?: Error; setErrors?: Error[]; saved?: { id: string; label: string }[]; capabilities?: AutoReloadDeps['capabilities']; refusals?: Refusals } = {}) {
+function setup(opts: { rules?: Record<string, AutoReloadRule>; getError?: Error; setErrors?: Error[]; saved?: { id: string; label: string }[]; capabilities?: AutoReloadDeps['capabilities']; refusals?: Refusals; onSet?: () => void } = {}) {
   const rules = { ...(opts.rules ?? {}) };
   const sets: { accountId: string; rule: AutoReloadRuleRequest; key: string }[] = [];
   const setErrors = [...(opts.setErrors ?? [])];
@@ -44,6 +44,7 @@ function setup(opts: { rules?: Record<string, AutoReloadRule>; getError?: Error;
     },
     async set(id, rule, key) {
       sets.push({ accountId: id, rule, key });
+      opts.onSet?.();
       const e = setErrors.shift();
       if (e) throw e;
       rules[id] = ruleFrom(id, rule);
@@ -217,6 +218,22 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     expect(w.kept()).toEqual(before);
     expect(w.model.store.get().error).toEqual({ key: 'common.recoveryHold', vars: { until } });
     expect([w.sets.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('%s that arrives after the screen was left moves nobody and reads as refused; back on the screen, a press has its next step', async (code) => {
+    const h = helper();
+    let leave = () => {};
+    const w = await form('save', { refusals: h.refusals, setErrors: [gatedBy(code), gatedBy(code)], onSet: () => leave() });
+    const rule = w.model.store.get().rule;
+    leave = w.model.attach();
+    await w.run();
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
+    const x = w.model.store.get();
+    expect([x.error, x.notice, x.busy, x.rule]).toEqual([{ key: 'common.error.generic' }, undefined, false, rule]);
+    leave = () => {};
+    w.model.attach();
+    await w.run();
+    expect(code === 'CONSENT_REQUIRED' ? h.router.history : w.model.store.get().error).toEqual(code === 'CONSENT_REQUIRED' ? [consentAt(BACK)] : { key: 'common.recoveryHold', vars: { until } });
   });
 
   it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('without the helper %s is answered in the screen\'s own words', async (code) => {

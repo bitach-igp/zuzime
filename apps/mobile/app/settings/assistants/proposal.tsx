@@ -38,6 +38,7 @@ export function ProposalView({ model, initialId }: { model: ProposalModel; initi
   const now = useNow()();
   const th = useTheme();
   const { width } = useWindowDimensions();
+  useEffect(() => model.attach(), [model]);
   useEffect(() => {
     void model.load().then(() => (initialId ? model.open(initialId) : undefined));
   }, [model, initialId]);

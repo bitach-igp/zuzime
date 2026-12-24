@@ -129,6 +129,11 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     expect(read(row.screen)).toContain(row.passes);
   });
 
+  // A model that hears of its screen being left only from the screen: card, eSIM, convert and add money have their own view tests.
+  it.each(['app/settings/assistants/proposal.tsx', 'app/fund/auto-reload.tsx', 'app/connect/[id].tsx'])('%s tells its model when it is left', (screen) => {
+    expect(read(screen)).toContain('useEffect(() => model.attach(), [model]);');
+  });
+
   it('connecting an assistant, which the hold covers, is handed the helper by its screen', () => {
     expect(read('app/connect/connect.model.ts')).toMatch(/refusals\??\.handle\(/);
     expect(read('app/connect/[id].tsx')).toContain('refusals: createRefusals({ gate, router, locale })');

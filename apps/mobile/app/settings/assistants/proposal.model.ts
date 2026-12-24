@@ -142,6 +142,8 @@ export interface ProposalModel {
   approve(): Promise<void>;
   decline(): Promise<void>;
   stepUpDone(): void;
+  /** The screen is up; the returned call says it was left: a refusal of an earlier press then moves nobody. */
+  attach(): () => void;
 }
 
 export function createProposalModel(deps: ProposalDeps): ProposalModel {
@@ -150,6 +152,8 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
   const opened = (id: string) => store.get().current?.id === id;
   /** A proposal that is no longer waiting leaves the list; if it is the opened one, it shows its new state. */
   const settled = (p: MemberIntent) => store.set((s) => ({ ...s, current: s.current?.id === p.id ? p : s.current, items: s.items.filter((x) => x.id !== p.id || p.status === 'pending') }));
+  /** Moves each time the screen is left. */
+  let screen = 0;
   /** The attempt key of an approval that got no answer. */
   let unanswered: string | undefined;
 
@@ -173,6 +177,12 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
 
   return {
     store,
+
+    attach() {
+      return () => {
+        screen += 1;
+      };
+    },
 
     async refresh() {
       await reread();
@@ -215,6 +225,7 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
       const key = s.attemptKey ?? deps.newKey();
       store.patch({ busy: true, attemptKey: key, error: undefined, notice: undefined });
       turn++;
+      const from = screen;
       try {
         // A load proposal names no funding method; the member's card pays, as on Add money.
         const approved = await deps.proposals.approve(id, key, kind === 'load' ? { method: 'card' } : undefined);
@@ -231,7 +242,7 @@ export function createProposalModel(deps: ProposalDeps): ProposalModel {
         // The passkey comes before the approval is sent; an earlier attempt that got no answer is still unanswered.
         if (needsPasskey(e) && current.status !== 'pending') return;
         if (needsPasskey(e)) return store.patch({ needsStepUp: true, ...(unanswered === key ? { error: { key: 'proposal.unknown' } } : {}) });
-        const next = deps.refusals?.handle(e, href('/settings/assistants/proposal', { id }));
+        const next = from === screen ? deps.refusals?.handle(e, href('/settings/assistants/proposal', { id })) : undefined;
         if (next !== undefined) return store.patch({ needsStepUp: false, error: next === 'routed' ? undefined : next });
         const p = problemFor(e) as Exclude<ReturnType<typeof problemFor>, 'stepUp'>;
         if (p === 'gone') return store.patch({ error: { key: 'proposal.gone' } });

@@ -38,6 +38,7 @@ export function AutoReloadView({ model }: { model: AutoReloadModel }) {
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => void model.load(), [model]);
+  useEffect(() => model.attach(), [model]);
 
   if (s.mode === 'off') {
     return (

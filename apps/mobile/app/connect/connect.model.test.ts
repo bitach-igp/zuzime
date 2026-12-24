@@ -134,6 +134,24 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     expect(h.router.history).toEqual([consentAt('/connect/req-1')]);
   });
 
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('%s that arrives after the screen was left moves nobody and reads as refused; back on the screen, a press has its next step', async (code) => {
+    const h = helper();
+    const f = fake({ approve: [gatedBy(code), gatedBy(code)] });
+    let leave = () => {};
+    const agent: AgentApi = { ...f.agent, approveConsent: (id, scopes) => (leave(), f.agent.approveConsent(id, scopes)) };
+    const m = createConnectModel({ agent, id: 'req-1', open: f.open, refusals: h.refusals });
+    await m.load();
+    leave = m.attach();
+    await m.connect();
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
+    const x = m.store.get();
+    expect([x.error, x.redirect, x.busy, x.mode, f.opened]).toEqual(['common.error.generic', undefined, false, 'ready', []]);
+    leave = () => {};
+    m.attach();
+    await m.connect();
+    expect(code === 'CONSENT_REQUIRED' ? h.router.history : m.store.get().error).toEqual(code === 'CONSENT_REQUIRED' ? [consentAt('/connect/req-1')] : 'common.recoveryHold');
+  });
+
   it('without the helper a hold is answered in the screen\'s own words', async () => {
     const f = fake({ approve: [gatedBy('RECOVERY_HOLD')] });
     const m = createConnectModel({ agent: f.agent, id: 'req-1', open: f.open });

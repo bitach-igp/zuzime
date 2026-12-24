@@ -34,6 +34,7 @@ export function ConnectView({ model }: { model: ConnectModel }) {
   const locale = useLocale();
   const th = useTheme();
   useEffect(() => void model.load(), [model]);
+  useEffect(() => model.attach(), [model]);
   const r = s.request;
   // What a press of Connect or Not now answers. When the request is shown they stand beside Connect, at the end of the screen.
   const answers = (

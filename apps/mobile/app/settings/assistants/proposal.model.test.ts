@@ -44,7 +44,7 @@ const noRecipient = (p: MemberIntent): MemberIntent => {
   return rest;
 };
 
-function setup(items: MemberIntent[], opts: { approveErrors?: Error[]; refusals?: Refusals } = {}) {
+function setup(items: MemberIntent[], opts: { approveErrors?: Error[]; refusals?: Refusals; onApprove?: () => void } = {}) {
   const approvals: { id: string; key: string; funding: unknown }[] = [];
   const declines: string[] = [];
   const errors = [...(opts.approveErrors ?? [])];
@@ -59,6 +59,7 @@ function setup(items: MemberIntent[], opts: { approveErrors?: Error[]; refusals?
     },
     async approve(id, key, funding) {
       approvals.push({ id, key, funding });
+      opts.onApprove?.();
       await Promise.resolve();
       const e = errors.shift();
       if (e) throw e;
@@ -632,6 +633,21 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     const w = await opened({ refusals: h.refusals, approveErrors: [new Problem('STEP_UP_REQUIRED', 401)] });
     await w.model.approve();
     expect([w.model.store.get().needsStepUp, h.router.history]).toEqual([true, ['/here']]);
+  });
+
+  it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('%s that arrives after the screen was left moves nobody and reads as refused; back on the screen, a press has its next step', async (code) => {
+    const h = helper();
+    let leave = () => {};
+    const w = await opened({ refusals: h.refusals, approveErrors: [gatedBy(code), gatedBy(code)], onApprove: () => leave() });
+    leave = w.model.attach();
+    await w.model.approve();
+    expect([h.gate.get(), h.router.history]).toEqual([{ pending: false }, ['/here']]);
+    const x = w.model.store.get();
+    expect([x.error, x.approved, x.busy, x.current?.status, x.items.length]).toEqual([{ key: 'common.error.generic' }, undefined, false, 'pending', 1]);
+    leave = () => {};
+    w.model.attach();
+    await w.model.approve();
+    expect(code === 'CONSENT_REQUIRED' ? h.router.history : w.model.store.get().error).toEqual(code === 'CONSENT_REQUIRED' ? [consentAt(BACK)] : { key: 'common.recoveryHold', vars: { until } });
   });
 
   it.each(['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const)('without the helper %s is answered in the screen\'s own words', async (code) => {

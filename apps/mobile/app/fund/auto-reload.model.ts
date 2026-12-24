@@ -68,10 +68,14 @@ export interface AutoReloadModel {
   /** Saves the rule as off, with its amounts kept. */
   turnOff(): Promise<void>;
   stepUpDone(): void;
+  /** The screen is up; the returned call says it was left: a refusal of an earlier press then moves nobody. */
+  attach(): () => void;
 }
 
 export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
   const store = createStore<AutoReloadState>({ mode: 'loading', accounts: [], purse: 'USD', thresholdText: '', targetText: '', method: 'card', savedMethods: [], enabled: false, busy: false, needsStepUp: false });
+  /** Moves each time the screen is left. */
+  let screen = 0;
   const accountFor = (c: Currency): Account | undefined => store.get().accounts.find((a) => a.currency === c);
   /** An edit is a new attempt. */
   const edited = (patch: Partial<AutoReloadState>) => store.patch({ ...patch, attemptKey: undefined, error: undefined, notice: undefined, needsStepUp: false });
@@ -117,12 +121,13 @@ export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
     if (!account) return store.patch({ error: { key: 'common.error.generic' } });
     const key = s.attemptKey ?? deps.newKey();
     store.patch({ busy: true, attemptKey: key, error: undefined, notice: undefined });
+    const asked = screen;
     try {
       const rule = await deps.reload.set(account.id, { enabled, method: s.method, paymentMethodId: s.paymentMethodId, threshold: toWire(threshold), target: toWire(target) }, key);
       show(rule);
       store.patch({ busy: false, needsStepUp: false, attemptKey: undefined, notice: { key: enabled ? 'reload.saved.on' : 'reload.saved.off' } });
     } catch (e) {
-      const next = deps.refusals?.handle(e, '/fund/auto-reload');
+      const next = asked === screen ? deps.refusals?.handle(e, '/fund/auto-reload') : undefined;
       if (next !== undefined) return store.patch({ busy: false, error: next === 'routed' ? undefined : next });
       const p = problemFor(e);
       if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
@@ -171,6 +176,12 @@ export function createAutoReloadModel(deps: AutoReloadDeps): AutoReloadModel {
 
     save: () => submit(true),
     turnOff: () => submit(false),
+
+    attach() {
+      return () => {
+        screen += 1;
+      };
+    },
 
     stepUpDone() {
       store.patch({ needsStepUp: false });
