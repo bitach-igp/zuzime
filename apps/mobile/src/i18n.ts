@@ -230,6 +230,7 @@ const en = {
   'emergency.notReady': 'You can also dial {phone} directly.',
 
   'grants.title': 'Assistants',
+  'grants.entry.hint': 'See what they can do, and revoke access',
   'home.quick.title': 'Quick actions',
   'home.quick.add': 'Add money',
   'home.quick.send': 'Send money',
@@ -635,6 +636,7 @@ const en = {
   'pay.qr.body': 'Show this to get paid. Add an amount to ask for a fixed sum.',
   'pay.qr.label': 'Your Zuz pay code',
   'pay.qr.amount': 'Amount (optional)',
+  'pay.qr.unavailable': "Your pay code can't be shown right now. Sign out and sign in again.",
   'qr.unavailable': 'This code cannot be shown as a picture.',
   'qr.copy': 'Copy code',
   'qr.copied': 'Copied',
@@ -1769,6 +1771,7 @@ const he: Record<CopyKey, string> = {
   'emergency.notReady': 'אפשר גם לחייג ישירות {phone}.',
 
   'grants.title': 'עוזרים',
+  'grants.entry.hint': 'לראות מה הם יכולים לעשות, ולבטל גישה',
   'home.quick.title': 'פעולות מהירות',
   'home.quick.add': 'הוספת כסף',
   'home.quick.send': 'שליחת כסף',
@@ -2198,6 +2201,8 @@ const he: Record<CopyKey, string> = {
   'pay.qr.body': 'הציגו אותו כדי לקבל תשלום. הוסיפו סכום כדי לבקש סכום קבוע.',
   'pay.qr.label': 'קוד התשלום שלכם בזוז',
   'pay.qr.amount': 'סכום (לא חובה)',
+  // DRAFT, unreviewed (T-1952): joins the open Hebrew copy review.
+  'pay.qr.unavailable': 'אי אפשר להציג כרגע את קוד התשלום שלכם. התנתקו והתחברו שוב.',
   // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
   'qr.unavailable': 'אי אפשר להציג את הקוד הזה כתמונה.',
   // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.

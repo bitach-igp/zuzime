@@ -24,6 +24,9 @@
 //
 // A payout the bank has is also read by the worker until it ends (T-2020, `follow.ts`): a final answer goes through `answer`, the path of a message.
 //
+// An institution's payout keeps the person who asked for it, written with its transfer (T-2026); no later step takes another. A payout not yet sent
+// (it has no payout journal) goes only while the checks of its request hold, read again by the run that would send it: `blocked`.
+//
 // `runPayout` is the deterministic body over `PayoutActivities`, so the scheduler (ADR-002) runs it
 // and tests drive it without a vendor; `PayoutService` is both the activities and the HTTP-facing entry.
 import { DomainError, fromWire, money, toWire, type Money } from '@zuz/domain';
@@ -37,6 +40,8 @@ import { openCase } from '../ops/cases.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import type { AccountService } from '../ledger/accounts.ts';
+import type { IdentityRepository } from '../auth/repository.ts';
+import type { StaffOf } from '../institutions/staff-role.ts';
 import type { PostedJournal, PostgresLedger } from '../ledger/post.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
@@ -54,6 +59,8 @@ export const PAYOUT_FLAG = 'payouts.nium';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** `ops.workflow_marker` kind linking a payout (the transfer) to its payee (T-0770; value = the payee id). Older payouts keep an `ops.external_ref` `payee` row (`{payeeId}:{transferId}`), still read as a fallback. */
 const PAYEE_KIND = 'payout_payee';
+/** `ops.workflow_marker` kind: who asked for an institution's payout (T-2026), written with its transfer; value `{role} {partyId}`. */
+const REQUESTER_KIND = 'payout_requester';
 export const PAYOUT_PROVIDER = 'payout';
 export const PAYOUT_JOURNAL_KIND = 'payout';
 export const COOL_OFF_MS = 24 * 60 * 60_000;
@@ -77,9 +84,14 @@ export const HELD_CASE = 'payout_outcome_unknown';
 /**
  * Why a payout is put in front of a person: no answer from the rail for 30 minutes; refused on a later attempt; asked of a provider that is not the bound
  * one; an unanswered attempt too old to repeat; or a payout that keeps failing with an error (`stopped`, T-2005). Or one the bank has that reading does
- * not end (T-2020): still not final after days, a reference the provider does not know, or an answer about another payout or amount.
+ * not end (T-2020): still not final after days, a reference the provider does not know, or an answer about another payout or amount. Or one not sent
+ * that waits for a check of its request with its money set aside (`not_allowed`, T-2026).
  */
-export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs';
+export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs' | 'not_allowed';
+/** A check of a payout's request that does not hold now (T-2026). */
+export type SendBlock = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed';
+/** A payout that waits for one of them this long after its money was set aside goes to a person. */
+export const NOT_ALLOWED_AFTER_MS = 24 * 60 * 60_000;
 /** An error's code as a case may carry it: letters and underscores, or a five-character SQLSTATE; never the error's text. */
 const ERROR_CODE = /^([A-Z_]{1,31}|[0-9A-Z]{5})$/;
 /**
@@ -89,6 +101,8 @@ const ERROR_CODE = /^([A-Z_]{1,31}|[0-9A-Z]{5})$/;
 const ATTEMPT_KIND = 'payout_attempt';
 const REFUSED = 'refused';
 export const UNMATCHED_CASE = 'payout_webhook_unmatched';
+/** Only older rows have this kind (T-1907): nothing opens it, and the ops queue still lists and decides them (T-1766). */
+export const STRANDED_CASE = 'payout_stranded';
 export type PayoutState = 'cooling_off' | 'awaiting_second_approval' | 'submitted' | 'processing' | 'settled' | 'failed' | 'reversed' | 'rejected' | 'cancelled';
 /** A second finance member rejected the payout: the transfer fails with this code before anything moved. */
 export const REJECTED = 'REJECTED';
@@ -161,6 +175,10 @@ export interface PayoutActivities {
    * When the money is no longer there (spent before the reserve, on a run that resumes) the payout is failed and returned.
    */
   reserve(transfer: Transfer, input: PayoutInput, now: Date): Promise<Transfer | undefined>;
+  /** False for an institution's payout with no requester recorded: it does not go on. */
+  hasRequester(transfer: Transfer): Promise<boolean>;
+  /** The check of the request that keeps a payout not yet sent from being sent now; undefined when every one holds. */
+  blocked(transfer: Transfer, now: Date): Promise<SendBlock | undefined>;
   /** The 24 hours passed: the transfer leaves the hold and goes on to the approval and the rail. Undefined when another run has just released it, and goes on with it. */
   release(transfer: Transfer, now: Date): Promise<Transfer | undefined>;
   /** Approved, or no second approver needed. Opens the request on the first ask. Undefined when another run has just written the asker's approval and goes on, or has ended the payout. */
@@ -180,7 +198,7 @@ export interface PayoutActivities {
   /** A final status the rail sent for this payout before its reference was recorded. */
   keptOutcome(transfer: Transfer, payoutId: string): Promise<{ status: 'settled' | 'failed'; failureReason?: string } | undefined>;
   /** The journal (from the reserve, or the wallet when nothing was reserved → partner_settlement) and the vendor pull, both keyed by the workflow id. `answersRequest`: the payer reads a refusal in the answer to their request, so it sends no notice. */
-  submit(transfer: Transfer, input: PayoutInput, workflowId: string, now: Date, answersRequest?: boolean): Promise<{ transfer: Transfer; payout?: VendorPayout }>;
+  submit(transfer: Transfer, input: PayoutInput, workflowId: string, now: Date, answersRequest?: boolean): Promise<{ transfer: Transfer; payout?: VendorPayout; blocked?: SendBlock }>;
   /** The rail's final answer: settles or fails the payout, and answers it as it ended. An answer that disagrees with that end opens a case. */
   answer(transfer: Transfer, a: RailAnswer, now: Date): Promise<Transfer>;
 }
@@ -201,7 +219,9 @@ export interface PayoutRun {
   workflowId: string;
   transfer: Transfer;
   /** Why the run stopped short of the vendor, when it did. */
-  waiting?: 'cooling_off' | 'approval' | 'review' | 'switched_off' | 'rail_down';
+  waiting?: 'cooling_off' | 'approval' | 'review' | 'switched_off' | 'rail_down' | 'not_allowed';
+  /** With `not_allowed`: the check that did not hold. Absent when the payout has no requester recorded. */
+  blocked?: SendBlock;
   /** What the rail said to this run; absent when it was not asked. A run that throws has it on its error (`railSaid`). */
   rail?: RailSaid;
   replayed: boolean;
@@ -217,6 +237,7 @@ export async function runPayout(a: PayoutActivities, input: PayoutInput, workflo
   if (TERMINAL_STATES.has(t.state)) return { workflowId, transfer: t, replayed };
   const returned = await a.finishReturned(t, now);
   if (returned) return { workflowId, transfer: returned, replayed };
+  if (!(await a.hasRequester(t))) return { workflowId, transfer: t, waiting: 'not_allowed', replayed };
   // At the rail already, whatever the state says: it is recorded as sent and its webhook finishes it. Otherwise (a `submitted` payout with no
   // vendor ref) the rail was down, or its answer was lost: it is asked again under the same key below (the journal is posted once, the vendor
   // makes one payout).
@@ -234,6 +255,9 @@ export async function runPayout(a: PayoutActivities, input: PayoutInput, workflo
     // reserve) is reserved now, or failed if the money has gone.
     const gone = await a.reserve(t, input, now);
     if (gone) return { workflowId, transfer: gone, replayed };
+    // A member's is left cooling off while a check does not hold, so they can still cancel it. An institution's goes on to its approver.
+    const held = input.source.kind === 'member' ? await a.blocked(t, now) : undefined;
+    if (held) return { workflowId, transfer: t, waiting: 'not_allowed', blocked: held, replayed };
     const released = await a.release(t, now);
     if (!released || TERMINAL_STATES.has(released.state)) return { workflowId, transfer: released ?? (await a.current(t)) ?? t, replayed };
     t = released;
@@ -265,6 +289,7 @@ export async function runPayout(a: PayoutActivities, input: PayoutInput, workflo
     throw e;
   }
   t = r.transfer;
+  if (r.blocked) return { workflowId, transfer: t, waiting: 'not_allowed', blocked: r.blocked, replayed };
   // Nothing was asked of the rail: it ended while it was being sent, another run is asking, or it is held because it may not be asked for again.
   if (!r.payout) return { workflowId, transfer: t, ...(!TERMINAL_STATES.has(t.state) && (await a.isHeld(t)) ? { waiting: 'review' as const } : {}), replayed };
   const { payoutId, status, failureReason } = r.payout;
@@ -356,9 +381,12 @@ interface Deps {
   flags: FeatureFlags;
   provider: string;
   /** An institution's payout waits on its KYB decision (T-0621); a member's does not. */
-  kyb: Pick<KybGate, 'require'>;
+  kyb: Pick<KybGate, 'require' | 'allows'>;
   /** An institution pays out only to its own verified account (T-0623, REQ-INS-012). */
   payoutAccounts: Pick<PayoutAccounts, 'requirePayee'>;
+  /** The requester's account recovery hold, and for an institution's payout their staff row, read before it is sent (T-2026). */
+  identity: Pick<IdentityRepository, 'getRestriction'>;
+  staffOf: StaffOf;
 }
 
 interface PayeeRow {
@@ -394,7 +422,8 @@ export class PayoutService implements PayoutActivities {
     if (existing) {
       if (existing.kind !== 'payout' || existing.fromPartyId !== partyId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
       // An ended payout is answered as it ended, also one that ended with no payee recorded.
-      if (this.d.transfers.isTerminal(existing)) return { ...(await this.view(existing)), newPayee: false };
+      // So is one with no requester recorded: whoever repeats it does not become its requester (T-2026).
+      if (this.d.transfers.isTerminal(existing) || !(await this.hasRequester(existing))) return { ...(await this.view(existing)), newPayee: false };
       const input = await this.inputFor(existing);
       return { ...(await this.view((await runPayout(this, input, key, now, true)).transfer)), newPayee: false };
     }
@@ -454,18 +483,25 @@ export class PayoutService implements PayoutActivities {
   // ---- activities ----
 
   async begin(input: PayoutInput, workflowId: string, now: Date): Promise<Transfer> {
-    const t = await this.d.transfers.create({ idempotencyKey: workflowId, kind: 'payout', fromPartyId: input.partyId, amount: input.amount, note: input.reference }, now);
+    // An institution's requester, and its payee, are written with the transfer (T-2026): a run that stops right after it can still go on, under
+    // that person's name. A call that finds the transfer writes neither.
+    const source = input.source;
+    const record = source.kind === 'institution'
+      ? async (tx: SqlClient, id: string) => {
+          await putMarker(tx, { kind: REQUESTER_KIND, subjectId: id, value: `${source.requesterRole} ${source.requestedBy}` });
+          await putMarker(tx, { kind: PAYEE_KIND, subjectId: id, value: input.payeeId });
+        }
+      : undefined;
+    const t = await this.d.transfers.create({ idempotencyKey: workflowId, kind: 'payout', fromPartyId: input.partyId, amount: input.amount, note: input.reference }, now, undefined, record);
     // T-1906: the transfer answered under the key must be this payer's payout, for this amount and reference, before anything is stored
     // beside it or driven. The first payee recorded stands.
     if (t.kind !== 'payout' || t.fromPartyId !== input.partyId) throw keyTaken();
     if (t.amount.minor !== input.amount.minor || t.amount.currency !== input.amount.currency || (t.note ?? '') !== input.reference) throw keyTaken();
     if (!(await putMarker(this.d.db, { kind: PAYEE_KIND, subjectId: t.id, seq: 0, value: input.payeeId })) && (await getMarker(this.d.db, PAYEE_KIND, t.id)) !== input.payeeId) throw keyTaken();
-    // An institution payout's approval is asked for now, before any cool-off, so it records who asked (T-0628):
-    // the worker's sweep rebuilds the requester from it, and without it named the institution, which let the
-    // person who asked approve their own withdrawal. The request counts as their approval; a cool-off still
-    // keeps a second approver from deciding until it ends.
+    // An institution payout's approval is asked for now, before any cool-off, in the name of the requester recorded with the
+    // transfer (T-2026). The request counts as their approval; a cool-off still keeps a second approver from deciding until it ends.
     // One that has ended is asked for no more.
-    if (input.source.kind === 'institution' && !this.d.transfers.isTerminal(t)) {
+    if (input.source.kind === 'institution' && !this.d.transfers.isTerminal(t) && (await this.hasRequester(t))) {
       try {
         await this.requestApproval(t, input, now);
       } catch (e) {
@@ -545,6 +581,23 @@ export class PayoutService implements PayoutActivities {
     }
   }
 
+  async hasRequester(transfer: Transfer): Promise<boolean> {
+    return (await this.sourceOf(transfer)) !== undefined;
+  }
+
+  async blocked(transfer: Transfer, now: Date): Promise<SendBlock | undefined> {
+    const source = await this.sourceOf(transfer);
+    if (!source) return undefined;
+    const institutionId = transfer.fromPartyId!;
+    const requester = source.kind === 'institution' ? source.requestedBy : institutionId;
+    const hold = await this.d.identity.getRestriction(requester);
+    if (hold && Date.parse(hold.until) > now.getTime()) return 'recovery_hold';
+    if (source.kind === 'member') return undefined;
+    const staff = await this.d.staffOf(requester);
+    if (staff?.institutionId !== institutionId || staff.role !== 'finance') return 'not_finance_staff';
+    return (await this.d.kyb.allows(institutionId, 'payouts')) ? undefined : 'kyb_closed';
+  }
+
   async atRail(transfer: Transfer): Promise<boolean> {
     // Any provider's ref counts: a payout the old rail took before the market changed provider is at a rail, and sending it again on the new one could pay twice.
     return (await this.d.db.query(`select 1 from ops.external_ref where entity_type = 'transfer' and entity_id = $1`, [transfer.id])).rows.length > 0;
@@ -619,12 +672,12 @@ export class PayoutService implements PayoutActivities {
   }
 
   /**
-   * Opens the payout's case, under its row's lock: one under the payout's key, whatever its reason, and one of its own for `stopped`, so that neither hides
-   * the other. `none`, and nothing opened, for a payout that has ended, or whose last step (its row's, a journal's, the end of its cool-off, its approval's
+   * Opens the payout's case, under its row's lock: one under the payout's key, whatever its reason, and one of its own for `stopped` and for
+   * `not_allowed`, so that none hides another. `none`, and nothing opened, for a payout that has ended, or whose last step (its row's, a journal's, the end of its cool-off, its approval's
    * decision or expiry) is younger than `after`. A case that is there already, open or decided, stands (`there`). `reference`: the rail's id of the payout.
    */
-  async openHeldCase(transfer: Transfer, reason: HeldReason, now: Date, about: { error?: unknown; after?: number; reference?: string } = {}): Promise<'opened' | 'there' | 'none'> {
-    const { after = 0, reference } = about;
+  async openHeldCase(transfer: Transfer, reason: HeldReason, now: Date, about: { error?: unknown; after?: number; reference?: string; check?: SendBlock } = {}): Promise<'opened' | 'there' | 'none'> {
+    const { after = 0, reference, check } = about;
     const provider = (await this.providerOf(transfer)) ?? this.d.provider;
     const code = (about.error as { code?: unknown } | undefined)?.code;
     return this.d.db.transaction(async (tx) => {
@@ -641,9 +694,9 @@ export class PayoutService implements PayoutActivities {
       }
       const opened = await openCase(tx, {
         kind: HELD_CASE,
-        dedupeKey: `${HELD_CASE}:${transfer.id}${reason === 'stopped' ? ':stopped' : ''}`,
+        dedupeKey: `${HELD_CASE}:${transfer.id}${reason === 'stopped' || reason === 'not_allowed' ? `:${reason}` : ''}`,
         severity: 'high',
-        payload: { reason, transferId: transfer.id, amount: toWire(transfer.amount), provider, ...(reference ? { reference } : {}), ...(typeof code === 'string' && ERROR_CODE.test(code) ? { code } : {}), runbook: 'RUN-01', summary: `A payout for a person to check (${reason.replace(/_/g, ' ')})` },
+        payload: { reason, ...(check ? { check } : {}), transferId: transfer.id, amount: toWire(transfer.amount), provider, ...(reference ? { reference } : {}), ...(typeof code === 'string' && ERROR_CODE.test(code) ? { code } : {}), runbook: 'RUN-01', summary: `A payout for a person to check (${reason.replace(/_/g, ' ')})` },
         now,
       });
       return opened ? 'opened' : 'there';
@@ -845,15 +898,23 @@ export class PayoutService implements PayoutActivities {
     return undefined;
   }
 
-  /** The payout's approval request, made once per transfer; a later call finds the first, with its requester. */
-  private requestApproval(transfer: Transfer, input: PayoutInput, now: Date) {
-    const requestedBy = input.source.kind === 'institution' ? { partyId: input.source.requestedBy, role: input.source.requesterRole } : { partyId: input.partyId, role: 'member' };
-    const scope = input.source.kind === 'institution' ? input.partyId : 'platform';
+  /**
+   * The payout's approval request, made once per transfer; a later call finds the first, with its requester. The requester is the one recorded for
+   * the payout, never the one a later caller names (T-2026).
+   */
+  private async requestApproval(transfer: Transfer, input: PayoutInput, now: Date) {
+    const source = await this.sourceOf(transfer);
+    if (!source) throw noRequester();
+    const requestedBy = source.kind === 'institution' ? { partyId: source.requestedBy, role: source.requesterRole } : { partyId: input.partyId, role: 'member' };
+    const scope = source.kind === 'institution' ? input.partyId : 'platform';
     return this.d.approvals.request({ kind: 'payout', subject: transfer.id, scope, requestedBy, amount: input.amount, payload: { payeeLast4: input.payee.iban.slice(-4), reference: input.reference } }, now);
   }
 
-  async submit(transfer: Transfer, input: PayoutInput, workflowId: string, now: Date, answersRequest = false): Promise<{ transfer: Transfer; payout?: VendorPayout }> {
+  async submit(transfer: Transfer, input: PayoutInput, workflowId: string, now: Date, answersRequest = false): Promise<{ transfer: Transfer; payout?: VendorPayout; blocked?: SendBlock }> {
     let t = transfer;
+    // The payout journal is what makes it sent: one that has it is followed and finished whatever the checks say (T-2026).
+    const blocked = (await payoutJournals(this.d.db, t)).settle ? undefined : await this.blocked(t, now);
+    if (blocked) return { transfer: (await this.d.transfers.get(t.id))!, blocked };
     const sent = await this.postPayout(t, input, now);
     // It ended before the journal (another run's cancel, refusal or expiry), or while an earlier journal was being answered: the rail is not asked.
     const back = await this.over(t, now);
@@ -1150,9 +1211,11 @@ export class PayoutService implements PayoutActivities {
    * workflow at once (journal, then the rail); reject fails the transfer with REJECTED before anything
    * moved. The requester cannot decide their own payout (one decision per person); the same person
    * approving again is a no-op that answers the payout as it stands. `check` runs inside the decision's transaction, after the request
-   * row is locked (the approval service's hook; its expiry write stays its own), and what it throws records no decision.
+   * row is locked (the approval service's hook; its expiry write stays its own), and what it throws records no decision. An approval
+   * needs payouts on, as a new request does (T-2026); a rejection does not.
    */
   async decide(transferId: string, institutionId: string, by: { partyId: string; role: 'finance' | 'org_admin' }, decision: 'approve' | 'reject', now: Date, reason?: string, check?: (tx: SqlClient) => Promise<void>): Promise<Transfer> {
+    if (decision === 'approve') await this.requireOn();
     const t = /^[0-9a-f-]{36}$/i.test(transferId) ? await this.d.transfers.get(transferId) : undefined;
     // Another institution's payout, or a member's, is not found: its existence is not this caller's to confirm.
     if (!t || t.kind !== 'payout' || t.fromPartyId !== institutionId) throw new DomainError('NOT_FOUND', 'Payout not found');
@@ -1177,7 +1240,7 @@ export class PayoutService implements PayoutActivities {
    */
   async cancel(transferId: string, partyId: string, now: Date): Promise<PayoutView> {
     const t = /^[0-9a-f-]{36}$/i.test(transferId) ? await this.d.transfers.get(transferId) : undefined;
-    if (!t || t.kind !== 'payout' || t.fromPartyId !== partyId || (await this.sourceOf(t)).kind !== 'member') throw new DomainError('NOT_FOUND', 'Payout not found');
+    if (!t || t.kind !== 'payout' || t.fromPartyId !== partyId || (await this.sourceOf(t))?.kind !== 'member') throw new DomainError('NOT_FOUND', 'Payout not found');
     if (t.state === 'cancelled') {
       // Nothing is posted for an ended payout, so a reserve that stands here is returned as it is.
       const { reserve } = await payoutJournals(this.d.db, t);
@@ -1311,24 +1374,35 @@ export class PayoutService implements PayoutActivities {
     const payeeId = await this.payeeIdOf(t.id);
     const row = payeeId ? (await this.d.db.query<PayeeRow>('select id, iban, iban_last4, name, bank_code, first_settled_at from ops.payee where id = $1', [payeeId])).rows[0] : undefined;
     if (!row) throw new DomainError('NOT_FOUND', 'Payee not found for this payout');
-    return { partyId: t.fromPartyId!, source: await this.sourceOf(t), payeeId: row.id, payee: { iban: row.iban, name: row.name }, amount: money(t.amount.minor, 'ILS'), reference: t.note ?? '' };
+    const source = await this.sourceOf(t);
+    if (!source) throw noRequester();
+    return { partyId: t.fromPartyId!, source, payeeId: row.id, payee: { iban: row.iban, name: row.name }, amount: money(t.amount.minor, 'ILS'), reference: t.note ?? '' };
   }
 
-  /** An institution's payout is the one whose from party is an institution; its requester is the approval's. */
-  private async sourceOf(t: Transfer): Promise<PayoutSource> {
-    const r = await this.d.db.query<{ requested_by: string | null }>(
-      `select (select a.requested_by from ops.approval_request a where a.kind = 'payout' and a.subject = $2) as requested_by from org.institution i where i.id = $1`,
-      [t.fromPartyId, t.id],
+  /**
+   * An institution's payout is the one whose from party is an institution. Its requester is the one recorded with its transfer (T-2026), else, for a
+   * payout from before that record, the approval request's. Undefined when neither names one.
+   */
+  private async sourceOf(t: Transfer): Promise<PayoutSource | undefined> {
+    const r = await this.d.db.query<{ recorded: string | null; requested_by: string | null }>(
+      `select (select m.value from ops.workflow_marker m where m.kind = '${REQUESTER_KIND}' and m.subject_id = $3::uuid and m.seq = 0) as recorded,
+              (select a.requested_by from ops.approval_request a where a.kind = 'payout' and a.subject = $2) as requested_by
+         from org.institution i where i.id = $1`,
+      [t.fromPartyId, t.id, t.id],
     );
     const row = r.rows[0];
     if (!row) return { kind: 'member' };
-    return { kind: 'institution', requestedBy: row.requested_by ?? t.fromPartyId!, requesterRole: 'finance' };
+    if (row.recorded) {
+      const [role, partyId] = row.recorded.split(' ');
+      return { kind: 'institution', requestedBy: partyId!, requesterRole: role as 'finance' | 'org_admin' };
+    }
+    return row.requested_by ? { kind: 'institution', requestedBy: row.requested_by, requesterRole: 'finance' } : undefined;
   }
 
   /**
    * Payouts whose wait is over (a cooling-off that ended, an approval that landed), those whose money went back and are still to be ended, and those
    * whose run stopped (T-2005): the last only once the row has not changed for five minutes, so a request still running is left alone. An institution's
-   * is listed only with its approval request, which names who asked; one whose requester's own approval is still to be written goes on with it. Least recently tried first, then oldest.
+   * with no approval request yet is among them, as is one whose requester's own approval is still to be written. Least recently tried first, then oldest.
    */
   async resumable(now: Date, limit = 100): Promise<Transfer[]> {
     const r = await this.d.db.query<{ id: string }>(
@@ -1345,10 +1419,10 @@ export class PayoutService implements PayoutActivities {
           or (t.state = 'pending_hold' and t.hold_releases_at > $1
               and not exists (select 1 from ledger.journal j where j.idempotency_key = t.idempotency_key || ':reserve'))
           or (t.state in ('created', 'pending') and t.journal_id is null and a.status = 'approved' and (t.state = 'pending' or i.id is not null or t.updated_at <= $4))
-          or (t.state in ('created', 'pending') and t.journal_id is null and i.id is null and (a.id is null or a.status = 'pending') and t.updated_at <= $4)
+          or (t.state in ('created', 'pending') and t.journal_id is null and (a.id is null or (i.id is null and a.status = 'pending')) and t.updated_at <= $4)
           or (t.state = 'created' and i.id is not null and a.status = 'pending' and t.updated_at <= $4
               and not exists (select 1 from ops.approval_decision d where d.request_id = a.id))
-          or (t.state = 'submitted' and t.journal_id is null and (i.id is null or a.id is not null) and t.updated_at <= $4
+          or (t.state = 'submitted' and t.journal_id is null and t.updated_at <= $4
               -- One that waits for its second person, with its money set aside, is left to that person.
               and (a.status is distinct from 'awaiting_second_approval' or a.expires_at <= $1
                 or not exists (select 1 from ledger.journal j where j.idempotency_key = t.idempotency_key || ':reserve')))
@@ -1384,10 +1458,13 @@ export class PayoutService implements PayoutActivities {
     const t = (await this.d.transfers.get(listed.id))!;
     if (this.d.transfers.isTerminal(t)) return { workflowId, transfer: t, replayed: true };
     const posted = await payoutJournals(this.d.db, t);
-    // Nothing was set aside for a member's, or for an institution's that has no approval yet: it goes on for a day while its payee is known, and else
-    // ends, unless another run has reserved or sent it.
-    if (!posted.settle && !posted.reserve && t.state !== 'pending_hold' && ((await this.sourceOf(t)).kind === 'member' || !(await this.d.approvals.find('payout', t.id))?.approvals)) {
-      if (now.getTime() - Date.parse(t.createdAt) >= GOES_ON_WITHIN_MS || (await this.payeeIdOf(t.id)) === undefined) {
+    const source = await this.sourceOf(t);
+    // Nothing was set aside for a member's, for an institution's that has no approval yet, or for an approved one that a check keeps from being sent:
+    // it goes on for a day while its payee is known, and else ends, unless another run has reserved or sent it.
+    if (!posted.settle && !posted.reserve && t.state !== 'pending_hold') {
+      const req = source?.kind === 'institution' ? await this.d.approvals.find('payout', t.id) : undefined;
+      const stays = req?.approvals && !(req.status === 'approved' && (await this.blocked(t, now)));
+      if (!stays && (now.getTime() - Date.parse(t.createdAt) >= GOES_ON_WITHIN_MS || (await this.payeeIdOf(t.id)) === undefined)) {
         const ended = (await this.expireIfDue(t, now)) ?? (await this.unfunded(t, now, 'PAYOUT_FAILED', 'stopped before any money was set aside'));
         return { workflowId, transfer: ended ?? (await this.d.transfers.get(t.id))!, replayed: true };
       }
@@ -1395,10 +1472,23 @@ export class PayoutService implements PayoutActivities {
     // An ending that is due comes first: a run would ask for an approval that has run out once more.
     const ended = (await this.finishReturned(t, now)) ?? (posted.settle ? undefined : await this.expireIfDue(t, now));
     if (ended) return { workflowId, transfer: ended, replayed: true };
-    if (askRail && (posted.settle || (await this.d.flags.isOn(PAYOUT_FLAG)))) return runPayout(this, await this.inputFor(t), workflowId, now);
+    // No requester is recorded: it waits for the day's end above.
+    if (!source) return { workflowId, transfer: t, waiting: 'not_allowed', replayed: true };
+    if (askRail && (posted.settle || (await this.d.flags.isOn(PAYOUT_FLAG)))) {
+      const run = await runPayout(this, await this.inputFor(t), workflowId, now);
+      if (run.blocked) await this.openNotAllowed(run.transfer, run.blocked, now);
+      return run;
+    }
     // The rail is down, or payouts are off and this one was not sent: it waits where it stands, and a reserve that is due is posted.
     const gone = t.state === 'pending_hold' ? await this.reserve(t, await this.inputFor(t), now) : undefined;
     return { workflowId, transfer: gone ?? t, ...(gone ? {} : { waiting: askRail ? ('switched_off' as const) : ('rail_down' as const) }), replayed: true };
+  }
+
+  /** One that waits for a check of its request a day after its money was set aside goes to a person, once. No money moves by the case (T-2026). */
+  private async openNotAllowed(transfer: Transfer, check: SendBlock, now: Date): Promise<void> {
+    const aside = await this.d.db.query<{ effective_at: string | Date }>(`select effective_at from ledger.journal where idempotency_key = $1`, [reserveKey(transfer.idempotencyKey)]);
+    if (!aside.rows[0] || now.getTime() - new Date(aside.rows[0].effective_at).getTime() < NOT_ALLOWED_AFTER_MS) return;
+    await this.openHeldCase(transfer, 'not_allowed', now, { check });
   }
 
   private async payeeIdOf(transferId: string): Promise<string | undefined> {
@@ -1415,12 +1505,13 @@ export class PayoutService implements PayoutActivities {
   /** A push to each of the payer's devices, at any hour; the gate finds them and puts each one's id in the key. `reason` is passed on as a code only: the rail can answer in its own words. */
   private async tellPayer(t: Transfer, template: string, step: 'checking' | 'failed', now: Date, reason?: string): Promise<void> {
     // An institution has no devices; its finance staff see the payout in the console's payout list (I09).
-    if ((await this.sourceOf(t)).kind === 'institution') return;
+    if ((await this.sourceOf(t))?.kind !== 'member') return;
     const code = reason === undefined || REASON_CODE.test(reason) ? reason : 'PAYOUT_FAILED';
     await this.d.noticeGate.send(t.fromPartyId!, { channel: 'push', template, data: { ...(code ? { reason: code } : {}), transferId: t.id }, amount: t.amount, category: 'money' }, noticeKey(t, t.idempotencyKey, step), now);
   }
 }
 
+const noRequester = () => new DomainError('IDEMPOTENCY_CONFLICT', 'No requester is recorded for this payout');
 const keyTaken = () => new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
 
 function mapPayoutError(e: unknown): Error {

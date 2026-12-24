@@ -151,6 +151,8 @@ export interface InstitutionStaffRow {
   role: InstitutionStaffRole;
   active: boolean;
   phoneMasked?: string | undefined;
+  /** A live institution sign-in link here (T-1817). The staff list answers it. */
+  ssoLinked?: boolean | undefined;
 }
 export interface StaffGrantRow {
   id: string;
@@ -182,7 +184,7 @@ export interface DepositInput {
 }
 
 /** The ops queue (A12, T-0930/T-0931): every ops case that is not a compliance alert. */
-export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched' | 'load_credit_refused' | 'load_unknown' | 'load_returned_after_release' | 'load_paid_twice' | 'load_paid_after_expiry' | 'load_paid_after_failure' | 'load_member_closed' | 'load_member_closed_refund_failed' | 'load_member_closed_returned' | 'load_account_conflict' | 'us_fee_collection' | 'us_funding_failed';
+export type OpsCaseKind = 'suspense' | 'deposit_not_on_statement' | 'payout_account_mismatch' | 'balance_break' | 'system_total_break' | 'unbalanced_journal' | 'kyb_application' | 'subaccount_owner_failed' | 'card_dispute' | 'fx_conversion_unclear' | 'per_diem_move_stuck' | 'per_diem_move_resume_blocked' | 'per_diem_credit_stuck' | 'allowance_rail_conflict' | 'allowance_resume_blocked' | 'allowance_payment_conflict' | 'allowance_late_leg' | 'perdiem_owner_rejected' | 'per_diem_open_unconfirmed' | 'per_diem_closure_blocked' | 'projection_break' | 'projection_stale' | 'projection_row_changed' | 'projection_authorization_rejected' | 'projection_authorization_unavailable' | 'projection_authorization_failing' | 'payout_outcome_unknown' | 'payout_webhook_unmatched' | 'load_credit_refused' | 'load_unknown' | 'load_returned_after_release' | 'load_paid_twice' | 'load_paid_after_expiry' | 'load_paid_after_failure' | 'load_member_closed' | 'load_member_closed_refund_failed' | 'load_member_closed_returned' | 'load_account_conflict' | 'us_fee_collection' | 'us_funding_failed' | 'payout_stranded' | 'fx_rate_deviation' | 'platform_fee_charge_unconfirmed' | 'subaccount_quota_full' | 'membership_orphan_subscription' | 'apple_revoke_failed';
 export type OpsCaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
 export interface OpsCase {
   id: string;
@@ -513,6 +515,8 @@ export interface AdminData {
   assignInstitutionStaff(institutionId: string, input: AddStaffInput, key: string, by: AdminActor, now: Date): Promise<{ staff?: InstitutionStaffRow; grant?: StaffGrantRow }>;
   /** Removing someone already removed succeeds. */
   removeInstitutionStaff(institutionId: string, partyId: string, reason: string, by: AdminActor, now: Date): Promise<void>;
+  /** Ends their institution sign-in link and every session of theirs (T-1817); `unlinked` is false when the link had ended before. */
+  unlinkInstitutionStaffSso(institutionId: string, partyId: string, reason: string, by: AdminActor, now: Date): Promise<{ unlinked: boolean; sessionsRevoked: number }>;
   /** An admin other than the asker; `applied` is false while the grant still needs another approval. */
   approveStaffGrant(grantId: string, by: AdminActor, now: Date): Promise<{ applied: boolean }>;
   /** Zuz finance records a statement line; it is the first of two approvals (REQ-INS-007). */

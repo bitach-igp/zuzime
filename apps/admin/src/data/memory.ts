@@ -84,7 +84,8 @@ const seedBindings = (): ProviderBinding[] =>
 
 const seedFlags = (): FlagState[] => (flagsRegistry as { key: string; defaultProd: boolean }[]).map((f) => ({ key: f.key, on: f.defaultProd, gatesTicked: f.defaultProd ? gatesFor(f.key).map((g) => g.id) : [] }));
 
-export function memoryAdminData(): AdminData {
+/** `ssoLinked`: the party ids who hold an institution sign-in link when they are made staff; the console itself cannot make one. */
+export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): AdminData {
   const customers = seedCustomers();
   const alerts = seedAlerts(customers);
   const pendingQualifications = [{ partyId: customers[0]!.partyId, revision: 1, requestedAt: T0, category: 'yeshiva_student', program: 'Mir', israelConnection: 'My brother serves in the army and I study in Jerusalem.' }];
@@ -138,6 +139,8 @@ export function memoryAdminData(): AdminData {
   const applyRole = (i: InstitutionDetail, partyId: string, role: StaffGrantRow['role']) => {
     const member = { partyId, role, active: true, phoneMasked: `•••• ${customers.find((c) => c.partyId === partyId)!.phone.slice(-4)}` };
     const at = i.staff.findIndex((s) => s.partyId === partyId);
+    const ssoLinked = i.staff[at]?.ssoLinked ?? (seed.ssoLinked?.includes(partyId) ? true : undefined);
+    if (ssoLinked !== undefined) Object.assign(member, { ssoLinked });
     if (!i.staff[at]?.active) i.activeStaff += 1;
     if (at < 0) i.staff.push(member);
     else i.staff[at] = member;
@@ -411,6 +414,16 @@ export function memoryAdminData(): AdminData {
       member.active = false;
       i.activeStaff -= 1;
       log(by, 'institution.staff.remove', partyId, now, reason);
+    },
+    async unlinkInstitutionStaffSso(institutionId, partyId, reason, by, now) {
+      requireAdmin(by);
+      const member = institutionOf(institutionId).staff.find((s) => s.partyId === partyId);
+      if (member?.ssoLinked === undefined) throw new AdminDataError('NOT_FOUND', 'No sign-in link for this member here');
+      const unlinked = member.ssoLinked;
+      member.ssoLinked = false;
+      if (unlinked) log(by, 'institution.staff.idp_unlink', partyId, now, reason);
+      // There are no sessions here: one stands for those the API ends.
+      return { unlinked, sessionsRevoked: unlinked ? 1 : 0 };
     },
     async approveStaffGrant(grantId, by, now) {
       requireAdmin(by);

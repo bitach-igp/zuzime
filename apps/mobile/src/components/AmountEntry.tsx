@@ -27,6 +27,15 @@ export const problemWords = (p: { key: CopyKey; vars?: Record<string, string | n
 export const amountSize = (text: string, base: number, width: number, fontScale: number): number =>
   fitFontSize({ text, base, width, fontScale, min: 1 });
 
+/** An amount of this many whole digits or more is hard to count in the input, where it has no separators. */
+const LONG = 7;
+/** What is typed, with separators, or nothing where it is short or is not a plain number. Text only: no number is made of it. */
+function groupedLong(value: string): string | undefined {
+  const m = /^(\d+|\d{1,3}(?:,\d{3})+)(\.\d*)?$/.exec(value.trim());
+  const whole = m?.[1]!.replace(/,/g, '');
+  return whole && whole.length >= LONG ? `${whole.replace(/\B(?=(\d{3})+$)/g, ',')}${m![2] ?? ''}` : undefined;
+}
+
 export interface AmountEntryProps {
   currency: Currency;
   value: string;
@@ -61,6 +70,11 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
   const room = width - 2 * th.layout.gutter.mobile - 2 * CARET;
   const size = amountSize(`${sign}${value || '0'}`, type.fontSize, room, fontScale);
   const digits = { fontSize: size, lineHeight: scaledLineHeight(Math.ceil((size * type.lineHeight) / type.fontSize), fontScale), letterSpacing: (size * type.letterSpacing) / type.fontSize };
+
+  const long = groupedLong(value);
+  const grouped = long === undefined ? undefined : `${sign}${long}`;
+  const small = th.typography.label;
+  const groupedSize = grouped === undefined ? small.fontSize : amountSize(grouped, small.fontSize, room, fontScale);
 
   // iOS reads no live region.
   useEffect(() => {
@@ -122,6 +136,11 @@ export function AmountEntry({ currency, value, onChangeText, purses, onCurrency,
           />
         </View>
       </Pressable>
+      {grouped !== undefined ? (
+        <Txt variant="label" tone="secondary" tabular testID={`${testPrefix}-grouped`} style={[styles.line, LTR, { fontSize: groupedSize, lineHeight: scaledLineHeight(Math.ceil((groupedSize * small.lineHeight) / small.fontSize), fontScale) }]}>
+          {grouped}
+        </Txt>
+      ) : null}
       {problem ? (
         <Txt variant="label" tone="danger" accessibilityRole="alert" accessibilityLiveRegion="polite" testID={problemTestID} style={styles.line}>
           {problem}

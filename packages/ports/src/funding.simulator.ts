@@ -14,6 +14,7 @@
 // Refund rule (T-1411): only a settled load is refunded, so a failed or returned one is VALIDATION_FAILED, except under a key that
 // already made a refund (its replay runs first). `refundCount(loadId?)` shows how many refunds were made; `loseNextRefundAnswer()`
 // makes the next refund and then answers PROVIDER_UNAVAILABLE in its place, as a vendor whose answer was lost.
+// `loseNextLoadAnswer()` does the same for the next load; `findLoad` then finds it by its key, and `failNextFind()` makes that read an outage (T-2024).
 import { toWire, fromWire } from '@zuz/domain';
 import type { Money } from '@zuz/domain';
 import { type Clock, fixedClock, IdempotencyStore, Sequence } from './base.ts';
@@ -41,6 +42,8 @@ export function addBusinessDays(from: Date, days: number): Date {
 class FundingSimulatorBase implements FundingPort, FundingStatementPort {
   private readonly loads = new Map<string, Load>();
   private readonly idem = new IdempotencyStore<Load>();
+  /** The load made under each key and its customer, for `findLoad`. */
+  private readonly madeUnder = new Map<string, { customerId: string; loadId: string }>();
   private readonly events = new Map<string, { eventId: string; load: Load }>();
   private readonly ids = new Sequence('load');
   private readonly evIds = new Sequence('evt');
@@ -64,6 +67,8 @@ class FundingSimulatorBase implements FundingPort, FundingStatementPort {
   private nextCreditPends = false;
   private nextCreditOutage = false;
   private nextRefundAnswerLost = false;
+  private nextLoadAnswerLost = false;
+  private nextFindFails = false;
 
   constructor(clock: Clock = fixedClock(), opts: { credit?: boolean } = {}) {
     this.clock = clock;
@@ -88,6 +93,16 @@ class FundingSimulatorBase implements FundingPort, FundingStatementPort {
   /** Control-panel hook: the next refund is made and kept, then its answer is lost (PROVIDER_UNAVAILABLE); the same key later replays it. */
   loseNextRefundAnswer(): void {
     this.nextRefundAnswerLost = true;
+  }
+
+  /** Control-panel hook: the next load is made and kept, then its answer is lost (PROVIDER_UNAVAILABLE); the same key later replays it. */
+  loseNextLoadAnswer(): void {
+    this.nextLoadAnswerLost = true;
+  }
+
+  /** Control-panel hook: the next `findLoad` is PROVIDER_UNAVAILABLE. */
+  failNextFind(): void {
+    this.nextFindFails = true;
   }
 
   /** How many refunds the simulator holds, optionally for one load. */
@@ -156,7 +171,7 @@ class FundingSimulatorBase implements FundingPort, FundingStatementPort {
         }
       }
     }
-    return this.idem.run(idempotencyKey, async () => {
+    const made = await this.idem.run(idempotencyKey, async () => {
       if (input.paymentMethodId === 'pm_declined') throw new FundingError('DECLINED', 'Simulated decline');
       const loadId = this.ids.next();
       const base: Load =
@@ -168,9 +183,24 @@ class FundingSimulatorBase implements FundingPort, FundingStatementPort {
       const load: Load = input.metadata ? { ...base, metadata: { ...input.metadata } } : base;
       this.loads.set(loadId, load);
       this.sources.set(loadId, input.paymentMethodId ?? '');
+      this.madeUnder.set(idempotencyKey, { customerId: input.customerId, loadId });
       if (load.status === 'succeeded') this.loadSettledAt.set(loadId, this.clock.now().toISOString());
       return { ...load };
     });
+    if (this.nextLoadAnswerLost) {
+      this.nextLoadAnswerLost = false;
+      throw new FundingError('PROVIDER_UNAVAILABLE', 'Simulated lost load answer');
+    }
+    return made;
+  }
+
+  async findLoad(customerId: string, idempotencyKey: string): Promise<Load | undefined> {
+    if (this.nextFindFails) {
+      this.nextFindFails = false;
+      throw new FundingError('PROVIDER_UNAVAILABLE', 'Simulated funding outage');
+    }
+    const made = this.madeUnder.get(idempotencyKey);
+    return made?.customerId === customerId ? this.getLoad(made.loadId) : undefined;
   }
 
   /** Control-panel hook: the payer paid a hosted load on the page, by card (succeeds) or bank (processing until `settle`). */
