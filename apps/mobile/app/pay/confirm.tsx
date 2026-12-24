@@ -45,6 +45,10 @@ export function ConfirmView({ model }: { model: PayModel }) {
   const amount = 'amount' in parsed ? formatMoney(parsed.amount, locale) : s.amountText;
   const held = s.result?.state === 'pending_hold';
   const done = s.result !== undefined && !held;
+  // T-1281: a cancel was refused, so the transfer is not held any more: nothing of the hold is offered or said.
+  const holdOver = held && s.holdOver === s.result?.id;
+  // A conflict's words speak of a request; on this sheet it is a payment.
+  const error = s.error?.key === 'pay.inbox.gone' ? { key: 'pay.send.conflict' as const } : s.error;
   const orgName = s.who.organizations.items.find((o) => o.id === s.who.organizationId)?.name;
   const summary = s.who.enabled && s.who.collected && s.context.category !== undefined && s.who.basis !== undefined ? [s.who.name.trim(), t(`profile.category.${s.context.category}`, locale), t(`pay.basis.${s.who.basis}`, locale), orgName, amount].filter((x): x is string => !!x) : undefined;
   const orgs = s.who.organizations;
@@ -87,8 +91,9 @@ export function ConfirmView({ model }: { model: PayModel }) {
     !account || over || ended || nothing || s.result !== undefined ? undefined : row?.reach === 'no' ? 'pay.perDiem.cannotPay' : row?.reach === 'failed' ? 'pay.perDiem.notChecked' : row ? undefined : s.perDiemList === 'failed' ? 'pay.perDiem.listFailed' : s.perDiemList === 'ready' ? 'pay.perDiem.gone' : undefined;
   const failedRead = s.perDiemList === 'failed' || row?.reach === 'failed';
   const doneButton = <Button label={t('common.done', locale)} onPress={() => void close()} testID="flow-done" />;
-  const willReceive = done ? undefined : convertedTo(s.preview);
-  const received = done ? convertedTo(s.result) : undefined;
+  const willReceive = done || holdOver ? undefined : convertedTo(s.preview);
+  // Only a settled transfer was received: a cancelled one carries its conversion too.
+  const received = s.result?.state === 'settled' ? convertedTo(s.result) : undefined;
   return (
     <Screen
       title={t('pay.confirm.title', locale)}
@@ -98,7 +103,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
         held ? (
           <>
             {doneButton}
-            <Button label={t('pay.hold.cancel', locale)} variant="destructive" onPress={() => void model.cancelHold()} loading={s.busy} testID="confirm-cancel-hold" />
+            {holdOver ? null : <Button label={t('pay.hold.cancel', locale)} variant="destructive" onPress={() => void model.cancelHold()} loading={s.busy} testID="confirm-cancel-hold" />}
           </>
         ) : done || over || ended || nothing ? (
           doneButton
@@ -158,7 +163,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
       ) : null}
       {nothing ? <Banner tone="info" body={t(s.unanswered ? 'pay.amount.unanswered' : s.unchecked ? 'pay.unchecked' : 'pay.confirm.nothing', locale)} testID="confirm-nothing" /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('pay.confirm.stepUp', locale)} testID="confirm-stepup" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error.key, locale, s.error.vars)} testID="confirm-error" /> : null}
+      {error ? <Banner tone="danger" body={t(error.key, locale, s.error?.vars)} testID="confirm-error" /> : null}
       {s.error?.key === 'pay.who.refused' ? <Button label={t('pay.who.back', locale)} variant="secondary" onPress={model.backToWho} testID="confirm-back-to-who" /> : null}
       {orgBlocked ? (
         <>
@@ -167,7 +172,7 @@ export function ConfirmView({ model }: { model: PayModel }) {
         </>
       ) : null}
       {s.notice ? <Banner tone="success" body={t(s.notice.key, locale, s.notice.vars)} testID="confirm-notice" /> : null}
-      {held && s.result?.holdReleasesAt ? <Banner tone="warning" body={t('pay.hold.banner', locale, { until: new Date(s.result.holdReleasesAt).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US') })} testID="confirm-hold" /> : null}
+      {held && !holdOver && s.result?.holdReleasesAt ? <Banner tone="warning" body={t('pay.hold.banner', locale, { until: new Date(s.result.holdReleasesAt).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US') })} testID="confirm-hold" /> : null}
       {s.context.enabled && !s.who.enabled && !done && !held ? (
         <Card testID="confirm-context">
           <Txt variant="headline">{t('pay.context.title', locale)}</Txt>
