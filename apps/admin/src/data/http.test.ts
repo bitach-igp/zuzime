@@ -12,7 +12,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { asStepUpResult, auditRestricted, flagState, httpAdminData, panelClock, StepUpRequiredError } from './http.ts';
 import { memoryAdminData } from './memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
-import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError } from './types.ts';
+import { type AdminData, AdminDataError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierOutcomeUnknownError, RiskTierBlockedError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, WebhookReplayOutcomeUnknownError } from './types.ts';
 
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => memoryAdminData() }));
 vi.mock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'zvi', roles: ['ops'] }) }));
@@ -1604,5 +1604,102 @@ describe('the ledger corrections (T-1810)', () => {
     expect((await mem.rejectLedgerCorrection(third.id, 'Withdrawn', ann!, NOW)).status).toBe('rejected');
     await expect(mem.approveLedgerCorrection(third.id, ben!, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'decided' });
     await expect(mem.listLedgerCorrections({}, { subject: 's', roles: ['admin'] })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+  });
+});
+
+describe('the webhook delivery calls (T-1829)', () => {
+  const WHO = { subject: 'zvi', roles: ['admin'] };
+  const wire = {
+    messageId: 'msg_1',
+    institutionId: YESHIVA,
+    institutionName: 'Yeshivat Example',
+    eventType: 'collection.paid',
+    sentAt: '2026-12-20T09:00:00Z',
+    endpoints: [
+      { endpointId: 'ep_1', url: 'https://hooks.example/zuz', active: true, attempts: [{ attemptId: 'att_1', messageId: 'msg_1', endpointId: 'ep_1', attemptNumber: 1, status: 'failed', responseStatus: 500, at: '2026-12-20T09:00:01Z', nextRetryAt: '2026-12-20T09:00:06Z' }] },
+      { endpointId: 'ep_2', active: false, attempts: [{ attemptId: 'att_2', messageId: 'msg_1', endpointId: 'ep_2', attemptNumber: 1, status: 'pending', at: '2026-12-20T09:00:02Z' }] },
+    ],
+  };
+  const replayed = { attemptId: 'att_3', messageId: 'msg_1', endpointId: 'ep_1', attemptNumber: 2, status: 'succeeded', responseStatus: 200, at: '2026-12-20T10:00:00Z' };
+  let answer: () => Promise<Response>;
+  let calls: { method: string; url: string; key: string | null; stepUp: string | null; body: unknown }[] = [];
+  const make = async () => {
+    calls = [];
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const fetchImpl: typeof globalThis.fetch = async (input, init) => {
+      const url = new URL(String(input));
+      const h = new Headers(init?.headers);
+      calls.push({ method: init?.method ?? 'GET', url: url.pathname.replace(/^\/v1/, '') + url.search, key: h.get('idempotency-key'), stepUp: h.get('x-step-up'), body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return answer();
+    };
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer: await staffSigner(await exportJWK(privateKey), 'admin-1'), actor: async () => WHO, fetch: fetchImpl, stepUpToken: async () => 'su_token' });
+  };
+
+  it('lists with the filters and the cursor as query parameters, and nothing when there are none', async () => {
+    const data = await make();
+    answer = async () => Response.json({ items: [wire], nextCursor: 'c2' });
+    const page = await data.listWebhookDeliveries({ institutionId: YESHIVA, eventType: 'collection.paid' }, 'c1', WHO);
+    expect(calls.at(-1)).toMatchObject({ method: 'GET', url: `/admin/webhook-deliveries?institutionId=${YESHIVA}&eventType=collection.paid&cursor=c1` });
+    expect(page.nextCursor).toBe('c2');
+    expect(page.items[0]).toMatchObject({ messageId: 'msg_1', institutionName: 'Yeshivat Example', eventType: 'collection.paid' });
+    expect(page.items[0]!.endpoints[0]).toEqual({ endpointId: 'ep_1', url: 'https://hooks.example/zuz', active: true, attempts: [{ attemptNumber: 1, status: 'failed', responseStatus: 500, at: '2026-12-20T09:00:01Z', nextRetryAt: '2026-12-20T09:00:06Z' }] });
+    expect(page.items[0]!.endpoints[1]).toEqual({ endpointId: 'ep_2', active: false, attempts: [{ attemptNumber: 1, status: 'pending', at: '2026-12-20T09:00:02Z' }] });
+    await data.listWebhookDeliveries({}, undefined, WHO);
+    expect(calls.at(-1)!.url).toBe('/admin/webhook-deliveries');
+  });
+
+  it('replays one message to one endpoint with the form key and the step-up', async () => {
+    const data = await make();
+    answer = async () => Response.json(replayed);
+    expect(await data.replayWebhookDelivery('msg_1', 'ep_1', 'form-key-1', WHO)).toEqual({ attemptNumber: 2, status: 'succeeded', responseStatus: 200, at: '2026-12-20T10:00:00Z' });
+    expect(calls).toEqual([{ method: 'POST', url: '/admin/webhook-deliveries/msg_1/replay', key: 'form-key-1', stepUp: 'su_token', body: { endpointId: 'ep_1' } }]);
+  });
+
+  it('maps off, not found, the role and the other refusals', async () => {
+    const data = await make();
+    const list = () => data.listWebhookDeliveries({}, undefined, WHO);
+    const replay = () => data.replayWebhookDelivery('msg_1', 'ep_1', 'form-key-1', WHO);
+    answer = async () => problemOf(404, 'FEATURE_OFF', 'Outbound webhooks are not enabled');
+    for (const call of [list, replay]) await expect(call()).rejects.toMatchObject({ code: 'UNAVAILABLE', field: 'off' });
+    for (const [status, code, mapped] of [
+      [404, 'NOT_FOUND', { code: 'NOT_FOUND' }],
+      [403, 'FORBIDDEN', { code: 'FORBIDDEN' }],
+      [422, 'VALIDATION_FAILED', { code: 'INVALID' }],
+      [409, 'IDEMPOTENCY_CONFLICT', { code: 'CONFLICT' }],
+      [429, 'RATE_LIMITED', { code: 'CONFLICT', field: 'rate' }],
+    ] as const) {
+      answer = async () => problemOf(status, code, 'x');
+      const e = await replay().catch((x: unknown) => x);
+      expect(e, code).toMatchObject(mapped);
+      expect(e, code).not.toBeInstanceOf(WebhookReplayOutcomeUnknownError);
+    }
+    answer = async () => problemOf(401, 'STEP_UP_REQUIRED', 'again');
+    await expect(replay()).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it('a replay with no clear answer has an unknown outcome, and a list with none is unavailable and not "off"', async () => {
+    const data = await make();
+    for (const a of [async () => Promise.reject(new TypeError('fetch failed')), async () => problemOf(503, 'PROVIDER_UNAVAILABLE', 'x'), async () => problemOf(500, 'INTERNAL', 'x'), async () => new Response('<html></html>', { status: 504 }), async () => new Response('<html></html>', { status: 404 }), async () => new Response('<html>', { status: 200 }), async () => Response.json({}), async () => new Response(null, { status: 204 })]) {
+      answer = a;
+      await expect(data.replayWebhookDelivery('msg_1', 'ep_1', 'form-key-1', WHO)).rejects.toBeInstanceOf(WebhookReplayOutcomeUnknownError);
+      const e = await data.listWebhookDeliveries({}, undefined, WHO).catch((x: unknown) => x);
+      expect(e).toMatchObject({ code: 'UNAVAILABLE' });
+      expect((e as AdminDataError).field).toBeUndefined();
+    }
+  });
+
+  it('the memory binding replays once for one key, to an admin, on an active endpoint', async () => {
+    const mem = memoryAdminData();
+    const attemptsOf = async () => (await mem.listWebhookDeliveries({ institutionId: YESHIVA, eventType: 'collection.paid' }, undefined, WHO)).items[0]!.endpoints.find((e) => e.endpointId === 'ep_demo_main')!.attempts;
+    const before = (await attemptsOf()).length;
+    const first = await mem.replayWebhookDelivery('msg_demo_2', 'ep_demo_main', 'form-key-1', WHO);
+    expect(await mem.replayWebhookDelivery('msg_demo_2', 'ep_demo_main', 'form-key-1', WHO)).toEqual(first);
+    expect(await attemptsOf()).toHaveLength(before + 1);
+    await expect(mem.replayWebhookDelivery('msg_demo_2', 'ep_demo_old', 'form-key-2', WHO)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(mem.replayWebhookDelivery('msg_demo_2', 'ep_demo_main', 'short', WHO)).rejects.toMatchObject({ code: 'INVALID' });
+    const other = { subject: 's', roles: ['finance'] };
+    await expect(mem.replayWebhookDelivery('msg_demo_2', 'ep_demo_main', 'form-key-3', other)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(mem.listWebhookDeliveries({}, undefined, other)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect((await mem.listWebhookDeliveries({}, undefined, WHO)).items.map((d) => d.messageId)).toEqual(['msg_demo_3', 'msg_demo_2', 'msg_demo_1']);
   });
 });

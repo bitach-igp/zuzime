@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -404,6 +404,21 @@ const correctionWrite = async (write: (signal: AbortSignal) => Promise<Schemas['
   }
 };
 
+/** A webhook attempt as A16 reads it: the ids stay behind, the endpoint row carries them. */
+const webhookAttempt = (a: Schemas['WebhookAttempt']): WebhookAttemptRow => ({ attemptNumber: a.attemptNumber, status: a.status, at: a.at, ...(a.responseStatus === undefined ? {} : { responseStatus: a.responseStatus }), ...(a.nextRetryAt ? { nextRetryAt: a.nextRetryAt } : {}) });
+const webhookDelivery = (d: Schemas['AdminWebhookDelivery']): WebhookDeliveryRow => ({
+  messageId: d.messageId,
+  institutionId: d.institutionId,
+  institutionName: d.institutionName,
+  eventType: d.eventType,
+  sentAt: d.sentAt,
+  endpoints: d.endpoints.map((e) => ({ endpointId: e.endpointId, ...(e.url ? { url: e.url } : {}), active: e.active, attempts: e.attempts.map(webhookAttempt) })),
+});
+/** Outbound webhooks switched off, told apart from an outage. */
+const webhooksOff = (e: ApiError): void => {
+  if (e.problem.code === 'FEATURE_OFF') throw new AdminDataError('UNAVAILABLE', e.message, 'off');
+};
+
 const restrictedLogs = new WeakSet<object>();
 const restricted = <T extends object>(log: T): T => (restrictedLogs.add(log), log);
 /** True when `auditLog()` came back empty because the API answered 403: the log is "not shown to your role", not "nothing happened". */
@@ -524,6 +539,20 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       if (!(e instanceof ApiError) || e.status >= 500) throw new CreditLimitOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
       const closer = creditRefusal(e);
       if (closer) throw closer;
+      return mapError(e);
+    }
+  };
+
+  /** A webhook replay sends to an outside system: only the API's own refusal says nothing was sent. */
+  const replayWrite = async (write: (signal: AbortSignal) => Promise<Schemas['WebhookAttempt']>): Promise<WebhookAttemptRow> => {
+    try {
+      const answered = await write(AbortSignal.timeout(CREATE_TIMEOUT_MS));
+      if (!answered?.attemptId || !answered.status) throw new Error('The answer was not an attempt');
+      return webhookAttempt(answered);
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new WebhookReplayOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+      if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+      webhooksOff(e);
       return mapError(e);
     }
   };
@@ -952,6 +981,20 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
         for (const e of r.items) out.push({ at: e.at, actor: e.actorId, action: e.action, subject: e.subject, detail: e.reason });
       }
       return out.sort((a, b) => b.at.localeCompare(a.at));
+    },
+    async listWebhookDeliveries(filter, cursor) {
+      const query = { ...(filter.institutionId ? { institutionId: filter.institutionId } : {}), ...(filter.eventType ? { eventType: filter.eventType } : {}), ...(cursor ? { cursor } : {}) };
+      try {
+        const r = await client.get('/admin/webhook-deliveries', { query });
+        return { items: r.items.map(webhookDelivery), ...(r.nextCursor ? { nextCursor: r.nextCursor } : {}) };
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new AdminDataError('UNAVAILABLE', 'The webhook deliveries could not be read');
+        webhooksOff(e);
+        return mapError(e);
+      }
+    },
+    async replayWebhookDelivery(messageId, endpointId, key) {
+      return replayWrite((signal) => client.post('/admin/webhook-deliveries/{id}/replay', { path: { id: messageId }, body: { endpointId }, idempotencyKey: key, signal }));
     },
   };
   return {

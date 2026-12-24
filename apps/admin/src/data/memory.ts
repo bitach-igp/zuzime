@@ -4,7 +4,7 @@ import { money } from '@zuz/domain';
 import { PORTS } from '@zuz/ports';
 import flagsRegistry from '../../../../config/flags.json' with { type: 'json' };
 import { evaluateFlip, gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole } from './types.ts';
+import { AdminDataError, KybChecksOffError, type StaffGrantRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type Deposit, type FlagState, type FxRateRow, type InstitutionDetail, type KybCheckView, type KybView, type LedgerCorrectionRow, type LedgerJournal, type LedgerPosting, type LegalInForce, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RiskTierName, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeKind, type StaffChangeRow, type StaffDecision, type StaffMemberRow, type StaffRole, type WebhookAttemptRow, type WebhookDeliveryRow } from './types.ts';
 import { capabilities } from '../institutions/kyb.ts';
 
 type AuditRow = { at: string; actor: string; action: string; subject: string; detail?: string | undefined };
@@ -687,6 +687,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     },
 
     ...memoryTeam(log),
+    ...memoryWebhooks(log),
     ...memoryLegal(log),
     ...memoryLedger(customers[0]!.partyId, customers[1]!.partyId, log),
 
@@ -1133,6 +1134,54 @@ function memoryLedger(
       const from = cursor ? Number(cursor.split('.')[2]) : 0;
       if (cursor && !(Number.isInteger(from) && cursor === cursorAt(from))) throw new AdminDataError('INVALID', 'The cursor is not one of this list');
       return { items: structuredClone(found.slice(from, from + PAGE)), ...(found.length > from + PAGE ? { nextCursor: cursorAt(from + PAGE) } : {}) };
+    },
+  };
+}
+
+// A16 Webhooks (T-1829): three seeded messages, for admins only; one replay key makes one attempt, and only an active endpoint takes one.
+function memoryWebhooks(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listWebhookDeliveries' | 'replayWebhookDelivery'> {
+  const [yeshiva, kollel] = ['01932e5a-0000-7000-8000-0000000000f1', '01932e5a-0000-7000-8000-0000000000f2'];
+  const sent = (n: number, status: WebhookAttemptRow['status'], responseStatus: number, at: string): WebhookAttemptRow => ({ attemptNumber: n, status, responseStatus, at });
+  const main = { endpointId: 'ep_demo_main', url: 'https://hooks.yeshiva.example/zuz', active: true };
+  const deliveries: WebhookDeliveryRow[] = [
+    { messageId: 'msg_demo_3', institutionId: yeshiva!, institutionName: 'Yeshivat Example', eventType: 'payout.status_changed', sentAt: '2026-10-03T09:00:00Z', endpoints: [{ ...main, attempts: [{ ...sent(1, 'failed', 500, '2026-10-03T09:00:00Z'), nextRetryAt: '2026-10-03T09:00:05Z' }] }] },
+    {
+      messageId: 'msg_demo_2',
+      institutionId: yeshiva!,
+      institutionName: 'Yeshivat Example',
+      eventType: 'collection.paid',
+      sentAt: '2026-10-02T09:00:00Z',
+      endpoints: [
+        { ...main, attempts: [sent(1, 'succeeded', 200, '2026-10-02T09:00:00Z')] },
+        { endpointId: 'ep_demo_old', url: 'https://old.yeshiva.example/zuz', active: false, attempts: [sent(7, 'exhausted', 410, '2026-10-02T09:00:00Z')] },
+      ],
+    },
+    { messageId: 'msg_demo_1', institutionId: kollel!, institutionName: 'Kollel Example', eventType: 'member.onboarded', sentAt: '2026-10-01T09:00:00Z', endpoints: [{ endpointId: 'ep_demo_kollel', url: 'https://hooks.kollel.example/zuz', active: true, attempts: [sent(1, 'succeeded', 204, '2026-10-01T09:00:00Z')] }] },
+  ];
+  const replays = new Map<string, WebhookAttemptRow>();
+  const requireAdmin = (by: AdminActor) => {
+    if (!by.roles.includes('admin')) throw new AdminDataError('FORBIDDEN', 'Only Zuz admins see and replay webhooks');
+  };
+  return {
+    async listWebhookDeliveries(filter, _cursor, by) {
+      requireAdmin(by);
+      return { items: structuredClone(deliveries.filter((d) => (!filter.institutionId || d.institutionId === filter.institutionId) && (!filter.eventType || d.eventType === filter.eventType))) };
+    },
+    async replayWebhookDelivery(messageId, endpointId, key, by) {
+      requireAdmin(by);
+      if (key.length < 8 || key.length > 128) throw new AdminDataError('INVALID', 'The idempotency key must be 8 to 128 characters');
+      const endpoint = deliveries.find((d) => d.messageId === messageId)?.endpoints.find((e) => e.endpointId === endpointId && e.active);
+      if (!endpoint) throw new AdminDataError('NOT_FOUND', 'Message or endpoint not found for this institution');
+      const once = `${messageId}:${endpointId}:${by.subject}:${key}`;
+      let made = replays.get(once);
+      if (!made) {
+        const now = new Date();
+        made = sent(Math.max(0, ...endpoint.attempts.map((a) => a.attemptNumber)) + 1, 'succeeded', 200, now.toISOString());
+        endpoint.attempts.push(made);
+        replays.set(once, made);
+        log(by, 'ops.webhook.replay', messageId, now, endpointId);
+      }
+      return { ...made };
     },
   };
 }
