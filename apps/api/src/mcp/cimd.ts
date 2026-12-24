@@ -3,7 +3,7 @@
 // resolve to public addresses only, 5 KB cap, 1 s timeout, redirects refused, cached 24 h.
 import { pinnedHttps, type PinnedDeps } from '@zuz/adapters';
 import { DomainError, isPublicAddress } from '@zuz/domain';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 
 export const CIMD_MAX_BYTES = 5 * 1024;
 export const CIMD_TIMEOUT_MS = 1000;
@@ -90,8 +90,14 @@ export class CimdRegistry {
     return metadata;
   }
 
-  async block(clientId: string, reason: string): Promise<void> {
-    await this.db.query(`update agent.client set status = 'blocked', blocked_reason = $2 where client_id = $1`, [clientId, reason]);
+  /** The client write of a block (T-1873), in the caller's transaction: it stands or falls with the grants and the audit row. */
+  async block(tx: Pick<SqlClient, 'query'>, clientId: string, reason: string): Promise<void> {
+    await tx.query(`update agent.client set status = 'blocked', blocked_reason = $2 where client_id = $1`, [clientId, reason]);
+  }
+
+  /** The client write of an unblock, in the caller's transaction. */
+  async unblock(tx: Pick<SqlClient, 'query'>, clientId: string): Promise<void> {
+    await tx.query(`update agent.client set status = 'active', blocked_reason = null where client_id = $1`, [clientId]);
   }
 
   private guardUrl(clientId: string): URL {
