@@ -236,7 +236,7 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
   }
 
   const rows = async (who: Person, currency: Currency = 'ILS') => (await il.services.transactions.forAccount(who.wallet[currency], undefined, 100)).items;
-  const brief = (items: Transaction[]) => items.map((t) => `${t.kind} ${t.direction} ${t.amount.minor} ${t.state}`);
+  const brief = (items: Pick<Transaction, 'kind' | 'direction' | 'amount' | 'state'>[]) => items.map((t) => `${t.kind} ${t.direction} ${t.amount.minor} ${t.state}`);
 
   /** The sum, walked page by page: rows in minus rows out, without reversed card spends, and the ledger's balance. */
   async function sums(account: string, currency: Currency, size: number): Promise<{ rows: bigint; balance: bigint }> {
@@ -277,10 +277,36 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
     expect(one[0]!.at).toBe(credited.toISOString());
     tick();
     await correct(releaseKey('ach-held'));
-    expect(brief(await rows(who))).toEqual(['reversal out 7000 settled', 'load in 7000 settled']);
+    expect(brief(await rows(who))).toEqual(['reversal out 7000 settled', 'load in 7000 reversed']);
     tick();
     await load(who, 900n, 'ILS'); // without a hold: one row, as before
-    expect(brief(await rows(who))).toEqual(['load in 900 settled', 'reversal out 7000 settled', 'load in 7000 settled']);
+    expect(brief(await rows(who))).toEqual(['load in 900 settled', 'reversal out 7000 settled', 'load in 7000 reversed']);
+  });
+
+  it('a corrected load reads reversed to the member, a funder and an assistant, and settled again once the correction is taken back (T-2055)', async () => {
+    const who = await person();
+    await load(who, 900n, 'ILS', 'load-corrected');
+    tick();
+    const correction = await correct('load-corrected:settle');
+    const owner = async () => (await il.services.transactions.memberPage(who.wallet.ILS, who.partyId, undefined)).items;
+    const assistant = async () => (await il.services.transactions.page(who.wallet.ILS, who.partyId, undefined)).items;
+    for (const read of [owner, () => rows(who), assistant]) expect(brief(await read())).toEqual(['reversal out 900 settled', 'load in 900 reversed']);
+    expect(await sums(who.wallet.ILS, 'ILS', 1)).toEqual({ rows: 0n, balance: 0n });
+    tick();
+    await il.services.ledger.reverse(correction.id, key('put-back'), { effectiveAt: now });
+    expect(brief(await owner())).toEqual(['reversal in 900 settled', 'reversal out 900 settled', 'load in 900 settled']);
+    expect(await sums(who.wallet.ILS, 'ILS', 1)).toEqual({ rows: 900n, balance: 900n });
+  });
+
+  it('only a load reads reversed for its correction: another corrected row keeps its state (T-2055)', async () => {
+    const who = await person();
+    await load(who, 900n, 'ILS');
+    tick();
+    const fees = await il.services.accounts.systemAccount('fee_income', 'ILS');
+    await il.services.ledger.post({ idempotencyKey: 'fee-corrected', kind: 'fee', effectiveAt: now, postings: [{ accountId: who.wallet.ILS, currency: 'ILS', amountMinor: 100n }, { accountId: fees, currency: 'ILS', amountMinor: -100n }] });
+    tick();
+    await correct('fee-corrected');
+    expect(brief(await rows(who))).toEqual(['reversal in 100 settled', 'fee out 100 settled', 'load in 900 settled']);
   });
 
   it.each(['ILS', 'USD'] as const)('a held send gives the recipient no row until released, then one p2p row in %s; the sender has one row throughout', async (receives) => {
