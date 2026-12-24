@@ -1411,3 +1411,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2117](T-2117.md) | AGT | A repeated block or unblock of an assistant client answers its first result and undoes nothing newer (after T-1873; reviewer-money) | REQ-AGT-003, REQ-AGT-008, REQ-ADM-001 | BUILT 2026-12-24 (#1544). |
 | [T-2116](T-2116.md) | CRD | A card that the issuer has already closed or activated is finished here on the next try (after T-2106; reviewer-money) | REQ-CRD-009 | BUILT 2026-12-24 (#1543). |
 | [T-2114](T-2114.md) | INS | A provider payment counts for one US fee only; seen on another fee it opens a case (after T-2105; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1541). |
+| [T-2119](T-2119.md) | UX | The Home and Settings state tests have the time they need on a loaded runner (after T-2056; reviewer) | REQ-UX-001 | BUILT 2026-12-24 (#1551). |
