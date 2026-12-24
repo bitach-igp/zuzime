@@ -106,6 +106,16 @@ const en = {
   'hub.entitlement.concierge.calls': 'Concierge calls',
   'hub.nothing.title': 'Nothing here yet',
   'hub.nothing.body': 'Add-ons and what is included will appear here when they are available.',
+  'orders.title': 'Order history',
+  'orders.state.onItsWay': 'On its way',
+  'orders.state.ready': 'Ready',
+  'orders.state.refundDue': 'Could not be bought, refund on its way',
+  'orders.state.refunded': 'Refunded {amount}',
+  'orders.state.notBought': 'Could not be bought',
+  'orders.credit': 'Credit used {amount}',
+  'orders.empty.title': 'No orders yet',
+  'orders.empty.body': 'Your add-on orders show here once you buy one.',
+  'orders.empty.action': 'See the add-ons',
 
   'esim.title': 'eSIM data',
   'esim.late.bought': 'Your eSIM order went through.',
@@ -1707,6 +1717,26 @@ const he: Record<CopyKey, string> = {
   'hub.entitlement.concierge.calls': "שיחות קונסיירז'",
   'hub.nothing.title': 'אין כאן עדיין כלום',
   'hub.nothing.body': 'תוספות ומה שכלול יופיעו כאן כשיהיו זמינים.',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.title': 'היסטוריית הזמנות',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.state.onItsWay': 'בדרך',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.state.ready': 'מוכנה',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.state.refundDue': 'לא ניתן היה לקנות, ההחזר בדרך',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.state.refunded': 'הוחזרו {amount}',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.state.notBought': 'לא ניתן היה לקנות',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.credit': 'זיכוי שנוצל {amount}',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.empty.title': 'אין עדיין הזמנות',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.empty.body': 'הזמנות התוספות שלכם יופיעו כאן אחרי הקנייה.',
+  // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
+  'orders.empty.action': 'לתוספות',
 
   'esim.title': 'חבילות eSIM',
   'esim.late.bought': 'הזמנת ה-eSIM בוצעה.',
