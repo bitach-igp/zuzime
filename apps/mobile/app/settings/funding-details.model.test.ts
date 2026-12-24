@@ -175,7 +175,8 @@ describe('funding details (T-1759, REQ-WAL-002)', () => {
     s.model.clear();
     s.release();
     await out;
-    expect(s.model.store.get()).toMatchObject({ status: 'idle', ...EMPTY, saving: false, notice: undefined });
+    expect(s.model.store.get()).toMatchObject({ status: 'idle', ...EMPTY, saving: false });
+    expect(s.model.store.get().notice).toBeUndefined();
     expect(s.router.history).toEqual(['/settings/funding-details']);
   });
 

@@ -36,6 +36,14 @@ export type NotificationPreferences = Schemas['NotificationPreferences'];
 /** A field left out keeps its stored value; `language` null clears the choice (T-1844). */
 export type NotificationPreferencesPatch = Partial<Pick<NotificationPreferences, 'language' | 'optOut' | 'timeZone'> & { quietHours: NonNullable<NotificationPreferences['quietHours']> }>;
 export type DisplayName = Schemas['DisplayName'];
+export type FundingDetails = Schemas['FundingDetails'];
+/** What the form sends: the owner contact. `inviteEmail` is the API's other shape and the app never sends it (T-1759). */
+export interface FundingDetailsInput {
+  firstName: string;
+  lastName: string;
+  email: string;
+  dateOfBirth?: string;
+}
 export type ResolvedRecipient = Schemas['ResolvedRecipient'];
 export type Closure = Schemas['Closure'];
 export type ServiceStatus = Schemas['ServiceStatus'];
@@ -287,6 +295,12 @@ export interface StatusApi {
 export interface DisplayNameApi {
   get(): Promise<DisplayName>;
   set(firstName: string, lastName?: string): Promise<DisplayName>;
+}
+
+/** The member's own contact details for the account that receives added money (T-0738). Personal data: no step-up, no key. */
+export interface FundingDetailsApi {
+  get(): Promise<FundingDetails>;
+  set(details: FundingDetailsInput): Promise<FundingDetails>;
 }
 
 /** M33 receiving currency (T-0514): which purse money sent to the member lands in. */
@@ -760,6 +774,7 @@ export interface Api {
   preferences: PreferencesApi;
   notificationPreferences: NotificationPreferencesApi;
   displayName: DisplayNameApi;
+  fundingDetails: FundingDetailsApi;
   status: StatusApi;
   wallet: WalletApi;
   fx: FxApi & FxCloseApi & FxListApi;
@@ -926,6 +941,10 @@ export function sdkApi(client: Client, session: Session, extras: PinnedExtras & 
     displayName: {
       get: () => client.get('/me/display-name'),
       set: (firstName, lastName) => client.patch('/me/display-name', { body: { firstName, ...(lastName ? { lastName } : {}) } }),
+    },
+    fundingDetails: {
+      get: () => client.get('/me/funding-details'),
+      set: (details) => client.patch('/me/funding-details', { body: details }),
     },
     wallet: {
       listAccounts: () => client.get('/accounts'),
