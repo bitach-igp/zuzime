@@ -5,6 +5,7 @@
 // - a medium-risk institution approved on 2024-10-01 reads approved_with_limits after the 2026-10-02 sweep, and
 //   not after the 2026-09-30 one; a low-risk one approved the same day is not due;
 // - running either job twice on a day writes nothing more; with the checks flag off the rescreen asks nothing.
+// T-2115 (REQ-INS-013): the rescreen screens every name the record holds.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, uuidv7 } from '@zuz/domain';
 import { KybSimulator, type KybPort } from '@zuz/ports';
@@ -25,10 +26,24 @@ const NOW = new Date('2026-11-10T09:00:00Z');
 const FINANCE = uuidv7(NOW);
 const CHAIR = 'Rav Chair Example';
 const CLEO = { partyId: uuidv7(NOW), role: 'compliance' };
-/** The simulator, except that the chair has just been listed. */
+/** The simulator, except that the chair has just been listed, and any name in `alsoListed`. */
 let listed = false;
+const alsoListed = new Set<string>();
 const sim = new KybSimulator();
-const port: KybPort = { lookupEntity: (i) => sim.lookupEntity(i), exemptStatus: (i) => sim.exemptStatus(i), screen: ({ names }) => sim.screen({ names: names.map((n) => (listed && n === CHAIR ? `Sanctioned ${n}` : n)) }) };
+/** Runs while the provider is being asked. */
+let meanwhile: ((names: readonly string[]) => Promise<unknown>) | undefined;
+/** Names the provider answers with many sanctions matches. */
+const flooded = new Set<string>();
+const many = Array.from({ length: 60 }, (_, i) => ({ kind: 'sanctions' as const, list: 'OFAC SDN', score: 0.9, reference: `list-entry-${String(i).padStart(2, '0')}-${'x'.repeat(20)}` }));
+const port: KybPort = {
+  lookupEntity: (i) => sim.lookupEntity(i),
+  exemptStatus: (i) => sim.exemptStatus(i),
+  screen: async ({ names }) => {
+    await meanwhile?.(names);
+    const answers = await sim.screen({ names: names.map((n) => ((listed && n === CHAIR) || alsoListed.has(n) ? `Sanctioned ${n}` : n)) });
+    return answers.map((a, i) => (flooded.has(names[i]!) ? { ...a, matches: many } : a));
+  },
+};
 const rescreen = (flags = app.services.flags, at = NOW) => new KybRescreen(db, app.services.institutionKyb, flags, port, 'simulator', 'IL', () => at).run();
 
 const refusal = async (p: Promise<unknown>): Promise<DomainError> => {
@@ -111,6 +126,120 @@ describe('the daily sanctions rescreen (T-0624, TST-INS-013)', () => {
     await rescreen(app.services.flags, new Date('2026-11-11T05:00:00Z'));
     expect(await count('org.kyb_check where institution_id = $1', [inst])).toBe(checks);
     expect(await kyb.openSanctionsMatches(inst)).toEqual([hit.id]);
+  });
+
+  it('a match under an earlier name suspends payouts, and is lifted only once every name is clear (T-2115)', async () => {
+    const inst = await institution(1n);
+    await decideKyb(db, inst, 'approved');
+    const kyb = app.services.institutionKyb;
+    for (const legalName of ['Earlier Name Example', 'Later Name Example']) await kyb.recordCheck(inst, { kind: 'identifier', result: 'clear', provider: 'simulator', detail: { legalName } }, undefined, NOW);
+    const own = async () => (await kyb.record(inst)).checks.find((c) => c.kind === 'sanctions' && !c.personId)!;
+    const dispose = (id: string) => kyb.dispose(id, { outcome: 'true_match', note: 'Confirmed' }, CLEO, NOW);
+    listed = false;
+    alsoListed.add('Earlier Name Example');
+    alsoListed.add('Yeshivat Example');
+    await rescreen();
+    const first = await own();
+    expect(first).toMatchObject({ result: 'hit', detail: { rescreen: true } });
+    expect(first.detail['matches']).toHaveLength(2);
+    expect(await app.services.kybGate.allows(inst, 'payouts')).toBe(false);
+    await dispose(first.id);
+
+    alsoListed.delete('Yeshivat Example');
+    await rescreen();
+    const second = await own();
+    expect(second.result).toBe('hit');
+    expect(second.id).not.toBe(first.id);
+    expect(await kyb.openSanctionsMatches(inst)).toContain(first.id);
+    await dispose(second.id);
+
+    alsoListed.clear();
+    await rescreen();
+    expect((await own()).result).toBe('clear');
+    expect(await kyb.openSanctionsMatches(inst)).toEqual([]);
+    expect(await app.services.kybGate.allows(inst, 'payouts')).toBe(true);
+  });
+
+  it('the rows of one institution\'s rescreen are written together or not at all (T-2115)', async () => {
+    const inst = await institution(1n);
+    await decideKyb(db, inst, 'approved');
+    await app.services.institutionKyb.addPerson(inst, { fullName: 'Rav Together Example', roles: ['board'] }, `together-${inst}`, CLEO, NOW);
+    await db.query(`create or replace function public.t2115_fail() returns trigger language plpgsql as $$ begin raise exception 't2115 injected'; end $$`);
+    await db.query(`create trigger t2115_fail before insert on org.kyb_check for each row when (new.person_id is not null and new.institution_id = '${inst}') execute function public.t2115_fail()`);
+    try {
+      await expect(rescreen()).rejects.toThrow('t2115 injected');
+    } finally {
+      await db.query('drop trigger t2115_fail on org.kyb_check');
+    }
+    expect(await count('org.kyb_check where institution_id = $1', [inst])).toBe(0);
+  });
+
+  /** Two approved institutions with names of their own, in the order the rescreen takes them. */
+  async function pair(tag: string): Promise<[{ id: string; name: string }, { id: string; name: string }]> {
+    const ids = [await institution(1n), await institution(1n)].sort();
+    const out = [] as { id: string; name: string }[];
+    for (const [i, id] of ids.entries()) {
+      const name = `${tag} School ${i}`;
+      await db.query('update org.institution set name = $1 where id = $2', [name, id]);
+      await decideKyb(db, id, 'approved');
+      out.push({ id, name });
+    }
+    return out as [{ id: string; name: string }, { id: string; name: string }];
+  }
+  const sanctions = async (inst: string) => (await app.services.institutionKyb.record(inst)).checks.filter((c) => c.kind === 'sanctions' && !c.personId);
+  const nameRun = (inst: string, legalName: string) => app.services.institutionKyb.recordCheck(inst, { kind: 'identifier', result: 'clear', provider: 'simulator', detail: { legalName } }, undefined, NOW);
+
+  it('a name recorded while the rescreen was asking is screened before anything is written (T-2115)', async () => {
+    const [{ id, name }] = await pair('Arriving');
+    alsoListed.add('Arrived Name Example');
+    meanwhile = async (names) => {
+      if (names.includes(name) && !names.includes('Arrived Name Example')) await nameRun(id, 'Arrived Name Example');
+    };
+    expect(await rescreen()).toMatchObject({ failed: 0 });
+    meanwhile = undefined;
+    expect(await sanctions(id)).toMatchObject([{ result: 'hit' }]);
+    expect(await count(`org.kyb_check where institution_id = $1 and kind = 'sanctions'`, [id])).toBe(1);
+    alsoListed.clear();
+  });
+
+  it('an institution whose names keep changing is counted as failed, with nothing written, and the others are screened (T-2115)', async () => {
+    const [first, later] = await pair('Changing');
+    let n = 0;
+    meanwhile = async (names) => {
+      if (names.includes(first.name)) await nameRun(first.id, `Changed Name ${(n += 1)}`);
+    };
+    expect(await rescreen()).toMatchObject({ failed: 1 });
+    meanwhile = undefined;
+    expect(await sanctions(first.id)).toEqual([]);
+    expect(await sanctions(later.id)).toMatchObject([{ result: 'clear' }]);
+  });
+
+  it('many matches are all kept, their references cut to what evidence_ref holds, and the later institutions are screened (T-2115)', async () => {
+    const [first, later] = await pair('Flooded');
+    flooded.add(first.name);
+    alsoListed.add(later.name);
+    await rescreen();
+    const [hit] = await sanctions(first.id);
+    expect(hit!.detail['matches']).toHaveLength(60);
+    expect(hit!.evidenceRef!.length).toBeLessThanOrEqual(500);
+    expect(await sanctions(later.id)).toMatchObject([{ result: 'hit' }]);
+    // The same answer writes nothing, however much of it evidence_ref holds.
+    expect(await rescreen()).toMatchObject({ newMatches: 0, cleared: 0 });
+    flooded.clear();
+    alsoListed.clear();
+  });
+
+  it('a failure writing one institution\'s rows leaves the later ones screened, and the run still fails (T-2115)', async () => {
+    const [first, later] = await pair('Failing');
+    await db.query(`create or replace function public.t2115_fail() returns trigger language plpgsql as $$ begin raise exception 't2115 injected'; end $$`);
+    await db.query(`create trigger t2115_fail before insert on org.kyb_check for each row when (new.institution_id = '${first.id}') execute function public.t2115_fail()`);
+    try {
+      await expect(rescreen()).rejects.toThrow('t2115 injected');
+    } finally {
+      await db.query('drop trigger t2115_fail on org.kyb_check');
+    }
+    expect(await sanctions(first.id)).toEqual([]);
+    expect(await sanctions(later.id)).toMatchObject([{ result: 'clear' }]);
   });
 
   it('with the checks flag off it asks the provider nothing', async () => {

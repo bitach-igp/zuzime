@@ -5,14 +5,17 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
+import { KybSimulator } from '@zuz/ports';
 import { approvalSubject as ruleSubject, parseRule, PriceRules } from '../addons/price-rules.ts';
 import { AuditService } from '../audit/service.ts';
+import { StaticFlags } from '../billing/capabilities.ts';
 import { approvalSubject as versionSubject, parseVersion, PlanCatalogue } from '../billing/plan-catalogue.ts';
 import { PlanService } from '../billing/plans.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { FlagService } from '../flags/service.ts';
 import { RateService } from '../fx/rates.ts';
 import { InstitutionCredit } from '../institutions/credit.ts';
+import { KYB_CHECKS_FLAG, KybChecks } from '../institutions/kyb-checks.ts';
 import { KybGate } from '../institutions/kyb-gate.ts';
 import { InstitutionKyb } from '../institutions/kyb.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
@@ -44,6 +47,7 @@ function services(db: Database) {
     approvals,
     flags: new FlagService(db, approvals, audit),
     kyb,
+    checks: new KybChecks({ db, kyb, flags: new StaticFlags(undefined, { [KYB_CHECKS_FLAG]: true }), port: () => new KybSimulator(), provider: () => 'simulator' }),
     rates: new RateService(db, approvals, audit),
     credit: new InstitutionCredit(db, approvals, audit, new KybGate(kyb)),
     rules: new PriceRules(db, approvals, audit),
@@ -326,13 +330,38 @@ run('T-1894 an approval and its effect on two real connections', () => {
       expect((await services(app).kyb.current(inst)).status).toBe('rejected');
     }, 20_000);
 
-    it('a second review of a high-risk approval waits for a rejection of the same institution', async () => {
+    const kybTrail = async (inst: string) => (await owner.query<{ from: string; to: string }>(`select payload->>'from' as "from", payload->>'to' as "to" from audit.entry where subject = $1 and action = 'institution.kyb.decide' order by seq`, [inst])).rows;
+    const proposeHigh = async (inst: string) => (await services(app).kyb.decide(inst, { status: 'approved', risk: 'high' }, `t2115-${uuidv7()}`, person('compliance'), NOW)).approval!.id;
+    const reject = (inst: string) => (s: Services) => s.kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, `t2115-${uuidv7()}`, person('compliance'), NOW);
+
+    it('a rejection first, then the second review of a high-risk approval (T-2115): the review waits, is refused, and the rejection stands', async () => {
       const inst = await cleared();
-      const request = (await services(app).kyb.decide(inst, { status: 'approved', risk: 'high' }, `t1940-${uuidv7()}`, person('compliance'), NOW)).approval!.id;
-      const [a, b] = await race('insert into org.kyb_decision', CREDIT_LOCK, (s) => s.kyb.decide(inst, { status: 'rejected', reasons: ['Closed'] }, `t1940-${uuidv7()}`, person('compliance'), NOW), (s) => s.kyb.approveDecision(request, person('compliance'), NOW));
+      const request = await proposeHigh(inst);
+      const [a, b] = await race<unknown, unknown>('insert into org.kyb_decision', CREDIT_LOCK, reject(inst), (s) => s.kyb.approveDecision(request, person('compliance'), NOW));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect(await kybTrail(inst)).toEqual([{ from: 'needs_more_info', to: 'rejected' }]);
+      expect(await requestStatus(request)).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+      expect((await services(app).kyb.current(inst)).status).toBe('rejected');
+    }, 20_000);
+
+    it('the second review of a high-risk approval first, then a rejection (T-2115): the rejection waits and stands last', async () => {
+      const inst = await cleared();
+      const request = await proposeHigh(inst);
+      const [a, b] = await race<unknown, unknown>('insert into org.kyb_decision', CREDIT_LOCK, (s) => s.kyb.approveDecision(request, person('compliance'), NOW), reject(inst));
       expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
-      const trail = await owner.query<{ from: string; to: string }>(`select payload->>'from' as "from", payload->>'to' as "to" from audit.entry where subject = $1 and action = 'institution.kyb.decide' order by seq`, [inst]);
-      expect(trail.rows).toEqual([{ from: 'needs_more_info', to: 'rejected' }, { from: 'rejected', to: 'approved' }]);
+      expect(await kybTrail(inst)).toEqual([{ from: 'needs_more_info', to: 'approved' }, { from: 'approved', to: 'rejected' }]);
+      expect((await services(app).kyb.current(inst)).status).toBe('rejected');
+    }, 20_000);
+
+    it('two provider runs of one institution at once (T-2115): the second waits, has not screened the first one\'s name, and is refused', async () => {
+      const inst = await cleared();
+      const runAs = (legalName: string) => (s: Services) => s.checks.run(inst, { identifier: '580123456', legalName }, uuidv7(), NOW);
+      const [a, b] = await race<unknown, unknown>('insert into org.kyb_check', CREDIT_LOCK, runAs('Sanctioned Name Example'), runAs('Plain Name Example'));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect(await count(`org.kyb_check where institution_id = $1 and kind = 'identifier' and detail->>'legalName' = 'Plain Name Example'`, [inst])).toBe(0);
+      expect(await services(app).kyb.openSanctionsMatches(inst)).toHaveLength(1);
     }, 20_000);
 
     it('one proposal sent twice at once: the second waits, answers the same request and writes nothing', async () => {

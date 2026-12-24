@@ -1406,7 +1406,10 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2107](T-2107.md) | AGT | Approving a send that was refused answers why, every time, and the proposal stays pending (after T-2100; reviewer-money) | REQ-AGT-006 | BUILT 2026-12-24 (#1538). |
 | [T-2111](T-2111.md) | WAL | A Crowded wallet credit whose earlier attempt sent nothing is closed by the next attempt, and a credit reads its load again before it is sent (after T-2006; reviewer-money) | REQ-WAL-003 | BUILT 2026-12-24 (#1537). |
 | [T-2113](T-2113.md) | LED | A ledger correction and its audit entry commit together, once (after T-2013; reviewer-money) | REQ-LED-001, REQ-ADM-002 | BUILT 2026-12-24 (#1536). |
+| [T-2110](T-2110.md) | AUTH | A staff sign-in link is made only by the session and account it began with, and used only while it is live (after T-1816; reviewer-money) | REQ-AUTH-008, REQ-AUTH-003 | BUILT 2026-12-24 (#1547). |
+| [T-2115](T-2115.md) | INS | A KYB decision stands on the record as it is: later decisions, earlier names, the whole request and its audit (after T-1990; reviewer-money) | REQ-INS-011, REQ-INS-013 | BUILT 2026-12-24 (#1545). |
 | [T-2117](T-2117.md) | AGT | A repeated block or unblock of an assistant client answers its first result and undoes nothing newer (after T-1873; reviewer-money) | REQ-AGT-003, REQ-AGT-008, REQ-ADM-001 | BUILT 2026-12-24 (#1544). |
 | [T-2116](T-2116.md) | CRD | A card that the issuer has already closed or activated is finished here on the next try (after T-2106; reviewer-money) | REQ-CRD-009 | BUILT 2026-12-24 (#1543). |
 | [T-2114](T-2114.md) | INS | A provider payment counts for one US fee only; seen on another fee it opens a case (after T-2105; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1541). |
 | [T-2118](T-2118.md) | INS | The allowance resume pass ends a per-diem payment that can no longer start, so its run finishes (after T-2112; reviewer-money) | REQ-INS-003, REQ-INS-029 | BUILT 2026-12-24 (#1546). |
+| [T-2119](T-2119.md) | UX | The Home and Settings state tests have the time they need on a loaded runner (after T-2056; reviewer) | REQ-UX-001 | BUILT 2026-12-24 (#1551). |

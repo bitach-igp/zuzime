@@ -381,7 +381,7 @@ export class InstitutionAdmin {
 }
 
 export interface StaffSsoUnlinkDeps {
-  links: Pick<StaffIdpLinks, 'unlinkParty'>;
+  links: Pick<StaffIdpLinks, 'unlinkParty' | 'lockParty' | 'endLive'>;
   identity: Pick<IdentityRepository, 'withTransaction'>;
   tokens: Pick<TokenService, 'revokeAll'>;
   audit: Pick<AuditService, 'record'>;
@@ -390,8 +390,11 @@ export interface StaffSsoUnlinkDeps {
 /**
  * Ends a staff member's IdP link at an institution, then every session they have (T-1816). The staff row and the role stay, and so does the
  * passkey sign-in. The two steps commit apart, and a repeat runs the second again, so a call that failed between them is finished by
- * calling again. `unlinked` is whether this call ended the link. The link's end has its own audit row; a repeat that ends sessions writes
- * `institution.staff.sessions_ended` with its own actor and reason, in the revocation's transaction.
+ * calling again. `unlinked` is whether this call ended a link. A link's end has its own audit row; a repeat that ends sessions and no link
+ * writes `institution.staff.sessions_ended` with its own actor and reason, in the revocation's transaction.
+ *
+ * The second step takes the party's link key, then the account row (T-2110), the order of a link completion: a completion under way is
+ * waited for, and a link written since the first step ends with the sessions.
  *
  * The revocation locks the account row `for update`, as sign-out, recovery and closure do. A sign-in through the link shares that row and
  * then reads the link (`StaffSso.exchange`), so its session either commits before the sessions are listed here, and is ended with them, or
@@ -401,15 +404,20 @@ export async function unlinkStaffSso(d: StaffSsoUnlinkDeps, input: { institution
   const reason = requireReason(input.reason);
   const unlinked = await d.links.unlinkParty(input.institutionId, input.partyId, { actorId: actor.partyId, actorRole: actor.role }, now, reason);
   const partyId = input.partyId.toLowerCase();
+  let endedSince = false;
   const sessionsRevoked = await d.identity.withTransaction(async (tx, sql) => {
+    if (sql) await d.links.lockParty(sql, partyId);
     const user = await tx.findUser(partyId);
     if (user) await tx.lockUserByPhone(user.phone);
+    const recordEnd = sql ? await d.links.endLive(input.institutionId, partyId, { actorId: actor.partyId, actorRole: actor.role }, now, reason, sql) : undefined;
+    endedSince = recordEnd !== undefined;
     const ended = await d.tokens.revokeAll(partyId, 'idp_unlink', tx);
     // The audit chain last. In memory there is no client to join: the row is then written on its own, and a failure still undoes the revocation.
-    if (!unlinked && ended > 0) await d.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.sessions_ended', subject: partyId, reason, payload: { institutionId: input.institutionId.toLowerCase(), sessions: ended } }, now, sql && inTx(sql));
+    if (recordEnd) await recordEnd();
+    else if (!unlinked && ended > 0) await d.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.sessions_ended', subject: partyId, reason, payload: { institutionId: input.institutionId.toLowerCase(), sessions: ended } }, now, sql && inTx(sql));
     return ended;
   });
-  return { unlinked, sessionsRevoked };
+  return { unlinked: unlinked || endedSince, sessionsRevoked };
 }
 
 const assignmentBody = (a: StaffAssignment) => ({ ...(a.staff ? { staff: a.staff } : {}), ...(a.grant ? { grant: approvalBody(a.grant) } : {}) });
