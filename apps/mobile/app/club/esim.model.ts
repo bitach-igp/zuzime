@@ -8,6 +8,7 @@ import { unitName, type CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { finish, href, type Router } from '../../src/navigation.ts';
+import type { Refusals } from '../../src/refusals.ts';
 import { createAskGate, unansweredAsks, type Ask, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 
 export interface PlanRow {
@@ -81,6 +82,8 @@ export interface EsimState {
   usage?: UsageView | undefined;
   copied: boolean;
   error?: CopyKey | undefined;
+  /** The values of `error`'s sentence, where it has any: the end of a recovery hold. */
+  errorVars?: Record<string, string> | undefined;
 }
 
 export interface EsimDeps {
@@ -94,6 +97,8 @@ export interface EsimDeps {
   /** The signed-in party, whose keys these are. */
   member?: () => string;
   asks?: UnansweredAsks;
+  /** T-1755: the next step of a consent owed or a recovery hold. The app always gives it. */
+  refusals?: Refusals;
 }
 
 const GB = /(\d+(?:\.\d+)?)\s*GB/i;
@@ -378,6 +383,9 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
           if (checkoutKey !== undefined) checkoutKey = deps.newKey();
           gate.pause();
         }
+        // A screen that was left moves nobody.
+        const next = current() ? deps.refusals?.handle(e, '/club/esim') : undefined;
+        if (next !== undefined) return store.patch({ busy: false, ...(next === 'routed' ? { error: undefined } : { error: next.key, errorVars: next.vars }) });
         // With the key open, the screen's own line says there was no answer, here or on return.
         const open = asks.keyOf(ask) !== undefined && !definiteRefusal(e);
         // Another try may have answered it meanwhile: its word is what to say.
