@@ -129,11 +129,15 @@ const en = {
   'esim.empty.body': 'There are no eSIM plans to show at the moment.',
   'esim.row.data': '{gb} GB',
   'esim.row.days': '{days} days',
+  'esim.row.fullPrice': 'Full price {price}',
+  'esim.row.after': 'After your credit {price}',
+  'esim.receipt.paid': 'You paid',
+  'esim.receipt.credit': 'Credit applied',
+  'esim.receipt.changed': 'You were charged {price}. This is not the price shown before you bought.',
 
   'checkout.title': 'Confirm your eSIM',
   'checkout.price': 'Price',
-  'checkout.credit': '{n} {unit} credit applied',
-  'checkout.credit.unstated': 'You have {n} {unit} of credit. It is applied when you buy, so you may be charged less than this total.',
+  'checkout.fullPrice': 'Full price',
   'checkout.total': 'Total',
   'checkout.buy': 'Get eSIM',
   'checkout.buyFree': 'Get eSIM for free',
@@ -1661,14 +1665,21 @@ const he: Record<CopyKey, string> = {
   'esim.empty.body': 'אין כרגע חבילות eSIM להצגה.',
   'esim.row.data': '{gb} GB',
   'esim.row.days': '{days} ימים',
+  // DRAFT, unreviewed (T-1835): joins the open Hebrew copy review.
+  'esim.row.fullPrice': 'מחיר מלא \u2068{price}\u2069',
+  // DRAFT, unreviewed (T-1835): joins the open Hebrew copy review.
+  'esim.row.after': 'אחרי הזיכוי \u2068{price}\u2069',
+  // DRAFT, unreviewed (T-1835): joins the open Hebrew copy review.
+  'esim.receipt.paid': 'שילמתם',
+  // DRAFT, unreviewed (T-1835): joins the open Hebrew copy review.
+  'esim.receipt.credit': 'זיכוי שהופעל',
+  // DRAFT, unreviewed (T-1835): joins the open Hebrew copy review.
+  'esim.receipt.changed': 'חויבתם ב־\u2068{price}\u2069. זה לא המחיר שהוצג לפני הקנייה.',
 
   'checkout.title': 'אישור ה־eSIM',
   'checkout.price': 'מחיר',
-  // DRAFT, unreviewed (T-2023): joins the open Hebrew copy review.
-  // The figure and its unit stay together in the right-to-left line.
-  'checkout.credit': 'הופעל זיכוי של \u2068{n} {unit}\u2069',
-  // DRAFT, unreviewed (T-1972): joins the open Hebrew copy review.
-  'checkout.credit.unstated': 'יש לכם זיכוי של \u2068{n} {unit}\u2069. הוא מופעל בעת הקנייה, כך שהחיוב עשוי להיות נמוך מהסכום הזה.',
+  // DRAFT, unreviewed (T-1835): joins the open Hebrew copy review.
+  'checkout.fullPrice': 'מחיר מלא',
   'checkout.total': 'סה"כ',
   'checkout.buy': 'קבלת eSIM',
   'checkout.buyFree': 'קבלת eSIM בחינם',

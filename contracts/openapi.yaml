@@ -3166,7 +3166,8 @@ paths:
       summary: Add-ons the member can buy (eSIM, insurance, …) with prices from price rules
       description: >-
         REQ-MKT-001, REQ-MKT-002 (T-1830). Lists an item only while the flag of its provider is on, the same rule createAddonOrder
-        applies; with every add-on flag off the list is empty.
+        applies; with every add-on flag off the list is empty. REQ-ESIM-002 (T-1835): an item the member's plan credit covers carries
+        priceAfterCredit; asking consumes no credit.
       parameters: [{ $ref: "#/components/parameters/Cursor" }, { $ref: "#/components/parameters/Limit" }]
       responses:
         "200":
@@ -9616,7 +9617,10 @@ components:
         kind: { type: string, enum: [esim, insurance, concierge] }
         title: { type: string }
         price: { $ref: "#/components/schemas/Money" }
-        creditApplies: { type: boolean, description: True when a monthly entitlement credit would cover it (REQ-ESIM-002) }
+        creditApplies: { type: boolean, description: "True when the member's monthly entitlement credit would cover it, in full or in part; priceAfterCredit is then set (REQ-ESIM-002)" }
+        priceAfterCredit:
+          $ref: "#/components/schemas/Money"
+          description: What an order of one unit made now charges after the credit. Absent when no credit touches the item (REQ-ESIM-002).
         disclosures:
           type: object
           properties:
