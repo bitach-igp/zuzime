@@ -1375,3 +1375,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-1976](T-1976.md) | CRD | A funder's card change is admitted and answered as the funder's read is (after T-1973; reviewer-money) | REQ-CRD-005 | phase 1 · CODED 2026-12-23 (#1453); the review is owed. |
 | [T-2032](T-2032.md) | WAL | What adding money and converting show is what was asked for and what happened (after T-1953; reviewer-money) | REQ-WAL-006, REQ-UX-001 | phase 1 · CODED 2026-12-23 (#1459); the review is owed. |
 | [T-2042](T-2042.md) | UX | The app carries the two fonts its theme names, Inter and Rubik (needs a new native build) | REQ-UX-001 | phase 1 · CODED 2026-12-24 (#1477); the review is owed. |
+| [T-2047](T-2047.md) | API | Every recorded purse send is read before a new send, from the moment it is recorded (after T-1960; reviewer-money) | REQ-PAY-001, REQ-PAY-005 | phase 1 · SLICED 2026-12-24. |

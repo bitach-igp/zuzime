@@ -153,6 +153,8 @@ export type PerDiemRow = Pick<MyPerDiem, 'enrolmentId' | 'institutionName'> & { 
 /** T-1960: what is asked before a send like an earlier one: the sends alike, the lists that could not be read, and to whom. */
 export interface Repeat {
   to?: string | undefined;
+  /** The amount of the payment asked about. */
+  amount: MoneyWire;
   sends: readonly RecentSend[];
   unread: readonly Unread[];
 }
@@ -1077,14 +1079,18 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     }
   };
 
-  // T-1960. What the member confirmed stays confirmed on this screen: the sends by id, the unread lists for that one payment.
-  const confirmedSends = new Set<string>();
-  const confirmedUnread = new Map<string, Set<string>>();
+  // T-1960. A confirmation is for one payment: the sends and the unread lists shown, used up when its call is made.
+  const confirmedFor = new Map<string, Set<string>>();
+  const intentOf = (to: string, amount: MoneyWire) => `${to.toLowerCase()} ${amount.minor} ${amount.currency}`;
   /** The payments a press of which made no call because a list could not be read. */
   const failedOnce = new Set<string>();
   /** The keys of purse sends, and of paid requests, whose call has no answer: a press under one again is a retry. */
   const unansweredSends = new Set<string>();
   let asking: { intent: string; repeat: Repeat; press: () => Promise<void> } | undefined;
+  const used = (to: string, amount: MoneyWire) => {
+    confirmedFor.delete(intentOf(to, amount));
+    failedOnce.delete(intentOf(to, amount));
+  };
   const dropRepeat = () => {
     asking = undefined;
     store.patch({ repeat: undefined });
@@ -1096,7 +1102,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
    */
   const maySend = async (p: { to: string; amount: MoneyWire; name?: string | undefined; perDiem?: boolean; left: () => boolean; press: () => Promise<void> }): Promise<boolean> => {
     if (!deps.recent) return true;
-    const intent = `${p.to.toLowerCase()} ${p.amount.minor} ${p.amount.currency}`;
+    const intent = intentOf(p.to, p.amount);
     asking = undefined;
     store.patch({ busy: true, repeat: undefined, error: undefined, notice: undefined, diemSaid: undefined, diemOthers: undefined });
     const found = await readRecentSends(deps.recent, { toPartyId: p.to, amount: p.amount }, deps.now());
@@ -1107,12 +1113,14 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       if (p.perDiem) return no({ diemSaid: { key: 'pay.perDiem.checkFailed' } });
       if (!failedOnce.has(intent)) return failedOnce.add(intent), no({ error: { key: 'pay.repeat.tryAgain' } });
     }
-    const unreadSeen = confirmedUnread.get(intent);
-    if (found.sends.some((x) => !confirmedSends.has(x.id)) || found.unread.some((u) => !unreadSeen?.has(unreadKey(u)))) {
-      asking = { intent, press: p.press, repeat: { ...(p.name ? { to: p.name } : {}), sends: found.sends, unread: found.unread } };
+    const seen = confirmedFor.get(intent);
+    if (found.sends.some((x) => !seen?.has(x.id)) || found.unread.some((u) => !seen?.has(unreadKey(u)))) {
+      asking = { intent, press: p.press, repeat: { ...(p.name ? { to: p.name } : {}), amount: p.amount, sends: found.sends, unread: found.unread } };
       return no({ repeat: asking.repeat });
     }
     store.patch({ busy: false });
+    // A per-diem service may answer with a question of its own and no call: its confirmation is used up after the call.
+    if (!p.perDiem) used(p.to, p.amount);
     return true;
   };
 
@@ -1128,6 +1136,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const flow = leaving();
       await diemPress('send', async (sends) => {
         const o = await sends.send({ enrolmentId, body }, confirmed);
+        if (o.kind !== 'confirm') used(body.toPartyId, body.amount as MoneyWire);
         if (o.kind === 'sent') sentFrom.set(o.send.id, enrolmentId);
         return o;
       }, flow, body.amount as MoneyWire);
@@ -1753,10 +1762,11 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     async confirmRepeat() {
       const ask = asking;
       if (!ask || store.get().busy) return;
-      ask.repeat.sends.forEach((x) => confirmedSends.add(x.id));
-      const unread = confirmedUnread.get(ask.intent) ?? new Set<string>();
-      ask.repeat.unread.forEach((u) => unread.add(unreadKey(u)));
-      confirmedUnread.set(ask.intent, unread);
+      // Send ids and unread lists have no spelling in common.
+      const seen = confirmedFor.get(ask.intent) ?? new Set<string>();
+      ask.repeat.sends.forEach((x) => seen.add(x.id));
+      ask.repeat.unread.forEach((u) => seen.add(unreadKey(u)));
+      confirmedFor.set(ask.intent, seen);
       dropRepeat();
       await ask.press();
     },

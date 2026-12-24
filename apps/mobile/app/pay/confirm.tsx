@@ -219,6 +219,7 @@ export function RepeatNotice({ model }: { model: PayModel }) {
   return (
     <Card testID="repeat">
       <Txt variant="headline">{t(ask.sends.length ? 'pay.repeat.title' : 'pay.repeat.unchecked', locale)}</Txt>
+      {ask.sends.length ? null : <Txt>{t('pay.repeat.about', locale, { amount: `\u2068${formatMoney(ask.amount, locale)}\u2069`, name: to })}</Txt>}
       {ask.sends.map((x) => (
         <Txt key={x.id}>
           {t('pay.repeat.send', locale, {

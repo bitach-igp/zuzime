@@ -130,7 +130,7 @@
     "defaultProd": false,
     "owner": "Ezra",
     "gates": "Member transfers",
-    "turnOnTrigger": "Bank approves book transfers; T-1998 is merged; T-1960 is merged and an app build with it is in the stores"
+    "turnOnTrigger": "Bank approves book transfers; T-1998 is merged; T-1960 is merged and an app build with it is in the stores; T-2047 is merged (every purse send the server has recorded is read before a new send, from when it is recorded, in any state)"
   },
   {
     "key": "p2p.scanCode",

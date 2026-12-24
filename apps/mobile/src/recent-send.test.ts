@@ -91,6 +91,21 @@ describe('what matches (TST-PAY-005)', () => {
   });
 });
 
+describe('a per-diem answers its newest 50 sends only (TST-PAY-005)', () => {
+  const many = (n: number, age = 60_000) => Array.from({ length: n }, (_, i) => diem(`d${i}`, { createdAt: ago(age) }));
+  const readOf = (items: unknown[]) => read(lists({ perDiems: two, sends: { e1: { items } } }).api);
+
+  it('50 all inside the window: that per-diem was not read to the end, and what it did answer is kept', async () => {
+    const got = await readOf(many(50));
+    expect([got.unread.map(unreadKey), got.sends.length]).toEqual([['per_diem e1'], 50]);
+  });
+
+  it('49, or 50 that reach past the window, are read', async () => {
+    expect((await readOf(many(49))).unread).toEqual([]);
+    expect((await readOf([...many(49), diem('old', { createdAt: ago(RECENT_SEND_WINDOW_MS + 1) })])).unread).toEqual([]);
+  });
+});
+
 describe('a list that cannot be read (TST-PAY-005)', () => {
   const failures = {
     429: refusal('RATE_LIMITED', 429),

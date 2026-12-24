@@ -5,6 +5,8 @@ import { errorIs, problemOf, SEND_CALL_TIMEOUT_MS, type Account, type MoneyWire,
 
 /** How far back a send of the same amount to the same person is shown before another is made. */
 export const RECENT_SEND_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** A `sends` read answers this many of the newest at most and has no cursor. */
+const SENDS_READ_MAX = 50;
 
 export interface RecentLists {
   perDiem: Pick<PerDiemApi & PerDiemSendApi, 'list' | 'sends'>;
@@ -99,10 +101,16 @@ export async function readRecentSends(lists: RecentLists, query: RecentQuery, no
     await Promise.all(
       held.map(async (p) => {
         try {
-          for (const s of itemsOf(await inTime(lists.perDiem.sends(p.enrolmentId)))) {
+          const sends = itemsOf(await inTime(lists.perDiem.sends(p.enrolmentId)));
+          let inside = 0;
+          for (const s of sends) {
             const at = text(s['createdAt']);
-            if (ageOf(at, now) <= RECENT_SEND_WINDOW_MS) match({ id: text(s['id']), source: 'per_diem', state: text(s['state']), at }, s['toPartyId'], s['amount']);
+            if (ageOf(at, now) > RECENT_SEND_WINDOW_MS) continue;
+            inside += 1;
+            match({ id: text(s['id']), source: 'per_diem', state: text(s['state']), at }, s['toPartyId'], s['amount']);
           }
+          // A full answer that stays inside the window: there may be more of them than it holds.
+          if (inside >= SENDS_READ_MAX) unread.push({ list: 'per_diem', ...p });
         } catch {
           unread.push({ list: 'per_diem', ...p });
         }

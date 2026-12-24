@@ -16,7 +16,7 @@ import { memorySession, SessionProvider } from '../../src/session.ts';
 import { ConfirmView } from './confirm.tsx';
 import { InboxView } from './inbox.tsx';
 import { usePayModel } from './index.tsx';
-import { createPayModel, type PayModel, type PayState } from './pay.model.ts';
+import { createPayModel, formatMoney, type PayModel, type PayState } from './pay.model.ts';
 
 afterEach(cleanup);
 const ME = '11111111-1111-7111-8111-111111111111';
@@ -59,7 +59,7 @@ function setup(over: Partial<World> = {}) {
   const request = { id: 'r1', requesterPartyId: BOB, requesterName: 'Bob E.', payerPartyId: ME, amount: usd('5000'), status: 'open', createdAt: '2026-12-20T00:00:00Z', expiresAt: '2099-01-01T00:00:00Z' };
   const pay = {
     listAccounts: async () => ({ items: [account('USD')] }),
-    listRequests: async () => ({ items: [request] }),
+    listRequests: async () => ({ items: [request, { ...request, id: 'r2' }] }),
     resolveRecipient: async () => ({ partyId: BOB, displayName: 'Bob E.', canReceive: true }),
     preview: async (i: { amount: unknown }) => ({ amount: i.amount }),
     send: async (i: { amount: unknown }, key: string) => {
@@ -236,6 +236,88 @@ describe('a list that fails (TST-PAY-005)', () => {
   });
 });
 
+describe('a confirmation is for one payment (TST-PAY-005)', () => {
+  const lost = () => new Error('lost');
+
+  it('two requests for the same amount from one person, the purse list unreadable: each is asked about', async () => {
+    const w = await inbox({ purse: lost() });
+    await w.m.payRequest('r1');
+    await w.m.payRequest('r1');
+    await w.m.confirmRepeat();
+    expect(w.calls).toEqual(['pay.request r1']);
+    await w.m.payRequest('r2');
+    expect([w.calls.length, w.m.store.get().error?.key]).toEqual([1, 'pay.repeat.tryAgain']);
+    await w.m.payRequest('r2');
+    expect([w.calls.length, missed(w.m.store.get())]).toEqual([1, ['purse']]);
+    await w.m.confirmRepeat();
+    expect(w.calls).toEqual(['pay.request r1', 'pay.request r2']);
+  });
+
+  it('a send shown for one request is shown for the next, when the first was refused', async () => {
+    const w = await inbox({ rows: [paid('p')], pay: refusal('INSUFFICIENT_FUNDS', 422) });
+    await w.m.payRequest('r1');
+    await w.m.confirmRepeat();
+    w.world.pay = undefined;
+    await w.m.payRequest('r2');
+    expect([w.calls, shown(w.m.store.get())]).toEqual([['pay.request r1'], ['p']]);
+  });
+
+  it.each([
+    ['201 failed', undefined],
+    ['409 start_new_send', refusal('IDEMPOTENCY_CONFLICT', 409, { reason: 'start_new_send' })],
+  ])('the confirm sheet after %s asks again about the unread list', async (_name, error) => {
+    const w = await sheet({ purse: lost(), send: error });
+    let failed = error === undefined;
+    const send = w.pay.send;
+    w.pay.send = async (...args) => (failed ? { ...(await send(...args)), state: 'failed' as const } : send(...args));
+    await w.m.send();
+    await w.m.send();
+    await w.m.confirmRepeat();
+    expect(w.calls).toHaveLength(1);
+    failed = false;
+    w.world.send = undefined;
+    await w.m.send();
+    expect([w.calls.length, w.m.store.get().error?.key]).toEqual([1, 'pay.repeat.tryAgain']);
+    await w.m.send();
+    await w.m.confirmRepeat();
+    expect(w.calls).toHaveLength(2);
+    // A new send, under a new key.
+    expect(new Set(w.calls).size).toBe(2);
+  });
+
+  it('a confirmed call with no answer goes again under its key without a question', async () => {
+    for (const open of [() => sheet({ purse: lost(), send: lost() }), () => inbox({ purse: lost(), pay: lost() })]) {
+      const w = await open();
+      const press = () => (w.world.pay ? w.m.payRequest('r1') : w.m.send());
+      await press();
+      await press();
+      await w.m.confirmRepeat();
+      await press();
+      expect([w.calls.length, new Set(w.calls).size, w.m.store.get().repeat]).toEqual([2, 1, undefined]);
+    }
+  });
+
+  it('a refused per-diem send is asked about again', async () => {
+    const w = await sheet({ rows: [paid('p')], send: refusal('LIMIT_EXCEEDED', 422) }, E1);
+    await w.m.send();
+    await w.m.confirmRepeat();
+    const lock = w.m.store.get().lock;
+    await w.m.diemDismiss(lock && 'kept' in lock ? lock.kept!.id : -1);
+    w.world.send = undefined;
+    await w.m.send();
+    expect([w.calls.length, shown(w.m.store.get())]).toEqual([1, ['p']]);
+  });
+
+  it('the service\'s own question about a per-diem send under way does not ask this one again', async () => {
+    const w = await sheet({ diemRows: [diemPaid('d', { state: 'pending' })] }, E1);
+    await w.m.send();
+    await w.m.confirmRepeat();
+    expect(w.m.store.get().diemOthers?.map((x) => x.id)).toEqual(['d']);
+    await w.m.diemConfirm();
+    expect([w.calls.length, w.m.store.get().repeat]).toEqual([1, undefined]);
+  });
+});
+
 describe('a retry under the same key is not a new send (TST-PAY-005)', () => {
   it('a purse send with no answer goes again without a read', async () => {
     const w = await sheet({ send: new Error('lost') });
@@ -344,6 +426,17 @@ describe.each(['en', 'he'] as const)('the question on the screens (%s)', (locale
     await press('inbox-pay-r1');
     await press('repeat-confirm');
     expect(w.calls).toEqual(['pay.request r1']);
+  });
+
+  it('with only a list unread, the inbox question says which payment it is about', async () => {
+    const w = setup({ purse: new Error('lost') });
+    const m = w.make({}, locale);
+    render(el(locale, () => createElement(InboxView, { model: m, me: ME })));
+    await act(async () => undefined);
+    await press('inbox-pay-r1');
+    await press('inbox-pay-r1');
+    const text = screen.getByTestId('repeat').textContent!;
+    for (const part of ['Bob E.', formatMoney(usd('5000'), locale), t('pay.repeat.unchecked', locale)]) expect(text).toContain(part);
   });
 
   it('every line of the question has its words', () => {

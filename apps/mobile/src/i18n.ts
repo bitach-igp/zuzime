@@ -538,6 +538,7 @@ const en = {
   'pay.repeat.title': 'You already sent this in the last 24 hours',
   'pay.repeat.unchecked': 'We could not check all your earlier payments',
   'pay.repeat.send': '{amount} to {name}: {state}, {when}',
+  'pay.repeat.about': 'This payment: {amount} to {name}',
   'pay.repeat.state.held': 'waiting',
   'pay.repeat.state.pending': 'on its way',
   'pay.repeat.state.in_review': 'being checked',
@@ -2124,6 +2125,8 @@ const he: Record<CopyKey, string> = {
   'pay.repeat.unchecked': 'לא הצלחנו לבדוק את כל התשלומים הקודמים שלך',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
   'pay.repeat.send': '{amount} אל {name}: {state}, {when}',
+  // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
+  'pay.repeat.about': 'התשלום הזה: {amount} אל {name}',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
   'pay.repeat.state.held': 'בהמתנה',
   // DRAFT, unreviewed (T-1960): joins the open Hebrew copy review.
