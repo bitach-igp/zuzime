@@ -3,7 +3,7 @@
 // with those two and a one-time code stored only as a hash; a second approval for the same client updates that
 // grant; an expired or decided request answers 409; another member's request answers 404; deny returns
 // access_denied with the state; with mcp.enabled off, 404. A blocked client (T-1873) is neither shown nor approved, and a block
-// and an approval cannot pass each other.
+// and an approval cannot pass each other. A grant and its audit row are written together (T-2030).
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
@@ -298,5 +298,95 @@ describe('TST-AGT-010: a blocked client (T-1873)', () => {
     await new ConsentService(spy, app.services.audit, { issuer: ISSUER }, app.services.identity).approve(id, { partyId: gil.partyId, sessionId }, ['balances:read'], NOW);
     expect(statements[0]).toMatch(/from agent\.client where client_id = \$1 for share$/);
     expect(statements.slice(1).some((s) => s.includes('agent.grant'))).toBe(true);
+  });
+});
+
+describe('TST-AGT-010: a grant and its audit row are written together (T-2030)', () => {
+  const REASON = 'Approved an assistant';
+  const rows = async (partyId: string) => (await db.query(`select actor_id, actor_role, action, subject, reason, payload from audit.entry where action = 'agent.grant.approve' and subject = $1 order by seq`, [partyId])).rows;
+  const grants = async (partyId: string) => (await db.query<{ id: string; scopes: string[] }>('select id, scopes from agent.grant where party_id = $1', [partyId])).rows;
+  const approve = (who: Awaited<ReturnType<typeof person>>, id: string, scopes: string[]) => call(who, 'POST', `/oauth/requests/${id}/approve`, { scopes });
+  /** While `fn` runs, the audit table takes no new row. */
+  async function auditRefused(fn: () => Promise<void>) {
+    await db.query(`create function audit.refuse() returns trigger language plpgsql as $$ begin raise exception 'injected'; end $$`);
+    await db.query('create trigger refuse before insert on audit.entry for each row execute function audit.refuse()');
+    try {
+      await fn();
+    } finally {
+      await db.query('drop trigger refuse on audit.entry');
+      await db.query('drop function audit.refuse()');
+    }
+  }
+
+  it('an audit write that fails leaves no grant, no changed scopes and a pending request, which can then be approved', async () => {
+    const who = await person('+972501250011');
+    // First for a new grant, then for one that replaces the scopes of the active grant.
+    for (const scopes of [['balances:read'], ['card:freeze']]) {
+      const id = await requested();
+      expect((await call(who, 'GET', `/oauth/requests/${id}`)).status).toBe(200); // the first open claims the request
+      const untouched = await written(id);
+      expect(untouched.request).toMatchObject({ status: 'pending' });
+      await auditRefused(async () => {
+        expect((await approve(who, id, scopes)).status).toBe(500);
+      });
+      expect(await written(id)).toEqual(untouched);
+      expect((await approve(who, id, scopes)).status).toBe(200);
+      expect((await grants(who.partyId)).map((g) => g.scopes)).toEqual([scopes]);
+    }
+  });
+
+  it('an approval writes one row with a fixed reason, for a new grant and for replaced scopes', async () => {
+    const who = await person('+972501250012');
+    expect((await approve(who, await requested(), ['balances:read'])).status).toBe(200);
+    const grantId = (await grants(who.partyId))[0]!.id;
+    const row = (scopes: string[]) => ({ actor_id: who.partyId, actor_role: 'member', action: 'agent.grant.approve', subject: who.partyId, reason: REASON, payload: { grantId, clientId: CLIENT, scopes } });
+    expect(await rows(who.partyId)).toEqual([row(['balances:read'])]);
+    expect((await approve(who, await requested(), ['card:freeze'])).status).toBe(200);
+    expect(await rows(who.partyId)).toEqual([row(['balances:read']), row(['card:freeze'])]);
+    expect(await app.services.audit.verify()).toMatchObject({ ok: true });
+  });
+
+  it('a refused approval writes no row: a blocked client, a held account, a decided request', async () => {
+    const who = await person('+972501250013');
+    const { sessionId } = await app.services.tokens.verifyAccess(who.access);
+    const member = { partyId: who.partyId, sessionId };
+    const id = await requested();
+    expect((await call(who, 'GET', `/oauth/requests/${id}`)).status).toBe(200);
+
+    const clients = new AssistantClientAdmin(db, app.services.cimd, app.services.audit);
+    const staff = { partyId: uuidv7(NOW), role: 'compliance' };
+    await clients.block(CLIENT, 'Reported', staff, NOW);
+    try {
+      await expect(app.services.consent.approve(id, member, ['balances:read'], NOW)).rejects.toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
+    } finally {
+      await clients.unblock(CLIENT, 'Cleared', staff, NOW);
+    }
+
+    await app.services.identity.setRestriction(who.partyId, new Date(NOW.getTime() + 1).toISOString(), 'otp_recovery');
+    await expect(app.services.consent.approve(id, member, ['balances:read'], NOW)).rejects.toMatchObject({ code: 'RECOVERY_HOLD' });
+    await app.services.identity.setRestriction(who.partyId, NOW.toISOString(), 'otp_recovery');
+
+    // Decided after the approval passed its first checks, and then found decided before them.
+    const identity: ConstructorParameters<typeof ConsentService>[3] = { withTransaction: async (fn) => (await app.services.consent.deny(id, who.partyId, NOW), app.services.identity.withTransaction(fn)) };
+    await expect(new ConsentService(db, app.services.audit, { issuer: ISSUER }, identity).approve(id, member, ['balances:read'], NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(app.services.consent.approve(id, member, ['balances:read'], NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+
+    expect(await rows(who.partyId)).toEqual([]);
+    expect(await grants(who.partyId)).toEqual([]);
+  });
+
+  it('the row is the last write of the transaction, after the grant and the request', async () => {
+    const who = await person('+972501250014');
+    const { sessionId } = await app.services.tokens.verifyAccess(who.access);
+    const id = await requested();
+    const statements: string[] = [];
+    const recorded = (tx: SqlClient): SqlClient => ({ query: (text, params) => (statements.push(text), tx.query(text, params)) });
+    const spy: Database = { query: db.query, transaction: (fn) => db.transaction((tx) => fn(recorded(tx))) };
+    await new ConsentService(spy, app.services.audit, { issuer: ISSUER }, app.services.identity).approve(id, { partyId: who.partyId, sessionId }, ['balances:read'], NOW);
+    const at = (part: string) => statements.findIndex((s) => s.includes(part));
+    expect(at('insert into agent.grant')).toBeGreaterThanOrEqual(0);
+    expect(at('update agent.authorization_request')).toBeGreaterThan(at('insert into agent.grant'));
+    expect(at('pg_advisory_xact_lock')).toBeGreaterThan(at('update agent.authorization_request'));
+    expect(at('insert into audit.entry')).toBe(statements.length - 1);
   });
 });
