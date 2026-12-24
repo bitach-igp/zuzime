@@ -69,6 +69,9 @@ beforeAll(async () => {
 afterAll(async () => db.close());
 
 describe('TST-WAL-005', () => {
+  // A case that fails must not leave a spy on the provider for the next to wrap.
+  afterEach(() => void vi.restoreAllMocks());
+
   it('closing with $30 refunds it to the source of the load and closes only once the refund journal posts', async () => {
     const m = await register('+12125550201');
     const l = await load(m, 3_000n);
@@ -182,6 +185,35 @@ describe('TST-WAL-005', () => {
     expect((await usd(m.partyId)).available.minor).toBe(0n);
     expect((await app.services.identity.findUser(m.partyId))!.status).toBe('closed');
     expect(uuidv7(NOW)).toBeTruthy();
+  });
+
+  /** A payout with nothing posted for it yet: the member's money is all still in the wallet. */
+  const openPayout = (partyId: string) => app.services.transfers.create({ idempotencyKey: `open-payout-${partyId}`, kind: 'payout', fromPartyId: partyId, amount: money(100n, 'ILS') }, NOW);
+
+  it('a payout with no final state refuses the closure with nothing written; once it is cancelled the account closes (T-1925)', async () => {
+    const m = await register('+12125559911');
+    await load(m, 3_000n);
+    const purse = await usd(m.partyId);
+    await app.services.autoReload.set(m.partyId, purse.id, { threshold: { minor: '1000', currency: 'USD' }, target: { minor: '2000', currency: 'USD' }, method: 'card', paymentMethodId: 'pm_ok' }, NOW);
+    const payout = await openPayout(m.partyId);
+    const refund = vi.spyOn(host.simulators.funding, 'refund');
+    expect((await close(m)).body).toMatchObject({ state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING', refunds: [] });
+    expect(refund).not.toHaveBeenCalled();
+    expect((await db.query<{ enabled: boolean }>('select enabled from ops.auto_reload where party_id = $1', [m.partyId])).rows[0]).toEqual({ enabled: true });
+    expect((await usd(m.partyId)).available.minor).toBe(3_000n);
+    await app.services.transfers.apply(payout.id, 'cancel', NOW);
+    expect((await close(m)).body).toMatchObject({ state: 'closed' });
+  });
+
+  it('a payout open when the last refund settles keeps the account open (T-1925)', async () => {
+    const m = await register('+12125559912');
+    await load(m, 4_500n, 'pm_slowrefund');
+    expect((await close(m)).body).toMatchObject({ state: 'refunding' });
+    await openPayout(m.partyId);
+    const refundId = (await db.query<{ external_id: string }>(`select x.external_id from ops.external_ref x join ops.transfer t on t.id = x.entity_id where x.entity_type = 'refund' and t.from_party_id = $1`, [m.partyId])).rows[0]!.external_id;
+    host.simulators.funding.settleRefund(refundId);
+    expect((await status(m)).body).toMatchObject({ state: 'blocked', blockedReason: 'HOLDS_OUTSTANDING', refunds: [{ state: 'settled' }] });
+    expect((await app.services.identity.findUser(m.partyId))!.status).toBe('active');
   });
 });
 
