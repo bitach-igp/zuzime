@@ -225,6 +225,9 @@ const ERROR_WORDS: Record<string, string> = {
 export const errorWords = (code: string | undefined): string | undefined => (code === undefined ? undefined : (word(ERROR_WORDS, code) ?? ERROR_WORDS['CONFLICT']));
 
 // The ops case (T-1840): the API refuses resolve and dismiss while the order's outcome is unknown.
+/** The roles the API answers an order to (T-1839). */
+export const canReadOrders = (actor: AdminActor): boolean => ['support', 'ops', 'finance'].some((r) => actor.roles.includes(r));
+
 export async function settledOnOrder(c: OpsCase, read: (orderId: string) => Promise<AddonOrderDetail | undefined>): Promise<{ orderId: string; unread: boolean } | undefined> {
   const orderId = c.payload['orderId'];
   if (c.kind !== 'addon_fulfilment_unknown' || typeof orderId !== 'string' || !isUuidShape(orderId)) return undefined;

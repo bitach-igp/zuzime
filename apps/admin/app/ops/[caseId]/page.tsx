@@ -6,7 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import { Fragment } from 'react';
 import { notFound } from 'next/navigation';
-import { orderHref, settledOnOrder } from '../../../src/addons/view.ts';
+import { canReadOrders, orderHref, settledOnOrder } from '../../../src/addons/view.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { money$ } from '../../../src/institutions/view.ts';
 import { actionsFor, depositPrefill, knownFill, doneWords, errorWords, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
@@ -27,7 +27,7 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
   const c = await data.getOpsCase(caseId);
   if (!c) notFound();
   // T-1841: while an eSIM order's outcome is unknown the API takes no decision on the case: it is settled on the order (T-1840).
-  const onOrder = await settledOnOrder(c, (id) => data.getAddonOrder(id, actor));
+  const onOrder = canReadOrders(actor) ? await settledOnOrder(c, (id) => data.getAddonOrder(id, actor)) : undefined;
   const offered = actionsFor(c, actor);
   const can = onOrder ? { ...offered, resolve: false, dismiss: false } : offered;
   const prefill = depositPrefill(c);

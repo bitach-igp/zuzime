@@ -12,6 +12,7 @@ import { AddonResolutionOutcomeUnknownError, AdminDataError, type AddonOrderDeta
 import { doneWords, errorWords, openList, orderModel, PROPOSAL_FORMS, refusalCode, settledOnOrder, STATE_WORDS } from './view.ts';
 
 const held = vi.hoisted(() => ({ data: undefined as unknown, actor: { subject: 'fin-1', roles: ['finance'] } as { subject: string; roles: readonly string[] } }));
+vi.mock('../config.ts', () => ({ getConfig: () => ({ ADMIN_BASE_URL: 'https://admin.example' }) }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => held.data }));
 vi.mock('../ui/actor.ts', async () => ({ currentActor: async () => held.actor, problem: (status: number, code: string) => Response.json({ code }, { status }) }));
 
@@ -37,10 +38,11 @@ const page = async (by: AdminActor, query: Record<string, string> = {}) => {
   held.actor = by;
   return renderToStaticMarkup(await OrderPage({ params: Promise.resolve({ orderId: UNKNOWN }), searchParams: Promise.resolve(query) }));
 };
-const submit = async (fields: Record<string, string>, headers: Record<string, string> = {}) => {
+const OWN_PAGE: Record<string, string> = { 'sec-fetch-site': 'same-origin' };
+const submit = async (fields: Record<string, string>, headers: Record<string, string> = {}, from = OWN_PAGE) => {
   const body = new FormData();
   for (const [k, v] of Object.entries(fields)) body.set(k, v);
-  return POST(new Request('https://admin.example/x', { method: 'POST', body, headers }), { params: Promise.resolve({ orderId: UNKNOWN }) });
+  return POST(new Request('https://admin.example/x', { method: 'POST', body, headers: { ...from, ...headers } }), { params: Promise.resolve({ orderId: UNKNOWN }) });
 };
 const location = async (fields: Record<string, string>) => (await submit(fields)).headers.get('location');
 const proposeFields = { action: 'propose', market: 'IL', key: 'form-key-1', outcome: 'purchased', note: 'On the vendor list', vendorOrderId: 'V-100', iccid: ICCID, lpa: LPA };
@@ -205,6 +207,21 @@ describe('the order page’s actions', () => {
     expect(await location({ action: 'approve', market: 'IL', key: 'form-key-4', proposalId: (await order()).proposal!.id })).toBe(`/addon-orders/${UNKNOWN}?done=approved_refunded`);
   });
 
+  it('takes a post from this console’s own page only: any other is 403 and nothing is sent', async () => {
+    const send = vi.fn(lost);
+    held.data = { ...data, proposeAddonResolution: send, approveAddonResolution: send, rejectAddonResolution: send };
+    const proposalId = '01932e5a-0000-7000-8000-00000000ab01';
+    const posts = [proposeFields, { action: 'approve', market: 'IL', key: 'form-key-2', proposalId }, { action: 'reject', market: 'IL', key: 'form-key-3', proposalId, reason: 'x' }];
+    const others: Record<string, string>[] = [{}, { 'sec-fetch-site': 'cross-site', origin: 'https://admin.example' }, { 'sec-fetch-site': 'same-site' }, { 'sec-fetch-site': 'none' }, { origin: 'https://other.example' }, { origin: 'null' }];
+    for (const from of others) {
+      for (const fields of posts) expect((await submit(fields, {}, from)).status, JSON.stringify(from)).toBe(403);
+    }
+    expect(send).not.toHaveBeenCalled();
+    // A browser that sends no Sec-Fetch-Site is known by its Origin.
+    expect((await submit(proposeFields, {}, { origin: 'https://admin.example' })).status).toBe(303);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it('a failed submit answers a code alone: nothing that was typed travels or is rendered again', async () => {
     held.actor = OPS;
     const res = await submit(proposeFields);
@@ -277,6 +294,21 @@ describe('the ops case of an eSIM order with no known outcome (T-1840)', () => {
     expect(html).not.toContain('name="decision"');
     expect(html).not.toContain('Only Zuz ops or finance work cases.');
     expect(html).toContain('Assign to me');
+  });
+
+  it('tells a role that reads no orders that ops or finance work cases, and reads no order for it', async () => {
+    const read = vi.fn(async (): Promise<never> => Promise.reject(new AdminDataError('FORBIDDEN', 'x')));
+    held.data = { ...data, getAddonOrder: read };
+    for (const role of ['compliance', 'admin']) {
+      const html = await casePage({ subject: 'x-1', roles: [role] });
+      expect(html, role).toContain('Only Zuz ops or finance work cases.');
+      expect(html, role).not.toContain('Reload');
+      expect(html, role).not.toContain('/addon-orders/');
+      expect(html, role).not.toContain('name="decision"');
+    }
+    expect(read).not.toHaveBeenCalled();
+    held.data = data;
+    expect(await casePage(SUPPORT)).toContain(`href="/addon-orders/${UNKNOWN}"`);
   });
 
   it('offers them again once the order has an outcome, and not while the order cannot be read', async () => {
