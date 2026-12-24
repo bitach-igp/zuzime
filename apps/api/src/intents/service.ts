@@ -11,9 +11,14 @@
 // A refusal leaves the intent pending. Expiry (T-1010): past 24 h a pending intent is hidden, refused and
 // swept to expired, unless its money already started under its key (an approval that crashed before its
 // status write): that one is the member's approval, finished as such by a late approval or by the sweep.
+// One decision per intent (T-2100): money moves only for an intent that ends approved, and one whose money moved
+// never reads rejected or expired. A decline and an expiry lock the intent row and are refused once money started
+// under its key; the database makes no transfer under the key of a rejected or expired intent (ledger/0067); a card
+// change being applied holds the intent for CARD_CHANGE_WINDOW_MS at most. The request that comes second answers
+// IDEMPOTENCY_CONFLICT and changes nothing.
 import { createHash } from 'node:crypto';
 import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { clientHost } from '../mcp/cimd.ts';
 import type { HttpRequest, Principal } from '../http.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
@@ -29,6 +34,11 @@ import type { LoadService, LoadView } from '../wallet/loads.ts';
 
 export const INTENT_TTL_MS = 24 * 3_600_000;
 const INTENT_KEY_PREFIX = 'intent:';
+/** How long a card change being applied keeps a decline and an expiry waiting when its approval never returns. */
+export const CARD_CHANGE_WINDOW_MS = 5 * 60_000;
+/** Money started under the key of intent `i`: it has a transfer, other than one that failed with nothing posted. */
+const MONEY_STARTED = `exists (select 1 from ops.transfer t where t.idempotency_key = '${INTENT_KEY_PREFIX}' || i.id::text
+  and (t.state <> 'failed' or exists (select 1 from ledger.journal j where j.transfer_id = t.id)))`;
 /** The money workflow's id for an approved intent (SEQ-04: start(transfer:{intentId})). */
 export const intentKey = (intentId: string): string => `${INTENT_KEY_PREFIX}${intentId}`;
 export type IntentKind = 'p2p' | 'load' | 'limit_change';
@@ -77,6 +87,7 @@ interface Row {
   expires_at: string | Date;
   decided_at: string | Date | null;
   decided_by: string | null;
+  applying_until: string | Date | null;
 }
 
 /**
@@ -204,10 +215,10 @@ export class IntentService {
     if (intent.status === 'approved') return { intent, ...(await this.execute(intent, (intent.payload['approval'] as LoadChoice | undefined) ?? loadChoice(req.body), req.now)) };
     if (intent.status !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Intent is ${intent.status}`);
     // Money already under the key is this approval resuming: finish it, whatever the clock or the grant says now.
-    const started = intent.kind !== 'limit_change' && (await this.transfers.byKey(intentKey(intent.id))) !== undefined;
+    const started = intent.kind !== 'limit_change' && (await this.moneyStarted(this.db, intent.id));
     if (!started) {
       if (Date.parse(intent.expiresAt) <= req.now.getTime()) {
-        await this.setStatus(intentId, 'expired', req.now);
+        await this.close(intentId, req.now);
         throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent expired');
       }
       if (intent.kind === 'p2p') assertNotRestricted(principal, 'p2p_send', req.now);
@@ -215,10 +226,15 @@ export class IntentService {
     }
     const choice = intent.kind === 'load' ? loadChoice(req.body) : undefined;
     // The effect first: a refusal (limit, balance, eligibility, a funder's lock) throws before the intent is marked approved.
-    if (isCardChange(intent)) await this.changeCard(intent, idempotencyKey, req.now);
+    if (isCardChange(intent) && !(await this.applyCardChange(intent, idempotencyKey, req.now))) return { intent: (await this.get(intentId))! };
     // The intent id is the money key; the HTTP key only dedupes the approval call and, for a card, its processor call.
-    const executed = await this.execute(intent, choice, req.now);
-    await this.db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3, payload = payload || $4::jsonb where id = $1`, [intentId, req.now, principal.partyId, JSON.stringify(choice ? { approval: choice } : {})]);
+    const executed = await this.execute(intent, choice, req.now).catch(async (e: unknown) => {
+      // A decline or an expiry that came first: the answer is the intent's state.
+      await this.refuseClosed(intentId);
+      throw e;
+    });
+    await this.db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3, applying_until = null, payload = payload || $4::jsonb where id = $1 and status = 'pending'`, [intentId, req.now, principal.partyId, JSON.stringify(choice ? { approval: choice } : {})]);
+    await this.refuseClosed(intentId);
     return { intent: (await this.get(intentId))!, ...executed };
   }
 
@@ -227,11 +243,7 @@ export class IntentService {
     if (!intent || intent.partyId !== principal.partyId) throw new DomainError('NOT_FOUND', 'Intent not found');
     if (intent.status !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Intent is ${intent.status}`);
     // Past its 24 h there is nothing left to decline: it expired, as approve would also find (T-1011).
-    if (Date.parse(intent.expiresAt) <= now.getTime()) {
-      await this.setStatus(intentId, 'expired', now);
-      throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent expired');
-    }
-    await this.setStatus(intentId, 'rejected', now, principal.partyId);
+    if ((await this.close(intentId, now, principal.partyId)) === 'expired') throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent expired');
     return (await this.get(intentId))!;
   }
 
@@ -298,26 +310,33 @@ export class IntentService {
   /**
    * The sweep (worker ExpireIntentsJob): up to `limit` pending intents past their deadline expire, except one
    * whose money started under its key, which is marked approved by the member as of the transfer's creation.
+   * One whose card change is being applied, or that another decision holds locked, is left for a later run.
    */
   async expire(now: Date, limit = 500): Promise<{ expired: number; approved: number }> {
-    const r = await this.db.query<{ status: IntentStatus }>(
-      `with due as (
-         select i.id, i.party_id, (select min(t.created_at) from ops.transfer t where t.idempotency_key = $3 || i.id::text) as started_at
-           from agent.pending_intent i
-          where i.status = 'pending' and i.expires_at <= $1
-          order by i.expires_at limit $2
-            for update skip locked
-       )
-       update agent.pending_intent p
-          set status = case when due.started_at is null then 'expired' else 'approved' end,
-              decided_at = coalesce(due.started_at, $1),
-              decided_by = case when due.started_at is null then null else due.party_id end
-         from due where p.id = due.id
-       returning p.status`,
-      [now, limit, INTENT_KEY_PREFIX],
-    );
-    const approved = r.rows.filter((x) => x.status === 'approved').length;
-    return { expired: r.rows.length - approved, approved };
+    return this.db.transaction(async (tx) => {
+      // Locked first, transfers read second: the read sees every transfer made before the lock, and none is made while it is held.
+      const due = await tx.query<{ id: string }>(
+        `select id from agent.pending_intent where status = 'pending' and expires_at <= $1 and (applying_until is null or applying_until <= $1)
+          order by expires_at limit $2 for update skip locked`,
+        [now, limit],
+      );
+      const r = await tx.query<{ status: IntentStatus }>(
+        `with due as (
+           select i.id, i.party_id, (select min(t.created_at) from ops.transfer t where t.idempotency_key = $3 || i.id::text and ${MONEY_STARTED}) as started_at
+             from agent.pending_intent i
+            where i.id = any($2::uuid[])
+         )
+         update agent.pending_intent p
+            set status = case when due.started_at is null then 'expired' else 'approved' end,
+                decided_at = coalesce(due.started_at, $1),
+                decided_by = case when due.started_at is null then null else due.party_id end
+           from due where p.id = due.id
+         returning p.status`,
+        [now, due.rows.map((x) => x.id), INTENT_KEY_PREFIX],
+      );
+      const approved = r.rows.filter((x) => x.status === 'approved').length;
+      return { expired: r.rows.length - approved, approved };
+    });
   }
 
   async get(id: string): Promise<PendingIntent | undefined> {
@@ -334,12 +353,12 @@ export class IntentService {
   /** GET /intents (T-1011): the member's own intents, newest first, optionally in one state as of now. */
   async listForMember(partyId: string, state: IntentStatus | undefined, now: Date, limit = 50): Promise<MemberIntentView[]> {
     const r = await this.db.query<ViewRow>(
-      `select i.*, g.client_id, c.name as client_name
+      `select i.*, g.client_id, c.name as client_name, ${MONEY_STARTED} as money_started
          from agent.pending_intent i
          left join agent.grant g on g.id = i.grant_id
          left join agent.client c on c.client_id = g.client_id
         where i.party_id = $1
-          and ($2::text is null or (case when i.status = 'pending' and i.expires_at <= $3 then 'expired' else i.status end) = $2)
+          and ($2::text is null or (case when i.status = 'pending' and i.expires_at <= $3 and not ${MONEY_STARTED} then 'expired' else i.status end) = $2)
         order by i.expires_at desc
         limit $4`,
       [partyId, state ?? null, now, limit],
@@ -351,7 +370,7 @@ export class IntentService {
   /** GET /intents/{id} (T-1011): another member's intent does not exist for this one. */
   async getForMember(partyId: string, intentId: string, now: Date): Promise<MemberIntentView> {
     const r = await this.db.query<ViewRow>(
-      `select i.*, g.client_id, c.name as client_name
+      `select i.*, g.client_id, c.name as client_name, ${MONEY_STARTED} as money_started
          from agent.pending_intent i
          left join agent.grant g on g.id = i.grant_id
          left join agent.client c on c.client_id = g.client_id
@@ -389,7 +408,7 @@ export class IntentService {
       recipient = { partyId: to, ...(user ? { phoneMasked: `•••• ${user.phone.slice(-4)}` } : {}) };
       if (roster.rows[0]) untrusted.recipientName = roster.rows[0].member_name;
     }
-    const status = r.status === 'pending' && expiresAt.getTime() <= now.getTime() ? 'expired' : r.status;
+    const status = r.status === 'pending' && expiresAt.getTime() <= now.getTime() && !r.money_started ? 'expired' : r.status;
     const change = kind === 'limit_change' ? changeView(p, status, cards) : undefined;
     return {
       id: r.id,
@@ -440,6 +459,27 @@ export class IntentService {
     return { action, cardId: card.id, ...(dailyLimit ? { dailyLimit: toWire(dailyLimit) } : {}) };
   }
 
+  /**
+   * Applies a card change while holding the intent against a decline and an expiry. False when another approval
+   * has finished it meanwhile: the change is then not applied again. A refused change gives the intent back.
+   */
+  private async applyCardChange(intent: PendingIntent, idempotencyKey: string, now: Date): Promise<boolean> {
+    const until = new Date(now.getTime() + CARD_CHANGE_WINDOW_MS);
+    const held = await this.db.query(`update agent.pending_intent set applying_until = $2 where id = $1 and status = 'pending' and (applying_until is null or applying_until <= $3)`, [intent.id, until, now]);
+    if (held.rowCount === 0) {
+      await this.refuseClosed(intent.id);
+      if ((await this.get(intent.id))!.status === 'approved') return false;
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent is being approved');
+    }
+    try {
+      await this.changeCard(intent, idempotencyKey, now);
+    } catch (e) {
+      await this.db.query('update agent.pending_intent set applying_until = null where id = $1 and applying_until = $2', [intent.id, until]);
+      throw e;
+    }
+    return true;
+  }
+
   /** The change itself, by CardService under the approving member's own party id. */
   private async changeCard(intent: PendingIntent, idempotencyKey: string, now: Date): Promise<void> {
     const { action, cardId, dailyLimit } = intent.payload;
@@ -454,8 +494,30 @@ export class IntentService {
     if (g.rows[0]?.status !== 'active' || g.rows[0].client_status !== 'active') throw new DomainError('AGENT_NOT_ALLOWED', 'The assistant is no longer allowed; the intent cannot be approved');
   }
 
-  private async setStatus(id: string, status: IntentStatus, now: Date, by?: string): Promise<void> {
-    await this.db.query('update agent.pending_intent set status = $2, decided_at = $3, decided_by = $4 where id = $1', [id, status, now, by ?? null]);
+  /**
+   * Declines a pending intent, or expires it once its time is past, in one step under its row lock. Refused, with
+   * nothing changed, when it is already decided or an approval holds it: money under its key, or a card change.
+   */
+  private async close(id: string, now: Date, by?: string): Promise<'rejected' | 'expired'> {
+    return this.db.transaction(async (tx) => {
+      const row = (await tx.query<Row>('select * from agent.pending_intent where id = $1 for update', [id])).rows[0]!;
+      if (row.status !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Intent is ${row.status}`);
+      // A statement of its own, after the lock: it sees every transfer made before it, and none is made while the lock is held.
+      const applying = row.applying_until !== null && new Date(row.applying_until).getTime() > now.getTime();
+      if (applying || (await this.moneyStarted(tx, id))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent is being approved');
+      const status = new Date(row.expires_at).getTime() <= now.getTime() ? 'expired' : 'rejected';
+      await tx.query('update agent.pending_intent set status = $2, decided_at = $3, decided_by = $4 where id = $1', [id, status, now, status === 'rejected' ? (by ?? null) : null]);
+      return status;
+    });
+  }
+
+  private async moneyStarted(client: SqlClient, id: string): Promise<boolean> {
+    return (await client.query(`select 1 from agent.pending_intent i where i.id = $1 and ${MONEY_STARTED}`, [id])).rows.length > 0;
+  }
+
+  private async refuseClosed(id: string): Promise<void> {
+    const { status } = (await this.get(id))!;
+    if (status === 'rejected' || status === 'expired') throw new DomainError('IDEMPOTENCY_CONFLICT', `Intent is ${status}`);
   }
 }
 
@@ -507,7 +569,7 @@ function parseMoney(v: unknown): Money {
   }
 }
 
-type ViewRow = Row & { client_id: string | null; client_name: string | null };
+type ViewRow = Row & { client_id: string | null; client_name: string | null; money_started: boolean };
 
 function toIntent(r: Row): PendingIntent {
   const p = r.payload;

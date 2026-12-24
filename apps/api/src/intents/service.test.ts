@@ -6,20 +6,21 @@
 // Expiry (T-1010): the sweep and a late approval never expire an intent whose money already started.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SignJWT } from 'jose';
-import { money, uuidv7 } from '@zuz/domain';
+import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey, type SigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
-import { type Principal } from '../http.ts';
+import { requireIdempotencyKey, type Principal } from '../http.ts';
+import type { Database } from '../db.ts';
 import { makeRequest } from '../test-http.ts';
 import { settleKey } from '../p2p/send.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad, settleKey as loadSettleKey } from '../wallet/loads.ts';
 import { TOOLS } from '../mcp/tools/registry.ts';
-import { INTENT_TTL_MS, IntentService, intentKey } from './service.ts';
+import { INTENT_TTL_MS, IntentService, intentKey, type IntentMoney } from './service.ts';
 import { expectMemberIntent } from './test-contract.ts';
 
 let db: TestDatabase;
@@ -399,5 +400,233 @@ describe('the member\'s view of proposals (T-1011)', () => {
       expect(view).not.toHaveProperty('approvalValidMinutes');
     }
     expect(items.find((x) => x.id === good)!.change).toEqual({ action: 'set_daily_limit', cardLast4: '4242', dailyLimit: limit, lockedByFunder: false });
+  });
+});
+
+// T-2100: one decision per approval. Approve, decline and expiry take turns: money moves only for an intent that ends
+// approved, an intent whose money moved never reads rejected or expired, and the losing request answers the state conflict.
+describe('one decision per intent (T-2100)', () => {
+  const ils = (minor: string) => ({ minor, currency: 'ILS' });
+  const conflict = { code: 'IDEMPOTENCY_CONFLICT' };
+  const pastDeadline = () => new Date(clock.now().getTime() + INTENT_TTL_MS + 1);
+  const approve = async (id: string, svc: IntentService, body?: unknown) => svc.approve(approveReq(await freshStepUp(), body), id, 'k');
+
+  /** A service whose money step stops `before` or `after` the member's own send or load, until released. */
+  function held(at: 'before' | 'after') {
+    let entered!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((r) => (entered = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const around = async <T>(step: () => Promise<T>): Promise<T> => {
+      if (at === 'before') {
+        entered();
+        await gate;
+        return step();
+      }
+      const out = await step();
+      entered();
+      await gate;
+      return out;
+    };
+    const s = app.services;
+    const money_: IntentMoney = { p2p: { send: (...a) => around(() => s.p2p.send(...a)) }, loads: { request: (...a) => around(() => s.loads.request(...a)) }, cards: s.cards };
+    return { svc: new IntentService(db, s.transfers, s.stepUp, money_, flags), reached, release };
+  }
+
+  let to: string;
+  beforeAll(async () => {
+    to = (await register('+972501234580')).principal.partyId;
+    await fund(principal.partyId, 50_000n);
+  });
+
+  const untouched = async (id: string, before: bigint) => {
+    expect(await app.services.transfers.byKey(intentKey(id))).toBeUndefined();
+    expect(await journals(settleKey(intentKey(id)))).toBe(0);
+    expect(await journals(loadSettleKey(intentKey(id)))).toBe(0);
+    expect(await available(principal.partyId)).toBe(before);
+  };
+
+  it.each(['p2p', 'load'] as const)('a decline that lands before the %s money step stands: the approval answers the state conflict and no money moves', async (kind) => {
+    const before = await available(principal.partyId);
+    const i = kind === 'p2p' ? await proposeP2p(to, '100') : await intents.propose({ grantId, partyId: principal.partyId, kind, payload: { amount: ils('100') } }, clock.now());
+    const h = held('before');
+    const approval = approve(i.id, h.svc, { method: 'card', paymentMethodId: 'pm_ok' });
+    approval.catch(() => undefined);
+    await h.reached;
+    expect((await intents.reject(principal, i.id, clock.now())).status).toBe('rejected');
+    h.release();
+    await expect(approval).rejects.toMatchObject(conflict);
+    expect((await intents.get(i.id))!.status).toBe('rejected');
+    await untouched(i.id, before);
+  });
+
+  it('an expiry sweep that lands before the money step stands: the approval answers the state conflict and no money moves', async () => {
+    const before = await available(principal.partyId);
+    const i = await proposeP2p(to, '100');
+    const h = held('before');
+    const approval = approve(i.id, h.svc);
+    approval.catch(() => undefined);
+    await h.reached;
+    await intents.expire(pastDeadline());
+    h.release();
+    await expect(approval).rejects.toMatchObject(conflict);
+    expect((await intents.get(i.id))!.status).toBe('expired');
+    await untouched(i.id, before);
+  });
+
+  it('a later approval past the deadline expires the intent before the money step: the earlier one answers the state conflict', async () => {
+    const before = await available(principal.partyId);
+    const i = await proposeP2p(to, '100');
+    const h = held('before');
+    const approval = approve(i.id, h.svc);
+    approval.catch(() => undefined);
+    await h.reached;
+    const late = makeRequest({ method: 'POST', path: '/x', headers: { 'X-Step-Up': await freshStepUp() }, principal, now: pastDeadline() });
+    // The step-up is judged at the request's time, so it is taken as fresh here; the deadline is what is under test.
+    const svc = new IntentService(db, app.services.transfers, { isFresh: async () => true } as never, { p2p: app.services.p2p, loads: app.services.loads, cards: app.services.cards }, flags);
+    await expect(svc.approve(late, i.id, 'k2')).rejects.toMatchObject({ ...conflict, message: 'Intent expired' });
+    h.release();
+    await expect(approval).rejects.toMatchObject(conflict);
+    expect((await intents.get(i.id))!.status).toBe('expired');
+    await untouched(i.id, before);
+  });
+
+  it('a decline or a sweep that lands after the money moved leaves the intent to the approval, which ends approved', async () => {
+    const before = await available(principal.partyId);
+    const declined = await proposeP2p(to, '200');
+    const h = held('after');
+    const approval = approve(declined.id, h.svc);
+    await h.reached;
+    await expect(intents.reject(principal, declined.id, clock.now())).rejects.toMatchObject(conflict);
+    await expect(intents.reject(principal, declined.id, pastDeadline())).rejects.toMatchObject(conflict);
+    expect((await intents.get(declined.id))!.status).toBe('pending');
+    h.release();
+    expect((await approval).intent).toMatchObject({ status: 'approved', decidedBy: principal.partyId });
+    expect(await journals(settleKey(intentKey(declined.id)))).toBe(1);
+
+    const swept = await proposeP2p(to, '300');
+    const h2 = held('after');
+    const second = approve(swept.id, h2.svc);
+    await h2.reached;
+    await intents.expire(pastDeadline());
+    h2.release();
+    expect((await second).intent).toMatchObject({ status: 'approved', decidedBy: principal.partyId });
+    expect(await journals(settleKey(intentKey(swept.id)))).toBe(1);
+    expect(await available(principal.partyId)).toBe(before - 500n);
+  });
+
+  it('an approval whose answer was lost after the money moved reads pending, never expired, takes no decline, and a repeat finds the same send', async () => {
+    const before = await available(principal.partyId);
+    const i = await proposeP2p(to, '400');
+    await app.services.p2p.send(principal.partyId, { toPartyId: to, amount: ils('400') }, intentKey(i.id), clock.now());
+    await expect(intents.reject(principal, i.id, clock.now())).rejects.toMatchObject(conflict);
+    await expect(intents.reject(principal, i.id, pastDeadline())).rejects.toMatchObject(conflict);
+    expect((await intents.getForMember(principal.partyId, i.id, pastDeadline())).status).toBe('pending');
+    const listed = async (state: 'pending' | 'expired') => (await intents.listForMember(principal.partyId, state, pastDeadline(), 200)).map((x) => x.id);
+    expect(await listed('pending')).toContain(i.id);
+    expect(await listed('expired')).not.toContain(i.id);
+    expect((await approve(i.id, intents)).intent.status).toBe('approved');
+    expect(await journals(settleKey(intentKey(i.id)))).toBe(1);
+    expect(await available(principal.partyId)).toBe(before - 400n);
+  });
+
+  it('two approvals at once both answer approved over one send', async () => {
+    const before = await available(principal.partyId);
+    const i = await proposeP2p(to, '500');
+    const h = held('before');
+    const first = approve(i.id, h.svc);
+    await h.reached;
+    const second = await approve(i.id, intents);
+    h.release();
+    expect([(await first).intent.status, second.intent.status]).toEqual(['approved', 'approved']);
+    expect((await first).transfer!.id).toBe(second.transfer!.id);
+    expect(await journals(settleKey(intentKey(i.id)))).toBe(1);
+    expect(await available(principal.partyId)).toBe(before - 500n);
+  });
+
+  it('an approval refused after its send was made and ended failed leaves the intent pending and decidable', async () => {
+    const s = app.services;
+    /** The send as a refusal under the wallet lock leaves it: made under the key, submitted, failed, nothing posted. */
+    const refused: IntentMoney['p2p'] = {
+      send: async (fromPartyId, _body, key, now) => {
+        const t = await s.transfers.create({ idempotencyKey: key, kind: 'p2p', fromPartyId, toPartyId: to, amount: money(100n, 'ILS') }, now);
+        await s.transfers.apply(t.id, 'submit', now);
+        await s.transfers.apply(t.id, 'fail', now, { failureCode: 'INSUFFICIENT_FUNDS' });
+        throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the purse for this transfer');
+      },
+    };
+    const svc = new IntentService(db, s.transfers, s.stepUp, { p2p: refused, loads: s.loads, cards: s.cards }, flags);
+    const declined = await proposeP2p(to, '100');
+    const lapsed = await proposeP2p(to, '100');
+    for (const i of [declined, lapsed]) {
+      await expect(approve(i.id, svc)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+      expect((await intents.get(i.id))!.status).toBe('pending');
+    }
+    expect((await intents.reject(principal, declined.id, clock.now())).status).toBe('rejected');
+    // Nothing is under way for a send that failed with nothing posted: past the deadline a late approval finds it expired.
+    const late = makeRequest({ method: 'POST', path: '/x', headers: {}, principal, now: pastDeadline() });
+    const lateSvc = new IntentService(db, s.transfers, { isFresh: async () => true } as never, { p2p: s.p2p, loads: s.loads, cards: s.cards }, flags);
+    const lapsedToo = await proposeP2p(to, '100');
+    await expect(approve(lapsedToo.id, svc)).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    await expect(lateSvc.approve(late, lapsedToo.id, 'k')).rejects.toMatchObject({ ...conflict, message: 'Intent expired' });
+    await intents.expire(pastDeadline());
+    expect((await intents.get(lapsed.id))!.status).toBe('expired');
+  });
+
+  it('a send that posted money and then failed still counts as moved: no decline, and the sweep does not expire it', async () => {
+    const s = app.services;
+    const i = await proposeP2p(to, '100');
+    const t = await s.transfers.create({ idempotencyKey: intentKey(i.id), kind: 'p2p', fromPartyId: principal.partyId, toPartyId: to, amount: money(100n, 'ILS') }, clock.now());
+    await s.transfers.apply(t.id, 'submit', clock.now());
+    const a = await s.accounts.systemAccount('fx_position', 'ILS');
+    const b = await s.accounts.systemAccount('fee_income', 'ILS');
+    await s.ledger.post({ idempotencyKey: `${intentKey(i.id)}:hold`, kind: 'p2p', transferId: t.id, effectiveAt: clock.now(), postings: [{ accountId: a, currency: 'ILS', amountMinor: 100n }, { accountId: b, currency: 'ILS', amountMinor: -100n }], metadata: {} });
+    await s.transfers.apply(t.id, 'fail', clock.now(), { failureCode: 'RETURNED' });
+    await expect(intents.reject(principal, i.id, clock.now())).rejects.toMatchObject(conflict);
+    await intents.expire(pastDeadline());
+    expect((await intents.get(i.id))!.status).toBe('approved');
+  });
+
+  it('a decline that lands between a card purchase approval reading and writing the intent stands', async () => {
+    const { intent } = await intents.openAgentPurchase({ partyId: principal.partyId, cardId: uuidv7(), tokenId: 'token-turns', authId: 'auth-turns', amount: money(100n, 'USD'), mcc: '5814', country: 'IL', merchantName: 'Shop' }, clock.now());
+    let declined = false;
+    const racing: Database = {
+      query: async (text, params) => {
+        if (!declined && /set status = 'approved'/.test(text)) {
+          declined = true;
+          await intents.reject(principal, intent.id, clock.now());
+        }
+        return db.query(text, params);
+      },
+      transaction: (fn) => db.transaction(fn),
+    };
+    const s = app.services;
+    const svc = new IntentService(racing, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, flags);
+    await expect(approve(intent.id, svc)).rejects.toMatchObject(conflict);
+    expect((await intents.get(intent.id))!.status).toBe('rejected');
+  });
+
+  it('an approval that lands between a decline reading and locking the intent stands', async () => {
+    const { intent } = await intents.openAgentPurchase({ partyId: principal.partyId, cardId: uuidv7(), tokenId: 'token-turns-2', authId: 'auth-turns-2', amount: money(100n, 'USD'), mcc: '5814', country: 'IL', merchantName: 'Shop' }, clock.now());
+    const racing: Database = {
+      query: (text, params) => db.query(text, params),
+      transaction: async (fn) => {
+        await approve(intent.id, intents);
+        return db.transaction(fn);
+      },
+    };
+    const s = app.services;
+    const svc = new IntentService(racing, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, flags);
+    await expect(svc.reject(principal, intent.id, clock.now())).rejects.toMatchObject(conflict);
+    expect((await intents.get(intent.id))!.status).toBe('approved');
+  });
+});
+
+describe('the keys under an intent are the server\'s (T-2100)', () => {
+  const read = (key: string) => () => requireIdempotencyKey({ method: 'POST', url: '/transfers', headers: { 'idempotency-key': key } } as never);
+  it('TST-AGT-006 a caller\'s Idempotency-Key beginning intent: is refused, and any other is read', () => {
+    expect(read(intentKey('01900000-0000-7000-8000-000000000000'))).toThrowError(expect.objectContaining({ code: 'VALIDATION_FAILED' }));
+    expect(read('intent:anything-else')).toThrowError(expect.objectContaining({ code: 'VALIDATION_FAILED' }));
+    expect(read('send-intent:1')()).toBe('send-intent:1');
   });
 });
