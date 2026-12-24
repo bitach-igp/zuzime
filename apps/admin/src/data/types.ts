@@ -935,3 +935,53 @@ export interface AdminData {
   approveFxConversionEnd(id: string, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
   rejectFxConversionEnd(id: string, reason: string, by: AdminActor, now: Date): Promise<FxConversionEndRow>;
 }
+
+// Outbound webhook deliveries (A16, T-1829, REQ-NOT-002): every institution's messages with the attempts per endpoint, and a replay
+// of one message to one endpoint. No payload and no signing secret reaches the console.
+export const WEBHOOK_EVENT_TYPES = ['member.onboarded', 'membership.status_changed', 'allowance.run.completed', 'collection.paid', 'payout.status_changed', 'roster.import.completed'] as const;
+export type WebhookEventType = (typeof WEBHOOK_EVENT_TYPES)[number];
+export interface WebhookAttemptRow {
+  attemptNumber: number;
+  /** `pending`: taken up, with no outcome recorded. */
+  status: 'pending' | 'succeeded' | 'failed' | 'exhausted';
+  at: string;
+  responseStatus?: number | undefined;
+  nextRetryAt?: string | undefined;
+}
+export interface WebhookEndpointRow {
+  endpointId: string;
+  /** The institution's text: shown as text, never a link. Absent when the endpoint is not on record. */
+  url?: string | undefined;
+  /** Only an active endpoint takes a replay. */
+  active: boolean;
+  attempts: WebhookAttemptRow[];
+}
+export interface WebhookDeliveryRow {
+  messageId: string;
+  institutionId: string;
+  institutionName: string;
+  eventType: string;
+  sentAt: string;
+  endpoints: WebhookEndpointRow[];
+}
+export interface WebhookDeliveryFilter {
+  institutionId?: string | undefined;
+  eventType?: WebhookEventType | undefined;
+}
+export interface WebhookDeliveryPage {
+  /** Newest first, 25 a page. */
+  items: WebhookDeliveryRow[];
+  nextCursor?: string | undefined;
+}
+/** A replay the API gave no clear answer to: the receiver may or may not have been sent it. */
+export class WebhookReplayOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/** Zuz admins only. While outbound webhooks are off both calls are UNAVAILABLE with `field` `off`. */
+export interface AdminData {
+  listWebhookDeliveries(filter: WebhookDeliveryFilter, cursor: string | undefined, by: AdminActor): Promise<WebhookDeliveryPage>;
+  /** The same key replays once and answers that attempt. */
+  replayWebhookDelivery(messageId: string, endpointId: string, key: string, by: AdminActor): Promise<WebhookAttemptRow>;
+}

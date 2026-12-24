@@ -178,7 +178,7 @@ curl -s -X POST http://127.0.0.1:4099/mcp -H 'content-type: application/json' \
 - **Which tools appear.** The list is what the grant's scopes allow and what the flags switch on: `mcp.enabled`, then `mcp.write.enabled` for acting and `mcp.money.propose` for proposals.
 - **Proposals.** `propose_p2p` leaves a pending intent that the member approves in the app with a passkey. Home shows "1 proposal waiting".
 - **Transactions.** `list_transactions` and `spending_summary` read the same rows as the member's own transaction list; a card spend counts at the amount charged once cleared, and at the amount held while still on hold.
-- **Not yet wired.** `get_esim_usage` answers a tool error saying it is not available yet. The API has no eSIM usage endpoint behind it.
+- **eSIM.** `get_esim_usage` answers from the member's own fulfilled eSIM orders, and makes no call to the provider.
 
 ## Sign in to the console as staff (T-0919, T-1492)
 

@@ -10,6 +10,7 @@ import { createApp } from '@zuz/api/app';
 import { PostgresIdentityRepository } from '@zuz/api/auth/pg-repository';
 import { importSigningKey } from '@zuz/api/auth/tokens';
 import { loadWorkerConfig, wireOrgSso } from '@zuz/api/config';
+import { withSsoAddresses } from '@zuz/api/main';
 import { createLogger, stdoutMetrics, type LogFields } from '@zuz/domain';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
 import { createPgDatabase, servicePoolOptions } from '@zuz/api/pg';
@@ -70,7 +71,7 @@ export async function main(env: Record<string, string | undefined>, opts: Worker
     // T-0043: prod may leave a port on its simulator only while every flag it gates is off (registry default and store).
     await assertProdSimulatorsSafe(config.APP_ENV, registry, config.MARKET, bootFlags);
     const app = createApp({
-      refuseFlagsOnSimulators: config.APP_ENV === 'prod', appEnv: config.APP_ENV, db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, webOrigins: { memberApp: config.MEMBER_APP_URL, console: config.CONSOLE_WEB_ORIGIN }, identity: new PostgresIdentityRepository(db, pii), pii, clock, ...(sso.orgIdp ? { orgIdp: sso.orgIdp } : {}), crowdedWebhookSecrets: crowdedWebhookSecrets(registry, config.MARKET),
+      refuseFlagsOnSimulators: config.APP_ENV === 'prod', appEnv: config.APP_ENV, db, registry, market: config.MARKET, signingKey, issuer: config.TOKEN_ISSUER, webOrigins: { memberApp: config.MEMBER_APP_URL, console: config.CONSOLE_WEB_ORIGIN }, identity: new PostgresIdentityRepository(db, pii), pii, clock, ...(sso.orgIdp ? { orgIdp: withSsoAddresses(sso.orgIdp, config.CONSOLE_WEB_ORIGIN) } : {}), crowdedWebhookSecrets: crowdedWebhookSecrets(registry, config.MARKET),
       // T-1426: the replay job finds a binding only where the API has one, so a delivery-events event that failed once (a subscription GET) is retried here. The ARNs only: the worker serves no HTTP.
       ...(config.SES_EVENTS_TOPIC_ARN ? { sesEvents: { topicArn: config.SES_EVENTS_TOPIC_ARN } } : {}),
       ...(config.EUM_EVENTS_TOPIC_ARN ? { eumSmsEvents: { topicArn: config.EUM_EVENTS_TOPIC_ARN } } : {}) });

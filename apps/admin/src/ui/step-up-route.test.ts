@@ -57,6 +57,7 @@ const fakeFetch: typeof fetch = async (input, init) => {
   if (p === `/admin/customers/${MEMBER}/risk-tier`) return Response.json(riskProposal, { status: 201 });
   if (p.startsWith('/admin/risk-tiers/')) return Response.json({ ...riskProposal, status: p.endsWith('/approve') ? 'approved' : 'rejected' });
   if (p.startsWith('/admin/ledger-corrections')) return Response.json(p.endsWith('/reject') ? { ...correction, status: 'rejected' } : correction, { status: p === '/admin/ledger-corrections' ? 201 : 200 });
+  if (p.startsWith('/admin/webhook-deliveries/')) return Response.json({ attemptId: 'att_2', messageId: 'msg_1', endpointId: 'ep_1', attemptNumber: 2, status: 'succeeded', responseStatus: 200, at: '2026-12-20T09:00:00Z' });
   if (p.startsWith('/admin/fx/rates')) return Response.json({ id: fxId, pair: 'USD/ILS', version: 2, mid: '3.710000', source: 'manual', status: p.endsWith('/approve') ? 'active' : p.endsWith('/reject') ? 'rejected' : 'proposed', proposedBy: 'p', createdAt: '2026-11-10T09:00:00Z' }, { status: p === '/admin/fx/rates' ? 201 : 200 });
   if (p.endsWith('/deposits')) return Response.json(dep, { status: 201 });
   if (p.endsWith('/decisions')) return Response.json({ partyId: 'x', status: 'verified', revision: 2 });
@@ -231,6 +232,20 @@ describe('a route handler that calls a guarded operation', () => {
     }
   });
 
+  it('the webhooks route (T-1829) asks for the step-up, then sends the same key with it', async () => {
+    const POST = await load('webhooks/actions/route.ts');
+    const fields = { action: 'replay', messageId: 'msg_1', endpointId: 'ep_1', key: 'form-key-1' };
+    expect(location(await POST(form(fields), params({})))).toBe('/webhooks?error=STEP_UP_REQUIRED');
+    expect((await POST(form(fields, { [STEP_UP_PROMPT_HEADER]: '1' }), params({}))).status).toBe(401);
+    cookie = FRESH;
+    expect(location(await POST(form(fields), params({})))).toBe('/webhooks?done=delivered');
+    expect(seen.filter((c) => c.method === 'POST').map((c) => [c.path, c.idem, c.stepUp])).toEqual([
+      ['/admin/webhook-deliveries/msg_1/replay', 'form-key-1', ''],
+      ['/admin/webhook-deliveries/msg_1/replay', 'form-key-1', ''],
+      ['/admin/webhook-deliveries/msg_1/replay', 'form-key-1', FRESH],
+    ]);
+  });
+
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {
     const POST = await load('institutions/[id]/deposits/route.ts');
     cookie = FRESH;
@@ -300,14 +315,14 @@ describe('every route handler that reaches a guarded operation goes through with
 
   it('derives the guarded data methods from the SDK header table (positive control)', () => {
     expect(stepUpRows.size).toBeGreaterThanOrEqual(39);
-    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveFxConversionEnd', 'approveFxRate', 'approveKybDecision', 'approveLedgerCorrection', 'approveLegalDocument', 'approvePayoutAccount', 'approveRiskTier', 'approveStaffGrant', 'assignInstitutionStaff', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeFxConversionEnd', 'proposeFxRate', 'proposeLedgerCorrection', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeRiskTier', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectFxConversionEnd', 'rejectFxRate', 'rejectLedgerCorrection', 'rejectRiskTier', 'removeInstitutionStaff', 'suspendStaff', 'unlinkInstitutionStaffSso']);
+    expect([...guarded].sort()).toEqual(['approveCreditLimit', 'approveFlip', 'approveFxConversionEnd', 'approveFxRate', 'approveKybDecision', 'approveLedgerCorrection', 'approveLegalDocument', 'approvePayoutAccount', 'approveRiskTier', 'approveStaffGrant', 'assignInstitutionStaff', 'decideDeposit', 'decideKyb', 'decidePlanVersion', 'decidePriceRule', 'decideQualification', 'decideTeamChange', 'killSwitch', 'proposeCreditLimit', 'proposeFlip', 'proposeFxConversionEnd', 'proposeFxRate', 'proposeLedgerCorrection', 'proposeLegalDocument', 'proposePlanVersion', 'proposePriceRule', 'proposeRiskTier', 'proposeTeamChange', 'recordDeposit', 'recordPayoutAccount', 'rejectFxConversionEnd', 'rejectFxRate', 'rejectLedgerCorrection', 'rejectRiskTier', 'removeInstitutionStaff', 'replayWebhookDelivery', 'suspendStaff', 'unlinkInstitutionStaffSso']);
   });
 
-  it('no route handler under app/ calls one without the wrapper, and the walk finds the twenty-one that do', () => {
+  it('no route handler under app/ calls one without the wrapper, and the walk finds the twenty-two that do', () => {
     const problems = routes.map((f) => [path.relative(ADMIN, f), stepUpRouteProblems(fs.readFileSync(f, 'utf8'), guarded)] as const).filter(([, p]) => p.length > 0);
     expect(problems).toEqual([]);
     const wrapped = routes.filter((f) => /withStepUpRoute\(/.test(fs.readFileSync(f, 'utf8')));
-    expect(wrapped.length).toBe(21); // the ledger corrections route (T-1810), the risk level route (T-1913), the institution staff route (T-1801), the club rates route (T-1804), the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
+    expect(wrapped.length).toBe(22); // the webhooks route (T-1829), the ledger corrections route (T-1810), the risk level route (T-1913), the institution staff route (T-1801), the club rates route (T-1804), the credit limits route (T-1799), the payout accounts route (T-1798), the eleven data-layer writes, the team route (T-1496), the passkey removal (T-1501, which calls the passkey API, not AdminData) and the two legal routes (T-1622)
   });
 
   it('negative controls: a planted handler without the wrapper, or with a non-exported one, is caught; an unrelated handler is not', () => {
