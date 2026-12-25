@@ -1,8 +1,8 @@
 // A member's own passkeys (T-1744, REQ-AUTH-006, REQ-AUTH-002): GET /me/passkeys lists them and DELETE /me/passkeys/{credentialId} removes one,
 // never the last. The list and the path name a passkey by its hint only; the id, the public key and the counter never leave the server.
 //
-// Lock order of a removal, that of closure.ts: `identity.user_account` `for update`, the member's passkey rows (both in `removePasskey`), then
-// the session rows, the step-up rows of the member's other sessions, the row of the passkey's device, the new `ops.auth_event` row (T-2008, a key
+// Lock order of a removal (every path: docs/ops/lock-order.md): `identity.user_account` `for update`, the member's passkey rows (both in `removePasskey`),
+// then the session rows, the step-up rows of the member's other sessions, the row of the passkey's device, the new `ops.auth_event` row (T-2008, a key
 // of its own) and the audit chain last. The device that lost its passkey is told after the commit, holding no lock. A sign-out, a
 // recovery, a closure and an erasure take the account row `for update` first too; a session issue or refresh, adding a passkey and linking
 // Apple or Google share it first. So does a step-up (T-2009): it then takes one passkey row, its own step-up row, and last the expired step-up
