@@ -97,6 +97,29 @@ run('T-1823 PostgresWebhookStore on real Postgres as club_app', () => {
     }
   }, 20_000);
 
+  it('two claimers at once take no delivery twice, and each takes 5 of an endpoint while another has due ones (T-2167)', async () => {
+    const other = 'whe_pg_other';
+    await store.addEndpoint({ endpointId: other, institutionId: 'org_other', url: 'https://hooks.example/other', eventTypes: ['collection.paid'], active: true });
+    for (let i = 0; i < 12; i += 1) {
+      await send();
+      const messageId = `msg_${randomUUID()}`;
+      await store.addMessage({ messageId, key: messageId, institutionId: 'org_other', type: 'collection.paid', body: '{}', createdAt: later(-1).toISOString() });
+    }
+    const first = held(app, /skip locked/);
+    const a = new PostgresWebhookStore(first.db).claimDue(10, NOW, ladder);
+    try {
+      await first.reached;
+      const b = await store.claimDue(10, NOW, ladder);
+      first.release();
+      const batches = [await a, b];
+      for (const batch of batches) expect([endpointId, other].map((id) => batch.filter((c) => c.endpointId === id).length)).toEqual([5, 5]);
+      expect(new Set(batches.flat().map((c) => c.messageId)).size).toBe(20);
+    } finally {
+      first.release();
+      await a.catch(() => undefined);
+    }
+  }, 20_000);
+
   it('a delivery with no outcome is due again one rung after the lease ends', async () => {
     await send();
     expect(await store.claimDue(10, NOW, ladder)).toMatchObject([{ position: 1 }]);
