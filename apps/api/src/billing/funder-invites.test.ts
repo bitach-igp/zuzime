@@ -12,7 +12,7 @@ import { StaticFlags } from './capabilities.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { FunderInvite } from './funder-invites.ts';
-import { signedUp } from '../test-accounts.ts';
+import { signedUp, testPii } from '../test-accounts.ts';
 import { approvalsAsGiven } from '../test-approvals.ts';
 
 // T-0736: the billing flags default off, so these suites turn on the ones they exercise.
@@ -165,7 +165,7 @@ describe('REQ-BIL-002: a funder invite is built on the configured member app ori
   let key: Awaited<ReturnType<typeof generateSigningKey>>;
   let bearer: string;
   const prod = (webOrigins?: { memberApp?: string; console?: string }) =>
-    createApp({ db, registry: sim.registry, market: 'US', signingKey: key, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, flags: new StaticFlags(undefined, BILLING_ON), appEnv: 'prod', ...(webOrigins ? { webOrigins } : {}) });
+    createApp({ db, registry: sim.registry, market: 'US', signingKey: key, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, flags: new StaticFlags(undefined, BILLING_ON), appEnv: 'prod', pii: testPii, ...(webOrigins ? { webOrigins } : {}) });
   const post = (a: App, path: string, body?: unknown, idem?: string, now = NOW) =>
     dispatch(a, { method: 'POST', url: `/v1/funder-invites${path}`, headers: { authorization: `Bearer ${bearer}`, ...(idem ? { 'idempotency-key': idem } : {}) }, rawBody: body === undefined ? '' : JSON.stringify(body), now });
   const invite = (a: App, idem: string, now = NOW) => post(a, '', { memberName: 'Origin Example', phone: PHONE, planCode: 'demo-club-us' }, idem, now);

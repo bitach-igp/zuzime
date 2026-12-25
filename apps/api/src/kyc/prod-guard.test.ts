@@ -9,7 +9,7 @@ import { createApp, type App, type AppOptions } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { kycAvailable } from './service.ts';
-import { signedUp } from '../test-accounts.ts';
+import { signedUp, testPii } from '../test-accounts.ts';
 
 const NOW = new Date('2026-12-19T09:00:00Z');
 let db: TestDatabase;
@@ -45,7 +45,7 @@ const problem = (r: { status: number; body?: unknown; headers?: Record<string, s
 
 beforeAll(async () => {
   db = await createTestDatabase();
-  base = { db, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW };
+  base = { db, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, pii: testPii };
 }, 60_000);
 // Every simulator host numbers its sessions from the start, so rows of an earlier test would collide with a new host's ids.
 beforeEach(async () => {

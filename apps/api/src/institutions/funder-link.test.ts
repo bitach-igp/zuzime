@@ -10,7 +10,7 @@ import { sha256Url } from '../crypto/hash.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { signedUp } from '../test-accounts.ts';
+import { signedUp, testPii } from '../test-accounts.ts';
 
 const NOW = new Date('2026-12-10T09:00:00Z');
 const DAY = 24 * 3_600_000;
@@ -270,7 +270,7 @@ describe('REQ-NOT-001: the language of a sign-up link follows the address it goe
 describe('REQ-INS-030: a sign-up link is built on the configured member app origin (T-1803)', () => {
   const MEMBER_APP = 'https://app.example.com';
   const prod = (webOrigins?: { memberApp?: string; console?: string }) => {
-    const a = createApp({ db, registry: sim.registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, flags: new StaticFlags(undefined, { 'wallet.funderLink': true }), appEnv: 'prod', ...(webOrigins ? { webOrigins } : {}) });
+    const a = createApp({ db, registry: sim.registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, identity: app.services.identity, flags: new StaticFlags(undefined, { 'wallet.funderLink': true }), appEnv: 'prod', pii: testPii, ...(webOrigins ? { webOrigins } : {}) });
     bearers.set(a, bearers.get(app)!);
     return a;
   };
