@@ -17,7 +17,7 @@ import type { SqlClient } from '../db.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { dispatch } from '../server.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
-import { REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE, REQUEST_TEXTS_PER_DAY } from './request-notices.ts';
+import { PAYER_TEXTS_PER_DAY, REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE, REQUEST_TEXTS_PER_DAY } from './request-notices.ts';
 import { payKey, REQUEST_TTL_MS } from './requests.ts';
 import { RECEIVED_TEMPLATE, runSend, settleKey } from './send.ts';
 
@@ -182,13 +182,48 @@ run('one outcome per payment request on real Postgres', { timeout: 40_000 }, () 
   const ask = (a: string, b: string, key = `t1752-${rnd()}`) => sut.services.requests.create(a, { payerPartyId: b, amount: { minor: '100', currency: 'ILS' } }, key, NOW);
 
   it('creates at once each send their text up to the limit of the requester, and none past it (T-1752)', async () => {
-    const [a, b] = [await member(), await member()];
+    // A payer of their own each, so that only the requester's limit binds.
+    const [a, ...payers] = await people(26) as [string, ...string[]];
     const texts = port();
-    const first = await Promise.all(Array.from({ length: 15 }, () => ask(a, b)));
+    const first = await Promise.all(payers.slice(0, 15).map((b) => ask(a, b)));
     expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(15);
-    const second = await Promise.all(Array.from({ length: 10 }, () => ask(a, b)));
+    const second = await Promise.all(payers.slice(15).map((b) => ask(a, b)));
     expect(new Set([...first, ...second].map((r) => r.id)).size).toBe(25);
     expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(REQUEST_TEXTS_PER_DAY);
+  });
+
+  it('25 people who ask one payer at once send 20 texts, and every request is made (T-2130)', async () => {
+    const [payer, ...askers] = await people(26) as [string, ...string[]];
+    const texts = port();
+    const made = await Promise.all(askers.map((a) => ask(a, payer)));
+    expect(new Set(made.map((r) => r.id)).size).toBe(25);
+    expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(PAYER_TEXTS_PER_DAY);
+  });
+
+  it('two members who ask each other at once are both told: no deadlock (T-2130)', async () => {
+    const [a, b] = [await member(), await member()];
+    const texts = port();
+    const warn = vi.spyOn(console, 'warn');
+    // Each transaction waits after its first lock until the other holds its first lock too.
+    let arrived = 0;
+    let release!: () => void;
+    const both = new Promise<void>((r) => (release = r));
+    const transaction = appDb.transaction.bind(appDb);
+    vi.spyOn(appDb, 'transaction').mockImplementation((fn) => transaction((tx) => {
+      let first = true;
+      return fn({ query: (async (sql: string, params?: unknown[]) => {
+        const r = await tx.query(sql, params);
+        if (first && sql.includes('pg_advisory_xact_lock')) {
+          first = false;
+          if (++arrived === 2) release();
+          await both;
+        }
+        return r;
+      }) as SqlClient['query'] });
+    }));
+    await Promise.all([ask(a, b), ask(b, a)]);
+    expect(warn).not.toHaveBeenCalled();
+    expect(texts(REQUEST_RECEIVED_TEMPLATE)).toBe(2);
   });
 
   it('creates at once under one key are one request and one text; declines at once are one text (T-1752)', async () => {

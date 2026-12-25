@@ -389,7 +389,8 @@ describe('T-1204 static probes (source, everywhere)', () => {
       'recipient-profile': ['identity/recipient-profile.ts'],
       'referral-code': ['referral/referral.ts'],
       'request-link': ['p2p/request-link.ts'],
-      'request-text': ['p2p/request-notices.ts'], // one per requester, never nested: the only lock its transaction takes, after the request is committed (T-1752)
+      'request-text': ['p2p/request-notices.ts'], // one per requester: first in its transaction, after the request is committed (T-1752)
+      'request-text-payer': ['p2p/request-notices.ts'], // one per payer: always second, after request-text; the only two locks of that transaction (T-2130)
       'split-key': ['p2p/requests.ts'], // one per key, never nested: the only lock a split's transaction takes; released before any request-text lock (T-1961)
       'us-fee-payment': ['institutions/us-collections.ts'], // one per provider payment ref: after the fee's row, the only advisory lock its transaction takes (T-2114)
       'webhook-attempt': ['events/store.ts'], // per message and endpoint: a claim takes one for each delivery after its row lock; a replay takes only this one (T-1823)
