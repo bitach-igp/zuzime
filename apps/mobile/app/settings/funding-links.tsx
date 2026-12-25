@@ -8,7 +8,7 @@ import { intlLocale, t, useLocale, type Locale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { useRouter } from '../../src/navigation.ts';
 import { useTheme } from '../../src/theme.ts';
-import { createFundingLinksEntryModel, createFundingLinksModel, type FundingLinkRow, type FundingLinkSection, type FundingLinksEntryModel, type FundingLinksModel } from './funding-links.model.ts';
+import { createFundingLinksModel, type FundingLinkRow, type FundingLinkSection, type FundingLinksModel } from './funding-links.model.ts';
 
 export function useFundingLinksModel(): FundingLinksModel {
   const api = useApi();
@@ -94,24 +94,4 @@ export function FundingLinksView({ model }: { model: FundingLinksModel }) {
       {section('funded', s.funded, 'fundingLinks.youSupport')}
     </Screen>
   );
-}
-
-/** The row Settings shows while `wallet.funderLink` is on; absent otherwise (and until the capabilities are read). */
-export function FundingLinksRow({ model }: { model: FundingLinksEntryModel }) {
-  const s = useStore(model.store);
-  const locale = useLocale();
-  useEffect(() => void model.load(), [model]);
-  if (!s.visible) return null;
-  return (
-    <Card>
-      <ListRow title={t('fundingLinks.title', locale)} onPress={model.open} last testID="settings-funding-links" />
-    </Card>
-  );
-}
-
-export function SettingsFundingLinksRow() {
-  const api = useApi();
-  const router = useRouter();
-  const model = useMemo(() => createFundingLinksEntryModel({ capabilities: () => api.club.getCapabilities(), router }), [api, router]);
-  return <FundingLinksRow model={model} />;
 }
