@@ -14,6 +14,9 @@ export interface EsimUsageRow {
 
 const MOST = 20;
 
+/** The part of a data plan that is left, in whole percent: never below 0, and 0 for a plan of no data. */
+export const leftPct = (usedMb: number, totalMb: number): number => (totalMb > 0 ? Math.max(0, Math.floor(((totalMb - usedMb) / totalMb) * 100)) : 0);
+
 const megabytes = (v: unknown): number | undefined => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
 const instant = (v: unknown): string | undefined => {
   const t = typeof v === 'string' ? Date.parse(v) : Number.NaN;

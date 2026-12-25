@@ -1,9 +1,13 @@
 // T-1429 (TST-PAY-002, TST-ESIM-002): the entitlement counter's write is its check. C1 a caller's transaction, C2 giveBack, C3 an over-limit first
-// consume, C4 today's refusals and the replay kept. PGlite is one connection, so the overlapping-consume race itself is the real-Postgres probe
-// `entitlement-counter.pg.test.ts` (G1-G3).
+// consume, C4 today's refusals and the replay kept, C5 (T-2173) two orders against one credit. PGlite is one connection, so the overlapping races
+// themselves are the real-Postgres probe `entitlement-counter.pg.test.ts` (G1-G6).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { BillingSimulator } from '@zuz/ports';
+import { CreditService } from '../addons/credit.ts';
+import { AddonOrderService } from '../addons/orders.ts';
+import { AccountService } from '../ledger/accounts.ts';
+import { PostgresLedger } from '../ledger/post.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { EntitlementService, type MembershipRef } from './entitlements.ts';
 import { MembershipService } from './memberships.ts';
@@ -119,5 +123,28 @@ describe('C4 today\'s refusals and the replay, kept', () => {
     const r = await rows(m);
     expect(r.usage).toEqual(['100']);
     expect(r.consumption).toHaveLength(2);
+  });
+});
+
+describe('C5 two orders against one credit (T-2173, TST-MKT-001, TST-ESIM-002)', () => {
+  it('two orders at once: one has the credit, and the credit used names that order', async () => {
+    const plans = new PlanService(db);
+    await plans.ensurePlan('data', 'data');
+    await plans.createVersion({ planCode: 'data', price: money(4_900n, 'USD'), termMonths: 10, entitlements: { 'esim.dataGb': { limit: '5', unit: 'gb', period: 'month' } }, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+    await db.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, attributes, cost_minor, price_minor, currency, synced_at) values ('esim:airalo:IL-5GB-30D', 'esim', 'airalo', 'IL-5GB-30D', 'Israel 5 GB', '{"dataGb": 5}', 2000, 2500, 'USD', now())`);
+    const ledger = new PostgresLedger(db);
+    const accounts = new AccountService(db, ledger);
+    const orders = new AddonOrderService(db, ledger, accounts, new CreditService(svc), { isOn: async () => true });
+    const m = await member('data');
+    const memberPartyId = uuidv7();
+    await accounts.provisionMember(memberPartyId);
+    const order = (k: string) => orders.create({ idempotencyKey: k, memberPartyId, membership: m, sku: 'esim:airalo:IL-5GB-30D' }, now);
+    const results = await Promise.allSettled([order('t2173-one'), order('t2173-two')]);
+
+    const written = (await db.query<{ id: string; credit: string }>('select id::text as id, credit_minor::text as credit from addons.addon_order where member_party_id = $1', [memberPartyId])).rows;
+    const credited = written.filter((o) => o.credit !== '0');
+    expect(credited.map((o) => o.credit)).toEqual(['2500']);
+    expect(await rows(m)).toEqual({ usage: ['5'], consumption: [{ idempotency_key: `addon:${credited[0]!.id}`, amount: '5' }] });
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
   });
 });

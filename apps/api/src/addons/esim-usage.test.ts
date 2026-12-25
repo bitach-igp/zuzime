@@ -7,7 +7,7 @@ import { uuidv7 } from '@zuz/domain';
 import type { AgentPrincipal } from '../mcp/auth.ts';
 import { toolByName, type ToolContext } from '../mcp/tools/registry.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { esimUsageFor } from './esim-usage.ts';
+import { esimUsageFor, leftPct } from './esim-usage.ts';
 
 let db: TestDatabase;
 
@@ -130,5 +130,19 @@ describe('TST-AGT-007: only named fields of a fulfilment reach the assistant (T-
     const { readFileSync } = await import('node:fs');
     const row = readFileSync(new URL('../../../../contracts/mcp-tools.md', import.meta.url), 'utf8').split('\n').find((l) => l.startsWith('| `get_esim_usage`'))!;
     for (const text of [toolByName('get_esim_usage')!.description, row]) expect(text).toMatch(/data used, left and total.*expiry.*when .*read/i);
+  });
+});
+
+describe('TST-ESIM-002: the part of a data plan that is left, in percent (T-2173)', () => {
+  it.each([
+    [0, 5120, 100],
+    [1000, 5120, 80],
+    [4148, 5120, 18],
+    [5120, 5120, 0],
+    [5121, 5120, 0],
+    [6000, 5120, 0],
+    [0, 0, 0],
+  ])('%i MB used of %i leaves %i percent, never below 0', (usedMb, totalMb, left) => {
+    expect(leftPct(usedMb, totalMb)).toBe(left);
   });
 });
