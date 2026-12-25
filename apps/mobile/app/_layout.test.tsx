@@ -742,15 +742,17 @@ describe('the app binds no emergency case operation (T-1856)', () => {
   });
 });
 
-describe('the built app binds the eSIM usage read (T-1972, TST-ESIM-001)', () => {
-  it('the deps carry no unbound eSIM entry: the usage read asks the API for the orders (T-1836)', async () => {
+describe('the built app reads eSIM usage with the order (T-1972, TST-ESIM-001)', () => {
+  it('the built API has no separate eSIM entry: the orders are asked of the API (T-1836)', async () => {
     const { createRootDeps } = await layoutFor('preview');
     const asked: string[] = [];
     const fetch = (async (url: URL) => {
       asked.push(new URL(url).pathname + new URL(url).search);
       return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
-    await expect(createRootDeps(config, { fetch }).api.esim.getUsage('8997200000012345678')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
+    const { api } = createRootDeps(config, { fetch });
+    expect(api).not.toHaveProperty('esim');
+    await expect(api.club.listAddonOrders({ kind: 'esim' })).resolves.toEqual({ items: [] });
     expect(asked).toEqual(['/addon-orders?kind=esim']);
   });
 
