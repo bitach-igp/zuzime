@@ -15,7 +15,7 @@ export const SSO_RETURN_PATH = '/sso/return';
 /** What a page says of a sign-in that did not happen. None of them gives a reason. */
 export type SsoError = 'refused' | 'unavailable' | 'off';
 /** What the team page says of a link that did not start. */
-export type LinkError = SsoError | 'already' | 'tooMany' | 'cancelled';
+export type LinkError = SsoError | 'already' | 'tooMany' | 'cancelled' | 'signed_out';
 export type SsoResult<T = object, E = SsoError> = ({ ok: true } & T) | { ok: false; error: E };
 
 const base64url = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');
@@ -84,12 +84,13 @@ export const beginSso = (
 
 /** A link of the signed-in person's own account: the passkey is confirmed first, and without it nothing starts. */
 export async function beginLink(d: {
-  stepUp: () => Promise<boolean>;
+  stepUp: (signedOut: () => void) => Promise<boolean>;
   start: (challenge: string) => Promise<SsoResult<{ url: string }, LinkError>>;
   storage: Pick<Storage, 'setItem' | 'removeItem'>;
   go: (url: string) => void;
 }): Promise<LinkError | undefined> {
-  if (!(await d.stepUp().catch(() => false))) return 'cancelled';
+  let ended = false;
+  if (!(await d.stepUp(() => (ended = true)).catch(() => false))) return ended ? 'signed_out' : 'cancelled';
   return begin(true, d.start, d.storage, d.go);
 }
 
@@ -113,6 +114,8 @@ export async function finishReturn(d: {
   const link = verifier !== null && d.storage.getItem(SSO_LINK_KEY) !== null;
   endAttempt(d.storage);
   if (!code) {
+    // The console's own callback had no answer from the API (`relayCallback`): a link may already be written.
+    if (error === 'unanswered') return link ? 'link_unconfirmed' : 'unavailable';
     const reason = error === 'unavailable' ? 'unavailable' : 'refused';
     return link ? `link_${reason}` : reason;
   }
@@ -126,7 +129,7 @@ export async function finishReturn(d: {
   }
 }
 
-/** An API callback with no answer by now reads as refused. */
+/** An API callback with no answer by now is unanswered. */
 const CALLBACK_TIMEOUT_MS = 10_000;
 
 /** The console's own return page on the host the browser asked for; plain http only on a local console. */
@@ -140,7 +143,8 @@ function isOwnReturn(location: string, host: string | null, environment: string)
 
 /**
  * GET /v1/sso/callback on the console: `code`, `state`, `error` and this state's binding cookie go to the API's callback, and its 302
- * and cookie clear come back only when they lead to the console's own return page. Anything else is the refused result.
+ * and cookie clear come back only when they lead to the console's own return page. No answer in time, or a 5xx, is the unanswered
+ * result; anything else is the refused result.
  */
 export async function relayCallback(request: Request, cfg: { apiUrl: string; environment: string }): Promise<Response> {
   const query = new URL(request.url).searchParams;
@@ -152,7 +156,7 @@ export async function relayCallback(request: Request, cfg: { apiUrl: string; env
       // The same three headers the proxy sets on the pages: this path does not pass through it.
       headers: { location, 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', ...(clear ? { 'set-cookie': clear } : {}) },
     });
-  const refused = (): Response => answer(`${SSO_RETURN_PATH}#error=refused`, `${name}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax`);
+  const failed = (error: 'refused' | 'unanswered'): Response => answer(`${SSO_RETURN_PATH}#error=${error}`, `${name}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax`);
   try {
     const url = new URL(`${cfg.apiUrl.replace(/\/$/, '')}/sso/callback`);
     for (const key of ['code', 'state', 'error']) {
@@ -161,10 +165,11 @@ export async function relayCallback(request: Request, cfg: { apiUrl: string; env
     }
     const res = await fetch(url, { redirect: 'manual', headers: binding ? { cookie: binding } : {}, signal: AbortSignal.timeout(CALLBACK_TIMEOUT_MS) });
     const location = res.headers.get('location');
-    if (res.status !== 302 || !location || !isOwnReturn(location, request.headers.get('host'), cfg.environment)) return refused();
+    if (res.status >= 500) return failed('unanswered');
+    if (res.status !== 302 || !location || !isOwnReturn(location, request.headers.get('host'), cfg.environment)) return failed('refused');
     return answer(location, res.headers.getSetCookie().find((c) => c.startsWith(`${name}=;`) && /;\s*Max-Age=0\s*(;|$)/.test(c)));
   } catch {
     // Nothing of the request is logged: its address holds the code and the state.
-    return refused();
+    return failed('unanswered');
   }
 }

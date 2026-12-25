@@ -14,6 +14,7 @@ export type FunderLinkAnswer =
   | { kind: 'cancelled' }
   | { kind: 'no_open_link' }
   | { kind: 'cancel_error' }
+  | { kind: 'signed_out' }
   | { kind: 'hidden' }
   | { kind: 'error' };
 
@@ -31,6 +32,7 @@ export function answerOfError(e: ApiError): FunderLinkAnswer {
   const reason = p['reason'];
   const expiresAt = typeof p['expiresAt'] === 'string' ? p['expiresAt'] : undefined;
   if (e.status === 404 || e.code === 'FEATURE_OFF') return { kind: 'hidden' };
+  if (e.code === 'UNAUTHENTICATED') return { kind: 'signed_out' };
   if (e.status === 409 && reason === 'link_open') return { kind: 'link_open', ...(expiresAt ? { expiresAt } : {}) };
   if (e.status === 409 && reason === 'has_funder') return { kind: 'has_funder' };
   if (e.status === 409 && reason === 'no_open_link') return { kind: 'no_open_link' };
@@ -64,6 +66,8 @@ export function lineOf(a: FunderLinkAnswer, locale: Locale): { text: string; err
       return line('funderLink.noOpenLink', true);
     case 'cancel_error':
       return line('funderLink.cancelError', true);
+    case 'signed_out':
+      return line('error.signedOut', true);
     case 'hidden':
       return undefined;
   }
@@ -77,13 +81,13 @@ export interface Press {
 export const pressFor = (last: Press | undefined, memberId: string, newKey: () => string): Press => (last && last.memberId === memberId ? last : { memberId, key: newKey() });
 
 /** A press is settled once the API answered; only a failure to answer (`error`) keeps its key for the retry. */
-export const settled = (a: FunderLinkAnswer): boolean => a.kind !== 'error';
+export const settled = (a: FunderLinkAnswer): boolean => a.kind !== 'error' && a.kind !== 'signed_out';
 
 /** One press's answer. A refusal or a thrown call (network failure, timeout) is `error`, so the button re-enables and the press keeps its key. */
 export async function answerOfSend(send: () => Promise<Result<FunderLinkAnswer>>): Promise<FunderLinkAnswer> {
   try {
     const r = await send();
-    return r.ok ? r.value : { kind: 'error' };
+    return r.ok ? r.value : { kind: r.code === 'UNAUTHENTICATED' ? 'signed_out' : 'error' };
   } catch {
     return { kind: 'error' };
   }
@@ -104,6 +108,8 @@ export function afterSend(s: LinkState, a: FunderLinkAnswer): LinkState {
 
 /** A cancel's answer and what the card reads: `no_open_link` after the person's own unanswered cancel is done. */
 export function afterCancel(s: LinkState, a: FunderLinkAnswer): { state: LinkState; answer: FunderLinkAnswer } {
+  // The cancel was not carried out: the link stands as it was.
+  if (a.kind === 'signed_out') return { state: s, answer: a };
   if (a.kind === 'error') return { state: { ...s, cancelUnanswered: true }, answer: { kind: 'cancel_error' } };
   return { state: NO_LINK, answer: a.kind === 'no_open_link' && s.cancelUnanswered ? { kind: 'cancelled' } : a };
 }

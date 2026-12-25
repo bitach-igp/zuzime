@@ -106,6 +106,7 @@ export const statusKey = (app: Application): CopyKey => `apply.status.${app.stat
 
 /** A refusal as a sentence the applicant can act on. */
 export function errorKey(code: string, problems?: readonly string[]): CopyKey {
+  if (code === 'UNAUTHENTICATED') return 'error.signedOut';
   if (problems?.includes('HOLDER_NOT_ORGANISATION')) return 'apply.account.holder.notOrganisation';
   if (problems?.some((p) => p.startsWith('IBAN') || p === 'NOT_ISRAELI')) return 'apply.account.iban.invalid';
   if (problems?.includes('ROUTING_INVALID')) return 'apply.account.routing.invalid';

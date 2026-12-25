@@ -204,8 +204,8 @@ describe('the invite link (T-1802)', () => {
     expect(passedOn(res)).toBe(true);
     expect(res.headers.get('x-middleware-request-x-zuz-console-access')).toBeNull();
     expect(decodeURIComponent(res.headers.get('x-middleware-request-x-zuz-console-landing')!)).toBe('{"kind":"signed_out"}');
-    // Only that post: any other request to the page, or an action elsewhere, goes to sign-in as before.
-    for (const [url, init] of [['/staff-invite', { method: 'POST' }], ['/team', action]] as const) expect(location(await proxy(request(url, {}, init)))).toBe(`${ORIGIN}/sign-in`);
+    // Only an action's own post: any other request to the page goes to sign-in.
+    for (const init of [{ method: 'POST' }, { headers: action.headers }]) expect(location(await proxy(request('/staff-invite', {}, init)))).toBe(`${ORIGIN}/sign-in`);
   });
 });
 
