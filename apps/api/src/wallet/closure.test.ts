@@ -1608,3 +1608,110 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers closing an account (T-1
     expect(await close(m, 'held-closure-3', until)).toMatchObject({ status: 200, body: { state: 'closed' } });
   });
 });
+
+describe('TST-WAL-005: the last active admin of an institution hands over before closing (REQ-INS-020, T-2120)', () => {
+  afterEach(() => void vi.restoreAllMocks());
+
+  const BLOCKED = { state: 'blocked', blockedReason: 'LAST_INSTITUTION_ADMIN' };
+  const institution = async (): Promise<string> => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Example School', 'US')`, [id]);
+    return id;
+  };
+  const seat = (partyId: string, institutionId: string, role: 'admin' | 'finance' | 'staff', active = true) => db.query('insert into org.staff (party_id, institution_id, role, active) values ($1, $2, $3, $4)', [partyId, institutionId, role, active]);
+  const accountStatus = async (m: Member) => (await app.services.identity.findUser(m.partyId))!.status;
+  const count = async (sql: string, p: unknown[] = []) => (await db.query<{ n: number }>(`select count(*)::int as n from ${sql}`, p)).rows[0]!.n;
+
+  it('the only active admin is blocked before anything changes: no refund, no auto-reload change, no case, no marker', async () => {
+    const m = await register('+12125550701');
+    await load(m, 3_000n);
+    const purse = await usd(m.partyId);
+    await app.services.autoReload.set(m.partyId, purse.id, { threshold: { minor: '1000', currency: 'USD' }, target: { minor: '2000', currency: 'USD' }, method: 'card', paymentMethodId: 'pm_ok' }, NOW);
+    await seat(m.partyId, await institution(), 'admin');
+    const cases = await count('ops.case');
+    const asked = vi.spyOn(host.simulators.funding, 'refund');
+    const r = await close(m, 'last-admin-1');
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ ...BLOCKED, refunds: [] });
+    expect(asked).not.toHaveBeenCalled();
+    expect(await count(`ops.transfer where kind = 'refund' and from_party_id = $1`, [m.partyId])).toBe(0);
+    expect((await app.services.autoReload.byAccount(purse.id))!.enabled).toBe(true);
+    expect((await usd(m.partyId)).available.minor).toBe(3_000n);
+    expect(await count('ops.case')).toBe(cases);
+    expect(await count(`ops.workflow_marker where kind = 'account_closed' and subject_id = $1`, [m.partyId])).toBe(0);
+    expect(await accountStatus(m)).toBe('active');
+  });
+
+  it.each([
+    ['+12125550702', 'finance', true],
+    ['+12125550703', 'staff', true],
+    ['+12125550704', 'admin', false],
+  ] as const)('%s: a %s seat (active: %s) does not hold the account open', async (phone, role, active) => {
+    const m = await register(phone);
+    await seat(m.partyId, await institution(), role, active);
+    expect((await close(m, 'no-admin-seat')).body).toMatchObject({ state: 'closed' });
+  });
+
+  it('a second active admin lets the account close; once that one is closed it no longer counts, and naming another lets the first close', async () => {
+    const [first, second, third] = [await register('+12125550705'), await register('+12125550706'), await register('+12125550707')];
+    const inst = await institution();
+    await seat(first.partyId, inst, 'admin');
+    await seat(second.partyId, inst, 'admin');
+    expect((await close(second, 'second-admin')).body).toMatchObject({ state: 'closed' });
+    expect((await close(first, 'first-admin-1')).body).toMatchObject(BLOCKED);
+    expect(await accountStatus(first)).toBe('active');
+    await seat(third.partyId, inst, 'admin');
+    expect((await close(first, 'first-admin-2')).body).toMatchObject({ state: 'closed' });
+  });
+
+  it('a finance seat, an inactive admin or an admin of another institution is not the second admin', async () => {
+    const [m, elsewhere, gone, finance] = [await register('+12125550708'), await register('+12125550709'), await register('+12125550710'), await register('+12125550715')];
+    const inst = await institution();
+    await seat(m.partyId, inst, 'admin');
+    await seat(elsewhere.partyId, await institution(), 'admin');
+    await seat(gone.partyId, inst, 'admin', false);
+    await seat(finance.partyId, inst, 'finance');
+    expect((await close(m, 'alone-admin')).body).toMatchObject(BLOCKED);
+  });
+
+  it("the worker's follow of a refund that settled leaves the last admin's account open and the refund settled", async () => {
+    const [m, other] = [await register('+12125550711'), await register('+12125550712')];
+    const l = await load(m, 4_500n, 'pm_slowrefund');
+    expect((await close(m, 'follow-admin-1')).body).toMatchObject({ state: 'refunding' });
+    const inst = await institution();
+    await seat(m.partyId, inst, 'admin');
+    const refund = (await app.services.transfers.byKey(refundKey(m.partyId, l.transfer.id)))!;
+    host.simulators.funding.settleRefund((await refOf(db, 'refund', refund.id, 'simulator'))!);
+    await app.services.closure.follow(refund.id, NOW);
+    expect((await app.services.transfers.get(refund.id))!.state).toBe('settled');
+    expect(await accountStatus(m)).toBe('active');
+    expect((await close(m, 'follow-admin-2')).body).toMatchObject({ ...BLOCKED, refunds: [{ state: 'settled' }] });
+    await seat(other.partyId, inst, 'admin');
+    expect((await close(m, 'follow-admin-3')).body).toMatchObject({ state: 'closed' });
+  });
+
+  it('a seat that appears after the institution lock was chosen leaves the account open for the next Close', async () => {
+    const [m, other] = [await register('+12125550713'), await register('+12125550714')];
+    const inst = await institution();
+    await seat(other.partyId, inst, 'admin');
+    const real = db.transaction.bind(db);
+    let seated = false;
+    vi.spyOn(db, 'transaction').mockImplementation((fn) =>
+      real((tx) =>
+        fn({
+          query: async <R,>(text: string, params?: readonly unknown[]) => {
+            if (!seated && text.includes('institution-staff:') && params?.[0] === m.partyId) {
+              seated = true;
+              await tx.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [m.partyId, inst]);
+            }
+            return tx.query<R>(text, params);
+          },
+        }),
+      ),
+    );
+    expect((await close(m, 'moved-seat-1')).body).toMatchObject({ state: 'open' });
+    expect(seated).toBe(true);
+    expect(await accountStatus(m)).toBe('active');
+    expect((await close(m, 'moved-seat-2')).body).toMatchObject({ state: 'closed' });
+  });
+});

@@ -12,6 +12,8 @@
 // where a ledger correction of the load looks for the refund. A refund refused at the submit gets its set-aside back and ends `cancelled`.
 // No refund is begun and the account is not closed while a payout of the member has no final state (T-1925, REQ-PO-002): the bank may still
 // return its money. The answer is `blocked` HOLDS_OUTSTANDING, read before the first refund and again inside the closing transaction.
+// The only active admin of an institution names another admin before closing (T-2120, REQ-INS-020): `blocked` LAST_INSTITUTION_ADMIN, read
+// before anything else and again inside the closing transaction. It writes no case and changes nothing.
 // The account closes the moment the last purse reads zero (REQ-WAL-005): sessions no longer sign in, auto-reload is off, and the audit
 // chain carries the closure. Money that has no load behind it (received by transfer) cannot be refunded
 // here and waits on a payout (T-0510): the closure reports it as blocked rather than guessing.
@@ -22,6 +24,7 @@
 // more than the load paid. No second markup is charged on the way back.
 import { DomainError, money, toWire, type Currency, type Money, type Posting } from '@zuz/domain';
 import { FundingError, isMemberAccountPort, MemberAccountError, RATE_SCALE, type FundingPort, type Refund } from '@zuz/ports';
+import { lockInstitutionAdmins, lockStaffPerson, otherActiveAdmins } from '../admin/institutions.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { SocialTokenRevoker } from '../auth/social.ts';
 import { inForce } from '../approvals/ledger-correction.ts';
@@ -52,7 +55,7 @@ export const REFUND_JOURNAL_KIND = 'refund';
 /** The journal that sets a refund's amount aside (T-2011). */
 export const REFUND_HOLD_JOURNAL_KIND = 'refund_hold';
 export type ClosureState = 'open' | 'refunding' | 'blocked' | 'closed';
-export type BlockedReason = 'HOLDS_OUTSTANDING' | 'OVERDRAWN' | 'NO_REFUND_SOURCE' | 'REFUND_FAILED' | 'PER_DIEM_OPEN';
+export type BlockedReason = 'HOLDS_OUTSTANDING' | 'OVERDRAWN' | 'NO_REFUND_SOURCE' | 'REFUND_FAILED' | 'PER_DIEM_OPEN' | 'LAST_INSTITUTION_ADMIN';
 /** T-1332 (REQ-WAL-010): why a per-diem account stops the closure. */
 export type PerDiemBlockWhy = 'account_open' | 'unreadable' | 'unknown_account' | 'money_in_flight' | 'open_unconfirmed';
 export const PER_DIEM_CLOSURE_CASE = 'per_diem_closure_blocked';
@@ -219,6 +222,8 @@ export class ClosureService {
       await this.mend(partyId, (await this.refundTransfers(partyId)).filter((t) => t.state === 'settled').map((t) => t.id), now);
       return this.status(partyId, now);
     }
+    // T-2120: asked first of all, so a member it blocks keeps their money and auto-reload as they are. `settle` asks again under its locks.
+    if (await this.isLastAdmin(partyId)) return this.blocked(partyId, 'LAST_INSTITUTION_ADMIN', now);
     // Refunds already begun come first, each from the step it stopped at, before the per-diem gate: that one stands before a new refund and the
     // closing. A load whose refund is cancelled now waits for the next Close.
     const cancelled = new Set<string>();
@@ -541,8 +546,11 @@ export class ClosureService {
   /**
    * Closes when every purse is empty and nothing is pending; otherwise reports why not.
    *
-   * The close is ONE transaction under a row lock (T-1335, REQ-WAL-012). The bank gate (T-1332) and Zuz's own money check (T-1333) run first,
+   * The close is ONE transaction under its locks (T-1335, REQ-WAL-012). The bank gate (T-1332) and Zuz's own money check (T-1333) run first,
    * outside any transaction: the gate calls the bank port, and no port call is ever made while a lock is held. Then, in one transaction:
+   *  0. (T-2120) The institution's admin lock, for a member who holds an admin seat, then the member's staff lock. Once the user row is held
+   *     the seat is read again: the only active admin is left open and `blocked`, and a seat at an institution whose lock was not taken
+   *     leaves the account open for the next Close.
    *  1. `select status from identity.user_account ... for update`. Already `closed`: another call closed it first; commit, then `mend()` what is
    *     missing (with an `account_closed` marker: each step under its own write-once marker; without one, a pre-T-1346 closure: the plain
    *     idempotent grants end, revoke and erase, no audit row) and answer the closed view. Nothing is written twice.
@@ -554,6 +562,8 @@ export class ClosureService {
    * process dies in between, the member's next try blocks again and writes it. The audit row, the end of the assistants' grants, the Apple revoke and the erasure also follow the commit.
    *
    * Lock order (every path takes its locks left to right):
+   *  - a team change that removes or demotes an admin (`institutions/team.ts`, T-2120): the institution's admin lock, the person's
+   *    `institution-staff:` advisory lock, the grant rows, the staff row, and the audit chain last. It takes no user row.
    *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
    *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of each revoke (T-1917), the
    *    member's `agent.grant` rows (T-1991), the new passkey row, and the member's device rows (T-2008).
@@ -592,7 +602,8 @@ export class ClosureService {
    *    that holds one of the later three takes the user row, so it takes turns with this closure, a recovery and a send.
    *  - `MemberAccountService.open`: `org.member` `for update`, then `identity.user_account` `for share`.
    *  - the per-diem leg claim: the advisory lock on the leg key, then `identity.user_account` `for share`.
-   *  - this closure: `identity.user_account` `for update`, then the member's `ops.account_balance` rows `for share` in account-id order, and
+   *  - this closure: the institution's admin lock (a member with an admin seat only), then the member's `institution-staff:` advisory lock
+   *    (T-2120), then `identity.user_account` `for update`, then the member's admin row of `org.staff` `for share`, then the member's `ops.account_balance` rows `for share` in account-id order, and
    *    nothing after them (T-1345) but one write: the member's `account_closed` marker (T-1346), a key only this path writes, serialised by the
    *    user lock (T-1335's exception rule). The audit chain lock is never taken inside this transaction. It waits for nothing else, makes no port call and writes no case while holding them.
    *  - a ledger posting (`post`, `postNoOverdraft`, `reverse`): the advisory `wallet:{id}` locks of debited wallets (no-overdraft only), then a
@@ -615,13 +626,14 @@ export class ClosureService {
    *    order; this closure takes the user row `for update`, THEN the balance rows `for share` in account-id order. Both take the user row first, so
    *    they cannot cross. The debit side (`partner_settlement`) is a system account no closure locks. The three then lock
    *    the load's `ops.transfer` row (T-1460, T-1996), still before the balance rows; the reversals of `fail` lock it too, and no user row.
-   * So the user row is taken first by the closure and by nobody after a balance row, and both sides take balance rows in account-id order, so
+   * So of the rows the user row is taken first by the closure and by nobody after a balance row, and both sides take balance rows in account-id order, so
    * two of them cannot cross. A load credit journal may wait for its load's `ops.transfer` row while holding the user row `for share`; there is
    * still no cycle, because nothing that holds a load row waits on the user row, and a reversal takes the balance rows in the closure's order. The three journals
    * take the user row before the load row, never after it; the guard transactions that lock a load row (`failGuard`, `returnGuard`, `liveGuard`,
    * `refundGuard`) take no user row: `liveGuard` and `returnGuard` write only system-account balance rows (suspense, partner_settlement), which no
    * closure locks, and `failGuard` and `refundGuard` write none. Otherwise no
-   * path waits for a lock while holding a balance row it is not about to release. They are row locks, not advisory locks, so the T-1204 P8 table does not change.
+   * path waits for a lock while holding a balance row it is not about to release. Those are row locks. The two advisory locks of this closure
+   * come before every row and use the `institution-staff:` prefix, so the T-1204 P8 table does not change.
    *
    * Step 1c (T-1925): then the member's payouts are read on `tx`, with no lock. One with no final state leaves the account open. An ending reverses
    * the payout's journals before it records the state, so one that reads ended here has its money in the purses already, which step 1b saw.
@@ -652,12 +664,19 @@ export class ClosureService {
       const read = await this.perDiemRead(partyId);
       if (read.block) return this.perDiemBlockedView(partyId, read.block, read.enrolmentIds, now);
       const known = new Set(read.refs.map(refKey));
-      const outcome = await this.d.db.transaction(async (tx): Promise<'closed' | 'already' | 'recovered' | 'payout_open' | { block: PerDiemBlock } | { balances: PurseBalance[] }> => {
+      const outcome = await this.d.db.transaction(async (tx): Promise<'closed' | 'already' | 'left_open' | 'last_admin' | 'payout_open' | { block: PerDiemBlock } | { balances: PurseBalance[] }> => {
+        // T-2120: both before the user row, the institution's first, as a team change takes them.
+        const seat = await this.adminSeat(tx, partyId);
+        if (seat) await lockInstitutionAdmins(tx, seat);
+        await lockStaffPerson(tx, partyId);
         const locked = await tx.query<{ status: string }>(`select status::text as status from identity.user_account where party_id = $1 for update`, [partyId]);
         const row = locked.rows[0];
         if (!row) throw new DomainError('NOT_FOUND', 'Account not found');
         if (row.status === 'closed') return 'already';
-        if (followed && (await this.recoveredSince(tx, followed))) return 'recovered';
+        if (followed && (await this.recoveredSince(tx, followed))) return 'left_open';
+        const held = await this.adminSeat(tx, partyId, ' for share');
+        if (held && held !== seat) return 'left_open';
+        if (held && !(await otherActiveAdmins(tx, held, partyId))) return 'last_admin';
         const balances = await this.lockedBalances(tx, partyId);
         if (balances.some((b) => b.balance !== 0n)) return { balances };
         // T-1925: a payout's money has left the purses before the bank has answered, so empty purses do not say it is over.
@@ -677,7 +696,8 @@ export class ClosureService {
         return 'closed';
       });
       // ---- after the commit: no lock is held from here ----
-      if (outcome === 'recovered') return this.view(partyId, 'open', now);
+      if (outcome === 'left_open') return this.view(partyId, 'open', now);
+      if (outcome === 'last_admin') return this.blocked(partyId, 'LAST_INSTITUTION_ADMIN', now);
       if (outcome === 'payout_open') return this.blocked(partyId, 'HOLDS_OUTSTANDING', now);
       if (typeof outcome === 'object' && 'balances' in outcome) {
         // T-1345: a load settled between the read above and the lock. Nothing was written; the member presses Close again to have it refunded.
@@ -697,6 +717,17 @@ export class ClosureService {
     // A load can still take what is left (its refund was cancelled in this run): the next Close refunds it.
     for (const currency of CURRENCIES) if (leftToRefund(found, currency) > 0n && (await this.refundableLoads(partyId, currency)).length > 0) return this.view(partyId, 'open', now);
     return this.blocked(partyId, 'NO_REFUND_SOURCE', now);
+  }
+
+  /** T-2120: the institution where the member holds an active admin seat; a person has at most one staff row. */
+  private async adminSeat(db: Pick<SqlClient, 'query'>, partyId: string, lock: '' | ' for share' = ''): Promise<string | undefined> {
+    return (await db.query<{ institution_id: string }>(`select institution_id from org.staff where party_id = $1 and active and role = 'admin'${lock}`, [partyId])).rows[0]?.institution_id;
+  }
+
+  /** T-2120: whether the member is the only active admin of an institution. Takes no lock. */
+  private async isLastAdmin(partyId: string): Promise<boolean> {
+    const seat = await this.adminSeat(this.d.db, partyId);
+    return seat !== undefined && !(await otherActiveAdmins(this.d.db, seat, partyId));
   }
 
   /** T-1925: a payout of the member's own money that is neither settled, failed nor cancelled (nor reversed). Takes no lock. */

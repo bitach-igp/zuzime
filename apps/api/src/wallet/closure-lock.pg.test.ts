@@ -565,4 +565,136 @@ run('T-1348, T-1353 closure locks on real Postgres (two connections as club_app)
       expect((await closureApp().services.accounts.purses(m.partyId)).find((p) => p.currency === 'USD')!.available.minor).toBe(0n);
     }, 60_000);
   });
+
+  describe("(f) T-2120: an institution keeps an active admin when the last two change at once", () => {
+    /** A new institution whose only admins are two fresh members with no money. */
+    async function adminPair(): Promise<{ institution: string; first: Member; second: Member }> {
+      const institution = uuidv7(NOW);
+      await admin.query(`insert into org.institution (id, name, market) values ($1, 'Example School', 'US')`, [institution]);
+      const [first, second] = [await plainMember(), await plainMember()];
+      for (const m of [first, second]) await admin.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [m.partyId, institution]);
+      return { institution, first, second };
+    }
+    const activeAdmins = async (institution: string): Promise<string[]> =>
+      (
+        await admin.query<{ party_id: string }>(
+          `select s.party_id from org.staff s join identity.user_account u on u.party_id = s.party_id where s.institution_id = $1 and s.active and s.role = 'admin' and u.status <> 'closed'`,
+          [institution],
+        )
+      ).rows.map((r) => r.party_id);
+    const LAST = { state: 'blocked', blockedReason: 'LAST_INSTITUTION_ADMIN' };
+    const HELD_WRITE = { removed: /update org\.staff set active = false/, demoted: /insert into org\.staff /, approved: /insert into org\.staff / };
+    type Kind = keyof typeof HELD_WRITE;
+
+    /** The change that takes the second admin's seat: a removal, a move to staff, or the approval of a grant to finance. */
+    async function prepare(kind: Kind, p: { institution: string; first: Member; second: Member }): Promise<(a: App) => Promise<unknown>> {
+      const { institution, first, second } = p;
+      if (kind === 'removed') return (a) => a.services.team.change(institution, first.partyId, second.partyId, { active: false }, `t2120-${uuidv7()}`, NOW);
+      if (kind === 'demoted') return (a) => a.services.team.change(institution, first.partyId, second.partyId, { role: 'staff' }, `t2120-${uuidv7()}`, NOW);
+      const approvals = closureApp().services.approvals;
+      const by = { partyId: first.partyId, role: 'org_admin' };
+      const grant = await approvals.request({ kind: 'staff_grant', subject: `staff:${institution}:${second.partyId}:finance:t2120`, scope: `institution:${institution}`, requestedBy: by, payload: { institutionId: institution, partyId: second.partyId, role: 'finance', reason: 'r' } }, NOW);
+      await approvals.decide(grant.id, by, 'approve', NOW, { expectedKind: 'staff_grant', reason: 'proposed' });
+      const approver = uuidv7(NOW);
+      return (a) => a.services.team.approve(institution, approver, grant.id, NOW);
+    }
+
+    it('the two close at once: the second waits for the first, then is blocked', async () => {
+      const p = await adminPair();
+      const side = roundNames('t2120', 'closure', 'other');
+      const hooks: Hooks = { name: side.closure, afterClose: barrier() };
+      let closing: Promise<unknown> | undefined;
+      let other: Promise<unknown> | undefined;
+      try {
+        closing = quiet(closureApp(hooks).services.closure.close(p.first.partyId, NOW));
+        await within(Promise.race([hooks.afterClose!.entered, closing]), WAIT_MS, 'closure at its barrier');
+        other = quiet(closureApp({ name: side.other }).services.closure.close(p.second.partyId, NOW));
+        await waiting('%pg_advisory_xact_lock%', side.other, side.closure);
+      } finally {
+        hooks.afterClose!.release();
+      }
+      const [a, b] = await within(Promise.all([closing!, other!]), ROUND_MS, 'two closures');
+      expect(a).toMatchObject({ state: 'closed' });
+      expect(b).toMatchObject(LAST);
+      expect(await activeAdmins(p.institution)).toEqual([p.second.partyId]);
+    }, 60_000);
+
+    it(`${ROUNDS} rounds of both closing with no forced order: exactly one closes each time`, async () => {
+      for (let i = 0; i < ROUNDS; i += 1) {
+        const p = await adminPair();
+        const views = await within(Promise.all([p.first, p.second].map((m) => closureApp().services.closure.close(m.partyId, NOW))), ROUND_MS, `round ${i}`);
+        expect(views.map((v) => v.state).sort()).toEqual(['blocked', 'closed']);
+        expect(await activeAdmins(p.institution)).toHaveLength(1);
+      }
+    }, ROUNDS * ROUND_MS);
+
+    it('a grant that makes the closing member an admin is being approved: the closure waits for it and leaves the account open', async () => {
+      const p = await adminPair();
+      const member = await plainMember();
+      await admin.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [member.partyId, p.institution]);
+      const approvals = closureApp().services.approvals;
+      const by = { partyId: p.first.partyId, role: 'org_admin' };
+      const grant = await approvals.request({ kind: 'staff_grant', subject: `staff:${p.institution}:${member.partyId}:admin:t2120`, scope: `institution:${p.institution}`, requestedBy: by, payload: { institutionId: p.institution, partyId: member.partyId, role: 'admin', reason: 'r' } }, NOW);
+      await approvals.decide(grant.id, by, 'approve', NOW, { expectedKind: 'staff_grant', reason: 'proposed' });
+      const side = roundNames('t2120', 'closure', 'change');
+      const held = barrier();
+      const changer = closureApp({ name: side.change, afterQuery: async (t) => (HELD_WRITE.approved.test(t) ? held.hold() : undefined) });
+      let closing: Promise<unknown> | undefined;
+      let changing: Promise<unknown> | undefined;
+      try {
+        changing = quiet(changer.services.team.approve(p.institution, p.second.partyId, grant.id, NOW));
+        await within(Promise.race([held.entered, changing]), WAIT_MS, 'grant after its write');
+        closing = quiet(closureApp({ name: side.closure }).services.closure.close(member.partyId, NOW));
+        await waiting('%pg_advisory_xact_lock%', side.closure, side.change);
+      } finally {
+        held.release();
+      }
+      const [view] = await within(Promise.all([closing!, changing!]), ROUND_MS, 'closure and grant');
+      expect(view).toMatchObject({ state: 'open' });
+      expect(await userStatus(member)).toBe('active');
+    }, 60_000);
+
+    it.each(Object.keys(HELD_WRITE) as Kind[])('the closure first, then the other admin %s: the change waits and is refused', async (kind) => {
+      const p = await adminPair();
+      const change = await prepare(kind, p);
+      const side = roundNames('t2120', 'closure', 'change');
+      const hooks: Hooks = { name: side.closure, afterClose: barrier() };
+      let closing: Promise<unknown> | undefined;
+      let changing: Promise<unknown> | undefined;
+      try {
+        closing = quiet(closureApp(hooks).services.closure.close(p.first.partyId, NOW));
+        await within(Promise.race([hooks.afterClose!.entered, closing]), WAIT_MS, 'closure at its barrier');
+        changing = quiet(change(closureApp({ name: side.change })));
+        await waiting('%pg_advisory_xact_lock%', side.change, side.closure);
+      } finally {
+        hooks.afterClose!.release();
+      }
+      const [closed, changed] = await within(Promise.allSettled([closing!, changing!]), ROUND_MS, 'closure and change');
+      expect(closed).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
+      expect(changed).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+      expect(await activeAdmins(p.institution)).toEqual([p.second.partyId]);
+    }, 60_000);
+
+    it.each(Object.keys(HELD_WRITE) as Kind[])('the other admin %s first, then the closure: it waits and is blocked', async (kind) => {
+      const p = await adminPair();
+      const change = await prepare(kind, p);
+      const side = roundNames('t2120', 'closure', 'change');
+      const held = barrier();
+      const changer = closureApp({ name: side.change, afterQuery: async (t) => (HELD_WRITE[kind].test(t) ? held.hold() : undefined) });
+      let closing: Promise<unknown> | undefined;
+      let changing: Promise<unknown> | undefined;
+      try {
+        changing = quiet(change(changer));
+        await within(Promise.race([held.entered, changing]), WAIT_MS, 'change after its write');
+        closing = quiet(closureApp({ name: side.closure }).services.closure.close(p.first.partyId, NOW));
+        await waiting('%pg_advisory_xact_lock%', side.closure, side.change);
+      } finally {
+        held.release();
+      }
+      const [closed, changed] = await within(Promise.allSettled([closing!, changing!]), ROUND_MS, 'closure and change');
+      expect(changed.status).toBe('fulfilled');
+      expect(closed).toMatchObject({ status: 'fulfilled', value: LAST });
+      expect(await activeAdmins(p.institution)).toEqual([p.first.partyId]);
+    }, 60_000);
+  });
 });

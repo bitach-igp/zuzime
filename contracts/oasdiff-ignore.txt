@@ -225,3 +225,7 @@ GET /admin/cases added the new `addon_refund_closed` enum value to the `items/it
 GET /admin/cases/{id} added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/assign added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/decisions added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`
+
+# T-2120 (REQ-WAL-005, REQ-INS-020): closing is blocked while the member is the only active admin of an institution, so Closure's blockedReason gains `LAST_INSTITUTION_ADMIN`. The member app and the SDK ship from this repository and name it.
+GET /me/closure added the new `LAST_INSTITUTION_ADMIN` enum value to the `blockedReason` response property for the response status `200`
+POST /me/closure added the new `LAST_INSTITUTION_ADMIN` enum value to the `blockedReason` response property for the response status `200`
