@@ -538,6 +538,9 @@ describe('payout.status_changed for an institution\'s own payouts (T-1819, REQ-N
   it('a payout that fails before its amount is reserved reports failed', async () => {
     const { inst, url, master, partner } = await institution();
     const input = { partyId: inst, source: { kind: 'institution' as const, requestedBy: requester, requesterRole: 'finance' as const }, payeeId: uuidv7(NOW), payee: { iban: IBAN, name: 'Yeshivat Example' }, amount: money(600_000n, 'ILS'), reference: 'tuition' };
+    // The requester may ask here, and the payee is the verified account: the approval is written under the send's check (T-2166).
+    await pdb.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance') on conflict (party_id) do update set institution_id = excluded.institution_id`, [requester, inst]);
+    await pdb.query(`insert into ops.payee (id, party_id, iban, iban_last4, name, validated_at, created_at) values ($1, $2, $3, '9999', 'Yeshivat Example', $4, $4)`, [input.payeeId, inst, IBAN, NOW]);
     const t = await app.services.payouts.begin(input, `ev-failed-${inst}`, NOW);
     await app.services.ledger.post({ idempotencyKey: `spend-${inst}`, kind: 'deposit', postings: [{ accountId: master, currency: 'ILS', amountMinor: 900_000n }, { accountId: partner, currency: 'ILS', amountMinor: -900_000n }] });
     expect(await app.services.payouts.reserve(t, input, NOW)).toMatchObject({ state: 'failed' });

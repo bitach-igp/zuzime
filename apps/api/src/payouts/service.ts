@@ -36,12 +36,15 @@
 // An institution's payout keeps the person who asked for it, written with its transfer (T-2026); no later step takes another. A payout not yet sent
 // (the rail was never asked for it: `asked`) goes only while the checks of its request hold, read again by the run that would send it: `blocked`.
 // An institution's also goes only to the payout account verified then (T-2102): one asked for with no reference is repeated only to that account,
-// and else is held for a person.
+// and else is held for a person. The requester's own approval of it is written under the same check, and a payout refused there ends at once
+// (T-2166).
+//
+// A failed payout carries one of our codes (`FailureCode`); the provider's own text goes to no answer, notice, event or log (T-2166).
 //
 // `runPayout` is the deterministic body over `PayoutActivities`, so the scheduler (ADR-002) runs it
 // and tests drive it without a vendor; `PayoutService` is both the activities and the HTTP-facing entry.
 import { DomainError, fromWire, money, toWire, type Money } from '@zuz/domain';
-import { PayoutError, type Payout as VendorPayout, type PayoutPort } from '@zuz/ports';
+import { PayoutError, type PayeeValidation, type Payout as VendorPayout, type PayoutPort } from '@zuz/ports';
 import { uuidv7 } from '@zuz/domain';
 import type { ApprovalService } from '../approvals/service.ts';
 import { approversRequired, SECOND_APPROVER_THRESHOLD_ILS_MINOR } from '../approvals/service.ts';
@@ -107,6 +110,31 @@ export const NOT_PAID_CODE = 'PAYOUT_NOT_PAID';
 export type HeldReason = 'no_answer' | 'refused_later' | 'other_provider' | 'too_old_to_ask' | 'stopped' | 'not_final' | 'unknown_reference' | 'answer_differs' | 'not_allowed' | 'account_changed' | 'account_closed';
 /** A check of a payout's request that does not hold now (T-2026). */
 export type SendBlock = 'recovery_hold' | 'not_finance_staff' | 'kyb_closed' | 'account_changed';
+/** Why the requester's own approval was not written: the check that did not hold (T-2166). A refused payout is never sent. */
+export class RequestRefused extends DomainError {
+  readonly blocked: SendBlock;
+  constructor(blocked: SendBlock) {
+    const [code, detail] = REFUSALS[blocked];
+    super(code, detail);
+    this.blocked = blocked;
+  }
+}
+const REFUSALS: Record<SendBlock, [DomainError['code'], string]> = {
+  recovery_hold: ['RECOVERY_HOLD', 'The requester\'s account was recently recovered'],
+  not_finance_staff: ['FORBIDDEN', 'The requester is not finance staff of this institution'],
+  kyb_closed: ['FEATURE_OFF', 'Payouts are not open for this institution'],
+  account_changed: ['IDEMPOTENCY_CONFLICT', 'The institution\'s payout account is no longer the one of this payout'],
+};
+/** Every code a failed payout carries (T-2166). */
+export type FailureCode =
+  | 'ACCOUNT_CLOSED' | 'INVALID_PAYEE' | 'PROVIDER_UNAVAILABLE' | 'PROVIDER_REFUSED'
+  | 'INSUFFICIENT_FUNDS' | 'PAYOUT_FAILED' | typeof REJECTED | typeof APPROVAL_EXPIRED | typeof NOT_PAID_CODE;
+/** The provider's reasons that are codes of ours; any other, an empty one and none are `PROVIDER_REFUSED`. */
+const RAIL_REASONS = ['ACCOUNT_CLOSED', 'INVALID_PAYEE', 'PROVIDER_UNAVAILABLE'] as const;
+const railFailure = (said: string | undefined): FailureCode => RAIL_REASONS.find((r) => r === said) ?? 'PROVIDER_REFUSED';
+/** The port's payee problems: nothing else the provider says of a payee is passed on. */
+const PAYEE_PROBLEMS: readonly string[] = ['IBAN_CHECKSUM', 'NOT_ISRAELI', 'NAME_MISMATCH', 'BANK_UNKNOWN'] satisfies PayeeValidation['reasons'];
+const payeeProblems = (said: readonly string[]): string[] => said.filter((p) => PAYEE_PROBLEMS.includes(p));
 /** A payout that waits for one of them this long after its money was set aside goes to a person. */
 export const NOT_ALLOWED_AFTER_MS = 24 * 60 * 60_000;
 /** An error's code as a case may carry it: letters and underscores, or a five-character SQLSTATE; never the error's text. */
@@ -502,7 +530,7 @@ export class PayoutService implements PayoutActivities {
     } catch (e) {
       throw mapPayoutError(e);
     }
-    if (!v.valid) throw new DomainError('VALIDATION_FAILED', 'The bank did not recognise this payee', { problems: v.reasons });
+    if (!v.valid) throw new DomainError('VALIDATION_FAILED', 'The bank did not recognise this payee', { problems: payeeProblems(v.reasons) });
     const id = uuidv7(now);
     await this.d.db.query(
       `insert into ops.payee (id, party_id, iban, iban_last4, name, bank_code, validated_at, created_at) values ($1, $2, $3, $4, $5, $6, $7, $7) on conflict (party_id, iban) do nothing`,
@@ -539,7 +567,7 @@ export class PayoutService implements PayoutActivities {
       } catch (e) {
         // Another run has just written the requester's approval, or has ended the payout and closed its request.
         const current = (await this.d.transfers.get(t.id))!;
-        if (!isConflict(e) || !((await this.d.approvals.find('payout', t.id))?.approvals || this.d.transfers.isTerminal(current))) throw e;
+        if (e instanceof RequestRefused || !isConflict(e) || !((await this.d.approvals.find('payout', t.id))?.approvals || this.d.transfers.isTerminal(current))) throw e;
         return current;
       }
     }
@@ -619,16 +647,26 @@ export class PayoutService implements PayoutActivities {
 
   async blocked(transfer: Transfer, now: Date): Promise<SendBlock | undefined> {
     const source = await this.sourceOf(transfer);
-    if (!source) return undefined;
+    return source ? (await this.requestCheck(transfer, source, now))() : undefined;
+  }
+
+  /**
+   * The check of a payout's request, in two steps: what other services keep (the recovery hold, the verified account) is read now; the
+   * requester's staff row, locked, and the KYB decision with its hold are read by the answer, on `tx` when one is given (T-2166).
+   */
+  private async requestCheck(transfer: Transfer, source: PayoutSource, now: Date): Promise<(tx?: SqlClient) => Promise<SendBlock | undefined>> {
     const institutionId = transfer.fromPartyId!;
     const requester = source.kind === 'institution' ? source.requestedBy : institutionId;
     const hold = await this.d.identity.getRestriction(requester);
-    if (hold && Date.parse(hold.until) > now.getTime()) return 'recovery_hold';
-    if (source.kind === 'member') return undefined;
-    const staff = await this.d.staffOf(requester);
-    if (staff?.institutionId !== institutionId || staff.role !== 'finance') return 'not_finance_staff';
-    if (!(await this.d.kyb.allows(institutionId, 'payouts'))) return 'kyb_closed';
-    return (await this.toVerifiedAccount(institutionId, transfer.id)) ? undefined : 'account_changed';
+    if (hold && Date.parse(hold.until) > now.getTime()) return async () => 'recovery_hold';
+    if (source.kind === 'member') return async () => undefined;
+    const verified = await this.toVerifiedAccount(institutionId, transfer.id);
+    return async (tx) => {
+      const staff = await this.d.staffOf(requester, tx);
+      if (staff?.institutionId !== institutionId || staff.role !== 'finance') return 'not_finance_staff';
+      if (!(await this.d.kyb.allows(institutionId, 'payouts', tx))) return 'kyb_closed';
+      return verified ? undefined : 'account_changed';
+    };
   }
 
   /** The payout's payee is the institution's verified payout account as it stands now. A payout with no payee recorded cannot be sent at all. */
@@ -919,7 +957,7 @@ export class PayoutService implements PayoutActivities {
   }
 
   /** Fails a payout whose money was spent before it was reserved or sent. Undefined when another run has reserved or sent it: then its money is there. */
-  private async unfunded(transfer: Transfer, now: Date, code = 'INSUFFICIENT_FUNDS', reason = 'the funds were spent before the payout took them'): Promise<Transfer | undefined> {
+  private async unfunded(transfer: Transfer, now: Date, code: FailureCode = 'INSUFFICIENT_FUNDS', reason = 'the funds were spent before the payout took them'): Promise<Transfer | undefined> {
     try {
       return await this.failWhen(UNFUNDED, transfer, code, now, reason);
     } catch (e) {
@@ -962,14 +1000,34 @@ export class PayoutService implements PayoutActivities {
 
   /**
    * The payout's approval request, made once per transfer; a later call finds the first, with its requester. The requester is the one recorded for
-   * the payout, never the one a later caller names (T-2026).
+   * the payout, never the one a later caller names (T-2026). An institution's requester's approval is written under the payout's row lock after
+   * the check the send uses (T-2166). When it does not hold, no approval is written and, in the same transaction, a payout with nothing set aside
+   * ends: then `RequestRefused`. An approval another run wrote first stands, and a payout another run ended gets none.
    */
   private async requestApproval(transfer: Transfer, input: PayoutInput, now: Date) {
     const source = await this.sourceOf(transfer);
     if (!source) throw noRequester();
     const requestedBy = source.kind === 'institution' ? { partyId: source.requestedBy, role: source.requesterRole } : { partyId: input.partyId, role: 'member' };
     const scope = source.kind === 'institution' ? input.partyId : 'platform';
-    return this.d.approvals.request({ kind: 'payout', subject: transfer.id, scope, requestedBy, amount: input.amount, payload: { payeeLast4: input.payee.iban.slice(-4), reference: input.reference } }, now);
+    const ask = (tx?: SqlClient) => this.d.approvals.request({ kind: 'payout', subject: transfer.id, scope, requestedBy, amount: input.amount, payload: { payeeLast4: input.payee.iban.slice(-4), reference: input.reference } }, now, tx ? { tx } : {});
+    // A member's own counts as it is; an approval already written is not checked again.
+    if (source.kind === 'member' || (await this.d.approvals.find('payout', transfer.id))?.approvals) return ask();
+    const check = await this.requestCheck(transfer, source, now);
+    const written = await this.d.db.transaction(async (tx) => {
+      const { state, posted } = await lockedPayout(tx, transfer);
+      if (state === 'missing' || TERMINAL_STATES.has(state)) throw conflict('This payout has ended');
+      const found = await this.d.approvals.find('payout', transfer.id, tx);
+      const blocked = found?.approvals ? undefined : await check(tx);
+      if (!blocked) return { request: await ask(tx) };
+      // Money set aside is not returned here: such a payout waits, and goes to a person (`not_allowed`).
+      if (!posted.settle && !posted.reserve) {
+        await this.on(tx).d.transfers.apply(transfer.id, 'fail', now, { failureCode: 'PAYOUT_FAILED' satisfies FailureCode, reason: 'refused at the requester\'s approval' });
+        if (found) await this.d.approvals.expire(found.id, now, tx);
+      }
+      return { blocked };
+    });
+    if (written.blocked) throw new RequestRefused(written.blocked);
+    return written.request;
   }
 
   async submit(transfer: Transfer, input: PayoutInput, workflowId: string, now: Date, answersRequest = false): Promise<{ transfer: Transfer; payout?: VendorPayout; blocked?: SendBlock }> {
@@ -1023,7 +1081,7 @@ export class PayoutService implements PayoutActivities {
           throw mapPayoutError(e);
         }
         await this.markSent(t, journal.id, now, 'refused by the rail');
-        const failed = await this.end(t, 'fail', now, { failureCode: 'INVALID_PAYEE', reason: e.message.slice(0, 200), refused: true });
+        const failed = await this.end(t, 'fail', now, { failureCode: 'INVALID_PAYEE', reason: 'refused by the rail', refused: true });
         if (failed) {
           // A request is told by this answer, not by a notice (one whose claim is not written gets the sweep's); a refusal the worker met is told of by a notice.
           await (answersRequest ? this.takeFailedNotice(failed) : this.tellFailed(failed, now)).catch(() => answersRequest || noticeNotSent(FAILED_TEMPLATE));
@@ -1110,12 +1168,12 @@ export class PayoutService implements PayoutActivities {
   }
 
   /** Returns the payout's money (the payout journal, then the reserve, each reversed once) and fails it; tells the payer. One that ended before is answered as it ended. */
-  fail(transfer: Transfer, code: string, now: Date, reason = 'rail failed'): Promise<Transfer> {
+  fail(transfer: Transfer, code: FailureCode, now: Date, reason = 'rail failed'): Promise<Transfer> {
     return this.failWhen(() => true, transfer, code, now, reason);
   }
 
   /** Fails a payout that was not sent; one another run has sent meanwhile is answered as it is. */
-  private async failUnsent(transfer: Transfer, code: string, now: Date, reason: string): Promise<Transfer> {
+  private async failUnsent(transfer: Transfer, code: FailureCode, now: Date, reason: string): Promise<Transfer> {
     try {
       return await this.failWhen(UNSENT, transfer, code, now, reason);
     } catch (e) {
@@ -1125,7 +1183,7 @@ export class PayoutService implements PayoutActivities {
     }
   }
 
-  private async failWhen(mayEnd: MayEnd, transfer: Transfer, code: string, now: Date, reason: string): Promise<Transfer> {
+  private async failWhen(mayEnd: MayEnd, transfer: Transfer, code: FailureCode, now: Date, reason: string): Promise<Transfer> {
     const t = await this.end(transfer, 'fail', now, { failureCode: code, reason, mayEnd });
     if (!t) return (await this.d.transfers.get(transfer.id))!;
     // The payout has ended and its money is back: a notice that fails does not turn that into an error.
@@ -1145,7 +1203,7 @@ export class PayoutService implements PayoutActivities {
    * The transaction that records a failure owes the payer its notice (`FAILED_KIND`). `refused`: the rail did not take it, so it reads as failed, not as returned.
    * Nothing goes back to a closed account (T-1925): then nothing is posted or recorded, the payout is kept for staff and the answer is undefined.
    */
-  private async end(transfer: Transfer, event: 'fail' | 'cancel', now: Date, o: { mayEnd?: MayEnd; failureCode?: string; reason: string; refused?: boolean }): Promise<Transfer | undefined> {
+  private async end(transfer: Transfer, event: 'fail' | 'cancel', now: Date, o: { mayEnd?: MayEnd; failureCode?: FailureCode; reason: string; refused?: boolean }): Promise<Transfer | undefined> {
     const key = transfer.idempotencyKey;
     const check = (state: TransferState | 'missing', posted: PayoutJournals): void => {
       if (state === 'missing' || TERMINAL_STATES.has(state) || (o.mayEnd && !o.mayEnd(state, posted))) throw conflict(`Cannot ${event} a payout that is ${posted.settle ? 'sent' : state}`);
@@ -1199,7 +1257,7 @@ export class PayoutService implements PayoutActivities {
   }
 
   async answer(transfer: Transfer, a: RailAnswer, now: Date): Promise<Transfer> {
-    const t = a.status === 'settled' ? await this.settle(transfer, now) : await this.fail(transfer, a.failureReason ?? 'PAYOUT_FAILED', now);
+    const t = a.status === 'settled' ? await this.settle(transfer, now) : await this.fail(transfer, railFailure(a.failureReason), now);
     // The end recorded first stands; the other answer is for a person, once for each payout and status.
     if ((t.state === 'settled') !== (a.status === 'settled')) {
       await this.keepDiffering(t, a.status, now, { ...(a.eventId ? { eventId: a.eventId } : {}), payout: { payoutId: a.payoutId, status: a.status, amount: toWire(t.amount) }, transferId: t.id });
@@ -1645,7 +1703,12 @@ export class PayoutService implements PayoutActivities {
       return { workflowId, transfer: t, waiting: 'not_allowed', replayed: true };
     }
     if (askRail && ((await this.asked(t)) || (await this.d.flags.isOn(PAYOUT_FLAG)))) {
-      const run = await runPayout(this, await this.inputFor(t), workflowId, now);
+      const run = await runPayout(this, await this.inputFor(t), workflowId, now).catch(async (e: unknown): Promise<PayoutRun> => {
+        // Refused at the requester's approval (T-2166): ended there, or, with its money set aside, waiting as one that may not be sent.
+        if (!(e instanceof RequestRefused)) throw e;
+        const left = (await this.d.transfers.get(t.id))!;
+        return { workflowId, transfer: left, ...(this.d.transfers.isTerminal(left) ? {} : { waiting: 'not_allowed' as const, blocked: e.blocked }), replayed: true };
+      });
       // No money moves by the case (T-2026).
       if (run.blocked) await this.openHeldCase(run.transfer, 'not_allowed', now, { check: run.blocked });
       return run;
@@ -1682,8 +1745,10 @@ function mapPayoutError(e: unknown): Error {
   const said = (rail: RailSaid, error: DomainError): Error => Object.assign(error, { rail });
   if (e instanceof PayoutError) {
     if (e.code === 'PROVIDER_UNAVAILABLE') return said('unavailable', new DomainError('PROVIDER_UNAVAILABLE', 'Payouts are temporarily unavailable; try again with the same key'));
-    if (e.code === 'INVALID_PAYEE') return said('answered', new DomainError('VALIDATION_FAILED', 'The bank did not recognise this payee', { problems: e.message.split(',') }));
-    if (e.code === 'VALIDATION_FAILED') return said('answered', new DomainError('VALIDATION_FAILED', e.message));
+    if (e.code === 'INVALID_PAYEE') return said('answered', new DomainError('VALIDATION_FAILED', 'The bank did not recognise this payee', { problems: payeeProblems(e.message.split(',')) }));
+    if (e.code === 'VALIDATION_FAILED') return said('answered', new DomainError('VALIDATION_FAILED', 'The bank did not accept this payout'));
+    // A code with no answer of its own: our words, so the provider's reach no log.
+    return new PayoutError(e.code, `The payout provider answered ${e.code}`);
   }
   return e as Error;
 }
