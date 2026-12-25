@@ -33,6 +33,14 @@ export const BY_HAND_CASE = 'closure_refund_by_hand';
 export const byHandCaseKey = (refundTransferId: string): string => `${BY_HAND_CASE}:${refundTransferId}`;
 export const paidByHand = async (db: SqlClient, refundTransferId: string): Promise<boolean> => (await getMarker(db, BY_HAND_MARKER, refundTransferId)) !== undefined;
 
+/**
+ * T-2133: whether two finance members ended this refund. The journal they posted, its settle or the return of its set-aside, says `byHand`.
+ * A provider that has such a refund after all is a case under `PROVIDER_AFTER_HAND`, and no statement or journal of the refund counts as matched.
+ */
+export const endedByHand = async (db: Pick<SqlClient, 'query'>, refundTransferId: string): Promise<boolean> =>
+  (await db.query(`select 1 from ledger.journal where transfer_id = $1 and metadata->>'byHand' = 'true' limit 1`, [refundTransferId])).rows.length > 0;
+export const PROVIDER_AFTER_HAND = 'refund_ended_by_hand';
+
 export interface LoadRefund {
   id: string;
   state: TransferState;
