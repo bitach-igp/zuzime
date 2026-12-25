@@ -4195,7 +4195,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Set the name others see when they pay this member or are paid by them
-         * @description REQ-PAY-008 (T-0531). Bearer only; it moves no money. The first name is 1 to 40 letters in any script, with spaces, hyphens and apostrophes; the last name is optional and only its initial is kept. Anything else answers VALIDATION_FAILED with `field`.
+         * @description REQ-PAY-008 (T-0531). Bearer only; it moves no money. The first name is 1 to 40 letters in any script, at most three words, with spaces, hyphens and apostrophes; each letter carries at most two combining marks (a Hebrew letter three) and draws something; the last name is optional and only its initial is kept. A name that holds the club's name, or a word for its support, team or security, is refused. Anything else answers VALIDATION_FAILED with `field`.
          */
         readonly patch: operations["updateDisplayName"];
         readonly trace?: never;

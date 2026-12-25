@@ -1,9 +1,9 @@
-// A15 Club FX rates (T-1804, REQ-ADM-003, REQ-FX-003, REQ-FX-004): the USD/ILS rate in force and its newest 50 versions, with who
-// proposed each and why. Zuz finance proposes a manual rate; a different finance member approves it, or finance rejects it with
-// a reason. Every mid is shown as the API wrote it. Other staff read and change nothing.
+// A15 Club FX rates (T-1804, REQ-ADM-003, REQ-FX-003, REQ-FX-004): the USD/ILS rate in force, every open proposal and the newest 50
+// versions, with who proposed each and why. Zuz finance proposes a manual rate; a different finance member approves or rejects it,
+// and its proposer can withdraw it, each with a reason to end it. Every mid is shown as the API wrote it. Other staff read and change nothing.
 import { getAdminData } from '../../src/data/index.ts';
 import { AdminDataError, type FxRates } from '../../src/data/types.ts';
-import { canApprove, canReject, differenceWords, DONE_WORDS, errorWords, isFinance, rateProblemWords } from '../../src/rates/view.ts';
+import { canApprove, canReject, differenceWords, DONE_WORDS, errorWords, isFinance, rateProblemWords, rejectWord } from '../../src/rates/view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
 
 const at = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
@@ -66,7 +66,7 @@ export default async function RatesPage({ searchParams }: { searchParams: Promis
           )}
 
           <h2>Rates</h2>
-          <p className="muted">The newest 50 rates are listed; an older proposal may not be among them.</p>
+          <p className="muted">Every open proposal is listed first, then the newest 50 rates.</p>
           {rates.items.length === 0 ? <p className="muted">No rates yet.</p> : null}
           <table>
             <thead>
@@ -123,7 +123,7 @@ export default async function RatesPage({ searchParams }: { searchParams: Promis
                       <form method="post" action="/rates/actions" className="inline">
                         <input type="hidden" name="action" value="reject" />
                         <input type="hidden" name="rateId" value={r.id} />
-                        <input name="reason" placeholder="Why not" maxLength={500} required aria-label={`Reason to reject ${r.mid}`} /> <button type="submit">Reject</button>
+                        <input name="reason" placeholder="Why" maxLength={500} required aria-label={`Reason to ${rejectWord(r, actor).toLowerCase()} ${r.mid}`} /> <button type="submit">{rejectWord(r, actor)}</button>
                       </form>
                     ) : null}
                   </td>

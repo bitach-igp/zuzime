@@ -13,7 +13,7 @@ function Problem({ outcome, locale }: { outcome: BillOutcome | undefined; locale
   if (!outcome || outcome.kind === 'done') return null;
   if (outcome.kind === 'invalid') return <>{outcome.problems.map((p) => <p key={p} role="alert" className="error" data-testid={`bill-problem-${p}`}>{t(`collections.bill.problem.${p}`, locale)}</p>)}</>;
   if (outcome.kind === 'off') return <p role="alert" className="error" data-testid="bill-off">{t('allowances.off', locale)}</p>;
-  return <p role="alert" className="error" data-testid="bill-error">{t(outcome.code === 'FORBIDDEN' || outcome.code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic', locale)}</p>;
+  return <p role="alert" className="error" data-testid="bill-error">{t(outcome.code === 'UNAUTHENTICATED' ? 'error.signedOut' : outcome.code === 'FORBIDDEN' || outcome.code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic', locale)}</p>;
 }
 
 export function BillMembers({ market, today, locale }: { market: 'IL' | 'US'; today: string; locale: Locale }) {

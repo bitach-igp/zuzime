@@ -27,7 +27,7 @@ export function LinkSso({ locale }: { locale: Locale }) {
       <p className="muted">{t('sso.link.note', locale)}</p>
       {error ? (
         <p className="error" role="alert" data-testid="team-link-sso-error">
-          {t(`sso.link.${error}`, locale)}
+          {t(error === 'signed_out' ? 'error.signedOut' : `sso.link.${error}`, locale)}
         </p>
       ) : null}
     </div>

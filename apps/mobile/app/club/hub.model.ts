@@ -55,11 +55,14 @@ export interface HubModel {
 
 export function createHubModel(deps: { club: ClubApi; router: Router }): HubModel {
   const store = createStore<HubState>({ status: 'idle', entitlements: [], addons: [], hasOrders: false });
+  /** Moves with each read of the orders: only the newest one decides the link. */
+  let reads = 0;
   /** A failed read leaves what was known: the hub does not depend on it. */
   const findOrders = async () => {
+    const at = ++reads;
     try {
       const page = await within((signal) => deps.club.listAddonOrders({}, signal));
-      store.patch({ hasOrders: page.items.length > 0 });
+      if (at === reads) store.patch({ hasOrders: page.items.length > 0 });
     } catch {
       // The next load asks again.
     }

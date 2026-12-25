@@ -48,4 +48,4 @@ export const attemptFor = (last: Attempt | undefined, f: CohortForm, newKey: () 
   return last && last.form === form ? last : { form, key: newKey() };
 };
 
-export const errorKey = (code: string): CopyKey => (code === 'VALIDATION_FAILED' ? 'cohorts.form.order' : code === 'NOT_FOUND' || code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic');
+export const errorKey = (code: string): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'VALIDATION_FAILED' ? 'cohorts.form.order' : code === 'NOT_FOUND' || code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic');

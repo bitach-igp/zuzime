@@ -108,6 +108,7 @@ const en = {
   'hub.nothing.body': 'Add-ons and what is included will appear here when they are available.',
   'orders.title': 'Order history',
   'orders.state.onItsWay': 'On its way',
+  'orders.state.notPaid': 'Not paid',
   'orders.state.ready': 'Ready',
   'orders.state.refundDue': 'Could not be bought, refund on its way',
   'orders.state.refunded': 'Refunded {amount}',
@@ -127,6 +128,8 @@ const en = {
   'esim.was.bought': 'Your earlier purchase of this plan went through. Buy again only if you want another one.',
   'esim.refunded': 'That eSIM purchase was refunded. No eSIM was bought.',
   'esim.failed': 'That eSIM purchase failed. No eSIM was bought.',
+  'esim.notConfirmed': 'Your eSIM order is not confirmed. Nothing was charged.',
+  'esim.price.changed': 'The price of this order is {price}. This is not the price shown first.',
   'esim.unconfirmed': 'We could not confirm your eSIM purchase. Contact support before you buy again.',
   'esim.full': 'Too many eSIM purchases are still waiting for an answer. Choose one of those plans to finish it.',
   'esim.credit.badge': 'Covered by your credit',
@@ -1745,6 +1748,8 @@ const he: Record<CopyKey, string> = {
   'orders.title': 'היסטוריית הזמנות',
   // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
   'orders.state.onItsWay': 'בדרך',
+  // DRAFT, unreviewed (T-2208): joins the open Hebrew copy review.
+  'orders.state.notPaid': 'לא שולמה',
   // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
   'orders.state.ready': 'מוכנה',
   // DRAFT, unreviewed (T-1838): joins the open Hebrew copy review.
@@ -1772,6 +1777,10 @@ const he: Record<CopyKey, string> = {
   'esim.was.bought': 'הרכישה הקודמת של החבילה הזו בוצעה. קנו שוב רק אם אתם רוצים עוד אחת.',
   'esim.refunded': 'רכישת ה-eSIM זוכתה בחזרה. לא נרכש eSIM.',
   'esim.failed': 'רכישת ה-eSIM נכשלה. לא נרכש eSIM.',
+  // DRAFT, unreviewed (T-2208): joins the open Hebrew copy review.
+  'esim.notConfirmed': 'הזמנת ה-eSIM לא אושרה. לא ירד כסף מהארנק שלכם.',
+  // DRAFT, unreviewed (T-2208): joins the open Hebrew copy review.
+  'esim.price.changed': 'המחיר של ההזמנה הזו הוא \u2068{price}\u2069. זה לא המחיר שהוצג בהתחלה.',
   'esim.unconfirmed': 'לא הצלחנו לאשר את רכישת ה-eSIM. פנו לתמיכה לפני שתקנו שוב.',
   'esim.full': 'יותר מדי רכישות eSIM עדיין מחכות לתשובה. בחרו אחת מהחבילות האלה כדי להשלים אותה.',
   'esim.credit.badge': 'מכוסה בזיכוי שלכם',
