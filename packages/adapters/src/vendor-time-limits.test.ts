@@ -7,13 +7,15 @@ import { money } from '@zuz/domain';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AiraloClient, AiraloTransportError } from './airalo/client.ts';
 import { AiraloEsimAdapter } from './airalo/esim.ts';
+import { AppleFederatedIdPAdapter } from './apple/apple.ts';
 import { PartnerConciergeAdapter } from './concierge/concierge.ts';
 import { XCoverClient, XCoverTransportError } from './cover-genius/client.ts';
 import { CoverGeniusInsuranceAdapter } from './cover-genius/insurance.ts';
 import { StripeClient, StripeTransportError } from './stripe/client.ts';
 import { FakeStripe } from './stripe/fake-stripe.ts';
+import { appleTestKeyPem } from './federated-idp.fake.ts';
 import { StripeFundingAdapter } from './stripe/funding.ts';
-import { MONEY_TIMEOUT_MS } from './time-limit.ts';
+import { MONEY_TIMEOUT_MS, SEND_TIMEOUT_MS } from './time-limit.ts';
 
 const LIMIT = 500;
 vi.setConfig({ testTimeout: 20_000 });
@@ -251,5 +253,48 @@ describe('an eSIM order and an insurance purchase that end at the limit (T-2027)
     const fetch = (async () => stopsAfter(s)) as unknown as typeof globalThis.fetch;
     const port = new CoverGeniusInsuranceAdapter({ partnerCode: 'ZUZ', apiKey: 'id', apiSecret: SECRET, products: {}, disclosures: { licensedEntity: 'L', commissionDisclosure: 'commission' }, fetch });
     expect(await atDefaultLimit(() => port.bind('q1', 'bind-key-1'))).toMatchObject({ name: 'InsuranceError', code: 'PROVIDER_UNAVAILABLE' });
+  });
+});
+
+// T-2169: the sign-in adapter. Its endpoints are fixed, so the injected transport sends each path to the local server.
+describe('Sign in with Apple: a request has a time limit (T-2169, TST-AUTH-004, TST-AUTH-005)', () => {
+  const calls: [string, string, (a: AppleFederatedIdPAdapter) => Promise<unknown>][] = [
+    ['the token request', '/auth/token', (a) => a.exchangeCode('apple', { code: 'c', nonce: 'n', redirectUri: 'https://app.zuz.example/cb' })],
+    ['the revocation', '/auth/revoke', (a) => a.revoke('apple', TEXT, 'key-limit-1')],
+    ['the keys', '/auth/keys', (a) => a.verifyIdentityToken('apple', { idToken: 'a.b.c', nonce: 'n' })],
+  ];
+  const cases = calls.flatMap(([what, path, call]) => (['silent', 'stalled'] as const).map((how) => ({ what, path, call, how })));
+
+  it.each(cases)('$what of a $how provider ends at the limit as no answer, and its connection is let go', async ({ path, call, how }) => {
+    const { pem } = await appleTestKeyPem();
+    const local = (url: string | URL, init?: RequestInit) => globalThis.fetch(base + new URL(url).pathname, init);
+    const adapter = new AppleFederatedIdPAdapter({ clientId: 'com.zuzime.app', teamId: 'TEAM123456', keyId: 'KEY1234567', privateKeyPem: pem, fetch: local });
+    mode = how;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const ended = vi.fn();
+    const calling = failure(call(adapter)).then((e) => (ended(), e));
+    while (requests.length === 0) await new Promise((r) => setImmediate(r));
+    await vi.advanceTimersByTimeAsync(SEND_TIMEOUT_MS - 1);
+    expect(ended).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    const e = await calling;
+    vi.useRealTimers();
+    expect(e).toMatchObject({ name: 'FederatedIdPError', code: 'PROVIDER_UNAVAILABLE' });
+    expect(`${String(e)} ${e.stack}`).not.toContain(TEXT);
+    await requests[0]!.cut;
+    expect(requests.map((r) => r.url)).toEqual([path]);
+  });
+
+  it.each([408, 429, 503])('a revocation answered %i got no answer; another refusal is definite', async (s) => {
+    const answered = (st: number) => new AppleFederatedIdPAdapter({ clientId: 'c', teamId: 't', keyId: 'k', privateKeyPem: pemText, fetch: async () => new Response('{"error":"invalid_request"}', { status: st }) });
+    const { pem: pemText } = await appleTestKeyPem();
+    await expect(answered(s).revoke('apple', 't', `k-${s}`)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(answered(400).revoke('apple', 't', 'k-400')).rejects.toMatchObject({ code: 'INVALID_CODE' });
+  });
+
+  it.each([400, 401])('invalid_client (%i) refuses our own credentials and says nothing about the token: no answer', async (s) => {
+    const { pem } = await appleTestKeyPem();
+    const adapter = new AppleFederatedIdPAdapter({ clientId: 'c', teamId: 't', keyId: 'k', privateKeyPem: pem, fetch: async () => new Response('{"error":"invalid_client"}', { status: s }) });
+    await expect(adapter.revoke('apple', 't', `k-${s}`)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
   });
 });

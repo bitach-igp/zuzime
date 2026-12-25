@@ -1480,3 +1480,8 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2158](T-2158.md) | WAL | A member reads one of their own loads without a passkey (reviewer-money) | REQ-WAL-002, REQ-WAL-003 | BUILT 2026-12-25 (#1620). |
 | [T-2175](T-2175.md) | NOT | A finished notice is kept for 90 days with nothing personal in it, and a push key names its device's token (reviewer-money) | REQ-NOT-001 | BUILT 2026-12-25 (#1621). |
 | [T-2166](T-2166.md) | PO | An institution's payout is approved by its requester only while they still may, and a failure has one of our codes (after T-2124, T-2163; reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-INS-011 | READY 2026-12-25 (build-ready). |
+| [T-2162](T-2162.md) | BIL | Finance ends a membership request that got no answer in its time (after T-2161; reviewer-money) | REQ-BIL-002, REQ-ADM-005 | BUILT 2026-12-25 (#1629). |
+| [T-2159](T-2159.md) | WAL | A load whose journal was reversed is told to finance once, and each failure keeps its own stage (after T-2158; reviewer-money) | REQ-WAL-002, REQ-LED-001, REQ-LED-004 | BUILT 2026-12-25 (#1627). |
+| [T-2169](T-2169.md) | AUTH | A sign-in with Apple is revoked to its end, and each request to a sign-in provider has a time limit (reviewer-money) | REQ-AUTH-004, REQ-AUTH-005 | BUILT 2026-12-25 (#1626). |
+| [T-2155](T-2155.md) | INS | Zuz staff leave an institution without an active admin only when the request says so (after T-2120; reviewer-money) | REQ-INS-020, REQ-ADM-001 | BUILT 2026-12-25 (#1625). |
+| [T-2181](T-2181.md) | PLT | Two reads of the console use an index (reviewer-money) | REQ-ADM-005, REQ-NOT-002 | BUILT 2026-12-25 (#1628). |

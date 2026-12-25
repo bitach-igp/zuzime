@@ -728,6 +728,30 @@ run('T-1914 social flow rows and the end of a link on real Postgres', () => {
     expect(await race('select identity.end_social_link', end, end)).toEqual([true, false]);
   });
 
+  it('two workers at once: each takes another kept token, and the tries are counted (T-2169)', async () => {
+    const ahead = (minutes: number) => new Date(Date.parse(now()) + minutes * 60_000).toISOString();
+    const item = () => ({ partyId: randomUUID(), refreshTokenSealed: Uint8Array.from(randomBytes(32)), origin: 'link' as const });
+    const [one, two] = [item(), item()];
+    await admin.query('delete from identity.social_revocation');
+    await repo().keepRevocation(one, now());
+    await repo().keepRevocation(two, now());
+    // The first take holds its row in an open transaction, so the second has to skip it.
+    const entered = deferred();
+    const gate = deferred();
+    const first = new PostgresIdentityRepository(app, pii).withTransaction(async (tx) => {
+      const taken = await tx.takeDueRevocations(ahead(11), 1);
+      entered.release();
+      await gate.p;
+      return taken;
+    });
+    await entered.p;
+    const second = await repo().takeDueRevocations(ahead(11), 2);
+    gate.release();
+    const all = [...(await first), ...second];
+    expect(all.map((r) => [r.partyId, r.tries]).sort()).toEqual([[one.partyId, 1], [two.partyId, 1]].sort());
+    for (const r of all) expect(await repo().dropRevocation(r.refreshTokenSealed)).toBe(true);
+  });
+
   it('club_app cannot delete from ops.external_ref, and the function touches member links of apple or google only', async () => {
     const partyId = randomUUID();
     await repo().linkFederated({ partyId, provider: 'apple', subject: `sub-${partyId}`, createdAt: now() });

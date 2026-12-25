@@ -3,11 +3,13 @@
 // link and token rows are one transaction, and nothing is logged or put in an error.
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DomainError, Secret } from '@zuz/domain';
+import { FederatedIdPError, type FederatedIdPPort } from '@zuz/ports';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createPiiCipher, PiiSealError } from '../crypto/pii.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { PostgresIdentityRepository } from './pg-repository.ts';
 import { InMemoryIdentityRepository, type IdentityRepository } from './repository.ts';
+import { SocialTokenRevoker } from './social.ts';
 import { FEDERATED_TOKEN_COLUMN, SOCIAL_FLOW_TOKEN_COLUMN, SocialLinks } from './social-links.ts';
 
 let db: TestDatabase;
@@ -137,6 +139,160 @@ for (const [name, make] of [
         expect((e as Error).message).not.toContain('secret-subject');
       }
       for (const s of spies) expect(s).not.toHaveBeenCalled();
+    });
+  });
+}
+
+// T-2169 (REQ-AUTH-005): a revocation that got no answer is tried twice more in the call, then by the worker after 10 minutes, 1 hour and
+// 6 hours. The sealed token is kept until the first success, a definite refusal or the last try.
+for (const [name, make] of [
+  ['in memory', () => new InMemoryIdentityRepository()],
+  ['Postgres', () => new PostgresIdentityRepository(db, pii)],
+] as const) {
+  describe(`revoking a removed link (${name}, TST-AUTH-005)`, () => {
+    const after = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+    /** The worker's times after a call at NOW that got no answer. */
+    const TRIES = [10, 10 + 60, 10 + 60 + 360];
+    async function setup(answers: (n: number) => 'ok' | 'silent' | 'refused') {
+      const identity = make();
+      const links = new SocialLinks({ identity, pii, clock: { now: () => NOW } });
+      const asked: { token: string; key: string }[] = [];
+      let whileAsked: (() => Promise<void>) | undefined;
+      const port = {
+        revoke: async (_p: string, token: string, key: string) => {
+          asked.push({ token, key });
+          await whileAsked?.();
+          const answer = answers(asked.length);
+          if (answer === 'silent') throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `down ${token}`);
+          if (answer === 'refused') throw new FederatedIdPError('INVALID_CODE', `refused ${token}`);
+          return { revoked: true as const, auditRef: 'a' };
+        },
+      } as unknown as FederatedIdPPort;
+      const revoker = new SocialTokenRevoker({ db, links, port: () => port });
+      const m = await newMember(identity);
+      await links.link(m, 'apple', { subject: `a-${m}`, refreshToken: TOKEN });
+      const sealed = (await identity.findFederatedToken(m, 'apple'))!;
+      /** The link ends, as a removal ends it, after the call to the provider. */
+      const remove = async () => {
+        await revoker.revokeLinked(m, sealed, NOW);
+        await links.unlink(m, 'apple');
+      };
+      const cases = async () => (await db.query<{ status: string; payload: unknown }>(`select status, payload from ops.case where payload->>'partyId' = $1 order by opened_at, id`, [m])).rows;
+      /** Whether the sealed token still waits: a take far ahead finds it (and is undone, so it counts no try). */
+      const waiting = async () => {
+        let found = false;
+        await identity
+          .withTransaction(async (tx) => {
+            found = (await tx.takeDueRevocations(after(100_000).toISOString(), 1000)).some((r) => r.partyId === m);
+            throw new Error('undo');
+          })
+          .catch(() => undefined);
+        return found;
+      };
+      const sweep = async (minutes: number) => revoker.sweep(after(minutes));
+      /** Runs inside each provider call. */
+      const during = (act: () => Promise<void>) => void (whileAsked = act);
+      return { identity, links, revoker, asked, m, sealed, remove, cases, waiting, sweep, during };
+    }
+    // Rows of one test never reach the next one's sweep.
+    afterEach(async () => {
+      await db.query('delete from identity.social_revocation');
+    });
+
+    it('success on the second try: one link, one key, nothing kept and no case', async () => {
+      const x = await setup((n) => (n === 1 ? 'silent' : 'ok'));
+      await x.remove();
+      expect(x.asked).toHaveLength(2);
+      expect(new Set(x.asked.map((a) => a.key)).size).toBe(1);
+      expect(await x.waiting()).toBe(false);
+      expect(await x.cases()).toEqual([]);
+    });
+
+    it('success on the last try: three in the call, then the worker after 10 minutes, 1 hour and 6 hours, and no case', async () => {
+      const x = await setup((n) => (n < 6 ? 'silent' : 'ok'));
+      await x.remove();
+      expect(x.asked).toHaveLength(3);
+      for (const [i, at] of TRIES.entries()) {
+        expect(await x.sweep(at - 1)).toMatchObject({ retried: 0 });
+        expect(x.asked).toHaveLength(3 + i);
+        expect(await x.cases()).toEqual([]);
+        expect(await x.sweep(at)).toMatchObject(i < 2 ? { retried: 1, waiting: 1, cases: 0 } : { retried: 1, revoked: 1, cases: 0 });
+        expect(x.asked).toHaveLength(4 + i);
+      }
+      expect(new Set(x.asked.map((a) => a.token))).toEqual(new Set([TOKEN]));
+      expect(new Set(x.asked.map((a) => a.key)).size).toBe(1);
+      expect(await x.waiting()).toBe(false);
+      expect(await x.cases()).toEqual([]);
+    });
+
+    it('no answer at all: one case, which says when it was last tried, and no token is kept', async () => {
+      const x = await setup(() => 'silent');
+      await x.remove();
+      for (const at of TRIES) await x.sweep(at);
+      expect(x.asked).toHaveLength(6);
+      expect(await x.cases()).toEqual([{ status: 'open', payload: { partyId: x.m, provider: 'apple', failure: 'PROVIDER_UNAVAILABLE', lastTriedAt: after(TRIES[2]!).toISOString() } }]);
+      expect(await x.waiting()).toBe(false);
+      expect(await x.sweep(100_000)).toMatchObject({ retried: 0, cases: 0 });
+      expect(x.asked).toHaveLength(6);
+    });
+
+    it('a definite refusal is asked once: one case, and no token is kept', async () => {
+      const x = await setup(() => 'refused');
+      await x.remove();
+      expect(x.asked).toHaveLength(1);
+      expect(await x.cases()).toEqual([{ status: 'open', payload: { partyId: x.m, provider: 'apple', failure: 'INVALID_CODE', lastTriedAt: NOW.toISOString() } }]);
+      expect(await x.waiting()).toBe(false);
+      expect(JSON.stringify(await x.cases())).not.toContain(TOKEN);
+    });
+
+    it('a definite refusal on a later try ends the tries', async () => {
+      const x = await setup((n) => (n <= 3 ? 'silent' : 'refused'));
+      await x.remove();
+      expect(await x.sweep(TRIES[0]!)).toMatchObject({ retried: 1, cases: 1 });
+      expect(await x.waiting()).toBe(false);
+      expect((await x.cases()).map((c) => c.status)).toEqual(['open']);
+    });
+
+    it('a case that cannot be written leaves the token for another try', async () => {
+      const x = await setup(() => 'silent');
+      await x.remove();
+      for (const at of TRIES.slice(0, 2)) await x.sweep(at);
+      const query = db.query.bind(db);
+      const broken = vi.spyOn(db, 'query').mockImplementation((t, p) => (t.includes('insert into ops.case') ? Promise.reject(new Error('connection lost')) : query(t, p)));
+      expect(await x.sweep(TRIES[2]!)).toMatchObject({ errors: 1, cases: 0 });
+      broken.mockRestore();
+      expect(await x.waiting()).toBe(true);
+      expect(await x.sweep(100_000)).toMatchObject({ cases: 1, errors: 0 });
+      expect(await x.cases()).toHaveLength(1);
+      expect(await x.waiting()).toBe(false);
+    });
+
+    it('a token that no row holds is kept before the provider is asked', async () => {
+      const seen: boolean[] = [];
+      const x = await setup(() => 'ok');
+      x.during(async () => void seen.push(await x.waiting()));
+      await x.revoker.revokeFlow({ partyId: x.m, refreshTokenSealed: x.links.sealFlowToken('r.a-flow-token') }, NOW);
+      expect(seen).toEqual([true]);
+      expect(await x.waiting()).toBe(false);
+    });
+
+    it('a token that could not be kept before the call is kept after it', async () => {
+      const x = await setup(() => 'silent');
+      vi.spyOn(x.links, 'keepRevocation').mockRejectedValueOnce(new Error('connection lost'));
+      await x.revoker.revokeEnded(x.m, x.sealed, NOW);
+      expect(await x.waiting()).toBe(true);
+    });
+
+    it('the person links again meanwhile: the new link and its token are untouched', async () => {
+      const x = await setup((n) => (n < 5 ? 'silent' : 'ok'));
+      await x.remove();
+      await x.links.link(x.m, 'apple', { subject: `a-${x.m}`, refreshToken: 'r.the-new-token' });
+      const fresh = await x.identity.findFederatedToken(x.m, 'apple');
+      await x.sweep(TRIES[0]!);
+      expect(await x.sweep(TRIES[1]!)).toMatchObject({ revoked: 1 });
+      expect(new Set(x.asked.map((a) => a.token))).toEqual(new Set([TOKEN]));
+      expect(await x.identity.findFederatedSubject(x.m, 'apple')).toBe(`a-${x.m}`);
+      expect(await x.identity.findFederatedToken(x.m, 'apple')).toEqual(fresh);
     });
   });
 }
