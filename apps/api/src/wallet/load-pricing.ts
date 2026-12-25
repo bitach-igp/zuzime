@@ -60,7 +60,8 @@ export async function price(d: PricingDeps, input: LoadInput, now: Date, workflo
   return { received, rateId: rate.rateId, rateVersion: rate.version, rateScaled: rate.rateScaled, markupBps };
 }
 
-const unusableQuote = (quoteId: string): DomainError => new DomainError('QUOTE_EXPIRED', 'This quote is no longer available; get a fresh one', { quoteId });
+/** `quoteSpent` (T-2061) tells the client that nothing exists or will be made under this request's key from this quote. Absent, not known. */
+const unusableQuote = (quoteId: string, spent: boolean): DomainError => new DomainError('QUOTE_EXPIRED', 'This quote is no longer available; get a fresh one', { quoteId, ...(spent ? { quoteSpent: true } : {}) });
 
 /** `spent_key` of a quote refused to a load: shorter than any Idempotency-Key, so it names none. */
 const REFUSED = 'refused';
@@ -80,8 +81,10 @@ async function quotedPrice(db: Database, input: LoadInput, purse: Currency, work
   )).rows[0];
   if (!q) {
     // The payer's own quote only. It waits for a claim in progress, and then leaves that claim standing.
-    await db.query('update ops.fx_quote set spent_key = $3, spent_at = $4 where id = $1 and party_id = $2 and spent_key is null', [quoteId, input.payerPartyId, REFUSED, now]);
-    throw unusableQuote(quoteId);
+    const voided = (await db.query('update ops.fx_quote set spent_key = $3, spent_at = $4 where id = $1 and party_id = $2 and spent_key is null', [quoteId, input.payerPartyId, REFUSED, now])).rowCount > 0;
+    // Or spent before, but not under this key: a claim under it may still make something (T-2061).
+    const spent = voided || (await db.query('select 1 from ops.fx_quote where id = $1 and party_id = $2 and spent_key <> $3', [quoteId, input.payerPartyId, workflowId])).rowCount > 0;
+    throw unusableQuote(quoteId, spent);
   }
   return { received: money(BigInt(q.total_minor), q.to_currency), rateId: q.rate_id, rateVersion: q.rate_version, rateScaled: BigInt(q.rate_scaled), markupBps: BigInt(q.markup_bps) };
 }
@@ -89,7 +92,7 @@ async function quotedPrice(db: Database, input: LoadInput, purse: Currency, work
 /** Spends the quote under the load's key, in the transaction that inserts its transfer: of two loads at once, one gets it and the other makes nothing. */
 export const claimQuote = (quoteId: string, workflowId: string, now: Date) => async (tx: SqlClient): Promise<void> => {
   const r = await tx.query(`update ops.fx_quote set spent_key = $2, spent_at = coalesce(spent_at, $3) where id = $1 and (spent_key is null or spent_key = $2)`, [quoteId, workflowId, now]);
-  if (r.rowCount === 0) throw unusableQuote(quoteId);
+  if (r.rowCount === 0) throw unusableQuote(quoteId, true);
 };
 
 /** Whether this load's key is the one that spent the quote: a replay that names another quote names another load. */

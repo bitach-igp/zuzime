@@ -12,6 +12,8 @@ const REQUEST_DEADLINE_MS = 3_000;
 const MAX_RESPONSE_BYTES = 1_024;
 const ROTATION_OVERLAP_MS = 24 * 3_600_000;
 const GIVE_UP_AFTER_MS = 72 * 3_600_000;
+/** The waits of a delivery whose secret cannot be read, by the hand-backs in a row before it; the last repeats. */
+const UNREADABLE_WAIT_MS = [60_000, 5 * 60_000, 30 * 60_000, 120 * 60_000] as const;
 const AT_A_TIME = 10;
 export const LEASE_MS = 60_000;
 /** The most one call claims: posted ten at a time within the request deadline, well inside the lease. */
@@ -25,7 +27,7 @@ export interface DeliveryCounts {
   exhausted: number;
   /** Claimed, with no outcome written: the claim's own place on the ladder stands. */
   unrecorded: number;
-  /** Handed back with no request made, because the signing secret could not be read: due again after one lease, in the same place. */
+  /** Handed back with no request made, because the signing secret could not be read: due again later, in the same place. */
   deferred: number;
 }
 
@@ -122,7 +124,8 @@ export class InHouseEvents implements EventsPort {
   /**
    * Claims up to `limit` due deliveries (MAX_BATCH at most), posts them ten at a time and counts them. A claim is an
    * attempt: with no outcome written, the delivery comes back on the ladder and is posted seven times at most. Only a claim
-   * whose secret cannot be read is handed back. A read that is under way or failed serves every delivery of its endpoint in the batch.
+   * whose secret cannot be read is handed back, for 1, 5, 30 and then every 120 minutes, and it ends as `exhausted`
+   * 72 hours after its message was made. A read that is under way or failed serves every delivery of its endpoint in the batch.
    */
   async deliverDue(limit: number, now: Date): Promise<DeliveryCounts> {
     const queue = await this.d.store.claimDue(Math.min(limit, MAX_BATCH), now, { leaseMs: LEASE_MS, retryAfterMs: RETRY_SCHEDULE_MS, giveUpAfterMs: GIVE_UP_AFTER_MS });
@@ -152,15 +155,20 @@ export class InHouseEvents implements EventsPort {
     const answer = await this.post(claim.endpointId, claim.messageId, claim.body, secret);
     if (answer === 'deleted') return undefined;
     const at = this.d.clock.now().getTime();
-    if (answer === 'unreadable') return (await this.d.store.giveBack(claim, new Date(at + LEASE_MS))) ? 'deferred' : 'unrecorded';
+    if (answer === 'unreadable') {
+      const end = Date.parse(claim.messageCreatedAt) + GIVE_UP_AFTER_MS;
+      if (at >= end) return this.record(claim, {}, 'exhausted');
+      const wait = UNREADABLE_WAIT_MS[Math.min(claim.handedBack, UNREADABLE_WAIT_MS.length - 1)]!;
+      return (await this.d.store.giveBack(claim, new Date(Math.min(at + wait, end)))) ? 'deferred' : 'unrecorded';
+    }
+    if (answer.ok) return this.record(claim, answer, 'succeeded');
     const wait = RETRY_SCHEDULE_MS[claim.position - 1];
-    const retry = !answer.ok && wait !== undefined && at + wait < Date.parse(claim.giveUpAt);
-    const status = answer.ok ? 'succeeded' : retry ? 'failed' : 'exhausted';
-    const kept = await this.d.store.recordDelivery(claim, {
-      ...this.newAttempt(claim.messageId, claim.endpointId, answer),
-      status,
-      ...(retry ? { nextRetryAt: new Date(at + wait).toISOString() } : {}),
-    });
+    if (wait === undefined || at + wait >= Date.parse(claim.giveUpAt)) return this.record(claim, answer, 'exhausted');
+    return this.record(claim, answer, 'failed', new Date(at + wait).toISOString());
+  }
+
+  private async record(claim: ClaimedDelivery, answer: { responseStatus?: number }, status: 'succeeded' | 'failed' | 'exhausted', nextRetryAt?: string): Promise<keyof DeliveryCounts> {
+    const kept = await this.d.store.recordDelivery(claim, { ...this.newAttempt(claim.messageId, claim.endpointId, answer), status, ...(nextRetryAt ? { nextRetryAt } : {}) });
     return kept ? status : 'unrecorded';
   }
 

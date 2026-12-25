@@ -224,6 +224,24 @@ describe('InHouseEvents: sending and delivering', () => {
     expect((MAX_BATCH / 10) * 3_000).toBeLessThan(LEASE_MS / 2);
   });
 
+  it('200 due for one endpoint do not keep the one of another out of the first batch (T-2167)', async () => {
+    const h = harness();
+    await h.endpoint();
+    await h.port.createEndpoint({ institutionId: 'org_2', url: 'https://hooks.example/other', eventTypes: ['collection.paid'] }, 'ep-other');
+    for (let i = 0; i < 200; i += 1) await h.send(`send-busy-${i}`);
+    h.clock.advance(1_000);
+    await h.port.send({ type: 'collection.paid', institutionId: 'org_2', payload: {} }, 'send-other');
+    expect(await h.run(20)).toEqual({ ...NOTHING, succeeded: 20 });
+    expect(h.requests.filter((r) => r.url.endsWith('/other'))).toHaveLength(1);
+  });
+
+  it('one endpoint alone fills a batch (T-2167)', async () => {
+    const h = harness();
+    await h.endpoint();
+    for (let i = 0; i < 25; i += 1) await h.send(`send-alone-${i}`);
+    expect(await h.run(20)).toEqual({ ...NOTHING, succeeded: 20 });
+  });
+
   it('posts at most seven times when no outcome can ever be written', async () => {
     const h = harness();
     await h.endpoint();
@@ -382,10 +400,10 @@ describe('InHouseEvents: a signing secret that cannot be read (T-1992)', () => {
       h.clock.advance(wait);
     }
     vi.spyOn(h.secrets, 'get').mockRejectedValueOnce(new Error('no answer'));
-    // Its give-up time passes too.
-    h.clock.advance(72 * 3_600_000);
+    h.clock.advance(30 * 3_600_000);
     expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
-    h.clock.advance(LEASE_MS);
+    // Its give-up time passes meanwhile.
+    h.clock.advance(10 * 3_600_000);
     expect(await h.run()).toEqual({ ...NOTHING, exhausted: 1 });
     expect(h.requests).toHaveLength(7);
     expect(await h.statuses()).toEqual([...RETRY_SCHEDULE_MS.map(() => 'failed'), 'exhausted']);
@@ -395,9 +413,9 @@ describe('InHouseEvents: a signing secret that cannot be read (T-1992)', () => {
 
   it('seven outages then an answer: one request, one success', async () => {
     const h = await outage();
-    for (let i = 0; i < 7; i += 1) {
+    for (const minutes of [1, 5, 30, 120, 120, 120, 120]) {
       expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
-      h.clock.advance(LEASE_MS);
+      h.clock.advance(minutes * 60_000);
     }
     h.answer();
     expect(await h.run()).toEqual({ ...NOTHING, succeeded: 1 });
@@ -406,6 +424,74 @@ describe('InHouseEvents: a signing secret that cannot be read (T-1992)', () => {
     expect(await h.port.listAttempts(h.messageId)).toMatchObject([{ status: 'succeeded', attemptNumber: 8 }]);
     h.clock.advance(100 * 3_600_000);
     expect(await h.run()).toEqual(NOTHING);
+  });
+
+  const MINUTE = 60_000;
+  /** Runs `ms` later, after checking that nothing is due a millisecond before. */
+  const runAt = async (h: Awaited<ReturnType<typeof outage>>, ms: number) => {
+    h.clock.advance(ms - 1);
+    expect(await h.run()).toEqual(NOTHING);
+    h.clock.advance(1);
+    return h.run();
+  };
+
+  it('is tried after 1, 5, 30 and then every 120 minutes, and ends once, 72 hours after its message (T-2167)', async () => {
+    const h = await outage();
+    expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
+    // The last wait is cut at the end of the 72 hours.
+    const waits = [1, 5, 30, ...Array<number>(35).fill(120), 84];
+    expect(waits.reduce((a, b) => a + b)).toBe(72 * 60);
+    for (const [i, minutes] of waits.entries()) expect(await runAt(h, minutes * MINUTE)).toEqual({ ...NOTHING, [i === waits.length - 1 ? 'exhausted' : 'deferred']: 1 });
+    expect(h.get).toHaveBeenCalledTimes(waits.length + 1);
+    const listed = await h.port.listAttempts(h.messageId);
+    expect(listed).toMatchObject([{ status: 'exhausted', attemptNumber: waits.length + 1 }]);
+    expect(listed[0]).not.toHaveProperty('responseStatus');
+    expect(listed[0]).not.toHaveProperty('nextRetryAt');
+    h.clock.advance(100 * 3_600_000);
+    expect(await h.run()).toEqual(NOTHING);
+    expect(h.requests).toEqual([]);
+    h.answer();
+    expect(await h.port.replay(h.messageId, h.ep.endpointId, 'replay-ended')).toMatchObject({ status: 'succeeded' });
+    expect(h.requests).toHaveLength(1);
+  });
+
+  it('readable after an hour: one request, from the first place on the ladder (T-2167)', async () => {
+    const h = await outage('fail');
+    expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
+    for (const minutes of [1, 5, 30]) expect(await runAt(h, minutes * MINUTE)).toEqual({ ...NOTHING, deferred: 1 });
+    h.clock.advance(24 * MINUTE);
+    h.answer();
+    // An hour in: the next try is 120 minutes after the last.
+    expect(await runAt(h, 96 * MINUTE)).toEqual({ ...NOTHING, failed: 1 });
+    expect(h.requests).toHaveLength(1);
+    const [attempt] = await h.port.listAttempts(h.messageId);
+    expect(Date.parse(attempt!.nextRetryAt!) - Date.parse(attempt!.at)).toBe(RETRY_SCHEDULE_MS[0]);
+  });
+
+  it('the 72 hours run from the message, also for a delivery first claimed later or already sent (T-2167)', async () => {
+    for (const sentOnce of [false, true]) {
+      const h = await outage('fail');
+      h.clock.advance(10 * 3_600_000);
+      if (sentOnce) {
+        h.get.mockResolvedValueOnce({ current: `whsec_${'A'.repeat(43)}=` });
+        expect(await h.run()).toEqual({ ...NOTHING, failed: 1 });
+      }
+      h.clock.advance(62 * 3_600_000 - 30_000);
+      expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
+      expect(await runAt(h, 30_000)).toEqual({ ...NOTHING, exhausted: 1 });
+      expect(await h.statuses()).toEqual(sentOnce ? ['failed', 'exhausted'] : ['exhausted']);
+      expect(h.requests).toHaveLength(sentOnce ? 1 : 0);
+    }
+  });
+
+  it('the waits start over after a claim that read the secret (T-2167)', async () => {
+    const h = await outage('fail');
+    expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
+    expect(await runAt(h, MINUTE)).toEqual({ ...NOTHING, deferred: 1 });
+    h.get.mockResolvedValueOnce({ current: `whsec_${'A'.repeat(43)}=` });
+    expect(await runAt(h, 5 * MINUTE)).toEqual({ ...NOTHING, failed: 1 });
+    expect(await runAt(h, RETRY_SCHEDULE_MS[0]!)).toEqual({ ...NOTHING, deferred: 1 });
+    expect(await runAt(h, MINUTE)).toEqual({ ...NOTHING, deferred: 1 });
   });
 
   it('a missing secret is a failed attempt', async () => {

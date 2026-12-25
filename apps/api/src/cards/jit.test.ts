@@ -12,6 +12,7 @@ import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { CARD_SPEND_ENTITLEMENT, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey, JitService, replacedCards, VELOCITY_LIMIT_PER_MINUTE, type SpendLimitHit } from './jit.ts';
+import { endAgentPurchasesFor } from '../intents/purchase-end.ts';
 import { AGENT_PURCHASE_ACTION, agentGrantIdFor } from '../intents/service.ts';
 import { provisionAuthorisationSystemAccounts } from '../ledger/accounts.ts';
 import { HOLD_RELEASE_MS } from './settlement.ts';
@@ -372,6 +373,74 @@ describe('agent purchases (TST-CRD-008)', () => {
       expect((await again()).body).toMatchObject({ result: 'APPROVED' });
       expect((await db.query(`select 1 from ledger.journal where idempotency_key = $1`, [`jit:${authId}`])).rows).toHaveLength(1);
     });
+  });
+});
+
+describe('agent purchases across an account recovery (T-2126, TST-CRD-008)', () => {
+  let party = '';
+  let card = '';
+  let cardRow = '';
+
+  beforeAll(async () => {
+    party = uuidv7(NOW);
+    const s = await app.services.kyc.start(party, 'T2', `kyc:${party}`, NOW);
+    await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt:${party}`, sessionId: s.sessionId, status: 'approved' }), now: NOW });
+    const row = (await db.query<{ id: string; processor_card_id: string }>(`select id, processor_card_id from cards.card where party_id = $1`, [party])).rows[0]!;
+    card = row.processor_card_id;
+    cardRow = row.id;
+    const partner = await app.services.accounts.systemAccount('partner_settlement', 'USD');
+    const purse = await app.services.accounts.memberAccount(party, 'wallet', 'USD');
+    await app.services.ledger.post({ idempotencyKey: `load:${party}`, kind: 'load', postings: [{ accountId: partner, currency: 'USD', amountMinor: 100_000n }, { accountId: purse, currency: 'USD', amountMinor: -100_000n }] });
+    await db.query(`update cards.card set controls = $2 where id = $1`, [cardRow, JSON.stringify(controlsToWire({ ...DEFAULT_VIRTUAL_CONTROLS, agentPurchases: 'with_approval' }))]);
+  });
+
+  /** The statement an account recovery runs in its transaction. */
+  const recovered = () => db.transaction((tx) => endAgentPurchasesFor(tx, party, NOW));
+  /** One signed authorisation of this card by an assistant, which `send` delivers as often as asked. */
+  const request = (tokenId: string, minor: bigint) => {
+    const signed = sim.authorize(card, { amount: { minor, currency: 'USD' }, merchant: MERCHANT, channel: 'pos', tokenId, agentic: true });
+    const authId = (JSON.parse(signed.rawBody) as { authId: string }).authId;
+    return { authId, send: async () => (await dispatch(app, { method: 'POST', url: '/v1/jit/card-authorizations', headers: signed.headers, rawBody: signed.rawBody, now: NOW })).body };
+  };
+  const waiting = async (tokenId: string) => (await app.services.intents.listPending(party, NOW)).filter((i) => i.payload['tokenId'] === tokenId);
+  /** The agent asks (declined) and the member says yes: the approved intent's id. */
+  const approvedFor = async (tokenId: string, minor: bigint) => {
+    expect(await request(tokenId, minor).send()).toEqual({ result: 'DECLINED', reason: 'AGENT_NOT_ALLOWED' });
+    const [intent] = await waiting(tokenId);
+    await db.query(`update agent.pending_intent set status = 'approved', decided_at = $2, decided_by = $3 where id = $1`, [intent!.id, NOW, party]);
+    return intent!.id;
+  };
+  const holds = async (authId: string) => (await db.query(`select 1 from ledger.journal where idempotency_key = $1`, [holdKey(authId)])).rows.length;
+
+  it('after a recovery an authorisation is declined and opens a new proposal; the repeat of one that used its approval answers as it did', async () => {
+    await approvedFor('tok_rec_1', 1_100n);
+    const unused = await approvedFor('tok_rec_2', 1_300n);
+    const spent = request('tok_rec_1', 1_100n);
+    const first = await spent.send();
+    expect(first).toMatchObject({ result: 'APPROVED' });
+    await recovered();
+    expect(await request('tok_rec_2', 1_300n).send()).toEqual({ result: 'DECLINED', reason: 'AGENT_NOT_ALLOWED' });
+    expect((await app.services.intents.get(unused))?.status).toBe('expired');
+    const asked = await waiting('tok_rec_2');
+    expect(asked).toHaveLength(1);
+    expect(asked[0]!.id).not.toBe(unused);
+    expect(await spent.send()).toEqual(first);
+    expect(await holds(spent.authId)).toBe(1);
+  });
+
+  it('an authorisation that holds its approval at the recovery keeps it for itself alone, also when its hold is refused', async () => {
+    const id = await approvedFor('tok_rec_3', 1_400n);
+    const holder = request('tok_rec_3', 1_400n);
+    const spy = vi.spyOn(app.services.ledger, 'postNoOverdraft').mockImplementationOnce(async () => {
+      await recovered();
+      throw new DomainError('INSUFFICIENT_FUNDS', 'no', { available: '0', currency: 'USD' });
+    });
+    expect(await holder.send()).toEqual({ result: 'DECLINED', reason: 'INSUFFICIENT_FUNDS' });
+    spy.mockRestore();
+    expect(await request('tok_rec_3', 1_400n).send()).toEqual({ result: 'DECLINED', reason: 'AGENT_NOT_ALLOWED' });
+    expect((await app.services.intents.get(id))?.status).toBe('approved');
+    expect(await holder.send()).toMatchObject({ result: 'APPROVED' });
+    expect(await holds(holder.authId)).toBe(1);
   });
 });
 
