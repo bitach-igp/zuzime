@@ -73,6 +73,22 @@ export function billingContract(name: string, make: () => BillingPort, opts: Bil
       await expect(port.parseWebhook({ 'x-sim-signature': 'forged', 'stripe-signature': 'forged' }, hook.rawBody)).rejects.toMatchObject({ code: 'BAD_SIGNATURE' });
     });
 
+    it('reads back the subscriptions of a customer that carry a request key, in any status (T-2162)', async () => {
+      const port = make();
+      const c = await port.createCustomer({ partyId: 'p7', email: 'f7@example.com' }, 'c-7');
+      const other = await port.createCustomer({ partyId: 'p8', email: 'f8@example.com' }, 'c-8');
+      const input = { customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt };
+      const s = await port.createSubscription(input, 's-7');
+      await port.createSubscription(input, 's-7-other');
+      expect((await port.subscriptionsByKey(c.customerId, 's-7')).keyed.map((x) => x.subscriptionId)).toEqual([s.subscriptionId]);
+      // Each of these carries its key, so none is unkeyed.
+      expect(await port.subscriptionsByKey(c.customerId, 's-7-none')).toEqual({ keyed: [], unkeyed: [] });
+      expect(await port.subscriptionsByKey(other.customerId, 's-7')).toEqual({ keyed: [], unkeyed: [] });
+      await port.cancel(s.subscriptionId, 'now', 'x-7');
+      expect((await port.subscriptionsByKey(c.customerId, 's-7')).keyed).toMatchObject([{ subscriptionId: s.subscriptionId, status: 'cancelled' }]);
+      await expect(port.subscriptionsByKey('nope', 's-7')).rejects.toBeInstanceOf(BillingError);
+    });
+
     it('unknown ids are typed errors', async () => {
       await expect(make().get('nope')).rejects.toBeInstanceOf(BillingError);
     });

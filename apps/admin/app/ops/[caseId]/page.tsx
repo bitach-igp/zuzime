@@ -9,7 +9,7 @@ import { notFound } from 'next/navigation';
 import { canReadOrders, orderHref, settledOnOrder } from '../../../src/addons/view.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { money$ } from '../../../src/institutions/view.ts';
-import { actionsFor, depositPrefill, knownFill, doneWords, errorWords, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
+import { actionsFor, depositPrefill, knownFill, doneWords, errorWords, hintOf, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { NOTE_FIELD_ID } from '../../../src/ops/note-field.ts';
 import { ConversionEnd } from './ConversionEnd.tsx';
@@ -57,7 +57,7 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
           {done}
         </p>
       ) : null}
-      <p className="muted">{KIND_WORDS[c.kind].hint}</p>
+      <p className="muted">{hintOf(c)}</p>
       <div className="grid">
         <div className="card">
           <h2>{c.summary}</h2>
