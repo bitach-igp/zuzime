@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadApiConfig, loadWorkerConfig, STAFF_MAIL_TEMPLATES } from './config.ts';
+import { loadNoticeCopy, templatesFor } from './notify/copy.ts';
 import { ROOT, sends } from './notify/copy-scan.ts';
 
 const read = (p: string): string => fs.readFileSync(path.join(ROOT, p), 'utf8');
@@ -39,7 +40,11 @@ const env = {
   PII_DATA_KEY: randomBytes(32).toString('base64'),
   PII_INDEX_KEY: randomBytes(32).toString('base64'),
 };
-const ses = (templates: string) => ({ ...env, PROVIDER_NOTIFY_EMAIL: 'ses', SES_REGION: 'il-central-1', SES_FROM: 'club@zuz.example', SES_TEMPLATES: templates, STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example' });
+/** A bound provider's map also names every email template of the notice copy (T-2174); the staff block stands beside them. */
+const others = Object.fromEntries(templatesFor(loadNoticeCopy(), 'email').map((name) => [name, { en: { subject: 's', html: 'h' }, he: { subject: 's', html: 'h' } }]));
+const ses = (templates: string) => ({ ...env, PROVIDER_NOTIFY_EMAIL: 'ses', SES_REGION: 'il-central-1', SES_FROM: 'club@zuz.example', SES_TEMPLATES: JSON.stringify({ ...others, ...(JSON.parse(templates) as object) }), STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example' });
+/** The templates of a loaded map that the staff block put there. */
+const fromBlock = <T>(map: Record<string, T>): Record<string, T> => Object.fromEntries(Object.entries(map).filter(([name]) => !Object.hasOwn(others, name)));
 
 describe('Zuz staff mail templates (T-1627)', () => {
   it('the scan finds the three staff mails the code sends, and the config list names the same three', () => {
@@ -55,18 +60,18 @@ describe('Zuz staff mail templates (T-1627)', () => {
     const block = docBlock();
     for (const load of [loadApiConfig, loadWorkerConfig]) {
       const c = load(ses(block));
-      expect(Object.keys(c.SES_TEMPLATES ?? {}).sort()).toEqual([...sentStaffMails().keys()].sort());
+      expect(Object.keys(fromBlock(c.SES_TEMPLATES ?? {})).sort()).toEqual([...sentStaffMails().keys()].sort());
     }
   });
 
   it('holds exactly the staff templates the source sends, both locales, in the same English copy', () => {
-    const map = loadApiConfig(ses(docBlock())).SES_TEMPLATES!;
+    const map = fromBlock(loadApiConfig(ses(docBlock())).SES_TEMPLATES!);
     expect(Object.keys(map).sort()).toEqual([...sentStaffMails().keys()].sort());
     for (const [name, t] of Object.entries(map)) expect(t.he, `${name}: he carries the English copy`).toEqual(t.en);
   });
 
   it('every placeholder is a data key its send passes, and each key the send passes is used', () => {
-    const map = loadApiConfig(ses(docBlock())).SES_TEMPLATES!;
+    const map = fromBlock(loadApiConfig(ses(docBlock())).SES_TEMPLATES!);
     const sent = sentStaffMails();
     for (const [name, t] of Object.entries(map)) {
       for (const locale of ['en', 'he'] as const) {

@@ -1534,10 +1534,13 @@ describe('TST-AGT-008: closing revokes the member\'s active grants (T-1865)', ()
     expect((await close(m)).body).toMatchObject({ state: 'closed' });
     expect(await read(m.partyId)).toEqual([revoked, revoked]);
     expect(await markers(m.partyId)).toBe(1);
-    const query = vi.spyOn(db, 'query');
+    // The grants are ended inside a transaction, so its statements are the ones read.
+    const original = db.transaction.bind(db);
+    const statements: string[] = [];
+    const transaction = vi.spyOn(db, 'transaction').mockImplementation(((fn) => original((tx) => fn({ query: (t, p) => (statements.push(t), tx.query(t, p)) }))) as typeof db.transaction);
     await app.services.closure.close(m.partyId, new Date(NOW.getTime() + 60_000));
-    expect(query.mock.calls.filter(([text]) => /update agent\.grant/.test(text))).toEqual([]);
-    query.mockRestore();
+    expect(statements.filter((text) => /update agent\.grant/.test(text))).toEqual([]);
+    transaction.mockRestore();
     expect(await read(m.partyId)).toEqual([revoked, revoked]);
     expect(await markers(m.partyId)).toBe(1);
   });

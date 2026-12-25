@@ -11,7 +11,7 @@
 import { randomBytes } from 'node:crypto';
 import { sha256Url } from '../crypto/hash.ts';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
-import type { NotifyPort } from '@zuz/ports';
+import type { NoticeLanguage, NotifyPort } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import { iso } from '../dates.ts';
@@ -33,6 +33,8 @@ const RATE_CONTEXT = 'billing.funding_link_invite.sender';
 const DAILY_DETAIL = 'You have sent the most invites allowed in a day; try again tomorrow';
 const PHONE = /^\+[1-9]\d{7,14}$/;
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[a-z]{2,24}$/i;
+/** What an invite calls a sender with no display name, in the language of the message. */
+const UNNAMED: Readonly<Record<NoticeLanguage, string>> = { en: 'Someone', he: 'מישהו' };
 
 export type LinkInviteStatus = 'open' | 'accepted' | 'expired' | 'cancelled';
 
@@ -292,8 +294,9 @@ export class FundingLinkInvites {
 
   private async send(row: Row, sender: string, token: string): Promise<void> {
     const funder = await this.d.displayNames.get(sender);
+    const locale = contactLanguage(row.contact);
     await this.d.notify.send(
-      { channel: row.contact_kind === 'phone' ? 'sms' : 'email', to: row.contact, template: 'funder.link_invite', locale: contactLanguage(row.contact), data: { funderName: funder.displayName ?? 'Someone', inviteUrl: this.d.webLinks.funderLink(token) }, category: 'service' },
+      { channel: row.contact_kind === 'phone' ? 'sms' : 'email', to: row.contact, template: 'funder.link_invite', locale, data: { funderName: funder.displayName ?? UNNAMED[locale], inviteUrl: this.d.webLinks.funderLink(token) }, category: 'service' },
       `funding-link-invite:${row.id}:1`,
     );
   }

@@ -157,15 +157,20 @@ describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => 
   it('the grants step fails once after the commit: the audit marker and no grants marker, no revoke; the next call writes the rest (T-1865)', async () => {
     const m = await member();
     const revoke = vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure');
-    const original = db.query.bind(db);
+    const original = db.transaction.bind(db);
     let failed = false;
-    vi.spyOn(db, 'query').mockImplementation((async (text: string, params?: readonly unknown[]) => {
-      if (/update agent\.grant/.test(text) && !failed) {
-        failed = true;
-        throw new Error('connection lost');
-      }
-      return original(text, params);
-    }) as typeof db.query);
+    vi.spyOn(db, 'transaction').mockImplementation(((fn) =>
+      original((tx) =>
+        fn({
+          query: async <R,>(text: string, params?: readonly unknown[]) => {
+            if (/update agent\.grant/.test(text) && !failed) {
+              failed = true;
+              throw new Error('connection lost');
+            }
+            return tx.query<R>(text, params);
+          },
+        }),
+      )) as typeof db.transaction);
     expect((await closeReq(app, m)).status).toBeGreaterThanOrEqual(500);
     expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER]);
     expect(revoke).toHaveBeenCalledTimes(0);
