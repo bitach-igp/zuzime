@@ -2,8 +2,9 @@
 // ref and opens a case for any break before 06:00 IL. Given a 1-cent difference, an ops case with
 // both amounts exists.
 import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, Secret, uuidv7 } from '@zuz/domain';
+import { ClosureRefunds } from '@zuz/api/admin/closure-refunds';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
 import { PostgresIdentityRepository } from '@zuz/api/auth/pg-repository';
 import { AccountService } from '@zuz/api/ledger/accounts';
@@ -12,9 +13,11 @@ import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { createApp, type App } from '@zuz/api/app';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { StaticFlags } from '@zuz/api/billing/capabilities';
+import { linkRef } from '@zuz/api/ops/external-ref';
 import { createRegistry } from '@zuz/api/registry';
+import { approvalsAsGiven } from '@zuz/api/test-approvals';
 import { runLoad } from '@zuz/api/wallet/loads';
-import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingPort, type FundingSimulator, type FundingStatementPort } from '@zuz/ports';
+import { fixedClock, FundingError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingPort, type FundingSimulator, type FundingStatementPort } from '@zuz/ports';
 import { reportReconBreaks } from '../jobs.ts';
 import { deadlineFor, ReconJob, type PartnerTransaction } from './recon.ts';
 import { FundingStatementSource } from './statement-source.ts';
@@ -208,5 +211,28 @@ describe('ReconJob over the funding flow (T-0684, REQ-LED-004)', () => {
     expect((await report('2026-11-12', [])).breaks).toEqual([]);
     expect(await report('2026-11-13', [{ provider: 'simulator', externalId: refundId, amount: money(-2_500n, 'USD') }])).toMatchObject({ matched: 1, breaks: [] });
     expect((await report('2026-11-13', [])).breaks).toMatchObject([{ externalId: refundId, reason: 'missing_partner' }]);
+  });
+
+  it('a refund that finance paid at the bank is matched to no statement row: none is expected, and one that shows it is a break (T-2133)', async () => {
+    const day = new Date('2026-11-24T09:00:00Z');
+    approvalsAsGiven(app);
+    const party = await registerMember('+12125552133');
+    await runLoad(app.services.loads, { payerPartyId: party, memberPartyId: party, method: 'card', amount: money(1_900n, 'USD'), paymentMethodId: 'pm_ok' }, 'recon-load-hand-1', NOW);
+    const refuses = vi.spyOn(funding, 'refund').mockRejectedValue(new FundingError('UNSUPPORTED_METHOD', 'no refunds here'));
+    expect((await app.services.closure.close(party, day)).state).toBe('refunding');
+    refuses.mockRestore();
+    const id = (await fdb.query<{ id: string }>(`select id from ops.transfer where kind = 'refund' and from_party_id = $1`, [party])).rows[0]!.id;
+    // The provider has it too, and reads it failed when finance decide.
+    await linkRef(fdb, { entityType: 'refund', entityId: id, provider: 'simulator', externalId: 're_hand_1' });
+    vi.spyOn(funding, 'getRefund').mockResolvedValue({ refundId: 're_hand_1', loadId: 'ld', amount: money(1_900n, 'USD'), status: 'failed' });
+    const refunds = new ClosureRefunds({ db: fdb, approvals: app.services.approvals, audit: app.services.audit, closure: app.services.closure, transfers: app.services.transfers, market: 'US' });
+    const by = (subject: string) => ({ partyId: uuidv7(), role: 'finance', subject });
+    const proposal = await refunds.propose(id, { outcome: 'paid', reference: 'FT 1', paidOn: '2026-11-24' }, 'recon-hand-key-1', by('a'), day);
+    await refunds.approve(id, proposal.id, by('b'), day);
+    vi.restoreAllMocks();
+
+    const report = (rows: PartnerTransaction[]) => new ReconJob(fdb, source(rows), at('2026-11-25T03:30:00Z')).run('simulator', '2026-11-25', '2026-11-24');
+    expect((await report([])).breaks).toEqual([]);
+    expect(await report([{ provider: 'simulator', externalId: 're_hand_1', amount: money(-1_900n, 'USD') }])).toMatchObject({ matched: 0, breaks: [{ externalId: 're_hand_1', reason: 'missing_journal' }] });
   });
 });

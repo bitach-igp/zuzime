@@ -8,7 +8,8 @@
 // T-1521 adds `refund_stuck` (vendor still pending after 10 days), `refund_unlinked` (submitted, no vendor ref past the grace) and one `run_errors` case for
 // refunds attempted and not compared. `report.errors` holds codes, never a vendor or driver message.
 // A refund that is to be paid by hand (T-2132) and has no Crowded reference is finance's: it is not listed and gets no case here. One that has a
-// reference is read and compared as any other.
+// reference is read and compared as any other. One that finance ended (T-2133) is never compared with its journals: the provider should have
+// nothing to pay, so any answer but `failed` is a break.
 import type { Database } from '../db.ts';
 import type { FundingPort, Market, Refund } from '@zuz/ports';
 import { FundingError } from '@zuz/ports';
@@ -17,7 +18,7 @@ import { openCase } from '../ops/cases.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { CROWDED_PROVIDER } from '../webhooks/crowded.ts';
-import { BY_HAND_MARKER, paidByHand, refundCaseKey } from './load-refunds.ts';
+import { BY_HAND_MARKER, endedByHand, paidByHand, PROVIDER_AFTER_HAND, refundCaseKey } from './load-refunds.ts';
 import { RECON_ATTEMPTS, RECON_BOOK_GRACE_MS, RECON_ERROR_STOP, RECON_MAX_READS, RECON_OUTAGE_AFTER, RECON_READ_GAP_MS, RECON_RUN_BUDGET_MS, RECON_STOP_AT, RECON_WINDOW_MS } from './load-recon.ts';
 
 /** Longer than ACH return processing (a refund to a bank account is an ACH credit), as T-1473's `vendor_stuck`; its own constant so load timing never moves it. */
@@ -225,6 +226,8 @@ export class RefundRecon {
     if (answer.kind === 'unknown') return open('refund_unknown_at_vendor', t.id, base);
     if (answer.kind !== 'refund') return;
     const v = answer.vendor;
+    // T-2133: its settle journal, if it has one, is finance's payment at the bank and books nothing of the provider's.
+    if (await endedByHand(this.d.db, t.id)) return v.status === 'failed' ? undefined : open(PROVIDER_AFTER_HAND, t.id, { ...base, vendorStatus: v.status });
     const journal = await this.d.db.query<{ amount_minor: string; currency: string }>(
       `select p.amount_minor::text, p.currency::text from ledger.journal j join ledger.posting p on p.journal_id = j.id where j.idempotency_key = $1`,
       [settleKey(t.idempotencyKey)],

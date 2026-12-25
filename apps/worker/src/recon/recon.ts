@@ -82,7 +82,8 @@ export class ReconJob {
     //   (+ for a charge, - for a refund; a held load whose hold was reversed nets to zero and is not ours). Only transfers with a journal
     //   on the Israel business day are expected on that day's statement, but a statement row we know from another day is still compared
     //   (a charge settling a minute either side of midnight is a match, not a pair of breaks). The set-aside of a refund is no such journal:
-    //   it moves the member's own money before the partner is asked, and the refund may be paid on a later day (T-2011);
+    //   it moves the member's own money before the partner is asked, and the refund may be paid on a later day (T-2011). Nor is the journal of a
+    //   refund that finance paid at the bank (T-2133): a statement row of that refund then has no journal of ours;
     // - a `journal` ref pointing straight at a journal, whose positive postings are the amount (the original shape, kept for callers that write it).
     const { from, to } = businessDayWindow(statementDate);
     const ids = partnerTxns.map((t) => t.externalId);
@@ -100,7 +101,7 @@ export class ReconJob {
         )
        select c.external_id, (array_agg(j.id order by j.effective_at, j.id))[1] as journal_id, p.currency, sum(p.amount_minor)::text as amount_minor, bool_or(c.in_window) as in_window
          from cand c
-         join ledger.journal j on j.transfer_id = c.entity_id
+         join ledger.journal j on j.transfer_id = c.entity_id and j.metadata->>'byHand' is distinct from 'true'
          join ledger.posting p on p.journal_id = j.id
          join ledger.account a on a.id = p.account_id and a.type::text = 'partner_settlement'
         where c.in_window or c.external_id = any($4::text[])
