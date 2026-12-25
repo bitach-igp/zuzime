@@ -5,7 +5,8 @@
 // (the public preview below), and sends the person to join. Once they have joined and passed T1 and claim the link in the
 // app, it becomes an ordinary payment request addressed to them (T-0507: inbox, 14 days from the claim, decline, pay), and
 // paying it is the ordinary send with its limits, new-pair hold and idempotency. No money moves when a link is made or
-// claimed (ADR-018: nothing is held for a person with no account).
+// claimed (ADR-018: nothing is held for a person with no account). So a claimer in the 24-hour recovery hold may claim;
+// paying the request waits for the end of the hold.
 //
 // Every link that is not usable (unknown, malformed, expired, used, cancelled, or the requester's own) answers the one 404
 // below with no detail, so a visitor learns nothing a stranger could probe. The note is untrusted member text: stored and
@@ -16,7 +17,7 @@
 // guessed, so the bucket protects the database, not the links.
 import { createHash, randomBytes } from 'node:crypto';
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
-import { assertNotRestricted } from '../auth/recovery.ts';
+import { assertNotRestricted, inGoodStanding } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
@@ -76,7 +77,7 @@ interface Row {
 interface Deps {
   db: Database;
   requests: Pick<PaymentRequestService, 'createForClaim' | 'get'>;
-  identity: Pick<IdentityRepository, 'findUser'>;
+  identity: Pick<IdentityRepository, 'findUser' | 'getRestriction'>;
   kyc: Pick<KycService, 'requireApproved'>;
   names: Pick<DisplayNameService, 'get'>;
 }
@@ -156,7 +157,7 @@ export class RequestLinkService {
     const raw = (body ?? {}) as { token?: unknown };
     if (typeof raw.token !== 'string') throw new DomainError('VALIDATION_FAILED', 'token is required', { field: 'token' });
     const claimer = await this.d.identity.findUser(claimerPartyId);
-    if (!claimer || claimer.status !== 'active') throw new DomainError('UNAUTHENTICATED', 'Account unavailable');
+    if (!claimer || claimer.status === 'closed' || claimer.status === 'pending') throw new DomainError('UNAUTHENTICATED', 'Account unavailable');
     await this.d.kyc.requireApproved(claimerPartyId, 'T1');
     if (!TOKEN_SHAPE.test(raw.token)) throw gone();
     const hash = hashOf(raw.token);
@@ -164,7 +165,7 @@ export class RequestLinkService {
       const row = (await tx.query<Row>('select * from ops.request_link where token_hash = $1 for update', [hash])).rows[0];
       if (!row) throw gone();
       if (row.status === 'claimed' && row.claimed_by_party_id === claimerPartyId) return { again: row.payment_request_id! };
-      if (row.status !== 'open' || Date.parse(new Date(row.expires_at).toISOString()) <= now.getTime() || row.requester_party_id === claimerPartyId || !(await this.requesterActive(row.requester_party_id))) throw gone();
+      if (row.status !== 'open' || Date.parse(new Date(row.expires_at).toISOString()) <= now.getTime() || row.requester_party_id === claimerPartyId || !(await this.requesterInGoodStanding(row.requester_party_id, now))) throw gone();
       const request = await this.d.requests.createForClaim(tx, { key: `request-link:${row.id}:claim`, requester: row.requester_party_id, payer: claimerPartyId, amount: money(BigInt(row.amount_minor), row.currency), note: row.note ?? undefined, now });
       await tx.query(`update ops.request_link set status = 'claimed', payment_request_id = $2, claimed_by_party_id = $3, updated_at = $4 where id = $1 and status = 'open'`, [row.id, request.id, claimerPartyId, now]);
       return { request: requestView(request) };
@@ -188,18 +189,19 @@ export class RequestLinkService {
   }
 
   /**
-   * The open, unexpired link for a token whose requester is still an active member, or nothing. A requester who has closed their
-   * account, or is in the 24-hour recovery hold (their status is `restricted`: someone may have taken the account over, and a payer
-   * must not be sent to it by a link made before), makes every one of their links a plain dead link.
+   * The open, unexpired link for a token whose requester is in good standing, or nothing. A requester who has closed their
+   * account, or is in the 24-hour recovery hold (someone may have taken the account over, and a payer must not be sent to it
+   * by a link made before), makes every one of their links a plain dead link; from the end of the hold the links work again.
    */
   private async live(token: string, now: Date): Promise<Row | undefined> {
     if (!TOKEN_SHAPE.test(token)) return undefined;
     const row = (await this.d.db.query<Row>(`select * from ops.request_link where token_hash = $1 and status = 'open' and expires_at > $2`, [hashOf(token), now])).rows[0];
-    return row && (await this.requesterActive(row.requester_party_id)) ? row : undefined;
+    return row && (await this.requesterInGoodStanding(row.requester_party_id, now)) ? row : undefined;
   }
 
-  private async requesterActive(partyId: string): Promise<boolean> {
-    return (await this.d.identity.findUser(partyId))?.status === 'active';
+  private async requesterInGoodStanding(partyId: string, now: Date): Promise<boolean> {
+    const user = await this.d.identity.findUser(partyId);
+    return !!user && inGoodStanding(this.d.identity, user, now);
   }
 }
 

@@ -59,6 +59,8 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'unblockAdminAssistantClient',
   // Ends one member's assistant grant (T-1874).
   'revokeAdminAgentGrant',
+  // Releases a claimed mobile (T-2052).
+  'releaseAdminMobile',
   // Every /admin/team write (T-1488). /admin/bindings has no write.
   'proposeAdminStaffInvite',
   'proposeAdminStaffRoles',

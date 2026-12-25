@@ -9,6 +9,7 @@ import { SimulatorHost } from '@zuz/simulators';
 import { staffFor } from '../test-staff.ts';
 import { createApp, type App } from '../app.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { dispatch } from '../server.ts';
@@ -810,5 +811,25 @@ describe('T-1137: the staff list picks the page of codes first and counts only t
     const past = Buffer.from(JSON.stringify({ at: '2000-01-01T00:00:00.000Z', code: 'AAAAAAAA' })).toString('base64url');
     expect(await svc.list(past, 5)).toEqual({ items: [] });
     expect(seen.filter((q) => q.sql.includes('referral_attribution'))).toEqual([]);
+  });
+});
+
+describe('T-2127: a code for a member whose account was recovered (REQ-AUTH-003)', () => {
+  it('T-2127 (TST-AUTH-003): a member gets and replaces a code from the end of a recovery hold, not during it, and not once closed', async () => {
+    const m = await signUp(app);
+    const partyId = m.partyId!;
+    const end = new Date(T0.getTime() + RECOVERY_HOLD_MS);
+    await app.services.identity.setRestriction(partyId, end.toISOString(), 'otp_recovery');
+    await app.services.identity.setUserStatus(partyId, 'restricted');
+    const svc = app.services.referral;
+    await expect(svc.getOrCreate(partyId, T0)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await codeRows(partyId)).toHaveLength(0);
+    const after = new Date(end.getTime() + 1000);
+    const code = await svc.getOrCreate(partyId, after);
+    await expect(svc.rotate(partyId, T0)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await svc.rotate(partyId, after)).not.toBe(code);
+    await app.services.identity.setUserStatus(partyId, 'closed');
+    await expect(svc.getOrCreate(partyId, after)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(svc.rotate(partyId, after)).rejects.toMatchObject({ code: 'FORBIDDEN' });
   });
 });
