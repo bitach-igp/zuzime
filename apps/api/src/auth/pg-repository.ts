@@ -327,14 +327,14 @@ export class PostgresIdentityRepository implements IdentityRepository {
     return row && { ceremonyId: row.ceremony_id, kind, key, partyId: row.party_id, options: row.options, issuedAt: iso(row.issued_at) };
   }
 
-  async putStepUp(r: StepUpRecord, now: string): Promise<void> {
-    await this.db.query(
+  async putStepUp(r: StepUpRecord, now: string, via: SqlClient = this.db): Promise<void> {
+    await via.query(
       `insert into identity.step_up_token (session_id, token_hash, expires_at) values ($1, $2, $3)
        on conflict (session_id) do update set token_hash = excluded.token_hash, expires_at = excluded.expires_at`,
       [r.sessionId, r.tokenHash, r.expiresAt],
     );
     // The sweep comes last and passes over a row another transaction holds, so inside a transaction (T-2009) no step-up waits once it holds others' rows.
-    await this.db.query(`delete from identity.step_up_token where session_id in (select session_id from identity.step_up_token where expires_at < $1 for update skip locked)`, [now]);
+    await via.query(`delete from identity.step_up_token where session_id in (select session_id from identity.step_up_token where expires_at < $1 for update skip locked)`, [now]);
   }
 
   async findStepUp(sessionId: string): Promise<StepUpRecord | undefined> {
