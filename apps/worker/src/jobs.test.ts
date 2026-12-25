@@ -828,7 +828,7 @@ describe('notice-release (T-1852)', () => {
     const n: GateNotice = { channel: 'sms', template: 'money.p2p_received', category: 'money', data: { transferId: uuidv7() }, amount: money(5_000n, 'USD'), ...o };
     expect(await gate.send(partyId, n, `t1852-${uuidv7()}`, now)).toMatchObject({ action: 'queued' });
   }
-  const NONE = { sent: 0, dropped: 0, moved: 0, failed: 0 };
+  const NONE = { sent: 0, dropped: 0, moved: 0, failed: 0, purged: 0 };
 
   it("a text queued at 23:30 goes out at the first run after 07:00 in the member's time zone, once", async () => {
     const [il, ny] = [await member(), await member()];
@@ -899,7 +899,7 @@ describe('notice-release (T-1852)', () => {
       if (n.to === bad.phone) throw new Error(`refused for ${n.to}`);
     };
     now = MORNING;
-    expect(await workers.IL.run()).toEqual({ sent: 1, dropped: 1, moved: 1, failed: 1 });
+    expect(await workers.IL.run()).toEqual({ sent: 1, dropped: 1, moved: 1, failed: 1, purged: 0 });
     expect(sent.map((n) => n.to)).toEqual([good.phone]);
   });
 
@@ -994,6 +994,23 @@ describe('notice-release (T-1852)', () => {
     expect(await workers.IL.run()).toEqual({ ...NONE, sent: 1 });
   }, 60_000);
 
+  it('the report has the number of finished notices deleted, each more than 90 days after it ended (T-2175)', async () => {
+    const insert = (state: 'sent' | 'queued', done: Date | null) =>
+      ndb.query(
+        `insert into notify.queued_notice (id, party_id, channel, template, category, data, idempotency_key, release_at, give_up_at, state, done_at, created_at)
+         values (gen_random_uuid(), gen_random_uuid(), 'sms', 'a.b', 'money', '{}', gen_random_uuid()::text, $1, $1, $2::notify.notice_state, $3, $4)`,
+        [later(NIGHT, 3_600_000), state, done, NIGHT],
+      );
+    const ago = (days: number) => later(NIGHT, -days * 86_400_000);
+    await insert('sent', ago(91));
+    await insert('sent', ago(120));
+    await insert('sent', ago(89));
+    await insert('queued', null);
+    expect(await workers.IL.run()).toEqual({ ...NONE, purged: 2 });
+    expect(await workers.IL.run()).toEqual(NONE);
+    expect((await ndb.query('select 1 from notify.queued_notice')).rows).toHaveLength(2);
+  });
+
   it('a run that cannot read the queue is a failed job', async () => {
     const events: string[] = [];
     await ndb.query('alter table notify.queued_notice rename to away');
@@ -1085,10 +1102,10 @@ describe("the notices of the composed app keep the quiet hours of a +1 member's 
        values ($1, $2, 'sms', 'p2p.recipient_claimable', 'service', '{}', 't2010-stored', $3, $3::timestamptz + interval '48 hours', $3)`,
       [uuidv7(), m.partyId, now],
     );
-    expect(await run('notice-release')).toEqual({ sent: 0, dropped: 0, moved: 1, failed: 0 });
-    expect(await run('notice-release')).toEqual({ sent: 0, dropped: 0, moved: 0, failed: 0 });
+    expect(await run('notice-release')).toEqual({ sent: 0, dropped: 0, moved: 1, failed: 0, purged: 0 });
+    expect(await run('notice-release')).toEqual({ sent: 0, dropped: 0, moved: 0, failed: 0, purged: 0 });
     now = MORNING;
-    expect(await run('notice-release')).toEqual({ sent: 1, dropped: 0, moved: 0, failed: 0 });
+    expect(await run('notice-release')).toEqual({ sent: 1, dropped: 0, moved: 0, failed: 0, purged: 0 });
     expect(sent.map((n) => n.to)).toEqual([m.phone]);
   });
 });

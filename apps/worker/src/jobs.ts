@@ -240,7 +240,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   // queue throws. The gate starts no notice after a minute, so with a slow provider a run ends then, after the send it is in.
   const releaseNotices = async () => {
     const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), optOuts: s.phoneOptOuts, clock });
-    const report = { sent: 0, dropped: 0, moved: 0, failed: 0 };
+    const report = { sent: 0, dropped: 0, moved: 0, failed: 0, purged: 0 };
     // Each notice as it ends, so a run that stops part way has its lines and counts.
     await gate.release(clock(), NOTICE_RELEASE_BATCH, ({ id, template, outcome, undelivered }) => {
       report[outcome] += 1;
@@ -248,6 +248,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
       // The id, the template and the outcome only: never the party, an address or the data.
       console.log(JSON.stringify({ level: 'info', event: 'notice_released', noticeId: id, template, outcome }));
     });
+    // Then the finished notices that are past their 90 days (T-2175), a batch a run.
+    report.purged = await gate.purge(clock());
     return report;
   };
   // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
