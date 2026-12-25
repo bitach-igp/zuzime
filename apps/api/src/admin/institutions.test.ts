@@ -2,8 +2,8 @@
 // proposes a member as finance and nothing changes; admin B approves and the role reaches the member's
 // token at the next sign-in, with an audit entry naming both; A cannot approve its own proposal; after
 // removal the member's institution calls answer 403 at once, on the token they already hold.
-import { randomBytes } from 'node:crypto';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createHash, randomBytes } from 'node:crypto';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
@@ -16,6 +16,7 @@ import { createPiiCipher } from '../crypto/pii.ts';
 import { staffNames } from '../institutions/staff-names.ts';
 import { StaffIdpLinks } from '../institutions/staff-idp-link.ts';
 import { followStaffRole, InstitutionAdmin } from './institutions.ts';
+import { InstitutionTeam } from '../institutions/team.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { paymentReference } from '../institutions/deposits.ts';
@@ -605,5 +606,93 @@ describe('the token role follows the row until the row holds still (T-1932)', ()
 
   it('a row that keeps changing past the bound leaves no institution role and answers a conflict', async () => {
     expect(await follow(['finance', 'admin', 'finance', 'admin', 'finance', 'admin'])).toEqual({ code: 'IDEMPOTENCY_CONFLICT', held: ['member'] });
+  });
+});
+
+describe('TST-INS-020: a grant or an accepted invite of an account that closed while it was asked for is refused (T-2121)', () => {
+  afterEach(() => void vi.restoreAllMocks());
+
+  const actor = () => ({ partyId: staffOf(db, 'admin-a').staffId, role: 'admin' });
+  const second = () => ({ partyId: staffOf(db, 'admin-b').staffId, role: 'admin' });
+  const CLOSED = { code: 'IDEMPOTENCY_CONFLICT', message: "The member's account is closed" };
+  let repo: PostgresIdentityRepository;
+  let console_: InstitutionAdmin;
+  let team: InstitutionTeam;
+  let inst: string;
+  let admins: string[];
+  let n = 0;
+
+  beforeAll(async () => {
+    await staffToken('admin-a');
+    await staffToken('admin-b');
+    repo = new PostgresIdentityRepository(db, pii);
+    console_ = new InstitutionAdmin(db, repo, app.services.approvals, app.services.audit);
+    team = new InstitutionTeam({ db, identity: repo, approvals: app.services.approvals, audit: app.services.audit, notify: undefined as never, webLinks: undefined as never });
+    inst = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Closing Account Yeshiva', 'IL')`, [inst]);
+    admins = [await user(), await user()];
+    for (const a of admins) await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [a, inst]);
+  });
+
+  async function user(): Promise<string> {
+    const partyId = uuidv7(NOW);
+    await repo.createUser({ partyId, phone: `+97250111${7000 + n++}`, status: 'active', roles: [], createdAt: NOW.toISOString() });
+    return partyId;
+  }
+  /** The account closes after every read made before the next transaction, and before its first statement. */
+  const closesMeanwhile = (partyId: string) => {
+    const real = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => {
+      await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [partyId]);
+      return real(fn);
+    });
+  };
+  const staffRows = async (partyId: string) => (await db.query('select role, active from org.staff where party_id = $1', [partyId])).rows;
+  const decisions = async (gid: string) => (await db.query('select 1 from ops.approval_decision where request_id = $1', [gid])).rows.length;
+  const invite = async (role: 'staff' | 'finance') => {
+    const token = `t2121-invite-${n++}`;
+    const sha = (x: string) => createHash('sha256').update(x).digest('hex');
+    const id = uuidv7(NOW);
+    await db.query(`insert into org.staff_invite (id, institution_id, idempotency_key, role, channel, recipient_hash, token_hash, invited_by, sent_at, expires_at) values ($1, $2, $3, $4, 'email', $5, $6, $7, $8, $9)`, [id, inst, `key-${token}`, role, sha(`to-${token}`), sha(token), admins[0], NOW, new Date(NOW.getTime() + 86_400_000)]);
+    return { id, token };
+  };
+
+  it('the admin console refuses a staff role and a grant proposal, and writes neither', async () => {
+    for (const role of ['staff', 'finance'] as const) {
+      const party = await user();
+      closesMeanwhile(party);
+      await expect(console_.assign({ idempotencyKey: `t2121-assign-${role}`, institutionId: inst, partyId: party, role, reason: 'Office' }, actor(), NOW)).rejects.toMatchObject(CLOSED);
+      expect(await staffRows(party)).toEqual([]);
+      expect((await db.query(`select 1 from ops.approval_request where payload->>'partyId' = $1`, [party])).rows).toEqual([]);
+    }
+  });
+
+  it('the admin console refuses the second approval and records no decision', async () => {
+    const party = await user();
+    const gid = (await console_.assign({ idempotencyKey: 't2121-approve-a', institutionId: inst, partyId: party, role: 'finance', reason: 'Bursar' }, actor(), NOW)).grant!.id;
+    closesMeanwhile(party);
+    await expect(console_.approve(gid, second(), NOW)).rejects.toMatchObject(CLOSED);
+    expect([await staffRows(party), await decisions(gid)]).toEqual([[], 1]);
+  });
+
+  it("the institution console refuses a role proposal and a second approval", async () => {
+    const party = await user();
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'staff')`, [party, inst]);
+    const gid = (await team.change(inst, admins[0]!, party, { role: 'finance' }, 't2121-change-1', NOW)).grant!.id;
+    await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [party]);
+    await expect(team.change(inst, admins[0]!, party, { role: 'finance' }, 't2121-change-2', NOW)).rejects.toMatchObject(CLOSED);
+    await expect(team.approve(inst, admins[1]!, gid, NOW)).rejects.toMatchObject(CLOSED);
+    expect([await staffRows(party), await decisions(gid)]).toEqual([[{ role: 'staff', active: true }], 1]);
+  });
+
+  it('an accepted invite is refused, by token and by id, with no acceptance and no staff row', async () => {
+    const party = await user();
+    await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [party]);
+    const byToken = await invite('finance');
+    await expect(team.accept(byToken.token, party, NOW)).rejects.toMatchObject(CLOSED);
+    const byId = await invite('staff');
+    await expect(db.transaction(async (raw) => team.acceptById(byId.id, party, NOW, { query: raw.query, transaction: async (fn) => fn(raw) }))).rejects.toMatchObject(CLOSED);
+    expect(await staffRows(party)).toEqual([]);
+    expect((await db.query('select 1 from org.staff_invite_acceptance where party_id = $1', [party])).rows).toEqual([]);
   });
 });

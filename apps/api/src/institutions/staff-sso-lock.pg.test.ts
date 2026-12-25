@@ -290,9 +290,23 @@ runAsApp('a staff SSO link and sign-in take turns with a sign-out, a recovery, a
     const idpCode = `ok:${subject}:staff@example.com`;
     const challengeOf = (verifier: string) => createHash('sha256').update(verifier).digest('base64url');
 
-    /** A link start of `m`, and its completion on `app`: the fragment the console gets. */
-    const completion = async (app: App, m: Member) => {
-      const s = await waiter.services.staffSso.startLink({ partyId: m.partyId, sessionId: m.sessionId, deviceId: 'console' }, inst, { challenge: challengeOf(randomBytes(32).toString('base64url')) }, clock.now());
+    /** A new member, not staff, with a session and a staff invite to this institution. */
+    const invitee = async () => {
+      const phone = `+97250${randomInt(1_000_000, 9_999_999)}`;
+      const { partyId } = await signUpPhone(waiter, phone, 'phone-1');
+      const pair = await tokens.issue({ partyId, deviceId: 'console' });
+      const { sessionId } = await tokens.verifyAccess(pair.accessToken);
+      const inviteToken = randomBytes(24).toString('base64url');
+      await admin.query(
+        `insert into org.staff_invite (id, institution_id, idempotency_key, role, channel, recipient_hash, token_hash, invited_by, sent_at, expires_at) values ($1, $2, $3, 'staff', 'email', $4, $5, $6, $7, $8)`,
+        [uuidv7(), inst, `t2121-${inviteToken}`, sha(partyId), sha(inviteToken), ADMIN, clock.now(), new Date(clock.now().getTime() + 86_400_000)],
+      );
+      return { partyId, phone, sessionId, refreshToken: pair.refreshToken, inviteToken };
+    };
+
+    /** A link start of `m` (with its invite, if it holds one), and its completion on `app`: the fragment the console gets. */
+    const completion = async (app: App, m: Member & { inviteToken?: string }) => {
+      const s = await waiter.services.staffSso.startLink({ partyId: m.partyId, sessionId: m.sessionId, deviceId: 'console' }, inst, { challenge: challengeOf(randomBytes(32).toString('base64url')), ...(m.inviteToken ? { inviteToken: m.inviteToken } : {}) }, clock.now());
       return async () => (await app.services.staffSso.callback({ code: idpCode, state: s.body.state }, s.setCookie.split(';')[0], clock.now())).location.split('#')[1]!;
     };
     /** A linked member's sign-in on `app`, up to its one-time code: what redeems it. */
@@ -336,7 +350,7 @@ runAsApp('a staff SSO link and sign-in take turns with a sign-out, a recovery, a
     }
     const liveLinks = async (partyId: string) => (await admin.query('select 1 from org.staff_idp_link where party_id = $1 and unlinked_at is null', [partyId])).rowCount;
     const liveSessions = async (partyId: string) => (await identity.listSessions(partyId)).filter((s) => !s.revokedAt).length;
-    return { holder, waiter, inst, subject, staffMember, completion, signIn, link, removal, ends, race, liveLinks, liveSessions };
+    return { holder, waiter, inst, subject, staffMember, invitee, completion, signIn, link, removal, ends, race, liveLinks, liveSessions };
   }
 
   const done = { status: 'fulfilled' };
@@ -366,7 +380,36 @@ runAsApp('a staff SSO link and sign-in take turns with a sign-out, a recovery, a
     const m = await w.staffMember();
     const complete = await w.completion(w.holder, m);
     expect(await w.race(complete, await w.ends[change](w.waiter, m), like)).toMatchObject([coded, done]);
-    expect(await w.liveLinks(m.partyId)).toBe(1);
+    // A closure ends the link it waited for (T-2121); the others leave it.
+    expect(await w.liveLinks(m.partyId)).toBe(change === 'closure' ? 0 : 1);
+  });
+
+  /** What an invite and its closure leave: the account, the active staff rows, the live links, the acceptances and the token roles. */
+  const left = async (w: Awaited<ReturnType<typeof world>>, partyId: string) => ({
+    status: (await w.waiter.services.identity.findUser(partyId))!.status,
+    active: (await admin.query('select 1 from org.staff where party_id = $1 and active', [partyId])).rowCount,
+    links: await w.liveLinks(partyId),
+    accepted: (await admin.query('select 1 from org.staff_invite_acceptance where party_id = $1', [partyId])).rowCount,
+    roles: (await w.waiter.services.identity.findUser(partyId))!.roles,
+  });
+
+  it('a closure first: the completion of an invite waits for it, and accepts nothing (T-2121)', async () => {
+    const w = await world(CLOSED);
+    const m = await w.invitee();
+    const complete = await w.completion(w.waiter, m);
+    expect(await w.race(await w.ends.closure(w.holder, m), complete, USER_SHARE)).toMatchObject([done, refused]);
+    expect(await left(w, m.partyId)).toEqual({ status: 'closed', active: 0, links: 0, accepted: 0, roles: ['member'] });
+  });
+
+  it('a completion of an invite first: the closure waits for it, then ends the row and the link it made (T-2121)', async () => {
+    const w = await world(LINK_WRITTEN);
+    const m = await w.invitee();
+    const complete = await w.completion(w.holder, m);
+    const [completed, closed] = await w.race(complete, await w.ends.closure(w.waiter, m), USER_LOCK);
+    expect(closed).toMatchObject(done);
+    // The answer is the code, or the failure if the row ended before the completion wrote its role.
+    expect(completed).toMatchObject({ status: 'fulfilled', value: expect.stringMatching(/^(code=|error=unavailable)/) as string });
+    expect(await left(w, m.partyId)).toEqual({ status: 'closed', active: 0, links: 0, accepted: 1, roles: ['member'] });
   });
 
   it('two completions of one subject take turns: one links, the other is the uniform refusal, with no deadlock', async () => {

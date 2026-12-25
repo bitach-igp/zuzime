@@ -1,5 +1,5 @@
 // T-1350 (REQ-WAL-005, REQ-ADM-001, REQ-AUTH-005): finishes every closure. T-1346 records each step a closure owes after its commit in a write-once
-// `ops.workflow_marker` (`account_closed` with the commit, then `_audited`, `_grants`, `_revoked`, `_erased` as each step returns). A step that did not return
+// `ops.workflow_marker` (`account_closed` with the commit, then `_sessions`, `_staff`, `_audited`, `_grants`, `_revoked`, `_erased` as each step returns). A step that did not return
 // leaves no marker; this sweep finds those members and runs the missing steps through T-1346's own `*Once` helpers, so a step that has its marker is
 // never repeated and the `account.closed` row is written once however often the sweep and the request path race.
 //
@@ -7,7 +7,8 @@
 //    run is marked in ONE transaction, `account_closed_audited` first (for the members that already have an `account.closed` row), then `account_closed`
 //    for every member of the page, then the backfill marker when the page is short. A crash cannot leave a member with `account_closed` alone, which
 //    would make the sweep write a second audit row. Nothing is written for the grants, the revoke or the erasure: all are idempotent, so the sweep just runs
-//    them and marks them. A closure made by an instance still on pre-T-1346 code AFTER the backfill marker exists is not marked: deploy T-1346 first.
+//    them and marks them. The sessions and the staff steps (T-2121) are owed by every closure, whatever its date.
+//    A closure made by an instance still on pre-T-1346 code AFTER the backfill marker exists is not marked: deploy T-1346 first.
 //  - Sweep (every run): members with `account_closed` and a step missing, whose marker VALUE (the injected clock of the closure, or of the backfill)
 //    is more than 5 minutes old, in `subject_id` order after the caller's cursor. The value is read, never `created_at` (the database clock, which
 //    a test's fake clock does not move). Only `account_closed` rows are cast, and only a value shaped as a time (CASE inside a CTE), so no other kind
@@ -20,12 +21,10 @@
 //  - The selection reads the marker table's primary key (`kind` prefix). It grows with the number of closures, which is accepted at this scale.
 // Turning `phase1.accountErasure` on later erases every closed member the sweep reaches, earlier closures included.
 import type { SocialTokenRevoker } from '../auth/social.ts';
-import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import type { Database } from '../db.ts';
 import { ERASURE_FLAG, type ErasureService } from '../identity/erasure.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { CLOSED_AUDIT_MARKER, CLOSED_ERASE_MARKER, CLOSED_GRANTS_MARKER, CLOSED_MARKER, CLOSED_REVOKE_MARKER, endGrantsOnce, eraseOnce, recordClosedOnce, revokeOnce } from './closure-audit.ts';
+import { CLOSED_AUDIT_MARKER, CLOSED_ERASE_MARKER, CLOSED_GRANTS_MARKER, CLOSED_MARKER, CLOSED_REVOKE_MARKER, CLOSED_SESSIONS_MARKER, CLOSED_STAFF_MARKER, endGrantsOnce, endSessionsOnce, endStaffOnce, eraseOnce, recordClosedOnce, revokeOnce, type AccessEndDeps } from './closure-audit.ts';
 
 /** The write-once marker (subject: the nil uuid) that says the one-off backfill is complete. */
 export const CLOSED_BACKFILL_MARKER = 'account_closed_backfill';
@@ -33,9 +32,7 @@ export const BACKFILL_SUBJECT = '00000000-0000-0000-0000-000000000000';
 /** A closure younger than this is left to its own request, which is still running its steps. */
 export const MEND_MIN_AGE_MS = 5 * 60_000;
 
-export interface MendDeps {
-  db: Database;
-  audit: AuditService;
+export interface MendDeps extends AccessEndDeps {
   revoker: Pick<SocialTokenRevoker, 'revokeForClosure'>;
   erasure?: ErasureService | undefined;
   flags?: FeatureFlags | undefined;
@@ -48,6 +45,8 @@ export interface MendCursor {
 
 export interface MendReport {
   marked: number;
+  sessionsEnded: number;
+  staffEnded: number;
   audited: number;
   grantsEnded: number;
   revoked: number;
@@ -76,7 +75,7 @@ async function backfillPage(deps: MendDeps, now: Date, limit: number): Promise<n
 }
 
 export async function mendClosures(deps: MendDeps, now: Date, limit: number, cursor: MendCursor = { after: undefined }): Promise<MendReport> {
-  const report: MendReport = { marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 };
+  const report: MendReport = { marked: 0, sessionsEnded: 0, staffEnded: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 };
   if ((await getMarker(deps.db, CLOSED_BACKFILL_MARKER, BACKFILL_SUBJECT)) === undefined) report.marked = await backfillPage(deps, now, limit);
 
   const eraseOwed = Boolean(deps.erasure && deps.flags && (await deps.flags.isOn(ERASURE_FLAG)));
@@ -89,9 +88,11 @@ export async function mendClosures(deps: MendDeps, now: Date, limit: number, cur
           and (not exists (select 1 from ops.workflow_marker m where m.kind = $6 and m.subject_id = a.subject_id)
             or not exists (select 1 from ops.workflow_marker m where m.kind = $7 and m.subject_id = a.subject_id)
             or ($8::boolean and not exists (select 1 from ops.workflow_marker m where m.kind = $9 and m.subject_id = a.subject_id))
-            or not exists (select 1 from ops.workflow_marker m where m.kind = $11 and m.subject_id = a.subject_id))
+            or not exists (select 1 from ops.workflow_marker m where m.kind = $11 and m.subject_id = a.subject_id)
+            or not exists (select 1 from ops.workflow_marker m where m.kind = $12 and m.subject_id = a.subject_id)
+            or not exists (select 1 from ops.workflow_marker m where m.kind = $13 and m.subject_id = a.subject_id))
         order by a.subject_id limit $10`,
-      [CLOSED_MARKER, cursor.after ?? BACKFILL_SUBJECT, TIME_SHAPE, now.toISOString(), MEND_MIN_AGE_MS / 1000, CLOSED_AUDIT_MARKER, CLOSED_REVOKE_MARKER, eraseOwed, CLOSED_ERASE_MARKER, limit, CLOSED_GRANTS_MARKER],
+      [CLOSED_MARKER, cursor.after ?? BACKFILL_SUBJECT, TIME_SHAPE, now.toISOString(), MEND_MIN_AGE_MS / 1000, CLOSED_AUDIT_MARKER, CLOSED_REVOKE_MARKER, eraseOwed, CLOSED_ERASE_MARKER, limit, CLOSED_GRANTS_MARKER, CLOSED_SESSIONS_MARKER, CLOSED_STAFF_MARKER],
     )
   ).rows;
 
@@ -102,6 +103,14 @@ export async function mendClosures(deps: MendDeps, now: Date, limit: number, cur
       continue;
     }
     try {
+      if ((await getMarker(deps.db, CLOSED_SESSIONS_MARKER, partyId)) === undefined) {
+        await endSessionsOnce(deps, partyId, now);
+        report.sessionsEnded += 1;
+      }
+      if ((await getMarker(deps.db, CLOSED_STAFF_MARKER, partyId)) === undefined) {
+        await endStaffOnce(deps, partyId, now);
+        report.staffEnded += 1;
+      }
       if ((await getMarker(deps.db, CLOSED_AUDIT_MARKER, partyId)) === undefined) {
         const refunds = (await deps.db.query<{ id: string }>(`select id from ops.transfer where kind = 'refund' and idempotency_key like $1 and state = 'settled' order by created_at, id`, [`closure:${partyId}:%`])).rows.map((r) => r.id);
         if (await recordClosedOnce(deps.db, deps.audit, { partyId, refunds, recovered: true }, now)) report.audited += 1;

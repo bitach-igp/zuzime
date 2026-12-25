@@ -151,17 +151,17 @@ run('the exchange under concurrency (T-1916, TST-AUTH-004)', () => {
   it('a closure first: the exchange waits and is refused', async () => {
     const w = await world(CLOSED, 'change');
     expect(await w.race(await w.closure(), w.exchange, USER_SHARE)).toMatchObject([done, answered(401, 'UNAUTHENTICATED')]);
-    expect(await w.live()).toEqual(['phone-old']); // a closure ends a session at its next refresh (T-1889)
+    expect(await w.live()).toEqual([]); // a closure ends every session (T-2121)
     expect(await w.linked()).toEqual([]);
   });
 
-  it('an exchange first: the closure waits for its session, which ends at its next refresh', async () => {
+  it('an exchange first: the closure waits for its session, then ends it', async () => {
     const w = await world(SESSION_WRITTEN, 'exchange');
     const out = await w.race(w.exchange, await w.closure(), USER_LOCK);
     expect(out).toMatchObject([answered(200), done]);
     const { tokens } = (out[0] as PromiseFulfilledResult<{ body: { tokens: { refreshToken: string } } }>).value.body;
     await expect(w.refresh(tokens.refreshToken)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
-    expect(await w.live()).toEqual(['phone-old']);
+    expect(await w.live()).toEqual([]);
     expect(await w.linked()).toEqual([]);
   });
 

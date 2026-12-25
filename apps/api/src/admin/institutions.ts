@@ -10,6 +10,8 @@
 // outside SQL and follows the row after the commit.
 // T-2120: an account closure, and a team change that removes or demotes an admin, take the institution's
 // admin lock before the person's, and count the other admins behind it.
+// T-2121: a grant, its approval and an accepted invite read the account's status again under the person's
+// lock and are refused for a closed account.
 import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, uuidv7Time } from '@zuz/domain';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
@@ -85,6 +87,15 @@ export async function lockStaffPerson(tx: SqlClient, id: string): Promise<void> 
 
 /** One lock per institution for who its admins are (T-2120), held to the end of the transaction. It is taken before the person's lock. */
 export const lockInstitutionAdmins = (tx: SqlClient, institutionId: string): Promise<void> => lockStaffPerson(tx, `admins:${institutionId}`);
+
+/**
+ * 409 for a closed account (T-2121). Read behind the person's lock, or behind the account row held shared: a closure takes both before it
+ * closes, and ends the staff row after.
+ */
+export async function refuseClosedAccount(db: Pick<SqlClient, 'query'>, partyId: string): Promise<void> {
+  const r = await db.query<{ status: string }>('select status::text as status from identity.user_account where party_id = $1', [partyId]);
+  if (r.rows[0]?.status === 'closed') throw new DomainError('IDEMPOTENCY_CONFLICT', "The member's account is closed");
+}
 
 /** The institution's active admins besides `partyId`. An active admin is an active `org.staff` row with role `admin` whose account is not `closed`. */
 export async function otherActiveAdmins(db: Pick<SqlClient, 'query'>, institutionId: string, partyId: string): Promise<number> {
@@ -286,6 +297,8 @@ export class InstitutionAdmin {
       await lockStaffPerson(tx, partyId);
       const seen = await this.assigned(tx, assignKeyHash);
       if (seen && (seen.subject !== partyId || seen.payload.institutionId !== institutionId || seen.payload.role !== role)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key made a different assignment');
+      // A repeat of a staff key writes nothing, and answers what the first request did.
+      if (!(role === 'staff' && seen)) await refuseClosedAccount(tx, partyId);
       if (role === 'staff') {
         // A person has one row, whichever institution it is at now. A repeat answers what the first request did at its own institution, whatever
         // happened to the person since; only `created_at`, which no change rewrites, is taken from the row.
@@ -327,6 +340,7 @@ export class InstitutionAdmin {
     if (pre.status === 'awaiting_second_approval') await this.requireAssignable(p.institutionId, p.partyId, now);
     const done = await this.db.transaction(async (tx) => {
       await lockStaffPerson(tx, p.partyId);
+      await refuseClosedAccount(tx, p.partyId);
       const grant = await this.approvals.decide(grantId, actor, 'approve', now, { expectedKind: 'staff_grant', tx, check: refuseRemovedSince });
       if (grant.status !== 'approved') return { grant };
       return { grant, row: await this.apply(tx, p, actor, now, { grantId, proposedBy: pre.requestedBy, approvedBy: actor.partyId }) };

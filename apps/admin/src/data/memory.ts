@@ -1019,8 +1019,8 @@ function memoryLegal(log: (actor: AdminActor, action: string, subject: string, n
   };
 }
 
-// A15 Club FX rates (T-1804): the API's two-person rule. The proposal counts as the proposer's decision, so the proposer can
-// neither approve nor reject it; an approval puts the rate in force for 24 hours and supersedes the one before.
+// A15 Club FX rates (T-1804): the API's two-person rule. The proposal counts as the proposer's decision, so the proposer cannot
+// approve it and their reject withdraws it (T-2178); an approval puts the rate in force for 24 hours and supersedes the one before.
 function memoryFx(log: (actor: AdminActor, action: string, subject: string, now: Date, detail?: string) => void): Pick<AdminData, 'listFxRates' | 'proposeFxRate' | 'approveFxRate' | 'rejectFxRate'> {
   const day = 24 * 60 * 60_000;
   const seeded = new Date();
@@ -1035,7 +1035,6 @@ function memoryFx(log: (actor: AdminActor, action: string, subject: string, now:
     const r = rates.find((x) => x.id === id);
     if (!r) throw new AdminDataError('NOT_FOUND', 'Rate proposal not found');
     if (r.status !== 'proposed') throw new AdminDataError('CONFLICT', `This rate is already ${r.status}`);
-    if (r.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
     return r;
   };
   return {
@@ -1054,6 +1053,7 @@ function memoryFx(log: (actor: AdminActor, action: string, subject: string, now:
     },
     async approveFxRate(id, by, now) {
       const r = decidable(id, by);
+      if (r.proposedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
       for (const x of rates) if (x.status === 'active') x.status = 'superseded';
       Object.assign(r, { status: 'active', validFrom: now.toISOString(), validUntil: new Date(now.getTime() + day).toISOString() });
       log(by, 'fx_rate.activate', r.pair, now);
@@ -1062,7 +1062,7 @@ function memoryFx(log: (actor: AdminActor, action: string, subject: string, now:
     async rejectFxRate(id, reason, by, now) {
       const r = decidable(id, by);
       r.status = 'rejected';
-      log(by, 'fx_rate.reject', r.pair, now, reason);
+      log(by, r.proposedBy === by.subject ? 'fx_rate.withdraw' : 'fx_rate.reject', r.pair, now, reason);
       return structuredClone(r);
     },
   };

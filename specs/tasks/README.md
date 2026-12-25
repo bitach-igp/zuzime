@@ -1450,6 +1450,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2173](T-2173.md) | MKT | An add-on order and the credit it uses are written together (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-25 (#1588). |
 | [T-2183](T-2183.md) | PLT | Four test suites say the same thing on every run (reviewer) | REQ-ADM-005, REQ-NOT-001 | BUILT 2026-12-25 (#1589). |
 | [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-25 (#1586). |
+| [T-2121](T-2121.md) | WAL | Closing an account ends its staff membership and its sessions (after T-2120; reviewer-money) | REQ-WAL-005, REQ-INS-020 | BUILT 2026-12-25 (#1606). |
 | [T-2132](T-2132.md) | WAL | A closing member's refund that the provider cannot make goes to finance as a case (reviewer-money) | REQ-WAL-005, REQ-ADM-005 | BUILT 2026-12-25 (#1596). |
 | [T-2172](T-2172.md) | AGT | Ending an assistant's access ends its open proposals in the same step (reviewer-money) | REQ-AGT-001, REQ-AGT-006, REQ-ADM-005 | BUILT 2026-12-25 (#1598). |
 | [T-2174](T-2174.md) | NOT | A process starts only when its message provider has every template that process can send (reviewer-money) | REQ-NOT-001, REQ-AUTH-008 | BUILT 2026-12-25 (#1597). |
@@ -1465,5 +1466,6 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2201](T-2201.md) | AUTH | A request has a time limit, and goes out as the member who made it (reviewer-money) | REQ-AUTH-007, REQ-PAY-005 | BUILT 2026-12-25 (#1607). |
 | [T-2207](T-2207.md) | WAL | Add money: words and method follow what is offered (after T-2206; reviewer-money) | REQ-WAL-002 | BUILT 2026-12-25 (#1605). |
 | [T-2190](T-2190.md) | AGT | Staff see which members gave an assistant client access (after T-2172; reviewer-money) | REQ-AGT-001, REQ-ADM-005 | BUILT 2026-12-25 (#1613). |
+| [T-2178](T-2178.md) | FX | Every open rate proposal is on the list, and its proposer can withdraw it (after T-2124; reviewer-money) | REQ-ADM-003, REQ-ADM-002, REQ-FX-003 | BUILT 2026-12-25 (#1612). |
 | [T-2210](T-2210.md) | INS | An institution console action says when the sign-in has ended (after T-2201; reviewer-money) | REQ-AUTH-008, REQ-INS-020 | BUILT 2026-12-25 (#1610). |
 | [T-2208](T-2208.md) | ESIM | eSIM and order screens say what is known (after T-2207; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-MKT-001 | BUILT 2026-12-25 (#1611). |

@@ -700,4 +700,86 @@ run('T-1348, T-1353 closure locks on real Postgres (two connections as club_app)
       expect(await activeAdmins(p.institution)).toEqual([p.first.partyId]);
     }, 60_000);
   });
+
+  describe('(g) T-2121: a refresh of the session against the closure', () => {
+    /** A fresh member with no money, signed in on one device. */
+    async function signedIn(): Promise<{ m: Member; refreshToken: string }> {
+      const m = await plainMember();
+      const { refreshToken } = await closureApp().services.tokens.issue({ partyId: m.partyId, deviceId: 'phone-1' });
+      return { m, refreshToken };
+    }
+    const refresh = (a: App, token: string) => a.services.tokens.refresh(token, 'phone-1');
+    const live = async (m: Member): Promise<number> => (await one<{ n: number }>('select count(*)::int as n from identity.session where party_id = $1 and revoked_at is null', [m.partyId]))!.n;
+
+    it('the refresh first: the closure waits for it, then ends the session it rotated', async () => {
+      const { m, refreshToken } = await signedIn();
+      const side = roundNames('t2121', 'closure', 'refresh');
+      const held = barrier();
+      const refresher = closureApp({ name: side.refresh, afterQuery: async (t) => (FOR_SHARE_USER.test(t) ? held.hold() : undefined) });
+      let refreshing: ReturnType<typeof refresh> | undefined;
+      let closing: Promise<unknown> | undefined;
+      try {
+        refreshing = quiet(refresh(refresher, refreshToken));
+        await within(Promise.race([held.entered, refreshing]), WAIT_MS, 'refresh after its lock');
+        closing = quiet(closureApp({ name: side.closure }).services.closure.close(m.partyId, NOW));
+        await waiting('%identity.user_account%for update%', side.closure, side.refresh);
+      } finally {
+        held.release();
+      }
+      const [view, pair] = await within(Promise.all([closing!, refreshing!]), ROUND_MS, 'closure and refresh');
+      expect(view).toMatchObject({ state: 'closed' });
+      expect(await live(m)).toBe(0);
+      await expect(closureApp().services.tokens.verifyAccess(pair.accessToken)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+      await expect(refresh(closureApp(), pair.refreshToken)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    }, 60_000);
+
+    it('the closure first: a refresh waits for it and is refused', async () => {
+      const { m, refreshToken } = await signedIn();
+      const side = roundNames('t2121', 'closure', 'refresh');
+      const hooks: Hooks = { name: side.closure, afterClose: barrier() };
+      let closing: Promise<unknown> | undefined;
+      let refreshing: Promise<unknown> | undefined;
+      try {
+        closing = quiet(closureApp(hooks).services.closure.close(m.partyId, NOW));
+        await within(Promise.race([hooks.afterClose!.entered, closing]), WAIT_MS, 'closure at its barrier');
+        refreshing = quiet(refresh(closureApp({ name: side.refresh }), refreshToken));
+        await waiting('%identity.user_account%for share%', side.refresh, side.closure);
+      } finally {
+        hooks.afterClose!.release();
+      }
+      const [closed, refreshed] = await within(Promise.allSettled([closing!, refreshing!]), ROUND_MS, 'closure and refresh');
+      expect(closed).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
+      expect(refreshed).toMatchObject({ status: 'rejected', reason: { code: 'UNAUTHENTICATED' } });
+      expect(await live(m)).toBe(0);
+    }, 60_000);
+
+    it('the sessions end under the lock of the user row: a refresh that arrives meanwhile waits and is refused', async () => {
+      const { m, refreshToken } = await signedIn();
+      const side = roundNames('t2121', 'closure', 'refresh');
+      const held = barrier();
+      let committing = false;
+      // The closure's second `for update` of the user row, the one after the account is closed, is the sessions step's.
+      const closer = closureApp({
+        name: side.closure,
+        afterQuery: async (t) => {
+          if (SET_CLOSED.test(t)) committing = true;
+          else if (committing && FOR_UPDATE.test(t)) await held.hold();
+        },
+      });
+      let closing: Promise<unknown> | undefined;
+      let refreshing: Promise<unknown> | undefined;
+      try {
+        closing = quiet(closer.services.closure.close(m.partyId, NOW));
+        await within(Promise.race([held.entered, closing]), WAIT_MS, 'sessions step after its lock');
+        refreshing = quiet(refresh(closureApp({ name: side.refresh }), refreshToken));
+        await waiting('%identity.user_account%for share%', side.refresh, side.closure);
+      } finally {
+        held.release();
+      }
+      const [closed, refreshed] = await within(Promise.allSettled([closing!, refreshing!]), ROUND_MS, 'closure and refresh');
+      expect(closed).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
+      expect(refreshed).toMatchObject({ status: 'rejected', reason: { code: 'UNAUTHENTICATED' } });
+      expect(await live(m)).toBe(0);
+    }, 60_000);
+  });
 });

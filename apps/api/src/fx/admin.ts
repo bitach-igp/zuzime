@@ -1,5 +1,5 @@
-// /admin/fx/rates (T-0512, REQ-ADM-003, ADR-013): finance reads the rate history, proposes a manual rate
-// and gives the second approval, all through the API with a staff token whose SSO roles include
+// /admin/fx/rates (T-0512, REQ-ADM-003, ADR-013): finance reads the open proposals and the rate history, proposes a manual rate,
+// withdraws its own or gives the second approval, all through the API with a staff token whose SSO roles include
 // finance. The rate travels as a decimal string with up to six places; the service keeps the integer.
 import { DomainError } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
@@ -41,7 +41,7 @@ export function fxAdminHandlers(rates: RateService): Record<string, Handler> {
     listAdminFxRates: route(async (req) => {
       requireStaff(req);
       const pair = pairParam(req.query['pair'] ?? 'USD/ILS');
-      const [current, items] = await Promise.all([rates.current(pair, req.now), rates.history(pair)]);
+      const [current, items] = await Promise.all([rates.current(pair, req.now), rates.listing(pair, req.now)]);
       return ok({ pair, ...(current ? { current: rateBody(current) } : {}), items: items.map((r) => rateBody(r)) });
     }),
     proposeAdminFxRate: route(async (req) => {
