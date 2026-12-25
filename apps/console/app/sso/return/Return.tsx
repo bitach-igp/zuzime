@@ -12,6 +12,7 @@ const LINES: Record<Exclude<ReturnOutcome, 'signed_in'>, CopyKey> = {
   refused: 'sso.refused',
   unavailable: 'sso.unavailable',
   off: 'sso.off',
+  tooMany: 'sso.tooMany',
   link_refused: 'sso.link.refused',
   link_unavailable: 'sso.link.unavailable',
   link_unconfirmed: 'sso.link.unconfirmed',

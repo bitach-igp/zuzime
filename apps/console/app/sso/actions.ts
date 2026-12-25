@@ -2,19 +2,21 @@
 // Institution sign-in server actions (T-1814): the start sets the API's binding cookie on the console's own origin, and the exchange
 // writes the token pair into httpOnly cookies, so the pair never reaches page script. The link start (T-1815) is for the signed-in
 // staff member alone: the person, the institution and the step-up all come from this request's session, never from the caller.
+// The start and the exchange carry the browser's address for the API's per-address limit (T-2154); it is never returned, logged or stored.
 import { isUuidShape } from '@zuz/domain';
 import { createClient } from '@zuz/sdk';
-import { cookies } from 'next/headers';
-import { API_TIMEOUT_MS, codeOf, institutionApi, statusOf } from '../../src/api.ts';
+import { cookies, headers } from 'next/headers';
+import { API_TIMEOUT_MS, browserIp, codeOf, forwardingFetch, institutionApi, statusOf } from '../../src/api.ts';
 import { getConfig } from '../../src/config.ts';
 import { requestContext } from '../../src/request.ts';
 import { cookieOptions, cookieWrites, DEVICE_COOKIE, DEVICE_COOKIE_SECONDS, STEP_UP_COOKIE } from '../../src/session.ts';
 import { bindingCookie, isIdpAddress, type LinkError, type SsoError, type SsoResult } from '../../src/sso.ts';
 
-/** An answer the API did not give, or a failure of its own, is unavailable; FEATURE_OFF is off; every other answer is a refusal. */
+/** An answer the API did not give, or a failure of its own, is unavailable; a 429 is too many tries; FEATURE_OFF is off; every other answer is a refusal. */
 function errorOf(e: unknown): SsoError {
   const status = statusOf(e);
   if (status === undefined || status >= 500) return 'unavailable';
+  if (status === 429) return 'tooMany';
   return codeOf(e) === 'FEATURE_OFF' ? 'off' : 'refused';
 }
 
@@ -24,7 +26,6 @@ function linkErrorOf(e: unknown): LinkError {
   if (codeOf(e) === 'UNAUTHENTICATED') return 'signed_out';
   if (status === 404) return 'off';
   if (status === 409) return 'already';
-  if (status === 429) return 'tooMany';
   return errorOf(e);
 }
 
@@ -39,6 +40,11 @@ function keepingCookies(): { fetch: typeof fetch; cookies: () => string[] } {
     },
     cookies: () => setCookies,
   };
+}
+
+/** `base` (the global `fetch` without one) sending the address this server's proxy saw for the browser; unchanged when there is none. */
+async function asBrowser(base?: typeof fetch): Promise<typeof fetch> {
+  return forwardingFetch(base, browserIp((await headers()).get('x-forwarded-for'))) ?? fetch;
 }
 
 /** Sets the start's binding cookie on the console's own origin and answers the IdP address; an answer without both is refused. */
@@ -62,7 +68,7 @@ export async function startSso(institutionId: string, challenge: string): Promis
   const kept = keepingCookies();
   let started;
   try {
-    started = await createClient({ baseUrl: cfg.CONSOLE_API_URL, timeoutMs: API_TIMEOUT_MS, fetch: kept.fetch }).post('/institutions/{id}/sso/start', { path: { id: institutionId }, body: { deviceId: device, challenge } });
+    started = await createClient({ baseUrl: cfg.CONSOLE_API_URL, timeoutMs: API_TIMEOUT_MS, fetch: await asBrowser(kept.fetch) }).post('/institutions/{id}/sso/start', { path: { id: institutionId }, body: { deviceId: device, challenge } });
   } catch (e) {
     return { ok: false, error: errorOf(e) };
   }
@@ -93,7 +99,7 @@ export async function exchangeSso(code: string, verifier: string): Promise<SsoRe
   const cfg = getConfig();
   let session;
   try {
-    session = await createClient({ baseUrl: cfg.CONSOLE_API_URL, timeoutMs: API_TIMEOUT_MS }).post('/sso/exchange', { body: { code, verifier } });
+    session = await createClient({ baseUrl: cfg.CONSOLE_API_URL, timeoutMs: API_TIMEOUT_MS, fetch: await asBrowser() }).post('/sso/exchange', { body: { code, verifier } });
   } catch (e) {
     return { ok: false, error: errorOf(e) };
   }
