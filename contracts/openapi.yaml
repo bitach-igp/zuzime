@@ -1917,7 +1917,9 @@ paths:
         while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with
         `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same
         key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote;
-        409 QUOTE_EXPIRED means no transfer was or will be made from it, and the payer's own quote is spent by the refusal. A replay names
+        409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used
+        under another key), and the refusal spends the payer's own unused quote. 422 VALIDATION_FAILED for an amount too large to store, as
+        asked or once converted. A replay names
         the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
       parameters:
         - { $ref: "#/components/parameters/IdempotencyKey" }

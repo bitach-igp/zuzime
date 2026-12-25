@@ -36,6 +36,7 @@ import type { PostgresLedger } from '../ledger/post.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import { assertMayLoad, CANNOT_LOAD } from '../wallet/load-permission.ts';
+import { MAX_MINOR, tooLarge } from '../wallet/load-pricing.ts';
 import { anyClosed } from '../wallet/member-closed.ts';
 import { closedKeySubject } from '../wallet/per-diem-send-store.ts';
 import type { RateService } from './rates.ts';
@@ -46,8 +47,6 @@ export const QUOTE_TTL_MS = 30_000;
 /** New quotes a minute for each caller (T-2060), and the bucket they are counted in. */
 export const QUOTES_PER_MINUTE = 30;
 const QUOTE_BUCKET = 'fx.quote_rate_bucket';
-/** The largest amount a `bigint` column holds. */
-const MAX_MINOR = 9_223_372_036_854_775_807n;
 /** Why a hedged conversion is unresolved: the vendor gave no definite answer; nothing to price a settlement from; or the replay itself threw (a fill may exist). */
 const SUMMARY: Record<UnclearReason, (transferId: string, provider: string) => string> = {
   vendor_unanswered: (id, provider) => `Conversion ${id} asked of ${provider} and unanswered; the reserve is held until a definite vendor answer`,
@@ -1170,8 +1169,6 @@ function parse(body: unknown): { from: Money; to: Currency } {
   if (b.to === from.currency) throw new DomainError('VALIDATION_FAILED', 'Pick a different currency to convert to');
   return { from, to: b.to };
 }
-
-const tooLarge = (): DomainError => new DomainError('VALIDATION_FAILED', 'The amount is too large');
 
 /** One quote key names one use: a conversion, or a load of one member. */
 function sameUse(h: HeldQuote, loadFor: string | undefined): HeldQuote {

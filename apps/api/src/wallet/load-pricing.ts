@@ -37,6 +37,10 @@ export interface ParseDeps {
   hostedPayer?: HostedPayer | undefined;
 }
 
+/** The largest amount a `bigint` column holds (T-2060). */
+export const MAX_MINOR = 9_223_372_036_854_775_807n;
+export const tooLarge = (): DomainError => new DomainError('VALIDATION_FAILED', 'The amount is too large');
+
 /**
  * The conversion a load into another purse settles at: the club rate, less the purse owner's plan markup,
  * like every conversion (ADR-007, ADR-014 decision 2). At the mid rate a load through the other purse would
@@ -50,6 +54,7 @@ export async function price(d: PricingDeps, input: LoadInput, now: Date, workflo
   const rate = await d.rates.rateFor(input.amount.currency, purse, now);
   const markupBps = await d.markups.markupFor(input.memberPartyId);
   const gross = money(applyRate(input.amount.minor, rate.rateScaled), purse);
+  if (gross.minor > MAX_MINOR) throw tooLarge();
   const received = sub(gross, applyBps(gross, markupBps));
   if (received.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'The amount is too small to convert');
   return { received, rateId: rate.rateId, rateVersion: rate.version, rateScaled: rate.rateScaled, markupBps };
@@ -157,6 +162,7 @@ export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): 
     throw new DomainError('VALIDATION_FAILED', 'amount must be { minor, currency } in USD or ILS');
   }
   if (amount.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'Amount must be positive');
+  if (amount.minor > MAX_MINOR) throw tooLarge();
   if (b.paymentMethodId !== undefined && typeof b.paymentMethodId !== 'string') throw new DomainError('VALIDATION_FAILED', 'paymentMethodId must be a string');
   if (b.purseCurrency !== undefined && !PURSE_CURRENCIES.includes(b.purseCurrency as Currency)) throw new DomainError('VALIDATION_FAILED', `purseCurrency must be one of ${PURSE_CURRENCIES.join(', ')}`);
   if (b.quoteId !== undefined && (typeof b.quoteId !== 'string' || !b.quoteId)) throw new DomainError('VALIDATION_FAILED', 'quoteId must be a string', { field: 'quoteId' });

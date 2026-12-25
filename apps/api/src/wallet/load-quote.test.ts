@@ -149,6 +149,21 @@ describe('the shown markup and total are the charged ones', () => {
       expect(res.status, minor).toBe(422);
       expect(res.body).toMatchObject({ code: 'VALIDATION_FAILED' });
     }
+    // Shekels over the bound convert to dollars under it, so the amount as asked is what is refused.
+    const shekels = await quote('q-huge-ils', { from: { minor: '9223372036854775808', currency: 'ILS' }, to: 'USD' });
+    expect(shekels.status).toBe(422);
+    expect(shekels.body).toMatchObject({ code: 'VALIDATION_FAILED' });
+  });
+
+  it('a load of more than the books can hold is refused as invalid and no transfer is made', async () => {
+    // Over the largest stored amount as asked, and only once converted.
+    const cases = [['as-asked', '9223372036854775808', 'USD'], ['converted', '9000000000000000000', 'ILS']] as const;
+    for (const [name, minor, purseCurrency] of cases) {
+      const res = await load({ amount: { minor, currency: 'USD' }, purseCurrency }, `load-huge-${name}`);
+      expect(res.status, name).toBe(422);
+      expect(res.body).toMatchObject({ code: 'VALIDATION_FAILED' });
+      expect(await byKey(`load-huge-${name}`), name).toBeUndefined();
+    }
   });
 
   it('a member gets 30 new quotes a minute, and a replay is not counted', async () => {
