@@ -32,6 +32,30 @@ export function conciergeContract(name: string, make: () => ConciergePort, opts:
       expect(full.status).not.toBe('closed');
     });
 
+    it('a case and its messages carry an id, a state, a time and a text, for the member it was opened for', async () => {
+      const port = make();
+      const c = await port.openCase({ kind: 'help', memberId: 'm1', summary: 'hi', locale: 'en' }, 'c-5');
+      await port.addMessage(c.caseId, 'more', 'm-2');
+      const full = await port.getCase(c.caseId);
+      expect(full).toMatchObject({ caseId: c.caseId, memberId: 'm1' });
+      expect(['open', 'in_progress', 'resolved', 'closed']).toContain(full.status);
+      expect(Number.isNaN(Date.parse(full.openedAt))).toBe(false);
+      expect(full.messages.length).toBeGreaterThan(0);
+      for (const m of full.messages) {
+        expect(m.messageId).toEqual(expect.any(String));
+        expect(m.text).toEqual(expect.any(String));
+        expect(Number.isNaN(Date.parse(m.at))).toBe(false);
+      }
+    });
+
+    it('a repeated message key answers the first message and adds it once', async () => {
+      const port = make();
+      const c = await port.openCase({ kind: 'help', memberId: 'm1', summary: 'hi', locale: 'en' }, 'c-6');
+      const first = await port.addMessage(c.caseId, 'once', 'm-3');
+      expect(await port.addMessage(c.caseId, 'once', 'm-3')).toEqual(first);
+      expect((await port.getCase(c.caseId)).messages.filter((m) => m.text === 'once')).toHaveLength(1);
+    });
+
     it('unknown cases are typed errors', async () => {
       await expect(make().getCase('nope')).rejects.toBeInstanceOf(ConciergeError);
     });

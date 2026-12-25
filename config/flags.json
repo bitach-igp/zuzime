@@ -354,7 +354,7 @@
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "A member states their recipient category and Israel connection (GET/PATCH /me/recipient-profile)",
-    "turnOnTrigger": "Owner confirms phase 1 scope (T-1106) and the identity migration 0009 is applied on real Postgres"
+    "turnOnTrigger": "Owner confirms phase 1 scope (T-1106) and the identity migration 0009 is applied on real Postgres; before the flag is turned on: the privacy manifest entry in apps/mobile/app.json for its data, a native build with it, and both store forms (docs/setup/mobile-release.md section 7)"
   },
   {
     "key": "phase1.recipientContext",
@@ -375,7 +375,7 @@
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "Staff review of a recipient's qualification: a member asks for a review, compliance staff decide (verified, rejected, needs_more); gates no money (T-1107)",
-    "turnOnTrigger": "Owner decides evidence kinds and who may decide (T-1112), the evidence list in code is filled, and the identity migration 0011 is applied on real Postgres"
+    "turnOnTrigger": "Owner decides evidence kinds and who may decide (T-1112), the evidence list in code is filled, and the identity migration 0011 is applied on real Postgres; before the flag is turned on: the privacy manifest entry in apps/mobile/app.json for its data, a native build with it, and both store forms (docs/setup/mobile-release.md section 7)"
   },
   {
     "key": "phase1.qualificationEvidence",

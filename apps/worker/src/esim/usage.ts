@@ -5,6 +5,7 @@
 // off, or because the provider refused it for good. A push that failed in a way that can pass leaves no mark, so the next poll asks again. The key names the order and the threshold. A process that stops between
 // the push and its mark can repeat it from a new process, since an adapter remembers keys only while its process lives.
 import { NotifyError, type EsimPort, type Market } from '@zuz/ports';
+import { leftPct } from '@zuz/api/addons/esim-usage';
 import type { Database } from '@zuz/api/db';
 import type { NoticeGate } from '@zuz/api/notify/gate';
 
@@ -52,11 +53,11 @@ export class EsimUsagePoller {
       report.polled += 1;
       try {
         const u = await this.esim(o.provider).getUsage(o.fulfilment.iccid);
-        const leftPct = u.totalMb === 0 ? 0 : Math.floor(((u.totalMb - u.usedMb) / u.totalMb) * 100);
+        const left = leftPct(u.usedMb, u.totalMb);
         const daysLeft = (Date.parse(u.expiresAt) - now.getTime()) / 86_400_000;
-        await this.db.query(`update addons.addon_order set fulfilment = fulfilment || $2::jsonb, updated_at = $3 where id = $1`, [o.id, JSON.stringify({ usedMb: u.usedMb, totalMb: u.totalMb, expiresAt: u.expiresAt, leftPct, polledAt: now.toISOString() }), now]);
+        await this.db.query(`update addons.addon_order set fulfilment = fulfilment || $2::jsonb, updated_at = $3 where id = $1`, [o.id, JSON.stringify({ usedMb: u.usedMb, totalMb: u.totalMb, expiresAt: u.expiresAt, leftPct: left, polledAt: now.toISOString() }), now]);
         const iccidLast4 = o.fulfilment.iccid.slice(-4);
-        if (leftPct < LOW_DATA_THRESHOLD_PCT && (await this.tell(o, 'low_data', 'esim.low_data', { leftPct: String(leftPct), iccidLast4 }, now, report))) report.lowData += 1;
+        if (left < LOW_DATA_THRESHOLD_PCT && (await this.tell(o, 'low_data', 'esim.low_data', { leftPct: String(left), iccidLast4 }, now, report))) report.lowData += 1;
         if (daysLeft <= EXPIRY_WARNING_DAYS && daysLeft > 0 && (await this.tell(o, 'expiring', 'esim.expiring', { days: String(Math.ceil(daysLeft)), iccidLast4 }, now, report))) report.expiring += 1;
       } catch {
         report.errors += 1; // provider hiccup: next poll retries; never alert the member on our error

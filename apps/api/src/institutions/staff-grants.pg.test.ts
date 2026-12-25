@@ -33,8 +33,10 @@ const NOW = new Date('2026-12-07T10:00:00Z');
 const INST = uuidv7(NOW);
 const BY = uuidv7(NOW);
 const SECOND = uuidv7(NOW);
+/** A test here makes one session wait for another, so the suite sets its own limit: a slow runner does not fail it. */
+const TEST_MS = 40_000;
 
-run('a removal and a grant of one person on real Postgres (T-1932)', () => {
+run('a removal and a grant of one person on real Postgres (T-1932)', { timeout: TEST_MS }, () => {
   let app: PgDatabase;
   let admin: PgDatabase;
   const roles = new Map<string, string[]>();

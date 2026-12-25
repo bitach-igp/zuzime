@@ -2877,6 +2877,53 @@ describe('TST-PAY-001 gated refusals on the pay actions (T-1754, REQ-AUTH-003)',
     expect([w.gate.get().pending, w.router.current()]).toEqual([false, here]);
   });
 
+  it.each([
+    ['send', 'closeConfirm'],
+    ['previewSend', 'closeConfirm'],
+    ['payRequest', 'leave'],
+    ['inviteRecipient', 'leave'],
+  ] as const)('%s: a refusal that comes after the screen was left (%s) opens no other screen', async (action, how) => {
+    for (const code of ['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const) {
+      let leave: () => void = () => undefined;
+      const w = await at(action, () => (leave(), gated(code)));
+      leave = () => w.m[how]();
+      await w.run();
+      expect([w.asked(), w.gate.get(), w.router.current()], code).toEqual([1, { pending: false }, '/pay']);
+    }
+  });
+
+  it('a per-diem send refused after its sheet was closed opens no other screen, and keeps what it has to say', async () => {
+    for (const code of ['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const) {
+      let leave: () => void = () => undefined;
+      const w = await diem(() => (leave(), gated(code)));
+      leave = () => w.m.closeConfirm();
+      await w.m.send();
+      expect([w.asked(), w.gate.get(), w.router.current()], code).toEqual([1, { pending: false }, '/pay']);
+      expect(w.outcome()?.kind, code).toBe('nothing_sent');
+    }
+  });
+
+  it('a per-diem retry refused after its screen was left opens no other screen', async () => {
+    for (const code of ['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const) {
+      let first = true;
+      let leave: () => void = () => undefined;
+      const w = await diem(() => (first ? ((first = false), new Error('lost')) : (leave(), gated(code))));
+      await w.m.send();
+      leave = w.closeNotice;
+      await w.m.diemRetry();
+      expect([w.asked(), w.gate.get(), w.router.current()], code).toEqual([2, { pending: false }, '/pay']);
+    }
+  });
+
+  it('a press on the screen after an earlier visit of it was left goes to the consent screen as before', async () => {
+    const w = await at('send', () => gated('CONSENT_REQUIRED'));
+    w.m.closeConfirm();
+    w.m.leave();
+    w.m.openConfirm();
+    await w.run();
+    expect(w.router.current()).toBe(consentAt(BACK.send));
+  });
+
   it('a send refused for consent and pressed again after accepting goes out once, under the same key', async () => {
     const x = fakePay({ fail: () => gated('CONSENT_REQUIRED') });
     const gate = createConsentGate();
@@ -2952,14 +2999,14 @@ describe('TST-PAY-001 gated refusals on the pay actions (T-1754, REQ-AUTH-003)',
     const sends = createPerDiemSends({ api: api as never, openSends: createOpenSends({ getItem: (k) => items.get(k) ?? null, setItem: (k, v) => void items.set(k, v) }), session, locks });
     const gate = createConsentGate();
     const w = model(fakePay().api, { gate, perDiem: { api: api as never, sends } }, { recipient: BOB, amountText: '50', source: 'e1' });
-    w.m.diemOpen();
+    const closeNotice = w.m.diemOpen();
     await w.m.load();
     await w.m.loadPerDiems();
     const outcome = () => {
       const lock = w.m.store.get().lock;
       return lock && lock.state !== 'signed_out' ? lock.kept?.outcome : undefined;
     };
-    return { ...w, gate, outcome, asked: () => asked };
+    return { ...w, gate, outcome, closeNotice, asked: () => asked };
   }
   const BACK_DIEM = `/pay/confirm?to=${BOB}&amount=50&currency=USD&from=e1`;
 

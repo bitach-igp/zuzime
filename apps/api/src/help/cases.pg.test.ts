@@ -4,12 +4,13 @@
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
+import type { ConciergeCase } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
-import { HelpCases } from './cases.ts';
+import { HelpCases, type HelpCasesDeps } from './cases.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
@@ -21,6 +22,7 @@ run('help cases opened at once on real Postgres', () => {
   let appDb: PgDatabase;
   let host: SimulatorHost;
   let cases: HelpCases;
+  let deps: HelpCasesDeps;
 
   beforeAll(async () => {
     owner = createPgDatabase(ownerUrl!, { max: 4 });
@@ -28,7 +30,8 @@ run('help cases opened at once on real Postgres', () => {
     expect((await appDb.query<{ u: string }>('select current_user as u')).rows[0]!.u).toBe('club_app');
     host = new SimulatorHost();
     freshSimulatorIds([host]);
-    cases = new HelpCases({ db: appDb, port: host.simulators.concierge, provider: 'simulator', market: 'IL', flags: new StaticFlags(undefined, { 'concierge.partner': true }), clock: () => new Date(), pii: createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) }) });
+    deps = { db: appDb, port: host.simulators.concierge, provider: 'simulator', market: 'IL', flags: new StaticFlags(undefined, { 'concierge.partner': true }), clock: () => new Date(), pii: createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) }) };
+    cases = new HelpCases(deps);
   }, 60_000);
   afterAll(async () => { await owner.close(); await appDb.close(); });
 
@@ -63,6 +66,31 @@ run('help cases opened at once on real Postgres', () => {
     return both;
   }
   const open = (member: string, key: string) => () => cases.open(member, { kind: 'help', message: 'Where is my card?' }, key);
+
+  it('the state on our row follows each answer that names the member, and no other (T-2179)', async () => {
+    const m = uuidv7();
+    const real = host.simulators.concierge;
+    let answer: Partial<ConciergeCase> = {};
+    const scripted = new HelpCases({ ...deps, port: { openCase: (i, k) => real.openCase(i, k), addMessage: (c, t, k) => real.addMessage(c, t, k), getCase: async (id) => ({ ...(await real.getCase(id)), ...answer }) } });
+    const state = async (id: string): Promise<string> => (await owner.query<{ state: string }>('select state from ops.help_case where id = $1', [id])).rows[0]!.state;
+    const { caseId } = await scripted.open(m, { kind: 'help', message: 'Where is my card?' }, 'key-state-1');
+    for (const [next, after] of [
+      [{ status: 'in_progress' }, 'in_progress'],
+      [{ memberId: '', status: 'closed' }, 'in_progress'],
+      [{ memberId: '', status: 'resolved' }, 'in_progress'],
+      [{ status: 'resolved' }, 'resolved'],
+      [{ memberId: '', status: 'open' }, 'resolved'],
+      [{ status: 'closed' }, 'closed'],
+    ] as const) {
+      answer = next;
+      await scripted.get(m, caseId);
+      expect(await state(caseId), JSON.stringify(next)).toBe(after);
+    }
+    const other = await scripted.open(m, { kind: 'help', message: 'Where is my card?' }, 'key-state-2');
+    answer = { memberId: uuidv7(), status: 'resolved' };
+    expect((await scripted.get(m, other.caseId)).messages).toEqual([]);
+    expect(await state(other.caseId)).toBe('closed');
+  }, 30_000);
 
   it('two opens at once on one key make one partner case', async () => {
     const m = uuidv7();

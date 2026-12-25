@@ -2,6 +2,7 @@
 // member's account (closure.ts) or, when it came after the account closed, by its refusal (load-closed.ts). While such a refund is under way, and once it
 // was made, no journal of the load is corrected (approvals/ledger-correction.ts).
 import type { SqlClient } from '../db.ts';
+import { getMarker } from '../ops/workflow-marker.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
 
 export const CLOSURE_REFUND_PREFIX = 'closure:';
@@ -21,6 +22,16 @@ export const STUCK_REFUND_REASONS = ['refund_not_sent', 'refund_unlinked', 'refu
 export type StuckRefundReason = (typeof STUCK_REFUND_REASONS)[number];
 /** The key of the case of a refund, one for each reason: the nightly `refund-recon` and the worker's sweep (refund-follow.ts) open the same one. */
 export const refundCaseKey = (market: string, refundTransferId: string, reason: string): string => `refund-recon:${market}:${refundTransferId}:${reason}`;
+
+/**
+ * A closure's refund the provider cannot make (T-2132) is marked once, by a write-once marker of this kind on the refund's transfer, and finance get a
+ * case of the same name. From then on no run sends it to the provider, and no run gives its set-aside back on a refusal. One marked with no reference
+ * is left to finance; one that another run got a reference for is still read at the provider.
+ */
+export const BY_HAND_MARKER = 'closure_refund_by_hand';
+export const BY_HAND_CASE = 'closure_refund_by_hand';
+export const byHandCaseKey = (refundTransferId: string): string => `${BY_HAND_CASE}:${refundTransferId}`;
+export const paidByHand = async (db: SqlClient, refundTransferId: string): Promise<boolean> => (await getMarker(db, BY_HAND_MARKER, refundTransferId)) !== undefined;
 
 export interface LoadRefund {
   id: string;

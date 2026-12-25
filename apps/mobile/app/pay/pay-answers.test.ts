@@ -1,7 +1,7 @@
 // T-1967 (REQ-PAY-001, REQ-PAY-004, REQ-PAY-005): an answer about a recipient, a preview or a request is used only for what is on the screen.
 import { describe, expect, it } from 'vitest';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
-import type { PayApi } from '../../src/api.ts';
+import type { PayApi, Transfer } from '../../src/api.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { createUnansweredAsks, READ_MS, type UnansweredAsks } from '../../src/unanswered-asks.ts';
 import { createPayModel, type PayDeps } from './pay.model.ts';
@@ -700,4 +700,69 @@ describe('T-1967 any order of two requests with different details', () => {
     }
     expect(Math.min(counts.made, counts.refused, counts.free)).toBeGreaterThan(50);
   }, 20_000);
+});
+
+describe("TST-PAY-003, TST-PAY-005 one key for a held send's cancel until the server answers (T-2206)", () => {
+  const amount = { minor: '60000', currency: 'ILS' as const };
+  const heldSend = (id: string): Transfer => ({ id, state: 'pending_hold', amount, holdReleasesAt: '2026-11-11T09:00:00Z' });
+  const cancelled = async (id: string): Promise<Transfer> => ({ id, state: 'cancelled', amount });
+  const throws = (e: unknown) => async (): Promise<Transfer> => {
+    throw e;
+  };
+  const lost = throws(new TypeError('Network request failed'));
+
+  /** One API client; `open` is another sheet showing a held send, `answer` is what the next cancel gets. */
+  function world() {
+    const cancels: string[] = [];
+    let next: (id: string) => Promise<Transfer> = lost;
+    const pay = {
+      cancelTransfer: (id: string, key: string) => (cancels.push(`${id} ${key}`), next(id)),
+      listAccounts: async () => ({ items: [] }),
+      listRequests: async () => ({ items: [] }),
+    } as unknown as PayApi;
+    let k = 0;
+    const open = (id = 't-1') => {
+      const m = createPayModel({ pay, router: memoryRouter('/pay'), newKey: () => `key-${++k}`, now: () => new Date(0), me: ME });
+      m.store.patch({ result: heldSend(id) });
+      return m;
+    };
+    return { cancels, open, answer: (f: typeof next) => void (next = f) };
+  }
+
+  it.each([
+    ['no answer', lost],
+    ['a timeout', throws(refusal('PROVIDER_UNAVAILABLE', 408))],
+    ['a 500', throws(refusal('PROVIDER_UNAVAILABLE', 500))],
+    ['a 503', throws(refusal('PROVIDER_UNAVAILABLE', 503))],
+  ])('after %s, the next tries send the same key, also from a sheet opened again', async (_name, failure) => {
+    const w = world();
+    w.answer(failure);
+    const first = w.open();
+    await first.cancelHold();
+    await first.cancelHold();
+    first.closeConfirm();
+    await w.open().cancelHold();
+    expect(w.cancels).toEqual(['t-1 key-1', 't-1 key-1', 't-1 key-1']);
+  });
+
+  it.each([
+    ['a 200', cancelled],
+    ['a 409', throws(refusal('IDEMPOTENCY_CONFLICT', 409))],
+  ])('%s ends the key: a later cancel has a new one', async (_name, answer) => {
+    const w = world();
+    await w.open().cancelHold();
+    w.answer(answer);
+    await w.open().cancelHold();
+    w.answer(lost);
+    await w.open().cancelHold();
+    expect(w.cancels).toEqual(['t-1 key-1', 't-1 key-1', 't-1 key-2']);
+  });
+
+  it('another transfer never shares the key', async () => {
+    const w = world();
+    await w.open('t-1').cancelHold();
+    await w.open('t-2').cancelHold();
+    await w.open('t-1').cancelHold();
+    expect(w.cancels).toEqual(['t-1 key-1', 't-2 key-2', 't-1 key-1']);
+  });
 });

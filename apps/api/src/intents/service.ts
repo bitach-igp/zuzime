@@ -21,6 +21,7 @@
 // row; the database makes no transfer under the key of a rejected or expired intent (ledger/0067); a card change
 // being applied holds the intent for CARD_CHANGE_WINDOW_MS at most. The request that comes second answers
 // IDEMPOTENCY_CONFLICT and changes nothing.
+// The end of a grant declines its pending proposals by the same rule as a member's decline (`oauth/grants.ts`, T-2172).
 import { createHash } from 'node:crypto';
 import { DomainError, ERROR_CODES, fromWire, isUuidShape, toWire, uuidv7, type ErrorCode, type Money } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
@@ -32,6 +33,7 @@ import { requireStepUp } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { CardStatus } from '@zuz/ports';
 import { shownLast4, type CardService } from '../cards/service.ts';
+import { closeIntents, INTENT_KEY_PREFIX, MONEY_STARTED_SQL as MONEY_STARTED } from '../oauth/grants.ts';
 import { P2P_FLAG } from '../p2p/handlers.ts';
 import type { P2pSendService } from '../p2p/send.ts';
 import type { TransferService, Transfer } from '../transfers/service.ts';
@@ -41,11 +43,8 @@ import type { LoadService, LoadView } from '../wallet/loads.ts';
 import { AGENT_PURCHASE_ACTION } from './purchase-end.ts';
 
 export const INTENT_TTL_MS = 24 * 3_600_000;
-const INTENT_KEY_PREFIX = 'intent:';
 /** How long a card change being applied keeps a decline and an expiry waiting when its approval never returns. */
 export const CARD_CHANGE_WINDOW_MS = 5 * 60_000;
-/** Money started under an intent's key: its transfer `t` is other than one that failed with nothing posted. */
-const MONEY_STARTED = `(t.state <> 'failed' or exists (select 1 from ledger.journal j where j.transfer_id = t.id))`;
 /** The money workflow's id for an approved intent (SEQ-04: start(transfer:{intentId})). */
 export const intentKey = (intentId: string): string => `${INTENT_KEY_PREFIX}${intentId}`;
 export type IntentKind = 'p2p' | 'load' | 'limit_change';
@@ -244,7 +243,7 @@ export class IntentService {
         throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent expired');
       }
       if (intent.kind === 'p2p') assertNotRestricted(principal, 'p2p_send', req.now);
-      if (!isCardPurchase(intent)) await this.grantAllows(intent.grantId);
+      if (!isCardPurchase(intent)) await this.grantAllows(intent);
     }
     const choice = intent.kind === 'load' ? loadChoice(req.body) : undefined;
     // The effect first: a refusal (limit, balance, eligibility, a funder's lock) throws before the intent is marked approved.
@@ -519,9 +518,12 @@ export class IntentService {
     else throw new DomainError('VALIDATION_FAILED', 'This proposal does not name a card; ask your assistant to propose it again');
   }
 
-  private async grantAllows(grantId: string): Promise<void> {
-    const g = await this.db.query<{ status: string; client_status: string }>('select g.status, c.status as client_status from agent.grant g join agent.client c on c.client_id = g.client_id where g.id = $1', [grantId]);
-    if (g.rows[0]?.status !== 'active' || g.rows[0].client_status !== 'active') throw new DomainError('AGENT_NOT_ALLOWED', 'The assistant is no longer allowed; the intent cannot be approved');
+  private async grantAllows(intent: PendingIntent): Promise<void> {
+    const g = await this.db.query<{ status: string; client_status: string }>('select g.status, c.status as client_status from agent.grant g join agent.client c on c.client_id = g.client_id where g.id = $1', [intent.grantId]);
+    if (g.rows[0]?.status === 'active' && g.rows[0].client_status === 'active') return;
+    // An end that came since this approval read the proposal declined it: the answer is the proposal's state.
+    await this.refuseClosed(intent.id);
+    throw new DomainError('AGENT_NOT_ALLOWED', 'The assistant is no longer allowed; the intent cannot be approved');
   }
 
   /**
@@ -532,13 +534,10 @@ export class IntentService {
     return this.db.transaction(async (tx) => {
       const row = (await tx.query<Row>('select * from agent.pending_intent where id = $1 for update', [id])).rows[0]!;
       if (row.status !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Intent is ${row.status}`);
-      // A statement of its own, after the lock: it sees every transfer made before it, and none is made while the lock is held.
+      const [status] = await closeIntents(tx, [id], now, by ?? null);
+      if (status) return status;
       const applying = row.applying_until !== null && new Date(row.applying_until).getTime() > now.getTime();
-      if (applying) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent is being approved');
-      if (await this.moneyStartedAt(tx, id)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent is approved');
-      const status = new Date(row.expires_at).getTime() <= now.getTime() ? 'expired' : 'rejected';
-      await tx.query('update agent.pending_intent set status = $2, decided_at = $3, decided_by = $4 where id = $1', [id, status, now, status === 'rejected' ? (by ?? null) : null]);
-      return status;
+      throw new DomainError('IDEMPOTENCY_CONFLICT', applying ? 'Intent is being approved' : 'Intent is approved');
     });
   }
 

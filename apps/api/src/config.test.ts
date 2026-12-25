@@ -6,9 +6,11 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { PORTS } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
-import { assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, staffAuthPasskeyConfig, simulatorFlagViolations, wireOrgSso, socialConfigured } from './config.ts';
+import { absentTemplates, TEMPLATES_LEFT_OUT, assertAuthNotSimulated, assertDocumentKek, assertNoLiveFlagOnSimulator, assertOrgSsoAgreement, authPasskeyConfig, buildOrgSso, loadApiConfig, loadWorkerConfig, parseFxProviders, PORT_FLAGS, staffAuthPasskeyConfig, simulatorFlagViolations, wireOrgSso, socialConfigured } from './config.ts';
 import type { SqlClient } from './db.ts';
 import { createRegistry, overridesFromConfig } from './registry.ts';
+import { loadRegistry } from './billing/capabilities.ts';
+import { loadNoticeCopy, templatesFor } from './notify/copy.ts';
 
 const SIGNING_JWK = '{"kty":"EC","crv":"P-256","x":"x","y":"y","d":"super-secret-d"}';
 const DATA_KEY = randomBytes(32).toString('base64');
@@ -402,7 +404,12 @@ const APPLE_KEY = generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey.
 const RSA_PEM = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 const GOOGLE_SECRET = 'google-secret-do-not-print';
 const AIRALO_SECRET = 'airalo-secret-do-not-print';
-const SES_COPY = '{"auth.otp":{"en":{"subject":"Code","html":"<p>{{code}}</p>","text":"{{code}}"},"he":{"subject":"קוד","html":"<p>{{code}}</p>"}}}';
+const copy = loadNoticeCopy();
+/** A template map as a provider binding takes it: every name the copy has for the channel holds `value` (T-2174), and `more` stands over them. */
+const mapOf = (channel: 'sms' | 'push' | 'email', value: unknown, more: Record<string, unknown> = {}) => JSON.stringify({ ...Object.fromEntries(templatesFor(copy, channel).map((n) => [n, value])), ...more });
+const SMS_CODE = { en: 'Code {{code}}', he: 'קוד {{code}}' };
+const SMS_MAP = mapOf('sms', { en: 't', he: 't' }, { 'auth.otp': SMS_CODE });
+const SES_COPY = mapOf('email', { en: { subject: 's', html: 'h' }, he: { subject: 's', html: 'h' } }, { 'auth.otp': { en: { subject: 'Code', html: '<p>{{code}}</p>', text: '{{code}}' }, he: { subject: 'קוד', html: '<p>{{code}}</p>' } } });
 const SETS: Record<string, { choose: Record<string, string>; keys: Record<string, string> }> = {
   airalo: {
     choose: { PROVIDER_ESIM: 'airalo' },
@@ -443,11 +450,11 @@ const SETS: Record<string, { choose: Record<string, string>; keys: Record<string
   },
   twilio: {
     choose: { PROVIDER_NOTIFY_SMS: 'twilio' },
-    keys: { TWILIO_ACCOUNT_SID: 'ACdo-not-print', TWILIO_AUTH_TOKEN: 'twilio-token-do-not-print', TWILIO_FROM_SMS: '+12025550100', TWILIO_TEMPLATES: '{"auth.otp":{"en":"Code {{code}}","he":"קוד {{code}}"}}' },
+    keys: { TWILIO_ACCOUNT_SID: 'ACdo-not-print', TWILIO_AUTH_TOKEN: 'twilio-token-do-not-print', TWILIO_FROM_SMS: '+12025550100', TWILIO_TEMPLATES: SMS_MAP },
   },
   postmark: {
     choose: { PROVIDER_NOTIFY_EMAIL: 'postmark' },
-    keys: { POSTMARK_SERVER_TOKEN: 'postmark-token-do-not-print', POSTMARK_FROM: 'club@zuz.example', POSTMARK_TEMPLATES: '{"auth.otp":{"en":"otp-en","he":"otp-he"}}' },
+    keys: { POSTMARK_SERVER_TOKEN: 'postmark-token-do-not-print', POSTMARK_FROM: 'club@zuz.example', POSTMARK_TEMPLATES: mapOf('email', { en: 't-en', he: 't-he' }, { 'auth.otp': { en: 'otp-en', he: 'otp-he' } }) },
   },
   // T-1152: AWS adapters. Plain values only (the task IAM role signs); the configuration-set keys are optional and not in these sets.
   ses: {
@@ -456,11 +463,11 @@ const SETS: Record<string, { choose: Record<string, string>; keys: Record<string
   },
   'eum-sms': {
     choose: { PROVIDER_NOTIFY_SMS: 'eum-sms' },
-    keys: { EUM_REGION: 'us-east-1', EUM_ORIGINATION_IDENTITY: 'pool-0123456789abcdef', EUM_SMS_TEMPLATES: '{"auth.otp":{"en":"Code {{code}}","he":"קוד {{code}}"}}' },
+    keys: { EUM_REGION: 'us-east-1', EUM_ORIGINATION_IDENTITY: 'pool-0123456789abcdef', EUM_SMS_TEMPLATES: SMS_MAP },
   },
   expo: {
     choose: { PROVIDER_NOTIFY_PUSH: 'expo' },
-    keys: { EXPO_ACCESS_TOKEN: 'expo-token-do-not-print', EXPO_TEMPLATES: '{"auth.otp":{"title":{"en":"Code","he":"קוד"},"body":{"en":"{{code}}","he":"{{code}}"}}}' },
+    keys: { EXPO_ACCESS_TOKEN: 'expo-token-do-not-print', EXPO_TEMPLATES: mapOf('push', { title: { en: 't', he: 't' }, body: { en: 'b', he: 'b' } }, { 'auth.otp': { title: { en: 'Code', he: 'קוד' }, body: { en: '{{code}}', he: '{{code}}' } } }) },
   },
 };
 
@@ -763,7 +770,7 @@ describe('Stripe and notification provider choices (T-0041)', () => {
 
   it('parses the template maps into plain own-key objects', () => {
     const c = loadApiConfig({ ...env, ...SETS['twilio']!.keys, ...SETS['postmark']!.keys, ...SETS['expo']!.keys, ...SETS['stripe']!.keys });
-    expect(Object.keys(c.TWILIO_TEMPLATES ?? {})).toEqual(['auth.otp']);
+    expect(Object.keys(c.TWILIO_TEMPLATES ?? {}).sort()).toEqual(templatesFor(copy, 'sms').sort());
     expect(c.TWILIO_TEMPLATES?.['auth.otp']).toEqual({ en: 'Code {{code}}', he: 'קוד {{code}}' });
     expect(c.POSTMARK_TEMPLATES?.['auth.otp']).toEqual({ en: 'otp-en', he: 'otp-he' });
     expect(c.EXPO_TEMPLATES?.['auth.otp']?.title.he).toBe('קוד');
@@ -862,8 +869,8 @@ describe('AWS notification adapters: plain values, SES and End User Messaging SM
 
   it('refuses a template map over about 8 KB at boot, naming the key and never the copy', () => {
     const filler = (bytes: number) => 'x'.repeat(bytes);
-    const ses = (html: string) => JSON.stringify({ 'auth.otp': { en: { subject: 's', html }, he: { subject: 's', html } } });
-    const sms = (body: string) => JSON.stringify({ 'auth.otp': { en: body, he: body } });
+    const ses = (html: string) => mapOf('email', { en: { subject: 's', html: 'h' }, he: { subject: 's', html: 'h' } }, { 'auth.otp': { en: { subject: 's', html }, he: { subject: 's', html } } });
+    const sms = (body: string) => mapOf('sms', { en: 't', he: 't' }, { 'auth.otp': { en: body, he: body } });
     const under = { SES_TEMPLATES: ses(filler(3_500)), EUM_SMS_TEMPLATES: sms(filler(3_500)) };
     const over = { SES_TEMPLATES: ses(filler(4_500)), EUM_SMS_TEMPLATES: sms(filler(4_500)) };
     for (const [name, key] of [['ses', 'SES_TEMPLATES'], ['eum-sms', 'EUM_SMS_TEMPLATES']] as const) {
@@ -1395,8 +1402,8 @@ describe('staff passkey binding (T-1506)', () => {
 // T-1627 (b): a configured staff mailbox needs the three zuz_staff.* templates in the bound email vendor's map, or the process will not boot.
 describe('staff mail templates at boot (T-1627)', () => {
   const NAMES = ['zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued'];
-  const sesMap = (names: string[]) => JSON.stringify(Object.fromEntries(['auth.otp', ...names].map((n) => [n, { en: { subject: 's', html: '<p>h</p>' }, he: { subject: 's', html: '<p>h</p>' } }])));
-  const pmMap = (names: string[]) => JSON.stringify(Object.fromEntries(['auth.otp', ...names].map((n) => [n, { en: `${n}-en`, he: `${n}-he` }])));
+  const sesMap = (names: string[]) => JSON.stringify(Object.fromEntries([...templatesFor(copy, 'email'), ...names].map((n) => [n, { en: { subject: 's', html: '<p>h</p>' }, he: { subject: 's', html: '<p>h</p>' } }])));
+  const pmMap = (names: string[]) => JSON.stringify(Object.fromEntries([...templatesFor(copy, 'email'), ...names].map((n) => [n, { en: `${n}-en`, he: `${n}-he` }])));
   const withSes = (names: string[], extra: Record<string, string> = {}) => ({ ...env, ...SETS['ses']!.choose, ...SETS['ses']!.keys, SES_TEMPLATES: sesMap(names), ...extra });
   const withPm = (names: string[], extra: Record<string, string> = {}) => ({ ...env, ...SETS['postmark']!.choose, ...SETS['postmark']!.keys, POSTMARK_TEMPLATES: pmMap(names), ...extra });
   const MAILBOX = { STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example' };
@@ -1468,7 +1475,8 @@ describe('PROVIDER_AUTH_OTP, the one-time-code leg (T-1692)', () => {
     const noCode = { ...sms, EUM_SMS_TEMPLATES: '{"money.received":{"en":"a {{amount}}","he":"b {{amount}}"}}' };
     expect(keyIssues(thrown(() => loadApiConfig({ ...env, PROVIDER_AUTH_OTP: 'eum-sms', ...noCode })), 'EUM_SMS_TEMPLATES')).toContain('auth.otp');
     expect(() => loadApiConfig({ ...env, PROVIDER_AUTH_OTP: 'eum-sms', ...sms })).not.toThrow();
-    expect(() => loadApiConfig({ ...env, ...noCode })).not.toThrow(); // a sim leg asks nothing of the copy
+    const allButCode = JSON.stringify(Object.fromEntries(templatesFor(copy, 'sms').filter((n) => n !== 'auth.otp').map((n) => [n, { en: 't', he: 't' }])));
+    expect(() => loadApiConfig({ ...env, ...sms, EUM_SMS_TEMPLATES: allButCode })).not.toThrow(); // a sim leg asks nothing for the code
   });
 
   it('the cost guards: destination prefixes default to +972 and +1, and the daily and hourly caps have bounded defaults', () => {
@@ -1607,5 +1615,102 @@ describe('PROVIDER_EVENTS (T-1825, REQ-NOT-002)', () => {
 
   it('an unknown value is refused', () => {
     expect(thrown(() => loadApiConfig({ ...env, PROVIDER_EVENTS: 'svix' })).invalid.join(' ')).toContain('PROVIDER_EVENTS');
+  });
+});
+
+// T-2174 (REQ-NOT-001, REQ-AUTH-008): a process starts only when the template map of each provider it is bound to names every template the notice
+// copy has for that channel. The one-time code and the staff mails are asked for by their own rules.
+describe('notice templates at boot (TST-NOT-001, TST-AUTH-008, T-2174)', () => {
+  const flags = loadRegistry();
+  type Channel = 'sms' | 'push' | 'email';
+  const VALUE: Record<Channel, Record<string, unknown>> = {
+    sms: { twilio: { en: 'do-not-print', he: 'do-not-print' }, 'eum-sms': { en: 'do-not-print', he: 'do-not-print' } },
+    push: { expo: { title: { en: 'do-not-print', he: 'do-not-print' }, body: { en: 'do-not-print', he: 'do-not-print' } } },
+    email: { postmark: { en: 'do-not-print', he: 'do-not-print' }, ses: { en: { subject: 's', html: 'do-not-print' }, he: { subject: 's', html: 'do-not-print' } } },
+  };
+  const BOUND = [
+    ['sms', 'twilio', 'TWILIO_TEMPLATES'], ['sms', 'eum-sms', 'EUM_SMS_TEMPLATES'], ['push', 'expo', 'EXPO_TEMPLATES'],
+    ['email', 'ses', 'SES_TEMPLATES'], ['email', 'postmark', 'POSTMARK_TEMPLATES'],
+  ] as const;
+  const bound = (vendor: string, key: string, names: readonly string[], channel: Channel) => ({ ...env, ...SETS[vendor]!.choose, ...SETS[vendor]!.keys, [key]: JSON.stringify(Object.fromEntries(names.map((n) => [n, VALUE[channel][vendor]]))) });
+  const said = (e: ConfigError) => e.invalid.join('\n');
+  const times = (text: string, name: string) => text.split(new RegExp(`(?<![\\w.])${name.replaceAll('.', '\\.')}(?![\\w.])`)).length - 1;
+
+  for (const [channel, vendor, key] of BOUND) {
+    it(`${vendor}: a map with every name of the channel boots, an extra name too, and one name less stops the boot naming it and the setting`, () => {
+      const names = templatesFor(copy, channel);
+      expect(names.length).toBeGreaterThan(1);
+      for (const load of [loadApiConfig, loadWorkerConfig]) {
+        expect(() => load(bound(vendor, key, names, channel))).not.toThrow();
+        expect(() => load(bound(vendor, key, [...names, 'a.extra'], channel))).not.toThrow();
+      }
+      for (const gone of names.filter((n) => n !== 'auth.otp')) {
+        const rest = names.filter((n) => n !== gone);
+        for (const load of [loadApiConfig, loadWorkerConfig]) {
+          const e = thrown(() => load(bound(vendor, key, rest, channel)));
+          expect(e.invalid, gone).toEqual([expect.stringMatching(new RegExp(`^${key}: `))]);
+          expect(times(said(e), gone), gone).toBe(1);
+          for (const other of rest) expect(times(said(e), other), `${gone}: ${other}`).toBe(0);
+          expect(`${e.message} ${said(e)}`).not.toContain('do-not-print');
+        }
+      }
+    });
+  }
+
+  it('every absent name is listed, and each channel is judged on its own', () => {
+    const e = thrown(() => loadApiConfig({ ...bound('eum-sms', 'EUM_SMS_TEMPLATES', ['a.extra'], 'sms'), ...SETS['expo']!.choose, ...SETS['expo']!.keys, EXPO_TEMPLATES: JSON.stringify({ 'a.extra': VALUE.push['expo'] }) }));
+    for (const [channel, key] of [['sms', 'EUM_SMS_TEMPLATES'], ['push', 'EXPO_TEMPLATES']] as const) {
+      const line = e.invalid.filter((m) => m.startsWith(`${key}: `));
+      expect(line).toHaveLength(1);
+      for (const name of templatesFor(copy, channel)) if (name !== 'auth.otp') expect(times(line[0]!, name), `${key} ${name}`).toBe(1);
+    }
+  });
+
+  it('the maps of the copy as built today pass, all channels at once, with the staff mails and the real one-time-code leg', () => {
+    const staff = ['zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued'].map((n) => [n, VALUE.email['ses']]);
+    const own = (channel: Channel) => Object.entries(copy.templates).flatMap(([name, parts]) => (parts[channel] ? [[name, parts[channel]] as const] : []));
+    const all = {
+      ...env, ...Object.assign({}, ...['eum-sms', 'ses', 'expo'].map((n) => ({ ...SETS[n]!.choose, ...SETS[n]!.keys }))), PROVIDER_AUTH_OTP: 'eum-sms', STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example',
+      EUM_SMS_TEMPLATES: JSON.stringify(Object.fromEntries(own('sms'))), SES_TEMPLATES: JSON.stringify(Object.fromEntries([...own('email'), ...staff])), EXPO_TEMPLATES: JSON.stringify(Object.fromEntries(own('push'))),
+    };
+    for (const load of [loadApiConfig, loadWorkerConfig]) expect(() => load(all)).not.toThrow();
+  });
+
+  it('a channel on the simulator asks for nothing, even with a whole provider set beside it', () => {
+    for (const [channel, vendor, key] of BOUND) {
+      const raw: Record<string, string> = bound(vendor, key, ['a.extra'], channel);
+      for (const port of Object.keys(SETS[vendor]!.choose)) raw[port] = 'sim';
+      for (const load of [loadApiConfig, loadWorkerConfig]) expect(() => load(raw), vendor).not.toThrow();
+    }
+  });
+
+  it('the one-time code is asked for only by the leg that sends it, and no name is told twice', () => {
+    const rest = templatesFor(copy, 'sms').filter((n) => n !== 'auth.otp');
+    const simLeg = bound('eum-sms', 'EUM_SMS_TEMPLATES', rest, 'sms');
+    expect(() => loadApiConfig(simLeg)).not.toThrow();
+    const real = thrown(() => loadApiConfig({ ...bound('eum-sms', 'EUM_SMS_TEMPLATES', rest.slice(1), 'sms'), PROVIDER_AUTH_OTP: 'eum-sms' }));
+    expect([times(said(real), 'auth.otp'), times(said(real), rest[0]!)]).toEqual([1, 1]);
+
+    const emails = templatesFor(copy, 'email');
+    const staffless = thrown(() => loadApiConfig({ ...bound('ses', 'SES_TEMPLATES', emails.slice(1), 'email'), STAFF_ALERT_EMAIL: 'staff-alerts@zuz.example' }));
+    for (const name of [emails[0]!, 'zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued']) expect(times(said(staffless), name), name).toBe(1);
+  });
+
+  it('a name on the closed list may be absent, and no other', () => {
+    expect(absentTemplates(['a.on', 'a.off', 'a.there'], { 'a.there': 1 }, { 'a.off': 'card.virtual' })).toEqual(['a.on']);
+    expect(absentTemplates(['a.off'], {})).toEqual(['a.off']);
+  });
+
+  /** What is wrong with a list: a name the copy no longer has, or a flag that is not there or is not off. */
+  const wrong = (list: Readonly<Record<string, string>>) =>
+    Object.entries(list).flatMap(([name, flag]) => [
+      ...(Object.hasOwn(copy.templates, name) ? [] : [`${name} is not in the copy`]),
+      ...(flags.find((f) => f.key === flag)?.defaultProd === false ? [] : [`${flag} is not a flag that is off`]),
+    ]);
+
+  it('every listed name is one the copy has, beside a flag that is off', () => {
+    expect(wrong(TEMPLATES_LEFT_OUT)).toEqual([]);
+    expect(wrong({ 'a.gone': 'card.virtual' })).toEqual(['a.gone is not in the copy']);
+    expect(wrong({ 'auth.otp': 'ui.hebrew', 'esim.expiring': 'no.such.flag' })).toEqual(['ui.hebrew is not a flag that is off', 'no.such.flag is not a flag that is off']);
   });
 });

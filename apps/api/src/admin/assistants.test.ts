@@ -4,16 +4,19 @@
 // T-1874 (TST-AGT-008, TST-ADM-001; REQ-AGT-009): staff end one member's grant, with one audit row in the same transaction.
 // T-2117 (TST-AGT-003; REQ-AGT-003, REQ-ADM-001): the Idempotency-Key of a block or an unblock names one decision; a repeat of it changes
 // nothing, and the audit entry names the role that allows the action.
+// T-2172 (TST-AGT-001, TST-AGT-006, TST-ADM-005): a block and a staff revoke decline the pending proposals of the grants they end, and
+// their audit entries name the allowing role and the number declined.
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair, type CryptoKey } from 'jose';
-import { uuidv7 } from '@zuz/domain';
+import { money, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import type { Database, SqlClient } from '../db.ts';
+import { intentKey } from '../intents/service.ts';
 import type { Fetcher, Resolver } from '../mcp/cimd.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
@@ -92,6 +95,13 @@ const clientRow = async (clientId: string) => (await db.query<{ status: string; 
 const grantsOf = async (clientId: string) => (await db.query<{ id: string; status: string; revoked_at: Date | null }>('select id, status, revoked_at from agent.grant where client_id = $1 order by id', [clientId])).rows;
 const auditRows = async () => (await db.query<{ actor_id: string; actor_role: string; action: string; subject: string; reason: string; payload: Record<string, unknown> }>(`select actor_id, actor_role, action, subject, reason, payload from audit.entry where action like 'agent.client.%' order by seq`)).rows;
 
+const propose = (m: Member, grantId: string) => app.services.intents.propose({ grantId, partyId: m.partyId, kind: 'p2p', payload: { toPartyId: uuidv7(), amount: { minor: '5000', currency: 'ILS' } } }, NOW);
+const proposalRow = async (id: string) => (await db.query<{ status: string; decided_by: string | null }>('select status, decided_by from agent.pending_intent where id = $1', [id])).rows[0];
+/** A proposal as a card purchase writes it: its grant id names no grant row. */
+async function purchaseOf(m: Member): Promise<string> {
+  const { intent } = await app.services.intents.openAgentPurchase({ partyId: m.partyId, cardId: uuidv7(), tokenId: `token-${++seq}`, authId: `auth-${seq}`, amount: money(100n, 'USD'), mcc: '5814', country: 'IL', merchantName: 'Shop' }, NOW);
+  return intent.id;
+}
 const addClient = (clientId: string, o: { status?: string; name?: string } = {}) =>
   db.query(`insert into agent.client (client_id, name, metadata, fetched_at, status, blocked_reason) values ($1, $2, '{}', $3, $4, $5)`, [clientId, o.name ?? 'Listed', NOW, o.status ?? 'active', o.status === 'blocked' ? 'Old reason' : null]);
 async function addGrant(clientId: string, o: { status?: string; usedAt?: Date } = {}): Promise<string> {
@@ -184,12 +194,14 @@ describe('a block and an unblock', () => {
   let theirs: { grantId: string; access: string };
   let kept: { grantId: string; access: string };
   let intentId: string;
+  let others: { theirs: string; kept: string; purchase: string };
 
   beforeAll(async () => {
     mine = await connect(dana, HELPER);
     theirs = await connect(avi, HELPER);
     kept = await connect(dana, OTHER);
     intentId = (await app.services.intents.propose({ grantId: mine.grantId, partyId: dana.partyId, kind: 'p2p', payload: { toPartyId: avi.partyId, amount: { minor: '5000', currency: 'ILS' } } }, NOW)).id;
+    others = { theirs: (await propose(avi, theirs.grantId)).id, kept: (await propose(dana, kept.grantId)).id, purchase: await purchaseOf(dana) };
   });
 
   it('a block ends the grants of that client only and records one audit row with the count and the staff id', async () => {
@@ -199,8 +211,13 @@ describe('a block and an unblock', () => {
     expect(r.body).toEqual({ clientId: HELPER, clientName: 'Helper at helper.example', status: 'blocked', blockedReason: 'Reported by members', activeGrants: 0, lastUsedAt: NOW.toISOString(), calls: 0, rateLimited: 0 });
     expect(await grantsOf(HELPER)).toEqual([{ id: expect.any(String), status: 'revoked', revoked_at: NOW }, { id: expect.any(String), status: 'revoked', revoked_at: NOW }]);
     expect(await grantsOf(OTHER)).toEqual([{ id: kept.grantId, status: 'active', revoked_at: null }]);
-    expect(await auditRows()).toEqual([{ actor_id: cora.staffId, actor_role: 'compliance', action: 'agent.client.block', subject: HELPER, reason: 'Reported by members', payload: { grantsEnded: 2 } }]);
+    expect(await auditRows()).toEqual([{ actor_id: cora.staffId, actor_role: 'compliance', action: 'agent.client.block', subject: HELPER, reason: 'Reported by members', payload: { grantsEnded: 2, proposalsDeclined: 2 } }]);
     expect(await app.services.audit.verify()).toMatchObject({ ok: true });
+  });
+
+  it('a block declines the pending proposals of the grants it ends, and no others (TST-AGT-006, T-2172)', async () => {
+    for (const id of [intentId, others.theirs]) expect(await proposalRow(id)).toEqual({ status: 'rejected', decided_by: null });
+    for (const id of [others.kept, others.purchase]) expect(await proposalRow(id)).toEqual({ status: 'pending', decided_by: null });
   });
 
   it('the next /mcp call with a token of that client is 401; another client keeps working', async () => {
@@ -210,8 +227,8 @@ describe('a block and an unblock', () => {
   });
 
   it('a member cannot approve a proposal it made', async () => {
-    expect((await asMember(dana, 'POST', `/intents/${intentId}/approve`, {})).body).toMatchObject({ code: 'AGENT_NOT_ALLOWED' });
-    expect((await db.query('select status from agent.pending_intent where id = $1', [intentId])).rows).toEqual([{ status: 'pending' }]);
+    expect((await asMember(dana, 'POST', `/intents/${intentId}/approve`, {})).body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', status: 409 });
+    expect(await proposalRow(intentId)).toEqual({ status: 'rejected', decided_by: null });
   });
 
   it('the client cannot register, and blocking it again writes nothing', async () => {
@@ -260,12 +277,14 @@ describe('a block and an unblock', () => {
 
   it('a failure in the audit write leaves the client and the grants as they were', async () => {
     const again = await connect(avi, OTHER);
+    const waiting = (await propose(avi, again.grantId)).id;
     const before = { client: await clientRow(OTHER), grants: await grantsOf(OTHER), audit: await auditRows() };
     await db.query(`create function audit.refuse() returns trigger language plpgsql as $$ begin raise exception 'injected'; end $$`);
     await db.query('create trigger refuse before insert on audit.entry for each row execute function audit.refuse()');
     try {
       expect((await block(OTHER)).status).toBe(500);
       expect({ client: await clientRow(OTHER), grants: await grantsOf(OTHER), audit: await auditRows() }).toEqual(before);
+      expect(await proposalRow(waiting)).toMatchObject({ status: 'pending' });
       expect((await mcp(again.access)).status).toBe(200);
     } finally {
       await db.query('drop trigger refuse on audit.entry');
@@ -414,7 +433,7 @@ describe('a staff revoke of one grant (T-1874)', () => {
     expect([r.status, r.body]).toEqual([200, { id: mine.grantId, revokedAt: NOW.toISOString() }]);
     expect((await mcp(mine.access)).status).toBe(401);
     expect((await refresh(mine, THIRD)).body).toMatchObject({ error: 'invalid_grant' });
-    expect(await rows()).toEqual([{ actor_id: cora.staffId, actor_role: 'compliance', action: 'agent.grant.revoke', subject: dana.partyId, reason: 'Asked by the member', payload: { grantId: mine.grantId, clientId: THIRD } }]);
+    expect(await rows()).toEqual([{ actor_id: cora.staffId, actor_role: 'compliance', action: 'agent.grant.revoke', subject: dana.partyId, reason: 'Asked by the member', payload: { grantId: mine.grantId, clientId: THIRD, proposalsDeclined: 0 } }]);
     expect(await app.services.audit.verify()).toMatchObject({ ok: true });
   });
 
@@ -435,6 +454,24 @@ describe('a staff revoke of one grant (T-1874)', () => {
     expect([r.status, r.body]).toEqual([200, { id: theirs.grantId, revokedAt: NOW.toISOString() }]);
     expect((await rows())[1]).toMatchObject({ subject: avi.partyId, reason: 'x'.repeat(500), payload: { grantId: theirs.grantId, clientId: THIRD } });
     expect(await app.services.audit.verify()).toMatchObject({ ok: true });
+  });
+
+  it.each([['finance', 'compliance'], ['support', 'admin']])('a staff member who is %s and %s is recorded under the role that allows the revoke, with the number of proposals declined (TST-ADM-005, T-2172)', async (other, allowing) => {
+    const who = await staffFor(db, `two-${other}-${allowing}`, [other, allowing], { key: consoleKey, now: NOW });
+    const c = await connect(dana, `https://${allowing}.example/oauth/client.json`);
+    const waiting = [(await propose(dana, c.grantId)).id, (await propose(dana, c.grantId)).id];
+    const lapsed = (await propose(dana, c.grantId)).id;
+    await db.query('update agent.pending_intent set expires_at = $2 where id = $1', [lapsed, new Date(NOW.getTime() - 1)]);
+    const approved = (await propose(dana, c.grantId)).id;
+    await db.query(`update agent.pending_intent set status = 'approved' where id = $1`, [approved]);
+    const started = (await propose(dana, c.grantId)).id;
+    await app.services.transfers.create({ idempotencyKey: intentKey(started), kind: 'p2p', fromPartyId: dana.partyId, toPartyId: avi.partyId, amount: money(5000n, 'ILS') }, NOW);
+    const purchase = await purchaseOf(dana);
+    const r = await asStaff(who, 'POST', `/v1/admin/customers/${dana.partyId}/agent-grants/${c.grantId}/revoke`, { reason: 'Asked by the member' });
+    expect(r.status).toBe(200);
+    for (const id of waiting) expect(await proposalRow(id)).toEqual({ status: 'rejected', decided_by: null });
+    expect([(await proposalRow(lapsed))!.status, (await proposalRow(approved))!.status, (await proposalRow(started))!.status, (await proposalRow(purchase))!.status]).toEqual(['expired', 'approved', 'pending', 'pending']);
+    expect((await rows()).at(-1)).toMatchObject({ actor_id: who.staffId, actor_role: allowing, payload: { grantId: c.grantId, proposalsDeclined: 2 } });
   });
 
   it('Customer 360 shows the ended grant and the row; no row holds a token or a client name', async () => {

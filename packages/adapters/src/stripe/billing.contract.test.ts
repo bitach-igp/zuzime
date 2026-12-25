@@ -66,16 +66,70 @@ describe('StripeBillingAdapter specifics', () => {
     ['invalid input (400)', 400, 'invalid_request_error', 'parameter_invalid', 'INVALID_REQUEST'],
     ['a payment the vendor would not start (402)', 402, 'invalid_request_error', 'request_failed', 'INVALID_REQUEST'],
     ['the key used with other parameters', 400, 'idempotency_error', undefined, 'INVALID_STATE'],
-    ['the key still in use', 409, 'invalid_request_error', 'idempotency_key_in_use', 'INVALID_STATE'],
-    ['a conflict with another request', 409, 'invalid_request_error', 'lock_conflict', 'INVALID_STATE'],
-    ['a refused API key', 401, 'invalid_request_error', 'api_key_invalid', 'INVALID_STATE'],
-    ['a permission refusal', 403, 'invalid_request_error', undefined, 'INVALID_STATE'],
+    ['a declined card', 402, 'card_error', 'card_declined', 'CARD_DECLINED'],
+    ['an unknown customer', 404, 'invalid_request_error', 'resource_missing', 'UNKNOWN_CUSTOMER'],
+    ['the key still in use', 409, 'invalid_request_error', 'idempotency_key_in_use', 'PROVIDER_UNAVAILABLE'],
+    ['the key still in use, said as an idempotency error', 409, 'idempotency_error', undefined, 'PROVIDER_UNAVAILABLE'],
+    ['a conflict with another request', 409, 'invalid_request_error', 'lock_conflict', 'PROVIDER_UNAVAILABLE'],
+    ['a refused API key', 401, 'invalid_request_error', 'api_key_invalid', 'PROVIDER_UNAVAILABLE'],
+    ['a permission refusal', 403, 'invalid_request_error', undefined, 'PROVIDER_UNAVAILABLE'],
     ['too many requests', 429, 'invalid_request_error', 'rate_limit', 'PROVIDER_UNAVAILABLE'],
     ['a server error', 500, 'api_error', undefined, 'PROVIDER_UNAVAILABLE'],
   ])('starting a subscription, %s', async (_name, status, type, code, expected) => {
     const fetch = (async () => new Response(JSON.stringify({ error: { type, ...(code ? { code } : {}), message: 'no' } }), { status })) as typeof globalThis.fetch;
     const port = new StripeBillingAdapter({ secretKey, webhookSecret, planProducts: { club: 'prod_club' }, fetch });
     await expect(port.createSubscription({ customerId: 'cus_1', planCode: 'club', price, termMonths: 10, startedAt }, 'k')).rejects.toMatchObject({ name: 'BillingError', code: expected });
+  });
+
+  describe.each([
+    ['401', 401, 'invalid_request_error', 'api_key_invalid'],
+    ['403', 403, 'invalid_request_error', undefined],
+    ['409', 409, 'invalid_request_error', 'idempotency_key_in_use'],
+  ] as const)('an answer of %s decides nothing: PROVIDER_UNAVAILABLE, and the same key then gets through (T-2161)', (_name, status, type, code) => {
+    async function subscribed() {
+      const { fake, port } = harness();
+      const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
+      const input = { customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt };
+      return { fake, port, input, id: async () => (await port.createSubscription(input, 'k2')).subscriptionId };
+    }
+    const undecided = { name: 'BillingError', code: 'PROVIDER_UNAVAILABLE' };
+
+    it('create', async () => {
+      const { fake, port, input } = await subscribed();
+      fake.answerNext('POST', status, type, code);
+      await expect(port.createSubscription(input, 'k2')).rejects.toMatchObject(undecided);
+      expect((await port.createSubscription(input, 'k2')).status).toBe('active');
+    });
+
+    it.each(['GET', 'POST'] as const)('pause, answered so to its %s', async (method) => {
+      const { fake, port, id } = await subscribed();
+      const sub = await id();
+      fake.answerNext(method, status, type, code);
+      await expect(port.pause(sub, 'k3')).rejects.toMatchObject(undecided);
+      expect((await port.pause(sub, 'k3')).status).toBe('paused');
+    });
+
+    it.each(['GET', 'POST'] as const)('resume, answered so to its %s', async (method) => {
+      const { fake, port, id } = await subscribed();
+      const sub = await id();
+      await port.pause(sub, 'k3');
+      fake.answerNext(method, status, type, code);
+      await expect(port.resume(sub, 'k4')).rejects.toMatchObject(undecided);
+      expect((await port.resume(sub, 'k4')).status).toBe('active');
+    });
+
+    it.each([
+      ['GET', 'now'],
+      ['DELETE', 'now'],
+      ['GET', 'period_end'],
+      ['POST', 'period_end'],
+    ] as const)('cancel, answered so to its %s (%s)', async (method, at) => {
+      const { fake, port, id } = await subscribed();
+      const sub = await id();
+      fake.answerNext(method, status, type, code);
+      await expect(port.cancel(sub, at, 'k5')).rejects.toMatchObject(undecided);
+      expect((await port.cancel(sub, at, 'k5')).cancelAt).toBeTruthy();
+    });
   });
 
   it('a term, price or start that cannot be sent is INVALID_REQUEST and never reaches Stripe', async () => {
@@ -176,7 +230,7 @@ describe('StripeBillingAdapter specifics', () => {
   it('a wrong API key and a transport failure surface as PROVIDER_UNAVAILABLE / typed errors, never as success', async () => {
     const fake = new FakeStripe({ secretKey, webhookSecret });
     const wrongKey = new StripeBillingAdapter({ secretKey: 'sk_test_other', webhookSecret, planProducts: { club: 'prod_club' }, fetch: fake.fetch });
-    await expect(wrongKey.createCustomer({ partyId: 'p', email: 'f@example.com' }, 'k')).rejects.toMatchObject({ name: 'BillingError', code: 'INVALID_STATE' });
+    await expect(wrongKey.createCustomer({ partyId: 'p', email: 'f@example.com' }, 'k')).rejects.toMatchObject({ name: 'BillingError', code: 'PROVIDER_UNAVAILABLE' });
     const down = new StripeBillingAdapter({ secretKey, webhookSecret, planProducts: { club: 'prod_club' }, fetch: (async () => { throw new TypeError('fetch failed'); }) as typeof fetch });
     await expect(down.get('sub_x')).rejects.toMatchObject({ name: 'BillingError', code: 'PROVIDER_UNAVAILABLE' });
     fake.outageRequests = 1;

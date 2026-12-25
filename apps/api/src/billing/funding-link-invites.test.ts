@@ -250,6 +250,14 @@ describe('REQ-NOT-001: the language of a funding-link invite follows the address
     expect([localesTo('+15555550177'), localesTo('lang@example.com')]).toEqual([['en'], ['en']]);
   });
 
+  it('a sender with no name is called by a word in the language of the message', async () => {
+    const contacts = ['+972501110007', '+15555550178', 'unnamed@example.com'];
+    await send({ phone: contacts[0]! }, 'lang-unnamed-il');
+    await send({ phone: contacts[1]! }, 'lang-unnamed-us');
+    await send({ email: contacts[2]!, phone: undefined }, 'lang-unnamed-mail');
+    expect(contacts.map((to) => sms(to).map((n) => [n.locale, n.data['funderName']]))).toEqual([[['he', 'מישהו']], [['en', 'Someone']], [['en', 'Someone']]]);
+  });
+
   it('the send makes no lookup of an account by contact', async () => {
     await wide.services.identity.createUser({ partyId: hebrewMember, phone: MEMBER_PHONE, status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
     await db.query(`insert into notify.preference (party_id, language) values ($1, 'he')`, [hebrewMember]);

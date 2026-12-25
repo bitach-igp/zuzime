@@ -1401,6 +1401,8 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2060](T-2060.md) | WAL | A refused load quote stays refused (after T-2059; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1572); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2061](T-2061.md) | WAL | A load says when its quote is spent, and a load quote names its member (after T-2060; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1576); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2062](T-2062.md) | WAL | The app adds money at the quote the member saw (after T-2061; reviewer-money) | REQ-WAL-006, REQ-FX-002, REQ-WAL-002 | phase 1 · CODED 2026-12-25 (#1582); the review is owed. Was: SLICED 2026-12-25. |
+| [T-2064](T-2064.md) | PAY | Contract and runbook text matches the code, and a closed account's read is tested (after T-2062; reviewer-money) | REQ-PO-002, REQ-WAL-006, REQ-INS-022 | phase 1 · CODED 2026-12-25 (#1591); the review is owed. Was: SLICED 2026-12-25. |
+| [T-2065](T-2065.md) | UX | The account screen keeps the sends and a held one's cancel when the list of accounts cannot be read (after T-2057; reviewer-money) | REQ-WAL-008, REQ-PAY-003 | phase 1 · CODED 2026-12-25 (#1592); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |
 | [T-2103](T-2103.md) | INS | A purse payment of a fee is decided under the fee's lock, and one that is refused ends its transfer (after T-2012; reviewer-money) | REQ-INS-006, REQ-INS-023, REQ-LED-001 | phase 1 · BUILT 2026-12-24 (#1533). |
 | [T-2105](T-2105.md) | INS | Each US fee has a provider collection of its own, so two fees of one payer have two payment pages (after T-2002; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1532). |
@@ -1442,5 +1444,19 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2125](T-2125.md) | INS | An institution's payout account is approved only while the person who recorded it is still in compliance (after T-2124; reviewer-money) | REQ-INS-012 | BUILT 2026-12-25 (#1580). |
 | [T-2139](T-2139.md) | CRD | The API leaves the last four digits out of an inactive physical card (after T-2138; reviewer-money) | REQ-CRD-009 | BUILT 2026-12-25 (#1581). |
 | [T-2123](T-2123.md) | CRD | Unfreezing a card and raising its limits wait out the recovery hold: the app says until when (after T-2122; reviewer) | REQ-AUTH-003, REQ-CRD-004 | BUILT 2026-12-25 (#1577). |
+| [T-2176](T-2176.md) | INS | An allowance run that stopped part way is brought to its end by the worker (reviewer-money) | REQ-INS-003, REQ-INS-008, REQ-LED-001 | BUILT 2026-12-25 (#1593). |
+| [T-2171](T-2171.md) | INS | A US fee collection is told apart from a page of another contact, and the owed total covers every fee (reviewer-money) | REQ-INS-023, REQ-INS-026 | BUILT 2026-12-25 (#1590). |
+| [T-2170](T-2170.md) | CRD | A corrected card hold counts nowhere: not in a limit, the activity list or a family's spending (reviewer-money) | REQ-CRD-005, REQ-WAL-008, REQ-WAL-009 | BUILT 2026-12-25 (#1587). |
+| [T-2173](T-2173.md) | MKT | An add-on order and the credit it uses are written together (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-25 (#1588). |
+| [T-2183](T-2183.md) | PLT | Four test suites say the same thing on every run (reviewer) | REQ-ADM-005, REQ-NOT-001 | BUILT 2026-12-25 (#1589). |
 | [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-25 (#1586). |
 | [T-2121](T-2121.md) | WAL | Closing an account ends its staff membership and its sessions (after T-2120; reviewer-money) | REQ-WAL-005, REQ-INS-020 | READY 2026-12-25 (build-ready). |
+| [T-2132](T-2132.md) | WAL | A closing member's refund that the provider cannot make goes to finance as a case (reviewer-money) | REQ-WAL-005, REQ-ADM-005 | BUILT 2026-12-25 (#1596). |
+| [T-2172](T-2172.md) | AGT | Ending an assistant's access ends its open proposals in the same step (reviewer-money) | REQ-AGT-001, REQ-AGT-006, REQ-ADM-005 | BUILT 2026-12-25 (#1598). |
+| [T-2174](T-2174.md) | NOT | A process starts only when its message provider has every template that process can send (reviewer-money) | REQ-NOT-001, REQ-AUTH-008 | BUILT 2026-12-25 (#1597). |
+| [T-2141](T-2141.md) | CRD | A new virtual card in place of a closed one waits out the 24-hour recovery hold (reviewer-money) | REQ-AUTH-003, REQ-CRD-001, REQ-CRD-004 | BUILT 2026-12-25 (#1594). |
+| [T-2189](T-2189.md) | AUTH | A staff step-up is written with its session check and its audit entry (reviewer-money) | REQ-AUTH-006, REQ-ADM-002, REQ-AUTH-008 | BUILT 2026-12-25 (#1602). |
+| [T-2179](T-2179.md) | MKT | A help case reads a partner's answer strictly and hides card numbers in any writing (after T-2131; reviewer-money) | REQ-MKT-001 | BUILT 2026-12-25 (#1603). |
+| [T-2161](T-2161.md) | BIL | A billing answer that decides nothing about the request leaves it open (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | BUILT 2026-12-25 (#1601). |
+| [T-2206](T-2206.md) | PAY | Small steps of paying: one key per cancel, a late refusal, a note that reads as a note, no cancel on an old answer (after T-2120, T-2138; reviewer-money) | REQ-PAY-003, REQ-PAY-004, REQ-PAY-005, REQ-PO-001 | BUILT 2026-12-25 (#1600). |
+| [T-2205](T-2205.md) | OPS | The store declarations of the qualification features come before their flags (after T-2128, T-2129, T-2200; reviewer) | — | BUILT 2026-12-25 (#1599). |

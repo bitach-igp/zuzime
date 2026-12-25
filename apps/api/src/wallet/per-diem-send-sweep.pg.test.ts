@@ -25,6 +25,8 @@ const run = ownerUrl && appUrl ? describe : describe.skip;
 const PROVIDER = 'crowded';
 const MIN = 60_000;
 const AMOUNT = money(2_500n, 'USD');
+/** A test here makes one session wait for another, so the suite sets its own limit: a slow runner does not fail it. */
+const TEST_MS = 40_000;
 
 const deferred = () => {
   let release!: () => void;
@@ -57,7 +59,7 @@ const named = (base: Database, name: string): Database => ({
     }),
 });
 
-run('T-1926 the per-diem send sweep on real Postgres (two connections as club_app)', () => {
+run('T-1926 the per-diem send sweep on real Postgres (two connections as club_app)', { timeout: TEST_MS }, () => {
   let owner: PooledPgDatabase;
   let one: PooledPgDatabase;
   let two: PooledPgDatabase;

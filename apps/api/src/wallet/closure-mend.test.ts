@@ -164,8 +164,8 @@ describe('TST-AGT-008: the sweep ends a closed member\'s grants (T-1865)', () =>
     await grant(m.partyId);
     let armed = true;
     const flaky: Database = {
-      query: (t, p) => (armed && /update agent\.grant/.test(t) ? Promise.reject(new Error('connection lost')) : db.query(t, p)),
-      transaction: (fn) => db.transaction(fn),
+      query: (t, p) => db.query(t, p),
+      transaction: (fn) => db.transaction((tx) => fn({ query: (t, p) => (armed && /update agent\.grant/.test(t) ? Promise.reject(new Error('connection lost')) : tx.query(t, p)) })),
     };
     failAuditOnce();
     await closeReq(m);

@@ -1919,7 +1919,7 @@ paths:
         `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same
         key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote;
         409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used
-        under another key), and the refusal spends the payer's own unused quote. The answer carries `quoteSpent: true` when this server has
+        under another key), and the refusal spends the payer's own unused load quote (one asked for a load). The answer carries `quoteSpent: true` when this server has
         spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as
         asked or once converted. A replay names
         the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
@@ -7385,9 +7385,10 @@ paths:
         be released. `released: false` means nothing was held for the one named and nothing changed; a repeat of a release answers so,
         and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT
         (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no
-        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). Each request and its answer are audited without the
-        mobile, and a `reason` that contains a phone number is refused. Staff token only, with the ops or admin role. Requires a staff
-        step-up younger than 5 minutes.
+        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). A request is audited before the provider binding is
+        asked, and its 200 answer after, both without the mobile. The audit holds an entry for each request that reaches the
+        binding and one for each 200 answer. A `reason` that contains a phone number
+        is refused. Staff token only, with the ops or admin role. Requires a staff step-up younger than 5 minutes.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/StepUp" }]
       requestBody:
@@ -8119,7 +8120,7 @@ components:
         escalatedToBank: { type: boolean }
     OpsCaseKind:
       type: string
-      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict, us_fee_collection, us_funding_failed, payout_stranded, fx_rate_deviation, platform_fee_charge_unconfirmed, subaccount_quota_full, membership_orphan_subscription, apple_revoke_failed, addon_fulfilment_unknown, addon_refund_closed]
+      enum: [suspense, deposit_not_on_statement, payout_account_mismatch, balance_break, system_total_break, unbalanced_journal, kyb_application, subaccount_owner_failed, card_dispute, fx_conversion_unclear, per_diem_move_stuck, per_diem_move_resume_blocked, per_diem_credit_stuck, allowance_rail_conflict, allowance_resume_blocked, allowance_payment_conflict, allowance_late_leg, perdiem_owner_rejected, per_diem_open_unconfirmed, per_diem_closure_blocked, projection_break, projection_stale, projection_row_changed, projection_authorization_rejected, projection_authorization_unavailable, projection_authorization_failing, payout_outcome_unknown, payout_webhook_unmatched, load_credit_refused, load_unknown, load_returned_after_release, load_paid_twice, load_paid_after_expiry, load_paid_after_failure, load_member_closed, load_member_closed_refund_failed, load_member_closed_returned, load_account_conflict, us_fee_collection, us_funding_failed, payout_stranded, fx_rate_deviation, platform_fee_charge_unconfirmed, subaccount_quota_full, membership_orphan_subscription, apple_revoke_failed, addon_fulfilment_unknown, addon_refund_closed, closure_refund_by_hand]
     OpsCase:
       type: object
       required: [id, kind, severity, status, summary, payload, openedAt, version]
@@ -10344,7 +10345,7 @@ components:
         total: { type: array, items: { $ref: "#/components/schemas/Money" } }
         owed:
           type: array
-          description: Fee items still due, whatever month they fall due in, the oldest first (T-0611). No spend detail, consented or not (REQ-INS-005).
+          description: Fee items still due, whatever month they fall due in, the oldest first (T-0611), at most 500 of them. No spend detail, consented or not (REQ-INS-005).
           items:
             type: object
             required: [feeItemId, memberName, description, amount, dueAt]
@@ -10356,7 +10357,8 @@ components:
               dueAt: { type: string, format: date }
               batchId: { type: string, format: uuid, description: The batch the fee was billed in; absent on a fee made outside a batch }
               usCollection: { type: boolean, enum: [true], description: Present when a payment page was already made for the fee (collectFeeBatchInUs) }
-        owedTotal: { type: array, items: { $ref: "#/components/schemas/Money" } }
+        owedCount: { type: integer, minimum: 0, description: "How many fee items are still due, also when `owed` holds fewer (T-2171)" }
+        owedTotal: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "Per currency, over every fee item still due, whether or not `owed` lists it" }
     ExportFile:
       type: object
       required: [filename, contentType, base64, rows, totals]

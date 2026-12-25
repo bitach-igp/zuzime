@@ -238,17 +238,33 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
   const rows = async (who: Person, currency: Currency = 'ILS') => (await il.services.transactions.forAccount(who.wallet[currency], undefined, 100)).items;
   const brief = (items: Pick<Transaction, 'kind' | 'direction' | 'amount' | 'state'>[]) => items.map((t) => `${t.kind} ${t.direction} ${t.amount.minor} ${t.state}`);
 
-  /** The sum, walked page by page: rows in minus rows out, without reversed card spends, and the ledger's balance. */
+  /** The holds among these that were released and never claimed. */
+  const releasedUnclaimed = async (ids: string[]) =>
+    new Set(
+      (
+        await store.query<{ id: string }>(
+          `select h.id from ledger.journal h join ledger.journal e on e.idempotency_key = h.idempotency_key || ':end' and e.kind = 'auth_release'
+            where h.id = any($1::uuid[]) and not exists (select 1 from ledger.journal l where l.idempotency_key = h.idempotency_key || ':late')`,
+          [ids],
+        )
+      ).rows.map((x) => x.id),
+    );
+
+  /**
+   * The sum, walked page by page: rows in minus rows out, without the card spends released and never cleared, and the ledger's balance. A
+   * corrected card spend can also read reversed; it counts, because the correction is a row of its own.
+   */
   async function sums(account: string, currency: Currency, size: number): Promise<{ rows: bigint; balance: bigint }> {
     let cursor: string | undefined;
     let total = 0n;
     const seen = new Set<string>();
     do {
       const page = await il.services.transactions.forAccount(account, cursor, size);
+      const leftOut = await releasedUnclaimed(page.items.map((t) => t.id));
       for (const t of page.items) {
         expect(seen.has(t.id)).toBe(false);
         seen.add(t.id);
-        if (t.kind === 'card' && t.state === 'reversed') continue;
+        if (t.kind === 'card' && t.state === 'reversed' && leftOut.has(t.id)) continue;
         total += t.direction === 'in' ? BigInt(t.amount.minor) : -BigInt(t.amount.minor);
       }
       cursor = page.nextCursor;
@@ -307,6 +323,63 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
     tick();
     await correct('fee-corrected');
     expect(brief(await rows(who))).toEqual(['reversal in 100 settled', 'fee out 100 settled', 'load in 900 settled']);
+  });
+
+  it('a corrected card hold reads reversed on every read, a page of one included, beside the reversal row; the other holds keep their state (T-2170)', async () => {
+    const who = await person();
+    await load(who, 100_000n, 'ILS');
+    tick();
+    const corrected = await authorize(who, 500n);
+    tick();
+    await authorize(who, 300n);
+    tick();
+    const clearedFirst = await authorize(who, 700n);
+    await clear(clearedFirst, 200n);
+    tick();
+    await correct(`jit:${corrected}`);
+    // A cleared one is corrected in two steps: its clearing, then the hold.
+    tick();
+    await correct(`jit:${clearedFirst}:end`);
+    tick();
+    await correct(`jit:${clearedFirst}`);
+    const expected = ['reversal in 700 settled', 'reversal out 500 settled', 'reversal in 500 settled', 'card out 200 reversed', 'card out 300 pending', 'card out 500 reversed', 'load in 100000 settled'];
+    const owner = async () => (await il.services.transactions.memberPage(who.wallet.ILS, who.partyId, undefined)).items;
+    const assistant = async () => (await il.services.transactions.page(who.wallet.ILS, who.partyId, undefined)).items;
+    for (const read of [owner, () => rows(who), assistant]) expect(brief(await read())).toEqual(expected);
+    const oneByOne: Transaction[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await il.services.transactions.forAccount(who.wallet.ILS, cursor, 1);
+      oneByOne.push(...page.items);
+      cursor = page.nextCursor;
+    } while (cursor);
+    expect(brief(oneByOne)).toEqual(expected);
+    expect(await sums(who.wallet.ILS, 'ILS', 1)).toEqual({ rows: 99_700n, balance: 99_700n });
+  });
+
+  it('a corrected card hold that is claimed late reads settled at held plus claimed while the claim is in force, and reversed once it is not (T-2170)', async () => {
+    const who = await person();
+    await load(who, 100_000n, 'ILS');
+    tick();
+    const auth = await authorize(who, 500n);
+    tick();
+    await correct(`jit:${auth}`);
+    tick();
+    await clear(auth, 200n);
+    const owner = async () => (await il.services.transactions.memberPage(who.wallet.ILS, who.partyId, undefined)).items;
+    const assistant = async () => (await il.services.transactions.page(who.wallet.ILS, who.partyId, undefined)).items;
+    for (const read of [owner, () => rows(who), assistant]) expect(brief(await read())).toEqual(['reversal in 500 settled', 'card out 700 settled', 'load in 100000 settled']);
+    expect(await sums(who.wallet.ILS, 'ILS', 1)).toEqual({ rows: 99_800n, balance: 99_800n });
+
+    tick();
+    const undone = await correct(`jit:${auth}:late`);
+    expect(brief(await rows(who))).toEqual(['reversal in 200 settled', 'reversal in 500 settled', 'card out 700 reversed', 'load in 100000 settled']);
+    expect(await sums(who.wallet.ILS, 'ILS', 1)).toEqual({ rows: 100_000n, balance: 100_000n });
+
+    tick();
+    await il.services.ledger.reverse(undone.id, key('put-back'), { effectiveAt: now });
+    expect(brief(await rows(who))).toContain('card out 700 settled');
+    expect(await sums(who.wallet.ILS, 'ILS', 1)).toEqual({ rows: 99_800n, balance: 99_800n });
   });
 
   it.each(['ILS', 'USD'] as const)('a held send gives the recipient no row until released, then one p2p row in %s; the sender has one row throughout', async (receives) => {
@@ -793,7 +866,7 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
   });
 
   it('property: over every kind of journal the services post, the rows of each wallet add up to its balance, page by page', async () => {
-    const OPS = ['load', 'bankReleased', 'bankReturned', 'loadCorrected', 'send', 'sendConverted', 'heldReleased', 'heldConverted', 'heldCancelled', 'convert', 'payoutPays', 'payoutFails', 'cardHeld', 'cardCleared', 'cardReleased', 'cardLate', 'cardConverted', 'cardCorrected', 'fee', 'addon', 'allowance', 'refund'] as const;
+    const OPS = ['load', 'bankReleased', 'bankReturned', 'loadCorrected', 'send', 'sendConverted', 'heldReleased', 'heldConverted', 'heldCancelled', 'convert', 'payoutPays', 'payoutFails', 'cardHeld', 'cardCleared', 'cardReleased', 'cardLate', 'cardConverted', 'cardCorrected', 'cardHoldCorrected', 'fee', 'addon', 'allowance', 'refund'] as const;
     const step = fc.record({ op: fc.constantFrom(...OPS), amount: fc.bigInt({ min: 100n, max: 900n }), clears: fc.bigInt({ min: 1n, max: 1_100n }) });
     // Every operation at least once in each run, in a generated order, then some again.
     const program = fc.tuple(fc.shuffledSubarray([...OPS], { minLength: OPS.length, maxLength: OPS.length }), fc.array(step, { minLength: OPS.length, maxLength: OPS.length }), fc.array(step, { maxLength: 8 })).map(([order, sizes, more]) => [...order.map((op, i) => ({ ...sizes[i]!, op })), ...more]);
@@ -893,6 +966,13 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
               const auth = await authorize(me, amount);
               await clear(auth, clears);
               await correct(`jit:${auth}:end`);
+              break;
+            }
+            case 'cardHoldCorrected': {
+              const auth = await authorize(me, amount);
+              await correct(`jit:${auth}`);
+              // Some are claimed afterwards: a late clearing.
+              if (clears > 550n) await clear(auth, clears);
               break;
             }
             default:

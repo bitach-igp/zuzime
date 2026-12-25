@@ -117,8 +117,8 @@ interface Row {
 
 
 /**
- * Who asks for a change: an unfreeze or a raise is judged by their recovery hold. Every change names one. A freeze names one too and is
- * never held, nor is a lower or first limit.
+ * Who asks for a change: an unfreeze, a raise or a replacement of a closed card is judged by their recovery hold. Every change names one.
+ * A freeze names one too and is never held, nor is a lower or first limit.
  */
 export type Caller = Pick<Principal, 'restrictedUntil'>;
 
@@ -216,8 +216,9 @@ export class CardService {
    * A new virtual card for a member whose last one is closed (T-1777): flag on, T2 approved, a closed virtual card and no virtual card
    * that is not closed. The same key answers the card it asked for. The issuer's key and our row are named by the closed card, so two
    * requests at once, or one after a lost answer, make one card. No transaction or lock is held during the issuer call.
+   * A new replacement is refused in the caller's recovery hold; the repeat of one that made its card is not.
    */
-  async replaceVirtual(partyId: string, idempotencyKey: string, now: Date): Promise<CardView> {
+  async replaceVirtual(partyId: string, idempotencyKey: string, now: Date, caller: Caller): Promise<CardView> {
     if (!(await this.flags.isOn(ISSUE_FLAG, { partyId }))) throw new DomainError('FEATURE_OFF', 'Virtual cards are not enabled');
     await this.kyc.requireApproved(partyId, 'T2');
     const had = (await this.db.query<Row>(`select * from cards.card where party_id = $1 and type = 'virtual' order by updated_at desc`, [partyId])).rows;
@@ -230,6 +231,7 @@ export class CardService {
     if (had.some((c) => c.status !== 'closed')) throw new DomainError('IDEMPOTENCY_CONFLICT', 'You already have a virtual card; only a closed one is replaced');
     const closed = had.find((c) => !replacementOf(c.id));
     if (!closed) throw new DomainError('IDEMPOTENCY_CONFLICT', 'There is no closed virtual card to replace');
+    assertNotRestricted(caller, 'card_replace', now);
     const wf = replaceWorkflowId(closed.id);
     await putMarker(this.db, { kind, subjectId: closed.id, value: 'requested' });
     const card = await this.issueCard(closed.cardholder_id, wf, 'virtual', controlsFromWire(closed.controls));

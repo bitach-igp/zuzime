@@ -1,10 +1,41 @@
 // Concierge adapters (T-0730): a partner case API (flag concierge.partner) and the day-one email
 // bridge that opens cases by email through a NotifyPort. Case text is untrusted data either way.
 import { createHash } from 'node:crypto';
-import { ConciergeError, IdempotencyStore, type CaseKind, type CaseMessage, type ConciergeCase, type ConciergePort, type NotifyPort } from '@zuz/ports';
+import { ConciergeError, IdempotencyStore, type CaseKind, type CaseMessage, type CaseStatus, type ConciergeCase, type ConciergePort, type NotifyPort } from '@zuz/ports';
 import { MONEY_TIMEOUT_MS, withinLimit } from '../time-limit.ts';
 
 const SLA: Record<CaseKind, number> = { emergency: 5, medical: 5, lost_card: 15, travel: 60, help: 60 };
+
+/** The partner's states, as ours. */
+const STATUS = new Map<unknown, CaseStatus>([['new', 'open'], ['working', 'in_progress'], ['solved', 'resolved'], ['closed', 'closed']]);
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+// The partner's answer is untrusted: each field is taken only when it is what it is named.
+const record = (v: unknown): Record<string, unknown> | undefined => (typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined);
+const idOf = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+/** An ISO 8601 date and time with its zone, on a day the calendar has. */
+const timeOf = (v: unknown): string | undefined => {
+  if (typeof v !== 'string' || !ISO_TIME.test(v) || Number.isNaN(Date.parse(v))) return undefined;
+  const day = v.slice(0, 10);
+  return new Date(Date.parse(day)).toISOString().startsWith(day) ? v : undefined;
+};
+const kindOf = (v: unknown): CaseKind | undefined => (typeof v === 'string' && Object.hasOwn(SLA, v) ? (v as CaseKind) : undefined);
+
+const unexpected = (what: string): ConciergeError => new ConciergeError('PROVIDER_UNAVAILABLE', `Partner API answered with ${what}`);
+
+/** A message of the partner's answer, or undefined when its id, text or time is not one. */
+function messageOf(v: unknown, from: CaseMessage['from'] | undefined): CaseMessage | undefined {
+  const m = record(v);
+  const messageId = idOf(m?.['id']);
+  const text = m?.['text'];
+  const at = timeOf(m?.['created_at']);
+  return messageId && from && typeof text === 'string' && at ? { messageId, from, text, at } : undefined;
+}
+/** Who wrote a message of a case; an author the API does not name is nobody, and the message is left out. */
+const authorOf = (v: unknown): CaseMessage['from'] | undefined => {
+  const author = record(v)?.['author'];
+  return author === 'agent' ? 'partner' : author === 'member' ? 'member' : undefined;
+};
 
 export interface PartnerConciergeOptions {
   baseUrl: string;
@@ -31,20 +62,28 @@ export class PartnerConciergeAdapter implements ConciergePort {
     if (!input.summary.trim()) throw new ConciergeError('VALIDATION_FAILED', 'Summary required');
     return (await this.idem.run(key, async () => {
       const r = await this.call('POST', '/cases', { kind: input.kind, member_ref: input.memberId, summary: input.summary, locale: input.locale, phone: input.phone, priority: SLA[input.kind] <= 5 ? 'urgent' : 'normal', idempotency_key: key });
-      return this.toCase(r as PartnerCase, input.memberId);
+      return this.toCase(r, input.memberId);
     })) as ConciergeCase;
   }
 
   async addMessage(caseId: string, text: string, key: string): Promise<CaseMessage> {
     return (await this.idem.run(key, async () => {
-      const r = (await this.call('POST', `/cases/${encodeURIComponent(caseId)}/messages`, { text, idempotency_key: key })) as PartnerMessage;
-      return { messageId: r.id, from: 'member' as const, text: r.text, at: r.created_at };
+      const sent = messageOf(await this.call('POST', `/cases/${encodeURIComponent(caseId)}/messages`, { text, idempotency_key: key }), 'member');
+      if (!sent) throw unexpected('no message');
+      return sent;
     })) as CaseMessage;
   }
 
   async getCase(caseId: string): Promise<ConciergeCase & { messages: readonly CaseMessage[] }> {
-    const r = (await this.call('GET', `/cases/${encodeURIComponent(caseId)}`)) as PartnerCase & { messages: PartnerMessage[] };
-    return { ...this.toCase(r, r.member_ref), messages: (r.messages ?? []).map((m) => ({ messageId: m.id, from: m.author === 'agent' ? 'partner' : 'member', text: m.text, at: m.created_at })) };
+    const r = record(await this.call('GET', `/cases/${encodeURIComponent(caseId)}`));
+    // No member named is an empty `memberId`: the caller takes that as saying nothing about any member.
+    const member = r?.['member_ref'] ?? '';
+    if (typeof member !== 'string') throw unexpected('no case');
+    const found = this.toCase(r, member);
+    if (found.caseId !== caseId) throw unexpected('another case');
+    const messages = r?.['messages'] ?? [];
+    if (!Array.isArray(messages)) throw unexpected('no list of messages');
+    return { ...found, messages: messages.flatMap((m: unknown) => messageOf(m, authorOf(m)) ?? []) };
   }
 
   private async call(method: 'GET' | 'POST', path: string, body?: Record<string, unknown>): Promise<unknown> {
@@ -61,31 +100,24 @@ export class PartnerConciergeAdapter implements ConciergePort {
       if (res.status === 409) throw new ConciergeError('CASE_CLOSED', 'Case is closed');
       if (res.status === 429 || res.status >= 500) throw new ConciergeError('PROVIDER_UNAVAILABLE', `Partner API returned ${res.status}`);
       if (!res.ok) throw new ConciergeError('VALIDATION_FAILED', `Partner API rejected the request (${res.status})`);
-      return res.json();
+      return res.json().catch(() => {
+        throw unexpected('no JSON');
+      });
     }, () => {
       throw new ConciergeError('PROVIDER_UNAVAILABLE', `Partner API timeout (${method} ${path})`);
     });
   }
 
-  private toCase(r: PartnerCase, memberId: string): ConciergeCase {
-    const status = r.status === 'new' ? 'open' : r.status === 'working' ? 'in_progress' : r.status === 'solved' ? 'resolved' : r.status === 'closed' ? 'closed' : 'open';
-    return { caseId: r.id, kind: r.kind, memberId, status, externalRef: r.reference ?? r.id, openedAt: r.created_at, callbackSlaMinutes: SLA[r.kind] };
+  private toCase(answer: unknown, memberId: string): ConciergeCase {
+    const r = record(answer);
+    const caseId = idOf(r?.['id']);
+    const kind = kindOf(r?.['kind']);
+    const status = STATUS.get(r?.['status']);
+    const openedAt = timeOf(r?.['created_at']);
+    const externalRef = idOf(r?.['reference'] ?? caseId);
+    if (!caseId || !kind || !status || !openedAt || !externalRef) throw unexpected('no case');
+    return { caseId, kind, memberId, status, externalRef, openedAt, callbackSlaMinutes: SLA[kind] };
   }
-}
-
-interface PartnerCase {
-  id: string;
-  kind: CaseKind;
-  status: string;
-  reference?: string;
-  created_at: string;
-  member_ref: string;
-}
-interface PartnerMessage {
-  id: string;
-  text: string;
-  author: 'member' | 'agent';
-  created_at: string;
 }
 
 /** Day-one fallback: one email per case to the help desk; local state only (no partner to poll). */

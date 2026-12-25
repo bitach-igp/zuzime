@@ -209,7 +209,7 @@ describe('replace a closed virtual card (T-1777, TST-CRD-001)', () => {
     const off = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags() });
     const issue = vi.spyOn(sim(), 'issueCard');
     const holder = vi.spyOn(sim(), 'createCardholder');
-    await expect(off.services.cards.replaceVirtual(closed.party, 'refused-key-1', later(60))).rejects.toMatchObject({ code: 'FEATURE_OFF' });
+    await expect(off.services.cards.replaceVirtual(closed.party, 'refused-key-1', later(60), {})).rejects.toMatchObject({ code: 'FEATURE_OFF' });
     expect(await low.replace('refused-key-2')).toMatchObject({ status: 403, body: { code: 'FORBIDDEN' } });
     for (const m of [none, active, frozen]) expect(await m.replace('refused-key-3')).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT' } });
     const url = '/v1/cards/virtual';
@@ -309,6 +309,7 @@ describe('a card in the recovery hold (T-2122, TST-CRD-004, TST-CRD-005)', () =>
       cardId: async () => (await s.cards.forParty(party))[0]!.id,
       patch: (id: string, body: unknown, k = key()) => send('PATCH', `/cards/${id}/controls`, { 'idempotency-key': k }, body),
       status: (id: string, status: string, withStepUp = true) => send('POST', `/cards/${id}/status`, { 'idempotency-key': key(), ...(withStepUp ? { 'x-step-up': stepUp } : {}) }, { status }),
+      replace: (k: string) => send('POST', '/cards/virtual', { 'idempotency-key': k, 'x-step-up': stepUp }),
       /** OTP recovery onto a new passkey: every token from here carries the hold. */
       async recover() {
         device = new SimPasskeyDevice();
@@ -376,6 +377,39 @@ describe('a card in the recovery hold (T-2122, TST-CRD-004, TST-CRD-005)', () =>
     expect(await owner.patch(id, { dailyLimit: ils('1000') })).toMatchObject({ status: 200, body: { controls: { dailyLimit: ils('1000') } } });
     expect(await owner.status(id, 'frozen', false)).toMatchObject({ status: 200, body: { status: 'frozen' } });
     expect(await owner.status(id, 'closed')).toMatchObject({ status: 200, body: { status: 'closed' } });
+  });
+
+  it('a closed card is replaced after the hold and not during it; the repeat of an earlier replacement answers its card (T-2141, TST-CRD-001)', async () => {
+    const owner = await person();
+    const first = await owner.cardId();
+    expect((await owner.status(first, 'closed')).status).toBe(200);
+    const made = await owner.replace('replace-before-hold');
+    expect(made.status).toBe(201);
+    const second = (made.body as { id: string }).id;
+    await owner.recover();
+    expect((await owner.status(second, 'closed')).status).toBe(200);
+
+    expect(await owner.replace('replace-before-hold')).toMatchObject({ status: 201, body: { id: second, status: 'closed' } });
+
+    const written = async () => ({
+      cards: (await db.query(`select * from cards.card where party_id = $1 order by id`, [owner.party])).rows,
+      markers: (await db.query(`select m.* from ops.workflow_marker m join cards.card c on c.id = m.subject_id where c.party_id = $1 order by m.subject_id, m.kind`, [owner.party])).rows,
+    });
+    const before = await written();
+    const issue = vi.spyOn(sim(), 'issueCard');
+    expect(await owner.replace('replace-in-hold')).toMatchObject(refusal);
+    clock.advance(RECOVERY_HOLD_MS - 1);
+    await owner.resume();
+    expect(await owner.replace('replace-in-hold')).toMatchObject(refusal);
+    expect(issue).not.toHaveBeenCalled();
+    expect(await written()).toEqual(before);
+
+    clock.advance(1);
+    const after = await owner.replace('replace-in-hold');
+    expect(after).toMatchObject({ status: 201, body: { type: 'virtual', status: 'active' } });
+    expect(await owner.replace('replace-in-hold')).toMatchObject({ status: 201, body: { id: (after.body as { id: string }).id } });
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect((await written()).cards).toHaveLength(before.cards.length + 1);
   });
 
   it('a funder whose own account is in the hold: the same, on the card they pay for', async () => {

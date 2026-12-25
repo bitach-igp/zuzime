@@ -16,6 +16,7 @@ import { ok, route, type Handler } from '../http.ts';
 import { iso } from '../dates.ts';
 import { clearMarker, getMarker, putMarker } from '../ops/workflow-marker.ts';
 import { HELD_CASE, STRANDED_CASE, UNMATCHED_CASE } from '../payouts/service.ts';
+import { TERMINAL_STATES } from '../transfers/state-machine.ts';
 import { PAIRS, RATE_DEVIATION_CASE } from '../fx/rates.ts';
 import { UNCONFIRMED_CASE as FEE_UNCONFIRMED_CASE } from '../billing/platform-fee-charges.ts';
 import { ORPHAN_SUBSCRIPTION_CASE } from '../billing/memberships.ts';
@@ -33,6 +34,7 @@ import { PER_DIEM_CLOSURE_CASE } from '../wallet/closure.ts';
 import { LOAD_ACCOUNT_CONFLICT_CASE } from '../wallet/load-accounts.ts';
 import { LOAD_CREDIT_REFUSED_CASE, LOAD_PAID_AFTER_EXPIRY_CASE, LOAD_PAID_AFTER_FAILURE_CASE, LOAD_PAID_TWICE_CASE, LOAD_RETURNED_CASE, LOAD_UNKNOWN_CASE } from '../wallet/load-cases.ts';
 import { CLOSED_CASE, CLOSED_REFUND_FAILED_CASE, CLOSED_RETURNED_CASE } from '../wallet/load-closed.ts';
+import { BY_HAND_CASE } from '../wallet/load-refunds.ts';
 import { PROJECTION_BREAK_CASE, PROJECTION_ROW_CHANGED_CASE, PROJECTION_STALE_CASE } from '../ledger/projection.ts';
 import { PROJECTION_AUTHORIZATION_FAILING_CASE, PROJECTION_AUTHORIZATION_REJECTED_CASE, PROJECTION_AUTHORIZATION_UNAVAILABLE_CASE } from '../ledger/projection-cards.ts';
 
@@ -67,6 +69,8 @@ export const OPS_CASE_KINDS = [
   // T-1832: an eSIM purchase with no known outcome, and a refund held back from a closed account. A decision writes the case and its audit row
   // only, and none is taken on the first while its order's outcome is unknown: that is settled on the order (T-1840).
   ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE,
+  // T-2132: a closure refund the provider cannot make, for finance to pay by hand. No decision is taken while its refund is open.
+  BY_HAND_CASE,
 ] as const;
 export type OpsCaseKind = (typeof OPS_CASE_KINDS)[number];
 export type CaseStatus = 'open' | 'investigating' | 'resolved' | 'dismissed';
@@ -251,6 +255,8 @@ function summaryOf(r: Row): string {
         return ['eSIM purchase with no known outcome', named('order', uuidText(p['orderId'])), codeText(p['provider']), named('attempted', isoText(p['attemptedAt']))];
       case ADDON_REFUND_CLOSED_CASE:
         return ['eSIM refund held, closed account', named('order', uuidText(p['orderId'])), codeText(p['provider'])];
+      case BY_HAND_CASE:
+        return ['closure refund to pay by hand', p['providerHasRefund'] === true ? 'the provider has this refund too: check before paying' : '', amountText(p['amount']), named('to source', amountText(p['sourceAmount'])), named('refund', uuidText(p['transferId'])), named('load', uuidText(p['loadTransferId'])), named('member', uuidText(p['partyId']))];
       default:
         return [str(p['summary']) || str(p['reason']).replace(/_/g, ' ')];
     }
@@ -346,6 +352,14 @@ export class OpsCases {
     return orderId !== '' && (await this.db.query(`select 1 from addons.addon_order where id = $1 and state = 'fulfilling'`, [orderId])).rows.length > 0;
   }
 
+  /** The id of the case's refund while that refund has no final state. A refund that ended never opens again, so this needs no lock. */
+  private async openRefundOf(payload: Record<string, unknown>): Promise<string | undefined> {
+    const id = uuidText(payload['transferId']);
+    if (id === '') return undefined;
+    const open = await this.db.query(`select 1 from ops.transfer where id = $1 and kind = 'refund' and not (state::text = any($2::text[]))`, [id, [...TERMINAL_STATES]]);
+    return open.rows.length > 0 ? id : undefined;
+  }
+
   private async clearOwnerMarker(tx: SqlClient, payload: Record<string, unknown>): Promise<boolean> {
     const party = payload['partyId'];
     if (this.ownerProvider === undefined || typeof party !== 'string' || party === '') return false;
@@ -407,6 +421,11 @@ export class OpsCases {
     // (admin/addon-resolution.ts).
     if (current.kind === ADDON_FULFILMENT_UNKNOWN_CASE && (await this.outcomeStillUnknown(current.payload))) {
       throw new DomainError('VALIDATION_FAILED', 'An eSIM purchase with no known outcome is settled on its order, by two finance members', { reason: 'settle_on_order' });
+    }
+    // T-2132: the member is owed the refund until it has ended.
+    const refundId = current.kind === BY_HAND_CASE ? await this.openRefundOf(current.payload) : undefined;
+    if (refundId !== undefined) {
+      throw new DomainError('VALIDATION_FAILED', `Refund ${refundId} is still open, so its case is neither resolved nor dismissed`, { reason: 'refund_open', refundId });
     }
     return this.db.transaction(async (tx) => {
       if (version !== undefined) {
