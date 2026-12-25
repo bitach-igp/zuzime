@@ -245,7 +245,7 @@ export class IntentService {
     }
     const choice = intent.kind === 'load' ? loadChoice(req.body) : undefined;
     // The effect first: a refusal (limit, balance, eligibility, a funder's lock) throws before the intent is marked approved.
-    if (isCardChange(intent) && !(await this.applyCardChange(intent, idempotencyKey, req.now))) return { intent: (await this.get(intentId))! };
+    if (isCardChange(intent) && !(await this.applyCardChange(intent, principal, idempotencyKey, req.now))) return { intent: (await this.get(intentId))! };
     // The intent id is the money key; the HTTP key only dedupes the approval call and, for a card, its processor call.
     const executed = await this.execute(intent, choice, req.now).then(
       async (done) => {
@@ -486,7 +486,7 @@ export class IntentService {
    * Applies a card change while holding the intent against a decline and an expiry. False when another approval
    * has finished it meanwhile: the change is then not applied again. A refused change gives the intent back.
    */
-  private async applyCardChange(intent: PendingIntent, idempotencyKey: string, now: Date): Promise<boolean> {
+  private async applyCardChange(intent: PendingIntent, principal: Principal, idempotencyKey: string, now: Date): Promise<boolean> {
     const until = new Date(now.getTime() + CARD_CHANGE_WINDOW_MS);
     const held = await this.db.query(`update agent.pending_intent set applying_until = $2 where id = $1 and status = 'pending' and (applying_until is null or applying_until <= $3)`, [intent.id, until, now]);
     if (held.rowCount === 0) {
@@ -495,7 +495,7 @@ export class IntentService {
       throw new DomainError('IDEMPOTENCY_CONFLICT', 'Intent is being approved');
     }
     try {
-      await this.changeCard(intent, idempotencyKey, now);
+      await this.changeCard(intent, principal, idempotencyKey, now);
     } catch (e) {
       await this.db.query('update agent.pending_intent set applying_until = null where id = $1 and applying_until = $2', [intent.id, until]);
       throw e;
@@ -503,12 +503,12 @@ export class IntentService {
     return true;
   }
 
-  /** The change itself, by CardService under the approving member's own party id. */
-  private async changeCard(intent: PendingIntent, idempotencyKey: string, now: Date): Promise<void> {
+  /** The change itself, by CardService under the approving member's own party id and recovery hold. */
+  private async changeCard(intent: PendingIntent, principal: Principal, idempotencyKey: string, now: Date): Promise<void> {
     const { action, cardId, dailyLimit } = intent.payload;
     const key = `${intentKey(intent.id)}:${idempotencyKey}`;
-    if (typeof cardId === 'string' && action === 'unfreeze') await this.money.cards.setStatus(intent.partyId, cardId, 'active', key, now);
-    else if (typeof cardId === 'string' && action === 'set_daily_limit') await this.money.cards.updateControls(intent.partyId, cardId, { dailyLimit: dailyLimit as { minor: string; currency: string } }, key, now);
+    if (typeof cardId === 'string' && action === 'unfreeze') await this.money.cards.setStatus(intent.partyId, cardId, 'active', key, now, principal);
+    else if (typeof cardId === 'string' && action === 'set_daily_limit') await this.money.cards.updateControls(intent.partyId, cardId, { dailyLimit: dailyLimit as { minor: string; currency: string } }, key, now, principal);
     else throw new DomainError('VALIDATION_FAILED', 'This proposal does not name a card; ask your assistant to propose it again');
   }
 
