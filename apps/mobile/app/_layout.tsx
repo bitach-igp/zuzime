@@ -29,10 +29,11 @@ import { forgetUnsettledOrder } from './card/card.model.ts';
 import { forgetEsimPurchase } from './club/esim.model.ts';
 import { forgetUnanswered } from './payout/payout.model.ts';
 import { forgetNotificationSaves } from './settings/notifications.model.ts';
+import { forgetLeftForEmergency } from './(auth)/sign-in.tsx';
 import { CONSENT_HREF, ConsentGateProvider, createConsentGate, legalBuild, type ConsentGate } from '../src/consent.ts';
 import { createStore, useStore } from '../src/model.ts';
 import { NO_SUPPORT, SupportProvider, type SupportContacts } from '../src/support.ts';
-import { activeTab, BackContext, backParent, finish, isTabRoot, ParamsProvider, RouterProvider, visibleTabs, type Href, type Router, type TabDef } from '../src/navigation.ts';
+import { activeTab, BackContext, backParent, finish, isEmergency, isTabRoot, ParamsProvider, RouterProvider, SIGN_IN_HREF, visibleTabs, type Href, type Router, type TabDef } from '../src/navigation.ts';
 import { AuthenticatorProvider, seededAuthenticator, webAuthnAuthenticator, type Authenticator, type SeededDevice } from '../src/passkeys.ts';
 // No extension on this one: Metro then picks native-bindings.native.ts on iOS and Android and native-bindings.ts on web and in Vitest.
 import { nativeBindings, type NativeBindings } from '../src/native-bindings';
@@ -55,7 +56,7 @@ import { asTheme, createSharedAppearance, overrideOf, resetSharedAppearance, Sha
 import { webDevice, type BrowserNavigator } from '../src/web-device.ts';
 import { createLinkEntry, createRequestLinkModel, type LinkEntry, type LinkEntryState } from './pay/request-link.model.ts';
 
-export const SIGN_IN_HREF = '/(auth)/sign-in';
+export { SIGN_IN_HREF };
 export const HOME_HREF = '/(tabs)/home';
 
 export interface DemoPersona {
@@ -127,6 +128,8 @@ export const APPEARANCE_HOLD_MS = 1500;
 /** Where the member belongs for these segments, or undefined to stay; `resume` replaces Home after sign-in. */
 export function guard(signedIn: boolean, segments: readonly string[], resume?: string, consentPending = false, refusedOn?: string): string | undefined {
   const inAuth = segments[0] === '(auth)';
+  // The emergency screen is a place to stay for everyone (T-2137): signed out, and while a consent is owed.
+  if (isEmergency(segments)) return undefined;
   if (!signedIn) return inAuth && segments[1] !== 'consent' && segments[1] !== 'profile' ? undefined : SIGN_IN_HREF;
   // While a consent is owed (T-0062) every route but the consent screen sends the member there, whatever opened it
   // (a deep link, the URL bar, a push); they come back to where they were headed once they have accepted.
@@ -164,7 +167,13 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   // over once the screen has sent the member on and they are seen off the sign-in screen, wherever they went from it before.
   const finishing = useRef<'walking' | 'sent' | undefined>(undefined);
   const onSignIn = segments[0] === '(auth)' && segments[1] === 'sign-in';
-  if (!signedIn || (finishing.current === 'sent' && !onSignIn)) finishing.current = undefined;
+  // The emergency screen, opened from the sign-in one, is not having left it (T-2137): what it still owes is followed on the way back.
+  const onEmergency = isEmergency(segments);
+  if (!signedIn || (finishing.current === 'sent' && !onSignIn && !onEmergency)) finishing.current = undefined;
+  // What was left for the emergency screen waits only there (T-2137): a link that leads elsewhere ends the wait.
+  useEffect(() => {
+    if (!onSignIn && !onEmergency) forgetLeftForEmergency(deps.session);
+  }, [onSignIn, onEmergency, deps.session]);
   const finishingSignIn = useCallback(() => {
     finishing.current = 'walking';
     return () => void (finishing.current = 'sent');
@@ -202,7 +211,8 @@ export function RootLayoutView({ deps, router, segments, params = {}, ready = tr
   // A request link (T-1136): held in memory when the app opens on one, claimed once the member is signed in, owes no consent and
   // is past the sign-up screens (consent, profile, verification are (auth) screens), and T1 is approved. The token never enters a
   // route, a query string or a log, so the sign-in redirect does not carry it: this holder does.
-  const settled = signedIn && !pendingConsent && segments.length > 0 && segments[0] !== '(auth)' && !segments[0]!.startsWith('+') && !segments[0]!.startsWith('[');
+  // Nor does a link or a notice take the member off the emergency screen while a sign-in is being finished (T-2137).
+  const settled = signedIn && !pendingConsent && !(finishing.current && onEmergency) && segments.length > 0 && segments[0] !== '(auth)' && !segments[0]!.startsWith('+') && !segments[0]!.startsWith('[');
   useEffect(() => {
     if (entry && settled && account) void entry.settle(account);
   }, [entry, settled, account, received, segments.join('/')]);

@@ -6,7 +6,7 @@ import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { finish, useParams, useRouter } from '../../src/navigation.ts';
 import { useFlowEnd } from '../../src/flow-end.ts';
-import { lostBody, newCardOffered, type CardModel, type LostReason } from './card.model.ts';
+import { cardName, lostBody, newCardOffered, type CardModel, type LostReason } from './card.model.ts';
 import { NewCardOffer, useChosenCard, useCardModel } from './index.tsx';
 
 export default function LostCardScreen() {
@@ -41,7 +41,7 @@ export function LostCardView({ model }: { model: CardModel }) {
     <Button label={t('common.back', locale)} variant="secondary" onPress={() => finish(router, '/card')} testID="lost-back" />
   ) : undefined;
   return (
-    <Screen title={t(replaced ? 'card.title' : 'card.lost.title', locale)} {...(card ? { subtitle: `${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}` } : {})} testID="screen-card-lost" {...(footer ? { footer } : {})}>
+    <Screen title={t(replaced ? 'card.title' : 'card.lost.title', locale)} {...(card ? { subtitle: `${t(`card.type.${card.type}`, locale)} · ${cardName(card, locale)}` } : {})} testID="screen-card-lost" {...(footer ? { footer } : {})}>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="lost-stepup" /> : null}
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} {...(s.mode === 'error' && !card ? { action: { label: t('common.retry', locale), onPress: () => void model.load() } } : {})} /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="lost-done" /> : null}

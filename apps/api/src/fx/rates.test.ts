@@ -15,6 +15,7 @@ import { staffFor, staffOf, stepUpHeaders } from '../test-staff.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { formatRate, invert, MANUAL_RATE_MAX_MS, MAX_RATE_MOVE_BPS, parseRate, PORT_RATE_TTL_MS, type RateService } from './rates.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -41,7 +42,7 @@ beforeAll(async () => {
   const pair = await generateKeyPair('ES256');
   privateKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => now });
+  app = approvalsAsGiven(createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => now }));
   rates = app.services.rates;
   finA = await staffToken('auth0|finance-a', ['finance']);
   finB = await staffToken('auth0|finance-b', ['finance']);
@@ -160,7 +161,7 @@ describe('T-0546: a feed rate that jumps is refused, and a manual rate runs out 
 
   beforeAll(async () => {
     db2 = await createTestDatabase();
-    const a = createApp({ db: db2, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T0 });
+    const a = approvalsAsGiven(createApp({ db: db2, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T0 }));
     r = a.services.rates;
   }, 60_000);
   afterAll(async () => db2.close());
@@ -260,7 +261,7 @@ describe('TST-FX-008: the club rate records the provider that fed it (T-1198)', 
 
   beforeAll(async () => {
     db3 = await createTestDatabase();
-    const a = createApp({ db: db3, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T0 });
+    const a = approvalsAsGiven(createApp({ db: db3, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T0 }));
     r = a.services.rates;
   }, 60_000);
   afterAll(async () => db3.close());
@@ -340,7 +341,7 @@ describe('the approval and its effect are one (T-1894)', () => {
 
   beforeAll(async () => {
     db4 = await createTestDatabase();
-    a = createApp({ db: db4, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T0 });
+    a = approvalsAsGiven(createApp({ db: db4, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => T0 }));
     r = a.services.rates;
     port = (await r.publishFromPort('USD/ILS', 3_710_000n, T0))!.id;
   }, 60_000);
