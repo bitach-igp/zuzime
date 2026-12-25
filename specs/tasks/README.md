@@ -1415,5 +1415,6 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2114](T-2114.md) | INS | A provider payment counts for one US fee only; seen on another fee it opens a case (after T-2105; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1541). |
 | [T-2118](T-2118.md) | INS | The allowance resume pass ends a per-diem payment that can no longer start, so its run finishes (after T-2112; reviewer-money) | REQ-INS-003, REQ-INS-029 | BUILT 2026-12-24 (#1546). |
 | [T-2119](T-2119.md) | UX | The Home and Settings state tests have the time they need on a loaded runner (after T-2056; reviewer) | REQ-UX-001 | BUILT 2026-12-24 (#1551). |
+| [T-2152](T-2152.md) | NOT | An unanswered money notice is asked again after growing waits (reviewer-money) | REQ-NOT-001, REQ-WAL-002 | BUILT 2026-12-25 (#1561). |
 | [T-2200](T-2200.md) | APP | The member app asks for no location (reviewer) | — | BUILT 2026-12-25 (#1560). |
 | [T-2127](T-2127.md) | P2P | A member in the recovery hold can claim a request link, and an account reads as active when the hold is over (reviewer-money) | REQ-AUTH-003, REQ-PAY-004 | BUILT 2026-12-25 (#1558). |
