@@ -164,7 +164,7 @@ describe('the shown markup and total are the charged ones', () => {
   it('a load quote answers with its member, also on replay, and a conversion quote with none (T-2061)', async () => {
     const child = await kid('echo');
     // As the books write the id, whatever case the request used.
-    for (let i = 0; i < 2; i++) expect((await quote('q-echo', { memberPartyId: child.toUpperCase() })).body).toMatchObject({ memberPartyId: child });
+    for (let i = 0; i < 2; i++) expect((await quote('q-echo-kid', { memberPartyId: child.toUpperCase() })).body).toMatchObject({ memberPartyId: child });
     const conversion = await quote('q-echo-conversion', { memberPartyId: undefined, from: { minor: '1', currency: 'USD' } });
     expect(conversion.status).toBe(201);
     expect(conversion.body).not.toHaveProperty('memberPartyId');
