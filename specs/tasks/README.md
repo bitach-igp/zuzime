@@ -1491,3 +1491,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2135](T-2135.md) | ADM | The admin page of a hand-paid refund (after T-2134; reviewer-money) | REQ-WAL-005, REQ-ADM-005 | BUILT 2026-12-25 (#1633). |
 | [T-2203](T-2203.md) | ADM | The staff console says when an answer is unclear (after T-2132, T-2135, T-2201; reviewer-money) | REQ-ADM-004, REQ-INS-011 | BUILT 2026-12-25 (#1637). |
 | [T-2213](T-2213.md) | ADM | Ops case hints name every case, and a form total fits the request limit (after T-2135; reviewer) | REQ-ADM-005 | BUILT 2026-12-25 (#1635). |
+| [T-2204](T-2204.md) | ADM | A staff page whose read fails still shows what the last action did (after T-2203; reviewer) | REQ-ADM-003, REQ-ADM-004, REQ-ADM-007 | READY 2026-12-25 (build-ready). |
