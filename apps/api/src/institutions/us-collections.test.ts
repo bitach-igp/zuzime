@@ -3,8 +3,9 @@
 // only when the provider says so (a re-read, never an event body), exactly once however often it is told; a payment of another amount, one for a
 // fee the purse already paid, and a refund open a case and do not mark the fee paid. The flag off and an unapproved link answer 404 and 422.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { CrowdedClient, CrowdedInstitutionBankingAdapter, FakeCrowded, InMemoryKeyLedger } from '@zuz/adapters';
 import { money, uuidv7 } from '@zuz/domain';
-import { fixedClock, InstitutionBankingError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type CollectedPayment, type InstitutionBankingPort } from '@zuz/ports';
+import { fixedClock, InstitutionBankingError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type CollectedPayment, type InstitutionBankingPort, type ProviderRegistry } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
@@ -12,6 +13,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
+import { UsCollections } from './us-collections.ts';
 
 let db: TestDatabase;
 let main: App;
@@ -676,5 +678,117 @@ describe('a US payment reference counts for one fee (T-2114)', () => {
     expect(seen[lockAt]).toMatchObject({ args: [p.paymentRef], held: 1 });
     expect(seen.findIndex((e) => /from org\.fee_item .*for update/.test(e.sql))).toBeLessThan(lockAt);
     expect(seen.findIndex((e) => e.sql.includes('org.fee_external_payment'))).toBeGreaterThan(lockAt);
+  });
+});
+
+// TST-INS-023, REQ-INS-023 (T-2171), through the Crowded adapter over its fake: a page listed under the fee's linked id is the fee's own, and an
+// audit write that fails while an error is handled leaves that error for the caller.
+describe('the linked page of a US fee, and the audit of a request that fails (T-2171)', () => {
+  const TOKEN = 'crowded_test_token_not_a_secret';
+  let fake: FakeCrowded;
+  let chapter = '';
+  /** What the provider's list of a collection's pages answers in place of its own items. */
+  let listed: (item: Record<string, unknown>) => Record<string, unknown>;
+  let posts = 0;
+  beforeAll(() => {
+    fake = new FakeCrowded({ token: TOKEN, pageSize: 2 });
+    chapter = fake.seedChapter();
+  });
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const list = new URL(String(input)).pathname.endsWith('/intents');
+    if (list && init?.method === 'POST') posts += 1;
+    const res = await fake.fetch(input, init);
+    if (!list || init?.method !== 'GET') return res;
+    const body = (await res.json()) as { data: Record<string, unknown>[] };
+    return new Response(JSON.stringify({ ...body, data: body.data.map(listed) }), { status: 200 });
+  };
+  /** A service as a restarted process has it: an empty key ledger, so a linked page is read from the provider's list. */
+  const restarted = (over: Record<string, unknown> = {}) => {
+    const port = new CrowdedInstitutionBankingAdapter({ client: new CrowdedClient({ baseUrl: 'https://sandbox.fake.invalid/api/v1', token: TOKEN, fetch }), ledger: new InMemoryKeyLedger(), payer: { ip: '203.0.113.9', consented: true } });
+    const svc = new UsCollections({
+      db,
+      flags: new StaticFlags(undefined, { 'institutions.usBanking': true }),
+      audit: main.services.audit,
+      kyb: { require: async () => undefined } as never,
+      registry: { resolve: () => port } as unknown as ProviderRegistry,
+      usBanking: { account: async () => ({ status: 'approved', ref: chapter, provider: 'crowded', market: 'IL' }) } as never,
+      ...over,
+    });
+    return { svc, port };
+  };
+  const contactOf = (fee: string, name = 'Dana Levi') => ({ feeItemId: fee, name, email: `${name.replace(/ /g, '.').toLowerCase()}@example.org`, mobile: '+14155550177' });
+  const batchOf = async (n: number) => {
+    const batch = uuidv7(NOW);
+    await db.query(`insert into org.fee_batch (id, idempotency_key, institution_id, description, amount_minor, currency, due_at, member_count, request_hash, created_by, created_at) values ($1, $2, $3, 'Trip', 25000, 'USD', '2026-12-01', $4, 'h', $5, $6)`, [batch, `batch-${batch}`, INST, n, uuidv7(NOW), NOW]);
+    const fees = Array.from({ length: n }, () => uuidv7(NOW));
+    for (const id of fees) await db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at, created_at, batch_id) values ($1, $2, $3, 'Trip', 25000, 'USD', 'due', '2026-12-01', $4, $5)`, [id, INST, uuidv7(NOW), NOW, batch]);
+    return { batch, fees };
+  };
+  const collectIn = (svc: UsCollections, batch: string, funders: object[]) => svc.collect(INST, batch, { funders }, people['fin']!.partyId, NOW);
+  const casesFor = async (fee: string) => (await db.query<{ reason: string }>(`select payload->>'reason' as reason from ops.case where kind = 'us_fee_collection' and payload->>'feeItemId' = $1`, [fee])).rows.map((r) => r.reason);
+  const same = (i: Record<string, unknown>) => i;
+  const addresses: [string, (i: Record<string, unknown>) => Record<string, unknown>][] = [
+    ['has no address', ({ paymentUrl: _u, ...i }) => i],
+    ['has an http address', (i) => ({ ...i, paymentUrl: 'http://pay.fake.invalid/x' })],
+  ];
+
+  it.each(addresses)('the linked page that %s is not offered, and opens no case; with its address again it is answered', async (_name, change) => {
+    listed = same;
+    const { batch, fees } = await batchOf(1);
+    const f = contactOf(fees[0]!);
+    const page = (await collectIn(restarted().svc, batch, [f])).items[0]!.paymentUrl;
+    listed = change;
+    const made = posts;
+    await expect(collectIn(restarted().svc, batch, [f])).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', extra: { feeItemId: fees[0], linked: 0 } });
+    // Another contact is still told apart from this fee's, with the address missing too.
+    await expect(collectIn(restarted().svc, batch, [contactOf(fees[0]!, 'Other Payer')])).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'other_contact' } });
+    expect(await casesFor(fees[0]!)).toEqual([]);
+    expect(posts).toBe(made);
+    listed = same;
+    expect((await collectIn(restarted().svc, batch, [f])).items[0]!.paymentUrl).toBe(page);
+  });
+
+  it('a linked page that is not listed, with a page of another id there: one case, however often it is asked', async () => {
+    listed = same;
+    const { batch, fees } = await batchOf(1);
+    const f = contactOf(fees[0]!);
+    await collectIn(restarted().svc, batch, [f]);
+    listed = (i) => ({ ...i, id: `other-${String(i['id'])}` });
+    const made = posts;
+    for (let n = 0; n < 2; n++) await expect(collectIn(restarted().svc, batch, [f])).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await casesFor(fees[0]!)).toEqual(['page_unclear']);
+    expect(posts).toBe(made);
+    listed = same;
+  });
+
+  const auditDown = { record: async () => Promise.reject(new TypeError('audit down for dana.levi@example.org')) };
+
+  it('an audit write that fails after some pages leaves the error that stopped the request, and logs its class alone', async () => {
+    listed = same;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const { batch, fees } = await batchOf(2);
+      const funders = fees.map((id, i) => contactOf(id, `Payer ${i}`));
+      // The provider fails at the second fee.
+      const failing = restarted({ audit: auditDown });
+      const real = failing.port.createPaymentPage.bind(failing.port);
+      vi.spyOn(failing.port, 'createPaymentPage').mockImplementationOnce(real).mockRejectedValueOnce(new InstitutionBankingError('VALIDATION_FAILED', 'refused by the provider'));
+      await expect(collectIn(failing.svc, batch, funders)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: 'refused by the provider' });
+      // The second fee's page is not ready: its linked page is listed without an address.
+      await collectIn(restarted().svc, batch, funders);
+      const [second] = (await db.query<{ external_id: string }>(`select external_id from ops.external_ref where entity_type = 'fee_item_us_intent' and entity_id = $1`, [fees[1]])).rows;
+      listed = (i) => (second!.external_id.endsWith(`:${String(i['id'])}`) ? { ...i, paymentUrl: undefined } : i);
+      await expect(collectIn(restarted({ audit: auditDown }).svc, batch, funders)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', extra: { feeItemId: fees[1], linked: 1 } });
+      expect(warn.mock.calls.map((c) => JSON.parse(String(c[0])) as unknown)).toEqual(Array(2).fill({ level: 'warn', event: 'us_fee_collection.audit_not_written', error: 'TypeError' }));
+    } finally {
+      listed = same;
+      warn.mockRestore();
+    }
+  });
+
+  it('an audit write that fails on a request with no other error fails the request', async () => {
+    listed = same;
+    const { batch, fees } = await batchOf(1);
+    await expect(collectIn(restarted({ audit: auditDown }).svc, batch, [contactOf(fees[0]!)])).rejects.toThrow('audit down');
   });
 });

@@ -10343,7 +10343,7 @@ components:
         total: { type: array, items: { $ref: "#/components/schemas/Money" } }
         owed:
           type: array
-          description: Fee items still due, whatever month they fall due in, the oldest first (T-0611). No spend detail, consented or not (REQ-INS-005).
+          description: Fee items still due, whatever month they fall due in, the oldest first (T-0611), at most 500 of them. No spend detail, consented or not (REQ-INS-005).
           items:
             type: object
             required: [feeItemId, memberName, description, amount, dueAt]
@@ -10355,7 +10355,8 @@ components:
               dueAt: { type: string, format: date }
               batchId: { type: string, format: uuid, description: The batch the fee was billed in; absent on a fee made outside a batch }
               usCollection: { type: boolean, enum: [true], description: Present when a payment page was already made for the fee (collectFeeBatchInUs) }
-        owedTotal: { type: array, items: { $ref: "#/components/schemas/Money" } }
+        owedCount: { type: integer, minimum: 0, description: "How many fee items are still due, also when `owed` holds fewer (T-2171)" }
+        owedTotal: { type: array, items: { $ref: "#/components/schemas/Money" }, description: "Per currency, over every fee item still due, whether or not `owed` lists it" }
     ExportFile:
       type: object
       required: [filename, contentType, base64, rows, totals]

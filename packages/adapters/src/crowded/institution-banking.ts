@@ -23,6 +23,8 @@
 //   collection's own intents (`GET .../intents`, whose items carry the contact's name and email); a list that is malformed or shorter than its `total` is
 //   `incomplete`, never "none". The caller keeps two creates for one key apart. A 409
 //   on a collection or an intent create does not say what Crowded holds: it is PROVIDER_UNAVAILABLE, never our IDEMPOTENCY_CONFLICT.
+//   Elsewhere a 409 is read by its reason: one that names our key is IDEMPOTENCY_CONFLICT, any other is Crowded's refusal (REJECTED).
+//   With `own`, the funder's intent of that id is answered also when it is listed with no https address: its `paymentUrl` is then empty.
 // - A payment intent needs the payer's IP and consent. The port carries neither, and an adapter must not assert
 //   consent for someone: the caller supplies `payer` explicitly, or createPaymentPage refuses.
 // - Quoting an ACH needs a saved counterparty (`collectionCounterpartyRef`, Zuz's collection account), set up by ops.
@@ -121,6 +123,9 @@ const isDuplicate = (e: unknown): boolean => e instanceof CrowdedApiError && (e.
 const isInFlight = (e: unknown): boolean =>
   e instanceof CrowdedApiError && e.status === 409 && (e.code === 'DUPLICATE_REQUEST' || e.message.startsWith('DUPLICATE_REQUEST'));
 
+/** A conflict about the idempotency key we sent: Crowded's DUPLICATE_REQUEST, as a code or a message marker, or a 409 whose message names the key. */
+const namesOurKey = (e: CrowdedApiError): boolean => e.code === 'DUPLICATE_REQUEST' || (e.status === 409 && (e.message.startsWith('DUPLICATE_REQUEST') || /idempotency[ _-]?key/i.test(e.message)));
+
 export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort {
   private readonly c: CrowdedClient;
   private readonly ledger: KeyLedger;
@@ -147,7 +152,8 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
         if (e.isAuth || e.isOutage) throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Crowded is not available');
         if (e.isMissing) throw new InstitutionBankingError('NOT_FOUND', 'Crowded does not know that object');
         if (e.code === 'CANNOT_CANCEL') throw new InstitutionBankingError('NOT_CANCELLABLE', 'The payment can no longer be cancelled');
-        if (e.status === 409 || e.code === 'DUPLICATE_REQUEST') throw new InstitutionBankingError('IDEMPOTENCY_CONFLICT', 'Crowded saw that key with another request');
+        if (namesOurKey(e)) throw new InstitutionBankingError('IDEMPOTENCY_CONFLICT', 'Crowded saw that key with another request');
+        if (e.status === 409) throw new InstitutionBankingError('REJECTED', 'Crowded refused the request');
         if (e.status === 400 || e.status === 422) throw new InstitutionBankingError('VALIDATION_FAILED', e.message);
       }
       throw new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'Unexpected answer from Crowded');
@@ -435,7 +441,8 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
         const intentRef = ref(chapterId!, collectionId!, id);
         if (taken.includes(intentRef)) continue;
         const url = pageUrl(i);
-        if (url !== undefined && (own === undefined || intentRef === own) && isFunder(i, input.funder)) return { page: { intentRef, paymentUrl: url }, strays: [] };
+        // The linked page is this funder's whether or not its address can be shown; any other page is an answer only with one.
+        if ((own === undefined ? url !== undefined : intentRef === own) && isFunder(i, input.funder)) return { page: { intentRef, paymentUrl: url ?? '' }, strays: [] };
         strays.push(intentRef);
       }
       return { strays, ...(whole ? {} : { incomplete: true as const }) };

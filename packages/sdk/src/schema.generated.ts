@@ -6581,7 +6581,7 @@ export interface components {
                 readonly memberName: string;
             })[];
             readonly month: string;
-            /** @description Fee items still due, whatever month they fall due in, the oldest first (T-0611). No spend detail, consented or not (REQ-INS-005). */
+            /** @description Fee items still due, whatever month they fall due in, the oldest first (T-0611), at most 500 of them. No spend detail, consented or not (REQ-INS-005). */
             readonly owed: readonly {
                 readonly amount: components["schemas"]["Money"];
                 /**
@@ -6603,6 +6603,9 @@ export interface components {
                  */
                 readonly usCollection?: true;
             }[];
+            /** @description How many fee items are still due, also when `owed` holds fewer (T-2171) */
+            readonly owedCount?: number;
+            /** @description Per currency, over every fee item still due, whether or not `owed` lists it */
             readonly owedTotal: readonly components["schemas"]["Money"][];
             readonly total: readonly components["schemas"]["Money"][];
         };

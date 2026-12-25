@@ -27,6 +27,13 @@ describe('I08 collections (T-0611)', () => {
     expect(totalsMatch({ ...month, owedTotal: [] })).toBe(false);
   });
 
+  it('a list that holds fewer fees than are owed is not summed against the owed total, which covers them all (T-2171, TST-INS-023)', () => {
+    const short = { ...month, owedCount: 3, owedTotal: [ils('600000')] };
+    expect(totalsMatch(short)).toBe(true);
+    expect(totalsMatch({ ...short, owedCount: 2 })).toBe(false);
+    expect(totalsMatch({ ...short, total: [] })).toBe(false);
+  });
+
   it('one row per student: what they owe and what they paid this month, with the receipts, owing first', () => {
     expect(byStudent(month)).toEqual([
       { memberName: 'Noa Example', currency: 'ILS', owed: 500_000n, paid: 9_007_199_254_752_993n, receipts: ['ZUZ-202611-1', 'ZUZ-202611-2'] },
