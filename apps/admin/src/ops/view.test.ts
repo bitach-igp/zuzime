@@ -4,13 +4,13 @@
 // in bigint, and a payload that is not a credit prefills nothing; the filter ignores what it does not know. A decision
 // carries the version of the case on the screen, and a case that changed since is shown as it is now (T-2001).
 import { readFileSync } from 'node:fs';
-import { isValidElement, type ReactNode } from 'react';
+import { createElement, isValidElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
 import { AdminDataError, type AdminActor, type AdminData, type OpsCase } from '../data/types.ts';
 import { memoryAdminData } from '../data/memory.ts';
-import { actionsFor, depositPrefill, errorWords, filterFrom, groupByKind, KIND_WORDS, KINDS, parseNote, reasonWords } from './view.ts';
+import { actionsFor, depositPrefill, errorWords, filterFrom, groupByKind, hintOf, KIND_WORDS, KINDS, parseNote, reasonWords } from './view.ts';
 
 const held = vi.hoisted(() => ({ data: undefined as unknown as AdminData, actor: undefined as unknown as AdminActor }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => held.data }));
@@ -30,6 +30,8 @@ const suspense = (over: Partial<OpsCase> = {}): OpsCase => ({
 const OPS = { subject: 'ops-1', roles: ['admin', 'ops'] };
 const FIN = { subject: 'fin-1', roles: ['admin', 'finance'] };
 const SUPPORT = { subject: 'sup-1', roles: ['admin', 'support'] };
+const OPS_ONLY = { subject: 'ops-2', roles: ['ops'] };
+const FIN_ONLY = { subject: 'fin-2', roles: ['finance'] };
 
 describe('T-0931 ops queue model', () => {
   it('names every kind in plain words and groups the queue in its order, skipping empty kinds', () => {
@@ -392,3 +394,54 @@ describe('T-2001: a decision counts for the case on the screen', () => {
     expect((await held.data.assignOpsCase(id, OPS, NOW)).version).toBe(version);
   });
 });
+
+describe('T-2162: the case of a membership request that got no answer', () => {
+  const orphan = (payload: Record<string, unknown>) => suspense({ id: 'case-m', kind: 'membership_orphan_subscription', payload });
+  const unconfirmed = orphan({ membershipId: 'm-1', memberPartyId: 'p-1', funderPartyId: 'p-2', reason: 'REQUEST_UNCONFIRMED' });
+  const ended = orphan({ memberPartyId: 'p-1', subscriptionId: 'sub_1', reason: 'PROVIDER_UNAVAILABLE' });
+
+  it('its hint names the membership and the customer and says what resolving does; the case of an ended subscription keeps its own', () => {
+    const hint = hintOf(unconfirmed);
+    expect(hint).toContain('membershipId');
+    expect(hint).toMatch(/customer .*funderPartyId/);
+    expect(hint).not.toContain('subscription id');
+    expect(hint).toContain('with none for this request, the request ends');
+    expect(hint).toContain('with one, it is linked and the membership is active');
+    expect(hint).toContain('With more than one, or no answer, the case stays open');
+    expect(hint).toContain('a live one that no membership accounts for');
+    expect(hint).toContain('In the first half hour after the case opens');
+    expect(hint).toContain('Dismissing changes nothing at the membership');
+    expect(hint).not.toMatch(/crowded|stripe/i);
+    expect(hintOf(ended)).toBe(KIND_WORDS.membership_orphan_subscription.hint);
+    expect(hintOf(ended)).toContain('by the subscription id in the payload');
+    expect(hintOf(suspense())).toBe(KIND_WORDS.suspense.hint);
+  });
+
+  it('only finance or an admin is offered Resolve on it', () => {
+    expect(actionsFor(unconfirmed, OPS_ONLY)).toMatchObject({ resolve: false, dismiss: true });
+    expect(actionsFor(unconfirmed, FIN_ONLY)).toMatchObject({ resolve: true });
+    expect(actionsFor(unconfirmed, OPS)).toMatchObject({ resolve: true });
+    expect(actionsFor(ended, OPS_ONLY)).toMatchObject({ resolve: true });
+  });
+
+  it('the case page shows the hint of its case', async () => {
+    held.data = memoryAdminData();
+    held.actor = FIN;
+    const { default: Page } = await import('../../app/ops/[caseId]/page.tsx');
+    for (const c of [unconfirmed, ended]) {
+      vi.spyOn(held.data, 'getOpsCase').mockResolvedValueOnce(c);
+      const html = renderToStaticMarkup(await Page({ params: Promise.resolve({ caseId: c.id }), searchParams: Promise.resolve({}) }));
+      expect(html).toContain(renderToStaticMarkup(createElement('p', { className: 'muted' }, hintOf(c))));
+    }
+  });
+
+  it('the queue shows each hint its cases have, once', async () => {
+    held.data = memoryAdminData();
+    held.actor = FIN;
+    vi.spyOn(held.data, 'listOpsCases').mockResolvedValueOnce([unconfirmed, { ...unconfirmed, id: 'case-m2' }, { ...ended, id: 'case-e' }]);
+    const { default: Page } = await import('../../app/ops/page.tsx');
+    const html = renderToStaticMarkup(await Page({ searchParams: Promise.resolve({}) }));
+    for (const c of [unconfirmed, ended]) expect(html.split(renderToStaticMarkup(createElement('p', { className: 'muted' }, hintOf(c))))).toHaveLength(2);
+  });
+});
+

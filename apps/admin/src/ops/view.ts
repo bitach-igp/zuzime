@@ -88,6 +88,12 @@ export const KIND_WORDS: Record<OpsCaseKind, { label: string; hint: string }> = 
 
 export const STATUS_WORDS: Record<OpsCaseStatus, string> = { open: 'Open', investigating: 'Being worked', resolved: 'Resolved', dismissed: 'Dismissed' };
 
+/** The hint of the case of a membership request that got no answer (T-2162). The same kind's other cases keep the kind's own hint. */
+const UNCONFIRMED_HINT = 'The billing provider never confirmed the subscription of a membership request, and the time to send it again has passed, so the request still holds the member. The payload names the membership (membershipId) and the customer to look up at the billing provider, that of the payer (funderPartyId). Resolving, by finance or an admin, reads that customer\'s subscriptions there: with none for this request, the request ends, so the member can be given a membership and the invite cancelled or accepted again; with one, it is linked and the membership is active. With more than one, or no answer, the case stays open, and so it does while the customer has a live one that no membership accounts for: end the ones that should not be there at the provider, then resolve again. In the first half hour after the case opens, resolving is refused: a call to the provider may still be on its way. Nothing is refunded. Dismissing changes nothing at the membership, and the case is not opened again, so the request goes on holding the member.';
+const isUnconfirmed = (c: OpsCase): boolean => c.kind === 'membership_orphan_subscription' && c.payload['reason'] === 'REQUEST_UNCONFIRMED';
+/** What to do with this case, in words. */
+export const hintOf = (c: OpsCase): string => (isUnconfirmed(c) ? UNCONFIRMED_HINT : KIND_WORDS[c.kind].hint);
+
 /** Why the bank feed could not place a credit (T-0618), in words. */
 const REASON_WORDS: Record<string, string> = {
   no_reference: 'The transfer quotes no payment reference.',
@@ -128,7 +134,9 @@ export interface CaseActions {
 /** Support reads and acts on nothing; a decided case offers nothing; a suspense credit resolves only through its deposit. */
 export function actionsFor(c: OpsCase, actor: AdminActor): CaseActions {
   if (!isOpen(c) || !isWorker(actor)) return { assign: false, resolve: false, dismiss: false, record: false };
-  return { assign: c.assignedTo !== actor.subject, resolve: c.kind !== 'suspense', dismiss: true, record: c.kind === 'suspense' && actor.roles.includes('finance') && depositPrefill(c) !== undefined };
+  // T-2162: resolving an unanswered membership request is finance's or an admin's.
+  const resolve = c.kind !== 'suspense' && (!isUnconfirmed(c) || actor.roles.includes('finance') || actor.roles.includes('admin'));
+  return { assign: c.assignedTo !== actor.subject, resolve, dismiss: true, record: c.kind === 'suspense' && actor.roles.includes('finance') && depositPrefill(c) !== undefined };
 }
 
 export const NOTE_MAX = 500;

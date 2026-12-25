@@ -7,6 +7,7 @@
 // went back to its sender. A payload may quote a remitter's text: it is returned as data, never interpreted.
 // A job may add facts to an open case, so a case carries a version of its facts, and a decision that names one is taken
 // only while the case still has it (T-2001).
+// Resolving the case of a membership request that got no answer settles the request in the same transaction, and is finance's or an admin's (T-2162).
 import { DomainError, ERROR_CODES, isUuidShape } from '@zuz/domain';
 import { ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE } from '../addons/orders.ts';
 import type { AuditService } from '../audit/service.ts';
@@ -19,7 +20,7 @@ import { HELD_CASE, STRANDED_CASE, UNMATCHED_CASE } from '../payouts/service.ts'
 import { TERMINAL_STATES } from '../transfers/state-machine.ts';
 import { PAIRS, RATE_DEVIATION_CASE } from '../fx/rates.ts';
 import { UNCONFIRMED_CASE as FEE_UNCONFIRMED_CASE } from '../billing/platform-fee-charges.ts';
-import { ORPHAN_SUBSCRIPTION_CASE } from '../billing/memberships.ts';
+import { ORPHAN_SUBSCRIPTION_CASE, UNCONFIRMED_REASON, type MembershipService } from '../billing/memberships.ts';
 import { APPLE_REVOKE_CASE } from '../auth/social.ts';
 import { OWNER_FAILED_CASE, ownerKind, QUOTA_FULL_CASE } from '../wallet/sub-accounts.ts';
 import { STUCK_CASE as MOVE_STUCK_CASE } from '../wallet/per-diem-move.ts';
@@ -79,6 +80,8 @@ export const DECISIONS = ['resolved', 'dismissed'] as const;
 export type CaseDecision = (typeof DECISIONS)[number];
 /** Who may assign and decide; support reads. */
 export const CASE_WORKERS = ['ops', 'finance'] as const;
+/** Who may resolve the case of an unanswered membership request (T-2162), in the order the audit entry names them. */
+const REQUEST_ENDERS = ['finance', 'admin'] as const;
 /** Postgres SQLSTATE lock_not_available, raised by `for update nowait`. */
 const LOCK_NOT_AVAILABLE = '55P03';
 const MAX_NOTE = 500;
@@ -107,6 +110,8 @@ export interface CaseActor {
   subject: string;
   partyId: string;
   role: string;
+  /** Every role held, where a decision asks for one in particular; `role` alone when not given. */
+  roles?: readonly string[];
 }
 
 interface Row {
@@ -303,11 +308,16 @@ export class OpsCases {
   private readonly db: Database;
   private readonly audit: AuditService;
   private readonly ownerProvider: string | undefined;
-  /** `ownerProvider`: the funding provider whose failed-owner markers a resolved owner case clears (T-0788); none, and nothing is cleared. */
-  constructor(db: Database, audit: AuditService, ownerProvider?: string) {
+  private readonly memberships: Pick<MembershipService, 'settlerFor'> | undefined;
+  /**
+   * `ownerProvider`: the funding provider whose failed-owner markers a resolved owner case clears (T-0788); none, and nothing is cleared.
+   * `memberships`: settles the request of an unanswered membership case (T-2162); none, and such a case cannot be resolved.
+   */
+  constructor(db: Database, audit: AuditService, ownerProvider?: string, memberships?: Pick<MembershipService, 'settlerFor'>) {
     this.db = db;
     this.audit = audit;
     this.ownerProvider = ownerProvider;
+    this.memberships = memberships;
   }
 
   /** Newest first, cursor-paged; filters combine. */
@@ -427,6 +437,16 @@ export class OpsCases {
     if (refundId !== undefined) {
       throw new DomainError('VALIDATION_FAILED', `Refund ${refundId} is still open, so its case is neither resolved nor dismissed`, { reason: 'refund_open', refundId });
     }
+    // T-2162: the provider is read before the transaction; what it said is applied inside it. A dismissal reads and changes nothing.
+    const unanswered = decision === 'resolved' && current.kind === ORPHAN_SUBSCRIPTION_CASE && current.payload['reason'] === UNCONFIRMED_REASON;
+    const ender = unanswered ? REQUEST_ENDERS.find((r) => (by.roles ?? [by.role]).includes(r)) : undefined;
+    if (unanswered && !ender) throw new DomainError('FORBIDDEN', 'Only finance or an admin resolves the case of an unanswered membership request');
+    const membershipId = unanswered ? uuidText(current.payload['membershipId']) : '';
+    let settle: Awaited<ReturnType<MembershipService['settlerFor']>> | undefined;
+    if (unanswered) {
+      if (!this.memberships) throw new Error('OpsCases: no membership service to settle the request with');
+      settle = await this.memberships.settlerFor(membershipId, now);
+    }
     return this.db.transaction(async (tx) => {
       if (version !== undefined) {
         // Compared under the row lock, which the decision then holds to its end, and before anything is written. A case decided meanwhile falls
@@ -448,13 +468,14 @@ export class OpsCases {
       // T-1338: staff resolving an unconfirmed open say the bank confirmed no account, so the outcome `absent` goes in the SAME transaction as the
       // decision and its audit row. Dismissing writes no outcome: the attempt keeps blocking the closure.
       const absent = decision === 'resolved' && current.kind === PERDIEM_OPEN_UNCONFIRMED_CASE ? await this.recordAbsentOpen(tx, r.rows[0].payload, now) : undefined;
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: `case.${decision}`, subject: id, reason: trimmed, before: { status: current.status }, after: { status: decision }, payload: { kind: current.kind, ...(cleared === undefined ? {} : { markerCleared: cleared }), ...(absent ? { enrolmentId: absent.enrolmentId, seq: absent.seq, outcome: 'absent', written: absent.written } : {}) } }, now, inTx(tx));
+      const settled = settle ? await settle(tx, now) : undefined;
+      await this.audit.record({ actorId: by.partyId, actorRole: ender ?? by.role, action: `case.${decision}`, subject: id, reason: trimmed, before: { status: current.status }, after: { status: decision }, payload: { kind: current.kind, ...(settled ? { membershipId, outcome: settled } : {}), ...(cleared === undefined ? {} : { markerCleared: cleared }), ...(absent ? { enrolmentId: absent.enrolmentId, seq: absent.seq, outcome: 'absent', written: absent.written } : {}) } }, now, inTx(tx));
       return toCase(r.rows[0]);
     });
   }
 }
 
-const actorOf = (p: ReturnType<typeof requireStaff>): CaseActor => ({ subject: p.subject ?? p.partyId, partyId: p.partyId, role: p.roles.find((r) => (CASE_WORKERS as readonly string[]).includes(r)) ?? 'ops' });
+const actorOf = (p: ReturnType<typeof requireStaff>): CaseActor => ({ subject: p.subject ?? p.partyId, partyId: p.partyId, role: p.roles.find((r) => (CASE_WORKERS as readonly string[]).includes(r)) ?? 'ops', roles: p.roles });
 
 function filterOf(q: Record<string, string | undefined>, me: string): CaseFilter {
   const kind = q['kind'];
