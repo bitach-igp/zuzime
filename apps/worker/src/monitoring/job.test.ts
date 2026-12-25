@@ -3,8 +3,10 @@
 // burst is suppressed while the first is undecided and opens once compliance has cleared it; the
 // disposition is recorded on the case; velocity, fan-out and fan-in cases open with the rule in the
 // payload; a cleared case keeps covering its transfers after the lookback slides past the first one; the
-// flag off reads nothing.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+// flag off reads nothing. TST-MKT-001: add-on orders of the last day are read whatever their state,
+// at the price the member pays; a finding names them by order id and the same rules for a repeat, a
+// covered pattern and an open case hold.
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { AlertService } from '@zuz/api/admin/alerts';
 import { AuditService } from '@zuz/api/audit/service';
@@ -124,5 +126,78 @@ describe('TST-CMP-001: the monitoring job', () => {
     const before = (await cases()).length;
     expect(await new MonitoringJob(db, new StaticFlags(undefined, { [MONITORING_FLAG]: true }), () => later).run()).toMatchObject({ movements: 25, findings: 0, opened: 0 });
     expect((await cases()).length).toBe(before);
+  });
+});
+
+describe('TST-CMP-001, TST-MKT-001: the monitoring job and add-on orders', () => {
+  const SKU = 'esim:airalo:monitoring';
+  const STATES = ['created', 'charged', 'fulfilling', 'fulfilled', 'failed', 'refunded'];
+  const DAY_MINUTES = 24 * 60;
+  // Sixty days on: no transfer of the tests above is in the window.
+  const BASE = 60 * DAY_MINUTES;
+  const member = uuidv7(at(-1));
+  let ids: string[];
+
+  /** The list price and the credit differ from the price, so the amount read is the one the member pays. */
+  const order = async (minutes: number, price = 1_000n, state = 'fulfilled'): Promise<string> => {
+    const id = uuidv7(at(minutes));
+    await db.query(
+      `insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, state, cost_minor, price_minor, list_price_minor, credit_minor, currency, created_at, updated_at, market)
+       values ($1, $2, $3, $4, 'esim', 'airalo', $5, 800, $6, $7, 4000, 'ILS', $8, $8, 'IL')`,
+      [id, `mon-order-${id}`, member, SKU, state, price.toString(), (price + 4_000n).toString(), at(minutes)],
+    );
+    return id;
+  };
+  const mine = async () => (await cases('velocity')).filter((c) => c.payload['partyId'] === member);
+
+  beforeAll(async () => {
+    await db.query(`insert into addons.catalogue_item (sku, kind, provider, vendor_sku, title, attributes, cost_minor, price_minor, currency, synced_at) values ($1, 'esim', 'airalo', 'monitoring', 'Data pack', '{}', 800, 5000, 'ILS', now())`, [SKU]);
+  });
+
+  it('orders of the last day, in every state, open one velocity case the alerts list shows; a free order and one outside the window are left out', async () => {
+    now = at(BASE + 300);
+    await order(BASE + 300 - DAY_MINUTES - 1); // older than the window
+    await order(BASE + 301); // after this run
+    await order(BASE + 5, 0n); // costs nothing
+    ids = [];
+    for (let i = 0; i < 26; i++) ids.push(await order(BASE + i * 10, 1_000n, STATES[i % STATES.length]));
+    expect(await job.run()).toMatchObject({ movements: 26, findings: 1, opened: 1, duplicate: 0, suppressed: 0 });
+    const [c] = await mine();
+    expect(c).toMatchObject({ kind: 'velocity', severity: 'medium', status: 'open' });
+    expect(c!.payload).toEqual({ rule: 'velocity', partyId: member, currency: 'ILS', count: 26, counterparties: 0, totalMinor: '26000', windowStart: at(BASE).toISOString(), windowEnd: at(BASE + DAY_MINUTES).toISOString(), transferIds: [], orderIds: ids, summary: '26 outgoing movements, ₪260.00 in all, within 24 hours: over the movements limit (25 or ₪20,000.00)' });
+    expect((await alerts.list()).filter((a) => a.partyId === member)).toMatchObject([{ id: c!.id, kind: 'velocity', status: 'open', summary: c!.payload['summary'] }]);
+  });
+
+  it('a second run opens none; after the case is cleared the same orders open none', async () => {
+    expect(await job.run()).toMatchObject({ findings: 1, opened: 0, duplicate: 1, suppressed: 0 });
+    const [c] = await mine();
+    await alerts.decide(c!.id, 'cleared', 'Data packs for a group trip, confirmed with the institution', staff, now);
+    // The first order has left the window: the pattern now starts at the second, and the cleared case covers it.
+    now = at(BASE + DAY_MINUTES + 1);
+    expect(await job.run()).toMatchObject({ movements: 26, findings: 1, opened: 0, duplicate: 1, suppressed: 0 });
+    expect(await mine()).toHaveLength(1);
+  });
+
+  it('an undecided case suppresses a later pattern of orders, which opens once it is decided', async () => {
+    const start = BASE + 10 * DAY_MINUTES;
+    for (let i = 0; i < 25; i++) await order(start + i);
+    now = at(start + 30);
+    expect(await job.run()).toMatchObject({ movements: 25, opened: 1 });
+    for (let i = 0; i < 25; i++) await order(start + 2 * DAY_MINUTES + i);
+    now = at(start + 2 * DAY_MINUTES + 30);
+    expect(await job.run()).toMatchObject({ movements: 25, findings: 1, opened: 0, duplicate: 0, suppressed: 1 });
+    const open = (await mine()).find((c) => c.disposition === null)!;
+    await alerts.decide(open.id, 'cleared', 'Confirmed with the institution', staff, now);
+    expect(await job.run()).toMatchObject({ findings: 1, opened: 1, duplicate: 0, suppressed: 0 });
+  });
+
+  it('with the flag off nothing is read', async () => {
+    const query = vi.spyOn(db, 'query');
+    try {
+      expect(await new MonitoringJob(db, new StaticFlags(), () => at(BASE + 300)).run()).toMatchObject({ skipped: 'flag_off', movements: 0 });
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
   });
 });

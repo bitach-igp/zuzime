@@ -304,8 +304,9 @@ describe('PerDiemNotices (T-1223)', () => {
     w.sms.failNext = 1;
     expect(await w.sweeper().sweep(NOW)).toEqual({ scanned: 1, sent: 0, unavailable: 0, unavailableCodes: {}, deferred: 0, failed: 1, tokensCleared: 0, receiptExpired: 0, receiptLookupFailed: 0, receiptFallbacks: 0, receiptFallbacksAbandoned: 0 });
     expect(w.sms.sent).toHaveLength(0);
-    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0 });
-    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0 });
+    const after = new Date(NOW.getTime() + 5 * 60_000);
+    expect(await w.sweeper().sweep(after)).toMatchObject({ sent: 1, failed: 0 });
+    expect(await w.sweeper().sweep(after)).toMatchObject({ sent: 0 });
     expect(w.sms.sent).toHaveLength(1);
   });
 
@@ -568,10 +569,12 @@ describe('PerDiemNotices from the projection (T-1447)', () => {
       w.sms.poison = new Set(['$0.01', '$0.02', '$0.03']);
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 3, sent: 0, failed: 3 }); // the page holds only the three poison rows
       expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 3 }); // now the rows that never failed come first
-      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 2 });
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0, waiting: 3 }); // the failing rows wait and hold no place
+      const after = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+      expect(await w.sweeper().sweep(after(5))).toMatchObject({ sent: 0, failed: 3 });
       expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['$0.20', '$0.21', '$0.22', '$0.23']);
       w.sms.poison.clear(); // the channel is back: the failing rows are still there to be told, never given up
-      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 3, failed: 0 });
+      expect(await w.sweeper().sweep(after(20))).toMatchObject({ sent: 3, failed: 0 });
       expect(w.sms.sent.map((n) => n.data.amount).sort()).toEqual(['$0.01', '$0.02', '$0.03', '$0.20', '$0.21', '$0.22', '$0.23']);
     });
 
@@ -1703,7 +1706,7 @@ describe('T-1848: a per-diem notice carries the amount as text (REQ-NOT-001)', (
     expect(await w.sweeper().sweep(NOW)).toMatchObject({ scanned: 2, sent: 1, failed: 1, unavailable: 0 });
     expect(told(w, s.phone!)).toEqual([[CREDIT_TEMPLATE, { amount: '$9.00' }]]);
     w.bank.transactions = all;
-    expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0 });
+    expect(await w.sweeper().sweep(new Date(NOW.getTime() + 5 * 60_000))).toMatchObject({ sent: 1, failed: 0 });
   });
 
   /** A receipt whose SMS is owed, stored as the sweep stores it: minor units and a currency. */
@@ -1731,5 +1734,82 @@ describe('T-1848: a per-diem notice carries the amount as text (REQ-NOT-001)', (
     expect(w.sms.sent).toEqual([]);
     const done = await db.query<{ value: string }>('select d.value from ops.workflow_marker d join ops.workflow_marker r on r.subject_id = d.subject_id and r.kind = $2 where d.kind = $1 and r.value like $3', [RECEIPT_DONE_KIND, RECEIPT_MARKER_KIND, `%${s.party}%`]);
     expect(done.rows).toEqual([{ value: 'unreadable' }]);
+  });
+});
+
+describe('TST-NOT-001 TST-WAL-002 per-diem notices: a send with no answer waits before the next try (T-2152)', () => {
+  const later = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+
+  describe.each([{ source: 'the bank listing', projection: false }, { source: 'the projection', projection: true }])('on $source', ({ projection }) => {
+    /** A student with one row, told by push (which quiet hours never hold back). */
+    const oneRow = async () => {
+      const w = world({ projection });
+      const s = await w.student({ devices: [{ token: 'ExponentPushToken[waits]', lastSeenAt: T0 }] });
+      w.bank.credit(s.accountRef, USD(2500n));
+      if (projection) await w.ingest(s);
+      return { w, s };
+    };
+    /** A sweep every 5 minutes from NOW, past the 48 hour lookback: the minutes at which the channel was asked, and the notices sent. */
+    const everyFiveMinutes = async (w: ReturnType<typeof world>, answersFrom = Number.POSITIVE_INFINITY) => {
+      const asked: number[] = [];
+      let sent = 0;
+      for (let minute = 0; minute <= 50 * 60; minute += 5) {
+        w.sms.failNext = minute < answersFrom ? 1_000 : 0;
+        const before = w.sms.attempts;
+        sent += (await w.sweeper().sweep(later(minute))).sent;
+        for (let i = before; i < w.sms.attempts; i += 1) asked.push(minute);
+      }
+      return { asked, sent };
+    };
+
+    it('a channel that throws for 48 hours is asked after 5, 15 and 60 minutes and then every 4 hours, the last time inside the lookback', async () => {
+      const { w } = await oneRow();
+      const { asked, sent } = await everyFiveMinutes(w);
+      expect(sent).toBe(0);
+      expect(asked).toEqual([0, 5, 20, 80, ...Array.from({ length: 11 }, (_, i) => 80 + 240 * (i + 1))]);
+      expect(asked.length).toBeLessThanOrEqual(16);
+      // The row was posted 30 minutes before NOW.
+      expect(asked.at(-1)).toBeLessThanOrEqual(48 * 60 - 30);
+      expect(asked.at(-1)).toBeGreaterThan(44 * 60 - 30);
+    }, 120_000);
+
+    it('a channel that answers after 2 hours gets one notice', async () => {
+      const { w } = await oneRow();
+      const { asked, sent } = await everyFiveMinutes(w, 120);
+      expect(asked).toEqual([0, 5, 20, 80, 320]);
+      expect(sent).toBe(1);
+      expect(w.sms.sent).toHaveLength(1);
+    }, 120_000);
+
+    it('a hundred waiting rows do not hold a fresh one, and the run says how many wait', async () => {
+      const w = world({ projection, entryPage: 100 });
+      const s = await w.student();
+      for (let i = 0; i < 100; i += 1) w.bank.credit(s.accountRef, USD(BigInt(100 + i)));
+      if (projection) await w.ingest(s);
+      w.sms.failNext = 100;
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 0, failed: 100 });
+      w.bank.credit(s.accountRef, USD(9n));
+      if (projection) await w.ingest(s);
+      expect(await w.sweeper().sweep(NOW)).toMatchObject({ sent: 1, failed: 0, waiting: 100 });
+      expect(w.sms.sent.map((n) => n.data['amount'])).toEqual(['$0.09']);
+      expect(w.sms.attempts).toBe(101);
+    }, 120_000);
+  });
+
+  it('on the projection, a row that is due is read ahead of waiting rows with fewer tries than it has', async () => {
+    const w = world({ projection: true, entryPage: 3 });
+    const s = await w.student();
+    w.sms.poison = new Set(['$0.01', '$0.02', '$0.03', '$0.04', '$0.05', '$0.06']);
+    w.bank.credit(s.accountRef, USD(1n));
+    await w.ingest(s);
+    // Three tries; the fourth is due 60 minutes after the third.
+    for (const minute of [0, 5, 20]) expect(await w.sweeper().sweep(later(minute))).toMatchObject({ failed: 1 });
+    for (const a of [2n, 3n, 4n, 5n, 6n]) w.bank.credit(s.accountRef, USD(a));
+    await w.ingest(s);
+    expect(await w.sweeper().sweep(later(78))).toMatchObject({ failed: 3, waiting: 1 });
+    expect(await w.sweeper().sweep(later(79))).toMatchObject({ failed: 2, waiting: 4 });
+    w.sms.poison.delete('$0.01');
+    expect(await w.sweeper().sweep(later(80))).toMatchObject({ scanned: 1, sent: 1, failed: 0, waiting: 5 });
+    expect(w.sms.sent.map((n) => n.data['amount'])).toEqual(['$0.01']);
   });
 });

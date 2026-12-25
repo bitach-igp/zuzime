@@ -1,6 +1,5 @@
 // T-0528: the web build's device binding. A phone's browser reports its own platform and OS version, so the
-// eSIM steps and the one-tap rule follow the phone; a desktop browser cannot hold an eSIM; location maps the
-// browser's answers (a denial is `denied`, a missing API or a timeout is `unavailable`); the clipboard writes.
+// eSIM steps and the one-tap rule follow the phone; a desktop browser cannot hold an eSIM; the clipboard writes.
 import { describe, expect, it, vi } from 'vitest';
 import { supportsOneTapInstall } from './device.ts';
 import { webDevice, webDeviceInfo } from './web-device.ts';
@@ -20,13 +19,8 @@ describe('web device binding (T-0528)', () => {
     expect(webDevice(undefined).info.platform).toBe('web');
   });
 
-  it('location: a fix is granted, a refusal is denied, a timeout or a browser without it is unavailable', async () => {
-    const fix = { getCurrentPosition: (ok: PositionCallback) => ok({ coords: { latitude: 31.77, longitude: 35.21, accuracy: 12 } } as GeolocationPosition) };
-    expect(await webDevice({ geolocation: fix }).location.requestOnce()).toEqual({ status: 'granted', position: { lat: 31.77, lng: 35.21, accuracyM: 12 } });
-    const refuse = (code: number) => ({ getCurrentPosition: (_ok: PositionCallback, fail?: PositionErrorCallback | null) => fail?.({ code } as GeolocationPositionError) });
-    expect(await webDevice({ geolocation: refuse(1) }).location.requestOnce()).toEqual({ status: 'denied' });
-    expect(await webDevice({ geolocation: refuse(3) }).location.requestOnce()).toEqual({ status: 'unavailable' });
-    expect(await webDevice({}).location.requestOnce()).toEqual({ status: 'unavailable' });
+  it('the device is info and clipboard, and nothing else (T-2200)', () => {
+    expect(Object.keys(webDevice({})).sort()).toEqual(['clipboard', 'info']);
   });
 
   it('the clipboard writes through the browser, and says so when there is none; no camera or contacts on web', async () => {

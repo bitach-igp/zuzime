@@ -12,7 +12,7 @@ import { memberLanguageWithin } from '../notify/language.ts';
 import { endGrantsFor } from '../oauth/grants.ts';
 import type { OtpService } from './otp.ts';
 import { requirePasskey, type PasskeyService } from './passkeys.ts';
-import type { IdentityRepository } from './repository.ts';
+import type { IdentityRepository, UserAccount } from './repository.ts';
 import type { SocialTokenRevoker } from './social.ts';
 import type { TokenPair, TokenService } from './tokens.ts';
 
@@ -29,6 +29,17 @@ export function assertNotRestricted(principal: Pick<Principal, 'restrictedUntil'
   if (principal.restrictedUntil && Date.parse(principal.restrictedUntil) > now.getTime()) {
     throw new DomainError('RECOVERY_HOLD', 'Your account was recently recovered; this action is available after the 24-hour hold', { restrictedUntil: principal.restrictedUntil });
   }
+}
+
+/**
+ * Whether an account is in good standing at `now`: `active`, or `restricted` by a recovery whose hold is over (the stored status stays
+ * `restricted`). A `restricted` account with no hold on record is not, and neither is a `pending` or `closed` one.
+ */
+export async function inGoodStanding(identity: Pick<IdentityRepository, 'getRestriction'>, user: Pick<UserAccount, 'partyId' | 'status'>, now: Date): Promise<boolean> {
+  if (user.status === 'active') return true;
+  if (user.status !== 'restricted') return false;
+  const hold = await identity.getRestriction(user.partyId);
+  return hold !== undefined && Date.parse(hold.until) <= now.getTime();
 }
 
 export type RecoveryRevoker = Pick<SocialTokenRevoker, 'openEndedCase' | 'revokeEnded' | 'revokeFlow'>;

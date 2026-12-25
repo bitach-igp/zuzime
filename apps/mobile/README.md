@@ -25,7 +25,7 @@ Expo app: member mode and funder mode. Screens M01-M34 and P01-P18 (Tab 2).
 | --- | --- | --- |
 | T-0113 | M03 sign in / sign up (passkey first, OTP for sign-up and recovery), M04 invite | `app/(auth)/` |
 | T-0713 | M25 club hub, M26 eSIM plans + checkout, M27 install, M28 usage | `app/club/` |
-| T-0730 | M31 help hub, M32 emergency | `app/help/` |
+| T-0730 | M31 help hub, M32 emergency (one button that calls the emergency line) | `app/help/` |
 | T-1006 | Assistants: grants, one-tap revoke, rate-limit copy | `app/settings/assistants/` |
 
 ## Run it in a browser (T-0033)
@@ -115,16 +115,13 @@ from them and takes each module as an argument; `native-bindings.native.ts` is t
 
 ## Native device facts (T-1254)
 
-`src/native-device.ts` is the phone's `Device` over `expo-device` 58.0.5, `expo-location` 58.0.22 and `expo-clipboard` 58.0.4 (pinned
-exactly). It imports only types from them and takes each module as an argument; `native-bindings.native.ts` is the one file that imports
+`src/native-device.ts` is the phone's `Device` over `expo-device` 58.0.5 and `expo-clipboard` 58.0.4 (pinned exactly). It imports only
+types from them and takes each module as an argument; `native-bindings.native.ts` is the one file that imports
 the code (`device` in `NativeBindings`), and `createRootDeps` uses it instead of `webDevice` when native bindings are present.
 
 - `info`: `platform` from `Platform.OS`, `osVersion` and `model` from `Device.osVersion` and `Device.modelName`. Never `Device.deviceName`
   (the owner's own name for the phone). `esimCapable` is true only for `DeviceType.PHONE` (a tablet, an unknown type or no answer is false).
   The model name is the passkey's device label (`registerPasskey({ deviceName })`); web sends none.
-- `location.requestOnce()`: foreground permission, services check, one high-accuracy fix with a 15 s limit. Denied is `denied`; services
-  off, a timeout, an error or a fix without an accuracy is `unavailable`. Nothing is cached, and there is no background permission,
-  watch or last-known read. `app.json` switches off the plugin's background, always, motion, full-accuracy and foreground-service defaults.
 - `clipboard.copy(text)` writes the text and never reads the clipboard; a module error rejects.
 - `camera` is the code scanner and `contacts` the picker of one number (both below).
 - `ua-parser-js` (a dependency of `expo-device`) is pinned to 0.7.41 by `pnpm.overrides` in the root `package.json`, because 0.7.42 was

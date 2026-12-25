@@ -169,6 +169,14 @@ describe('POST /institutions/{id}/members/{memberId}/per-diem (T-1290, TST-WAL-0
     for (const x of (await refs(e.id)).rows) expect(JSON.stringify(r.body)).not.toContain(x.external_id);
   });
 
+  it('a member id in capitals opens under the lower-case id, so a claim is made under the id staff release by (T-2052)', async () => {
+    const e = await enrolment(INST);
+    sim.calls = [];
+    const r = await open(on, finance, INST, e.id.toUpperCase());
+    expect(r.body).toEqual({ enrolmentId: e.id, status: 'open', created: true });
+    expect(sim.calls.map((c) => c.subjectId)).toEqual([e.id]);
+  });
+
   it('an admin of the institution may open one too', async () => {
     const e = await enrolment(INST);
     expect((await open(on, admin, INST, e.id)).body).toMatchObject({ status: 'open', created: true });

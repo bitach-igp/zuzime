@@ -21,6 +21,7 @@
 // settled P2P send of their own. Never a referred person's name, phone, amount or id. Behind `growth.referral`.
 import { randomBytes } from 'node:crypto';
 import { DomainError, uuidv7 } from '@zuz/domain';
+import { inGoodStanding } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -92,10 +93,10 @@ const NOT_REVOKED = `not exists (select 1 from identity.referral_code_state s wh
 
 export class ReferralService {
   private readonly db: Database;
-  private readonly identity: Pick<IdentityRepository, 'findUser'>;
+  private readonly identity: Pick<IdentityRepository, 'findUser' | 'getRestriction'>;
   private readonly flags: FeatureFlags;
   private readonly random: RandomSource;
-  constructor(deps: { db: Database; identity: Pick<IdentityRepository, 'findUser'>; flags: FeatureFlags; random?: RandomSource }) {
+  constructor(deps: { db: Database; identity: Pick<IdentityRepository, 'findUser' | 'getRestriction'>; flags: FeatureFlags; random?: RandomSource }) {
     this.db = deps.db;
     this.identity = deps.identity;
     this.flags = deps.flags;
@@ -126,7 +127,7 @@ export class ReferralService {
    * member's is drawn again.
    */
   async getOrCreate(partyId: string, now: Date): Promise<string> {
-    await this.assertActive(partyId);
+    await this.assertGoodStanding(partyId, now);
     return this.locked(partyId, async (tx) => {
       const latest = await this.latest(tx, partyId);
       if (latest && !latest.revoked) return latest.code;
@@ -141,7 +142,7 @@ export class ReferralService {
    * table; a member with no active code has nothing to rotate. Any failure rolls the revocation back with it.
    */
   async rotate(partyId: string, now: Date): Promise<string> {
-    await this.assertActive(partyId);
+    await this.assertGoodStanding(partyId, now);
     return this.locked(partyId, async (tx) => {
       const latest = await this.latest(tx, partyId);
       if (!latest || latest.revoked) throw new DomainError('IDEMPOTENCY_CONFLICT', 'There is no active referral code to replace');
@@ -153,9 +154,9 @@ export class ReferralService {
     });
   }
 
-  private async assertActive(partyId: string): Promise<void> {
+  private async assertGoodStanding(partyId: string, now: Date): Promise<void> {
     const user = await this.identity.findUser(partyId);
-    if (!user || user.status !== 'active') throw new DomainError('FORBIDDEN', 'Referral codes are for active members');
+    if (!user || !(await inGoodStanding(this.identity, user, now))) throw new DomainError('FORBIDDEN', 'Referral codes are for active members');
   }
 
   /** Runs `fn` in a transaction holding the member's lock, READ COMMITTED only. */

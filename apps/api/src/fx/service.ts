@@ -21,7 +21,7 @@
 // nothing is posted, the vendor is not asked and the conversion fails with INSUFFICIENT_FUNDS. Lock order of the reserve: the wallet's advisory
 // `wallet:{id}` lock, the ops.transfer row, the balance rows in account-id order. The settle, the return and a correction take the row and then
 // the balance rows; the close takes the row alone. Nothing here waits for a wallet's lock while it holds a row.
-import { add, applyBps, DomainError, fromWire, money, sub, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
+import { add, applyBps, DomainError, fromWire, isUuidShape, money, sub, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { applyRate, FxError, RATE_SCALE, type FxConversion, type FxPort, type FxQuote } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
@@ -34,6 +34,8 @@ import type { AccountService } from '../ledger/accounts.ts';
 import type { PostgresLedger } from '../ledger/post.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
+import { assertMayLoad, CANNOT_LOAD } from '../wallet/load-permission.ts';
+import { anyClosed } from '../wallet/member-closed.ts';
 import { closedKeySubject } from '../wallet/per-diem-send-store.ts';
 import type { RateService } from './rates.ts';
 
@@ -113,7 +115,9 @@ interface HeldQuote {
   rateId: string;
   rateVersion: number;
   quotedAt: string;
-  /** The Idempotency-Key of the conversion that claimed it, if one has. */
+  /** A load quote (T-2059): the member whose purse the load credits. No conversion takes it. */
+  loadMemberPartyId?: string;
+  /** The Idempotency-Key of the conversion or load that claimed it, if one has. */
   spentKey?: string;
 }
 
@@ -141,6 +145,7 @@ interface QuoteRow {
   expires_at: string | Date;
   created_at: string | Date;
   spent_key: string | null;
+  load_member_party_id: string | null;
 }
 
 interface Deps {
@@ -230,27 +235,44 @@ export class FxService {
     this.d = d;
   }
 
-  /** POST /fx/quotes: the member's plan sets the markup; the purse must cover the amount now. Idempotent by key. */
+  /**
+   * POST /fx/quotes: the member's plan sets the markup; the purse must cover the amount now. A quote for a load (`memberPartyId`, T-2059)
+   * takes the markup of the member to be loaded, under the load's permission check, and no purse is read. Idempotent by key.
+   */
   async quote(partyId: string, body: unknown, key: string, now: Date): Promise<FxQuoteView> {
     if (!(await this.d.flags.isOn(FX_FLAG))) throw new DomainError('FEATURE_OFF', 'Currency conversion is not enabled');
+    const loadFor = await this.loadMemberOf(partyId, body);
     const prior = await this.quoteByKey(partyId, key);
-    if (prior) return view(prior);
+    if (prior) return view(sameUse(prior, loadFor));
     const { from, to } = parse(body);
-    const purse = (await this.d.accounts.purses(partyId)).find((p) => p.currency === from.currency)!;
-    if (purse.available.minor < from.minor) throw notEnough({ available: purse.available.minor.toString(), currency: from.currency });
-    const markupBps = await this.markupFor(partyId);
+    if (loadFor === undefined) {
+      const purse = (await this.d.accounts.purses(partyId)).find((p) => p.currency === from.currency)!;
+      if (purse.available.minor < from.minor) throw notEnough({ available: purse.available.minor.toString(), currency: from.currency });
+    }
+    const markupBps = await this.markupFor(loadFor ?? partyId);
     // The club rate, or PROVIDER_UNAVAILABLE when none is valid now (REQ-FX-004): nothing is guessed.
     const rate = await this.d.rates.rateFor(from.currency, to, now);
     const gross = money(applyRate(from.minor, rate.rateScaled), to);
     const markup = applyBps(gross, markupBps);
     const quote: FxQuote = { quoteId: `cq_${uuidv7(now)}`, from, to, rateScaled: rate.rateScaled, markupBps, total: sub(gross, markup), markup, expiresAt: new Date(now.getTime() + QUOTE_TTL_MS).toISOString() };
     await this.d.db.query(
-      `insert into ops.fx_quote (id, party_id, idempotency_key, from_minor, from_currency, to_currency, rate_scaled, markup_bps, total_minor, markup_minor, rate_id, rate_version, market, expires_at, created_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) on conflict (party_id, idempotency_key) do nothing`,
-      [quote.quoteId, partyId, key, from.minor.toString(), from.currency, to, rate.rateScaled.toString(), markupBps.toString(), quote.total.minor.toString(), markup.minor.toString(), rate.rateId, rate.version, this.d.transfers.market, quote.expiresAt, now],
+      `insert into ops.fx_quote (id, party_id, idempotency_key, from_minor, from_currency, to_currency, rate_scaled, markup_bps, total_minor, markup_minor, rate_id, rate_version, market, expires_at, created_at, load_member_party_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) on conflict (party_id, idempotency_key) do nothing`,
+      [quote.quoteId, partyId, key, from.minor.toString(), from.currency, to, rate.rateScaled.toString(), markupBps.toString(), quote.total.minor.toString(), markup.minor.toString(), rate.rateId, rate.version, this.d.transfers.market, quote.expiresAt, now, loadFor ?? null],
     );
     // The same key raced on another instance: its quote is the one.
-    return view((await this.quoteByKey(partyId, key))!);
+    return view(sameUse((await this.quoteByKey(partyId, key))!, loadFor));
+  }
+
+  /** The member a load quote names, admitted as the load admits them; absent for a conversion's quote. */
+  private async loadMemberOf(partyId: string, body: unknown): Promise<string | undefined> {
+    const id = (body as { memberPartyId?: unknown } | null | undefined)?.memberPartyId;
+    if (id === undefined) return undefined;
+    if (typeof id !== 'string' || !isUuidShape(id)) throw new DomainError('VALIDATION_FAILED', 'memberPartyId must be a uuid', { field: 'memberPartyId' });
+    const member = id.toLowerCase();
+    await assertMayLoad(this.d.memberships, partyId, member);
+    if (await anyClosed(this.d.db, [member, partyId])) throw new DomainError('FORBIDDEN', CANNOT_LOAD);
+    return member;
   }
 
   /** POST /fx/conversions: convert at a live quote, once per key; QUOTE_EXPIRED after 30 s. */
@@ -280,8 +302,8 @@ export class FxService {
       if ((spent === undefined && existing.state === 'submitted') || (spent !== undefined && spent !== b.quoteId)) throw otherQuote(b.quoteId);
     }
     const held = await this.quoteById(b.quoteId);
-    if (!held || held.partyId !== partyId || (held.spentKey !== undefined && held.spentKey !== key)) {
-      // Unknown, another member's, or spent by another conversion. (Under an in-flight key this is answered above, never closed.)
+    if (!held || held.partyId !== partyId || held.loadMemberPartyId !== undefined || (held.spentKey !== undefined && held.spentKey !== key)) {
+      // Unknown, another member's, a load quote (T-2059), or spent by another conversion. (Under an in-flight key this is answered above, never closed.)
       throw new DomainError('QUOTE_EXPIRED', 'This quote is no longer available; get a fresh one', { quoteId: b.quoteId });
     }
     // Past its 30 s the member's quote voids only a conversion the vendor was never asked about (no attempt row, so no convert was
@@ -1121,7 +1143,7 @@ function toHeld(r: QuoteRow | undefined): HeldQuote | undefined {
     markup: money(BigInt(r.markup_minor), r.to_currency),
     expiresAt: new Date(r.expires_at).toISOString(),
   };
-  return { partyId: r.party_id, quote, rateId: r.rate_id, rateVersion: r.rate_version, quotedAt: new Date(r.created_at).toISOString(), ...(r.spent_key ? { spentKey: r.spent_key } : {}) };
+  return { partyId: r.party_id, quote, rateId: r.rate_id, rateVersion: r.rate_version, quotedAt: new Date(r.created_at).toISOString(), ...(r.load_member_party_id ? { loadMemberPartyId: r.load_member_party_id } : {}), ...(r.spent_key ? { spentKey: r.spent_key } : {}) };
 }
 
 function parse(body: unknown): { from: Money; to: Currency } {
@@ -1136,6 +1158,12 @@ function parse(body: unknown): { from: Money; to: Currency } {
   if (b.to !== 'USD' && b.to !== 'ILS') throw new DomainError('VALIDATION_FAILED', 'to must be USD or ILS');
   if (b.to === from.currency) throw new DomainError('VALIDATION_FAILED', 'Pick a different currency to convert to');
   return { from, to: b.to };
+}
+
+/** One quote key names one use: a conversion, or a load of one member. */
+function sameUse(h: HeldQuote, loadFor: string | undefined): HeldQuote {
+  if (h.loadMemberPartyId !== loadFor) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another quote');
+  return h;
 }
 
 function view(h: HeldQuote): FxQuoteView {

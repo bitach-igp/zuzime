@@ -2413,7 +2413,9 @@ paths:
     post:
       operationId: createFxQuote
       summary: Lock a USD/ILS quote for 30 seconds
-      description: REQ-FX-001/002. Idempotent.
+      description: >-
+        REQ-FX-001/002, REQ-WAL-006. Idempotent. Without memberPartyId the caller's purse must cover the amount. FORBIDDEN for a member the
+        caller may not load.
       parameters: [{ $ref: "#/components/parameters/IdempotencyKey" }]
       requestBody:
         required: true
@@ -7359,6 +7361,35 @@ paths:
               schema: { $ref: "#/components/schemas/AdminAssistantClient" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/mobile-releases:
+    post:
+      operationId: releaseAdminMobile
+      tags: [admin]
+      summary: Release a mobile held for a party or an enrolment
+      description: >-
+        REQ-INS-022, REQ-PAY-001, REQ-ADM-001, REQ-AUTH-006 (T-2052). Releases a mobile that a refused open left claimed, for a party
+        (the funding binding) or an enrolment (the per-diem binding, in the institution's home). The provider binding decides what may
+        be released. `released: false` means nothing was held for the one named and nothing changed; a repeat of a release answers so,
+        and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT
+        (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no
+        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). Each request and its answer are audited without the
+        mobile, and a `reason` that contains a phone number is refused. Staff token only, with the ops or admin role. Requires a staff
+        step-up younger than 5 minutes.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/StepUp" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AdminMobileRelease" }
+      responses:
+        "200":
+          description: Whether this call released the mobile
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminMobileReleaseResult" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
 components:
   securitySchemes:
     bearer: { type: http, scheme: bearer, bearerFormat: JWT, description: 10-minute access token }
@@ -8111,6 +8142,21 @@ components:
       properties:
         clientId: { type: string, minLength: 1, maxLength: 2048 }
         reason: { type: string, minLength: 1, maxLength: 500 }
+    AdminMobileRelease:
+      type: object
+      additionalProperties: false
+      description: Exactly one of partyId and enrolmentId.
+      required: [mobile, reason]
+      properties:
+        partyId: { type: string, format: uuid }
+        enrolmentId: { type: string, format: uuid }
+        mobile: { type: string, pattern: "^\\+[1-9]\\d{7,14}$", description: "E.164. Passed to the provider binding; never stored in the audit or a log" }
+        reason: { type: string, minLength: 1, maxLength: 500, description: "Kept in the audit record; a reason that contains a phone number is refused" }
+    AdminMobileReleaseResult:
+      type: object
+      required: [released]
+      properties:
+        released: { type: boolean, description: "False when this call released nothing" }
     AdminAlert:
       type: object
       required: [id, kind, severity, status, summary, openedAt]
@@ -9257,6 +9303,7 @@ components:
         method: { type: string, enum: [card, apple_pay, google_pay, ach, hosted] }
         paymentMethodId: { type: string }
         purseCurrency: { type: string, enum: [USD, ILS], description: The purse credited; the amount's currency when absent. A different currency converts at the club rate }
+        quoteId: { type: string, description: "The accepted quote for this member, amount and purse: the load is charged at it. QUOTE_EXPIRED when it expired, does not match or is already charged; no transfer is made" }
         consent: { type: boolean, description: "Required and true when method is hosted: the payer agrees to pay on the payment page. The payer's network address is read from the connection, never from the body." }
         enrolmentId: { type: string, format: uuid, description: "Only with method hosted: the caller's own enrolment the load is paid through. Needed when the caller is enrolled at more than one institution." }
     LoadAction:
@@ -9391,6 +9438,7 @@ components:
       properties:
         from: { $ref: "#/components/schemas/Money" }
         to: { type: string, enum: [USD, ILS] }
+        memberPartyId: { type: string, format: uuid, description: "For adding money: the member whose purse the load credits. The quote takes their markup, under the permission check of POST /loads, needs no balance, is charged by POST /loads and is refused by POST /fx/conversions" }
     FxQuote:
       type: object
       required: [quoteId, from, total, markup, markupBps, rate, quotedAt, expiresAt]

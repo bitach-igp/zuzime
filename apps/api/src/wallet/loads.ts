@@ -55,7 +55,8 @@ import { contactRef, ensureFundingAccount, fundingAccountKey, type FundingDetail
 import { ENDED_UNPAID, livePaymentIds, NO_CHARGE_FOUND, openLateCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
 import { credited, conversionMetadata, eventIdOf, institutionMetadata, journalKind, loadState, mapFundingError } from './load-model.ts';
-import { destination, legs, parse, price } from './load-pricing.ts';
+import { CANNOT_LOAD } from './load-permission.ts';
+import { claimQuote, destination, legs, parse, price, quoteSpentBy } from './load-pricing.ts';
 import {
   ACH_FLAG, applyVendorState, FUNDING_PROVIDER, HELD_RECHECK_MS, HOLD_JOURNAL_KIND, INSTITUTION_DEPOSIT_JOURNAL_KIND, LOAD_JOURNAL_KIND, LOAD_METHODS, LoadMoved, PURSE_CURRENCIES, RELEASE_JOURNAL_KIND, runLoad, WALLET_FLAG,
   type LoadActivities, type LoadInput, type LoadRun, type LoadState, type LoadView,
@@ -193,9 +194,6 @@ const methodFamily = (m: LoadInput['method']): 'card' | 'bank' | 'hosted' => {
   }
 };
 
-/** The answer `parse` gives a payer who does not fund the member, so a refusal says nothing about the member's account. */
-const CLOSED_ANSWER = 'You can load your own purse or one you fund';
-
 interface Deps {
   db: Database;
   port: FundingPort;
@@ -261,7 +259,7 @@ export class LoadService implements LoadActivities {
       input = { ...input, hosted: { payerIp: from.payerIp, userConsented: true } };
     }
     // A closed member or payer (T-1349): the unfunded-member answer, before the account gate so a hosted load makes no vendor call either.
-    if (await this.closedParty(input)) throw new DomainError('FORBIDDEN', CLOSED_ANSWER);
+    if (await this.closedParty(input)) throw new DomainError('FORBIDDEN', CANNOT_LOAD);
     // The account gate runs before the transfer begins: a refused member leaves nothing behind.
     if (input.method === 'hosted') {
       const payer = this.d.hostedPayer;
@@ -284,14 +282,15 @@ export class LoadService implements LoadActivities {
     // A hosted-only binding refuses every other method before a transfer exists, whoever asks (request, auto-reload, the institution ACH pull); a replay of one begun earlier is not refused.
     if (!found && this.d.hostedOnly && input.method !== 'hosted') throw new DomainError('VALIDATION_FAILED', 'This funding method is not supported');
     // No new load for a closed member or payer, whoever creates it (auto-reload included); a replay of an existing load is settlement's to refuse (T-1351).
-    if (!found && (await this.closedParty(input))) throw new DomainError('FORBIDDEN', CLOSED_ANSWER);
-    const conversion = found ? undefined : await this.price(input, now);
+    if (!found && (await this.closedParty(input))) throw new DomainError('FORBIDDEN', CANNOT_LOAD);
+    const conversion = found ? undefined : await this.price(input, now, workflowId);
     const kind = input.kind ?? 'load';
-    const t = found ?? (await this.d.transfers.create({ idempotencyKey: workflowId, kind, fromPartyId: input.payerPartyId, toPartyId: input.memberPartyId, amount: input.amount, ...(conversion ? { conversion } : {}) }, now));
+    const t = found ?? (await this.d.transfers.create({ idempotencyKey: workflowId, kind, fromPartyId: input.payerPartyId, toPartyId: input.memberPartyId, amount: input.amount, ...(conversion ? { conversion } : {}) }, now, input.quoteId === undefined ? undefined : claimQuote(input.quoteId, workflowId, now)));
     // The order is fixed (T-1421), on the transfer held, found or created (a lost create race hands back the winner's): the kind, then the
     // payer, member and amount, and only then the method family, so a refused request never writes the family marker.
     if (t.kind !== kind) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
     if (t.fromPartyId !== input.payerPartyId || t.toPartyId !== input.memberPartyId || t.amount.minor !== input.amount.minor || t.amount.currency !== input.amount.currency) throw KEY_REUSED();
+    if (input.quoteId !== undefined && !(await quoteSpentBy(this.d.db, input.quoteId, workflowId))) throw KEY_REUSED();
     // First writer wins; a transfer with no marker (made before T-1421, or whose run stopped after the create) takes the next request's family.
     const family = methodFamily(input.method);
     if (!(await putMarker(this.d.db, { kind: FAMILY_MARKER, subjectId: t.id, value: family })) && (await getMarker(this.d.db, FAMILY_MARKER, t.id)) !== family) throw KEY_REUSED();
@@ -941,8 +940,8 @@ export class LoadService implements LoadActivities {
    * like every conversion (ADR-007, ADR-014 decision 2). At the mid rate a load through the other purse would
    * be a free conversion that undercuts the convert screen.
    */
-  private async price(input: LoadInput, now: Date): Promise<TransferConversion | undefined> {
-    return price(this.d, input, now);
+  private async price(input: LoadInput, now: Date, workflowId: string): Promise<TransferConversion | undefined> {
+    return price(this.d, input, now, workflowId);
   }
 
   /**

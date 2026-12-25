@@ -10,6 +10,7 @@ import { ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type 
 import { authHandlers, bearerMiddleware } from './auth/handlers.ts';
 import { CeremonyRateLimiter } from './auth/rate-limit.ts';
 import { adminHandlers } from './admin/handlers.ts';
+import { mobileReleaseHandlers } from './admin/mobile-release.ts';
 import { fxAdminHandlers } from './fx/admin.ts';
 import { FxConversionEnds, fxConversionEndHandlers } from './fx/finance-end.ts';
 import { addonHandlers } from './addons/handlers.ts';
@@ -738,6 +739,7 @@ export function createApp(o: AppOptions): App {
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
     ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
     ...assistantClientHandlers(new AssistantClientAdmin(o.db, s.cimd, s.audit)),
+    ...mobileReleaseHandlers({ db: o.db, audit: s.audit, partyPort: o.registry.resolve<unknown>('funding', o.market), enrolmentPort: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, homeOf: perDiemHomeOf }),
   };
   // T-0066: money routes refuse a member with an unaccepted required document, behind legal.consentRequired.
   withConsentGate(handlers, CONSENT_GATED_OPERATIONS, { flags: s.flags, pending: (partyId, at) => legalService.pending(partyId, at) });

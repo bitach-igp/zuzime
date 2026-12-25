@@ -52,7 +52,7 @@ Verdicts: `ok` (the screen's own code was read in full), `skimmed` (only its but
 | native intent | `app/+native-intent.tsx` | No UI: maps incoming links through the allowlist (T-1256) | Not walked; no screen | skimmed |
 | `/invite` and `/join` | `app/(auth)/invite.tsx`, `join.tsx` | Accept, sign in | Invite goes to sign-in or accepts; Join shows `screen-join-off` when funding is off, with no action | skimmed |
 | `/help` | `app/help/index.tsx` | Call, WhatsApp, e-mail, FAQ, Emergency | Only the contacts that exist; no chat row; no Emergency without a number | fixed in T-1267 |
-| `/help/emergency` | `app/help/emergency.tsx` | Call, call anyway, share location, notify funder | Reached only when an emergency number is set; "unavailable" otherwise | fixed in T-1267 |
+| `/help/emergency` | `app/help/emergency.tsx` | Call | Reached only when an emergency number is set; "unavailable" otherwise | fixed in T-1267 |
 
 ## Copy
 
