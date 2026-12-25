@@ -9,8 +9,8 @@ Expo app: member mode and funder mode. Screens M01-M34 and P01-P18 (Tab 2).
 - `app/**/*.model.ts` — view models: plain objects over a `Store` (`src/model.ts`), driven by
   injected deps (API, authenticator, router, device, opener, clock). Tested without React.
 - `src/api.ts` — narrow API surfaces per screen, bound to the `@zuz/sdk` client in `sdkApi()`.
-  Screens never see `fetch` or vendor code. Operations the contract does not expose yet (eSIM
-  usage, concierge, invites) are `extras` the shell wires.
+  Screens never see `fetch` or vendor code. What the shell wires as `extras`: a client for a given
+  token, the passkey step-up, the token renewal and the saved payment methods (not in the contract yet).
 - `src/components/` — the Tab 2 component library on React Native primitives, themed from
   `@zuz/tokens` (light/dark, Dynamic Type, RTL for Hebrew).
 - `src/i18n.ts` — en + he screen copy; `{placeholders}` are filled as text, never interpreted.

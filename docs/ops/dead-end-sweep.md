@@ -24,6 +24,7 @@ Verdicts: `ok` (the screen's own code was read in full), `skimmed` (only its but
 | `/(tabs)/home` | `app/(tabs)/home.tsx` | Settings button (the member's initial), incident banner (text only), identity banner, frozen-card banner, assistant proposals banner, purses, Add, Send, Request and Convert, per-diem rows, recent activity (Pay out and the family and membership rows are on Settings, T-2056) | Hero, identity banner and actions show only for capabilities that are `ok` (the hero also while a purse holds money); the add-money prompt and the recent-activity block need the wallet `ok` (rows already loaded still show); banners show only when their condition holds (T-1696); with nothing of these, the profile and qualification rows (T-1946) | ok |
 | Home header: Settings | `home-open-settings` to `/settings` | Button, there while Home loads and when it cannot | Settings page (T-1945) | ok |
 | Settings: Receive in | `home-receive-in` to `/settings/currency` | Row | Currency screen | ok |
+| Settings: Funding links | `home-funding-links` to `/settings/funding-links` | Row, shown only when `wallet.funderLink` is on | Funding links screen | ok |
 | Settings: Appearance | `home-appearance` to `/settings/appearance` | Row | Appearance screen | ok |
 | Settings: Sign-in methods | `home-sign-in-methods` to `/settings/sign-in-methods` | Row, shown only when the sign-in methods read answers (T-1920) | Sign-in methods screen | ok |
 | Settings: Your name | `home-your-name` to `/settings/name` | Button at the top | Name screen | ok |

@@ -29,6 +29,10 @@
 //
 // A payout the bank has is also read by the worker until it ends (T-2020, `follow.ts`): a final answer goes through `answer`, the path of a message.
 //
+// A payout held as unconfirmed may also be ended by two finance members (T-2163, `admin/payout-end.ts`), in one transaction under the locks
+// above, over the same journals and guards. That end stands as any other: a later answer of the bank posts nothing, and one that differs opens
+// the payout's case again with both.
+//
 // An institution's payout keeps the person who asked for it, written with its transfer (T-2026); no later step takes another. A payout not yet sent
 // (the rail was never asked for it: `asked`) goes only while the checks of its request hold, read again by the run that would send it: `blocked`.
 // An institution's also goes only to the payout account verified then (T-2102): one asked for with no reference is repeated only to that account,
@@ -46,11 +50,11 @@ import type { Database, SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import type { AccountService } from '../ledger/accounts.ts';
+import { AccountService } from '../ledger/accounts.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { StaffOf } from '../institutions/staff-role.ts';
-import type { PostedJournal, PostgresLedger } from '../ledger/post.ts';
-import type { Transfer, TransferService } from '../transfers/service.ts';
+import { PostgresLedger, type PostedJournal } from '../ledger/post.ts';
+import { TransferService, type Transfer } from '../transfers/service.ts';
 import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
@@ -88,6 +92,10 @@ const FAILED_KIND = 'payout_failed_notice';
 /** `ops.workflow_marker` kind: a run took the notice of this payout's failure (T-2005). Written once, just before the push, or with no push when a request's own answer tells the payer. */
 const FAILED_TOLD_KIND = 'payout_failed_told';
 export const HELD_CASE = 'payout_outcome_unknown';
+/** The approval kind of a hand-made end (T-2163); the request's payload names the transfer and the outcome. */
+export const PAYOUT_END_KIND = 'payout_end';
+/** The failure code of a held payout that finance found unpaid at the bank (T-2163). */
+export const NOT_PAID_CODE = 'PAYOUT_NOT_PAID';
 /**
  * Why a payout is put in front of a person: no answer from the rail for 30 minutes; refused on a later attempt; asked of a provider that is not the bound
  * one; an unanswered attempt too old to repeat; or a payout that keeps failing with an error (`stopped`, T-2005). Or one the bank has that reading does
@@ -218,6 +226,15 @@ export interface RailAnswer {
   status: 'settled' | 'failed';
   failureReason?: string;
   eventId?: string;
+}
+
+/** What a case for a person says of a rail message or answer. */
+interface StaffNote {
+  eventId?: string;
+  payout?: { payoutId: string; status: string; amount: { minor: string; currency: string } };
+  transferId?: string;
+  amount?: { minor: string; currency: string };
+  code?: string;
 }
 
 export type RailSaid = 'answered' | 'unavailable';
@@ -1013,7 +1030,7 @@ export class PayoutService implements PayoutActivities {
         } else {
           const ended = (await this.d.transfers.get(t.id))!;
           if (ended.state === 'settled') {
-            await this.keepForStaff('failed_after_settled', now, { transferId: t.id, amount: toWire(t.amount), code: e.code });
+            await this.keepDiffering(ended, 'failed', now, { transferId: t.id, amount: toWire(t.amount), code: e.code });
             return { transfer: ended };
           }
         }
@@ -1075,11 +1092,11 @@ export class PayoutService implements PayoutActivities {
   // ---- the end (T-1997) ----
 
   /** Records `settled` over a standing payout journal. A payout that ended otherwise, or whose money is going back, is answered as it ended. */
-  async settle(transfer: Transfer, now: Date): Promise<Transfer> {
+  async settle(transfer: Transfer, now: Date, reason = 'rail settled'): Promise<Transfer> {
     let t: Transfer;
     try {
       t = await this.d.transfers.apply(transfer.id, 'settle', now, {
-        reason: 'rail settled',
+        reason,
         guard: async (tx, current) => {
           if (!standing((await payoutJournals(tx, current)).settle)) throw conflict('The payout journal does not stand');
         },
@@ -1184,8 +1201,87 @@ export class PayoutService implements PayoutActivities {
   async answer(transfer: Transfer, a: RailAnswer, now: Date): Promise<Transfer> {
     const t = a.status === 'settled' ? await this.settle(transfer, now) : await this.fail(transfer, a.failureReason ?? 'PAYOUT_FAILED', now);
     // The end recorded first stands; the other answer is for a person, once for each payout and status.
-    if ((t.state === 'settled') !== (a.status === 'settled')) await this.keepForStaff(a.status === 'settled' ? 'paid_after_ended' : 'failed_after_settled', now, { ...(a.eventId ? { eventId: a.eventId } : {}), payout: { payoutId: a.payoutId, status: a.status, amount: toWire(t.amount) }, transferId: t.id });
+    if ((t.state === 'settled') !== (a.status === 'settled')) {
+      await this.keepDiffering(t, a.status, now, { ...(a.eventId ? { eventId: a.eventId } : {}), payout: { payoutId: a.payoutId, status: a.status, amount: toWire(t.amount) }, transferId: t.id });
+    }
     return t;
+  }
+
+  /**
+   * An answer of the bank that differs from how the payout ended. After a hand-made end the payout's own case is opened again, with that end
+   * and the bank's answer (T-2163); after any other it is an unmatched message.
+   */
+  private async keepDiffering(t: Transfer, status: 'settled' | 'failed', now: Date, about: StaffNote): Promise<void> {
+    const hand = (await this.d.db.query<{ id: string; outcome: string }>(
+      `select id::text as id, payload->>'outcome' as outcome from ops.approval_request where kind = $1 and status = 'approved' and payload->>'transferId' = $2`,
+      [PAYOUT_END_KIND, t.id],
+    )).rows[0];
+    if (!hand) return this.keepForStaff(status === 'settled' ? 'paid_after_ended' : 'failed_after_settled', now, about);
+    await openCase(this.d.db, {
+      kind: HELD_CASE,
+      dedupeKey: `${HELD_CASE}:${t.id}:bank_${status}`,
+      severity: 'high',
+      payload: { reason: 'answer_differs' satisfies HeldReason, transferId: t.id, amount: toWire(t.amount), provider: this.d.provider, byHand: { outcome: hand.outcome, approvalId: hand.id }, bank: { status, ...(about.payout ? { payoutId: about.payout.payoutId } : {}), ...(about.eventId ? { eventId: about.eventId } : {}), ...(about.code ? { code: about.code } : {}) }, runbook: 'RUN-01', summary: 'The bank\'s answer differs from how finance ended this payout' },
+      now,
+    });
+  }
+
+  // ---- the end by hand (T-2163) ----
+
+  /**
+   * The locks of a hand-made end, first on the caller's transaction and in the order above: the wallet lock of the reserve when the payout
+   * journal is still to be posted from it, the payer's user row, the payout's row.
+   */
+  async lockForEndByHand(tx: SqlClient, payout: Transfer): Promise<void> {
+    const posted = await payoutJournals(tx, payout);
+    if (!posted.settle && posted.reserve) {
+      const on = this.on(tx);
+      const reserve = (await on.sourceOf(payout))?.kind === 'institution'
+        ? await on.d.accounts.institutionPayoutReserveAccount(payout.fromPartyId!, 'ILS')
+        : await on.d.accounts.memberAccount(payout.fromPartyId!, 'pending', 'ILS');
+      await tx.query(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [`wallet:${reserve}`]);
+    }
+    await tx.query('select status from identity.user_account where party_id = $1 for share', [payout.fromPartyId]);
+    await tx.query('select state from ops.transfer where id = $1 for update', [payout.id]);
+  }
+
+  /**
+   * A payout finance may end by hand, read under its row's lock: held for a person as unconfirmed, sent or past its cool-off, with no end
+   * recorded and none begun. `not_paid` gives money back, so it also needs an account that is not closed (T-1925).
+   */
+  async requireEndByHand(tx: SqlClient, payout: Transfer, outcome: 'paid' | 'not_paid'): Promise<Transfer> {
+    const { state, posted } = await lockedPayout(tx, payout);
+    if (state !== 'submitted' && state !== 'pending') throw conflict('This payout is not waiting for its outcome');
+    if ((await getMarker(tx, HELD_KIND, payout.id)) === undefined) throw conflict('Only a payout held as unconfirmed is ended here');
+    if (posted.settle?.reversed || posted.reserve?.reversed) throw conflict('The money of this payout is going back already');
+    if (outcome === 'not_paid' && (await tx.query(`select 1 from identity.user_account where party_id = $1 and status = 'closed'`, [payout.fromPartyId])).rows.length > 0) {
+      throw conflict('The account that paid is closed');
+    }
+    return (await this.d.transfers.get(payout.id, tx))!;
+  }
+
+  /**
+   * Writes a hand-made end on the caller's transaction, over the journals and guards of any end. `paid`: the payout journal stands under its
+   * own key, posted now when it is not there, and the payout is settled. `not_paid`: what was posted is reversed and the payout fails; the
+   * notice of the failure is the caller's to give once it has committed (`tellFailed`).
+   */
+  async endByHand(tx: SqlClient, payout: Transfer, outcome: 'paid' | 'not_paid', now: Date): Promise<void> {
+    let t = await this.requireEndByHand(tx, payout, outcome);
+    const on = this.on(tx);
+    if (outcome === 'paid' && !(await payoutJournals(tx, t)).settle) await on.postPayout(t, await on.inputFor(t), now);
+    t = await on.recordSent(t, now, 'finance confirmed it at the bank');
+    if (outcome === 'paid') {
+      await on.settle(t, now, 'paid: confirmed by finance at the bank');
+    } else if (!(await on.end(t, 'fail', now, { failureCode: NOT_PAID_CODE, reason: 'not paid: confirmed by finance at the bank', refused: true }))) {
+      throw conflict('This payout has ended or cannot be returned');
+    }
+  }
+
+  /** This service with every read and write on the caller's transaction. */
+  private on(tx: SqlClient): PayoutService {
+    const db: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
+    const ledger = new PostgresLedger(db);
+    return new PayoutService({ ...this.d, db, ledger, accounts: new AccountService(db, ledger), transfers: new TransferService(db, this.d.transfers.market) });
   }
 
   // ---- webhooks ----
@@ -1244,7 +1340,7 @@ export class PayoutService implements PayoutActivities {
     return t;
   }
 
-  private async keepForStaff(reason: 'no_reference' | 'unknown_to_provider' | 'paid_after_ended' | 'failed_after_settled', now: Date, about: { eventId?: string; payout?: { payoutId: string; status: string; amount: { minor: string; currency: string } }; transferId?: string; amount?: { minor: string; currency: string }; code?: string }): Promise<void> {
+  private async keepForStaff(reason: 'no_reference' | 'unknown_to_provider' | 'paid_after_ended' | 'failed_after_settled', now: Date, about: StaffNote): Promise<void> {
     const { eventId, payout, transferId, amount, code } = about;
     await openCase(this.d.db, {
       kind: UNMATCHED_CASE,

@@ -5,7 +5,7 @@ import type { ComponentType, ReactElement } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type * as ReactNative from 'react-native';
 import { ApiError } from '@zuz/sdk';
-import { ApiProvider, type AddonOrder, type AddonOrderDetail, type Api, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
+import { ApiProvider, type AddonOrder, type AddonOrderDetail, type Api, type CatalogueItem, type ClubApi } from '../../src/api.ts';
 import { format, fromWire } from '@zuz/domain';
 import { intlLocale } from '../../src/i18n.ts';
 import { DeviceProvider } from '../../src/device.ts';
@@ -89,8 +89,7 @@ function setup(script: Array<CatalogueItem[] | 'down'>) {
       return { features: { 'esim.airalo': true }, entitlements: {} };
     },
   } as unknown as ClubApi;
-  const esim: EsimUsageApi = { getUsage: async (iccid) => ({ iccid, usedMb: 0, totalMb: 1, expiresAt: '2026-12-31T00:00:00Z' }) };
-  const model = createEsimModel({ club, esim, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date('2026-12-08T09:00:00Z'), newKey: () => 'key-1' });
+  const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date('2026-12-08T09:00:00Z'), newKey: () => 'key-1' });
   render(<EsimPlansView model={model} />);
   return { calls: () => calls };
 }
@@ -150,7 +149,7 @@ describe('the end of buying an eSIM (T-1958)', () => {
     } as unknown as ClubApi;
     const router = memoryRouter('/club');
     router.push('/club/esim');
-    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(0), newKey: () => 'key-1' });
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(0), newKey: () => 'key-1' });
     await model.loadPlans();
     model.select(plan.sku);
     await model.buy();
@@ -207,7 +206,7 @@ describe('leaving while an eSIM is being bought (T-1958)', () => {
     } as unknown as ClubApi;
     const router = memoryRouter('/club');
     router.push('/club/esim');
-    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(0), newKey: () => 'key-1' });
+    const create = () => createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(0), newKey: () => 'key-1' });
     const end = createStore<FlowEnd | undefined>(undefined);
     const open = async (model = create()) => {
       const view = render(
@@ -372,7 +371,7 @@ describe('the install details, each screen with its own model as in the app (T-1
       },
     } as unknown as ClubApi;
     const router = memoryRouter('/club');
-    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(clock), newKey: () => `key-${++keys}` });
+    const create = () => createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(clock), newKey: () => `key-${++keys}` });
     const mount = async (View: ComponentType<{ model: EsimModel }>) => {
       cleanup();
       render(
@@ -745,7 +744,7 @@ describe('an eSIM purchase with no answer (T-1962)', () => {
       },
     } as unknown as ClubApi;
     const router = memoryRouter('/club');
-    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}`, member: () => who });
+    const create = () => createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}`, member: () => who });
     const open = async (sku?: string) => {
       cleanup();
       router.replace('/club/esim');
@@ -940,7 +939,7 @@ describe('an eSIM answer that lands between the line and the press (T-1962)', ()
       },
     } as unknown as ClubApi;
     const router = memoryRouter('/club');
-    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}` });
+    const create = () => createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}` });
     const open = async (sku?: string) => {
       cleanup();
       router.replace('/club/esim');
@@ -1176,7 +1175,7 @@ describe('the unit of a data allowance (T-1950)', () => {
 
   it('the plans say GB for the credit that is left', async () => {
     const club = { listCatalogue: async () => ({ items: [plan] }), getCapabilities: async () => ({ features: {}, entitlements }) } as unknown as ClubApi;
-    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
     render(<EsimPlansView model={model} />);
     await waitFor(() => expect(document.body.textContent).toContain(t('esim.credit.left', 'en', { n: 5, unit: 'GB' })));
   });
@@ -1202,7 +1201,7 @@ describe('what the plans and the checkout say of the credit (T-1972, T-1835, REQ
   const usd = (minor: string) => ({ minor, currency: 'USD' as const });
   async function plans(item: CatalogueItem, locale: Locale = 'en', remaining = '5') {
     const club = { listCatalogue: async () => ({ items: [item] }), getCapabilities: async () => ({ features: {}, entitlements: { 'esim.dataGb': { remaining, limit: '20', unit: 'gb' } } }) } as unknown as ClubApi;
-    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
     render(
       <LocaleProvider value={locale}>
         <EsimPlansView model={model} />
@@ -1293,7 +1292,7 @@ describe('the receipt of an eSIM order (T-1835, REQ-ESIM-002)', () => {
       },
       getAddonOrder: async () => detail('o1', 'fulfilled', { price: usd(charged), creditApplied: usd(credit), fulfilment: { iccid: '899', installUrl } }),
     } as unknown as ClubApi;
-    const fresh = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
+    const fresh = () => createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(0), newKey: () => 'key-1' });
     return { fresh, answer: () => act(async () => answer()) };
   }
   const on = (locale: Locale, node: ReactElement) =>
@@ -1394,7 +1393,7 @@ describe('the install screen follows the order (T-1836, REQ-ESIM-001)', () => {
       },
     } as unknown as ClubApi;
     const router = memoryRouter('/club/esim/install');
-    const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(), newKey: () => 'key-1' });
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(), newKey: () => 'key-1' });
     const view = render(
       <LocaleProvider value={locale}>
         <RouterProvider value={router}>
@@ -1504,7 +1503,7 @@ describe('the install screen follows the order (T-1836, REQ-ESIM-001)', () => {
 
   it('the screen takes the order id from the route', async () => {
     const asked: string[] = [];
-    const api = { club: { getAddonOrder: async (id: string) => (asked.push(id), detail(id, 'fulfilled', ready)) }, esim: {} } as unknown as Api;
+    const api = { club: { getAddonOrder: async (id: string) => (asked.push(id), detail(id, 'fulfilled', ready)) } } as unknown as Api;
     render(
       <ApiProvider value={api}>
         <SessionProvider value={memorySession('device-1')}>

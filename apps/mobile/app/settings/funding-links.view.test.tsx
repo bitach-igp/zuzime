@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // T-1374 TST-WAL-015: the funding-links screen in English and Hebrew: rows, empty state, the confirmation sentence before any end call,
-// the invite button, and the Settings row only with the flag on.
+// the invite button, and the way in from Settings.
 import { createSharedAppearance, SharedAppearanceProvider } from './appearance.model.ts';
 import { SettingsView } from './index.tsx';
 import { createSettingsModel } from './settings.model.ts';
@@ -15,9 +15,9 @@ import { memoryRouter } from '../../src/navigation.ts';
 import { ApiProvider, type Api } from '../../src/api.ts';
 import { RouterProvider } from '../../src/navigation.ts';
 import { mobileTheme } from '@zuz/tokens';
-import { createFundingLinksEntryModel, createFundingLinksModel } from './funding-links.model.ts';
+import { createFundingLinksModel } from './funding-links.model.ts';
 import ProfileSettingsScreen from './profile.tsx';
-import { FundingLinksRow, FundingLinksView } from './funding-links.tsx';
+import { FundingLinksView } from './funding-links.tsx';
 
 afterEach(cleanup);
 const problem = (code: string, status: number) => Object.assign(new Error(code), { code, status });
@@ -141,39 +141,6 @@ describe('FundingLinksView', () => {
   });
 });
 
-describe('the Settings row', () => {
-  function row(features: Record<string, boolean>, locale: Locale = 'en') {
-    const router = memoryRouter('/settings/profile');
-    render(
-      <LocaleProvider value={locale}>
-        <FundingLinksRow model={createFundingLinksEntryModel({ capabilities: async () => ({ features }), router })} />
-      </LocaleProvider>,
-    );
-    return router;
-  }
-  it('appears only with the flag on, and opens the screen', async () => {
-    const router = row({ 'wallet.funderLink': true });
-    await act(async () => undefined);
-    expect(screen.getByTestId('settings-funding-links').textContent).toContain(COPY.en['fundingLinks.title']);
-    fireEvent.click(screen.getByTestId('settings-funding-links'));
-    expect(router.current()).toBe('/settings/funding-links');
-  });
-  it('is absent with the flag off or missing', async () => {
-    row({ 'wallet.funderLink': false });
-    await act(async () => undefined);
-    expect(screen.queryByTestId('settings-funding-links')).toBeNull();
-    cleanup();
-    row({});
-    await act(async () => undefined);
-    expect(screen.queryByTestId('settings-funding-links')).toBeNull();
-  });
-  it('reads in Hebrew', async () => {
-    row({ 'wallet.funderLink': true }, 'he');
-    await act(async () => undefined);
-    expect(screen.getByTestId('settings-funding-links').textContent).toContain(COPY.he['fundingLinks.title']);
-  });
-});
-
 describe('where the row lives (T-1758)', () => {
   const capabilities = async () => ({ entitlements: {}, features: { 'wallet.funderLink': true } });
 
@@ -204,7 +171,8 @@ describe('where the row lives (T-1758)', () => {
     );
     await act(async () => undefined);
     expect(screen.getByTestId('screen-profile-settings')).toBeTruthy();
-    expect(screen.queryByTestId('settings-funding-links')).toBeNull();
+    expect(screen.queryByTestId('home-funding-links')).toBeNull();
+    expect(screen.queryByText(COPY.en['fundingLinks.title'])).toBeNull();
   });
 });
 
