@@ -24,6 +24,7 @@ import { ErasureService } from '../identity/erasure.ts';
 import { SocialTokenRevoker } from '../auth/social.ts';
 import { mendClosures } from './closure-mend.ts';
 import { LedgerCorrections } from '../approvals/ledger-correction.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -64,7 +65,7 @@ const mainPii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
-  app = createApp({ db, registry: host.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true }), pii: mainPii, identity: new PostgresIdentityRepository(db, mainPii) });
+  app = approvalsAsGiven(createApp({ db, registry: host.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true }), pii: mainPii, identity: new PostgresIdentityRepository(db, mainPii) }));
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -1462,7 +1463,7 @@ describe('T-1261: erasure survives a crash and an audit failure', () => {
   beforeAll(async () => {
     edb = await createTestDatabase();
     const ehost = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
-    eapp = createApp({ db: edb, registry: ehost.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'phase1.accountErasure': true }), pii: epii, identity: new PostgresIdentityRepository(edb, epii) });
+    eapp = approvalsAsGiven(createApp({ db: edb, registry: ehost.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'phase1.accountErasure': true }), pii: epii, identity: new PostgresIdentityRepository(edb, epii) }));
   }, 60_000);
   afterAll(async () => edb.close());
 

@@ -35,6 +35,7 @@ let finA: TestStaff;
 let finB: TestStaff;
 let ops: TestStaff;
 let support: TestStaff;
+let staffKey: CryptoKey;
 let phones = 0;
 let serial = 0;
 
@@ -45,6 +46,7 @@ beforeAll(async () => {
   const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'esim.airalo': true, 'insurance.coverGenius': true });
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => T, flags });
   const staff = (label: string, roles: string[]) => staffFor(db, label, roles, { key: pair.privateKey, now: T });
+  staffKey = pair.privateKey;
   finA = await staff('finance-a', ['finance']);
   finB = await staff('finance-b', ['finance']);
   ops = await staff('ops-1', ['ops']);
@@ -194,6 +196,25 @@ describe('the vendor did not sell it (REQ-MKT-001)', () => {
     expect([again.status, bodyOf(again)['orderState']]).toEqual([200, 'refunded']);
     expect(await walletOf(m)).toBeGreaterThan(held);
     expect(await journalsOf(id)).toEqual(['charge', 'refund']);
+  });
+});
+
+describe('a finance approval counts while its approver is finance (T-2124, TST-ADM-005)', () => {
+  it.each([['not_purchased', notPurchased, 'refunded', ['charge', 'refund']], ['purchased', () => purchased(), 'fulfilled', ['charge']]] as const)('%s, the proposer no longer finance: the second approval moves nothing and a third completes it', async (_outcome, asked, state, journals) => {
+    const { id } = await unknown();
+    await propose(id, asked());
+    const [mine] = (await db.query<{ id: string }>(`update identity.staff_role set revoked_at = $2 where staff_id = (select requested_by from ops.approval_request where id = $1) and revoked_at is null returning id::text as id`, [named(id), T])).rows;
+    try {
+      const second = await approve(id);
+      expect([second.status, bodyOf(second)['status'], bodyOf(second)['orderState']]).toEqual([200, 'awaiting_second_approval', 'fulfilling']);
+      expect([await journalsOf(id), (await caseOf(id))?.status]).toEqual([['charge'], 'open']);
+      const finC = await staffFor(db, `finance-c-${uuidv7()}`, ['finance'], { key: staffKey, now: T });
+      const third = await approve(id, { who: finC });
+      expect([third.status, bodyOf(third)['status'], bodyOf(third)['orderState']]).toEqual([200, 'approved', state]);
+      expect(await journalsOf(id)).toEqual(journals);
+    } finally {
+      await db.query('update identity.staff_role set revoked_at = null where id = $1', [mine!.id]);
+    }
   });
 });
 

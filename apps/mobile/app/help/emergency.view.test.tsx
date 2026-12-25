@@ -2,7 +2,7 @@
 // T-1856: the emergency screen is one labelled button that calls the emergency line. It needs the opener and the configured
 // contacts only, so it works with no network and no account data.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type * as ReactNative from 'react-native';
 import { mobileTheme } from '@zuz/tokens';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
@@ -79,6 +79,28 @@ describe('M32 emergency screen (T-1856)', () => {
     fireEvent.click(screen.getByTestId('emergency-call'));
     expect(opener.opened).toEqual(['tel:+97239999999']);
     expect(fetch.mock.calls.length).toBe(before);
+  });
+});
+
+describe.each(['en', 'he'] as const)('the emergency screen with no session (T-2137) (%s)', (locale) => {
+  it('opens under the app, and one tap calls with no request made', async () => {
+    const fetch = vi.fn(() => Promise.reject(new Error('offline')));
+    const deps = createRootDeps({ apiUrl: 'http://localhost:3000', appEnv: 'development', support }, { fetch });
+    const opener = recordingOpener();
+    const router = memoryRouter('/help/emergency');
+    render(
+      <RootLayoutView deps={{ ...deps, opener, locale }} router={router} segments={['help', 'emergency']}>
+        <EmergencyScreen />
+      </RootLayoutView>,
+    );
+    await act(async () => undefined);
+    expect(router.history).toEqual(['/help/emergency']);
+    expect(deps.session.accessToken()).toBeUndefined();
+    fireEvent.click(screen.getByRole('button', { name: COPY[locale]['emergency.button'] }));
+    expect(opener.opened).toEqual(['tel:+97239999999']);
+    expect(screen.getByTestId('screen-back')).toBeTruthy();
+    expect(screen.queryByTestId('tab-bar')).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
   });
 });
 
