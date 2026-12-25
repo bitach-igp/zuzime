@@ -1528,3 +1528,43 @@ describe('T-2123 the recovery hold on unfreeze and on a limit (TST-AUTH-003, TST
     expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', needsStepUp: false });
   });
 });
+
+describe('T-2141 the recovery hold on a new card (TST-CRD-001, TST-AUTH-003)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const held = () => new ApiError(ERROR_CODES.RECOVERY_HOLD, { type: 'about:blank', title: 'RECOVERY_HOLD', status: ERROR_CODES.RECOVERY_HOLD, code: 'RECOVERY_HOLD', restrictedUntil: UNTIL } as ApiProblem);
+
+  it.each([
+    ['en', 'card home', CardHomeView],
+    ['en', 'lost screen', LostCardView],
+    ['he', 'card home', CardHomeView],
+    ['he', 'lost screen', LostCardView],
+  ] as const)('a refused new card says until when, and the button stays (%s, %s)', async (locale, _name, View) => {
+    const f = fakeCards([virtual({ status: 'closed' })]);
+    const keys: string[] = [];
+    const api: CardsApi = {
+      ...f.api,
+      async replaceVirtual(key) {
+        keys.push(key);
+        if (keys.length === 1) throw held();
+        return f.api.replaceVirtual(key);
+      },
+    };
+    const router = memoryRouter('/card');
+    const refusals = createRefusals({ gate: createConsentGate(), router, locale });
+    const model = createCardModel({ cards: api, router, me: 'm1', asks: createUnansweredAsks(), newKey: () => `k${++minted}`, deviceId: () => 'd', capabilities: async () => ({ features: { 'card.virtual': true } }), refusals });
+    await model.load();
+    const before = model.store.get().cards;
+    await model.getNewCard();
+    const until = new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    expect(model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until }, busy: false, needsStepUp: false });
+    expect(model.store.get().cards).toEqual(before);
+    expect(newCardOffered(model.store.get())).toBe(true);
+    expect(router.history).toEqual(['/card']);
+    const screen = renderToStaticMarkup(createElement(RouterProvider, { value: router }, createElement(LocaleProvider, { value: locale, children: createElement(View as FunctionComponent<{ model: CardModel }>, { model }) })));
+    expect(screen).toContain(t('common.recoveryHold', locale, { until }));
+    // The hold is over: the next press is a request of its own, and it lands.
+    await model.getNewCard();
+    expect(new Set(keys).size).toBe(2);
+    expect(model.store.get()).toMatchObject({ error: undefined, notice: 'card.new.done' });
+  });
+});

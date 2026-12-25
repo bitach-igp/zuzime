@@ -1,7 +1,7 @@
 // /cards/* (T-0402, T-0404, T-0405, T-0407, T-1777) and the processor's JIT call (T-0403). A member reads their own card:
 // status, controls and wallet tokens only, never PAN, CVV or expiry. A funder has a narrower read
 // of their own (T-1973). Controls are patched by the member or the funder; a funder-set key is locked for the member (REQ-CRD-005). The authorisation path is public to the
-// bearer middleware and authenticated by the processor's signature inside the port. In a recovery hold no unfreeze or raise is made (T-2122).
+// bearer middleware and authenticated by the processor's signature inside the port. In a recovery hold no unfreeze or raise is made (T-2122), nor a new virtual card (T-2141).
 import { DomainError } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
@@ -54,7 +54,7 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const p = requirePrincipal(req);
       const key = requireIdempotencyKey(req);
       await requireStepUp(stepUp, req);
-      return { status: 201, body: await cards.replaceVirtual(p.partyId, key, req.now) };
+      return { status: 201, body: await cards.replaceVirtual(p.partyId, key, req.now, p) };
     }),
     activateCard: route(async (req) => {
       const p = requirePrincipal(req);
