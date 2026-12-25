@@ -4068,6 +4068,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/loads/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One of my own loads
+         * @description REQ-WAL-002/003 (T-2158). The `Load` that POST /loads answers, to the person who made it; anyone else's id, an unknown one and the id of another kind of transfer are 404. No step-up and no Idempotency-Key, and no flag: a load made before `wallet.enabled` went off can still be followed. While the load waits for the payer or the provider, the provider is asked about it at most once in 10 seconds and the load moves to what it says; between asks, and when the provider does not answer, the stored state is answered, which is `processing` with no `action` for a load still waiting. `action` is present only when this answer asked the provider and the payer can still finish on the page; `clientSecret` is never present.
+         */
+        readonly get: operations["getLoad"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/me/billing/setup-sheet": {
         readonly parameters: {
             readonly query?: never;
@@ -15685,6 +15705,29 @@ export interface operations {
         readonly responses: {
             /** @description Load created */
             readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Load"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getLoad: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The load */
+            readonly 200: {
                 headers: {
                     readonly [name: string]: unknown;
                 };
