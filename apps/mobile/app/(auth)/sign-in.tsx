@@ -1,6 +1,6 @@
 // M03 sign in / sign up. One screen, four states: passkey prompt (default), recovery phone,
 // sign-up phone, OTP verify, then passkey enrolment. Tab 2: "Locked out, OTP expired" edge states.
-import { useCallback, useMemo } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import { useApi } from '../../src/api.ts';
 import { useBrowserSignIn } from '../../src/browser-sign-in.ts';
 import { useDevice } from '../../src/device.ts';
@@ -10,10 +10,28 @@ import { useConsentGate } from '../../src/consent.ts';
 import { useFinishingSignIn } from '../../src/held-link.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
-import { useParams, useRouter } from '../../src/navigation.ts';
+import { EMERGENCY_HREF, useParams, useRouter, type Href } from '../../src/navigation.ts';
 import { useAuthenticator } from '../../src/passkeys.ts';
-import { useSession } from '../../src/session.ts';
+import { useSession, type Session } from '../../src/session.ts';
+import { emergencyAvailable, useSupport } from '../../src/support.ts';
 import { createSignInModel, SOCIAL_BUTTONS, type SignInModel } from './signin.model.ts';
+
+/** A sign-in left for the emergency screen (T-2137). */
+interface LeftForEmergency {
+  model: SignInModel;
+  /** The session's count at the time of leaving. After any sign-in or sign-out since, its step and what was typed are not brought back. */
+  generation: number;
+  /** Where its sign-in led while the member was away: followed when they come back, so the emergency screen stays until then. */
+  owed?: Href;
+}
+
+/** In memory only, and taken once. */
+const leftForEmergency = new WeakMap<Session, LeftForEmergency>();
+
+/** The member is neither there nor back: nothing waits for them, and a sign-in still out leads on by itself. */
+export function forgetLeftForEmergency(session: Session): void {
+  leftForEmergency.delete(session);
+}
 
 export function useSignInModel(): SignInModel {
   const api = useApi();
@@ -30,22 +48,45 @@ export function useSignInModel(): SignInModel {
   // The public flag answer for the sign-up referral field (T-1716): GET /status needs no bearer; the model reads it once.
   const referralFlag = useCallback(async () => (await api.status.get()).features['growth.referral'] === true, [api]);
   const finishing = useFinishingSignIn();
-  return useMemo(
-    () => createSignInModel({ finishing, api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router, now, locale, referralCode, referralFlag, social: api.social, ...(browser ? { browser } : {}), ...(deviceName ? { deviceName } : {}) }),
-    [finishing, api, gate, authenticator, session, router, now, locale, referralCode, referralFlag, browser, deviceName],
-  );
+  const model = useMemo(() => {
+    const left = leftForEmergency.get(session);
+    if (left && left.generation === session.generation()) return left.model;
+    const replace = (to: Href): void => {
+      const away = leftForEmergency.get(session);
+      if (away?.model === made) away.owed = to;
+      else router.replace(to);
+    };
+    const made: SignInModel = createSignInModel({ finishing, api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router: { ...router, replace }, now, locale, referralCode, referralFlag, social: api.social, ...(browser ? { browser } : {}), ...(deviceName ? { deviceName } : {}) });
+    return made;
+  }, [finishing, api, gate, authenticator, session, router, now, locale, referralCode, referralFlag, browser, deviceName]);
+  useEffect(() => {
+    const owed = leftForEmergency.get(session)?.owed;
+    forgetLeftForEmergency(session);
+    if (owed !== undefined && session.accessToken() !== undefined) router.replace(owed);
+  }, [session]);
+  return model;
 }
 
 /** Route component: builds the model from the app contexts. */
 export default function SignInScreen() {
-  return <SignInView model={useSignInModel()} />;
+  const model = useSignInModel();
+  const router = useRouter();
+  const session = useSession();
+  const support = useSupport();
+  const openEmergency = () => {
+    leftForEmergency.set(session, { model, generation: session.generation() });
+    router.push(EMERGENCY_HREF);
+  };
+  return <SignInView model={model} {...(emergencyAvailable(support) ? { onEmergency: openEmergency } : {})} />;
 }
 
 /** Pure view over a model; tests and previews render this directly. */
-export function SignInView({ model }: { model: SignInModel }) {
+export function SignInView({ model, onEmergency }: { model: SignInModel; /** Absent: the build has no emergency number. */ onEmergency?: () => void }) {
   const s = useStore(model.store);
   const locale = useLocale();
   const err = s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="signin-error" /> : null;
+  // In every step, and never held back by one that is busy.
+  const emergency = onEmergency ? <Button label={t('help.emergency', locale)} variant="tertiary" accessibilityHint={t('help.emergency.sub', locale)} onPress={onEmergency} testID="signin-emergency" /> : null;
 
   if (s.mode === 'passkey' || s.mode === 'done') {
     return (
@@ -62,6 +103,7 @@ export function SignInView({ model }: { model: SignInModel }) {
                 ))
               : null}
             <Button label={t('signin.cantUsePasskey', locale)} variant="tertiary" onPress={model.cantUsePasskey} testID="signin-cant-use-passkey" />
+            {emergency}
           </>
         }
       >
@@ -83,6 +125,7 @@ export function SignInView({ model }: { model: SignInModel }) {
           <>
             <Button label={t('signin.sendCode', locale)} onPress={() => void model.sendCode()} loading={s.busy} disabled={s.phone.trim().length < 4} testID="signin-send-code" />
             <Button label={t('common.back', locale)} variant="tertiary" onPress={model.backToPasskey} />
+            {emergency}
           </>
         }
       >
@@ -128,6 +171,7 @@ export function SignInView({ model }: { model: SignInModel }) {
           <>
             <Button label={t('common.continue', locale)} onPress={() => void model.submitCode()} loading={s.busy} disabled={locked || s.code.length !== 6} testID="verify-submit" />
             <Button label={t('verify.resend', locale)} variant="tertiary" onPress={() => void model.resendCode()} disabled={s.busy} testID="verify-resend" />
+            {emergency}
           </>
         }
       >
@@ -148,7 +192,12 @@ export function SignInView({ model }: { model: SignInModel }) {
       title={t('verify.passkey.title', locale)}
       subtitle={t('verify.passkey.subtitle', locale)}
       testID="screen-enrol"
-      footer={<Button label={t('verify.passkey.create', locale)} onPress={() => void model.createPasskey()} loading={s.busy} testID="enrol-create" />}
+      footer={
+        <>
+          <Button label={t('verify.passkey.create', locale)} onPress={() => void model.createPasskey()} loading={s.busy} testID="enrol-create" />
+          {emergency}
+        </>
+      }
     >
       {err}
       {s.purpose === 'recovery' ? <Banner tone="warning" body={t('verify.recoveryHold', locale)} testID="recovery-hold" /> : null}
