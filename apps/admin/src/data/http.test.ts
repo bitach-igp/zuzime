@@ -2265,7 +2265,9 @@ describe('an API that does not answer (T-2201, TST-PAY-005, TST-AUTH-007)', () =
     const data = await make(api.fetch);
     fakeTimers();
     try {
-      expect(await at20s(data.listFlags(), api.sent)).toMatchObject({ name: 'TimeoutError' });
+      const outcome = await at20s(data.listFlags(), api.sent);
+      expect(outcome).toBeInstanceOf(AdminDataError);
+      expect(outcome).toMatchObject({ code: 'UNAVAILABLE' });
     } finally {
       vi.useRealTimers();
     }
@@ -2280,5 +2282,109 @@ describe('an API that does not answer (T-2201, TST-PAY-005, TST-AUTH-007)', () =
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('an answer that is unclear (T-2203, TST-ADM-004, TST-INS-011)', () => {
+  const INST = '01932e5a-0000-7000-8000-0000000000f1';
+  const WHO = { subject: 'cmp-1', roles: ['compliance' as const] };
+  const NOW = new Date('2026-12-25T09:00:00Z');
+  let answer: () => Promise<Response>;
+  const make = async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => WHO, stepUpToken: async () => 'su', fetch: async () => answer() });
+  };
+  const html = (status: number) => async () => new Response('<html>Gateway</html>', { status, headers: { 'content-type': 'text/html' } });
+  const own = (status: number, code: string) => async () => problemOf(status, code, 'x');
+  const lost = async () => Promise.reject(new TypeError('fetch failed'));
+  const late = async () => Promise.reject(new DOMException('timed out', 'TimeoutError'));
+
+  const reads = (d: AdminData) => [() => d.getKyb(INST, WHO), () => d.listFlags(), () => d.getOpsCase('c1')];
+  const writes = (d: AdminData) => [
+    () => d.addKybPerson(INST, { fullName: 'Dov Example', roles: ['board'] }, 'form-key-1', WHO, NOW),
+    () => d.recordKybCheck(INST, { kind: 'pep', result: 'clear', evidenceRef: 'e' }, WHO, NOW),
+    () => d.disposeKybCheck('c1', 'false_positive', 'n', WHO, NOW),
+    () => d.decideKyb(INST, { status: 'rejected', reasons: ['r'], key: 'form-key-2' }, WHO, NOW),
+    () => d.approveKybDecision('a1', WHO, NOW),
+    () => d.runKybChecks(INST, { identifier: '580000000', legalName: 'Example' }, WHO, NOW),
+  ];
+  const thrown = async (call: () => Promise<unknown>) => call().then(() => 'answered', (e: unknown) => e);
+
+  it('each answer gives one error to a read and one to each KYB write', async () => {
+    const data = await make();
+    const unavailable = { code: 'UNAVAILABLE' };
+    const conflict = { code: 'CONFLICT', field: undefined };
+    const rate = { code: 'CONFLICT', field: 'rate' };
+    for (const [name, a, read, write] of [
+      ['409', own(409, 'IDEMPOTENCY_CONFLICT'), conflict, conflict],
+      ['422', own(422, 'VALIDATION_FAILED'), { code: 'INVALID' }, { code: 'INVALID' }],
+      ['422 of another code', own(422, 'LIMIT_EXCEEDED'), { code: 'INVALID' }, { code: 'INVALID' }],
+      ['403 of another code', own(403, 'RECOVERY_HOLD'), { code: 'FORBIDDEN' }, { code: 'FORBIDDEN' }],
+      ['429', own(429, 'RATE_LIMITED'), rate, rate],
+      ['429 page', html(429), rate, rate],
+      ['500', own(500, 'INTERNAL'), unavailable, 'unknown'],
+      ['502 page', html(502), unavailable, 'unknown'],
+      ['503', own(503, 'PROVIDER_UNAVAILABLE'), unavailable, 'unknown'],
+      ['403 page', html(403), unavailable, 'unknown'],
+      ['a page with 200', html(200), unavailable, 'unknown'],
+      ['no answer', lost, unavailable, 'unknown'],
+      ['timeout', late, unavailable, 'unknown'],
+    ] as const) {
+      answer = a;
+      for (const [i, call] of reads(data).entries()) {
+        const e = await thrown(call);
+        expect(e, `${name}, read ${i}`).toBeInstanceOf(AdminDataError);
+        expect(e, `${name}, read ${i}`).toMatchObject(read);
+      }
+      for (const [i, call] of writes(data).entries()) {
+        const e = await thrown(call);
+        // The provider checks alone have an outage the API answers for: it says nothing was recorded.
+        if (name === '503' && i === 5) {
+          expect(e, name).not.toBeInstanceOf(KybOutcomeUnknownError);
+          expect(e, name).toMatchObject(unavailable);
+          continue;
+        }
+        if (write === 'unknown') expect(e, `${name}, write ${i}`).toBeInstanceOf(KybOutcomeUnknownError);
+        else {
+          expect(e, `${name}, write ${i}`).not.toBeInstanceOf(KybOutcomeUnknownError);
+          expect(e, `${name}, write ${i}`).toMatchObject(write);
+        }
+      }
+    }
+  });
+
+  it('a step-up the API asks for is asked for, on a read and on every KYB write', async () => {
+    const data = await make();
+    answer = own(401, 'STEP_UP_REQUIRED');
+    for (const call of [...reads(data), ...writes(data)]) await expect(call()).rejects.toBeInstanceOf(StepUpRequiredError);
+  });
+
+  it('a decision answer that names neither a decision nor an approval has an unknown outcome', async () => {
+    const data = await make();
+    const decide = writes(data)[3]!;
+    answer = async () => Response.json({});
+    await expect(decide()).rejects.toBeInstanceOf(KybOutcomeUnknownError);
+    answer = async () => Response.json({ decision: { status: 'rejected' } });
+    expect(await decide()).toBe('decided');
+    answer = async () => Response.json({ approval: { id: 'a1' } });
+    expect(await decide()).toBe('awaiting_second_approval');
+  });
+
+  it('a write with no wording of its own is never called refused or undone when the outcome is not known', async () => {
+    const data = await make();
+    const assign = () => data.assignOpsCase('c1', WHO, NOW);
+    for (const a of [own(500, 'INTERNAL'), html(502), html(503), lost, late]) {
+      answer = a;
+      const e = await thrown(assign);
+      expect(e).toBeInstanceOf(Error);
+      expect(e).not.toBeInstanceOf(AdminDataError);
+    }
+    answer = own(503, 'PROVIDER_UNAVAILABLE');
+    await expect(assign()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    answer = own(422, 'INSUFFICIENT_FUNDS');
+    await expect(assign()).rejects.toMatchObject({ code: 'INVALID' });
+    answer = own(409, 'QUOTE_EXPIRED');
+    await expect(assign()).rejects.toMatchObject({ code: 'CONFLICT' });
   });
 });

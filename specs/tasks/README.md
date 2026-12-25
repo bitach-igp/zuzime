@@ -1487,3 +1487,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2155](T-2155.md) | INS | Zuz staff leave an institution without an active admin only when the request says so (after T-2120; reviewer-money) | REQ-INS-020, REQ-ADM-001 | BUILT 2026-12-25 (#1625). |
 | [T-2181](T-2181.md) | PLT | Two reads of the console use an index (reviewer-money) | REQ-ADM-005, REQ-NOT-002 | BUILT 2026-12-25 (#1628). |
 | [T-2135](T-2135.md) | ADM | The admin page of a hand-paid refund (after T-2134; reviewer-money) | REQ-WAL-005, REQ-ADM-005 | BUILT 2026-12-25 (#1633). |
+| [T-2203](T-2203.md) | ADM | The staff console says when an answer is unclear (after T-2132, T-2135, T-2201; reviewer-money) | REQ-ADM-004, REQ-INS-011 | READY 2026-12-25 (build-ready). |
