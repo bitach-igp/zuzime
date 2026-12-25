@@ -22,11 +22,12 @@ export interface OrderRow {
   to?: Href | undefined;
 }
 
-function stateOf(state: AddonOrderDetail['state'], taken: boolean): CopyKey {
+function stateOf(state: AddonOrderDetail['state'], taken: boolean, free: boolean): CopyKey {
   if (state === 'fulfilled') return 'orders.state.ready';
   if (state === 'failed') return taken ? 'orders.state.refundDue' : 'orders.state.notBought';
   if (state === 'refunded') return taken ? 'orders.state.refunded' : 'orders.state.notBought';
-  return 'orders.state.onItsWay';
+  // Paid: the money was taken, or there is none to take and the order is past `created`.
+  return taken || (free && state !== 'created') ? 'orders.state.onItsWay' : 'orders.state.notPaid';
 }
 
 /** A ready eSIM opens its usage and one on its way the install screen. Nothing else has a screen. */
@@ -46,7 +47,7 @@ export function orderRow(o: AddonOrderDetail): OrderRow {
     id: o.id,
     title: o.title,
     createdAt: o.createdAt,
-    state: stateOf(o.state, taken),
+    state: stateOf(o.state, taken, price.minor === 0n),
     ...(paid ? { paid } : {}),
     ...(credit.minor > 0n && o.state !== 'refunded' ? { credit } : {}),
     ...(taken && o.state === 'refunded' ? { returned: charged } : {}),
