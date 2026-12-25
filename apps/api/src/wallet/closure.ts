@@ -556,7 +556,9 @@ export class ClosureService {
    * Lock order (every path takes its locks left to right):
    *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
    *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of each revoke (T-1917), the
-   *    member's `agent.grant` rows (T-1991), the new passkey row, and the member's device rows (T-2008).
+   *    member's `agent.grant` rows (T-1991), the member's card-purchase rows of `agent.pending_intent` in id order (T-2126: the user row
+   *    first, then the intents in id order), the new passkey row, and the member's device rows (T-2008). An approval and a card
+   *    authorisation take one intent row alone and no user row, so they take turns with it.
    *  - a member's sign-out (`auth/tokens.ts`, T-1742): `identity.user_account` `for update`, then the device's session rows, then its device row.
    *  - the assistants' token endpoint (`oauth/token.ts`): the `agent.authorization_request` or `agent.refresh_token` row, then the `agent.grant` row.
    *    It takes no user row, and a recovery takes no request or token row, so the two cannot cross. A member's own revoke takes one grant row alone.
