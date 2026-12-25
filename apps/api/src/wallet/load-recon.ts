@@ -63,10 +63,11 @@ export interface HostedLoadReconReport {
   errors: { transferId: string; error: string }[];
 }
 
-/** What `compare` is handed: the vendor's answer, and our side read after it. */
+/** What `compare` is handed: the vendor's answer, and our side read after it. `journals` are the keys that stand, `reversed` those a journal reverses. */
 export interface ReconSnapshot {
   transfer: Transfer;
   journals: ReadonlySet<string>;
+  reversed: ReadonlySet<string>;
   loadId: string;
   now: Date;
   read: { kind: 'load'; vendor: VendorLoad } | { kind: 'unknown' };
@@ -250,9 +251,12 @@ export class HostedLoadRecon {
     report.read += 1;
     if (!transfer) return;
     const key = transfer.idempotencyKey;
-    const keys = [settleKey(key), holdKey(key), `${holdKey(key)}:reversal`, closedKey(key), `${closedKey(key)}:reversal`];
-    const found = await this.d.db.query<{ idempotency_key: string }>(`select idempotency_key from ledger.journal where idempotency_key = any($1::text[])`, [keys]);
-    const snapshot: ReconSnapshot = { transfer, journals: new Set(found.rows.map((r) => r.idempotency_key)), loadId: row.load_id, now, read: answer.kind === 'load' ? { kind: 'load', vendor: answer.vendor } : { kind: 'unknown' } };
+    // A reversal is read from `reverses_id`, so one posted under any key counts, a staff correction included.
+    const found = await this.d.db.query<{ idempotency_key: string; reversed: boolean }>(
+      `select j.idempotency_key, exists (select 1 from ledger.journal r where r.reverses_id = j.id) as reversed from ledger.journal j where j.idempotency_key = any($1::text[])`,
+      [[settleKey(key), holdKey(key), closedKey(key)]]);
+    const keysThat = (reversed: boolean): Set<string> => new Set(found.rows.filter((r) => r.reversed === reversed).map((r) => r.idempotency_key));
+    const snapshot: ReconSnapshot = { transfer, journals: keysThat(false), reversed: keysThat(true), loadId: row.load_id, now, read: answer.kind === 'load' ? { kind: 'load', vendor: answer.vendor } : { kind: 'unknown' } };
     if ((await this.compare(snapshot, open, report)) === 0) report.clean += 1;
   }
 
@@ -262,7 +266,7 @@ export class HostedLoadRecon {
    * Answers how many breaks opened and payment cases stand for this load: 0 means clean. An amount mismatch always answers 1, even on a rerun where its case already stands. It posts nothing, changes no state and calls no vendor.
    */
   private async compare(s: ReconSnapshot, open: Open, report: HostedLoadReconReport): Promise<number> {
-    const { transfer: t, journals, loadId, now } = s;
+    const { transfer: t, journals, reversed, loadId, now } = s;
     const base = { externalId: loadId, transferId: t.id, amount: toWire(t.amount), state: t.state };
     const raise = async (reason: string, extra: Record<string, unknown>, severity: 'medium' | 'high' = 'high'): Promise<number> => ((await open(reason, `hosted-load-recon:${reason}:${t.id}`, { ...base, ...extra }, severity)) ? 1 : 0);
     if (s.read.kind === 'unknown') return raise('unknown_at_vendor', {});
@@ -284,9 +288,11 @@ export class HostedLoadRecon {
 
     const key = t.idempotencyKey;
     const standing = vendor.status === 'succeeded' || vendor.status === 'on_hold';
-    const booked = journals.has(settleKey(key)) || (journals.has(holdKey(key)) && !journals.has(`${holdKey(key)}:reversal`)) || (journals.has(closedKey(key)) && !journals.has(`${closedKey(key)}:reversal`));
+    const booked = journals.has(settleKey(key)) || journals.has(holdKey(key)) || journals.has(closedKey(key));
+    // A settled load whose settle a correction reversed is not booked either (T-2159).
+    const unbooked = t.state === 'submitted' || (t.state === 'settled' && reversed.has(settleKey(key)));
     const details = { vendorStatus: vendor.status, ...(vendor.failureCode ? { vendorFailureCode: vendor.failureCode } : {}), paymentIds: livePaymentIds(vendor) };
-    if (standing && t.state === 'submitted' && !booked && now.getTime() - Date.parse(t.updatedAt) >= RECON_BOOK_GRACE_MS) return cased + (await raise('paid_not_booked', details));
+    if (standing && unbooked && !booked && now.getTime() - Date.parse(t.updatedAt) >= RECON_BOOK_GRACE_MS) return cased + (await raise('paid_not_booked', details));
     if (t.state === 'settled' && journals.has(settleKey(key)) && !standing) {
       const told = await this.d.db.query(`select 1 from ops.case where kind = 'load_returned_after_release' and dedupe_key = $1`, [returnedCaseKey(t.id)]);
       if (told.rows.length === 0) return cased + (await raise('booked_not_paid', details));

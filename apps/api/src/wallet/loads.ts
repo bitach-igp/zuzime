@@ -23,7 +23,8 @@
 // The journals of one load take turns (T-1996): each of settle, hold and release, the reversal of each, and every state they lead to is written
 // under the lock of the load's `ops.transfer` row, after reading there the row's state and the journals already posted (`LoadJournals`). So a
 // submitted load carries a settle or a hold, never both; a failure reverses whatever stands before it is recorded; and a load with a reversed
-// journal can only fail. A run that stops in between leaves a journal the next call finishes or a reversal the next failure completes.
+// journal can only fail. A run that stops in between leaves a journal the next call finishes or a reversal the next failure completes. While such a load is
+// read as paid, nothing is posted or settled on it and finance has one case (`toldReversed`, T-2159).
 //
 // A load whose request got no answer (T-2024) stays `submitted` with no vendor reference. Every request to the vendor is noted first, under the lock of
 // the load's row (`noteSend`), and the sweep looks the load up by its key (`findUnlinked`): found, it is linked and goes on; not there, and the last
@@ -49,10 +50,10 @@ import { holdKey, releaseKey, settleKey } from '../transfers/journal-keys.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
 import type { WebhookVerifier } from '../webhooks/verify.ts';
 import { anyClosed, MEMBER_CLOSED } from './member-closed.ts';
-import { ClosedRaceLost, closedGuard, closedKey, closedRefundKey, countedRefund, failGuard, isClosedLoad, MemberClosedError, openClosedLateReturnCase, openClosedReturnedCase, refuseClosed, returnGuard, type ClosedVendor } from './load-closed.ts';
+import { ClosedRaceLost, closedCaseKey, closedGuard, closedKey, closedRefundKey, countedRefund, failGuard, isClosedLoad, MemberClosedError, openClosedLateReturnCase, openClosedReturnedCase, refuseClosed, returnGuard, type ClosedVendor } from './load-closed.ts';
 import type { HostedPayer } from './load-payer.ts';
 import { contactRef, ensureFundingAccount, fundingAccountKey, type FundingDetails } from './load-accounts.ts';
-import { ENDED_UNPAID, livePaymentIds, NO_CHARGE_FOUND, openLateCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
+import { ENDED_UNPAID, livePaymentIds, NO_CHARGE_FOUND, openLateCase, openPaidAfterFailureCase, openPaidTwiceCase, openReturnedCase, openUnknownLoadCase, PAGE_EXPIRED, unknownLoadOpen } from './load-cases.ts';
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
 import { credited, conversionMetadata, eventIdOf, institutionMetadata, journalKind, loadState, mapFundingError } from './load-model.ts';
 import { CANNOT_LOAD } from './load-permission.ts';
@@ -90,6 +91,14 @@ const MEMBER_READ_RECHECK_MS = 10_000;
 type Standing = Omit<LoadRun, 'workflowId' | 'replayed'>;
 /** The vendor statuses that mean a payer paid, or is paying, a page we expired. */
 const PAID_STATUSES = new Set<string>(['succeeded', 'on_hold', 'processing']);
+/** The vendor statuses that mean it has the payer's money: collected, or held for the bank. */
+const COLLECTED_STATUSES = new Set<string>(['succeeded', 'on_hold']);
+/** What a look at the vendor said of a load, as far as the caller has it. */
+interface VendorSays {
+  status: string;
+  loadId?: string;
+  ids?: readonly string[];
+}
 
 /** Still `submitted`, `UNANSWERED_CASE_AFTER_MS` after it was made. */
 const aged = (t: Transfer, now: Date): boolean => t.state === 'submitted' && now.getTime() - Date.parse(t.createdAt) >= UNANSWERED_CASE_AFTER_MS;
@@ -449,7 +458,8 @@ export class LoadService implements LoadActivities {
     // A closed member is refused before the vendor credits anything (T-1351); the journal's guard below catches a closure that commits after this read.
     // Read before the journals: one posted for this load was posted before the closure, and is finished, not refused (T-1996).
     const closed = await this.closedMember(transfer);
-    const done = await this.finishPosted(transfer, now, closed);
+    const says: VendorSays = { status: load.status, loadId: load.loadId, ids: livePaymentIds(load) };
+    const done = await this.finishPosted(transfer, now, closed, says);
     if (done) return done;
     if (closed) return this.refuseClosed(transfer, load, now);
     const guard = submittedGuard(transfer, 'settle');
@@ -466,8 +476,8 @@ export class LoadService implements LoadActivities {
         metadata: { workflowId, method: load.method, provider: this.d.provider, loadId: load.loadId, ...conversionMetadata(transfer), ...institutionMetadata(transfer) },
       }, both(closedGuard(transfer), guard));
     } catch (e) {
-      if (e instanceof MemberClosedError) return (await this.finishPosted(transfer, now, true)) ?? this.refuseClosed(transfer, load, now);
-      if (e instanceof OtherJournalPosted) return (await this.finishPosted(transfer, now, false)) ?? transfer;
+      if (e instanceof MemberClosedError) return (await this.finishPosted(transfer, now, true, says)) ?? this.refuseClosed(transfer, load, now);
+      if (e instanceof OtherJournalPosted) return (await this.finishPosted(transfer, now, false, says)) ?? transfer;
       if (e instanceof LoadExpired) return this.lateAfterExpiry(transfer, { loadId: load.loadId, status: load.status, ids: livePaymentIds(load) }, now);
       throw e;
     }
@@ -476,14 +486,16 @@ export class LoadService implements LoadActivities {
 
   /**
    * A `submitted` load whose settle or hold journal is posted (a run that stopped before the state) is finished with that journal, whatever the vendor
-   * reads now: no second journal and no second vendor credit (T-1996). Undefined when neither stands; a reversed one is refused, unless the member
-   * is closed, whose refusal has its own rules (T-1351).
+   * reads now: no second journal and no second vendor credit (T-1996). Undefined when neither stands. A reversed one answers the load as it is when the
+   * vendor reads it as paid (`toldReversed`, T-2159) and is refused otherwise, unless the member is closed, whose refusal has its own rules (T-1351).
    */
-  private async finishPosted(transfer: Transfer, now: Date, closed: boolean, holdUntil?: string): Promise<Transfer | undefined> {
+  private async finishPosted(transfer: Transfer, now: Date, closed: boolean, says: VendorSays, holdUntil?: string): Promise<Transfer | undefined> {
     const posted = await loadJournals(this.d.db, transfer);
     if (standing(posted.settle)) return this.d.transfers.apply(transfer.id, 'settle', now, { journalId: posted.settle.id, guard: unreversedGuard });
     if (standing(posted.hold)) return this.recordHeld(transfer, posted.hold.id, holdUntil ?? posted.hold.holdUntil!, now);
-    if (!closed) refuseReversed(posted);
+    if (closed) return undefined;
+    if (await this.toldReversed(transfer, says, now)) return transfer;
+    refuseReversed(posted);
     return undefined;
   }
 
@@ -495,7 +507,8 @@ export class LoadService implements LoadActivities {
     const workflowId = transfer.idempotencyKey;
     // The vendor holds the money (it is `on_hold` at the vendor): a closed member's hold is booked to suspense, not their pending purse (T-1351).
     const closed = await this.closedMember(transfer);
-    const done = await this.finishPosted(transfer, now, closed, holdUntil);
+    const says: VendorSays = { status: 'on_hold' };
+    const done = await this.finishPosted(transfer, now, closed, says, holdUntil);
     if (done) return done;
     if (closed) return this.refuseClosed(transfer, { status: 'on_hold' }, now);
     let journal: PostedJournal;
@@ -509,8 +522,8 @@ export class LoadService implements LoadActivities {
         metadata: { workflowId, provider: this.d.provider, holdUntil, ...conversionMetadata(transfer), ...institutionMetadata(transfer) },
       }, both(closedGuard(transfer), submittedGuard(transfer, 'hold')));
     } catch (e) {
-      if (e instanceof MemberClosedError) return (await this.finishPosted(transfer, now, true, holdUntil)) ?? this.refuseClosed(transfer, { status: 'on_hold' }, now);
-      if (e instanceof OtherJournalPosted) return (await this.finishPosted(transfer, now, false, holdUntil)) ?? transfer;
+      if (e instanceof MemberClosedError) return (await this.finishPosted(transfer, now, true, says, holdUntil)) ?? this.refuseClosed(transfer, { status: 'on_hold' }, now);
+      if (e instanceof OtherJournalPosted) return (await this.finishPosted(transfer, now, false, says, holdUntil)) ?? transfer;
       if (e instanceof LoadExpired) return this.lateAfterExpiry(transfer, { loadId: await this.vendorLoadOf(transfer.id), status: 'on_hold' }, now);
       throw e;
     }
@@ -521,6 +534,8 @@ export class LoadService implements LoadActivities {
     // A `pending` load is a release that began (the hold left, its journal is posted) and did not finish: it is finished here.
     if (transfer.state !== 'pending_hold' && transfer.state !== 'pending') throw new DomainError('IDEMPOTENCY_CONFLICT', `Cannot release a load that is ${transfer.state}`);
     const workflowId = transfer.idempotencyKey;
+    // A refusal for a closed member that stopped inside its closing failure is finished from our own records, with the vendor up or down (T-2159).
+    if (await this.refusalStopped(transfer)) return this.fail(transfer, MEMBER_CLOSED, now);
     // Ask the vendor before the money leaves pending: a debit the bank returned during the hold is failed (the hold
     // is reversed once), never released. The vendor cannot be asked: the error leaves the hold in place and the next
     // cycle tries again. Releasing blind would credit money that was never collected.
@@ -552,6 +567,8 @@ export class LoadService implements LoadActivities {
     // of a closed member's load too, as it did under T-1351: that load is left to its failure.
     const closed = fresh.state === 'pending_hold' && (await this.closedMember(transfer));
     const posted = await loadJournals(this.d.db, transfer);
+    // A release that began is resumed by the sweep: with a reversed journal and the money at the vendor it is left as it is (T-2159). A held load is refused.
+    if (fresh.state === 'pending' && vendor && (await this.toldReversed(fresh, { status: vendor.status, loadId: vendor.loadId, ids: livePaymentIds(vendor) }, now))) return fresh;
     refuseReversed(posted);
     if (standing(posted.release)) return this.finishRelease(fresh, posted.release.id, now);
     // The hold already converted: the release moves the credited amount within the purse currency.
@@ -641,7 +658,11 @@ export class LoadService implements LoadActivities {
     const tellMoved = async (): Promise<void> => {
       const moved = told ? undefined : await this.creditMayHaveMoved(current);
       if (!moved) return;
-      await this.openReturnedCase(current, moved, code, 'before_journal', now);
+      // The stage is what the row reads under its lock: a settle may have been recorded since this failure began (T-2159).
+      await this.d.db.transaction(async (tx) => {
+        const settled = (await lockedLoad(tx, current))?.state === 'settled';
+        await openReturnedCase(tx, current, moved, code, settled ? 'after_release' : 'before_journal', now);
+      });
       told = true;
     };
     await tellMoved();
@@ -751,12 +772,47 @@ export class LoadService implements LoadActivities {
   /**
    * A second (or Nth) payment on one page (T-1467): a submitted, held, pending or settled load whose read lists two or more live payment ids opens one
    * `load_paid_twice` case. Posts nothing and changes no state: the settle journal stays one per load, and the surplus is for people.
+   * Every fresh read comes through here, so a live load with a reversed journal is told from the first one (`toldReversed`, T-2159).
    */
   async notePayments(t: Transfer, vendor: VendorLoad, now: Date): Promise<void> {
     if (t.state !== 'submitted' && t.state !== 'pending_hold' && t.state !== 'pending' && t.state !== 'settled') return;
     const ids = livePaymentIds(vendor);
+    await this.toldReversed(t, { status: vendor.status, loadId: vendor.loadId, ids }, now);
     if (ids.length < 2) return;
     await openPaidTwiceCase(this.d.db, t, vendor.loadId, ids, now);
+  }
+
+  // ---- a reversed journal (T-2159) ----
+
+  /**
+   * A load that has not failed, has a reversed journal and that the vendor reads as paid: nothing is posted or settled on it, and finance has one
+   * `load_paid_after_failure` case, `journal_reversed`. True when that is so. The next failure still ends the load. A load booked to suspense for a
+   * closed member gets no second case while its `load_member_closed` case is undecided, or once its refusal sent the refund or left the credit
+   * (`refusalStopped`: the release finishes it). Decided otherwise, finance is told here.
+   */
+  private async toldReversed(t: Transfer, says: VendorSays, now: Date): Promise<boolean> {
+    if (!LIVE.has(t.state) || !COLLECTED_STATUSES.has(says.status)) return false;
+    if (!Object.values(await loadJournals(this.d.db, t)).some((j) => j.reversed)) return false;
+    const undecided = await this.d.db.query(
+      `select 1 from ledger.journal c join ops.case k on k.dedupe_key = $2 and k.status in ('open', 'investigating') where c.idempotency_key = $1 and not exists (select 1 from ledger.journal r where r.reverses_id = c.id)`,
+      [closedKey(t.idempotencyKey), closedCaseKey(t.id)]);
+    if (undecided.rows.length === 0 && !(await this.refusalStopped(t))) await openPaidAfterFailureCase(this.d.db, t, says.loadId ?? (await this.vendorLoadOf(t.id)), says.status, says.ids ?? [], now, 'journal_reversed');
+    return true;
+  }
+
+  /**
+   * A closed member's refusal that stopped after its closing failure reversed the hold: the suspense booking stands, and the money is left with the
+   * credit (the `after_credit` case) or its refund was sent. A vendor return reverses the booking or cancels an unsent refund, and is not this.
+   */
+  private async refusalStopped(load: Transfer): Promise<boolean> {
+    const r = await this.d.db.query(
+      `select 1 from ledger.journal h join ledger.journal hr on hr.reverses_id = h.id
+        where h.idempotency_key = $1
+          and exists (select 1 from ledger.journal c where c.idempotency_key = $2 and not exists (select 1 from ledger.journal cr where cr.reverses_id = c.id))
+          and (exists (select 1 from ops.case where dedupe_key = $3 and payload->>'stage' = 'after_credit')
+            or exists (select 1 from ops.transfer f where f.idempotency_key = $4 and f.state not in ('created', 'cancelled')))`,
+      [holdKey(load.idempotencyKey), closedKey(load.idempotencyKey), closedCaseKey(load.id), closedRefundKey(load.id)]);
+    return r.rows.length > 0;
   }
 
   // ---- expiry (T-1460) ----
