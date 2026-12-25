@@ -296,7 +296,7 @@ export function createCardModel(deps: CardDeps): CardModel {
     store.patch({ busy: false, ...(next === 'routed' ? { error: undefined } : { error: next.key, errorVars: next.vars }) });
     return true;
   };
-  /** T-2123: an unfreeze and a raise wait out a recovery hold, and the refusal says until when. */
+  /** T-2123, T-2141: an unfreeze, a raise and a new virtual card wait out a recovery hold, and the refusal says until when. */
   const held = (e: unknown, returnTo: Href): boolean => errorIs(e, { code: 'RECOVERY_HOLD' }) && gated(e, returnTo);
   const act = async (fn: () => Promise<Card>, notice?: CopyKey) => {
     store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
@@ -493,6 +493,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         if (!madeNothing(e)) return store.patch({ busy: false, error: 'card.new.unconfirmed' });
         if (errorIs(e, { code: 'CONSENT_REQUIRED' })) return store.patch({ busy: false, error: 'payout.error.consent' });
         if (errorIs(e, { code: 'FEATURE_OFF' })) store.patch({ virtualOn: false });
+        if (held(e, '/card')) return;
         if (!errorIs(e, { code: 'FORBIDDEN' })) return fail(e);
         store.patch({ busy: false });
         deps.router.push(deps.kycHref ?? '/kyc');

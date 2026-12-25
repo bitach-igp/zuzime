@@ -842,3 +842,45 @@ describe('a payment page whose answer was lost (T-2002)', () => {
     await expect(h.adapter.createPaymentPage({ collectionRef: h.collectionRef, funder: dana, idempotencyKey: 'key-page-0001' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
   });
 });
+
+// TST-INS-023 (T-2171): a 409 is read by its reason.
+describe('a 409 from Crowded is read by its reason (T-2171, TST-INS-023)', () => {
+  /** Each call that reaches the adapter's general reading of a failure, answered 409 with this body. */
+  async function answers(body: Record<string, unknown>) {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    const b = restarted(h, (url, init) => (init?.method === 'POST' && (url.endsWith('/applications/form') || url.endsWith('/quotes/ach') || url.endsWith('/organizations')) ? json(409, body) : undefined));
+    return [
+      () => b.startApplication({ entityRef, applicantIp: '198.51.100.4' }),
+      () => b.quoteAch({ entityRef, amount: money(10_000n, 'USD') }),
+      () => b.createEntity({ ...NEW('key-entity-2171'), institutionId: '0190a0a0-0000-7000-8000-000000002171' }),
+    ];
+  }
+
+  it.each([
+    ['the code', { code: 'DUPLICATE_REQUEST', message: 'dup' }],
+    ['the marker the live sandbox sends in the message', { type: 'ConflictException', message: 'DUPLICATE_REQUEST: A payment with this idempotency key is already being processed' }],
+    ['the marker alone', { type: 'ConflictException', message: 'DUPLICATE_REQUEST: already being processed' }],
+    ['the message', { message: 'Idempotency key reused' }],
+  ])('one that names our key, by %s, is a conflict of the key', async (_form, body) => {
+    for (const call of await answers(body)) await expect(call()).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+
+  it.each([
+    ['a resource conflict', { type: 'ResourceConflictError', statusCode: 409, message: 'An application form is already in progress' }],
+    ['a state code', { code: 'APPLICATION_EXIST', message: 'Conflict' }],
+    ['a bare message', { message: 'Conflict' }],
+    ['no body', {}],
+  ])('any other is a refusal of the bank, never another request with the same key: %s', async (_form, body) => {
+    for (const call of await answers(body)) await expect(call()).rejects.toMatchObject({ code: 'REJECTED' });
+  });
+});
+
+describe('only a conflict is read for the key it names (T-2171, TST-INS-023)', () => {
+  it('a 400 whose message names the key stays a validation failure', async () => {
+    const h = harness();
+    const entityRef = await approvedEntity(h);
+    const b = restarted(h, (url, init) => (init?.method === 'POST' && url.endsWith('/quotes/ach') ? json(400, { type: 'ValidationError', message: 'Idempotency key must be a valid UUID v4' }) : undefined));
+    await expect(b.quoteAch({ entityRef, amount: money(10_000n, 'USD') })).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+  });
+});

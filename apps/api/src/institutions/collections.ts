@@ -15,6 +15,7 @@
 // Lock order (T-2103): the wallet's advisory `wallet:{id}` lock, the transfer's row, the fee's row, the balance rows in account-id order.
 // `collect` and `record` in `us-collections.ts` take the fee's row and none of the others after it.
 // Staff list a month's collections for their institution. Descriptions and roster names are data.
+// Of the fees still due the list shows the 500 oldest; their number and their totals are over all of them.
 import { DomainError, money, toWire, type Currency } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
@@ -67,6 +68,9 @@ export interface FeeItemView {
   dueAt: string;
   receipt?: Receipt;
 }
+
+/** How many fees still due the institution's list shows. */
+const OWED_SHOWN = 500;
 
 /** A fee item still due, for the institution's "who owes" list. Description and name are data. */
 export interface OwedFee {
@@ -224,7 +228,7 @@ export class CollectionsService {
   }
 
   /** GET /institutions/{id}/collections: a month's paid fee items with the receipt each produced. */
-  async listForInstitution(institutionId: string, month: string): Promise<{ month: string; items: (Receipt & { memberName: string })[]; total: ReturnType<typeof toWire>[]; owed: OwedFee[]; owedTotal: ReturnType<typeof toWire>[] }> {
+  async listForInstitution(institutionId: string, month: string): Promise<{ month: string; items: (Receipt & { memberName: string })[]; total: ReturnType<typeof toWire>[]; owed: OwedFee[]; owedCount: number; owedTotal: ReturnType<typeof toWire>[] }> {
     const r = await this.db.query<FeeRow & { journal_id: string; effective_at: string | Date; member_name: string | null }>(
       `select ${FEE_COLUMNS}, j.id as journal_id, j.effective_at,
               (select m.member_name from org.member m where m.institution_id = f.institution_id and m.member_party_id = f.member_party_id order by m.updated_at desc limit 1) as member_name
@@ -237,17 +241,25 @@ export class CollectionsService {
     const items = r.rows.map((x) => ({ ...this.toReceipt(x, x.journal_id, new Date(x.effective_at)), memberName: x.member_name ?? '' }));
     // Who still owes, whatever month the fee falls due in (T-0611): unpaid items, the oldest due first.
     // A payment page is known by the provider's id for it, which UsCollections keeps under 'fee_item_us_intent'.
-    const o = await this.db.query<FeeRow & { member_name: string | null; batch_id: string | null; us_page: boolean }>(
-      `select ${FEE_COLUMNS}, f.batch_id,
+    // One statement, so the rows, the count and the totals are of one moment. A currency's first row carries its total, also past the rows shown.
+    const o = await this.db.query<FeeRow & { member_name: string | null; batch_id: string | null; us_page: boolean; n: number; currency_n: number; owed_count: number; currency_minor: string }>(
+      `select f.*,
               exists (select 1 from ops.external_ref x where x.entity_type = 'fee_item_us_intent' and x.entity_id = f.id) as us_page,
               (select m.member_name from org.member m where m.institution_id = f.institution_id and m.member_party_id = f.member_party_id order by m.updated_at desc limit 1) as member_name
-         from org.fee_item f join org.institution i on i.id = f.institution_id
-        where f.institution_id = $1 and f.status = 'due'
-        order by f.due_at, f.id limit 500`,
-      [institutionId],
+         from (select ${FEE_COLUMNS}, f.batch_id,
+                      (row_number() over (order by f.due_at, f.id))::int as n,
+                      (row_number() over (partition by f.currency order by f.due_at, f.id))::int as currency_n,
+                      (count(*) over ())::int as owed_count,
+                      (sum(f.amount_minor) over (partition by f.currency))::text as currency_minor
+                 from org.fee_item f join org.institution i on i.id = f.institution_id
+                where f.institution_id = $1 and f.status = 'due') f
+        where f.n <= $2 or f.currency_n = 1
+        order by f.n`,
+      [institutionId, OWED_SHOWN],
     );
-    const owed: OwedFee[] = o.rows.map((x) => ({ feeItemId: x.id, memberName: x.member_name ?? '', description: x.description, amount: toWire(money(BigInt(x.amount_minor), x.currency)), dueAt: new Date(x.due_at).toISOString().slice(0, 10), ...(x.batch_id ? { batchId: x.batch_id } : {}), ...(x.us_page ? { usCollection: true as const } : {}) }));
-    return { month, items, total: sumByCurrency(r.rows), owed, owedTotal: sumByCurrency(o.rows) };
+    const owed: OwedFee[] = o.rows.filter((x) => x.n <= OWED_SHOWN).map((x) => ({ feeItemId: x.id, memberName: x.member_name ?? '', description: x.description, amount: toWire(money(BigInt(x.amount_minor), x.currency)), dueAt: new Date(x.due_at).toISOString().slice(0, 10), ...(x.batch_id ? { batchId: x.batch_id } : {}), ...(x.us_page ? { usCollection: true as const } : {}) }));
+    const owedTotal = o.rows.filter((x) => x.currency_n === 1).map((x) => toWire(money(BigInt(x.currency_minor), x.currency)));
+    return { month, items, total: sumByCurrency(r.rows), owed, owedCount: o.rows[0]?.owed_count ?? 0, owedTotal };
   }
 
   /**
