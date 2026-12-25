@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { BillingError, BillingSimulator, NotifyError, NotifySimulator, type NotifyPort } from '@zuz/ports';
 import { InMemoryIdentityRepository } from '@zuz/api/auth/repository';
+import { sha256Url } from '@zuz/api/crypto/hash';
 import { MAX_TRIES, NoticeGate } from '@zuz/api/notify/gate';
 import { MembershipService } from '@zuz/api/billing/memberships';
 import { PlanService } from '@zuz/api/billing/plans';
@@ -248,7 +249,8 @@ describe('T-1854: billing notices go through the gate (REQ-NOT-001)', () => {
     expect((await memberships.get(m.id))!.status).toBe('active');
     await service.onBillingEvent(e, t0);
     const key = `billing.payment_failed:${m.id}:${e.eventId}`;
-    expect(keys).toEqual([`${key}:d1`, `${key}:r1:d1`, `${key}:r2:d1`]);
+    const at = `d1:${sha256Url(tokenOf(m.funderPartyId)).slice(0, 16)}`;
+    expect(keys).toEqual([`${key}:${at}`, `${key}:r1:${at}`, `${key}:r2:${at}`]);
     expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 1 });
   });
 

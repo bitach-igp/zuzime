@@ -1,6 +1,7 @@
-h1:Kum6uNWEv3x5gigYm0/tXAZ8Kh0meo2/HmhJLZZ84uE=
+h1:pLR2nwgGNIX/li+8UW/QYydwjWfs6kfXYanI1bvffwg=
 0001_init.sql h1:+6OhpWiFohv2kEt48msgU3ebj+EbdRnVckxDay7Bimc=
 0002_preference_language.sql h1:2MQlC4IKkE/0dSaHZrs1xyfdNWNS0763FUvEJWWcw9o=
 0003_webhook_delivery.sql h1:MFYdlBTjdVuk7lkFaKCcRxNtjhnMXg3P0KCizluUT2A=
 0004_queued_notice.sql h1:igbqW7thh0GK7j+FSeXu9Bsc94tvrGuqAkX7pY9nTkM=
 0005_time_zone_chosen.sql h1:2ZuBQol+6RUaRuKEerVxxw0NgKHBBzrSUUwSkTLmr7I=
+0006_queued_notice_purge.sql h1:j+Ei/nI8ePdpb0U3zMDEkE6sV+yaHTjPDz3uq4k0Ir4=

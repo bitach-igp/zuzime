@@ -9,6 +9,7 @@ import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { fixedClock, PayoutError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type NotifySimulator, type PayoutPort, type PayoutSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
+import { sha256Url } from '../crypto/hash.ts';
 import { ApprovalService } from '../approvals/service.ts';
 import { DatabaseUnavailableError, type Database } from '../db.ts';
 import { AccountService } from '../ledger/accounts.ts';
@@ -1035,7 +1036,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
       expect(devices).toHaveLength(2);
       expect(calls.mock.calls).toEqual(devices.map((d) => [
         { channel: 'push', to: d.pushToken, template: 'money.payout_failed', locale: 'en', data: { reason: 'ACCOUNT_CLOSED', transferId: t.id, amount: text.en }, category: 'money' },
-        `${t.idempotencyKey}:failed:${d.deviceId}`,
+        `${t.idempotencyKey}:failed:${d.deviceId}:${sha256Url(d.pushToken!).slice(0, 16)}`,
       ]));
       expect((await db.query('select 1 from notify.queued_notice where party_id = $1', [partyId])).rows).toEqual([]);
     });
@@ -1069,7 +1070,7 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
       now = atNight();
       for (let i = 0; i < 2; i += 1) await (app.services.payouts as unknown as { hold(t: unknown, reason: string, now: Date): Promise<unknown> }).hold(t, 'no_answer', now);
       expect(devices).toHaveLength(2);
-      expect(calls.mock.calls.map(([m, k]) => [m.to, m.template, k])).toEqual(devices.map((d) => [d.pushToken, 'money.payout_checking', `${t.idempotencyKey}:checking:${d.deviceId}`]));
+      expect(calls.mock.calls.map(([m, k]) => [m.to, m.template, k])).toEqual(devices.map((d) => [d.pushToken, 'money.payout_checking', `${t.idempotencyKey}:checking:${d.deviceId}:${sha256Url(d.pushToken!).slice(0, 16)}`]));
       expect((await db.query('select 1 from notify.queued_notice where party_id = $1', [partyId])).rows).toEqual([]);
     });
 

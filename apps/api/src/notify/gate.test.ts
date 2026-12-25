@@ -4,9 +4,10 @@
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { money, Secret, uuidv7 } from '@zuz/domain';
-import { NotifyError, type Channel, type Delivery, type Notification, type NotifyPort } from '@zuz/ports';
+import { IdempotencyStore, NotifyError, type Channel, type Delivery, type Notification, type NotifyPort } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { sha256Url } from '../crypto/hash.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
 import { PhoneOptOutService, SYSTEM_ACTOR } from '../p2p/opt-out.ts';
 import { REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE } from '../p2p/request-notices.ts';
@@ -72,6 +73,8 @@ async function member(o: { phone?: string; devices?: number } = {}): Promise<str
   return partyId;
 }
 const phoneOf = async (partyId: string) => (await identity.findUser(partyId))!.phone;
+/** What a push key gets for a device: its id and a short hash of its token (T-2175). */
+const deviceKey = async (partyId: string, deviceId: string) => `${deviceId}:${sha256Url((await identity.listDevices(partyId)).find((d) => d.deviceId === deviceId)!.pushToken!).slice(0, 16)}`;
 const setPhone = (partyId: string, phone: string) => db.query('update identity.user_account set phone_sealed = $2, phone_index = $3 where party_id = $1', [partyId, pii.seal(phone, 'identity.user_account.phone'), pii.index(phone, 'identity.user_account.phone')]);
 
 const text = (o: Partial<GateNotice> = {}): GateNotice => ({ channel: 'sms', template: 'money.p2p_received', category: 'money', data: { transferId: uuidv7() }, amount: money(123_450n, 'USD'), ...o });
@@ -122,7 +125,7 @@ describe('NoticeGate.send (REQ-NOT-001)', () => {
   it('a push at 23:30 is sent at once and never stored, and the table refuses one', async () => {
     const p = await member({ devices: 1 });
     expect(await gate.send(p, text({ channel: 'push' }), 'k-push', NIGHT)).toEqual({ action: 'sent' });
-    expect(port.sent).toMatchObject([{ channel: 'push', key: 'k-push:d1' }]);
+    expect(port.sent).toMatchObject([{ channel: 'push', key: `k-push:${await deviceKey(p, 'd1')}` }]);
     expect(await rows()).toEqual([]);
     await expect(insertRaw({ channel: 'push' })).rejects.toMatchObject({ code: '23514' });
   });
@@ -196,14 +199,14 @@ describe('NoticeGate.send (REQ-NOT-001)', () => {
     const p = await member({ devices: 2 });
     await identity.upsertDevice({ partyId: p, deviceId: 'no-token', firstSeenAt: DAY.toISOString(), lastSeenAt: DAY.toISOString() });
     await gate.send(p, text({ channel: 'push' }), 'k-two', DAY);
-    expect(port.sent.map((n) => n.key)).toEqual(['k-two:d1', 'k-two:d2']);
+    expect(port.sent.map((n) => n.key)).toEqual([`k-two:${await deviceKey(p, 'd1')}`, `k-two:${await deviceKey(p, 'd2')}`]);
     expect(new Set(port.sent.map((n) => n.to)).size).toBe(2);
   });
 
   it('one device that fails leaves the other its push; when none took it the sender hears of it, and a final refusal is a drop', async () => {
     const p = await member({ devices: 2 });
     const down = new NotifyError('PROVIDER_UNAVAILABLE', 'down');
-    port.answer = (_n, key) => (key.endsWith(':d1') ? down : { status: 'queued' });
+    port.answer = (_n, key) => (key.includes(':d1:') ? down : { status: 'queued' });
     expect(await gate.send(p, text({ channel: 'push' }), 'k-one', DAY)).toEqual({ action: 'sent' });
     port.answer = () => down;
     await expect(gate.send(p, text({ channel: 'push' }), 'k-none', DAY)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
@@ -214,13 +217,32 @@ describe('NoticeGate.send (REQ-NOT-001)', () => {
   it('two devices are asked for before either has answered, each under its own key, and one that fails leaves the other its push (T-2007)', async () => {
     const answers: ((d: Partial<Delivery> | Error) => void)[] = [];
     port.answer = () => new Promise((resolve) => answers.push(resolve as (d: Partial<Delivery> | Error) => void));
-    const told = gate.send(await member({ devices: 2 }), text({ channel: 'push' }), 'both', DAY);
+    const p = await member({ devices: 2 });
+    const told = gate.send(p, text({ channel: 'push' }), 'both', DAY);
     await vi.waitFor(() => expect(answers).toHaveLength(2));
-    expect([...port.asked].sort()).toEqual(['both:d1', 'both:d2']);
+    expect([...port.asked].sort()).toEqual([`both:${await deviceKey(p, 'd1')}`, `both:${await deviceKey(p, 'd2')}`]);
     answers[0]!(new NotifyError('PROVIDER_UNAVAILABLE', 'down'));
     answers[1]!({ status: 'sent' });
     expect(await told).toEqual({ action: 'sent' });
     expect(port.sent.map((n) => n.key)).toEqual([port.asked[1]]);
+  });
+
+  it('a device with a new token is asked anew under the same key, and the same token is told once (T-2175)', async () => {
+    const p = await member({ devices: 1 });
+    const first = (await identity.listDevices(p))[0]!.pushToken!;
+    // A provider that answers a repeated key from its store, as an adapter does.
+    const store = new IdempotencyStore<Delivery>();
+    const remembering: NotifyPort = { send: (n, k) => store.run(k, () => port.send(n, k)), getDelivery: () => port.getDelivery() };
+    const kept = newGate({ port: remembering });
+    port.answer = (n) => (n.to === first ? { status: 'failed', failureCode: 'INVALID_RECIPIENT' } : { status: 'sent' });
+    expect(await kept.send(p, text({ channel: 'push' }), 'k-token', DAY)).toEqual({ action: 'dropped' });
+    const second = `${first}-new`;
+    await identity.upsertDevice({ partyId: p, deviceId: 'd1', firstSeenAt: DAY.toISOString(), lastSeenAt: DAY.toISOString(), pushToken: second });
+    expect(await kept.send(p, text({ channel: 'push' }), 'k-token', DAY)).toEqual({ action: 'sent' });
+    expect(await kept.send(p, text({ channel: 'push' }), 'k-token', DAY)).toEqual({ action: 'sent' });
+    expect(port.sent.map((n) => n.to)).toEqual([second]);
+    expect(port.asked).toHaveLength(2);
+    expect(port.asked.join()).not.toContain('PushToken');
   });
 
   it('a member with no address is dropped, not retried', async () => {
@@ -548,12 +570,18 @@ describe('NoticeGate.release (REQ-NOT-001)', () => {
     expect(port.asked).toEqual([]);
   });
 
-  it('the gate works with the rights of the service role, which cannot delete a row', async () => {
+  it('the gate works with the rights of the service role, which deletes a finished row and is refused a queued one', async () => {
     const p = await member();
     await db.asRole('club_app', async () => {
       await gate.send(p, text(), newKey(), NIGHT);
+      await expect(db.query('delete from notify.queued_notice')).rejects.toThrow('a queued notice is never deleted');
+      expect(await rows()).toHaveLength(1);
       expect(await outcomes(MORNING)).toEqual(['sent']);
-      await expect(db.query('delete from notify.queued_notice')).rejects.toMatchObject({ code: '42501' });
+      // It ended at 07:00: not yet 90 days later, and then more than that.
+      const days = (n: number) => later(MORNING, n * 86_400_000);
+      expect(await gate.purge(days(90))).toBe(0);
+      expect(await gate.purge(later(days(90), 1))).toBe(1);
+      expect(await rows()).toEqual([]);
     });
   });
 });

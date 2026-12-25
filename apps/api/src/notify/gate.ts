@@ -26,11 +26,17 @@
 //    as its process lives;
 //  - the send took longer than its wait (five minutes at the first try): another worker claims the row meanwhile, and its process does not know the key.
 //
+// A finished row holds no data and is kept for 90 days, so that its key is still answered; `purge` then deletes it (T-2175). A queued one is never deleted:
+// the database refuses it.
+//
+// A push goes under a key of its own for each device and token, so a device with a new token is asked anew.
+//
 // The scan of `amount-scan.test.ts` judges the notices of the gate's callers. What the gate is given it checks here, when it runs: no address, no token and
 // no money in `data`, and `amount` becomes text by `noticeAmount` only.
 import { DomainError, isNegative, money, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { BYPASS_QUIET, judgeNotice, NotifyError, type Category, type Channel, type Notification, type NotifyPort } from '@zuz/ports';
 import type { IdentityRepository } from '../auth/repository.ts';
+import { sha256Url } from '../crypto/hash.ts';
 import type { Database } from '../db.ts';
 import type { PhoneOptOutService } from '../p2p/opt-out.ts';
 import { noticeAmount } from './amount.ts';
@@ -45,6 +51,10 @@ export const FIRST_WAIT_MS = 5 * 60_000;
 const GIVE_UP_MS = 48 * 3_600_000;
 /** A run starts no notice after this long. */
 const RUN_MS = 60_000;
+/** How long a finished notice is kept after it ended. */
+const KEPT_MS = 90 * 86_400_000;
+/** The most rows one purge deletes. */
+const PURGE_BATCH = 500;
 const MAX_DATA_BYTES = 2_048;
 const MAX_KEY = 300;
 /** The templates whose sender asks the opt-out list (`PaymentRequestNotices.received`). A text about the member's own money is not one. */
@@ -210,6 +220,16 @@ export class NoticeGate {
     return out;
   }
 
+  /** Deletes finished notices that ended more than 90 days before `asOf`, the oldest first and at most 500: how many. */
+  async purge(asOf: Date): Promise<number> {
+    const r = await this.d.db.query(
+      `with old as materialized (select id from notify.queued_notice where state <> 'queued' and done_at < $1 order by done_at limit $2 for update skip locked)
+       delete from notify.queued_notice q using old where q.id = old.id`,
+      [new Date(this.present(asOf).getTime() - KEPT_MS), PURGE_BATCH],
+    );
+    return r.rowCount;
+  }
+
   private async claim(now: Date): Promise<Row | undefined> {
     const r = await this.d.db.query<Row>(
       `update notify.queued_notice q set attempts = q.attempts + 1, release_at = $1::timestamptz + $2::int * power(2, q.attempts) * interval '1 millisecond'
@@ -299,12 +319,12 @@ export class NoticeGate {
   }
 
   /**
-   * Where a member is reached now: every device with a token, each with its id for the key, or the phone. No e-mail address is kept for a member.
+   * Where a member is reached now: every device with a token, each with its id and its token's hash for the key, or the phone. No e-mail address is kept for a member.
    * `send` asks no more than that: a closed member who is not erased still gets a text by day, and a refund after the closure is such a case. A stored text
    * that is released (`released`, its template) goes nowhere when the account is closed or the number is on the list its sender asks.
    */
   private async addresses(partyId: string, channel: Channel, account: AccountRead, released?: string): Promise<Address[]> {
-    if (channel === 'push') return (await this.d.identity.listDevices(partyId)).flatMap((d) => (d.pushToken ? [{ to: d.pushToken, suffix: `:${d.deviceId}` }] : []));
+    if (channel === 'push') return (await this.d.identity.listDevices(partyId)).flatMap((d) => (d.pushToken ? [{ to: d.pushToken, suffix: `:${d.deviceId}:${sha256Url(d.pushToken).slice(0, 16)}` }] : []));
     const user = channel === 'email' ? undefined : await account();
     if (!user?.phone) return [];
     if (released !== undefined && (user.status === 'closed' || (ASKS_OPT_OUT.has(released) && (await this.d.optOuts.isOptedOut(user.phone))))) return [];
