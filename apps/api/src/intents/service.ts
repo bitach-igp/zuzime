@@ -30,7 +30,8 @@ import { assertNotRestricted } from '../auth/recovery.ts';
 import type { StepUpService } from '../auth/step-up.ts';
 import { requireStepUp } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import type { CardService } from '../cards/service.ts';
+import type { CardStatus } from '@zuz/ports';
+import { shownLast4, type CardService } from '../cards/service.ts';
 import { P2P_FLAG } from '../p2p/handlers.ts';
 import type { P2pSendService } from '../p2p/send.ts';
 import type { TransferService, Transfer } from '../transfers/service.ts';
@@ -145,7 +146,8 @@ export interface MemberIntentView {
 
 export interface CardChangeView {
   action: 'unfreeze' | 'set_daily_limit';
-  cardLast4: string;
+  /** Absent while the card is inactive (REQ-CRD-009). */
+  cardLast4?: string;
   dailyLimit?: { minor: string; currency: string };
   /** The card's daily limit now; only while the proposal is pending. */
   currentDailyLimit?: { minor: string; currency: string };
@@ -156,7 +158,7 @@ export interface CardChangeView {
 interface ProposedCard {
   id: string;
   last4: string;
-  status: string;
+  status: CardStatus;
   controls: { dailyLimit?: { minor: string; currency: string } };
   locked_by_funder: string[];
 }
@@ -585,9 +587,10 @@ function changeView(p: Record<string, unknown>, status: IntentStatus, cards: Map
   if (!asked || !card || (status === 'pending' && card.status === 'closed')) return undefined;
   const { action, dailyLimit } = asked;
   const current = status === 'pending' && dailyLimit ? card.controls.dailyLimit : undefined;
+  const { last4 } = shownLast4(card.status, card.last4);
   return {
     action,
-    cardLast4: card.last4,
+    ...(last4 ? { cardLast4: last4 } : {}),
     ...(dailyLimit ? { dailyLimit: toWire(dailyLimit) } : {}),
     ...(current ? { currentDailyLimit: { minor: current.minor, currency: current.currency } } : {}),
     lockedByFunder: action === 'set_daily_limit' && card.locked_by_funder.includes('dailyLimit'),

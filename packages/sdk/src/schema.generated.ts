@@ -6466,7 +6466,8 @@ export interface components {
             readonly controls: components["schemas"]["CardControls"];
             /** Format: uuid */
             readonly id: string;
-            readonly last4: string;
+            /** @description Absent while the card is inactive (not yet activated); answered once it is active */
+            readonly last4?: string;
             /** @description Control keys the funder set; disabled for the member with a reason (REQ-CRD-005) */
             readonly lockedByFunder: readonly string[];
             /** @description Physical cards only; read from the processor, never stored here. Absent from a change's answer when the processor could not be read after the change. */
@@ -6755,7 +6756,8 @@ export interface components {
             };
             /** Format: uuid */
             readonly id: string;
-            readonly last4: string;
+            /** @description Absent while the card is inactive (not yet activated) */
+            readonly last4?: string;
             readonly lockedByFunder: readonly string[];
             /** @enum {string} */
             readonly status: "inactive" | "active" | "frozen" | "closed";
@@ -7014,7 +7016,8 @@ export interface components {
             readonly cards: readonly {
                 /** Format: uuid */
                 readonly id: string;
-                readonly last4: string;
+                /** @description Absent while the card is inactive (not yet activated) */
+                readonly last4?: string;
                 readonly lockedByFunder: readonly string[];
                 readonly status: string;
                 /** @enum {string} */
@@ -7594,8 +7597,8 @@ export interface components {
             readonly change?: {
                 /** @enum {string} */
                 readonly action: "unfreeze" | "set_daily_limit";
-                /** @description The last four characters of the card the proposal names, digits on a real card */
-                readonly cardLast4: string;
+                /** @description The last four characters of the card the proposal names, digits on a real card. Absent while that card is inactive (not yet activated) */
+                readonly cardLast4?: string;
                 /** @description set_daily_limit while pending: the card's daily limit as of now; absent when the card has none */
                 readonly currentDailyLimit?: components["schemas"]["Money"];
                 /** @description set_daily_limit only: the proposed limit. It replaces the current one and binds spending in its own currency only */

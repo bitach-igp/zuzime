@@ -40,7 +40,7 @@ export interface ToolContext {
   accounts(memberPartyId: string): Promise<{ id: string; currency: string; settled: Money; holds: Money; available: Money }[]>;
   /** A purse's rows from `since` on, newest first: up to `limit` that pass `match` (all, without one). `more`: further such rows were left out. */
   transactions(accountId: string, memberPartyId: string, since: Date, limit: number, match?: (t: ToolTransaction) => boolean): Promise<{ rows: ToolTransaction[]; more: boolean }>;
-  card(memberPartyId: string): Promise<{ id: string; status: string; controls: Record<string, unknown>; last4: string } | undefined>;
+  card(memberPartyId: string): Promise<{ id: string; status: string; controls: Record<string, unknown>; last4?: string } | undefined>;
   esimUsage(memberPartyId: string): Promise<EsimUsageRow[]>;
   setCardStatus(memberPartyId: string, status: 'frozen', principal: AgentPrincipal): Promise<{ id: string; status: string }>;
   proposeIntent(kind: 'p2p' | 'load' | 'limit_change', payload: Record<string, unknown>, principal: AgentPrincipal): Promise<{ intentId: string; expiresAt: string }>;
@@ -166,7 +166,7 @@ export const TOOLS: readonly ToolDefinition[] = [
     async run(p, args, ctx) {
       const m = member(p, args);
       const c = await ctx.card(m);
-      return { data: c ? { id: c.id, status: c.status, last4: c.last4, controls: c.controls } : { card: null } };
+      return { data: c ? { id: c.id, status: c.status, ...(c.last4 ? { last4: c.last4 } : {}), controls: c.controls } : { card: null } };
     },
   },
   {

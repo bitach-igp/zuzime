@@ -81,6 +81,26 @@ describe("the funder's household (TST-WAL-007, T-0534)", () => {
     expect(JSON.stringify(h)).not.toMatch(/note|concierge|case/i);
   });
 
+  it('lists a card that is not yet activated without its digits, and with them once it is (TST-CRD-009)', async () => {
+    const add = (id: string, type: string, status: string, last4: string) =>
+      db.query(
+        `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, workflow_id, issued_at, updated_at)
+         values ($1, $2, 'simulator', $3, 'ch_household', $4, $5, $6, 'USD', $7, $3, $8, $8)`,
+        [id, party('dana'), `digits:${type}`, type, status, last4, JSON.stringify({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } }), NOW],
+      );
+    const [physical, virtual] = [uuidv7(NOW), uuidv7(NOW)];
+    await add(physical, 'physical', 'inactive', '7391');
+    await add(virtual, 'virtual', 'active', '2846');
+    const cards = async () =>
+      ((await dispatch(app, { method: 'GET', url: `/v1/households/${party('ben')}/members/${party('dana')}`, headers: { authorization: `Bearer ${people['ben']!.token}` }, rawBody: '', now: NOW })).body as MemberActivity).cards;
+    const before = await cards();
+    expect(before.find((c) => c.id === physical)).toEqual({ id: physical, type: 'physical', status: 'inactive', lockedByFunder: [] });
+    expect(before.find((c) => c.id === virtual)).toMatchObject({ last4: '2846' });
+    await db.query(`update cards.card set status = 'active' where id = $1`, [physical]);
+    expect((await cards()).find((c) => c.id === physical)).toMatchObject({ last4: '7391' });
+    await db.query(`delete from cards.card where id = any($1::uuid[])`, [[physical, virtual]]);
+  });
+
   it('past-due still shows the balance; a member no longer funded drops out', async () => {
     const dana = (await app.services.memberships.forMember(party('dana')))!;
     await app.services.memberships.setStatus(dana.id, 'past_due', NOW);
