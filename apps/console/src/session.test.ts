@@ -1,9 +1,10 @@
 // T-0608 TST-INS-004 (who may act), at the console's door: a member token lands on "no institution access",
 // never data; an org_finance token reaches the dashboard for its own institution only; an expired token
 // refreshes once, then signs out.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@zuz/sdk';
-import type { ConsoleApi, MyInstitution, TokenPair } from './api.ts';
+import { codeOf, consoleApi, institutionApi, memberApi, statusOf, type ConsoleApi, type MyInstitution, type TokenPair } from './api.ts';
+import { COLLECT_TIMEOUT_MS } from './us-collect.ts';
 import { cookieOptions, cookieWrites, inviteCookie, decodeLanding, encodeLanding, resolveSession } from './session.ts';
 
 const YESHIVA = '0190a0a0-0000-7000-8000-0000000000f1';
@@ -120,5 +121,110 @@ describe('console session (T-0608, TST-INS-004)', () => {
     expect(decodeLanding(header)).toEqual(landing);
     expect(decodeLanding('%E0%A4%A')).toEqual({ kind: 'signed_out' });
     expect(decodeLanding(null)).toEqual({ kind: 'signed_out' });
+  });
+});
+
+/** A `fetch` that never answers; `sent` resolves when a request reaches it. */
+function silentApi() {
+  let reached: () => void = () => undefined;
+  const sent = new Promise<void>((r) => (reached = r));
+  const fetch = (() => (reached(), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+  return { fetch, sent };
+}
+/** What the call has come to once 20 seconds have passed since its request was sent, and not a millisecond before. */
+async function at20s(call: Promise<unknown>, sent: Promise<void>): Promise<unknown> {
+  let outcome: unknown = 'waiting';
+  void call.then((v) => (outcome = { answered: v }), (e: unknown) => (outcome = e));
+  await sent;
+  await vi.advanceTimersByTimeAsync(19_999);
+  expect(outcome).toBe('waiting');
+  await vi.advanceTimersByTimeAsync(1);
+  return outcome;
+}
+// Only the timers are faked: signing a token and reading a module take real turns of the event loop.
+const fakeTimers = () => void vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+describe('an API that does not answer (T-2201, TST-AUTH-007, TST-PAY-005)', () => {
+  const BASE = 'http://localhost:3000/v1';
+  afterEach(() => void vi.useRealTimers());
+
+  const calls: [string, (fetch: typeof globalThis.fetch) => Promise<unknown>][] = [
+    ['who I am', (f) => consoleApi(BASE, f).myInstitution('access')],
+    ['the token refresh', (f) => consoleApi(BASE, f).refresh('refresh', 'console-1')],
+    ['the passkey sign-in', (f) => consoleApi(BASE, f).authenticate('console-1', undefined, { clientIp: '203.0.113.7' })],
+    ["a page's read", (f) => institutionApi(BASE, 'access', undefined, { fetch: f }).dashboard(YESHIVA)],
+    ['a write', (f) => institutionApi(BASE, 'access', 'su', { fetch: f }).runAllowance(YESHIVA, {} as never, 'key-00000001')],
+    ["the member's own read", (f) => memberApi(BASE, 'access', { fetch: f }).myApplication()],
+  ];
+
+  it.each(calls)('%s ends in 20 seconds as no answer, so what happened is not known', async (_name, call) => {
+    const api = silentApi();
+    fakeTimers();
+    const outcome = await at20s(call(api.fetch), api.sent);
+    expect(outcome).toMatchObject({ name: 'TimeoutError' });
+    expect([statusOf(outcome), codeOf(outcome)]).toEqual([undefined, undefined]);
+  });
+});
+
+describe('the writes that are waited for longer than 20 seconds (T-2201, TST-PAY-005)', () => {
+  const BASE = 'http://localhost:3000/v1';
+  afterEach(() => void vi.useRealTimers());
+
+  /** A `fetch` that answers after `ms`; like the platform's, it rejects if the request's signal aborts first. */
+  function slowApi(ms: number) {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetch = ((_url: unknown, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return new Promise<Response>((resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+        setTimeout(() => resolve(Response.json({ id: 'made' })), ms);
+      });
+    }) as typeof globalThis.fetch;
+    return { fetch, signals };
+  }
+  function watch(call: Promise<unknown>) {
+    const state: { outcome: unknown } = { outcome: 'waiting' };
+    void call.then((v) => (state.outcome = v), (e: unknown) => (state.outcome = e));
+    return state;
+  }
+  /** The signal of `AbortSignal.timeout`, on the test's clock. */
+  function limit(ms: number): AbortSignal {
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), ms);
+    return abort.signal;
+  }
+  const collect = (fetch: typeof globalThis.fetch) =>
+    institutionApi(BASE, 'access', 'su', { fetch }).collectFeeBatchInUs(YESHIVA, 'batch-1', [{ feeItemId: 'f1', name: 'A', email: 'a@example.com', mobile: '+12025550100' }], 'key-00000001', limit(COLLECT_TIMEOUT_MS));
+
+  it('a collection in the US takes an answer that arrives after 20 seconds', async () => {
+    vi.useFakeTimers();
+    const state = watch(collect(slowApi(45_000).fetch));
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(state.outcome).toEqual({ id: 'made' });
+  });
+
+  it('a collection in the US still ends at its own limit', async () => {
+    vi.useFakeTimers();
+    const state = watch(collect(slowApi(3_600_000).fetch));
+    await vi.advanceTimersByTimeAsync(COLLECT_TIMEOUT_MS - 1);
+    expect(state.outcome).toBe('waiting');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.outcome).toMatchObject({ name: 'AbortError' });
+  });
+
+  it.each([
+    ['a withdrawal', (f: typeof globalThis.fetch) => institutionApi(BASE, 'access', 'su', { fetch: f }).createPayout(YESHIVA, {} as never, 'key-00000001')],
+    ['a fee bill', (f: typeof globalThis.fetch) => institutionApi(BASE, 'access', 'su', { fetch: f }).billMembers(YESHIVA, {} as never, 'key-00000001')],
+    ['a new allowance schedule', (f: typeof globalThis.fetch) => institutionApi(BASE, 'access', 'su', { fetch: f }).createSchedule(YESHIVA, {} as never, 'key-00000001')],
+    ['a bank pull', (f: typeof globalThis.fetch) => institutionApi(BASE, 'access', 'su', { fetch: f }).createAchPull(YESHIVA, {} as never, 'key-00000001')],
+  ])('%s is waited for until the API answers, with no signal on the request', async (_name, call) => {
+    vi.useFakeTimers();
+    const api = slowApi(10 * 60_000);
+    const state = watch(call(api.fetch));
+    await vi.advanceTimersByTimeAsync(10 * 60_000 - 1);
+    expect(state.outcome).toBe('waiting');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.outcome).toEqual({ id: 'made' });
+    expect(api.signals).toEqual([undefined]);
   });
 });

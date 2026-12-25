@@ -5,7 +5,7 @@
 import { isUuidShape } from '@zuz/domain';
 import { createClient } from '@zuz/sdk';
 import { cookies } from 'next/headers';
-import { codeOf, institutionApi, statusOf } from '../../src/api.ts';
+import { API_TIMEOUT_MS, codeOf, institutionApi, statusOf } from '../../src/api.ts';
 import { getConfig } from '../../src/config.ts';
 import { requestContext } from '../../src/request.ts';
 import { cookieOptions, cookieWrites, DEVICE_COOKIE, DEVICE_COOKIE_SECONDS, STEP_UP_COOKIE } from '../../src/session.ts';
@@ -61,7 +61,7 @@ export async function startSso(institutionId: string, challenge: string): Promis
   const kept = keepingCookies();
   let started;
   try {
-    started = await createClient({ baseUrl: cfg.CONSOLE_API_URL, fetch: kept.fetch }).post('/institutions/{id}/sso/start', { path: { id: institutionId }, body: { deviceId: device, challenge } });
+    started = await createClient({ baseUrl: cfg.CONSOLE_API_URL, timeoutMs: API_TIMEOUT_MS, fetch: kept.fetch }).post('/institutions/{id}/sso/start', { path: { id: institutionId }, body: { deviceId: device, challenge } });
   } catch (e) {
     return { ok: false, error: errorOf(e) };
   }
@@ -91,7 +91,7 @@ export async function exchangeSso(code: string, verifier: string): Promise<SsoRe
   const cfg = getConfig();
   let session;
   try {
-    session = await createClient({ baseUrl: cfg.CONSOLE_API_URL }).post('/sso/exchange', { body: { code, verifier } });
+    session = await createClient({ baseUrl: cfg.CONSOLE_API_URL, timeoutMs: API_TIMEOUT_MS }).post('/sso/exchange', { body: { code, verifier } });
   } catch (e) {
     return { ok: false, error: errorOf(e) };
   }

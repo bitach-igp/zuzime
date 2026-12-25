@@ -11,11 +11,17 @@
 // - The new pair goes through `session.signIn`, which writes the rotated refresh token to the store before the new access token is in
 //   memory, so a crash between the two cannot leave the old, spent refresh token stored.
 //
+// - A request goes out as the member signed in when it was made, or, during the launch restore, as that session's member (T-2201).
+//   When another member is signed in by the time its token is ready, it throws and is not sent: no answer, so its key is kept.
+//
 // No token is passed to `console`, an error message or a route: every failure is swallowed into a state, never rethrown.
 import { createClient } from '@zuz/sdk';
+import { subjectOf } from './api.ts';
 import type { Now } from './clock.ts';
 import type { Session, TokenPair } from './session.ts';
 
+/** The longest any call of the app waits for its answer (T-2201); a screen that sets a shorter limit of its own still ends first. */
+export const API_TIMEOUT_MS = 30_000;
 /** A token this close to its expiry (or past it) is refreshed before use. */
 export const REFRESH_SKEW_MS = 60_000;
 /** A refresh that has not answered by now is a failed one (a dead network must not hang the launch). */
@@ -29,7 +35,10 @@ export type RefreshCall = (refreshToken: string, deviceId: string) => Promise<To
 export interface SessionRefresher {
   /** Launch: sign in from the stored pair, refreshing it first when it is expiring. Resolves once, never rejects. */
   restore(): Promise<void>;
-  /** The access token to send: refreshed first when within the skew of expiry; undefined while signed out. Never rejects. */
+  /**
+   * The access token to send: refreshed first when within the skew of expiry; undefined while signed out. Rejects only when another
+   * member than the one who asked is signed in by the time it is ready: the request is then not sent.
+   */
   accessToken(): Promise<string | undefined>;
   /** Refreshes now, however long the pair still has (T-1743), so a session the server has ended signs the member out at once. Never rejects. */
   check(): Promise<void>;
@@ -46,7 +55,7 @@ export interface RefresherOptions {
 /** `refreshToken` through the SDK, over its own client so the bearer is the refresh token and never the access token. */
 export function sdkRefresh(options: { baseUrl: string; fetch?: typeof fetch | undefined }): RefreshCall {
   return async (refreshToken, deviceId) => {
-    const client = createClient({ baseUrl: options.baseUrl, getAccessToken: () => refreshToken, ...(options.fetch ? { fetch: options.fetch } : {}) });
+    const client = createClient({ baseUrl: options.baseUrl, timeoutMs: API_TIMEOUT_MS, getAccessToken: () => refreshToken, ...(options.fetch ? { fetch: options.fetch } : {}) });
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), REFRESH_TIMEOUT_MS);
     let pair;
@@ -123,12 +132,16 @@ export function createSessionRefresher({ session, now, refresh, onSignedOut }: R
       return restoring;
     },
     async accessToken() {
+      // Read as the request is made. `stored()` holds the launch's pair until the first sign-in or sign-out.
+      const askedBy = subjectOf((session.current() ?? session.stored())?.accessToken);
       await restoring;
       await flight;
       const current = session.current();
       if (!current) return undefined;
       if (expiring(current) && now().getTime() >= retryAt) await run(current);
-      return session.accessToken();
+      const token = session.accessToken();
+      if (askedBy !== undefined && token !== undefined && subjectOf(token) !== askedBy) throw new Error('The member who made this request is no longer the one signed in');
+      return token;
     },
     async check() {
       await restoring;
