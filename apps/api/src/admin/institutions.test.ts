@@ -8,6 +8,7 @@ import { exportJWK, generateKeyPair } from 'jose';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
@@ -134,6 +135,39 @@ describe('admins onboard institutions and staff (T-0924, TST-ADM-004)', () => {
     expect((await app.services.audit.list(MIRIAM, 10)).map((e) => e.action)).toContain('institution.staff.remove');
     const list = await call('GET', '/v1/admin/institutions', { token: a });
     expect((list.body as { items: { id: string; activeStaff: number }[] }).items.find((i) => i.id === yeshiva)!.activeStaff).toBe(1);
+  });
+});
+
+describe('admin console: naming a person whose account was recovered (T-2127, TST-AUTH-003)', () => {
+  const PERSON = uuidv7(NOW);
+  const end = new Date(NOW.getTime() + RECOVERY_HOLD_MS);
+  const afterHold = new Date(end.getTime() + 1000);
+  const actor = () => ({ partyId: staffOf(db, 'admin-a').staffId, role: 'admin' });
+  const second = () => ({ partyId: staffOf(db, 'admin-b').staffId, role: 'admin' });
+  let inst: string;
+
+  beforeAll(async () => {
+    await app.services.identity.createUser({ partyId: PERSON, phone: '+972501110077', status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+    await staffToken('admin-a');
+    await staffToken('admin-b');
+    inst = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Recovered Person Yeshiva', 'IL')`, [inst]);
+  });
+
+  it('is refused during the hold, allowed from its end for a staff role and for an approval, and refused once closed', async () => {
+    const admin = new InstitutionAdmin(db, app.services.identity, app.services.approvals, app.services.audit);
+    const assign = (role: string, key: string, now: Date) => admin.assign({ idempotencyKey: key, institutionId: inst, partyId: PERSON, role, reason: 'Office' }, actor(), now);
+    // Proposed while the account was active, so the approval asks for itself.
+    const proposed = await assign('finance', 'recovered-finance-1', NOW);
+    await app.services.identity.setRestriction(PERSON, end.toISOString(), 'otp_recovery');
+    await app.services.identity.setUserStatus(PERSON, 'restricted');
+    await expect(assign('staff', 'recovered-staff-1', NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(admin.approve(proposed.grant!.id, second(), NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await db.query('select 1 from org.staff where party_id = $1', [PERSON])).rows).toHaveLength(0);
+    expect(await assign('staff', 'recovered-staff-1', afterHold)).toMatchObject({ staff: { partyId: PERSON, role: 'staff', active: true } });
+    expect(await admin.approve(proposed.grant!.id, second(), afterHold)).toMatchObject({ grant: { status: 'approved' }, staff: { role: 'finance' } });
+    await app.services.identity.setUserStatus(PERSON, 'closed');
+    await expect(assign('staff', 'recovered-staff-2', afterHold)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
   });
 });
 
