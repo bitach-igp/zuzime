@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { CLIENT_ID_MAX } from './assistants/view.ts';
 import { PROXY_MATCHER } from './auth/proxy.ts';
 import { adminConfigSchema, API_MODE_KEYS, API_MODE_OPTIONAL_KEYS } from './config.ts';
 
@@ -191,7 +192,7 @@ describe('the admin console request bodies against the WAF body limit (T-1500)',
   const CONSTANTS: Record<string, number> = { NOTE_MAX: 500, REASON_MAX: 500, NICKNAME_MAX: 120, TITLE_MAX: 200, BODY_MAX: 200_000, SUMMARY_MAX: 2_000 };
   // T-1639: not a text field, so no length to bound.
   const NON_TEXT_TYPES = new Set(['hidden', 'checkbox', 'radio', 'date', 'time', 'submit']);
-  type Field = { file: string; name: string; max: string | undefined };
+  type Field = { file: string; name: string; max: string | undefined; at: string };
 
   /** Every JSX `input` / `textarea` with a `name`, read by the compiler (an arrow function in an attribute, a multi-line element or a controlled input does not hide it); `max` is the source text of `maxLength`, or undefined when absent. */
   function scanFields(fileName: string, text: string): Field[] {
@@ -212,7 +213,7 @@ describe('the admin console request bodies against the WAF body limit (T-1500)',
         const type = attrs.get('type');
         if (name && !attrs.has('readOnly') && !(type && NON_TEXT_TYPES.has(attrText(type) ?? ''))) {
           const max = attrs.get('maxLength');
-          found.push({ file: fileName, name: attrText(name) ?? name.getText(sf), max: max ? attrText(max) : undefined });
+          found.push({ file: fileName, name: attrText(name) ?? name.getText(sf), max: max ? attrText(max) : undefined, at: `${fileName}:${n.pos}` });
         }
       }
       ts.forEachChild(n, visit);
@@ -288,5 +289,189 @@ describe('the admin console request bodies against the WAF body limit (T-1500)',
     expect(reasons?.max).toBe('1000');
     expect(kybBody).toContain('reasons=' + '%D7%90'.repeat(1000));
     expect(kybBytes).toBeLessThan(WAF_LIMIT);
+  });
+
+  // T-2213: a request carries every field of its form at once, so each form is added up whole, as the browser urlencodes it.
+  /** The longest computed value a page puts in a hidden field, an option or a button: an id is 36 characters, and one with its kind or prefix under 64. */
+  const COMPUTED_MAX = 64;
+  /** The computed values that are longer. A client id is the assistant's metadata URL, up to the API's length, counted as URL letters of one byte. */
+  const LONGER: Record<string, number> = { clientId: CLIENT_ID_MAX, cursor: 200, check: 80 };
+  /** How many times a list inside a form repeats its fields, at most. A list not named here cannot be counted. */
+  const REPEATS: Record<string, number> = { 'f.fields': 1, 'view.inviteRoles': 8, 'Object.entries(ROLE_WORDS)': 8 };
+  type Form = { file: string; action: string; names: string[]; bytes: number };
+  type Part = { name: string; value: string; times: number; one?: 'radio' | 'button' };
+  type Source = { file: string; sf: ts.SourceFile; declared: Map<string, ts.Node>; imported: Map<string, string> };
+
+  function parse(file: string, text: string): Source {
+    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const declared = new Map<string, ts.Node>();
+    const imported = new Map<string, string>();
+    const visit = (n: ts.Node): void => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name) && n.initializer) declared.set(n.name.text, n.initializer);
+      if (ts.isFunctionDeclaration(n) && n.name && n.body) declared.set(n.name.text, n.body);
+      if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && /^\..*\.tsx$/.test(n.moduleSpecifier.text)) {
+        const from = path.join(path.dirname(file), n.moduleSpecifier.text);
+        const names = n.importClause?.namedBindings;
+        if (names && ts.isNamedImports(names)) for (const e of names.elements) imported.set(e.name.text, from);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(sf);
+    return { file, sf, declared, imported };
+  }
+
+  /** Every `<form>` of `sources`, added up: its own fields and those of the helpers, lists of elements and components it renders. `reached` collects the fields counted. */
+  function formsOf(sources: Map<string, Source>, reached = new Set<string>()): Form[] {
+    const literal = (a: ts.JsxAttribute | undefined): string | undefined => {
+      const i = a?.initializer;
+      if (i && ts.isStringLiteral(i)) return i.text;
+      return i && ts.isJsxExpression(i) && i.expression && ts.isStringLiteralLike(i.expression) ? i.expression.text : undefined;
+    };
+    const attrsOf = (el: ts.JsxOpeningLikeElement, sf: ts.SourceFile) => new Map(el.attributes.properties.filter(ts.isJsxAttribute).map((a) => [a.name.getText(sf), a]));
+    const computed = (name: string) => 'x'.repeat(LONGER[name] ?? COMPUTED_MAX);
+    const valueOf = (name: string, a: ts.JsxAttribute) => literal(a) ?? computed(name);
+
+    const control = (src: Source, el: ts.JsxOpeningLikeElement, times: number | undefined): Part | undefined => {
+      const tag = el.tagName.getText(src.sf);
+      const attrs = attrsOf(el, src.sf);
+      const name = literal(attrs.get('name'));
+      if (!attrs.has('name')) return undefined;
+      const where = `${src.file} ${name ?? attrs.get('name')!.getText(src.sf)}`;
+      if (name === undefined) throw new Error(`${where}: a computed name cannot be counted`);
+      if (times === undefined) throw new Error(`${where}: the list it is in is not in REPEATS`);
+      reached.add(`${src.file}:${el.pos}`);
+      const value = attrs.get('value');
+      const type = literal(attrs.get('type'));
+      if (tag === 'button') return { name, value: value ? valueOf(name, value) : '', times, one: 'button' };
+      if (tag === 'select') {
+        const options: string[] = [];
+        const find = (n: ts.Node): void => {
+          if ((ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) && n.tagName.getText(src.sf) === 'option') {
+            const v = attrsOf(n, src.sf).get('value');
+            if (!v) throw new Error(`${where}: an option without a value cannot be counted`);
+            options.push(valueOf(name, v));
+          }
+          ts.forEachChild(n, find);
+        };
+        find(el.parent);
+        const size = (v: string) => new URLSearchParams({ v }).toString().length;
+        return { name, value: options.sort((a, b) => size(b) - size(a))[0] ?? '', times };
+      }
+      if (type === 'hidden') return { name, value: value ? valueOf(name, value) : '', times };
+      if (type === 'checkbox' || type === 'radio') return { name, value: value ? valueOf(name, value) : 'on', times, ...(type === 'radio' ? { one: 'radio' as const } : {}) };
+      if (type === 'date') return { name, value: '2026-12-31', times };
+      if (type === 'time') return { name, value: '23:59', times };
+      const max = attrs.get('maxLength')?.initializer;
+      const text = max && ts.isJsxExpression(max) ? max.expression?.getText(src.sf) : literal(attrs.get('maxLength'));
+      const length = text === undefined ? Number.NaN : (CONSTANTS[text] ?? Number(text));
+      if (!Number.isFinite(length)) throw new Error(`${where}: no length to count`);
+      return { name, value: '\u05D0'.repeat(length), times };
+    };
+
+    const walkNode = (src: Source, n: ts.Node, times: number | undefined, open: Set<ts.Node>, parts: Part[]): void => {
+      const expand = (from: Source, name: string) => {
+        const body = from.declared.get(name);
+        if (!body || open.has(body)) return;
+        open.add(body);
+        walkNode(from, body, times, open, parts);
+        open.delete(body);
+      };
+      if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+        const tag = n.tagName.getText(src.sf);
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button') {
+          const part = control(src, n, times);
+          if (part) parts.push(part);
+        } else if (/^[A-Z]/.test(tag)) {
+          const file = src.imported.get(tag);
+          if (file) {
+            const other = sources.get(file);
+            if (!other?.declared.has(tag)) throw new Error(`${src.file}: <${tag}> cannot be read`);
+            expand(other, tag);
+          } else expand(src, tag);
+        }
+        ts.forEachChild(n.attributes, (c) => walkNode(src, c, times, open, parts));
+        return;
+      }
+      if (ts.isJsxClosingElement(n)) return;
+      if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && (n.expression.name.text === 'map' || n.expression.name.text === 'flatMap')) {
+        const list = n.expression.expression.getText(src.sf);
+        const repeated = times === undefined || REPEATS[list] === undefined ? undefined : times * REPEATS[list];
+        walkNode(src, n.expression.expression, times, open, parts);
+        for (const a of n.arguments) walkNode(src, a, repeated, open, parts);
+        return;
+      }
+      if (ts.isPropertyAccessExpression(n)) return walkNode(src, n.expression, times, open, parts);
+      if (ts.isIdentifier(n)) {
+        if (!ts.isJsxAttribute(n.parent)) expand(src, n.text);
+        return;
+      }
+      ts.forEachChild(n, (c) => walkNode(src, c, times, open, parts));
+    };
+
+    const forms: Form[] = [];
+    for (const src of sources.values()) {
+      const find = (n: ts.Node): void => {
+        if (ts.isJsxElement(n) && n.openingElement.tagName.getText(src.sf) === 'form') {
+          const parts: Part[] = [];
+          for (const child of n.children) walkNode(src, child, 1, new Set(), parts);
+          const size = (p: Part) => new URLSearchParams([[p.name, p.value]]).toString().length;
+          const sent = new Map<string, Part>();
+          const all: [string, string][] = [];
+          for (const p of parts) {
+            if (!p.one) for (let i = 0; i < p.times; i++) all.push([p.name, p.value]);
+            else {
+              // One button is pressed, and one radio of a name is ticked: the longest of each is sent.
+              const key = p.one === 'button' ? 'button' : `radio ${p.name}`;
+              const held = sent.get(key);
+              if (!held || size(p) > size(held)) sent.set(key, p);
+            }
+          }
+          for (const p of sent.values()) all.push([p.name, p.value]);
+          const action = attrsOf(n.openingElement, src.sf).get('action');
+          forms.push({ file: src.file, action: literal(action) ?? action?.initializer?.getText(src.sf) ?? '', names: [...new Set(all.map(([name]) => name))], bytes: Buffer.byteLength(new URLSearchParams(all).toString()) });
+        }
+        ts.forEachChild(n, find);
+      };
+      find(src.sf);
+    }
+    return forms;
+  }
+
+  const appSources = () => new Map(pages.map((f) => [path.relative(appDir, f), parse(path.relative(appDir, f), fs.readFileSync(f, 'utf8'))]));
+
+  it(`keeps each form under ${WAF_LIMIT} bytes with its hidden fields and every field at its longest in Hebrew, the legal-text form excepted`, () => {
+    const reached = new Set<string>();
+    const forms = formsOf(appSources(), reached);
+    expect(forms.length).toBeGreaterThan(40);
+    // No field is left out of the count: each named text field belongs to a form that was added up.
+    expect(allFields.filter((l) => !reached.has(l.at)).map((l) => `${l.file}:${l.name}`)).toEqual([]);
+    const over = forms.filter((f) => f.bytes >= WAF_LIMIT && !(f.file === LEGAL_PAGE && f.action === '/legal/documents'));
+    expect(over.map((f) => `${f.file} ${f.names.join(',')}: ${f.bytes}`)).toEqual([]);
+    // The fields a form takes from a list of elements are counted in it.
+    expect(forms.find((f) => f.names.includes('lpa'))?.names).toEqual(expect.arrayContaining(['action', 'market', 'key', 'outcome', 'vendorOrderId', 'iccid', 'lpa', 'note']));
+  });
+
+  it('counts a form over the limit whose fields are each under it, wherever they come from (positive control)', () => {
+    const page = [
+      "import { Extra } from './Extra.tsx';",
+      'const INPUTS = { a: <input name="a" maxLength={700} />, b: <input name="b" maxLength={NOTE_MAX} /> };',
+      'export default function P() {',
+      '  const hidden = () => <><input type="hidden" name="key" value={k} /></>;',
+      '  return <form action="/x">{hidden()}{f.fields.map((n) => <p key={n}>{INPUTS[n]}</p>)}<Extra /><button name="go" value="yes">Go</button><button name="go" value="no">No</button></form>;',
+      '}',
+    ].join('\n');
+    const extra = 'export function Extra() { return <textarea name="c" maxLength={200} />; }';
+    const [form] = formsOf(new Map([['page.tsx', parse('page.tsx', page)], ['Extra.tsx', parse('Extra.tsx', extra)]]));
+    expect(form!.names).toEqual(['key', 'a', 'b', 'c', 'go']);
+    const body = `key=${'x'.repeat(COMPUTED_MAX)}&a=${'%D7%90'.repeat(700)}&b=${'%D7%90'.repeat(500)}&c=${'%D7%90'.repeat(200)}&go=yes`;
+    expect(form!.bytes).toBe(body.length);
+    expect(form!.bytes).toBeGreaterThan(WAF_LIMIT);
+    expect(700 * HEBREW_URLENCODED_BYTES_PER_CHAR).toBeLessThan(WAF_LIMIT);
+  });
+
+  it('refuses a field it cannot count: in a list of unknown length, or with no length', () => {
+    const one = (body: string) => () => formsOf(new Map([['p.tsx', parse('p.tsx', `export default () => <form>${body}</form>;`)]]));
+    expect(one('{rows.map((r) => <input key={r} name="x" maxLength={5} />)}')).toThrow(/not in REPEATS/);
+    expect(one('<input name="x" />')).toThrow(/no length/);
   });
 });
