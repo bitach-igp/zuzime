@@ -2,6 +2,7 @@
 // other, in both orders, from both consoles: whichever comes second sees what the first wrote. PGlite is one connection and cannot show it.
 // T-2121: a closure against the second approval of a grant, against an accepted invite and against a self-serve application, in both
 // orders: no closed account keeps an active staff row.
+// T-2155: two Zuz staff changes to an institution's last two admins at once leave one admin.
 // Runs only when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres 16 (CI's postgres job); elsewhere it is skipped.
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -233,6 +234,100 @@ run('a removal and a grant of one person on real Postgres (T-1932)', { timeout: 
     expect(a.status).toBe('fulfilled');
     expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
     expect((await admin.query('select 1 from org.staff where party_id = $1', [two])).rows).toHaveLength(0);
+  });
+
+  describe('TST-INS-020, TST-ADM-001: changes to the last two admins at once leave one admin (T-2155)', () => {
+    /** A new institution with two admins, and no other. */
+    const twoAdmins = async (): Promise<{ inst: string; one: string; two: string }> => {
+      const [inst, one, two] = [uuidv7(), uuidv7(), uuidv7()];
+      await admin.query(`insert into org.institution (id, name, market) values ($1, 'T-2155 Yeshiva', 'IL')`, [inst]);
+      for (const party of [one, two]) {
+        await admin.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'admin', true)`, [party, inst]);
+        roles.set(party, ['member', 'org_admin']);
+      }
+      return { inst, one, two };
+    };
+    const admins = async (inst: string) => (await admin.query(`select 1 from org.staff where institution_id = $1 and active and role = 'admin'`, [inst])).rows.length;
+    const LAST = { status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'last_admin' } } };
+    const names = () => roundNames('t2155', 'first', 'second');
+    const remove = (s: Side, inst: string, partyId: string) => s.console.remove({ institutionId: inst, partyId, reason: 'r' }, actor, NOW) as Promise<unknown>;
+    const lower = (s: Side, inst: string, partyId: string) => s.console.assign({ idempotencyKey: `t2155-lower-${partyId}`, institutionId: inst, partyId, role: 'staff', reason: 'r' }, actor, NOW) as Promise<unknown>;
+    const propose = async (inst: string, partyId: string) =>
+      (await side('t2155-setup').console.assign({ idempotencyKey: `t2155-fin-${partyId}`, institutionId: inst, partyId, role: 'finance', reason: 'r' }, actor, NOW)).grant!.id;
+    const approve = (s: Side, gid: string) => s.console.approve(gid, { partyId: SECOND, role: 'admin' }, NOW) as Promise<unknown>;
+
+    it('two removals: one is refused', async () => {
+      const { inst, one, two } = await twoAdmins();
+      const n = names();
+      const first = side(n.first, 'update org.staff set active = false');
+      const second = side(n.second);
+      const [a, b] = await race(n, first, () => remove(first, inst, one), () => remove(second, inst, two));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject(LAST);
+      expect(await admins(inst)).toBe(1);
+    });
+
+    it('a change of role and then a removal: the removal is refused', async () => {
+      const { inst, one, two } = await twoAdmins();
+      const n = names();
+      const first = side(n.first, 'insert into org.staff (');
+      const second = side(n.second);
+      const [a, b] = await race(n, first, () => lower(first, inst, one), () => remove(second, inst, two));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject(LAST);
+      expect(await admins(inst)).toBe(1);
+    });
+
+    it('a removal and then a change of role: the change is refused', async () => {
+      const { inst, one, two } = await twoAdmins();
+      const n = names();
+      const first = side(n.first, 'update org.staff set active = false');
+      const second = side(n.second);
+      const [a, b] = await race(n, first, () => remove(first, inst, one), () => lower(second, inst, two));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject(LAST);
+      expect(await admins(inst)).toBe(1);
+    });
+
+    it('the approval of a lower role and then a removal: the removal is refused', async () => {
+      const { inst, one, two } = await twoAdmins();
+      const gid = await propose(inst, one);
+      const n = names();
+      const first = side(n.first, 'insert into org.staff (');
+      const second = side(n.second);
+      const [a, b] = await race(n, first, () => approve(first, gid), () => remove(second, inst, two));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject(LAST);
+      expect(await admins(inst)).toBe(1);
+    });
+
+    it('a removal and then the approval of a lower role: the approval is refused', async () => {
+      const { inst, one, two } = await twoAdmins();
+      const gid = await propose(inst, two);
+      const n = names();
+      const first = side(n.first, 'update org.staff set active = false');
+      const second = side(n.second);
+      const [a, b] = await race(n, first, () => remove(first, inst, one), () => approve(second, gid));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject(LAST);
+      expect(await admins(inst)).toBe(1);
+      expect(await open(two)).toEqual(['awaiting_second_approval']);
+    });
+
+    it('the approval that makes a person the only admin and then their removal: the removal is refused', async () => {
+      const inst = uuidv7();
+      await admin.query(`insert into org.institution (id, name, market) values ($1, 'T-2155 Kollel', 'IL')`, [inst]);
+      const party = uuidv7();
+      await admin.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'finance', true)`, [party, inst]);
+      const gid = (await side('t2155-setup').console.assign({ idempotencyKey: `t2155-admin-${party}`, institutionId: inst, partyId: party, role: 'admin', reason: 'r' }, actor, NOW)).grant!.id;
+      const n = names();
+      const first = side(n.first, 'insert into org.staff (');
+      const second = side(n.second);
+      const [a, b] = await race(n, first, () => approve(first, gid), () => remove(second, inst, party));
+      expect(a.status).toBe('fulfilled');
+      expect(b).toMatchObject(LAST);
+      expect(await admins(inst)).toBe(1);
+    });
   });
 
   describe('a closure and a grant of the closing person (T-2121)', () => {

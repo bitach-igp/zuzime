@@ -16,7 +16,7 @@ import { memberLanguageWithin } from '../notify/language.ts';
 import { endGrantsFor } from '../oauth/grants.ts';
 import type { OtpService } from './otp.ts';
 import { requirePasskey, type PasskeyService } from './passkeys.ts';
-import type { IdentityRepository, UserAccount } from './repository.ts';
+import type { IdentityRepository, PendingRevocation, UserAccount } from './repository.ts';
 import type { SocialTokenRevoker } from './social.ts';
 import type { TokenPair, TokenService } from './tokens.ts';
 
@@ -46,7 +46,7 @@ export async function inGoodStanding(identity: Pick<IdentityRepository, 'getRest
   return hold !== undefined && Date.parse(hold.until) <= now.getTime();
 }
 
-export type RecoveryRevoker = Pick<SocialTokenRevoker, 'openEndedCase' | 'revokeEnded' | 'revokeFlow'>;
+export type RecoveryRevoker = Pick<SocialTokenRevoker, 'keepForRetry' | 'revokeEnded' | 'revokeFlow'>;
 
 export interface RecoverInput {
   otpSessionToken: string;
@@ -97,7 +97,7 @@ export class RecoveryService {
    *
    * Lock order (closure.ts holds the whole list): the `identity.otp_session` row, the `identity.user_account` row `for update`, then that
    * member's session and passkey rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
-   * their `identity.social_flow` rows, the new `ops.case` row of each revoke (a key of its own token only),
+   * their `identity.social_flow` rows, the new `identity.social_revocation` row of each revoke (a key of its own token only),
    * the member's `agent.grant` rows (T-1991), the member's card-purchase rows of `agent.pending_intent` in id order (T-2126: the user row
    * first, then the intents in id order), the new passkey row, and the member's device rows (T-2008).
    */
@@ -126,14 +126,14 @@ export class RecoveryService {
       await tx.removePasskeys(partyId);
       await this.tokens.revokeAll(partyId, 'otp_recovery', tx);
 
-      // T-1917: ending a link deletes its token, so the token is read first and its case written with the end.
+      // T-1917: ending a link deletes its token, so the token is read first and kept for its revoke with the end (T-2169).
       const sealed = await tx.findFederatedToken(partyId, 'apple');
       const appleToken = (await tx.endSocialLink(partyId, 'apple')) ? sealed : undefined;
       await tx.endSocialLink(partyId, 'google');
       // T-1918: a link flow past its callback holds a token of its own.
       const flowTokens = await tx.dropSocialFlows(partyId);
-      // In memory there is no SQL to join: `revokeEnded` and `revokeFlow` open the case after the commit.
-      if (sql) for (const token of [...(appleToken ? [appleToken] : []), ...flowTokens.map((f) => f.refreshTokenSealed)]) await this.revoker?.().openEndedCase(sql, partyId, token, now);
+      const removed: PendingRevocation[] = [...(appleToken ? [{ partyId, refreshTokenSealed: appleToken, origin: 'link' as const }] : []), ...flowTokens.map((f) => ({ ...f, origin: 'flow' as const }))];
+      for (const item of removed) await this.revoker?.().keepForRetry(tx, item, now);
       // T-1991: from the commit on every token and waiting proposal of these grants reads them as revoked. In memory there is no SQL to join and they stay.
       if (sql) await endGrantsFor(sql, partyId, now);
       // T-2126: from the commit on no card purchase asked for before it is approved or used, other than one an authorisation holds. In memory they stay, as the grants do.
@@ -156,7 +156,7 @@ export class RecoveryService {
         `recovery:${partyId}:${d.deviceId}:${now.getTime()}`,
       ).catch(() => undefined); // best effort: a dead push token never blocks recovery
     }
-    // A vendor call: after the commit, holding no lock. A failure leaves the case open and never undoes the recovery.
+    // A vendor call: after the commit, holding no lock. A failure leaves the token kept, or a case, and never undoes the recovery.
     const revoker = this.revoker?.();
     if (revoker) await Promise.all([...(appleToken ? [revoker.revokeEnded(partyId, appleToken, now)] : []), ...flowTokens.map((token) => revoker.revokeFlow(token, now))]);
     // After the commit, so they carry the hold; after the notices, so a failure here does not lose them.

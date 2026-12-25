@@ -716,7 +716,7 @@ export class ClosureService {
    *    `institution-staff:` advisory lock, the grant rows, the staff row, and the audit chain last. It takes no user row. An approval also
    *    locks the `org.staff` rows of its approvers and of the person, after the grant's row (`approvals/standing.ts`, T-2124).
    *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
-   *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of each revoke (T-1917), the
+   *    session and passkey rows, Apple and Google link, token and flow rows, the new `identity.social_revocation` row of each revoke (T-2169), the
    *    member's `agent.grant` rows (T-1991), the member's card-purchase rows of `agent.pending_intent` in id order (T-2126: the user row
    *    first, then the intents in id order), the new passkey row, and the member's device rows (T-2008). An approval and a card
    *    authorisation take one intent row alone and no user row, so they take turns with it.
@@ -727,7 +727,7 @@ export class ClosureService {
    *    share`, then the link and token rows and the new `ops.auth_event` row. Its removal is the same with the account row `for update`. The
    *    session refresh takes the account row and then the session row too, and what ends a session alone takes no other row, so no two cross.
    *    The one-time code is taken in a statement of its own before, and the provider is asked before or after, never inside.
-   *    A link start clears stale flows on its own: the flow rows (`skip locked`), then the `ops.case` rows of their revokes, nothing else.
+   *    A link start clears stale flows on its own: the flow rows (`skip locked`), then the `identity.social_revocation` rows of their revokes, nothing else.
    *  - removing a passkey (`auth/member-passkeys.ts`, T-1744): `identity.user_account` `for update`, the member's passkey rows, then the session
    *    rows, the step-up rows of the member's other sessions, the one device row, the new `ops.auth_event` row (T-2008), and the audit chain last.
    *  - signing one device out (`auth/member-devices.ts`, T-1745): `identity.user_account` `for update`, the session rows of the device, its

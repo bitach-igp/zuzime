@@ -248,8 +248,8 @@ const payoutField = (problem: object): string | undefined => {
 const institutionStaffRow = (m: Schemas['InstitutionStaffMember']): InstitutionStaffRow => ({ partyId: m.partyId, role: m.role, active: m.active, phoneMasked: m.phoneMasked, ssoLinked: m.ssoLinked });
 /** A grant's member, role and reason are in the approval's payload, as the API wrote them. */
 const staffGrant = (r: Schemas['ApprovalRequest']): StaffGrantRow => {
-  const p = r.payload as { partyId: string; role: StaffGrantRow['role']; reason: string };
-  return { id: r.id, partyId: p.partyId, role: p.role, reason: p.reason, requestedBy: r.requestedBy, status: r.status, expiresAt: r.expiresAt };
+  const p = r.payload as { partyId: string; role: StaffGrantRow['role']; reason: string; leavesNoAdmin?: boolean };
+  return { id: r.id, partyId: p.partyId, role: p.role, reason: p.reason, requestedBy: r.requestedBy, status: r.status, expiresAt: r.expiresAt, ...(p.leavesNoAdmin ? { leavesNoAdmin: true } : {}) };
 };
 /** The API's reasons for refusing a staff change with a conflict, as the closed names the page has words for. */
 const staffConflict = (detail: string): string | undefined => {
@@ -576,7 +576,8 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       if (e.problem.code === 'IDEMPOTENCY_CONFLICT') {
         const detail = e.problem.detail ?? '';
         if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
-        throw new AdminDataError('CONFLICT', e.message, staffConflict(detail));
+        const reason = (e.problem as { reason?: unknown }).reason;
+        throw new AdminDataError('CONFLICT', e.message, reason === 'last_admin' ? reason : staffConflict(detail));
       }
       return mapError(e);
     }
@@ -834,15 +835,16 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
       return detail;
     },
     async assignInstitutionStaff(institutionId, input, key) {
-      const body = { partyId: input.partyId, role: input.role, reason: input.reason };
+      const body = { partyId: input.partyId, role: input.role, reason: input.reason, ...(input.leavesNoAdmin ? { leavesNoAdmin: true } : {}) };
       return staffWrite(
         (signal) => client.post('/admin/institutions/{id}/staff', { path: { id: institutionId }, body, idempotencyKey: key, signal }),
         (a) => (a?.staff ? { staff: institutionStaffRow(a.staff) } : a?.grant ? { grant: staffGrant(a.grant) } : undefined),
       );
     },
-    async removeInstitutionStaff(institutionId, partyId, reason) {
+    async removeInstitutionStaff(institutionId, partyId, reason, _by, _now, leavesNoAdmin) {
+      const body = { reason, ...(leavesNoAdmin ? { leavesNoAdmin: true } : {}) };
       await staffWrite(
-        (signal) => client.post('/admin/institutions/{id}/staff/{partyId}/remove', { path: { id: institutionId, partyId }, body: { reason }, signal }),
+        (signal) => client.post('/admin/institutions/{id}/staff/{partyId}/remove', { path: { id: institutionId, partyId }, body, signal }),
         (m) => (m?.active === false ? true : undefined),
       );
     },

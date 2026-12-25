@@ -591,11 +591,13 @@ run('T-2124 the loss of a role and the last approval, on two real connections', 
     const propose = async (by: string, on: string) => (await proposals.change(inst, by, on, { role: 'finance' }, `t2124-${uuidv7()}`, NOW)).grant!.id;
     // Each grant's person is the other's proposer: the first has its person at the lower id, the second at the higher.
     const [first, second] = [await propose(high, low), await propose(low, high)];
+    // As grants of the admin role: an approval of a lower one waits at the institution's admin lock (T-2155), ahead of the role rows.
+    await owner.query(`update ops.approval_request set payload = jsonb_set(payload, '{role}', '"admin"') where id = any($1::uuid[])`, [[first, second]]);
     const [one, two] = [await zuz('admin'), await zuz('admin')];
     // The first is held after its first `org.staff` row lock, which in ascending id is its person's `for update`.
     const [a, b] = await race('from org.staff where party_id', 'org.staff', (db) => console(db).approve(first, one, NOW), (db) => console(db).approve(second, two, NOW));
-    expect([a, b].map((o) => (o.status === 'fulfilled' ? o.value.grant!.status : o.reason))).toEqual(['approved', 'awaiting_second_approval']);
-    expect([await status(first), await status(second)]).toEqual(['approved', 'awaiting_second_approval']);
+    expect([a, b].map((o) => (o.status === 'fulfilled' ? o.value.grant!.status : o.reason))).toEqual(['approved', 'approved']);
+    expect([await status(first), await status(second)]).toEqual(['approved', 'approved']);
   }, 20_000);
 
   it('two staff changes approved at once, one of them on the other\'s approver: they take turns at the floor lock, and both are applied', async () => {

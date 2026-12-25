@@ -154,6 +154,11 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     else i.staff[at] = member;
     return structuredClone(member);
   };
+  /** As the API (T-2155): the only active admin loses that role only when the request says so. */
+  const requireSaidIfLast = (i: InstitutionDetail, partyId: string, said: boolean | undefined) => {
+    const admins = i.staff.filter((s) => s.active && s.role === 'admin');
+    if (admins.length === 1 && admins[0]!.partyId === partyId && !said) throw new AdminDataError('CONFLICT', "This is the institution's only active admin", 'last_admin');
+  };
   const openGrants = (institutionId: string) => grants.filter((g) => g.institutionId === institutionId && g.row.status === 'awaiting_second_approval' && g.row.expiresAt > new Date().toISOString()).map((g) => ({ ...g.row }));
   // The ops queue (T-0931): a shekel credit the bank feed could not place, and a balance break. A suspense case
   // recorded as a deposit notes it and resolves when the deposit posts, as the API does (T-0631).
@@ -425,6 +430,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
       if (input.role === 'staff') {
         const same = i.staff.find((s) => s.partyId === input.partyId && s.active && s.role === 'staff');
         if (same) return { staff: { ...same } };
+        requireSaidIfLast(i, input.partyId, input.leavesNoAdmin);
         const staff = applyRole(i, input.partyId, 'staff');
         log(by, 'institution.staff.grant', input.partyId, now, input.reason);
         return { staff };
@@ -432,6 +438,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
       const scoped = `${institutionId}:${input.partyId}:${input.role}:${key}`;
       let g = grants.find((x) => x.key === scoped);
       if (!g) {
+        if (input.role !== 'admin') requireSaidIfLast(i, input.partyId, input.leavesNoAdmin);
         const id = `01932e5a-0000-7000-8000-${(0xb00000 + grants.length).toString(16).padStart(12, '0')}`;
         g = { key: scoped, institutionId, row: { id, ...input, requestedBy: by.subject, status: 'awaiting_second_approval', expiresAt: new Date(now.getTime() + 7 * 86_400_000).toISOString() } };
         grants.push(g);
@@ -439,12 +446,13 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
       }
       return { grant: { ...g.row } };
     },
-    async removeInstitutionStaff(institutionId, partyId, reason, by, now) {
+    async removeInstitutionStaff(institutionId, partyId, reason, by, now, leavesNoAdmin) {
       requireAdmin(by);
       const i = institutionOf(institutionId);
       const member = i.staff.find((s) => s.partyId === partyId);
       if (!member) throw new AdminDataError('NOT_FOUND', 'Not staff of this institution');
       if (!member.active) return;
+      requireSaidIfLast(i, partyId, leavesNoAdmin);
       member.active = false;
       i.activeStaff -= 1;
       log(by, 'institution.staff.remove', partyId, now, reason);
@@ -467,6 +475,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
       if (g.row.expiresAt <= now.toISOString()) throw new AdminDataError('CONFLICT', 'Request expired', 'expired');
       requireAssignable(g.institutionId, g.row.partyId);
       if (g.row.requestedBy === by.subject) throw new AdminDataError('SAME_APPROVER', 'This person already decided');
+      if (g.row.role !== 'admin') requireSaidIfLast(institutionOf(g.institutionId), g.row.partyId, g.row.leavesNoAdmin);
       g.row.status = 'approved';
       applyRole(institutionOf(g.institutionId), g.row.partyId, g.row.role);
       log(by, 'institution.staff.grant', g.row.partyId, now, g.row.reason);
