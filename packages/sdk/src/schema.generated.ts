@@ -312,6 +312,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/assistant-clients/grants": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Which members gave one assistant client access
+         * @description REQ-AGT-001, REQ-ADM-005 (T-2190). One client's grants, newest first, in pages. A member is named by id only: no name, phone or call. Each read writes one audit entry with the client and the number shown. An unknown client is an empty list. Staff token only, with the support, ops, finance, compliance or admin role. The client id is a URL, so it travels in the query and not in the path.
+         */
+        readonly get: operations["listAdminAssistantClientGrants"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/assistant-clients/unblock": {
         readonly parameters: {
             readonly query?: never;
@@ -5866,6 +5886,24 @@ export interface components {
             readonly clientId: string;
             readonly reason: string;
         };
+        readonly AdminAssistantClientGrant: {
+            /**
+             * Format: date-time
+             * @description When the grant ended; present only when it did
+             */
+            readonly endedAt?: string;
+            /** Format: date-time */
+            readonly grantedAt: string;
+            /** Format: uuid */
+            readonly partyId: string;
+            readonly scopes: readonly string[];
+            /** @enum {string} */
+            readonly state: "active" | "ended";
+        };
+        readonly AdminAssistantClientGrantPage: {
+            readonly items: readonly components["schemas"]["AdminAssistantClientGrant"][];
+            readonly nextCursor?: string;
+        };
         readonly AdminComplaint: {
             /** Format: date-time */
             readonly acknowledgedAt?: string;
@@ -9562,6 +9600,32 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminAssistantClientGrants: {
+        readonly parameters: {
+            readonly query: {
+                readonly clientId: string;
+                readonly cursor?: string;
+                readonly limit?: number;
+                readonly state?: "active" | "ended";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of grants */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAssistantClientGrantPage"];
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };

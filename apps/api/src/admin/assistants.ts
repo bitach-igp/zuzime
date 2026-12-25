@@ -4,6 +4,8 @@
 // other. An unblock gives no grant back: a member connects again through the consent screen. The list and these two name no member.
 // Staff also end one member's grant (T-1874, REQ-AGT-009): `oauth/grants.ts` writes it and its audit row.
 // Staff read what one member's grant did (T-1877): the member's own page, from `oauth/activity.ts`.
+// Staff read which members gave one client access (T-2190, REQ-AGT-001, REQ-ADM-005): that client's grants in pages, the member by id
+// alone; each read writes one audit row with the client and the number shown before it is answered.
 // The Idempotency-Key of a block or an unblock names one decision (T-2117): action, client, reason and staff member, bound in the transaction
 // that decides. A repeat changes nothing and answers the client as it is now; another request under the key is IDEMPOTENCY_CONFLICT.
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
@@ -15,7 +17,7 @@ import type { CimdRegistry } from '../mcp/cimd.ts';
 import { grantActivity, type ActivityPage } from '../oauth/activity.ts';
 import { endGrants, revokeGrant } from '../oauth/grants.ts';
 import { findByClaim, getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { requireStaff } from './staff-token.ts';
+import { requireStaff, staffActor } from './staff-token.ts';
 
 const READ_ROLES = ['support', 'ops', 'finance', 'compliance', 'admin'] as const;
 const WRITE_ROLES = ['compliance', 'admin'] as const;
@@ -25,6 +27,10 @@ const LIST_MAX = 200;
 const MAX_REASON = 500;
 const MAX_CLIENT_ID = 2048;
 const HOUR_MS = 3_600_000;
+const GRANT_STATES = ['active', 'ended'] as const;
+export type GrantState = (typeof GRANT_STATES)[number];
+const GRANT_PAGE = 50;
+const GRANT_PAGE_MAX = 100;
 /** `ops.workflow_marker`: the claim is the key's hash, the value the hash of the request it first named. */
 const DECISION_KIND = 'assistant_client_decision';
 
@@ -57,6 +63,43 @@ interface Row {
 interface Actor {
   partyId: string;
   role: string;
+}
+
+/** One member's grant of a client. The member is an id: no name, phone or call. */
+export interface ClientGrant {
+  partyId: string;
+  state: GrantState;
+  scopes: string[];
+  grantedAt: string;
+  endedAt?: string;
+}
+
+export interface ClientGrantPage {
+  items: ClientGrant[];
+  nextCursor?: string;
+}
+
+/** The page's position: the last grant's time and id, so grants given in one instant never repeat or drop. */
+interface Place {
+  at: string;
+  id: string;
+}
+const encodeCursor = (p: Place): string => Buffer.from(`${p.at}|${p.id}`).toString('base64url');
+
+/** Exactly what `encodeCursor` writes: an ISO instant in the years 1000 to 9999 and a grant id. */
+function decodeCursor(raw: string | undefined): Place | undefined {
+  if (raw === undefined) return undefined;
+  const [at = '', id = ''] = Buffer.from(raw, 'base64url').toString('utf8').split('|');
+  const when = new Date(at);
+  if (!/^[1-9]\d{3}-/.test(at) || Number.isNaN(when.getTime()) || when.toISOString() !== at || !isUuidShape(id) || encodeCursor({ at, id }) !== raw) throw new DomainError('VALIDATION_FAILED', 'cursor is not one this API gave');
+  return { at, id };
+}
+
+function pageSize(raw: string | undefined): number {
+  if (raw === undefined) return GRANT_PAGE;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > GRANT_PAGE_MAX) throw new DomainError('VALIDATION_FAILED', `limit must be a whole number from 1 to ${GRANT_PAGE_MAX}`);
+  return n;
 }
 
 /** The audit service wants a Database; inside a transaction the client is the transaction. */
@@ -99,6 +142,30 @@ export class AssistantClientAdmin {
       calls: c.calls,
       rateLimited: c.rate_limited,
     }));
+  }
+
+  /** One client's grants, newest first; an unknown client has none. The audit row is written before the page is answered. */
+  async grants(query: Record<string, string>, by: Actor, now: Date): Promise<ClientGrantPage> {
+    const clientId = query['clientId'] ?? '';
+    if (!clientId || clientId.length > MAX_CLIENT_ID) throw new DomainError('VALIDATION_FAILED', 'clientId is required');
+    const state = query['state'];
+    if (state !== undefined && !GRANT_STATES.includes(state as GrantState)) throw new DomainError('VALIDATION_FAILED', `state must be one of ${GRANT_STATES.join(', ')}`);
+    const after = decodeCursor(query['cursor']);
+    const limit = pageSize(query['limit']);
+    const r = await this.db.query<{ id: string; party_id: string; status: 'active' | 'revoked'; scopes: string[]; created_at: string | Date; revoked_at: string | Date | null }>(
+      `select g.id, g.party_id, g.status, g.scopes, g.created_at, g.revoked_at from agent.grant g
+        where g.client_id = $1 and ($2::text is null or g.status = $2) and ($3::timestamptz is null or (g.created_at, g.id) < ($3::timestamptz, $4::uuid))
+        order by g.created_at desc, g.id desc
+        limit $5`,
+      [clientId, state === undefined ? null : state === 'ended' ? 'revoked' : 'active', after?.at ?? null, after?.id ?? null, limit + 1],
+    );
+    const rows = r.rows.slice(0, limit);
+    const last = rows.at(-1);
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'agent.client.grants.read', subject: clientId, reason: 'staff read the grants of an assistant client', payload: { shown: rows.length } }, now);
+    return {
+      items: rows.map((g) => ({ partyId: g.party_id, state: g.status === 'active' ? 'active' : 'ended', scopes: g.scopes, grantedAt: iso(g.created_at), ...(g.revoked_at === null ? {} : { endedAt: iso(g.revoked_at) }) })),
+      ...(r.rows.length > limit && last ? { nextCursor: encodeCursor({ at: iso(last.created_at), id: last.id }) } : {}),
+    };
   }
 
   /** Blocks the client and ends its grants; a blocked one, or a repeat of the key, is answered as it is. */
@@ -188,13 +255,17 @@ function decision(req: HttpRequest): { clientId: string; reason: string; key: st
 }
 
 /** Staff only. The writes are also in STAFF_STEP_UP_OPS; no flag gates them, so staff can block or revoke whatever `mcp.enabled` says. */
-export function assistantClientHandlers(admin: AssistantClientAdmin): Record<'listAdminAssistantClients' | 'blockAdminAssistantClient' | 'unblockAdminAssistantClient' | 'listAdminAgentGrantActivity' | 'revokeAdminAgentGrant', Handler> {
+export function assistantClientHandlers(admin: AssistantClientAdmin): Record<'listAdminAssistantClients' | 'listAdminAssistantClientGrants' | 'blockAdminAssistantClient' | 'unblockAdminAssistantClient' | 'listAdminAgentGrantActivity' | 'revokeAdminAgentGrant', Handler> {
   return {
     listAdminAssistantClients: route(async (req) => {
       requireStaff(req, ...READ_ROLES);
       const status = req.query['status'];
       if (status !== undefined && !STATUSES.includes(status as ClientStatus)) throw new DomainError('VALIDATION_FAILED', `status must be one of ${STATUSES.join(', ')}`);
       return ok({ items: await admin.list(req.now, status === undefined ? {} : { status: status as ClientStatus }) });
+    }),
+    listAdminAssistantClientGrants: route(async (req) => {
+      const p = requireStaff(req, ...READ_ROLES);
+      return ok(await admin.grants(req.query, staffActor(p), req.now));
     }),
     blockAdminAssistantClient: route(async (req) => {
       const p = requireStaff(req, ...WRITE_ROLES);
