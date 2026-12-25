@@ -103,7 +103,7 @@ export const messageText = (m: Message, locale: Locale): string => t(m.key, loca
 
 /** What the API's answer does to the screen: 403 is its own sentence, not found is a stale list, the rest is generic. */
 export const errorKeyOf = (code: string): CopyKey =>
-  code === 'FORBIDDEN' ? 'team.forbidden' : code === 'NOT_FOUND' ? 'team.gone' : code === 'STEP_UP_CANCELLED' ? 'team.cancelled' : 'team.error';
+  code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'FORBIDDEN' ? 'team.forbidden' : code === 'NOT_FOUND' ? 'team.gone' : code === 'STEP_UP_CANCELLED' ? 'team.cancelled' : 'team.error';
 const err = (code: string): Message => ({ key: errorKeyOf(code), error: true });
 
 /** A role to staff applies at once; one to finance or admin waits for a second admin. */

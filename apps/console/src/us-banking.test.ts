@@ -171,6 +171,8 @@ describe('funding the master account (TST-INS-024, T-0651)', () => {
     expect(r.outcome).toMatchObject({ kind: 'done', value: { status: 'approved' } });
     expect(d.stepUp).toHaveBeenCalledTimes(1);
     expect(errorKey('FORBIDDEN')).toBe('error.forbidden');
+    expect(errorKey('UNAUTHENTICATED')).toBe('error.signedOut');
+    expect(errorKey('UNAUTHENTICATED', 'fund')).toBe('error.signedOut');
     expect(errorKey('FEATURE_OFF')).toBe('usbank.off');
     // While funding, FEATURE_OFF is the deposits path, not US banking (the page just showed the account).
     expect(errorKey('FEATURE_OFF', 'fund')).toBe('usbank.fund.off');

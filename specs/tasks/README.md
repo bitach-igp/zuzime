@@ -1464,4 +1464,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2215](T-2215.md) | PLT | The demo recordings add money the way the web app does (reviewer) | REQ-WAL-002 | BUILT 2026-12-25 (#1608). |
 | [T-2201](T-2201.md) | AUTH | A request has a time limit, and goes out as the member who made it (reviewer-money) | REQ-AUTH-007, REQ-PAY-005 | BUILT 2026-12-25 (#1607). |
 | [T-2207](T-2207.md) | WAL | Add money: words and method follow what is offered (after T-2206; reviewer-money) | REQ-WAL-002 | BUILT 2026-12-25 (#1605). |
+| [T-2210](T-2210.md) | INS | An institution console action says when the sign-in has ended (after T-2201; reviewer-money) | REQ-AUTH-008, REQ-INS-020 | BUILT 2026-12-25 (#1610). |
 | [T-2208](T-2208.md) | ESIM | eSIM and order screens say what is known (after T-2207; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-MKT-001 | BUILT 2026-12-25 (#1611). |
