@@ -258,6 +258,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
   const party = () => (deps.partyId ? (deps.partyId() ?? '') : 'local');
   /** The payment this screen is finishing. */
   let kept: PendingLoad | undefined;
+  /** The quote the attempt key was last sent with (T-2062): a key names one quote, so another quote is another attempt. */
+  let keyQuote: string | undefined;
   /** The sign-out count when it was taken up, when the last check ended, and whether the screen has closed. */
   let keptSignOuts = 0;
   let checkedAt = -Infinity;
@@ -411,11 +413,12 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     if (!s.members.some((m) => m.partyId === memberPartyId)) return;
     const minor = BigInt(amount.minor);
     const cents = String(minor % 100n).padStart(2, '0');
-    store.patch({ ...forMember(memberPartyId), memberPartyId, amountText: `${minor / 100n}${cents === '00' ? '' : `.${cents}`}`, currency: amount.currency, purse: purseCurrency, method: pickMethod(method, offeredMethods({ ...s, memberPartyId })) });
+    store.patch({ ...forMember(memberPartyId), memberPartyId, amountText: `${minor / 100n}${cents === '00' ? '' : `.${cents}`}`, currency: amount.currency, purse: purseCurrency, method: pickMethod(method, offeredMethods({ ...s, memberPartyId })), consent: false });
   };
   /** Takes up a recorded payment this screen did not make: it is shown, and its key is the attempt's. */
   const adopt = (record: PendingLoad) => {
     take(record);
+    keyQuote = record.body.quoteId;
     const { memberPartyId } = record.body;
     // The form, should it return, is on the account the payment was for, while that account is still offered.
     if (store.get().members.some((m) => m.partyId === memberPartyId)) store.patch({ ...forMember(memberPartyId), memberPartyId });
@@ -646,7 +649,10 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
         return;
       }
       if (s.method === 'hosted' && !s.consent) return store.patch({ error: { key: 'fund.hosted.consent.needed' } });
-      const key = s.attemptKey ?? deps.newKey();
+      // A refused first request may have left a transfer under its key that claimed its quote; the server refuses that key with another.
+      const quoteId = quoteToSend(s);
+      const key = s.attemptKey && quoteId === keyQuote ? s.attemptKey : deps.newKey();
+      keyQuote = quoteId;
       store.patch({ attemptKey: key });
       const record: PendingLoad = { partyId: me, key, body: body(s, parsed.amount) };
       take(record);

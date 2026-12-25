@@ -2212,7 +2212,7 @@ describe('the load is charged at the quote the member saw (T-2062, TST-WAL-006)'
     expect(pending.read(SELF)).toMatchObject({ answered: true, body: QUOTED });
   });
 
-  it('a late refusal of an older quote leaves the later payment under the same key recorded', async () => {
+  it('a late refusal of an older quote leaves the later payment recorded', async () => {
     const pending = createPendingLoadStore();
     const one = gate();
     const two = gate();
@@ -2228,12 +2228,80 @@ describe('the load is charged at the quote the member saw (T-2062, TST-WAL-006)'
     one.open();
     await paying;
     await a.model.confirm(); // q2, whose answer is lost
-    expect(pending.read(SELF)?.body.quoteId).toBe('q2');
+    const later = pending.read(SELF);
+    expect(later?.body.quoteId).toBe('q2');
     two.open();
     await opening;
-    expect(pending.read(SELF)?.body.quoteId).toBe('q2');
+    expect(pending.read(SELF)).toEqual(later);
+    await b.model.confirm(); // takes up the later payment and sends nothing
+    expect(b.loads).toHaveLength(1);
     expect(b.model.store.get().held).toBeDefined();
-    expect(b.quotes).toEqual([]);
+  });
+
+  it('a refusal of a quote the record no longer holds leaves the record', async () => {
+    const pending = createPendingLoadStore();
+    await pay(pending, { loads: [lost()] });
+    const other = { key: 'key-2', body: { ...QUOTED, method: 'card', purseCurrency: 'ILS', quoteId: 'q2' } } as const;
+    const next = await screen(pending, { loads: [spent()], onPost: () => pending.write(SELF, { partyId: SELF, ...other }) });
+    expect(next.loads.map((l) => l.input.quoteId)).toEqual(['q1']);
+    expect(pending.read(SELF)).toMatchObject(other);
+  });
+
+  describe('one key, one quote', () => {
+    // The provider refuses the request after the server has made the transfer under the key and claimed the quote for it: the same key
+    // with another quote would answer IDEMPOTENCY_CONFLICT for good.
+    const providerRefuses = () => refuse(422, 'VALIDATION_FAILED');
+    async function refusedOnce(quotes: FxQuote[]) {
+      const clock = { ms: NOW.getTime() };
+      const t = await pay(createPendingLoadStore(), { quotes, loads: [providerRefuses()], now: () => new Date(clock.ms) });
+      expect(t.model.store.get()).toMatchObject({ held: undefined, attemptKey: 'key-2' });
+      return { ...t, clock };
+    }
+
+    it('a new quote after a refusal is sent under a new key', async () => {
+      const t = await refusedOnce([named(), named('q2')]);
+      t.clock.ms += 31_000;
+      await t.model.confirm(); // the rate ran out: a new quote, nothing sent
+      expect(t.loads).toHaveLength(1);
+      await t.model.confirm();
+      expect(t.loads.map((l) => [l.key, l.input.quoteId])).toEqual([['key-2', 'q1'], ['key-4', 'q2']]);
+    });
+
+    it('the same quote still held repeats the same request under the same key', async () => {
+      const t = await refusedOnce([named()]);
+      await t.model.confirm();
+      expect(t.loads).toEqual([{ input: QUOTED, key: 'key-2' }, { input: QUOTED, key: 'key-2' }]);
+    });
+
+    it('with an older server, which is sent no quote, the key stays as before', async () => {
+      const t = await refusedOnce([quoteFor('10000', '37000'), quoteFor('10000', '37500')]);
+      t.clock.ms += 31_000;
+      await t.model.confirm();
+      await t.model.confirm();
+      expect(t.loads).toEqual([{ input: PLAIN, key: 'key-2' }, { input: PLAIN, key: 'key-2' }]);
+    });
+  });
+
+  it('a payment put back on the form asks for the payment page consent again', async () => {
+    const pending = createPendingLoadStore();
+    const hosted = { ach: true, quotes: [named()] };
+    const b = await screen(pending, { ...hosted, loads: [spent()], quotes: [named(), named('q2')] });
+    b.model.setMethod('hosted');
+    b.model.setAmount('7');
+    await b.model.setPurse('ILS');
+    b.model.setConsent(true);
+    const a = await screen(pending, { ...hosted, loads: [lost()] });
+    a.model.setMethod('hosted');
+    a.model.setAmount('100');
+    await a.model.setPurse('ILS');
+    a.model.setConsent(true);
+    await a.model.confirm();
+    await b.model.confirm(); // takes up the other screen's payment
+    await b.model.confirm(); // checks it: its quote is spent
+    expect(b.model.store.get()).toMatchObject({ held: undefined, amountText: '100', method: 'hosted', consent: false });
+    await b.model.confirm();
+    expect(b.loads).toHaveLength(1);
+    expect(b.model.store.get().error).toEqual({ key: 'fund.hosted.consent.needed' });
   });
 
   it('a load that failed drops its quote, so the next one is priced anew', async () => {
