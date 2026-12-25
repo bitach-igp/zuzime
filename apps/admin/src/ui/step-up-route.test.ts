@@ -23,6 +23,8 @@ vi.mock('next/headers', () => ({ headers: async () => new Headers(), cookies: as
 let cookie: string | undefined;
 let seen: { method: string; path: string; stepUp: string | null; idem: string | null }[] = [];
 let conflict = false;
+let override: ((method: string) => Response | Promise<Response> | undefined) | undefined;
+const kybRecord = { decision: { status: 'needs_more_info', reasons: [] }, people: [], checks: [], blocking: [] };
 
 const problemOf = (status: number, code: string) => Response.json({ type: 'about:blank', title: code, status, code, detail: code }, { status, headers: { 'content-type': 'application/problem+json' } });
 const dep = { id: '01932e5a-0000-7000-8000-00000000d001', institutionId: YESHIVA, amount: { minor: '10000', currency: 'ILS' }, rail: 'masav', bankReference: 'FT-1', valueDate: '2026-11-09', status: 'pending', approvals: 1, recordedByMe: true, createdAt: '2026-11-10T09:00:00Z' };
@@ -43,6 +45,8 @@ const fakeFetch: typeof fetch = async (input, init) => {
   const p = url.pathname.replace(/^\/v1/, '');
   const method = init?.method ?? 'GET';
   seen.push({ method, path: p, stepUp: h.get('x-step-up'), idem: h.get('idempotency-key') });
+  const answered = override?.(method);
+  if (answered) return answered;
   if (method === 'GET' && p === '/admin/flags') return Response.json({ items: [flag] });
   if (method === 'GET' && p.endsWith('/payout-accounts')) return Response.json({ items: [payout] });
   if (method === 'GET' && p.endsWith('/credit-limits')) return Response.json({ items: [], pending: [proposal] });
@@ -73,6 +77,7 @@ beforeEach(async () => {
   cookie = undefined;
   seen = [];
   conflict = false;
+  override = undefined;
   const { privateKey } = await generateKeyPair('ES256', { extractable: true });
   const { httpAdminData } = await import('../data/http.ts'); // after the reset, so the handlers and the data layer share one error class
   const data = httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer: await staffSigner(await exportJWK(privateKey), 'admin-1'), actor: async () => ACTOR, fetch: fakeFetch, stepUpToken: async () => cookie });
@@ -271,6 +276,69 @@ describe('a route handler that calls a guarded operation', () => {
       ['/admin/webhook-deliveries/msg_1/replay', 'form-key-1', ''],
       ['/admin/webhook-deliveries/msg_1/replay', 'form-key-1', FRESH],
     ]);
+  });
+
+  it('the KYB route (T-2203) gives each write its code, and keeps the form and key of a keyed write with no clear answer', async () => {
+    const POST = await load('institutions/[id]/kyb/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const back = `/institutions/${YESHIVA}/kyb`;
+    cookie = FRESH;
+    const writes: Record<string, string>[] = [
+      { action: 'add-person', fullName: 'Dov Example', roles: 'board', key: 'form-key-1' },
+      { action: 'record-check', check: 'pep:institution', result: 'clear', evidenceRef: 'e' },
+      { action: 'dispose', checkId: 'c1', outcome: 'false_positive', note: 'n' },
+      { action: 'decide', status: 'rejected', reasons: 'Bank letter\nBoard list', key: 'form-key-2' },
+      { action: 'approve', approvalId: 'a1' },
+    ];
+    for (const [name, answer, codes] of [
+      ['409', () => problemOf(409, 'IDEMPOTENCY_CONFLICT'), ['PERSON_CONFLICT', 'CHECK_FAILED', 'CONFLICT', 'CONFLICT', 'CONFLICT']],
+      ['422', () => problemOf(422, 'VALIDATION_FAILED'), ['PERSON_INVALID', 'CHECK_INVALID', 'INVALID', 'INVALID', 'INVALID']],
+      ['429', () => problemOf(429, 'RATE_LIMITED'), Array(5).fill('RATE_LIMITED')],
+      ['feature off', () => problemOf(404, 'FEATURE_OFF'), Array(5).fill('UNAVAILABLE')],
+      ['500', () => problemOf(500, 'INTERNAL'), Array(5).fill('OUTCOME_UNKNOWN')],
+      ['502 page', () => new Response('<html></html>', { status: 502 }), Array(5).fill('OUTCOME_UNKNOWN')],
+      ['503', () => problemOf(503, 'PROVIDER_UNAVAILABLE'), Array(5).fill('OUTCOME_UNKNOWN')],
+      ['no answer', () => Promise.reject(new TypeError('fetch failed')), Array(5).fill('OUTCOME_UNKNOWN')],
+      ['timeout', () => Promise.reject(new DOMException('timed out', 'TimeoutError')), Array(5).fill('OUTCOME_UNKNOWN')],
+    ] as const) {
+      override = (method) => (method === 'POST' ? answer() : method === 'GET' ? Response.json(kybRecord) : undefined);
+      for (const [i, fields] of writes.entries()) {
+        const code = codes[i]!;
+        const res = await POST(form(fields), ctx);
+        if (code === 'OUTCOME_UNKNOWN' && fields['key']) {
+          // Answered in place: the same key and entries are sent by the next press, and nothing typed is in an address.
+          expect([res.status, location(res)], `${name} ${fields['action']}`).toEqual([503, null]);
+          expect(res.headers.get('cache-control')).toBe('no-store');
+          const page = await res.text();
+          for (const [k, v] of Object.entries(fields)) expect(page).toContain(`name="${k}" value="${v}"`);
+          expect(page).toContain('Reload the page and look at the record below before trying again');
+          const prompted = await POST(form(fields, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx);
+          expect([prompted.status, location(prompted)]).toEqual([503, null]);
+          expect(await prompted.json()).toMatchObject({ code: 'OUTCOME_UNKNOWN' });
+        } else expect(location(res), `${name} ${fields['action']}`).toBe(`${back}?error=${code}`);
+      }
+    }
+  });
+
+  it('the KYB route (T-2203) sends no check when the record cannot be read first, and says so', async () => {
+    const POST = await load('institutions/[id]/kyb/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const back = `/institutions/${YESHIVA}/kyb`;
+    const check = { action: 'record-check', check: 'pep:institution', result: 'clear', evidenceRef: 'e' };
+    cookie = FRESH;
+    for (const [answer, code] of [
+      [() => problemOf(500, 'INTERNAL'), 'CHECK_NOT_SENT'],
+      [() => new Response('<html></html>', { status: 502 }), 'CHECK_NOT_SENT'],
+      [() => Promise.reject(new TypeError('fetch failed')), 'CHECK_NOT_SENT'],
+      [() => Promise.reject(new DOMException('timed out', 'TimeoutError')), 'CHECK_NOT_SENT'],
+      [() => problemOf(429, 'RATE_LIMITED'), 'RATE_LIMITED'],
+      [() => problemOf(404, 'NOT_FOUND'), 'NOT_FOUND'],
+    ] as const) {
+      seen = [];
+      override = () => answer();
+      expect(location(await POST(form(check), ctx))).toBe(`${back}?error=${code}`);
+      expect(seen.filter((c) => c.method !== 'GET')).toEqual([]);
+    }
   });
 
   it('every other API refusal maps exactly as before (a conflict is still error=CONFLICT)', async () => {

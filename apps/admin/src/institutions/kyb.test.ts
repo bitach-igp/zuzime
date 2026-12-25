@@ -9,7 +9,7 @@ import KybPage from '../../app/institutions/[id]/kyb/page.tsx';
 import { memoryAdminData } from '../data/memory.ts';
 import { gatesFor } from '../providers/release-gates.ts';
 import { AdminDataError, KybChecksOffError, KybOutcomeUnknownError, type AdminActor, type AdminData, type KybView } from '../data/types.ts';
-import { blockingWords, canAddPerson, canApprove, canDispose, capabilities, checkProblemWords, hitsInTheWay, kybErrorWords, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm, personProblemWords, runProblemWords } from './kyb.ts';
+import { blockingWords, canAddPerson, canApprove, canDispose, capabilities, checkProblemWords, hitsInTheWay, kybErrorWords, kybRetryPage, parseCheckForm, parseDecisionForm, parsePersonForm, parseRunForm, personProblemWords, runProblemWords } from './kyb.ts';
 
 const session = vi.hoisted(() => ({ actor: undefined as unknown, data: undefined as unknown }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => session.data }));
@@ -347,5 +347,48 @@ describe('an unanswered write and the non-screening kinds (T-1797)', () => {
       expect(rows.filter((r) => r.includes('No disposition: an approval needs a later clear result'))).toHaveLength(2);
       expect(rows.filter((r) => r.includes('No disposition: an approval needs a later clear or excepted result'))).toHaveLength(1);
     }
+  });
+});
+
+describe('the words for an answer that is unclear (T-2203, TST-INS-011)', () => {
+  let data: AdminData;
+  beforeEach(() => {
+    data = memoryAdminData();
+    session.data = data;
+    session.actor = CLEO;
+  });
+
+  it('has words for each: not known, too many requests, not available, and a check never sent', () => {
+    expect(kybErrorWords('OUTCOME_UNKNOWN')).toContain('Reload the page and look at the record below before trying again');
+    expect(kybErrorWords('OUTCOME_UNKNOWN')).not.toMatch(/nothing was/i);
+    expect(kybErrorWords('RATE_LIMITED')).toBe('Too many requests. Wait a little and try again. Nothing was recorded.');
+    expect(kybErrorWords('UNAVAILABLE')).toBe('KYB is not available now. Nothing was recorded.');
+    expect(kybErrorWords('CHECK_NOT_SENT')).toBe('The record could not be read, so the check was not sent. Nothing was recorded; try again.');
+  });
+
+  it('the retry form holds the entries and the key, as text', () => {
+    const page = kybRetryPage('/institutions/x/kyb/actions', '/institutions/x/kyb', [['key', 'form-key-1'], ['fullName', '"><b>Dov & \'Co\'']], 'Look <first>');
+    expect(page).toContain('<input type="hidden" name="key" value="form-key-1">');
+    expect(page).toContain('value="&quot;&gt;&lt;b&gt;Dov &amp; &#39;Co&#39;"');
+    expect(page).toContain('Look &lt;first&gt;');
+    expect(page).toContain('<form method="post" action="/institutions/x/kyb/actions">');
+    expect(page).toContain('href="/institutions/x/kyb"');
+  });
+
+  it('the memory binding: a second approval is refused while something blocks, and writes nothing', async () => {
+    const d = memoryAdminData({ t2People: ['kyb-p-1'] });
+    const second: AdminActor = { subject: 'staff-compliance-2', roles: ['compliance'] };
+    const now = new Date('2026-12-25T09:00:00Z');
+    await d.disposeKybCheck('kyb-c-sanctions-kyb-p-2', 'false_positive', 'Another person', CLEO, now);
+    expect(await d.decideKyb(YESHIVA_ID, { status: 'approved', risk: 'high', reasons: ['Board checked'], key: 'form-key-1' }, CLEO, now)).toBe('awaiting_second_approval');
+    await d.recordKybCheck(YESHIVA_ID, { kind: 'registry', result: 'missing', evidenceRef: 'e' }, CLEO, now);
+    const before = (await d.getKyb(YESHIVA_ID, second))!;
+    const log = await d.auditLog();
+    await expect(d.approveKybDecision(before.pendingApproval!.id, second, now)).rejects.toMatchObject({ code: 'INVALID' });
+    expect(await d.getKyb(YESHIVA_ID, second)).toEqual(before);
+    expect(await d.auditLog()).toEqual(log);
+    await d.recordKybCheck(YESHIVA_ID, { kind: 'registry', result: 'clear', evidenceRef: 'e' }, CLEO, now);
+    await d.approveKybDecision(before.pendingApproval!.id, second, now);
+    expect((await d.getKyb(YESHIVA_ID, second))!.decision.status).toBe('approved');
   });
 });

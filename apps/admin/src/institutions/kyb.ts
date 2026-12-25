@@ -232,6 +232,17 @@ const RUN_PROBLEM_WORDS: Record<RunProblem, string> = {
 export const runProblemWords = (p: RunProblem): string => RUN_PROBLEM_WORDS[p];
 export const runProblem = (v: string): RunProblem | undefined => (Object.hasOwn(RUN_PROBLEM_WORDS, v) ? (v as RunProblem) : undefined);
 
+const KYB_UNKNOWN_WORDS = 'No clear answer came back, so we do not know whether it was recorded. Reload the page and look at the record below before trying again.';
+
+const HTML_ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeHtml = (text: string): string => text.replace(/[&<>"']/g, (c) => HTML_ENTITIES[c]!);
+
+/** The answer to a plain post whose outcome is not known: the same entries, the attempt key among them, in the body and never in an address. */
+export function kybRetryPage(action: string, back: string, entries: readonly (readonly [string, string])[], words: string): string {
+  const hidden = entries.map(([name, value]) => `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`).join('');
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>KYB</title></head><body><main><h1>KYB</h1><p role="alert">${escapeHtml(words)}</p><p><a href="${escapeHtml(back)}">Open the KYB page</a></p><form method="post" action="${escapeHtml(action)}">${hidden}<p><button type="submit">Send the same entry again</button></p></form></main></body></html>`;
+}
+
 /** An API refusal on the KYB page, carried back on the redirect, in words. */
 export function kybErrorWords(code: string | undefined): string | undefined {
   switch (code) {
@@ -244,7 +255,13 @@ export function kybErrorWords(code: string | undefined): string | undefined {
     case 'PERSON_CONFLICT':
       return 'This person was already added with other details; reload the page.';
     case 'OUTCOME_UNKNOWN':
-      return 'No answer came back, so we do not know whether it was recorded. Look at the record below before trying again.';
+      return KYB_UNKNOWN_WORDS;
+    case 'RATE_LIMITED':
+      return 'Too many requests. Wait a little and try again. Nothing was recorded.';
+    case 'UNAVAILABLE':
+      return 'KYB is not available now. Nothing was recorded.';
+    case 'CHECK_NOT_SENT':
+      return 'The record could not be read, so the check was not sent. Nothing was recorded; try again.';
     case 'CHECK_INVALID':
       return 'The check was not recorded: check the fields.';
     case 'RUN_OFF':

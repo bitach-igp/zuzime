@@ -93,7 +93,7 @@ const seedBindings = (): ProviderBinding[] =>
 const seedFlags = (): FlagState[] => (flagsRegistry as { key: string; defaultProd: boolean }[]).map((f) => ({ key: f.key, on: f.defaultProd, gatesTicked: f.defaultProd ? gatesFor(f.key).map((g) => g.id) : [] }));
 
 /** `ssoLinked`: the party ids who hold an institution sign-in link when they are made staff; the console itself cannot make one. */
-export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): AdminData {
+export function memoryAdminData(seed: { ssoLinked?: readonly string[]; t2People?: readonly string[] } = {}): AdminData {
   const customers = seedCustomers();
   const alerts = seedAlerts(customers);
   const pendingQualifications = [{ partyId: customers[0]!.partyId, revision: 1, requestedAt: T0, category: 'yeshiva_student', program: 'Mir', israelConnection: 'My brother serves in the army and I study in Jerusalem.' }];
@@ -201,6 +201,8 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
     ],
   };
   Object.assign(kyb.checks.find((c) => c.id === 'kyb-c-sanctions-kyb-p-2')!, { result: 'hit', evidenceRef: 'sim-screen:2:sdn' });
+  // A test names the people whose T2 KYC has since been approved.
+  for (const p of kyb.people) if (seed.t2People?.includes(p.id)) p.kycTier = 'T2';
   let pending: { id: string; status: string; outcome: 'approved' | 'approved_with_limits'; risk: 'high'; proposer: string; reasons: string[] } | undefined;
   const screening = (kind: KybCheckView['kind']) => kind === 'sanctions' || kind === 'pep';
   const own = (kind: KybCheckView['kind']) => kyb.checks.find((c) => c.kind === kind && !c.personId)?.result;
@@ -658,6 +660,7 @@ export function memoryAdminData(seed: { ssoLinked?: readonly string[] } = {}): A
       requireCompliance(by);
       if (!pending || pending.id !== approvalId) throw new AdminDataError('NOT_FOUND', 'KYB approval not found');
       if (pending.proposer === by.subject) throw new AdminDataError('SAME_APPROVER', 'The proposer cannot approve their own decision');
+      if (blocking().length) throw new AdminDataError('INVALID', 'The KYB record no longer supports this approval');
       kyb.decision = { status: pending.outcome, risk: pending.risk, reasons: pending.reasons, decidedAt: now.toISOString() };
       pending = undefined;
       log(by, 'institution.kyb.decide', yeshiva.id, now, 'second approval');
