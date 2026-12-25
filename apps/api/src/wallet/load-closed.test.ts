@@ -1116,6 +1116,134 @@ describe('TST-LED-001, TST-WAL-003: a :closed booking reversed under another key
   });
 });
 
+describe('TST-WAL-005, TST-LED-001: a refusal that stopped after it reversed the hold is finished from our own records (T-2159)', () => {
+  const DUE = new Date(NOW.getTime() + 30 * 24 * HOUR);
+  const down = () => vi.spyOn(host.simulators.funding, 'getLoad').mockRejectedValue(new FundingError('PROVIDER_UNAVAILABLE', 'down'));
+  const release = async (id: string) => app.services.loads.release((await app.services.transfers.get(id))!, DUE);
+  const holdReversed = (key: string) => count(`select count(*)::int as n from ledger.journal r join ledger.journal j on j.id = r.reverses_id where j.idempotency_key = $1`, [holdKey(key)]);
+  let phone = 780;
+
+  /** An ACH load held for a member who then closes; the refusal by the release refunds it and stops at `at` of its closing failure. */
+  async function stopped(at: 'failed_state' | 'hold_reversal') {
+    phone += 1;
+    const partyId = await register(`+12125550${phone}`);
+    const p = await pulled(app.services.loads, partyId, { method: 'ach', pm: 'pm_bank', minor: 4_000n });
+    expect((await app.services.loads.applyVendorLoad(p.vendorLoadId, NOW))!.state).toBe('pending_hold');
+    await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [partyId]);
+    host.simulators.funding.settle(p.vendorLoadId);
+    const apply = app.services.transfers.apply.bind(app.services.transfers);
+    const spy = at === 'hold_reversal'
+      ? vi.spyOn(app.services.ledger, 'reverse').mockRejectedValue(new Error('stopped'))
+      : vi.spyOn(app.services.transfers, 'apply').mockImplementation(async (...a: Parameters<typeof apply>) => {
+        if (a[0] === p.transfer.id && a[1] === 'fail') throw new Error('stopped');
+        return apply(...a);
+      });
+    await expect(release(p.transfer.id)).rejects.toThrow('stopped');
+    spy.mockRestore();
+    expect((await app.services.transfers.get(p.transfer.id))!.state).toBe('pending_hold');
+    expect(await holdReversed(p.key)).toBe(at === 'hold_reversal' ? 0 : 1);
+    const refundTransfer = (await app.services.transfers.byKey(closedRefundKey(p.transfer.id)))!;
+    expect(refundTransfer.state).toBe('settled');
+    return { partyId, refundId: refundTransfer.id, ...p };
+  }
+
+  const finished = async (m: Awaited<ReturnType<typeof stopped>>) => {
+    const getLoad = down();
+    const refund = vi.spyOn(host.simulators.funding, 'refund');
+    expect(await release(m.transfer.id)).toMatchObject({ state: 'failed', failureCode: MEMBER_CLOSED });
+    expect(getLoad).not.toHaveBeenCalled();
+    expect(refund).not.toHaveBeenCalled();
+    expect(await journals(closedKey(m.key))).toBe(1);
+    expect(await journals(`${closedKey(m.key)}:reversal`)).toBe(0);
+    expect((await usd(m.partyId)).holds.minor).toBe(0n);
+    expect((await usd(m.partyId)).available.minor).toBe(0n);
+  };
+
+  it('a refunded load: failed MEMBER_CLOSED while the provider is down, with no second refund', async () => {
+    const m = await stopped('failed_state');
+    await finished(m);
+    expect(await suspenseNet(m.transfer.id, m.refundId)).toBe(0n);
+    expect(await partnerNet(m.transfer.id, m.refundId)).toBe(0n);
+  });
+
+  it('a load left with the credit: the same, and the amount stays in suspense', async () => {
+    const m = await stopped('failed_state');
+    // The records of the other branch: the after_credit case, and no refund.
+    await db.query(`update ops.case set payload = payload || '{"stage":"after_credit"}'::jsonb where dedupe_key = $1`, [`load-member-closed:${m.transfer.id}`]);
+    await db.query(`update ops.transfer set idempotency_key = 'unused:' || id where id = $1`, [m.refundId]);
+    await finished(m);
+    expect(await suspenseNet(m.transfer.id)).toBe(-4_000n);
+  });
+
+  /** Left to the provider: with it down the release stops there and writes nothing. */
+  const leftAlone = async (m: Awaited<ReturnType<typeof stopped>>) => {
+    down();
+    await expect(release(m.transfer.id)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((await app.services.transfers.get(m.transfer.id))!.state).toBe('pending_hold');
+  };
+
+  /** The kinds of case the load has, after a sweep that reads it paid and runs before the release. */
+  const sweptCases = async (m: Awaited<ReturnType<typeof stopped>>) => {
+    await app.services.loads.applyVendorLoad(m.vendorLoadId, DUE);
+    return (await db.query<{ kind: string }>(`select kind from ops.case where payload->>'transferId' = $1 order by kind`, [m.transfer.id])).rows.map((r) => r.kind);
+  };
+
+  it('a sweep before the release leaves the refusal its one case: nothing offers the payment to finance again', async () => {
+    const m = await stopped('failed_state');
+    expect(await sweptCases(m)).toEqual(['load_member_closed']);
+    await finished(m);
+  });
+
+  it('a sweep still tells finance of the payment when the suspense booking is reversed', async () => {
+    const m = await stopped('failed_state');
+    const j = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [closedKey(m.key)])).rows[0]!;
+    await app.services.ledger.reverse(j.id, `ledger-correction-${m.key}`);
+    expect(await sweptCases(m)).toEqual(['load_member_closed', 'load_paid_after_failure']);
+  });
+
+  const caseIs = (m: { transfer: { id: string } }, status: string) => db.query('update ops.case set status = $2 where dedupe_key = $1', [`load-member-closed:${m.transfer.id}`, status]);
+  /** The records of a refusal that sent no refund: nothing is at the refund's key. */
+  const noRefund = (m: { refundId: string }) => db.query(`update ops.transfer set idempotency_key = 'unused:' || id where id = $1`, [m.refundId]);
+
+  it.each(['open', 'investigating'])('with no refund sent, a case that is %s is the one finance has', async (status) => {
+    const m = await stopped('failed_state');
+    await noRefund(m);
+    await caseIs(m, status);
+    expect(await sweptCases(m)).toEqual(['load_member_closed']);
+  });
+
+  it.each(['resolved', 'dismissed'])('with no refund sent and the case %s, a sweep tells finance of the payment', async (status) => {
+    const m = await stopped('failed_state');
+    await noRefund(m);
+    await caseIs(m, status);
+    expect(await sweptCases(m)).toEqual(['load_member_closed', 'load_paid_after_failure']);
+  });
+
+  it('with the refund sent, a resolved case is not offered to finance again: the release finishes the load', async () => {
+    const m = await stopped('failed_state');
+    await caseIs(m, 'resolved');
+    expect(await sweptCases(m)).toEqual(['load_member_closed']);
+    await finished(m);
+  });
+
+  it('a hold that still stands is not finished from the records', async () => {
+    await leftAlone(await stopped('hold_reversal'));
+  });
+
+  it('a suspense booking that is reversed (a vendor return) is not finished as a refusal', async () => {
+    const m = await stopped('failed_state');
+    const j = (await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [closedKey(m.key)])).rows[0]!;
+    await app.services.ledger.reverse(j.id, `ledger-correction-${m.key}`);
+    await leftAlone(m);
+  });
+
+  it.each(['created', 'cancelled'])('a refund that is only %s is not a refusal that reached its failure', async (state) => {
+    const m = await stopped('failed_state');
+    await db.query('update ops.transfer set state = $2 where id = $1', [m.refundId, state]);
+    await leftAlone(m);
+  });
+});
+
 describe('source guards', () => {
   const read = (p: string) => readFileSync(new URL(p, import.meta.url), 'utf8');
   it('loads.ts passes the guard to the three credit journals and refuses before the vendor credit', () => {

@@ -1477,3 +1477,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2211](T-2211.md) | INS | Allowances and small words of the institution console (after T-2210; reviewer-money) | REQ-INS-003, REQ-INS-004 | BUILT 2026-12-25 (#1615). |
 | [T-2158](T-2158.md) | WAL | A member reads one of their own loads without a passkey (reviewer-money) | REQ-WAL-002, REQ-WAL-003 | BUILT 2026-12-25 (#1620). |
 | [T-2175](T-2175.md) | NOT | A finished notice is kept for 90 days with nothing personal in it, and a push key names its device's token (reviewer-money) | REQ-NOT-001 | BUILT 2026-12-25 (#1621). |
+| [T-2159](T-2159.md) | WAL | A load whose journal was reversed is told to finance once, and each failure keeps its own stage (after T-2158; reviewer-money) | REQ-WAL-002, REQ-LED-001, REQ-LED-004 | READY 2026-12-25 (build-ready). |

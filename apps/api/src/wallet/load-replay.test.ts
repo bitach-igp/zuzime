@@ -327,6 +327,25 @@ describe('the enrolment a key was begun with (T-1780): a replay names it or none
     await expect(ask(service(), p.party, 'rp-pin-closed-2', p.a.id)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'enrolmentId' } });
   });
 
+  it('a load made with no pin takes the first id that repeats it, another id is a 409, and nothing is sent twice (T-2159)', async () => {
+    const p = await payer();
+    const key = 'rp-pin-late-1';
+    // Made and sent without a payer source, as before enrolments: a contact pays, and nothing is pinned.
+    const unpinned = new LoadService({ db, port: r.port, ledger: r.s.ledger, accounts: r.s.accounts, transfers: r.s.transfers, memberships: r.s.memberships, flags: new StaticFlags(undefined, { 'wallet.enabled': true }), provider: PROVIDER });
+    const input: LoadInput = { payerPartyId: p.party, memberPartyId: p.party, method: 'hosted', amount: money(10_000n, 'USD'), hosted: HOSTED };
+    await linkRef(db, { entityType: 'funding_account', entityId: p.party, provider: PROVIDER, externalId: `a:${p.party}` });
+    await linkRef(db, { entityType: 'funding_contact', entityId: p.party, provider: PROVIDER, externalId: `c:${p.party}` });
+    const first = await runLoad(unpinned, input, key, T);
+    expect(await pinOf(key)).toBeUndefined();
+    const replay = await ask(service(), p.party, key, p.a.id);
+    expect(replay.id).toBe(first.transfer.id);
+    expect(await pinOf(key)).toBe(p.a.id);
+    await expect(ask(service(), p.party, key, p.b.id)).rejects.toMatchObject(CONFLICT);
+    expect(await ask(service(), p.party, key, p.a.id)).toEqual(replay);
+    expect(await pinOf(key)).toBe(p.a.id);
+    expect(r.port.createLoad).toHaveBeenCalledTimes(1);
+  });
+
   // Both requests are admitted before either pins, and then each side in turn pins first.
   it.each(['a', 'b'] as const)('two requests at once with one key and different ids: one load, one 409, one provider call (%s pins first)', async (wins) => {
     const p = await payer();
