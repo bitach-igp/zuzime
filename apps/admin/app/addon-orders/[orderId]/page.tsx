@@ -36,7 +36,8 @@ const INPUTS: Record<FieldName, ReactNode> = {
     <label>
       What you checked (no ICCID and no activation code)
       <br />
-      <input name="note" dir="auto" maxLength={NOTE_MAX} required autoComplete="off" />
+      {/* Under the API's 500: with the other fields of its form at their longest, the request stays under 8 KB (infra-contract.test.ts). */}
+      <input name="note" dir="auto" maxLength={450} required autoComplete="off" />
     </label>
   ),
 };
