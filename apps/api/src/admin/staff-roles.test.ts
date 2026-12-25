@@ -63,6 +63,7 @@ beforeAll(async () => {
   privateKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
   app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW });
+  await signedUp(app.services.identity, noa); // the complaint rows are about a person with an account (T-2182)
   await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'velocity', $2, 'medium', 'open', $3, $4)`, [alertId, `velocity:${alertId}`, JSON.stringify({ partyId: noa, summary: '14 sends' }), '2026-12-14T09:00:00Z']);
 }, 60_000);
 afterAll(async () => db.close());

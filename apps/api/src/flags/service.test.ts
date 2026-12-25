@@ -13,6 +13,7 @@ import { createRegistry } from '../registry.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { assertProdSimulatorsSafe, FlagService, isMoneyFlag, MONEY_FLAG } from './service.ts';
 import { approvalsAsGiven } from '../test-approvals.ts';
+import { testPii } from '../test-accounts.ts';
 
 let db: TestDatabase;
 let flags: FlagService;
@@ -157,7 +158,7 @@ describe('R8b: institutions.usBankingRecon on a simulator port (T-1520)', () => 
   it('is refused through the app\'s own flip guard with no approval request written; proposing it off is not refused by the guard', async () => {
     const { registry } = createRegistry('sim');
     expect(registry.bindingFor('institution-banking', 'IL')?.mode).toBe('sim');
-    const app = approvalsAsGiven(createApp({ db, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod' }));
+    const app = approvalsAsGiven(createApp({ db, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod', pii: testPii }));
     const guarded = app.services.flags;
     expect(guarded).toBeInstanceOf(FlagService); // no `flags` injected: the app builds its own, with the production flip guard
     const flagService = guarded as FlagService;
@@ -182,7 +183,7 @@ describe('webhooks.outbound on the events port (T-1820)', () => {
   }) as typeof registry;
   /** The flag service a production app builds, with the app's own flip guard. */
   const prodFlags = async (r: typeof registry) =>
-    approvalsAsGiven(createApp({ db, registry: r, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod' })).services.flags as FlagService;
+    approvalsAsGiven(createApp({ db, registry: r, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod', pii: testPii })).services.flags as FlagService;
 
   it('refuses the flip at the proposal and again at the approval while the port is a simulator, then completes the two-person flow with another mode bound', async () => {
     expect(registry.bindingFor('events', 'IL')?.mode).toBe('sim');
@@ -196,10 +197,10 @@ describe('webhooks.outbound on the events port (T-1820)', () => {
     await expect(onSim.approve(req.id, admin2, now)).rejects.toMatchObject(REFUSED);
     expect(await onSim.isOn(FLAG)).toBe(false);
 
-    // The next day's proposal is a fresh request.
+    // The next day's proposal finds the waiting request.
     const later = new Date('2026-11-02T10:00:00Z');
     const again = await onBound.propose(FLAG, true, admin1, 'go', later);
-    expect(again.status).toBe('awaiting_second_approval');
+    expect(again).toMatchObject({ id: req.id, status: 'awaiting_second_approval' });
     expect(await onBound.isOn(FLAG)).toBe(false);
     expect((await onBound.approve(again.id, admin2, later)).status).toBe('approved');
     expect(await onBound.isOn(FLAG)).toBe(true);
@@ -254,9 +255,11 @@ describe('a flag change is written whole (T-1990)', () => {
     });
 
     it.each([['concierge.partner', true], ['auth.passkey.primary', false]] as const)('%s: a request made from an earlier state is refused and stays undecided (switch to %s)', async (key, to) => {
-      const [first, second] = [await flags.propose(key, to, admin(), 'day one', T0), await flags.propose(key, to, admin(), 'day two', at(24))];
+      const first = await flags.propose(key, to, admin(), 'day one', T0);
+      // A second open request from the same state: its subject names another day, and it is written past the service.
+      const second = await approvals().request({ kind: 'flag_flip', subject: first.subject.replace(/2026-11-03$/, '2026-11-04'), scope: 'platform', requestedBy: admin(), payload: first.payload }, at(24));
       expect(second.id).not.toBe(first.id);
-      await flags.approve(second.id, admin(), at(24));
+      for (const who of [admin(), admin()]) await flags.approve(second.id, who, at(24));
       // The flag already reads what the first request asks for; then it is changed back, so only its last change tells the two apart.
       await expect(flags.approve(first.id, admin(), at(25))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
       expect(await state(key, first.id)).toEqual({ on: to, ...open });
@@ -322,17 +325,17 @@ describe('a flag change is written whole (T-1990)', () => {
       expect((await own.approve(id, admin(), T0)).status).toBe('awaiting_second_approval');
       expect(await state(key, id)).toEqual({ on: false, ...open });
       // The proposer read the request before the other decision was recorded.
-      vi.spyOn(service, 'request').mockImplementationOnce(async (_input, _now, opts) => ({ ...(await service.get(id, opts?.tx))!, approvals: 0 }));
+      const read = service.get.bind(service);
+      vi.spyOn(service, 'get').mockImplementationOnce(async (requestId, client) => ({ ...(await read(requestId, client))!, approvals: 0 }));
       expect((await own.propose(key, true, admin(), 'again', T0)).status).toBe('approved');
       expect(await state(key, id)).toEqual({ on: true, ...done });
     });
   });
 
   describe('a proposal is written whole (T-1990)', () => {
-    it.each(['ops.approval_request', 'ops.approval_decision'])('a failing write of %s leaves no request and no decision, and the same call then succeeds', async (table) => {
+    it.each([['ops.approval_request', 'auth.orgSso'], ['ops.approval_decision', 'notify.whatsapp']] as const)('a failing write of %s leaves no request and no decision, and the same call then succeeds', async (table, key) => {
       const by = admin();
-      const key = 'auth.orgSso';
-      const when = table === 'ops.approval_request' ? T0 : at(24);
+      const when = T0;
       const left = async () => (await db.query(`select 1 from ops.approval_request where subject like $1`, [`${key}:true:default:${when.toISOString().slice(0, 10)}`])).rows.length;
       await failing(table, async () => expect(flags.propose(key, true, by, 'T-1990', when)).rejects.toThrow('t1940 injected'));
       expect(await left()).toBe(0);
@@ -342,5 +345,65 @@ describe('a flag change is written whole (T-1990)', () => {
       for (const who of [by, admin()]) expect(await flags.propose(key, true, who, 'T-1990', when)).toMatchObject({ id: req.id, approvals: 1 });
       expect([await left(), await decisions(req.id)]).toEqual([1, 1]);
     });
+  });
+});
+
+describe('a waiting flag change (T-2182, TST-ADM-002)', () => {
+  const T0 = new Date('2026-11-05T23:59:00Z');
+  const AFTER_MIDNIGHT = new Date('2026-11-06T00:01:00Z');
+  const days = (n: number): Date => new Date(T0.getTime() + n * 86_400_000);
+  const admin = () => ({ partyId: uuidv7(), role: 'admin' });
+  const approvals = () => new ApprovalService(db);
+  const requestsFor = async (key: string) => (await db.query(`select 1 from ops.approval_request where kind = 'flag_flip' and subject like $1`, [`${key}:%`])).rows.length;
+
+  it('proposed at 23:59 it is listed after midnight, a second proposal finds it, and a second admin approves it', async () => {
+    const key = 'p2p.scanCode';
+    const proposer = admin();
+    const req = await flags.propose(key, true, proposer, 'late', T0);
+    expect(await flags.pendingFlip(key, true, AFTER_MIDNIGHT)).toMatchObject({ id: req.id, status: 'awaiting_second_approval' });
+    for (const who of [proposer, admin()]) expect(await flags.propose(key, true, who, 'again', AFTER_MIDNIGHT)).toMatchObject({ id: req.id, approvals: 1 });
+    expect(await requestsFor(key)).toBe(1);
+    expect(await flags.isOn(key)).toBe(false);
+    expect((await flags.approve(req.id, admin(), AFTER_MIDNIGHT)).status).toBe('approved');
+    expect(await flags.isOn(key)).toBe(true);
+  });
+
+  it('is listed on every day until it expires, and the next proposal after that is a new request', async () => {
+    const key = 'p2p.contactPick';
+    const req = await flags.propose(key, true, admin(), 'waiting', T0);
+    for (const n of [1, 3, 6]) expect((await flags.pendingFlip(key, true, days(n)))?.id, `day ${n}`).toBe(req.id);
+    expect((await flags.pendingFlip(key, true, new Date(Date.parse(req.expiresAt) - 1)))?.id).toBe(req.id);
+    expect(await flags.pendingFlip(key, true, new Date(req.expiresAt))).toBeUndefined();
+    const next = await flags.propose(key, true, admin(), 'once more', days(8));
+    expect(next.id).not.toBe(req.id);
+    expect(next).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+    expect((await flags.pendingFlip(key, true, days(8)))?.id).toBe(next.id);
+  });
+
+  it('a rejected request is not found again', async () => {
+    const key = 'card.agentic';
+    const req = await flags.propose(key, true, admin(), 'no', T0);
+    await approvals().decide(req.id, admin(), 'reject', T0, { expectedKind: 'flag_flip' });
+    expect(await flags.pendingFlip(key, true, AFTER_MIDNIGHT)).toBeUndefined();
+    const next = await flags.propose(key, true, admin(), 'yes', AFTER_MIDNIGHT);
+    expect(next.id).not.toBe(req.id);
+    expect(next.status).toBe('awaiting_second_approval');
+  });
+
+  it('an approved change is not found again, and on, off and on in one day needs two people each time', async () => {
+    const key = 'wallet.pass';
+    const seen: string[] = [];
+    for (const [hour, to] of [[1, true], [2, false], [3, true]] as const) {
+      const when = new Date(`2026-11-06T0${hour}:00:00Z`);
+      const req = await flags.propose(key, to, admin(), 'toggle', when);
+      expect(seen).not.toContain(req.id);
+      seen.push(req.id);
+      expect(req).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+      expect(await flags.isOn(key)).toBe(!to);
+      await flags.approve(req.id, admin(), when);
+      expect(await flags.isOn(key)).toBe(to);
+      for (const value of [true, false]) expect(await flags.pendingFlip(key, value, when)).toBeUndefined();
+    }
+    expect(await requestsFor(key)).toBe(3);
   });
 });
