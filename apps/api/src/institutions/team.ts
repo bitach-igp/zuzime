@@ -12,9 +12,9 @@
 // - A removal also ends the person's open grants here (T-1932). The staff row, a grant's decision and the audit line
 //   are one transaction, under the person's lock; the token role follows after the commit, and the same request sent
 //   again completes it.
-// - Lock order of a grant's approval: the person's lock, the grant's row, then the `org.staff` rows of its approvers
-//   and of the person, in ascending id (`approvals/standing.ts`), so two approvals that touch each other's people take
-//   turns; the audit chain's lock last.
+// - Lock order of a grant's approval: the institution's admin lock (T-2120; here, not from the admin console), the
+//   person's lock, the grant's row, then the `org.staff` rows of its approvers and of the person, in ascending id
+//   (`approvals/standing.ts`), so two approvals that touch each other's people take turns; the audit chain's lock last.
 import { createHash, randomBytes } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import type { NotifyPort } from '@zuz/ports';

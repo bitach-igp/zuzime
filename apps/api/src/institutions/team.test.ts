@@ -940,6 +940,8 @@ describe('REQ-INS-020: a staff invite is shown before it is accepted (T-1896)', 
 describe('the last admin: an admin whose account is closed does not count (TST-INS-020, T-2120)', () => {
   const inst = uuidv7(NOW);
   const gone = uuidv7(NOW);
+  // The second approver of a grant: still an admin by the row, which is what an approval asks, on a closed account.
+  const signer = uuidv7(NOW);
   const account = (party: string, status: 'active' | 'closed') =>
     db.query(
       `insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, $4, $5)
@@ -953,8 +955,8 @@ describe('the last admin: an admin whose account is closed does not count (TST-I
   beforeAll(async () => {
     await db.query(`insert into org.institution (id, name, market) values ($1, 'Example School', 'IL')`, [inst]);
     await person('keeper', '+972547712001', ['member', 'org_admin']);
-    for (const party of [people['keeper']!.partyId, gone]) await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [party, inst]);
-    await account(gone, 'closed');
+    for (const party of [people['keeper']!.partyId, gone, signer]) await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [party, inst]);
+    for (const party of [gone, signer]) await account(party, 'closed');
   });
 
   it('neither a demotion nor a removal leaves only a closed account as admin', async () => {
@@ -968,7 +970,7 @@ describe('the last admin: an admin whose account is closed does not count (TST-I
     const by = { partyId: gone, role: 'org_admin' };
     const grant = await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${inst}:${keeper}:finance:t2120`, scope: `institution:${inst}`, requestedBy: by, payload: { institutionId: inst, partyId: keeper, role: 'finance', reason: 'r' } }, NOW);
     await app.services.approvals.decide(grant.id, by, 'approve', NOW, { expectedKind: 'staff_grant', reason: 'proposed' });
-    await expect(app.services.team.approve(inst, uuidv7(NOW), grant.id, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(app.services.team.approve(inst, signer, grant.id, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect((await app.services.approvals.get(grant.id))!.status).toBe('awaiting_second_approval');
     expect(await row(keeper)).toEqual({ role: 'admin', active: true });
   });
@@ -978,7 +980,7 @@ describe('the last admin: an admin whose account is closed does not count (TST-I
     const by = { partyId: gone, role: 'org_admin' };
     const grant = await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${inst}:${keeper}:admin:t2120`, scope: `institution:${inst}`, requestedBy: by, payload: { institutionId: inst, partyId: keeper, role: 'admin', reason: 'r' } }, NOW);
     await app.services.approvals.decide(grant.id, by, 'approve', NOW, { expectedKind: 'staff_grant', reason: 'proposed' });
-    expect(await app.services.team.approve(inst, uuidv7(NOW), grant.id, NOW)).toMatchObject({ grant: { status: 'approved' }, staff: { role: 'admin' } });
+    expect(await app.services.team.approve(inst, signer, grant.id, NOW)).toMatchObject({ grant: { status: 'approved' }, staff: { role: 'admin' } });
   });
 
   it('with the other account active again, the same change applies', async () => {

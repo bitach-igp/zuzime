@@ -563,7 +563,8 @@ export class ClosureService {
    *
    * Lock order (every path takes its locks left to right):
    *  - a team change that removes or demotes an admin (`institutions/team.ts`, T-2120): the institution's admin lock, the person's
-   *    `institution-staff:` advisory lock, the grant rows, the staff row, and the audit chain last. It takes no user row.
+   *    `institution-staff:` advisory lock, the grant rows, the staff row, and the audit chain last. It takes no user row. An approval also
+   *    locks the `org.staff` rows of its approvers and of the person, after the grant's row (`approvals/standing.ts`, T-2124).
    *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
    *    session and passkey rows, Apple and Google link, token and flow rows, the new `ops.case` row of each revoke (T-1917), the
    *    member's `agent.grant` rows (T-1991), the new passkey row, and the member's device rows (T-2008).

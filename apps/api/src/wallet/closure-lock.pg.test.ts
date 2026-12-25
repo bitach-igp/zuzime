@@ -595,8 +595,11 @@ run('T-1348, T-1353 closure locks on real Postgres (two connections as club_app)
       const by = { partyId: first.partyId, role: 'org_admin' };
       const grant = await approvals.request({ kind: 'staff_grant', subject: `staff:${institution}:${second.partyId}:finance:t2120`, scope: `institution:${institution}`, requestedBy: by, payload: { institutionId: institution, partyId: second.partyId, role: 'finance', reason: 'r' } }, NOW);
       await approvals.decide(grant.id, by, 'approve', NOW, { expectedKind: 'staff_grant', reason: 'proposed' });
-      const approver = uuidv7(NOW);
-      return (a) => a.services.team.approve(institution, approver, grant.id, NOW);
+      // The second approver holds an admin row, which is what an approval asks, on a closed account: not one of the two active admins.
+      const approver = await plainMember();
+      await admin.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [approver.partyId, institution]);
+      await admin.query(`update identity.user_account set status = 'closed' where party_id = $1`, [approver.partyId]);
+      return (a) => a.services.team.approve(institution, approver.partyId, grant.id, NOW);
     }
 
     it('the two close at once: the second waits for the first, then is blocked', async () => {
