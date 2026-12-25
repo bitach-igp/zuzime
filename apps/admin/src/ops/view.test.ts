@@ -259,6 +259,20 @@ describe('T-0931 ops queue model', () => {
     expect(closed.hint).toContain('Finance decides with the member');
   });
 
+  it('T-2132: a closure refund to pay by hand has its own line, names no provider, and says when its case can be decided', () => {
+    const k = 'closure_refund_by_hand' as const;
+    expect(KIND_WORDS[k].label).toBe('Closure refund to pay by hand');
+    expect(KIND_WORDS[k].hint).toContain('The amount stays set aside');
+    expect(KIND_WORDS[k].hint).toContain('Zuz does not send this refund to the funding provider again');
+    expect(KIND_WORDS[k].hint).toContain('If the case says the provider has this refund too, check it at the provider before anything is paid');
+    expect(KIND_WORDS[k].hint).toContain('cannot be resolved or dismissed while the refund is open');
+    // The page's words for a refused decision cover this case too.
+    expect(errorWords('INVALID')).toContain('a closure refund case is decided only once its refund has ended');
+    expect(KIND_WORDS[k].hint).not.toMatch(/crowded|stripe/i);
+    expect(filterFrom({ kind: k })).toEqual({ kind: k });
+    expect(groupByKind([suspense({ id: k, kind: k, payload: {} })]).map((g) => g.kind)).toEqual([k]);
+  });
+
   it('T-2003: the kinds, their words and the enum of the contract are one set', () => {
     const contract = /^ {4}OpsCaseKind:\n {6}type: string\n {6}enum: \[([^\]]+)\]/m.exec(readFileSync(new URL('../../../../contracts/openapi.yaml', import.meta.url), 'utf8'))![1]!.split(/,\s*/).sort();
     expect([...KINDS].sort()).toEqual(contract);

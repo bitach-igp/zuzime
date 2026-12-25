@@ -10,6 +10,8 @@ import type { AdminActor, DepositRail, OpsCase, OpsCaseFilter, OpsCaseKind, OpsC
 export const KINDS: readonly OpsCaseKind[] = ['suspense', 'deposit_not_on_statement', 'payout_account_mismatch',
   // T-2003: the US fee payments and funding requests a person has to check.
   'us_fee_collection', 'us_funding_failed',
+  // T-2132: a closing member's refund that finance has to pay by hand.
+  'closure_refund_by_hand',
   // T-1832: an eSIM purchase and its refund that a person has to check.
   'addon_fulfilment_unknown', 'addon_refund_closed',
   // T-1766: a fee charge and a subscription a person has to check, then the payouts older rows have.
@@ -80,6 +82,7 @@ export const KIND_WORDS: Record<OpsCaseKind, { label: string; hint: string }> = 
   load_account_conflict: { label: 'Funding account conflict', hint: "The provider would not set up a payer's funding account because the details conflict with what it holds. The code in the payload says how: DUPLICATE_MOBILE, the mobile number belongs to another contact; PARTY_CONFLICT or IDEMPOTENCY_CONFLICT, the same person was sent before with different details. The person's loads through the payment page are refused while the conflict stands. Correct the account link with the provider. Resolving and dismissing only close this review and correct nothing. This case is not reopened for the same person, even if a later try is refused, so decide it only once the account link is corrected." },
   subaccount_owner_failed: { label: 'Member owner refused', hint: 'The vendor refused a member sub-account owner, so loads to it wait uncredited. Fix or re-invite the owner at the vendor, then resolve this case: that lets the loads be credited. Dismissing keeps them blocked and the case reopens when the next load is blocked.' },
   addon_fulfilment_unknown: { label: 'Travel eSIM purchase, outcome unknown', hint: "An eSIM purchase has no known answer. Check the vendor's own order list for the description addon:{orderId}:0, with the order id of this case, then settle the order. Do not buy again." },
+  closure_refund_by_hand: { label: 'Closure refund to pay by hand', hint: "The funding provider cannot make this refund of a member who is closing their account, so finance has to pay it by hand. The payload names the refund, the load and the member, the amount in the member's purse (amount) and the amount in the currency the load was paid in (sourceAmount). The amount stays set aside, the member cannot spend it, and the account stays open until the refund has ended. Zuz does not send this refund to the funding provider again, also if the provider can make refunds later. If the case says the provider has this refund too, check it at the provider before anything is paid: Zuz goes on reading it there, and books it if the provider completes it. The case cannot be resolved or dismissed while the refund is open." },
   addon_refund_closed: { label: 'Travel eSIM refund, closed account', hint: "The member's account is closed, so the refund was not posted. Finance decides with the member." },
 };
 
@@ -240,7 +243,7 @@ export function errorWords(code: string | undefined): string | undefined {
     case 'SAME_APPROVER':
       return 'Only Zuz ops or finance work cases; only finance record a deposit.';
     case 'INVALID':
-      return 'The API refused it: a suspense credit is resolved by recording it against an institution, or dismissed.';
+      return 'The API refused it: a suspense credit is resolved by recording it against an institution, or dismissed, and a closure refund case is decided only once its refund has ended.';
     case 'NOT_FOUND':
       return 'That case or institution no longer exists.';
     case 'UNAVAILABLE':

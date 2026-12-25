@@ -399,3 +399,40 @@ describe('R11: refunds attempted and not compared', () => {
     expect(r).toMatchObject({ caseWriteFailed: true });
   });
 });
+
+describe('T-2132: a refund to be paid by hand is left out', () => {
+  const mark = (id: string) => db.query(`insert into ops.workflow_marker (kind, subject_id, value) values ('closure_refund_by_hand', $1, 'test')`, [id]);
+
+  it('a marked refund with no reference is neither read nor given a case, at any age; an unmarked one is as before', async () => {
+    const unlinked = await make({ link: false, ageDays: 40 });
+    await mark(unlinked.id);
+    const other = await make({ link: false, ageDays: 40 });
+    vendor.script = (id) => vendorRefund(id, { status: 'pending' });
+    const r = await recon().run(NOW);
+    expect(r).toMatchObject({ inWindow: 1, breaks: { refund_unlinked: 1 } });
+    expect(vendor.calls).toEqual([]);
+    expect((await cases('refund-recon:%')).map((c) => c.payload['transferId'])).toEqual([other.id]);
+  });
+
+  it('a marked refund with a reference is read and compared as any other', async () => {
+    const linked = await make({ ageDays: 40 });
+    await mark(linked.id);
+    const r = await recon().run(NOW);
+    expect(vendor.calls).toEqual([linked.refundId]);
+    expect(r).toMatchObject({ inWindow: 1, read: 1, breaks: { refund_unbooked: 1 } });
+    expect((await breaks('refund_unbooked')).map((c) => c.payload['transferId'])).toEqual([linked.id]);
+  });
+
+  it('a refund marked after the run listed it opens no case', async () => {
+    const marked = await make({ link: false, ageMin: 120 });
+    const read = await make({ ageMin: 5 });
+    vendor.script = async (id) => {
+      await mark(marked.id);
+      return vendorRefund(id, { status: 'pending' });
+    };
+    const r = await recon().run(NOW);
+    expect(vendor.calls).toEqual([read.refundId]);
+    expect(r).toMatchObject({ inWindow: 2, breaks: {}, caseWriteFailed: false });
+    expect(await cases('refund-recon:%')).toHaveLength(0);
+  });
+});
