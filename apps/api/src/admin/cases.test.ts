@@ -5,7 +5,7 @@
 // only while the case still has it (T-2001).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
-import { uuidv7 } from '@zuz/domain';
+import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
 import { ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE } from '../addons/orders.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
@@ -272,3 +272,47 @@ describe('T-1833: the eSIM order cases in the queue (TST-ADM-005)', () => {
     expect((await read(id)).summary).toBe('eSIM purchase with no known outcome');
   });
 });
+
+describe('T-2132: a closure refund to be paid by hand (TST-ADM-005)', () => {
+  const read = async (id: string) => (await call(SUPPORT, 'GET', `/admin/cases/${id}`)).body as OpsCase;
+  const seed = async (payload: Record<string, unknown>): Promise<string> => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'closure_refund_by_hand', $2, 'high', 'open', $3, $4)`, [id, `t2132:${id}`, payload, NOW]);
+    return id;
+  };
+  const refund = async (state: string) => {
+    const t = await app.services.transfers.create({ idempotencyKey: `t2132-${uuidv7(NOW)}`, kind: 'refund', fromPartyId: uuidv7(NOW), amount: money(36_722n, 'ILS') }, NOW);
+    await db.query('update ops.transfer set state = $2 where id = $1', [t.id, state]);
+    return t.id;
+  };
+
+  it('is listed with its line and filtered by kind', async () => {
+    const [transferId, loadTransferId, partyId] = [uuidv7(NOW), uuidv7(NOW), uuidv7(NOW)];
+    const id = await seed({ transferId, loadTransferId, partyId, amount: { minor: '36722', currency: 'ILS' }, sourceAmount: { minor: '9924', currency: 'USD' } });
+    const found = await list(SUPPORT, '?kind=closure_refund_by_hand');
+    expect(found.map((c) => c.id)).toEqual([id]);
+    expect(found[0]!.summary).toBe(`closure refund to pay by hand · ILS 36722 · to source USD 9924 · refund ${transferId} · load ${loadTransferId} · member ${partyId}`);
+    await db.query(`update ops.case set payload = payload || '{"providerHasRefund": true}' where id = $1`, [id]);
+    expect((await read(id)).summary).toContain('closure refund to pay by hand · the provider has this refund too: check before paying · ILS 36722');
+  });
+
+  it.each(['created', 'submitted'])('while its refund is %s neither decision is taken: 422 naming the refund, the case stays open', async (state) => {
+    const transferId = await refund(state);
+    const id = await seed({ transferId });
+    for (const decision of ['resolved', 'dismissed']) {
+      const refused = await call(FINANCE, 'POST', `/admin/cases/${id}/decisions`, { decision, note: 'Paid by wire' });
+      expect(refused.status).toBe(422);
+      expect(refused.body).toMatchObject({ reason: 'refund_open', refundId: transferId });
+      expect((refused.body as { detail: string }).detail).toContain(transferId);
+    }
+    expect(await read(id)).toMatchObject({ status: 'open' });
+    expect((await db.query('select 1 from audit.entry where subject = $1', [id])).rows).toHaveLength(0);
+    expect((await call(FINANCE, 'POST', `/admin/cases/${id}/assign`)).status).toBe(200);
+  });
+
+  it.each(['settled', 'failed'])('once its refund is %s the case is decided', async (state) => {
+    const id = await seed({ transferId: await refund(state) });
+    expect((await call(FINANCE, 'POST', `/admin/cases/${id}/decisions`, { decision: 'resolved', note: 'Done' })).body).toMatchObject({ status: 'resolved' });
+  });
+});
+

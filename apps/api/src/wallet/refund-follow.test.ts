@@ -687,3 +687,52 @@ describe('TST-WAL-005: a refund that asking does not end (T-2014)', () => {
     expect([await steps(l.key), funding().refundCount(l.vendor), await m.status()]).toEqual([PAID, 1, 'closed']);
   });
 });
+
+describe('TST-WAL-005: a refund to be paid by hand is left out (T-2132)', () => {
+  const byHand = async (transferId: string) => (await db.query(`select 1 from ops.case where kind = 'closure_refund_by_hand' and payload->>'transferId' = $1`, [transferId])).rows.length;
+  const none = () => vi.spyOn(funding(), 'refund').mockRejectedValue(new FundingError('UNSUPPORTED_METHOD', 'no refunds here'));
+
+  it('marked by the sweep long after its waiting time: the one case is for finance, and later runs take nothing and ask nothing', async () => {
+    const { m, l, id } = await stuck('submitted');
+    const ask = none();
+    expect(await sweep(later(25 * HOUR))).toEqual({ taken: 1, settled: 0, failed: 0, cancelled: 0, open: 1, cases: 0, outage: false, errors: [] });
+    expect([await byHand(id), (await casesOf(id)).length]).toEqual([1, 0]);
+    ask.mockClear();
+    const read = vi.spyOn(funding(), 'getRefund');
+    for (const days of [2, 11, 40]) expect(await sweep(later(days * DAY))).toMatchObject({ taken: 0, cases: 0 });
+    expect(ask).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect([await byHand(id), (await casesOf(id)).length]).toEqual([1, 0]);
+    expect([(await refundOf(l.key)).state, await steps(l.key), await m.purse(), await m.status()]).toEqual(['submitted', ['hold'], [0n, 3_000n], 'active']);
+  });
+
+  it('marked by a Close: the sweep never takes it', async () => {
+    const m = await member();
+    const l = await m.load(3_000n);
+    const ask = none();
+    expect(await m.close()).toMatchObject({ state: 'refunding' });
+    const { id } = await refundOf(l.key);
+    ask.mockClear();
+    expect(await sweep(later(40 * DAY))).toMatchObject({ taken: 0, cases: 0 });
+    expect(ask).not.toHaveBeenCalled();
+    expect([await byHand(id), (await casesOf(id)).length]).toEqual([1, 0]);
+  });
+
+  it('one that has a reference at the provider is read by the sweep, never sent, and gets no second case', async () => {
+    const m = await member();
+    const l = await m.load(3_000n, 'pm_slowrefund');
+    const ask = none();
+    await m.close();
+    const { id } = await refundOf(l.key);
+    ask.mockRestore();
+    const made = await funding().refund({ loadId: l.vendor, amount: money(3_000n, 'USD') }, l.key);
+    await linkRef(db, { entityType: 'refund', entityId: id, provider: 'simulator', externalId: made.refundId });
+    const sent = vi.spyOn(funding(), 'refund');
+    expect(await sweep(later(40 * DAY))).toMatchObject({ taken: 1, open: 1, cases: 0, errors: [] });
+    expect((await casesOf(id)).length).toBe(0);
+    funding().settleRefund(made.refundId);
+    expect(await sweep(later(41 * DAY))).toMatchObject({ taken: 1, settled: 1, cases: 0 });
+    expect(sent).not.toHaveBeenCalled();
+    expect([await steps(l.key), await m.status()]).toEqual([PAID, 'closed']);
+  });
+});
