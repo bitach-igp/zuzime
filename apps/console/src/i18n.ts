@@ -31,6 +31,7 @@ const en = {
   'allowances.preview': 'Preview',
   'allowances.preview.total': 'Total for {count} members: {total}',
   'allowances.preview.empty': 'No active members to pay on this schedule.',
+  'allowances.preview.failed': 'The preview did not load. Try again.',
   'allowances.preview.approver': 'Over ₪5,000: after you start this run, a second finance member must approve it before anyone is paid.',
   'allowances.preview.members': 'Members',
   'allowances.preview.totalLabel': 'Total',
@@ -41,6 +42,9 @@ const en = {
   'allowances.run.earlier': 'This run already happened on {date}. Running it again pays nobody twice.',
   'allowances.run.mine': 'You asked for this run. A different finance member approves it.',
   'allowances.stepUp.cancelled': 'The passkey confirmation was cancelled. Nothing was paid.',
+  'allowances.stepUp.cancelled.schedule': 'The passkey confirmation was cancelled. The schedule was not created.',
+  'allowances.run.unknown': 'We could not confirm the outcome of this run. Before you try again, reload Allowances and look at the run history.',
+  'allowances.run.stopped': 'The schedule was stopped. This run will not pay.',
   'allowances.new': 'New schedule',
   'allowances.form.name': 'Name',
   'allowances.form.amount': 'Amount a member, in shekels',
@@ -654,6 +658,7 @@ const he: Record<CopyKey, string> = {
   'allowances.preview': 'תצוגה מקדימה',
   'allowances.preview.total': 'סך הכול ל־{count} חברים: {total}',
   'allowances.preview.empty': 'אין חברים פעילים לתשלום בתוכנית הזו.',
+  'allowances.preview.failed': 'התצוגה המקדימה לא נטענה. נסו שוב.',
   'allowances.preview.approver': 'מעל ‏5,000 ₪: אחרי שתתחילו את ההרצה, איש כספים נוסף חייב לאשר אותה לפני שמישהו מקבל תשלום.',
   'allowances.preview.members': 'חברים',
   'allowances.preview.totalLabel': 'סך הכול',
@@ -664,6 +669,9 @@ const he: Record<CopyKey, string> = {
   'allowances.run.earlier': 'ההרצה הזו כבר בוצעה ב־{date}. הרצה חוזרת לא משלמת לאף אחד פעמיים.',
   'allowances.run.mine': 'ביקשת את ההרצה הזו. איש כספים אחר מאשר אותה.',
   'allowances.stepUp.cancelled': 'האישור במפתח הגישה בוטל. לא שולם דבר.',
+  'allowances.stepUp.cancelled.schedule': 'האישור במפתח הגישה בוטל. התוכנית לא נוצרה.',
+  'allowances.run.unknown': 'לא הצלחנו לאשר מה קרה בהרצה הזו. לפני שתנסו שוב, טענו מחדש את העמוד ״דמי כיס״ ובדקו בהיסטוריית ההרצות.',
+  'allowances.run.stopped': 'התוכנית נעצרה. ההרצה הזו לא תשלם.',
   'allowances.new': 'תוכנית חדשה',
   'allowances.form.name': 'שם',
   'allowances.form.amount': 'סכום לכל חבר, בשקלים',
@@ -1256,7 +1264,7 @@ export function t(key: CopyKey, locale: Locale, vars: Record<string, string | nu
   return COPY[locale][key].replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m));
 }
 
-/** Hebrew when the browser asks for it first; English otherwise. */
-export const localeFrom = (acceptLanguage: string | null | undefined): Locale => (/^\s*he\b/i.test(acceptLanguage ?? '') ? 'he' : 'en');
+/** Hebrew when the browser asks for it first, by its code `he` or the older `iw`; English otherwise. */
+export const localeFrom = (acceptLanguage: string | null | undefined): Locale => (/^\s*(?:he|iw)\b/i.test(acceptLanguage ?? '') ? 'he' : 'en');
 export const dirOf = (locale: Locale): 'rtl' | 'ltr' => (locale === 'he' ? 'rtl' : 'ltr');
 export const intlLocale = (locale: Locale): 'he-IL' | 'en-US' => (locale === 'he' ? 'he-IL' : 'en-US');
