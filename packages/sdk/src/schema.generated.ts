@@ -312,6 +312,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/assistant-clients/grants": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Which members gave one assistant client access
+         * @description REQ-AGT-001, REQ-ADM-005 (T-2190). One client's grants, newest first, in pages. A member is named by id only: no name, phone or call. Each read writes one audit entry with the client and the number shown. An unknown client is an empty list. Staff token only, with the support, ops, finance, compliance or admin role. The client id is a URL, so it travels in the query and not in the path.
+         */
+        readonly get: operations["listAdminAssistantClientGrants"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/assistant-clients/unblock": {
         readonly parameters: {
             readonly query?: never;
@@ -3514,7 +3534,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Begin an institution staff sign-in through the institution's own IdP
-         * @description REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public (no bearer): for a staff member whose IdP identity is already linked. No Idempotency-Key, as for `startSocialSignIn`: it moves no money, and every call mints a fresh one-time state, so a retry is harmless. Returns the IdP URL, a one-time `state` (at least 256 bits, single use, 10 minutes at most) and its expiry, and binds the state to the starting browser with an HttpOnly, Secure, SameSite=Lax `__Host-` cookie in `Set-Cookie`. The body carries `challenge`, the base64url SHA-256 of a `verifier` the console generates (S256 only): it is stored with the state, carried to the exchange code, and is what stops login CSRF, because an exchange code is useless without the verifier of the tab that began the flow. The verifier must be at least 256 bits from a CSPRNG (RFC 7636: 32 random octets, base64url). The console keeps it in sessionStorage of the starting tab (memory does not survive the redirect to the IdP and back) and must refuse to call `exchangeStaffSso` when its tab holds no pending verifier. The first sign-in of someone with no link yet is `startStaffSsoLink`, never this operation. Errors: 404 FEATURE_OFF while `auth.orgSso` is off, AND for a malformed institution id, an unknown institution, or one with no SSO record (one answer; with the flag on it still answers 200 for an institution with SSO and FEATURE_OFF for one without, so SSO use can be probed, but the institution UUID is needed, so the risk is low); 422 VALIDATION_FAILED for a bad body; 503 PROVIDER_UNAVAILABLE when the IdP connection is down. Abuse control: this route has NO application-level counter, because a per-institution counter on a public route would let anyone who knows an institution id lock its staff out. Abuse is bounded at the edge: a rate rule per source address on the ALB or WAF for `/v1/institutions/*\/sso/start` and `/v1/sso/*` is a REQUIREMENT before the flag turns on (follow-up card). Each start writes exactly one state row; the marker table is insert-only, so those rows need a purge or TTL path (follow-up card).
+         * @description REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public (no bearer): for a staff member whose IdP identity is already linked. No Idempotency-Key, as for `startSocialSignIn`: it moves no money, and every call mints a fresh one-time state, so a retry is harmless. Returns the IdP URL, a one-time `state` (at least 256 bits, single use, 10 minutes at most) and its expiry, and binds the state to the starting browser with an HttpOnly, Secure, SameSite=Lax `__Host-` cookie in `Set-Cookie`. The body carries `challenge`, the base64url SHA-256 of a `verifier` the console generates (S256 only): it is stored with the state, carried to the exchange code, and is what stops login CSRF, because an exchange code is useless without the verifier of the tab that began the flow. The verifier must be at least 256 bits from a CSPRNG (RFC 7636: 32 random octets, base64url). The console keeps it in sessionStorage of the starting tab (memory does not survive the redirect to the IdP and back) and must refuse to call `exchangeStaffSso` when its tab holds no pending verifier. The first sign-in of someone with no link yet is `startStaffSsoLink`, never this operation. Errors: 404 FEATURE_OFF while `auth.orgSso` is off, AND for a malformed institution id, an unknown institution, or one with no SSO record (one answer; with the flag on it still answers 200 for an institution with SSO and FEATURE_OFF for one without, so SSO use can be probed, but the institution UUID is needed, so the risk is low); 422 VALIDATION_FAILED for a bad body; 503 PROVIDER_UNAVAILABLE when the IdP connection is down. Abuse control: calls are counted by source address only, never by institution, so one caller's calls do not use up another person's sign-in. 20 starts in 5 minutes are answered here, and 60 calls of `completeStaffSso` and `exchangeStaffSso` together, in a count of their own; past either the answer is 429 RATE_LIMITED with `retryAfterSeconds`, before anything is written or asked of the directory provider. A request with no public address is not counted, and the address is stored only as its keyed index. Beside this limit, at the edge: a rate rule per source address on the ALB or WAF for `/v1/institutions/*\/sso/start` and `/v1/sso/*` is a REQUIREMENT before the flag turns on (follow-up card). Each start writes exactly one state row; the marker table is insert-only, so those rows need a purge or TTL path (follow-up card).
          */
         readonly post: operations["startStaffSso"];
         readonly delete?: never;
@@ -5471,7 +5491,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Redeem the one-time exchange code for the normal staff token pair
-         * @description REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public; called by the console page the callback redirected to. Needs the `verifier` whose SHA-256 (base64url) was the `challenge` at start: it is compared with the stored challenge in constant time, and without the verifier of the tab that began the flow the exchange cannot succeed, so a code planted in a victim's browser (login CSRF) or stolen from the fragment is worthless. The code is single use and valid for 60 seconds; a replayed, expired, unknown or wrong code, and a wrong verifier, answer the same 401 UNAUTHENTICATED; the rule is that a schema-invalid body (a missing or short `code` or `verifier`, a verifier outside base64url) is 422 and a well-formed but unknown or wrong value is the uniform 401. A wrong verifier does NOT consume the code (the legitimate tab can still redeem it) but counts toward a cap of 5 attempts per code, after which the code is dead (so whoever holds a leaked code can burn the 5 attempts within its 60 seconds: a denial of that one login only, which then signs in again); a concurrent double redemption has exactly one winner. A success is the same token pair as any staff sign-in: no longer-lived token and no role from an IdP group. 404 FEATURE_OFF while `auth.orgSso` is off; 422 VALIDATION_FAILED for a body that is not `{code, verifier}`; 429 RATE_LIMITED per code. No Idempotency-Key: the code is single use by design.
+         * @description REQ-AUTH-008 (T-1120 contract, T-0792 behaviour). Public; called by the console page the callback redirected to. Needs the `verifier` whose SHA-256 (base64url) was the `challenge` at start: it is compared with the stored challenge in constant time, and without the verifier of the tab that began the flow the exchange cannot succeed, so a code planted in a victim's browser (login CSRF) or stolen from the fragment is worthless. The code is single use and valid for 60 seconds; a replayed, expired, unknown or wrong code, and a wrong verifier, answer the same 401 UNAUTHENTICATED; the rule is that a schema-invalid body (a missing or short `code` or `verifier`, a verifier outside base64url) is 422 and a well-formed but unknown or wrong value is the uniform 401. A wrong verifier does NOT consume the code (the legitimate tab can still redeem it) but counts toward a cap of 5 attempts per code, after which the code is dead (so whoever holds a leaked code can burn the 5 attempts within its 60 seconds: a denial of that one login only, which then signs in again); a concurrent double redemption has exactly one winner. A success is the same token pair as any staff sign-in: no longer-lived token and no role from an IdP group. 404 FEATURE_OFF while `auth.orgSso` is off; 422 VALIDATION_FAILED for a body that is not `{code, verifier}`; 429 RATE_LIMITED per code, and per source address (see `startStaffSso`). No Idempotency-Key: the code is single use by design.
          */
         readonly post: operations["exchangeStaffSso"];
         readonly delete?: never;
@@ -5865,6 +5885,24 @@ export interface components {
         readonly AdminAssistantClientDecision: {
             readonly clientId: string;
             readonly reason: string;
+        };
+        readonly AdminAssistantClientGrant: {
+            /**
+             * Format: date-time
+             * @description When the grant ended; present only when it did
+             */
+            readonly endedAt?: string;
+            /** Format: date-time */
+            readonly grantedAt: string;
+            /** Format: uuid */
+            readonly partyId: string;
+            readonly scopes: readonly string[];
+            /** @enum {string} */
+            readonly state: "active" | "ended";
+        };
+        readonly AdminAssistantClientGrantPage: {
+            readonly items: readonly components["schemas"]["AdminAssistantClientGrant"][];
+            readonly nextCursor?: string;
         };
         readonly AdminComplaint: {
             /** Format: date-time */
@@ -9562,6 +9600,32 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminAssistantClientGrants: {
+        readonly parameters: {
+            readonly query: {
+                readonly clientId: string;
+                readonly cursor?: string;
+                readonly limit?: number;
+                readonly state?: "active" | "ended";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of grants */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminAssistantClientGrantPage"];
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };

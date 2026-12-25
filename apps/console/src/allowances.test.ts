@@ -14,6 +14,8 @@ vi.mock('next/headers', () => ({
   headers: async () => ({ get: (n: string) => (n === 'x-zuz-console-landing' ? state.landing : n === 'x-zuz-console-access' ? state.access : null) }),
   cookies: async () => ({ get: () => undefined }),
 }));
+const passkey = vi.hoisted(() => ({ stepUp: vi.fn(async () => false) }));
+vi.mock('../app/step-up-flow.ts', () => ({ passkeyStepUp: passkey.stepUp }));
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: state.push, refresh: state.refresh }),
   redirect: (to: string) => {
@@ -25,8 +27,11 @@ vi.mock('next/navigation', () => ({
 }));
 
 import SchedulePage from '../app/allowances/[scheduleId]/page.tsx';
+import { runAllowance } from '../app/allowances/actions.ts';
+import { NewSchedule } from '../app/allowances/Allowances.tsx';
+import { RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
-import { canApprove, checkSchedule, needsSecondApprover, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
+import { canApprove, checkSchedule, needsSecondApprover, createSchedule, earlierRun, executeRun, previewRun, rowsTotal, runDates, stoppedWhileWaiting, stopSchedule, type Result, type RunDeps, type RunResult, type RunSummary, type ScheduleDeps, type ScheduleDraft, type ScheduleRequest } from './allowances.ts';
 import { COPY, localeFrom, t, type CopyKey, type Locale } from './i18n.ts';
 import { encodeLanding } from './session.ts';
 
@@ -68,10 +73,21 @@ describe('I07 allowances (T-0610)', () => {
   });
 
   it('the requester sees no Approve on their own run; a second finance member does; staff never do', () => {
-    expect(canApprove(summary({ requestedByMe: true }), 'finance')).toBe(false);
-    expect(canApprove(summary(), 'finance')).toBe(true);
-    expect(canApprove(summary(), 'staff')).toBe(false);
-    expect(canApprove(summary({ status: 'completed' }), 'finance')).toBe(false);
+    const active = [{ id: SCHEDULE }];
+    expect(canApprove(summary({ requestedByMe: true }), 'finance', active)).toBe(false);
+    expect(canApprove(summary(), 'finance', active)).toBe(true);
+    expect(canApprove(summary(), 'staff', active)).toBe(false);
+    expect(canApprove(summary({ status: 'completed' }), 'finance', active)).toBe(false);
+  });
+
+  it('a waiting run is offered for approval only while its schedule is active; a stopped one is said to be stopped', () => {
+    const active = [{ id: SCHEDULE }];
+    const stopped = [{ id: 'another' }];
+    expect([canApprove(summary(), 'finance', active), stoppedWhileWaiting(summary(), active)]).toEqual([true, false]);
+    expect([canApprove(summary(), 'finance', stopped), stoppedWhileWaiting(summary(), stopped)]).toEqual([false, true]);
+    expect(canApprove(summary(), 'finance', [])).toBe(false);
+    // A run that no longer waits says nothing of the schedule.
+    expect(stoppedWhileWaiting(summary({ status: 'completed' }), stopped)).toBe(false);
   });
 
   it('a run takes one step-up and retries once with the same key; a cancelled step-up pays nothing', async () => {
@@ -180,7 +196,7 @@ describe('a new schedule takes a step-up (T-1886, REQ-AUTH-006)', () => {
     const { deps, calls } = fake(false);
     expect(await createSchedule(deps, draft, 'IL')).toEqual({ kind: 'cancelled' });
     expect(calls).toEqual({ create: ['key-1'], stepUp: 1 });
-    for (const l of ['en', 'he'] as const) expect(t('allowances.stepUp.cancelled', l)).toBeTruthy();
+    for (const l of ['en', 'he'] as const) expect(t('allowances.stepUp.cancelled.schedule', l)).toBeTruthy();
   });
 });
 
@@ -343,5 +359,85 @@ describe('stop (T-1812, REQ-INS-003)', () => {
 
   it('a call that never reaches the console server is an unknown outcome', async () => {
     expect(await stopSchedule({ stop: () => Promise.reject(new Error('network')) }, SCHEDULE)).toEqual({ kind: 'unknown' });
+  });
+});
+
+describe('what a run and a new schedule say (T-2211, REQ-INS-003/004)', () => {
+  const API = 'http://api.example/v1/institutions/i1';
+  type Reply = { status: number; body: unknown; raw?: string } | 'down';
+  const problem = (status: number, code: string, extra: Record<string, unknown> = {}): Reply => ({ status, body: { type: 't', title: 't', status, code, detail: 'words of the API', ...extra } });
+  let replies: Reply[] = [];
+
+  beforeEach(() => {
+    replies = [];
+    state.access = 'access-tok';
+    state.refresh.mockReset();
+    passkey.stepUp.mockClear();
+    state.landing = encodeLanding({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role: 'finance', paymentReference: 'ZUZ-7M4QX2HD' });
+    vi.stubEnv('CONSOLE_ENVIRONMENT', 'local');
+    vi.stubEnv('CONSOLE_API_URL', 'http://api.example/v1');
+    vi.stubGlobal('fetch', async (url: unknown, init?: RequestInit) => {
+      const dryRun = String(url) === `${API}/allowance-runs` && String(init?.body).includes('"dryRun":true');
+      const r: Reply | undefined = dryRun ? { status: 200, body: preview(['20000'], '20000') } : replies.shift();
+      if (!r || r === 'down') throw new TypeError('fetch failed');
+      return new Response(r.raw ?? JSON.stringify(r.body), { status: r.status });
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  const run = () => executeRun({ preview: async () => ({ ok: false, code: 'NOT_FOUND' }), run: runAllowance, stepUp: async () => true, newKey: () => 'key-00000001' }, SCHEDULE, '2026-11-20');
+
+  it.each<[string, Reply]>([
+    ['no answer', 'down'],
+    ['a 503', problem(503, 'PROVIDER_UNAVAILABLE')],
+    ['a 500', problem(500, 'INTERNAL')],
+    ['a 502 that is not the API\'s own words', { status: 502, body: null, raw: '<html>Bad gateway</html>' }],
+    ['a request time-out', problem(408, 'VALIDATION_FAILED')],
+    ['the same run still paying', problem(409, 'IDEMPOTENCY_CONFLICT', { reason: 'run_in_progress' })],
+    // A conflict with no reason can come of another start or approval of this run, which may be paying.
+    ['a conflict that gives no reason', problem(409, 'IDEMPOTENCY_CONFLICT')],
+    ['a conflict that is not the API\'s own words', { status: 409, body: null, raw: '<html>Conflict</html>' }],
+  ])('a run with %s has an outcome that is not confirmed', async (_name, reply) => {
+    replies = [reply];
+    expect(await run()).toEqual({ kind: 'unknown' });
+  });
+
+  it.each([[422, 'VALIDATION_FAILED'], [403, 'FORBIDDEN'], [429, 'RATE_LIMITED'], [401, 'UNAUTHENTICATED']] as const)('a run the API refused with %i %s is that refusal', async (status, code) => {
+    replies = [problem(status, code)];
+    expect(await run()).toEqual({ kind: 'error', code });
+  });
+
+  it('a run whose call to the console server fails is not confirmed; a passkey call that fails paid nothing', async () => {
+    const deps = (over: Partial<RunDeps>): RunDeps => ({ ...fakeDeps().deps, ...over });
+    expect(await executeRun(deps({ run: () => Promise.reject(new Error('network')) }), SCHEDULE, '2026-11-20')).toEqual({ kind: 'unknown' });
+    expect(await executeRun(deps({ run: async () => ({ ok: false, code: 'STEP_UP_REQUIRED' }), stepUp: () => Promise.reject(new Error('network')) }), SCHEDULE, '2026-11-20')).toEqual({ kind: 'cancelled' });
+  });
+
+  it.each(['en', 'he'] as const)('a cancelled passkey says the schedule was not created, and for a run that nothing was paid (%s)', async (locale) => {
+    const press = (id: string) =>
+      act(async () => {
+        fireEvent.click(screen.getByTestId(id));
+      });
+    replies = [problem(401, 'STEP_UP_REQUIRED')];
+    render(createElement(NewSchedule, { market: 'IL', today: '2026-11-10', locale }));
+    fireEvent.change(screen.getByTestId('schedule-name'), { target: { value: 'Weekly' } });
+    fireEvent.change(screen.getByTestId('schedule-amountText'), { target: { value: '150' } });
+    await press('schedule-submit');
+    expect(screen.getByTestId('schedule-cancelled').textContent).toBe(COPY[locale]['allowances.stepUp.cancelled.schedule']);
+    cleanup();
+
+    replies = [problem(401, 'STEP_UP_REQUIRED')];
+    render(createElement(RunPanel, { scheduleId: SCHEDULE, defaultDate: '2026-11-20', locale, canRun: true, runs: [] }));
+    await press('run-preview');
+    await press('run-go');
+    expect(screen.getByTestId('run-cancelled').textContent).toBe(COPY[locale]['allowances.stepUp.cancelled']);
+    expect(passkey.stepUp).toHaveBeenCalledTimes(2);
+    expect(COPY.en['allowances.stepUp.cancelled.schedule']).toMatch(/schedule was not created/);
+    expect(COPY.en['allowances.stepUp.cancelled.schedule']).not.toMatch(/paid/i);
+    expect(COPY.en['allowances.stepUp.cancelled']).toMatch(/Nothing was paid/);
   });
 });

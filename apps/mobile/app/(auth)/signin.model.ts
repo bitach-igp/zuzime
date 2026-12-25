@@ -1,13 +1,13 @@
 // M03 sign in / sign up view model (T-0113). Passkey is the default credential (REQ-AUTH-002); the
 // OTP path exists for sign-up and recovery only (REQ-AUTH-001, REQ-AUTH-003). Pure over injected deps.
-import { errorIs, problemOf, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi, type SocialApi, type SocialProvider } from '../../src/api.ts';
+import { errorIs, problemOf, subjectOf, type AuthApi, type LegalApi, type OtpPurpose, type RecipientProfileApi, type SocialApi, type SocialProvider } from '../../src/api.ts';
 import type { BrowserSignIn } from '../../src/browser-sign-in.ts';
 import { routeIfPending, type ConsentGate } from '../../src/consent.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, type Router } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled, type Authenticator } from '../../src/passkeys.ts';
-import type { Session } from '../../src/session.ts';
+import type { Session, TokenPair } from '../../src/session.ts';
 import { PROFILE_HREF, routeIfProfileUnset } from './profile.model.ts';
 
 export type SignInMode = 'passkey' | 'recovery' | 'signup' | 'verify' | 'locked' | 'enrol' | 'done';
@@ -63,6 +63,8 @@ export interface SignInDeps {
   /** Apple and Google (T-1919). Without both of these no button shows and nothing is asked. */
   social?: SocialApi | undefined;
   browser?: BrowserSignIn | undefined;
+  /** Ends the server session of a pair that is not used (T-2202). */
+  endSession?: ((refreshToken: string) => Promise<unknown>) | undefined;
 }
 
 /** How long the model waits for the flag answer before it is ignored. */
@@ -100,6 +102,10 @@ export interface SignInModel {
   resendCode(): Promise<void>;
   submitCode(): Promise<void>;
   createPasskey(): Promise<void>;
+  /** Goes on from the words about a hold (T-2202): consent, profile, home. */
+  continueAfterHold(): void;
+  /** The screen is gone, so there is no Continue to press: a step owed is not held back. */
+  leave(): void;
 }
 
 export function createSignInModel(deps: SignInDeps): SignInModel {
@@ -133,13 +139,50 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
       .then((listed) => store.patch({ socialOffered: SOCIAL_BUTTONS.every((p) => listed.includes(p)) }))
       .catch(() => undefined);
   }
-  // Each flow has a number: what an earlier one brings is dropped, a token pair included.
+  // Each flow has a number: what an earlier one brings is dropped, and a token pair's session is ended.
   let socialFlow = 0;
   const endSocial = () => {
     if (store.get().socialRunning === undefined) return;
     socialFlow += 1;
     browser?.end();
     store.patch({ socialRunning: undefined });
+  };
+
+  /** The last request out that can sign a member in: an unused pair is ended only once it has answered. */
+  let wayIn: Promise<unknown> = Promise.resolve();
+  const asWayIn = <T,>(request: Promise<T>): Promise<T> => {
+    wayIn = request;
+    return request;
+  };
+  const endUnused = async (unused: TokenPair): Promise<void> => {
+    try {
+      await wayIn.catch(() => undefined);
+      // The server ends every session of the member on this device, so a member signed in here keeps theirs (as in sign-out.ts).
+      const now = deps.session.current();
+      if (now) {
+        const [was, is] = [subjectOf(unused.accessToken), subjectOf(now.accessToken)];
+        if (was === undefined || is === undefined || was === is) return;
+      }
+      await deps.endSession?.(unused.refreshToken);
+    } catch {
+      // nothing on the screen depends on it
+    }
+  };
+  /** The steps owed after a sign-in that answered a hold, until Continue. */
+  let afterHold: (() => void) | undefined;
+  let gone = false;
+  const goOnAfterHold = () => {
+    const goOn = afterHold;
+    if (!goOn) return;
+    afterHold = undefined;
+    // The session can end while the words are read: then there is nothing to go on to.
+    if (deps.session.accessToken() === undefined) return backToPasskey();
+    store.patch({ busy: true });
+    goOn();
+  };
+  const backToPasskey = () => {
+    afterHold = undefined;
+    store.set({ ...start, referralFieldShown: fieldShown(), socialOffered: store.get().socialOffered });
   };
 
   const fail = (error: CopyKey, extra: Partial<SignInState> = {}) => store.patch({ busy: false, error, ...extra });
@@ -163,39 +206,68 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
   const finish = (tokens: { accessToken: string; refreshToken: string; accessExpiresAt: string; restrictedUntil?: string }) => {
     const done = deps.finishing?.();
     deps.session.signIn(tokens);
-    store.patch({ mode: 'done', busy: false, socialRunning: undefined, error: undefined, recoveryHold: tokens.restrictedUntil !== undefined, code: '' });
+    const held = tokens.restrictedUntil !== undefined;
+    store.patch({ mode: 'done', busy: false, socialRunning: undefined, error: undefined, recoveryHold: held, code: '' });
     // Signed in either way (a restricted recovery included). The order is consent (if owed), then the profile (if unset and
     // the flag is on), then home, and so KYC and money. A pending consent returns to the profile screen, which skips itself
     // when there is nothing to ask; no step sends the member back to an earlier one. "Home" here is "/": the root layout
-    // decides where that leads (T-1975).
+    // decides where that leads (T-1975). A hold is read first: the order starts at Continue (T-2202).
     const profile = deps.profile;
     const goHome = () => {
       deps.router.replace(home);
       done?.();
     };
     const next = (): void => void (profile ? routeIfProfileUnset({ profile, router: deps.router }, home).then((routed) => (routed ? done?.() : goHome())) : goHome());
-    if (deps.legal && deps.gate) void routeIfPending({ legal: deps.legal, router: deps.router, gate: deps.gate }, profile ? href(PROFILE_HREF, { returnTo: home }) : home).then((routed) => (routed ? done?.() : next()));
-    else next();
+    const walk = () => {
+      if (deps.legal && deps.gate) void routeIfPending({ legal: deps.legal, router: deps.router, gate: deps.gate }, profile ? href(PROFILE_HREF, { returnTo: home }) : home).then((routed) => (routed ? done?.() : next()));
+      else next();
+    };
+    if (held && !gone) afterHold = walk;
+    else walk();
+  };
+
+  const signInWithPasskey = async (): Promise<void> => {
+    store.patch({ busy: true, error: undefined });
+    try {
+      const start = await deps.api.authenticatePasskey({});
+      if (!start.options) return fail('common.error.generic');
+      const response = await deps.authenticator.get(start.options);
+      const done = await deps.api.authenticatePasskey({ response });
+      if (!done.tokens) return fail('common.error.generic');
+      finish(done.tokens);
+    } catch (e) {
+      if (e instanceof PasskeyCancelled) return fail('signin.error.cancelled');
+      if (e instanceof NoPasskey) return fail('signin.error.noPasskey');
+      fail(apiFailure(e));
+    }
+  };
+
+  const createPasskey = async (): Promise<void> => {
+    store.patch({ busy: true, error: undefined });
+    try {
+      // A recovery verification's otp-session enrols through the recovery ceremony (REQ-AUTH-003).
+      const { purpose, referralCode } = store.get();
+      // The name goes both times: the server takes it from the request that brings the response.
+      const named = { purpose, ...(deps.deviceName ? { deviceName: deps.deviceName } : {}) };
+      const first = await deps.api.registerPasskey(named);
+      if (!first.options) return fail('verify.passkey.failed');
+      const response = await deps.authenticator.create(first.options);
+      // A referral code rides only on a brand-new account's last step; a recovery never carries one.
+      const done = await deps.api.registerPasskey({ ...named, response, ...(purpose === 'register' && referralCode ? { referralCode } : {}) });
+      if (!done.tokens) return fail('verify.passkey.failed');
+      finish(done.tokens);
+    } catch (e) {
+      if (e instanceof PasskeyCancelled) return fail('verify.passkey.failed');
+      fail(apiFailure(e));
+    }
   };
 
   return {
     store,
 
-    async signInWithPasskey() {
+    signInWithPasskey() {
       endSocial();
-      store.patch({ busy: true, error: undefined });
-      try {
-        const start = await deps.api.authenticatePasskey({});
-        if (!start.options) return fail('common.error.generic');
-        const response = await deps.authenticator.get(start.options);
-        const done = await deps.api.authenticatePasskey({ response });
-        if (!done.tokens) return fail('common.error.generic');
-        finish(done.tokens);
-      } catch (e) {
-        if (e instanceof PasskeyCancelled) return fail('signin.error.cancelled');
-        if (e instanceof NoPasskey) return fail('signin.error.noPasskey');
-        fail(apiFailure(e));
-      }
+      return asWayIn(signInWithPasskey());
     },
 
     async continueWith(provider) {
@@ -208,8 +280,9 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
         const back = await browser.run(async (challenge) => (await social.start({ provider, challenge })).url);
         if (flow !== socialFlow) return;
         if (back.status === 'code') {
-          const { tokens } = await social.exchange({ code: back.code, verifier: back.verifier });
-          if (flow !== socialFlow) return;
+          const { tokens } = await asWayIn(social.exchange({ code: back.code, verifier: back.verifier }));
+          // Another way in was chosen meanwhile: the pair is not used.
+          if (flow !== socialFlow) return void endUnused(tokens);
           return finish(tokens);
         }
         if (back.status !== 'cancelled') error = `signin.social.${back.status}`;
@@ -230,9 +303,7 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
       store.patch({ mode: 'signup', purpose: 'register', error: undefined, code: '' });
     },
 
-    backToPasskey() {
-      store.set({ ...start, referralFieldShown: fieldShown(), socialOffered: store.get().socialOffered });
-    },
+    backToPasskey,
 
     setPhone(phone) {
       store.patch({ phone, error: undefined });
@@ -286,22 +357,13 @@ export function createSignInModel(deps: SignInDeps): SignInModel {
       }
     },
 
-    async createPasskey() {
-      store.patch({ busy: true, error: undefined });
-      try {
-        // A recovery verification's otp-session enrols through the recovery ceremony (REQ-AUTH-003).
-        const { purpose, referralCode } = store.get();
-        const first = await deps.api.registerPasskey({ purpose, ...(deps.deviceName ? { deviceName: deps.deviceName } : {}) });
-        if (!first.options) return fail('verify.passkey.failed');
-        const response = await deps.authenticator.create(first.options);
-        // A referral code rides only on a brand-new account's last step; a recovery never carries one.
-        const done = await deps.api.registerPasskey({ purpose, response, ...(purpose === 'register' && referralCode ? { referralCode } : {}) });
-        if (!done.tokens) return fail('verify.passkey.failed');
-        finish(done.tokens);
-      } catch (e) {
-        if (e instanceof PasskeyCancelled) return fail('verify.passkey.failed');
-        fail(apiFailure(e));
-      }
+    createPasskey: () => asWayIn(createPasskey()),
+
+    continueAfterHold: goOnAfterHold,
+
+    leave() {
+      gone = true;
+      goOnAfterHold();
     },
   };
 }

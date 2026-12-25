@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { codeOf, institutionApi } from '../../src/api.ts';
-import { canApprove, cohortText, fmt, type RunSummary, type Schedule } from '../../src/allowances.ts';
+import { canApprove, cohortText, fmt, stoppedWhileWaiting, type RunSummary, type Schedule } from '../../src/allowances.ts';
 import { getConfig } from '../../src/config.ts';
 import { t } from '../../src/i18n.ts';
 import { requestContext } from '../../src/request.ts';
@@ -53,7 +53,8 @@ export default async function AllowancesPage() {
           <div className="muted">{t('allowances.paid', locale, { paid: r.paid, failed: r.failed, paidTotal: fmt(r.paidTotal, locale), total: fmt(r.total, locale) })}</div>
           {r.requestedBy ? <div className="muted">{t('allowances.requestedBy', locale, { name: r.requestedBy.displayName })}</div> : null}
           {r.approvedBy.length ? <div className="muted">{t('allowances.approvedBy', locale, { names: r.approvedBy.map((a) => a.displayName).join(', ') })}</div> : null}
-          {canApprove(r, landing.role) ? <ApproveButton scheduleId={r.scheduleId} runDate={r.runDate} locale={locale} /> : null}
+          {stoppedWhileWaiting(r, schedules) ? <div className="muted" data-testid="run-stopped">{t('allowances.run.stopped', locale)}</div> : null}
+          {canApprove(r, landing.role, schedules) ? <ApproveButton scheduleId={r.scheduleId} runDate={r.runDate} locale={locale} /> : null}
         </div>
       ))}
     </>

@@ -12,10 +12,10 @@ const SSO_LINK_KEY = 'zuz_console_sso_link';
 /** Where the API's callback sends the browser on: {CONSOLE_WEB_ORIGIN}/sso/return (apps/api main.ts). */
 export const SSO_RETURN_PATH = '/sso/return';
 
-/** What a page says of a sign-in that did not happen. None of them gives a reason. */
-export type SsoError = 'refused' | 'unavailable' | 'off';
+/** What a page says of a sign-in that did not happen. None of them gives a reason; `tooMany` is the API's limit on tries. */
+export type SsoError = 'refused' | 'unavailable' | 'off' | 'tooMany';
 /** What the team page says of a link that did not start. */
-export type LinkError = SsoError | 'already' | 'tooMany' | 'cancelled' | 'signed_out';
+export type LinkError = SsoError | 'already' | 'cancelled' | 'signed_out';
 export type SsoResult<T = object, E = SsoError> = ({ ok: true } & T) | { ok: false; error: E };
 
 const base64url = (bytes: Uint8Array): string => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '');

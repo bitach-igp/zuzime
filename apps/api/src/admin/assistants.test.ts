@@ -6,6 +6,8 @@
 // nothing, and the audit entry names the role that allows the action.
 // T-2172 (TST-AGT-001, TST-AGT-006, TST-ADM-005): a block and a staff revoke decline the pending proposals of the grants they end, and
 // their audit entries name the allowing role and the number declined.
+// T-2190 (TST-AGT-001, TST-ADM-005; REQ-AGT-001, REQ-ADM-005): staff read which members gave one client access, newest first, in pages;
+// each read writes one audit entry with the client and the number shown.
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair, type CryptoKey } from 'jose';
@@ -481,5 +483,166 @@ describe('a staff revoke of one grant (T-1874)', () => {
     expect(body.audit.map((a) => a.action)).toContain('agent.grant.revoke');
     const text = JSON.stringify(await rows());
     for (const secret of [mine.access, mine.refresh, theirs.access, theirs.refresh, 'Helper at']) expect(text).not.toContain(secret);
+  });
+});
+
+describe('the grants of one client (T-2190)', () => {
+  const PAGED = 'https://paged.example/c';
+  const NEIGHBOUR = 'https://neighbour.example/c';
+  const at = (minutes: number) => new Date(NOW.getTime() - minutes * 60_000);
+  interface Seeded {
+    partyId: string;
+    state: 'active' | 'ended';
+    scopes: string[];
+    grantedAt: string;
+    endedAt?: string;
+  }
+  /** Newest first; the second and third were given in one instant, so the row id decides between them. */
+  let seeded: Seeded[];
+  /** Staff made here: one label per read role. */
+  const staffIn = (label: string, roles: readonly string[]) => staffFor(db, label, roles, { key: consoleKey, now: NOW });
+
+  async function seed(clientId: string, id: string, given: Date, ended?: Date, scopes = ['balances:read']): Promise<Seeded> {
+    const partyId = uuidv7(NOW);
+    await db.query('insert into agent.grant (id, client_id, party_id, scopes, status, created_at, last_used_at, revoked_at) values ($1, $2, $3, $4, $5, $6, $7, $8)', [id, clientId, partyId, scopes, ended ? 'revoked' : 'active', given, NOW, ended ?? null]);
+    return { partyId, state: ended ? 'ended' : 'active', scopes, grantedAt: given.toISOString(), ...(ended ? { endedAt: ended.toISOString() } : {}) };
+  }
+  const uuid = (n: number) => `00000000-0000-7000-8000-${String(n).padStart(12, '0')}`;
+  const url = (clientId: string, query: Record<string, string> = {}) => `/v1/admin/assistant-clients/grants?${new URLSearchParams({ clientId, ...query })}`;
+  const read = (clientId: string, query: Record<string, string> = {}, who: TestStaff = cora) => asStaff(who, 'GET', url(clientId, query));
+  const page = async (clientId: string, query: Record<string, string> = {}) => (await read(clientId, query)).body as { items: Seeded[]; nextCursor?: string };
+  const reads = async () => (await db.query<{ actor_id: string; actor_role: string; action: string; subject: string; reason: string; payload: Record<string, unknown> }>(`select actor_id, actor_role, action, subject, reason, payload from audit.entry where action = 'agent.client.grants.read' order by seq`)).rows;
+
+  beforeAll(async () => {
+    await addClient(PAGED);
+    await addClient(NEIGHBOUR);
+    // Inserted out of order, so the order answered is the query's own.
+    const second = await seed(PAGED, uuid(3), at(20), at(5), ['balances:read', 'p2p:propose']);
+    const fourth = await seed(PAGED, uuid(1), at(40), at(30));
+    const first = await seed(PAGED, uuid(2), at(10));
+    const fifth = await seed(PAGED, uuid(5), at(50));
+    const third = await seed(PAGED, uuid(4), at(20));
+    await seed(NEIGHBOUR, uuid(6), at(1));
+    // uuid(4) sorts above uuid(3), both given at the same instant.
+    seeded = [first, third, second, fourth, fifth];
+  });
+
+  it('lists the grants of that client only, newest first, with the person id, the state, the scopes and the times and nothing else', async () => {
+    const r = await read(PAGED);
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ items: seeded });
+  });
+
+  it('pages through them in the same order, without a repeat or a gap', async () => {
+    for (const limit of [1, 2, 5]) {
+      const got: Seeded[] = [];
+      let cursor: string | undefined;
+      do {
+        const p = await page(PAGED, { limit: String(limit), ...(cursor ? { cursor } : {}) });
+        expect(p.items.length).toBeLessThanOrEqual(limit);
+        got.push(...p.items);
+        cursor = p.nextCursor;
+      } while (cursor);
+      expect(got, `limit ${limit}`).toEqual(seeded);
+    }
+  });
+
+  it('answers 50 to a page unless asked, and at most 100', async () => {
+    const many = 'https://crowd.example/c';
+    await addClient(many);
+    for (let n = 0; n < 101; n++) await seed(many, uuid(1000 + n), at(n));
+    const usual = await page(many);
+    expect([usual.items.length, typeof usual.nextCursor]).toEqual([50, 'string']);
+    const most = await page(many, { limit: '100' });
+    expect([most.items.length, typeof most.nextCursor]).toEqual([100, 'string']);
+    expect((await page(many, { limit: '100', cursor: most.nextCursor! })).items).toHaveLength(1);
+    for (const limit of ['0', '101', '1.5', 'many', '']) expect((await read(many, { limit })).body, limit).toMatchObject({ code: 'VALIDATION_FAILED', status: 422 });
+  });
+
+  it('filters by state, through the pages too, and refuses another value', async () => {
+    const active = seeded.filter((g) => g.state === 'active');
+    expect((await page(PAGED, { state: 'active' })).items).toEqual(active);
+    expect((await page(PAGED, { state: 'ended' })).items).toEqual(seeded.filter((g) => g.state === 'ended'));
+    const one = await page(PAGED, { state: 'active', limit: '1' });
+    expect((await page(PAGED, { state: 'active', limit: '5', cursor: one.nextCursor! })).items).toEqual(active.slice(1));
+    for (const state of ['revoked', 'gone', '']) expect((await read(PAGED, { state })).body, state).toMatchObject({ code: 'VALIDATION_FAILED', status: 422 });
+  });
+
+  it('refuses a missing or oversized client id and a cursor this API did not give, and records nothing', async () => {
+    const before = await reads();
+    const forged = (text: string) => Buffer.from(text).toString('base64url');
+    const bad = [
+      '/v1/admin/assistant-clients/grants',
+      url(''),
+      url('x'.repeat(2049)),
+      url(PAGED, { cursor: '' }),
+      url(PAGED, { cursor: 'nonsense' }),
+      url(PAGED, { cursor: forged(`${NOW.toISOString()}|not-an-id`) }),
+      url(PAGED, { cursor: forged(`2026-13-40T99:00:00.000Z|${uuid(1)}`) }),
+      url(PAGED, { cursor: forged(`2026-11-10T09:00:00Z|${uuid(1)}`) }),
+      url(PAGED, { cursor: forged(`${NOW.toISOString()}|${uuid(1)}|more`) }),
+    ];
+    for (const u of bad) expect((await asStaff(cora, 'GET', u)).body, u.slice(0, 120)).toMatchObject({ code: 'VALIDATION_FAILED', status: 422 });
+    expect(await reads()).toEqual(before);
+  });
+
+  it('serves each role that reads the client list, and audits each read under it (TST-ADM-005)', async () => {
+    for (const role of ['support', 'ops', 'finance', 'compliance', 'admin']) {
+      const who = await staffIn(`grants-${role}`, [role]);
+      const before = (await reads()).length;
+      expect((await read(PAGED, {}, who)).status, role).toBe(200);
+      expect((await reads()).slice(before), role).toEqual([{ actor_id: who.staffId, actor_role: role, action: 'agent.client.grants.read', subject: PAGED, reason: expect.any(String), payload: { shown: 5 } }]);
+    }
+  });
+
+  it('refuses a staff member with no role, a member token and no token, and records nothing', async () => {
+    const before = await reads();
+    const none = await read(PAGED, {}, await staffIn('grants-nobody', []));
+    expect(none.body).toMatchObject({ code: 'FORBIDDEN', status: 403 });
+    expect((await asMember(dana, 'GET', url(PAGED))).body).toMatchObject({ code: 'FORBIDDEN', status: 403 });
+    expect((await dispatch(app, { method: 'GET', url: url(PAGED), headers: {}, rawBody: '', now: NOW })).status).toBe(401);
+    expect(await reads()).toEqual(before);
+  });
+
+  it('writes one audit entry for each read, with the number shown on that page', async () => {
+    const before = (await reads()).length;
+    await page(PAGED, { limit: '2' });
+    await page(PAGED, { state: 'ended' });
+    expect((await reads()).slice(before).map((r) => [r.subject, r.payload])).toEqual([[PAGED, { shown: 2 }], [PAGED, { shown: 2 }]]);
+    expect(await app.services.audit.verify()).toMatchObject({ ok: true });
+  });
+
+  it('an unknown client is an empty list, and the read is recorded', async () => {
+    const before = (await reads()).length;
+    const r = await read('https://nobody.example/c');
+    expect([r.status, r.body]).toEqual([200, { items: [] }]);
+    expect((await reads()).slice(before).map((x) => [x.subject, x.payload])).toEqual([['https://nobody.example/c', { shown: 0 }]]);
+  });
+
+  it('answers no grant when its audit entry cannot be written', async () => {
+    await db.query(`create function audit.refuse() returns trigger language plpgsql as $$ begin raise exception 'injected'; end $$`);
+    await db.query('create trigger refuse before insert on audit.entry for each row execute function audit.refuse()');
+    try {
+      const r = await read(PAGED);
+      expect(r.status).toBe(500);
+      for (const g of seeded) expect(JSON.stringify(r.body)).not.toContain(g.partyId);
+    } finally {
+      await db.query('drop trigger refuse on audit.entry');
+      await db.query('drop function audit.refuse()');
+    }
+  });
+
+  it('the grants a block ended are listed as ended at that time (TST-AGT-001)', async () => {
+    const clientId = 'https://blocked-later.example/oauth/client.json';
+    const LATER = new Date(NOW.getTime() + 90_000);
+    await connect(dana, clientId);
+    await connect(avi, clientId);
+    expect((await page(clientId, { state: 'ended' })).items).toEqual([]);
+    expect((await asStaff(cora, 'POST', '/v1/admin/assistant-clients/block', { clientId, reason: 'Reported by members' }, {}, LATER)).status).toBe(200);
+    expect((await page(clientId, { state: 'active' })).items).toEqual([]);
+    const ended = (await page(clientId, { state: 'ended' })).items;
+    const expected = (partyId: string) => ({ partyId, state: 'ended', scopes: ['balances:read', 'p2p:propose'], grantedAt: NOW.toISOString(), endedAt: LATER.toISOString() });
+    expect(ended).toHaveLength(2);
+    expect(ended).toEqual(expect.arrayContaining([expected(dana.partyId), expected(avi.partyId)]));
   });
 });

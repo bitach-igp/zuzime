@@ -115,7 +115,7 @@ export default async function Home() {
           <dd>{landing.institution.market}</dd>
           <dt>{t('home.paymentReference', locale)}</dt>
           <dd>
-            <code data-testid="payment-reference">{landing.paymentReference}</code>
+            <code dir="ltr" data-testid="payment-reference">{landing.paymentReference}</code>
             <span className="muted"> · {t('home.paymentReference.hint', locale)}</span>
           </dd>
         </dl>
