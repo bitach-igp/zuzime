@@ -9,7 +9,7 @@ import { ApiError, createClient, type Client, type Schemas } from '@zuz/sdk';
 import type { StaffSigner } from '../auth/staff-token.ts';
 import type { Market } from '@zuz/ports';
 import { gatesFor } from '../providers/release-gates.ts';
-import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow, AddonResolutionOutcomeUnknownError, type AddonOrderDetail, type AddonOrderRow, type AddonResolutionRow } from './types.ts';
+import { AdminDataError, CreditLimitOutcomeUnknownError, FxOutcomeUnknownError, InstitutionOutcomeUnknownError, StaffOutcomeUnknownError, RiskTierBlockedError, RiskTierOutcomeUnknownError, ComplianceOutcomeUnknownError, LedgerCorrectionOutcomeUnknownError, KybChecksOffError, KybOutcomeUnknownError, PayoutOutcomeUnknownError, WebhookReplayOutcomeUnknownError, AssistantClientOutcomeUnknownError, AgentGrantOutcomeUnknownError, type AssistantClientDecision, type AssistantClientRow, type AssistantClientStatus, type WebhookAttemptRow, type WebhookDeliveryRow, type AdminActor, type AdminData, type Alert, type Complaint, type CreditLimitRow, type CreditProposalRow, type CustomerRecord, type CustomerSummary, type Deposit, type GrantCall, type FlagState, type FxRateRow, type InstitutionDetail, type InstitutionRow, type InstitutionStaffRow, type StaffGrantRow, type KybStatus, type KybView, type LegalInForce, type LegalOverview, type LedgerCorrectionRow, type LedgerJournal, type LegalProposalRow, type OpsCase, type PayoutAccountRow, type PlanVersionRow, type PriceRuleRow, type ProviderBinding, type RaiseBlock, type Risk, type RiskTierProposalRow, type RiskTierRecord, type StaffChangeRow, type StaffMemberRow, type FxConversionEndRow, AddonResolutionOutcomeUnknownError, type AddonOrderDetail, type AddonOrderRow, type AddonResolutionRow, ClosureRefundOutcomeUnknownError, type ClosureRefundDetail, type ClosureRefundResolutionRow } from './types.ts';
 
 /** Every market the club knows; the console serves only those with an API URL (`httpAdminData(...).markets`). */
 export const MARKETS: readonly Market[] = ['IL', 'US'];
@@ -492,14 +492,66 @@ const addonWrite = async (orderId: string, asked: (r: Schemas['AdminAddonResolut
     return mapError(e);
   }
 };
+/** A closure refund (T-2135), field by field. */
+const closureRefundDetail = (r: Schemas['AdminClosureRefund']): Omit<ClosureRefundDetail, 'market'> => {
+  if (!r?.id || !r.state) throw new Error('The answer was not a refund');
+  const p = r.proposal;
+  return {
+    id: r.id,
+    partyId: r.partyId,
+    loadTransferId: r.loadTransferId,
+    amount: fromWire(r.amount),
+    sourceAmount: fromWire(r.sourceAmount),
+    state: r.state,
+    waitsByHand: r.waitsByHand,
+    createdAt: r.createdAt,
+    ...(r.failureCode ? { failureCode: r.failureCode } : {}),
+    ...(p ? { proposal: { id: p.id, outcome: p.outcome, ...(p.reference ? { reference: p.reference } : {}), ...(p.paidOn ? { paidOn: p.paidOn } : {}), requestedBy: p.requestedBy, expiresAt: p.expiresAt } } : {}),
+  };
+};
+/** The API's texts that are answered in words of their own (`admin/closure-refunds.ts`, `wallet/closure.ts`, `approvals/service.ts`). */
+const CLOSURE_REFUND_REFUSALS: Record<string, string> = {
+  'A proposal for this refund is open: it is approved or rejected first': 'open',
+  'The provider has this refund and may still pay it': 'payable',
+  'The refund does not wait to be paid by hand': 'not_waiting',
+  'The refund has moved on': 'moved',
+  'This Idempotency-Key was used for another proposal': 'key_used',
+  'Request already approved': 'decided',
+  'Request already rejected': 'decided',
+  'Request expired': 'decided',
+  'reference must not be an account or card number': 'reference_account',
+  'reference is 1 to 64 letters, digits, spaces, dots, hyphens and slashes': 'reference_shape',
+  'paidOn is a day from the day of the refund to today': 'paid_on_range',
+  'paidOn is the day it was paid, as yyyy-mm-dd': 'paid_on_format',
+  'reason must not quote an account or card number': 'reason_account',
+  'reason is required, at most 500 characters': 'reason_length',
+};
+/** A settlement write. Only the API's own refusal says what happened, and done is only the asked refund's answer that `asked` accepts. */
+const closureRefundWrite = async (refundId: string, asked: (r: Schemas['AdminClosureRefundResolution']) => boolean, write: (signal: AbortSignal) => Promise<Schemas['AdminClosureRefundResolution']>): Promise<ClosureRefundResolutionRow> => {
+  try {
+    const r = await write(AbortSignal.timeout(CREATE_TIMEOUT_MS));
+    if (!r?.id || r.refundId !== refundId.toLowerCase() || !asked(r)) throw new Error('The answer was not the one asked for');
+    return { id: r.id, status: r.status, outcome: r.outcome, refundState: r.refundState };
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status >= 500 || e.problem.title === 'Unexpected response') throw new ClosureRefundOutcomeUnknownError(e instanceof Error ? e.message : 'No answer');
+    if (e.status === 429) throw new AdminDataError('CONFLICT', e.message, 'rate');
+    if (e.problem.code === 'UNAUTHENTICATED') throw new AdminDataError('FORBIDDEN', e.message, 'session');
+    const detail = e.problem.detail ?? '';
+    if (detail === 'A different finance member decides this proposal') throw new AdminDataError('FORBIDDEN', e.message, 'own');
+    if (detail === 'This person already decided') throw new AdminDataError('SAME_APPROVER', e.message);
+    if (Object.hasOwn(CLOSURE_REFUND_REFUSALS, detail)) throw new AdminDataError(e.problem.code === 'VALIDATION_FAILED' ? 'INVALID' : 'CONFLICT', e.message, CLOSURE_REFUND_REFUSALS[detail]);
+    return mapError(e);
+  }
+};
+
 /** A read of them: anything but the API's own refusal is UNAVAILABLE. */
-const addonRead = async <T>(read: () => Promise<T>): Promise<T> => {
+const addonRead = async <T>(read: () => Promise<T>, unread = 'The add-on orders could not be read'): Promise<T> => {
   try {
     return await read();
   } catch (e) {
     if (e instanceof ApiError && e.status < 500 && e.problem.title !== 'Unexpected response') return mapError(e);
     if (e instanceof AdminDataError) throw e;
-    throw new AdminDataError('UNAVAILABLE', 'The add-on orders could not be read');
+    throw new AdminDataError('UNAVAILABLE', unread);
   }
 };
 
@@ -1175,6 +1227,30 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
     },
     async rejectAddonResolution({ orderId, market, key, proposalId, reason }) {
       return addonWrite(orderId, (r) => r.id === proposalId && r.status === 'rejected', (signal) => marketClient(market).post('/admin/addon-orders/{id}/resolution/reject', { path: { id: orderId }, body: { proposalId, reason }, idempotencyKey: key, signal }));
+    },
+    async getClosureRefund(id) {
+      // Each market's API answers its own refunds alone. One that does not answer is reported only when no other market holds the refund.
+      let unread: unknown;
+      for (const market of configured) {
+        try {
+          return await addonRead(async () => ({ ...closureRefundDetail(await marketClient(market).get('/admin/closure-refunds/{id}', { path: { id } })), market }), 'The refund could not be read');
+        } catch (e) {
+          if (!(e instanceof AdminDataError && e.code === 'NOT_FOUND')) unread = e;
+        }
+      }
+      if (unread) throw unread;
+      return undefined;
+    },
+    async proposeClosureRefundResolution(input) {
+      const body = { outcome: input.outcome, ...(input.outcome === 'paid' ? { reference: input.reference, paidOn: input.paidOn } : {}) };
+      return closureRefundWrite(input.refundId, (r) => r.outcome === input.outcome, (signal) => marketClient(input.market).post('/admin/closure-refunds/{id}/resolution', { path: { id: input.refundId }, body, idempotencyKey: input.key, signal }));
+    },
+    async approveClosureRefundResolution({ refundId, market, key, proposalId }) {
+      // An approval the API keeps without ending the refund (T-2124) still waits, and says so.
+      return closureRefundWrite(refundId, (r) => r.id === proposalId && (r.status === 'approved' || r.status === 'awaiting_second_approval'), (signal) => marketClient(market).post('/admin/closure-refunds/{id}/resolution/approve', { path: { id: refundId }, body: { proposalId }, idempotencyKey: key, signal }));
+    },
+    async rejectClosureRefundResolution({ refundId, market, key, proposalId, reason }) {
+      return closureRefundWrite(refundId, (r) => r.id === proposalId && r.status === 'rejected', (signal) => marketClient(market).post('/admin/closure-refunds/{id}/resolution/reject', { path: { id: refundId }, body: { proposalId, reason }, idempotencyKey: key, signal }));
     },
     async listAssistantClients(status) {
       try {

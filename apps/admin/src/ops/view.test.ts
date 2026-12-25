@@ -10,7 +10,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { money } from '@zuz/domain';
 import { AdminDataError, type AdminActor, type AdminData, type OpsCase } from '../data/types.ts';
 import { memoryAdminData } from '../data/memory.ts';
-import { actionsFor, depositPrefill, errorWords, filterFrom, groupByKind, hintOf, KIND_WORDS, KINDS, parseNote, reasonWords } from './view.ts';
+import { actionsFor, caseLink, depositPrefill, errorWords, filterFrom, groupByKind, hintOf, KIND_WORDS, KINDS, parseNote, reasonWords } from './view.ts';
 
 const held = vi.hoisted(() => ({ data: undefined as unknown as AdminData, actor: undefined as unknown as AdminActor }));
 vi.mock('../data/index.ts', () => ({ getAdminData: async () => held.data }));
@@ -273,6 +273,16 @@ describe('T-0931 ops queue model', () => {
     expect(KIND_WORDS[k].hint).not.toMatch(/crowded|stripe/i);
     expect(filterFrom({ kind: k })).toEqual({ kind: k });
     expect(groupByKind([suspense({ id: k, kind: k, payload: {} })]).map((g) => g.kind)).toEqual([k]);
+  });
+
+  it('T-2135: the case of a refund to pay by hand links to the refund’s page, and names the runbook', () => {
+    const transferId = '01932e5a-0000-7000-8000-00000000cf01';
+    const c = suspense({ kind: 'closure_refund_by_hand', payload: { transferId } });
+    expect(caseLink(c)).toEqual({ href: `/closure-refunds/${transferId}`, words: 'Open the refund' });
+    expect(caseLink({ ...c, payload: { transferId: '../team' } })).toBeUndefined();
+    expect(caseLink({ ...c, payload: {} })).toBeUndefined();
+    expect(caseLink({ ...c, kind: 'fx_conversion_unclear' })).toBeUndefined();
+    expect(KIND_WORDS.closure_refund_by_hand.hint).toContain('RUN-17');
   });
 
   it('T-2003: the kinds, their words and the enum of the contract are one set', () => {

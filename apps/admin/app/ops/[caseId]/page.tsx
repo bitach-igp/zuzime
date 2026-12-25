@@ -9,7 +9,7 @@ import { notFound } from 'next/navigation';
 import { canReadOrders, orderHref, settledOnOrder } from '../../../src/addons/view.ts';
 import { getAdminData } from '../../../src/data/index.ts';
 import { money$ } from '../../../src/institutions/view.ts';
-import { actionsFor, depositPrefill, knownFill, doneWords, errorWords, hintOf, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
+import { actionsFor, caseLink, depositPrefill, knownFill, doneWords, errorWords, hintOf, KIND_WORDS, NOTE_MAX, reasonWords, STATUS_WORDS } from '../../../src/ops/view.ts';
 import { currentActor } from '../../../src/ui/actor.ts';
 import { NOTE_FIELD_ID } from '../../../src/ops/note-field.ts';
 import { ConversionEnd } from './ConversionEnd.tsx';
@@ -31,6 +31,7 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
   const offered = actionsFor(c, actor);
   const can = onOrder ? { ...offered, resolve: false, dismiss: false } : offered;
   const prefill = depositPrefill(c);
+  const link = caseLink(c);
   const institutions = can.record ? await data.listInstitutions() : [];
   // T-1970: the one case from which finance ends a conversion.
   const returned = c.kind === 'fx_conversion_unclear' && c.payload['reason'] === 'reserve_returned' && actor.roles.includes('finance');
@@ -58,6 +59,11 @@ export default async function OpsCasePage({ params, searchParams }: { params: Pr
         </p>
       ) : null}
       <p className="muted">{hintOf(c)}</p>
+      {link ? (
+        <p>
+          <a href={link.href}>{link.words}</a>
+        </p>
+      ) : null}
       <div className="grid">
         <div className="card">
           <h2>{c.summary}</h2>
