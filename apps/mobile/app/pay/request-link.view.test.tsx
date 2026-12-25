@@ -7,7 +7,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { ApiProvider, type Api, type PayApi } from '../../src/api.ts';
+import { createConsentGate } from '../../src/consent.ts';
 import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { createPayModel } from './pay.model.ts';
@@ -146,6 +148,32 @@ describe('RequestLinkView', () => {
     await act(async () => void fireEvent.click(screen.getByTestId('request-link-create')));
     expect(screen.getByTestId('request-link-error').textContent).toBe(COPY.en['pay.link.tooMany']);
     expect((screen.getByTestId('request-link-amount') as HTMLInputElement).value).toBe('5');
+  });
+
+  it.each(['en', 'he'] as const)('TST-PAY-004 a consent refusal or a recovery hold that comes after the screen was left opens no other screen (%s, T-2206)', async (locale) => {
+    for (const code of ['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const) {
+      let refuse: () => void = () => undefined;
+      const api: RequestLinkApi = {
+        create: () => new Promise((_, no) => (refuse = () => no(new ApiError(403, { type: 'about:blank', title: code, status: 403, code } as ApiProblem)))),
+        list: async () => ({ items: [] }),
+        cancel: async () => link(),
+        claim: async () => Promise.reject(problem('NOT_FOUND', 404)),
+      };
+      const router = memoryRouter('/pay/request-link');
+      const gate = createConsentGate();
+      const model = createRequestLinkModel({ links: api, router, gate, linkBase: BASE, share: async () => undefined, locale });
+      const view = render(
+        <LocaleProvider value={locale}>
+          <RequestLinkView model={model} />
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      fireEvent.change(screen.getByTestId('request-link-amount'), { target: { value: '5' } });
+      fireEvent.click(screen.getByTestId('request-link-create'));
+      view.unmount();
+      await act(async () => refuse());
+      expect([router.current(), gate.get()], code).toEqual(['/pay/request-link', { pending: false }]);
+    }
   });
 
   it('renders Hebrew copy', async () => {

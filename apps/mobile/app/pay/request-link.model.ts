@@ -10,7 +10,7 @@ import type { ConsentGate } from '../../src/consent.ts';
 import { intlLocale, t, type CopyKey, type Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, type Router } from '../../src/navigation.ts';
-import { createRefusals } from '../../src/refusals.ts';
+import { createRefusals, holdProblem } from '../../src/refusals.ts';
 import { NOTE_MAX, parseAmount } from './pay.model.ts';
 
 export type { RequestLinkApi, RequestLinkCreated, RequestLinkItem };
@@ -61,6 +61,8 @@ export interface RequestLinkModel {
   shareAgain(): Promise<void>;
   load(): Promise<void>;
   cancel(id: string): Promise<void>;
+  /** The screen is gone: a refusal that answers a press made on it opens no other screen (T-2206). */
+  leave(): void;
   /**
    * The deep link: an app URL that is a request link claims it. Anything else is ignored (returns false). `'keep'` (T-1754): the
    * server did nothing with the link, for a consent owed or a recovery hold, so it is to be claimed again later.
@@ -96,9 +98,11 @@ export function createRequestLinkModel(deps: RequestLinkDeps): RequestLinkModel 
   const locale = deps.locale ?? 'en';
   const store = createStore<RequestLinkState>({ currency: 'ILS', amountText: '', note: '', busy: false, loaded: false, off: false, links: [] });
   const refusals = createRefusals({ gate: deps.gate, router: deps.router, locale });
-  /** T-1754: true for a refusal that has a next step, which is then taken or said. */
-  const gated = (e: unknown, returnTo: string): boolean => {
-    const next = refusals.handle(e, returnTo);
+  /** How many times the screen was left. */
+  let visit = 0;
+  /** T-1754: true for a refusal that has a next step, which is then taken or said. `stayed` false (T-2206): no screen is opened. */
+  const gated = (e: unknown, returnTo: string, stayed = true): boolean => {
+    const next = stayed ? refusals.handle(e, returnTo) : holdProblem(e, locale);
     if (next === undefined) return false;
     store.patch({ busy: false, error: next === 'routed' ? undefined : next });
     return true;
@@ -122,7 +126,9 @@ export function createRequestLinkModel(deps: RequestLinkDeps): RequestLinkModel 
     setAmount: (v) => store.patch({ amountText: v, error: undefined }),
     setNote: (v) => store.patch({ note: v.slice(0, NOTE_MAX), error: undefined }),
     setCurrency: (currency) => store.patch({ currency }),
+    leave: () => void visit++,
     async create() {
+      const here = visit;
       const s = store.get();
       const r = parseAmount(s.amountText, s.currency);
       if ('problem' in r) return store.patch({ error: { key: r.problem } });
@@ -134,7 +140,7 @@ export function createRequestLinkModel(deps: RequestLinkDeps): RequestLinkModel 
         await open(url, made.amount);
         await refresh().catch(() => undefined);
       } catch (e) {
-        if (!gated(e, '/pay/request-link')) fail(e);
+        if (!gated(e, '/pay/request-link', here === visit)) fail(e);
       }
     },
     async shareAgain() {

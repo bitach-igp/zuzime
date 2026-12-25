@@ -33,7 +33,8 @@ export default function PayoutDetailScreen() {
     </View>
   );
 
-  const cancel = !p?.cancellable ? undefined : s.asking ? (
+  // Never on an earlier read that could not be renewed (T-2206).
+  const cancel = !p?.cancellable || s.stale ? undefined : s.asking ? (
     <>
       <Txt>{say('payout.cancel.ask')}</Txt>
       <Button label={say('payout.cancel.yes')} variant="destructive" onPress={() => void model.cancel()} testID="payout-cancel-yes" />
