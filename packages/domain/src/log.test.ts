@@ -1,6 +1,6 @@
 // T-0052: the logger. Redaction is by construction: a fixed field list, scrubbed text, strict identifiers.
 import { describe, expect, it } from 'vitest';
-import { createLogger, scrub } from './log.ts';
+import { createLogger, JOB_COUNT_FIELDS, scrub } from './log.ts';
 
 const capture = (market?: string) => {
   const lines: string[] = [];
@@ -134,5 +134,22 @@ describe('scrub', () => {
 
   it('masks any run of four or more digits in text: an OTP cannot be told from another number, so numbers belong in the numeric fields', () => {
     expect(scrub('listening on port 3000')).toBe('listening on port [digits]');
+  });
+});
+
+describe('the counts of a job line (T-2153, TST-ADM-005)', () => {
+  it('keeps every job count as a number, and the reason word `skipped`', () => {
+    const { log, last } = capture();
+    const counts = Object.fromEntries(JOB_COUNT_FIELDS.map((name, i) => [name, i]));
+    log('job_ran', { job: 'sweep', ms: 1, ...counts, skipped: 'crowded_hosted_recon' });
+    expect(last()).toMatchObject({ ...counts, skipped: 'crowded_hosted_recon' });
+    expect(last()).not.toHaveProperty('dropped');
+    for (const name of ['vendorReads', 'followErrors', 'errors', 'noticesSent', 'noticesFailed', 'feeErrors']) expect(JOB_COUNT_FIELDS).toContain(name);
+  });
+
+  it('prints a database error code written in two parts as it is', () => {
+    const { log, last } = capture();
+    log('job_failed', { job: 'sweep', code: '23-505' });
+    expect(last()['code']).toBe('23-505');
   });
 });

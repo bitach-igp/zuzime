@@ -67,6 +67,8 @@ export interface Released {
   template: string;
   /** `moved`: into new quiet hours. `failed`: still queued, for a later try. */
   outcome: 'sent' | 'dropped' | 'moved' | 'failed';
+  /** Set on a `dropped` the member did not choose: its tries or its time ran out, or the provider refused it for good. */
+  undelivered?: true;
 }
 
 export interface GateDeps {
@@ -132,6 +134,11 @@ function check(n: GateNotice, key: string): void {
 
 const TRANSIENT: readonly (string | undefined)[] = ['RATE_LIMITED', 'PROVIDER_UNAVAILABLE'];
 
+/** What the provider's answers for one notice come to. */
+type Delivered = 'sent' | 'dropped' | 'unsubscribed' | 'transient';
+/** What one claim did with its notice. */
+type Attempted = Pick<Released, 'outcome' | 'undelivered'>;
+
 export class NoticeGate {
   private readonly d: GateDeps;
   private readonly preferences: MemberPreferences;
@@ -165,7 +172,7 @@ export class NoticeGate {
     if (!stored) {
       const result = await this.deliver(partyId, n, key, 1, account);
       if (result === 'transient') throw new NotifyError('PROVIDER_UNAVAILABLE', 'The provider did not take the notice');
-      return { action: result };
+      return { action: result === 'unsubscribed' ? 'dropped' : result };
     }
     const waits = verdict?.action === 'wait';
     // A text for now is written as claimed by this call, its first try.
@@ -181,15 +188,24 @@ export class NoticeGate {
     return (await this.answered(key))!;
   }
 
-  /** Sends what is due at `asOf`, the present time: at most `limit` notices, oldest first. */
-  async release(asOf: Date, limit: number): Promise<Released[]> {
+  /**
+   * Sends what is due at `asOf`, the present time: at most `limit` notices, oldest first. `told` gets each outcome before the next notice is taken,
+   * so a run that stops part way has told what it did; what `told` throws does not stop the run.
+   */
+  async release(asOf: Date, limit: number, told?: (released: Released) => void): Promise<Released[]> {
     const out: Released[] = [];
     const started = this.elapsedMs();
     while (out.length < limit && this.elapsedMs() - started < RUN_MS) {
       const now = this.present(asOf);
       const row = await this.claim(now);
       if (!row) break;
-      out.push({ id: row.id, template: row.template, outcome: await this.attempt(row, now) });
+      const released: Released = { id: row.id, template: row.template, ...(await this.attempt(row, now)) };
+      out.push(released);
+      try {
+        told?.(released);
+      } catch {
+        // Telling is the caller's: the notice has had its outcome either way.
+      }
     }
     return out;
   }
@@ -208,39 +224,53 @@ export class NoticeGate {
    * One claimed notice: `sending` is the account as `send` reads it, and without it this is a release, which asks again. Whatever throws leaves it queued, due
    * after the wait its claim wrote; the error is not kept, since it can carry an address.
    */
-  private async attempt(row: Row, now: Date, sending?: AccountRead): Promise<Released['outcome']> {
+  private async attempt(row: Row, now: Date, sending?: AccountRead): Promise<Attempted> {
     try {
-      if (row.attempts > MAX_TRIES || now.getTime() >= new Date(row.give_up_at).getTime()) return await this.settle(row, 'dropped', now);
+      if (row.attempts > MAX_TRIES || now.getTime() >= new Date(row.give_up_at).getTime()) return await this.giveUp(row, now);
       const account = sending ?? this.account(row.party_id);
       let to: Address[] | undefined;
       if (!sending) {
         const verdict = await this.judge(row.party_id, row, now, account);
-        if (verdict.action === 'suppress') return await this.settle(row, 'dropped', now);
+        if (verdict.action === 'suppress') return { outcome: await this.settle(row, 'dropped', now) };
         // Before any move, so a notice for a closed or erased member, or for a number on the list, ends at its first release.
         to = await this.addresses(row.party_id, row.channel, account, row.template);
-        if (to.length === 0) return await this.settle(row, 'dropped', now);
+        if (to.length === 0) return { outcome: await this.settle(row, 'dropped', now) };
         if (verdict.action === 'wait') {
           const moved = await this.d.db.query(`update notify.queued_notice set release_at = $3, attempts = attempts - 1 where id = $1 and state = 'queued' and attempts = $2`, [row.id, row.attempts, verdict.releaseAt]);
-          return moved.rowCount > 0 ? 'moved' : await this.stands(row);
+          return { outcome: moved.rowCount > 0 ? 'moved' : await this.stands(row) };
         }
       }
       const notice = { ...row, ...(row.amount_minor !== null && row.currency !== null ? { amount: money(BigInt(row.amount_minor), row.currency) } : {}) };
       const result = await this.deliver(row.party_id, notice, row.idempotency_key, row.attempts, account, to);
-      if (result !== 'transient') return await this.settle(row, result, now);
-      return row.attempts >= MAX_TRIES ? await this.settle(row, 'dropped', now) : 'failed';
+      if (result === 'sent') return { outcome: await this.settle(row, 'sent', now) };
+      if (result === 'unsubscribed') return { outcome: await this.settle(row, 'dropped', now) };
+      return result === 'dropped' || row.attempts >= MAX_TRIES ? await this.giveUp(row, now) : { outcome: 'failed' };
     } catch {
-      return 'failed';
+      return { outcome: 'failed' };
     }
   }
 
-  /** Ends the notice and clears what it held. A send is recorded whoever claimed the row since; a drop only by the claim that decided it. */
+  /** Drops a notice that could not be delivered, and says so only when this claim is the one that ended it. */
+  private async giveUp(row: Row, now: Date): Promise<Attempted> {
+    return (await this.end(row, 'dropped', now)) ? { outcome: 'dropped', undelivered: true } : { outcome: await this.stands(row) };
+  }
+
+  /** How the notice stands after this claim asked for it to end as `state`. */
   private async settle(row: Row, state: 'sent' | 'dropped', now: Date): Promise<Released['outcome']> {
+    return (await this.end(row, state, now)) ? state : await this.stands(row);
+  }
+
+  /**
+   * Ends the notice and clears what it held: whether this call did it. A send is recorded whoever claimed the row since; a drop only by the claim
+   * that decided it.
+   */
+  private async end(row: Row, state: 'sent' | 'dropped', now: Date): Promise<boolean> {
     const ended = await this.d.db.query(
       `update notify.queued_notice set state = $3::notify.notice_state, data = '{}', amount_minor = null, currency = null, done_at = $4
         where id = $1 and state = 'queued' and ($3 = 'sent' or attempts = $2)`,
       [row.id, row.attempts, state, now],
     );
-    return ended.rowCount > 0 ? state : await this.stands(row);
+    return ended.rowCount > 0;
   }
 
   /** What the row says when a later claim has taken it: how that one ended it, or `failed` while it is still queued. */
@@ -283,28 +313,30 @@ export class NoticeGate {
 
   /**
    * Asks the provider for every address at the same time, so several devices take one time limit of the provider: `sent` when one took it, `dropped` when
-   * there is none or each refused for good.
+   * there is none or each refused for good, `unsubscribed` when each was refused because the member turned it off there.
    */
-  private async deliver(partyId: string, n: GateNotice, key: string, tries: number, account: AccountRead, to?: Address[]): Promise<'sent' | 'dropped' | 'transient'> {
+  private async deliver(partyId: string, n: GateNotice, key: string, tries: number, account: AccountRead, to?: Address[]): Promise<Delivered> {
     const addresses = to ?? (await this.addresses(partyId, n.channel, account));
     if (addresses.length === 0) return 'dropped';
     const locale = await memberLanguage(this.d.db, partyId);
     const message = { channel: n.channel, template: n.template, locale, category: n.category };
     const data = { ...n.data, ...(n.amount ? { amount: noticeAmount(n.amount, locale) } : {}) };
     const results = await Promise.all(addresses.map((a) => this.ask({ ...message, to: a.to, data }, `${key}${a.suffix}`, tries)));
-    return results.includes('sent') ? 'sent' : results.includes('transient') ? 'transient' : 'dropped';
+    if (results.includes('sent')) return 'sent';
+    if (results.includes('transient')) return 'transient';
+    return results.every((r) => r === 'unsubscribed') ? 'unsubscribed' : 'dropped';
   }
 
   /**
    * The key itself comes first on every try, so a send whose answer was lost is asked for under the key it had. An adapter keeps a failure it answered, so
    * after one the next key is `:r1`, then `:r2`, up to the tries made, as in `AuthEventDelivery`.
    */
-  private async ask(message: Notification, key: string, tries: number): Promise<'sent' | 'dropped' | 'transient'> {
+  private async ask(message: Notification, key: string, tries: number): Promise<Delivered> {
     try {
       for (let i = 0; i < tries; i += 1) {
         const d = await this.d.port.send(message, i === 0 ? key : `${key}:r${i}`);
         if (d.status !== 'failed') return 'sent';
-        if (!TRANSIENT.includes(d.failureCode)) return 'dropped';
+        if (!TRANSIENT.includes(d.failureCode)) return d.failureCode === 'UNSUBSCRIBED' ? 'unsubscribed' : 'dropped';
       }
       return 'transient';
     } catch (e) {

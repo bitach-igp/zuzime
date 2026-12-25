@@ -107,18 +107,16 @@ describe.each(['android', 'ios'] as const)('expo-router on %s opens what the app
     expect(await later(url)).toBe(path);
   });
 
-  it.each(['zuz://auth/social', 'https://zuzime.com/auth/social'])(
-    'opens nothing for the return address %s of a browser sign-in, and starts at home when it launched the app (T-1919, T-2128)',
-    async (address) => {
-      os = name;
-      for (const tail of ['', `?code=${TOKEN}`, '?error=cancelled', `?code=${TOKEN}#x`, `#code=${TOKEN}`]) {
-        expect(await later(address + tail), tail).toBeUndefined();
-        expect(await atLaunch(address + tail), tail).toBe('/');
-      }
-    },
-  );
+  it('opens nothing for the return address of a browser sign-in, and starts at home when it launched the app (T-1919, T-2128)', async () => {
+    os = name;
+    const address = 'https://zuzime.com/auth/social';
+    for (const tail of ['', `?code=${TOKEN}`, '?error=cancelled', `?code=${TOKEN}#x`, `#code=${TOKEN}`]) {
+      expect(await later(address + tail), tail).toBeUndefined();
+      expect(await atLaunch(address + tail), tail).toBe('/');
+    }
+  });
 
-  it.each(['https://zuzime.com/auth/social/', 'https://zuzime.com/auth/social/x', 'https://evil.example/auth/social'])('is home for %s (T-2128)', async (address) => {
+  it.each(['zuz://auth/social', 'https://zuzime.com/auth/social/', 'https://zuzime.com/auth/social/x', 'https://evil.example/auth/social'])('is home for %s (T-2128, T-2129)', async (address) => {
     os = name;
     expect(await later(`${address}?code=${TOKEN}`)).toBe('/');
     expect(await atLaunch(`${address}?code=${TOKEN}`)).toBe('/');

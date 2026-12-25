@@ -155,7 +155,8 @@ export class StripeBillingAdapter implements BillingPort {
     const prior = this.events.get(eventId);
     if (prior) return prior;
     const object = event['data']['object'];
-    const mapped = this.mapEvent(eventId, type, object);
+    const created = int(event['created']);
+    const mapped: BillingEvent = { ...this.mapEvent(eventId, type, object), ...(created !== undefined ? { occurredAt: unixToIso(created) } : {}) };
     this.events.set(eventId, mapped);
     return mapped;
   }
@@ -167,11 +168,11 @@ export class StripeBillingAdapter implements BillingPort {
         const amount = int(object['amount_paid']);
         const currency = toCurrency(object['currency']);
         if (amount === undefined || !currency) throw unexpected('invoice without amount_paid/currency');
-        return { eventId, type: 'invoice.paid', subscriptionId: invoiceSubscription(object), amount: money(amount, currency) };
+        return { eventId, type: 'invoice.paid', subscriptionId: invoiceSubscription(object), amount: money(amount, currency), ...invoiceIdOf(object) };
       }
       case 'invoice.payment_failed': {
         const attempt = int(object['attempt_count']);
-        return { eventId, type: 'invoice.payment_failed', subscriptionId: invoiceSubscription(object), attempt: attempt === undefined ? 1 : Number(attempt) };
+        return { eventId, type: 'invoice.payment_failed', subscriptionId: invoiceSubscription(object), attempt: attempt === undefined ? 1 : Number(attempt), ...invoiceIdOf(object) };
       }
       case 'customer.subscription.updated':
       case 'customer.subscription.deleted':
@@ -218,6 +219,11 @@ function toCurrency(v: unknown): Currency | undefined {
   return c && SUPPORTED_CURRENCIES.has(c) ? (c.toUpperCase() as Currency) : undefined;
 }
 
+function invoiceIdOf(invoice: Record<string, unknown>): { invoiceId?: string } {
+  const invoiceId = str(invoice['id']);
+  return invoiceId ? { invoiceId } : {};
+}
+
 function invoiceSubscription(invoice: Record<string, unknown>): string {
   // Pre-2025 API versions: `subscription`; 2025-03-31+: `parent.subscription_details.subscription`.
   const direct = str(invoice['subscription']) ?? (isRecord(invoice['subscription']) ? str(invoice['subscription']['id']) : undefined);
@@ -232,7 +238,8 @@ function invoiceSubscription(invoice: Record<string, unknown>): string {
 }
 
 function mapStatus(s: Record<string, unknown>): SubscriptionStatus {
-  if (isRecord(s['pause_collection'])) return 'paused';
+  // An ended subscription keeps its `pause_collection`.
+  if (str(s['status']) !== 'canceled' && isRecord(s['pause_collection'])) return 'paused';
   switch (str(s['status'])) {
     case 'active':
     case 'trialing':

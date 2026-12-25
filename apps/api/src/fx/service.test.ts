@@ -7,8 +7,9 @@
 // next one is published; a manual rate holds. T-0522: a quote is a row, so one API instance converts
 // what another issued, and a quote is spent once.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { DomainError, money, uuidv7 } from '@zuz/domain';
-import { fixedClock, FxError, FxRouter, FxSimulator, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FxPort } from '@zuz/ports';
+import fc from 'fast-check';
+import { applyBps, DomainError, money, uuidv7, type Currency } from '@zuz/domain';
+import { applyRate, fixedClock, FxError, FxRouter, FxSimulator, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FxPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import type { Database, SqlClient } from '../db.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -2215,6 +2216,128 @@ describe('a conversion takes only what the purse holds (T-2012)', () => {
       expect(b).toEqual(a);
       expect(await r.read()).toEqual(converted);
     });
+  });
+});
+
+describe('TST-FX-001, TST-LED-001: a fee that rounds to zero, and an amount that comes to nothing (T-2156)', () => {
+  const t0 = new Date(NOW.getTime() + 30 * 86_400_000);
+  /** The club's ILS per USD here, and its inverse as the quote prices it. */
+  const RATE: Record<Currency, bigint> = { USD: 3_700_000n, ILS: 270_270n };
+  const other = (c: Currency): Currency => (c === 'USD' ? 'ILS' : 'USD');
+  const PAIRS: Currency[] = ['USD', 'ILS'];
+  beforeAll(() => holdManual(t0));
+
+  /** A service whose provider calls are counted. */
+  const counted = () => {
+    const s = app.services;
+    const sim = host.simulators.fx;
+    const asked = { calls: 0 };
+    const port: FxPort = {
+      quote: async (input) => ((asked.calls += 1), sim.quote(input)),
+      convert: async (quoteId, key) => ((asked.calls += 1), sim.convert(quoteId, key)),
+    };
+    return { asked, svc: new FxService({ db, port, rates: s.rates, ledger: s.ledger, accounts: s.accounts, transfers: s.transfers, memberships: s.memberships, plans: s.plans, flags: s.flags }) };
+  };
+  /** A member of its own, funded in both currencies. */
+  const funded = async (name: string) => {
+    const s = app.services;
+    const id = uuidv7(NOW);
+    await s.accounts.provisionMember(id);
+    for (const currency of PAIRS) {
+      await s.ledger.post({
+        idempotencyKey: `fund:t2156:${name}:${currency}`,
+        kind: 'load',
+        postings: [
+          { accountId: await s.accounts.systemAccount('partner_settlement', currency), currency, amountMinor: 10_000_000n },
+          { accountId: await s.accounts.memberAccount(id, 'wallet', currency), currency, amountMinor: -10_000_000n },
+        ],
+      });
+    }
+    return id;
+  };
+  const quoteRows = async (key: string) => (await db.query<{ n: number }>(`select count(*)::int as n from ops.fx_quote where idempotency_key = $1`, [key])).rows[0]!.n;
+  const pending = async (id: string) => (await db.query<{ currency: string; net: string }>(`select a.currency::text, sum(p.amount_minor)::text as net from ledger.posting p join ledger.account a on a.id = p.account_id where a.owner_party_id = $1 and a.type = 'pending' group by a.currency having sum(p.amount_minor) <> 0`, [id])).rows;
+  /** The legs of the key's two journals, as `journal type currency amount`. */
+  const legsOf = async (key: string) =>
+    (
+      await db.query<{ k: string; type: string; currency: string; amount: string }>(
+        `select j.idempotency_key as k, a.type::text, p.currency::text, p.amount_minor::text as amount from ledger.journal j join ledger.posting p on p.journal_id = j.id join ledger.account a on a.id = p.account_id where j.idempotency_key in ($1, $2)`,
+        [reserveKey(key), settleKey(key)],
+      )
+    ).rows;
+
+  /**
+   * Of an amount that brings `total` and a fee of `markup`: with nothing to receive the quote is refused and leaves nothing; otherwise it
+   * converts, each journal balances in each currency, the fee leg is there only for a fee, and the fee shown is the fee booked.
+   */
+  async function refusedOrSettles(r: ReturnType<typeof counted>, party: string, from: Currency, minor: bigint, total: bigint, markup: bigint, key: string) {
+    const before = r.asked.calls;
+    const answer = await r.svc.quote(party, { from: { minor: minor.toString(), currency: from }, to: other(from) }, `${key}-q`, t0).catch((e: unknown) => e);
+    if (total === 0n) {
+      expect(answer).toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'amount' } });
+      expect([await quoteRows(`${key}-q`), r.asked.calls]).toEqual([0, before]);
+      return;
+    }
+    expect(answer).toMatchObject({ total: { minor: total.toString() }, markup: { minor: markup.toString() } });
+    expect(await r.svc.convert(party, { quoteId: (answer as FxQuoteView).quoteId }, key, t0)).toMatchObject({ status: 'settled' });
+    const legs = await legsOf(key);
+    for (const [k, currencies] of [[reserveKey(key), 1], [settleKey(key), 2]] as const) {
+      const sums = new Map<string, bigint>();
+      for (const l of legs.filter((x) => x.k === k)) sums.set(l.currency, (sums.get(l.currency) ?? 0n) + BigInt(l.amount));
+      expect([...sums.values()]).toEqual(Array.from({ length: currencies }, () => 0n));
+    }
+    expect(legs.filter((l) => l.type === 'fee_income').map((l) => [l.currency, l.amount])).toEqual(markup === 0n ? [] : [[other(from), (-markup).toString()]]);
+  }
+
+  /** `[from, amount, received, fee]`: the last amount of which each fee rounds to zero and the first of which it does not, and a gross of zero and of one. */
+  const EDGES: [bigint, [Currency, bigint, bigint, bigint][]][] = [
+    [0n, [['USD', 1n, 4n, 0n], ['USD', 200n, 740n, 0n], ['ILS', 1n, 0n, 0n], ['ILS', 2n, 1n, 0n]]],
+    [1n, [['USD', 1351n, 4999n, 0n], ['USD', 1352n, 5001n, 1n], ['ILS', 18_498n, 4999n, 0n], ['ILS', 18_499n, 4999n, 1n], ['ILS', 1n, 0n, 0n], ['ILS', 2n, 1n, 0n]]],
+    [50n, [['USD', 26n, 96n, 0n], ['USD', 27n, 99n, 1n], ['ILS', 368n, 99n, 0n], ['ILS', 369n, 99n, 1n], ['ILS', 1n, 0n, 0n], ['ILS', 2n, 1n, 0n]]],
+    [150n, [['USD', 9n, 33n, 0n], ['USD', 10n, 36n, 1n], ['ILS', 123n, 33n, 0n], ['ILS', 124n, 33n, 1n], ['ILS', 1n, 0n, 0n], ['ILS', 2n, 1n, 0n]]],
+  ];
+
+  it.each(EDGES)('a plan fee of %s basis points: at each rounding edge the quote is refused or settles, and no reserve is left', async (fee, edges) => {
+    const s = app.services;
+    const party = await funded(`fee-${fee}`);
+    const planCode = `t2156-${fee}`;
+    await s.plans.ensurePlan(planCode, planCode);
+    await s.plans.createVersion({ planCode, price: money(9_900n, 'USD'), termMonths: 12, entitlements: {}, fxMarkupBps: fee, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+    const m = await s.memberships.create({ idempotencyKey: `m-t2156-${fee}`, memberPartyId: party, funderPartyId: party, funderEmail: 'f@example.com', planCode }, t0);
+    await s.memberships.setStatus(m.id, 'active', t0);
+    expect(await s.fx.markupFor(party)).toBe(fee);
+    const r = counted();
+    for (const [from, minor, total, markup] of edges) await refusedOrSettles(r, party, from, minor, total, markup, `t2156-${fee}-${from}-${minor}`);
+    expect(await pending(party)).toEqual([]);
+  }, 30_000);
+
+  it('over sampled amounts and fees a quote is refused or settles', async () => {
+    const party = await funded('property');
+    const r = counted();
+    let run = 0;
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom(...PAIRS), fc.oneof(fc.bigInt(1n, 200n), fc.bigInt(1n, 20_000n)), fc.oneof(fc.constantFrom(0n, 1n, 5_000n, 10_000n), fc.bigInt(0n, 10_000n)), async (from, minor, fee) => {
+        r.svc.markupFor = async () => fee;
+        const gross = money(applyRate(minor, RATE[from]), other(from));
+        const markup = applyBps(gross, fee).minor;
+        await refusedOrSettles(r, party, from, minor, gross.minor - markup, markup, `t2156-prop-${(run += 1)}`);
+      }),
+      // The fee takes the whole of what would be received, at all of it and at half of one unit.
+      { numRuns: 20, examples: [['USD', 1n, 10_000n], ['ILS', 2n, 5_000n]] },
+    );
+    expect(await pending(party)).toEqual([]);
+  }, 30_000);
+
+  it('a fee that takes all there is to receive is refused for a conversion and for a load quote: no row, no provider call, the same again under the key', async () => {
+    const party = await funded('refusal');
+    const r = counted();
+    r.svc.markupFor = async () => 10_000n;
+    const body = { from: { minor: '1000', currency: 'USD' }, to: 'ILS' };
+    for (const [key, asked] of [['t2156-all-q', body], ['t2156-all-q', body], ['t2156-load-q', { ...body, memberPartyId: party }]] as const) {
+      await expect(r.svc.quote(party, asked, key, t0)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', extra: { field: 'amount' } });
+      expect(await quoteRows(key)).toBe(0);
+    }
+    expect(r.asked.calls).toBe(0);
   });
 });
 

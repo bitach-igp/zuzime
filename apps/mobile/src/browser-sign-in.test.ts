@@ -4,27 +4,27 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createBrowserSignIn, type BrowserModule, type CryptoModule } from './browser-sign-in.ts';
-import { SOCIAL_RETURN_ADDRESS } from './deep-links.ts';
+import { createBrowserSignIn, phoneBrowserSignIn, type BrowserModule, type CryptoModule } from './browser-sign-in.ts';
+import { APP_LINK_PATHS, LINK_HOST, SOCIAL_RETURN_ADDRESS } from './deep-links.ts';
 import { nativeBindings } from './native-bindings.ts';
 
 const CODE = 'CODE-abcdefghijklmnopqrstuvwxyz_0123456789A';
 const OTHER = 'OTHER-bcdefghijklmnopqrstuvwxyz_0123456789A';
 const PAGE = 'https://provider.example/authorize?state=s';
-const RETURN = 'zuz://auth/social';
+const RETURN = 'https://zuzime.com/auth/social';
 /** RFC 7636, appendix B: the 32 octets, their verifier and its S256 challenge. */
 const OCTETS = [116, 24, 223, 180, 151, 153, 224, 37, 79, 250, 96, 125, 216, 173, 187, 186, 22, 212, 37, 77, 105, 214, 191, 240, 91, 88, 5, 88, 83, 132, 141, 121];
 const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
 const CHALLENGE = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM';
 
-type Opened = { url: string; redirect: string | null | undefined; answer: (r: { type: string; url?: string }) => void; fail: (e: Error) => void };
+type Opened = { url: string; redirect: string | null | undefined; options: unknown; answer: (r: { type: string; url?: string }) => void; fail: (e: Error) => void };
 
 function fakes(over: { bytes?: () => Promise<Uint8Array>; dismiss?: () => void } = {}) {
   const opened: Opened[] = [];
   let made = 0;
   const dismissed = vi.fn(over.dismiss ?? (() => undefined));
   const browser = {
-    openAuthSessionAsync: (url: string, redirect?: string | null) => new Promise((answer, fail) => void opened.push({ url, redirect, answer: answer as Opened['answer'], fail })),
+    openAuthSessionAsync: (url: string, redirect?: string | null, options?: unknown) => new Promise((answer, fail) => void opened.push({ url, redirect, options, answer: answer as Opened['answer'], fail })),
     dismissAuthSession: dismissed,
   } as unknown as BrowserModule;
   // The first flow gets the vector's octets, each later one its own.
@@ -38,7 +38,7 @@ function fakes(over: { bytes?: () => Promise<Uint8Array>; dismiss?: () => void }
     CryptoDigestAlgorithm: { SHA256: 'SHA-256' },
     CryptoEncoding: { BASE64: 'base64' },
   } as unknown as CryptoModule;
-  return { opened, dismissed, signIn: createBrowserSignIn(browser, crypto) };
+  return { opened, dismissed, browser, crypto, signIn: createBrowserSignIn(browser, crypto) };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -63,7 +63,7 @@ describe('the browser flow (T-1919, TST-AUTH-004)', () => {
     const run = f.signIn.run(async (challenge) => (challenges.push(challenge), PAGE));
     await tick();
     expect(challenges).toEqual([CHALLENGE]);
-    expect(f.opened.map(({ url, redirect }) => ({ url, redirect }))).toEqual([{ url: PAGE, redirect: RETURN }]);
+    expect(f.opened.map(({ url, redirect, options }) => ({ url, redirect, options }))).toStrictEqual([{ url: PAGE, redirect: RETURN, options: { preferUniversalLinks: true } }]);
     f.opened[0]!.answer({ type: 'success', url: `${RETURN}?code=${CODE}` });
     expect(await run).toEqual({ status: 'code', code: CODE, verifier: VERIFIER });
     expect(f.opened).toHaveLength(1);
@@ -89,6 +89,24 @@ describe('the browser flow (T-1919, TST-AUTH-004)', () => {
     expect(await endingWith({ type: 'dismiss' })).toEqual({ status: 'cancelled' });
   });
 
+  it('a return that does not reach the app ends as cancelled with no verifier, and the next try is a new flow (T-2129)', async () => {
+    const f = fakes();
+    const challenges: string[] = [];
+    const start = async (challenge: string) => (challenges.push(challenge), PAGE);
+    const first = f.signIn.run(start);
+    await tick();
+    f.opened[0]!.answer({ type: 'dismiss' });
+    expect(await first).toStrictEqual({ status: 'cancelled' });
+    const second = f.signIn.run(start);
+    await tick();
+    f.opened[1]!.answer({ type: 'success', url: `${RETURN}?code=${CODE}` });
+    const back = await second;
+    expect(back).toMatchObject({ status: 'code', code: CODE });
+    expect(back).not.toMatchObject({ verifier: VERIFIER });
+    expect(challenges).toHaveLength(2);
+    expect(challenges[1]).not.toBe(challenges[0]);
+  });
+
   it('reads the three outcomes the server sends, and any other as refused', async () => {
     expect(await returning(`${RETURN}?error=cancelled`)).toEqual({ status: 'cancelled' });
     expect(await returning(`${RETURN}?error=unavailable`)).toEqual({ status: 'unavailable' });
@@ -98,16 +116,20 @@ describe('the browser flow (T-1919, TST-AUTH-004)', () => {
   });
 
   it.each([
-    ['another scheme', `https://auth/social?code=${CODE}`],
-    ['a longer scheme', `xzuz://auth/social?code=${CODE}`],
-    ['another host', `zuz://evil/social?code=${CODE}`],
-    ['a longer host', `zuz://auth.evil/social?code=${CODE}`],
-    ['another path', `zuz://auth/other?code=${CODE}`],
-    ['a longer path', `zuz://auth/socialx?code=${CODE}`],
-    ['a path below it', `zuz://auth/social/x?code=${CODE}`],
-    ['a slash at the end', `zuz://auth/social/?code=${CODE}`],
-    ['a port', `zuz://auth:80/social?code=${CODE}`],
-    ['a user', `zuz://user@auth/social?code=${CODE}`],
+    ['the app scheme', `zuz://auth/social?code=${CODE}`],
+    ['the app scheme and this host', `zuz://zuzime.com/auth/social?code=${CODE}`],
+    ['plain http', `http://zuzime.com/auth/social?code=${CODE}`],
+    ['a longer scheme', `xhttps://zuzime.com/auth/social?code=${CODE}`],
+    ['another host', `https://evil.example/auth/social?code=${CODE}`],
+    ['a longer host', `https://zuzime.com.evil.example/auth/social?code=${CODE}`],
+    ['a subdomain', `https://www.zuzime.com/auth/social?code=${CODE}`],
+    ['another path', `https://zuzime.com/auth/other?code=${CODE}`],
+    ['a longer path', `https://zuzime.com/auth/socialx?code=${CODE}`],
+    ['a path below it', `https://zuzime.com/auth/social/x?code=${CODE}`],
+    ['a slash at the end', `https://zuzime.com/auth/social/?code=${CODE}`],
+    ['a port', `https://zuzime.com:8443/auth/social?code=${CODE}`],
+    ['the default port written out', `https://zuzime.com:443/auth/social?code=${CODE}`],
+    ['a user', `https://user@zuzime.com/auth/social?code=${CODE}`],
     ['two codes', `${RETURN}?code=${CODE}&code=${OTHER}`],
     ['the same code twice', `${RETURN}?code=${CODE}&code=${CODE}`],
     ['a code and an error', `${RETURN}?code=${CODE}&error=cancelled`],
@@ -216,7 +238,7 @@ describe('the browser flow (T-1919, TST-AUTH-004)', () => {
     const spies = Object.keys(target).filter((k) => typeof target[k] === 'function').map((k) => vi.spyOn(target, k).mockImplementation(() => undefined));
     await returning(`${RETURN}?code=${CODE}`);
     await returning(`${RETURN}?code=${CODE}&error=refused`);
-    await returning(`zuz://auth/other?code=${CODE}`);
+    await returning(`https://zuzime.com/auth/other?code=${CODE}`);
     await endingWith({ type: 'cancel' });
     const f = fakes();
     const run = f.signIn.run(begin);
@@ -225,6 +247,45 @@ describe('the browser flow (T-1919, TST-AUTH-004)', () => {
     await run;
     expect(spies.length).toBeGreaterThan(5);
     for (const s of spies) expect(s).not.toHaveBeenCalled();
+  });
+});
+
+describe('which phones have the browser sign-in (T-2129, TST-AUTH-004)', () => {
+  const on = (OS: string, Version: string | number) => {
+    const f = fakes();
+    return { opened: f.opened, signIn: phoneBrowserSignIn({ OS, Version }, f.browser, f.crypto) };
+  };
+
+  it.each([
+    ['ios', '17.4'],
+    ['ios', '17.4.1'],
+    ['ios', '17.10'],
+    ['ios', '18'],
+    ['ios', '26.0'],
+    ['android', 24],
+    ['android', 36],
+  ] as const)('%s %s has it', async (os, version) => {
+    const phone = on(os, version);
+    const run = phone.signIn!.run(begin);
+    await tick();
+    phone.opened[0]!.answer({ type: 'success', url: `${RETURN}?code=${CODE}` });
+    expect(await run).toMatchObject({ status: 'code', code: CODE });
+  });
+
+  it.each([
+    ['ios', '17.3'],
+    ['ios', '17.3.9'],
+    ['ios', '17.0'],
+    ['ios', '17'],
+    ['ios', '16.7.2'],
+    ['ios', '9.9'],
+    ['ios', ''],
+    ['ios', 'unknown'],
+    ['web', ''],
+    ['macos', '14.4'],
+    ['windows', 19041],
+  ] as const)('%s %s has none', (os, version) => {
+    expect(on(os, version).signIn).toBeUndefined();
   });
 });
 
@@ -242,6 +303,12 @@ describe('the browser modules stay behind the native seam (T-1919)', () => {
     expect(nativeBindings()).toBeUndefined();
   });
 
+  it('the native build makes it only through the choice of phones (T-2129)', () => {
+    const native = readFileSync(path.join(root, 'src', 'native-bindings.native.ts'), 'utf8');
+    expect(native).toContain('phoneBrowserSignIn(Platform, webBrowser, crypto)');
+    expect(native).not.toContain('createBrowserSignIn');
+  });
+
   it('both are pinned exactly, inside the range of the SDK in use', () => {
     const deps = json<{ dependencies: Record<string, string> }>('package.json').dependencies;
     const range = json<Record<string, string>>('node_modules/expo/bundledNativeModules.json');
@@ -255,6 +322,7 @@ describe('the browser modules stay behind the native seam (T-1919)', () => {
   it('the return address is the one the API sends the browser to', () => {
     expect(SOCIAL_RETURN_ADDRESS).toBe(RETURN);
     expect(readFileSync(path.join(root, '../api/src/auth/social-flow.ts'), 'utf8')).toContain(`SOCIAL_APP_ADDRESS = '${RETURN}'`);
-    expect(json<{ expo: { scheme: string } }>('app.json').expo.scheme).toBe('zuz');
+    expect(APP_LINK_PATHS.filter((e) => e.kind === 'exact').map((e) => `https://${LINK_HOST}${e.path}`)).toContain(RETURN);
+    expect(json<{ expo: { ios: { associatedDomains: string[] } } }>('app.json').expo.ios.associatedDomains).toContain(`webcredentials:${LINK_HOST}`);
   });
 });
