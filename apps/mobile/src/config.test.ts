@@ -945,6 +945,35 @@ describe('the privacy label table (mobile-release.md section 7) describes what t
     }
   });
 
+  it('the qualification review row is conditional on phase1.qualification, says what is sent and read, and cites the screen and its model (T-2205)', () => {
+    const r = row('Qualification review');
+    expect(r?.status).toBe('flag');
+    expect(r?.when).toMatch(/^When `phase1\.qualification` is on/);
+    expect(r?.data).toMatch(/sends no body/);
+    expect(r?.data).toMatch(/status, reason category and date/);
+    for (const f of ['apps/mobile/app/settings/qualification.tsx', 'apps/mobile/app/settings/qualification.model.ts', 'apps/mobile/src/api.ts']) expect(r?.source, f).toContain(f);
+    expect(read('../src/api.ts')).toContain("request: () => client.post('/me/qualification/request'),");
+  });
+
+  it('the manifest has none of the types of the rows that wait for the qualification features (T-2205)', () => {
+    for (const prefix of ['Recipient profile', 'Qualification review']) {
+      const r = row(prefix);
+      expect(r?.status, prefix).toBe('flag');
+      const types = typesIn(r?.manifest ?? '');
+      expect(types.length, `${prefix} names no type`).toBeGreaterThan(0);
+      for (const t of types) expect(manifestTypes(expo), `${prefix}: ${t}`).not.toContain(t);
+    }
+  });
+
+  it('nothing is declared for the upload of qualification evidence: the app has no screen or picker for it (T-2205)', () => {
+    expect(section).toMatch(/Qualification evidence[^\n]*the app has no screen that uploads it[^\n]*nothing is declared for it/);
+    const pkg = json<{ dependencies: Record<string, string> }>('../package.json');
+    expect(Object.keys(pkg.dependencies).filter((d) => /document-picker|image-picker|media-library/i.test(d))).toEqual([]);
+    for (const file of sourceFiles(path.resolve(here, '..', 'app')).concat(sourceFiles(here))) {
+      expect(readFileSync(file, 'utf8'), path.relative(here, file)).not.toMatch(/qualification\/evidence|QualificationEvidence\b/);
+    }
+  });
+
   it('e-mail address and financial info are marked not collected in phase 1, and nothing in the app collects them there', () => {
     expect(row('E-mail')?.status).toBe('none');
     expect(row('Financial info')?.status).toBe('none');
