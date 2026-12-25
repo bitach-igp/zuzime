@@ -896,7 +896,7 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
       const row = (await db.query<{ processor_card_id: string }>(`select processor_card_id from cards.card where id = $1`, [card.id])).rows[0]!;
       await sim.setStatus(row.processor_card_id, 'closed', `close:${card.id}`);
       await db.query(`update cards.card set status = 'closed', updated_at = $2 where id = $1`, [card.id, now]);
-      return cards.replaceVirtual(party, `replace-key-${++n}`, now);
+      return cards.replaceVirtual(party, `replace-key-${++n}`, now, {});
     };
     const spend = async (amount: bigint, now: Date) => {
       const card = (await db.query<{ processor_card_id: string }>(`select processor_card_id from cards.card where id = $1`, [(await live()).id])).rows[0]!;

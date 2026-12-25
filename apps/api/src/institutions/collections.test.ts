@@ -756,3 +756,32 @@ describe('TST-INS-023: the owed rows say which batch a fee came from and whether
     expect(JSON.stringify(after)).not.toContain('funder@example.org');
   });
 });
+
+describe('TST-INS-023: the owed total covers every owed fee, whatever number the list shows (T-2171)', () => {
+  const BIG = uuidv7(NOW);
+  const EMPTY = uuidv7(NOW);
+  const read = () => app.services.collections.listForInstitution(BIG, '2026-11');
+  const add = (n: number, amount: bigint, currency: string, due: string, status = 'due') =>
+    db.query(`insert into org.fee_item (id, institution_id, member_party_id, description, amount_minor, currency, status, due_at) select gen_random_uuid(), $1, $2, 'Bulk', $3::bigint, $4, $5, $6::date from generate_series(1, $7::int)`, [BIG, member, amount.toString(), currency, status, due, n]);
+
+  beforeAll(async () => {
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Large School', 'IL'), ($2, 'Owed Nothing', 'IL')`, [BIG, EMPTY]);
+    await add(501, 100n, 'ILS', '2026-12-01');
+    // Falls due after every fee above, so it is past what the list shows.
+    await add(1, 700n, 'USD', '2027-01-01');
+    await add(1, 9_000n, 'ILS', '2026-10-01', 'paid');
+    await add(1, 9_000n, 'USD', '2026-10-01', 'waived');
+  }, 60_000);
+
+  it('the list shows the 500 oldest and says how many there are; each currency is totalled over all of them', async () => {
+    const r = await read();
+    expect(r.owed).toHaveLength(500);
+    expect(r.owed.every((o) => o.amount.currency === 'ILS')).toBe(true);
+    expect(r.owedCount).toBe(502);
+    expect(r.owedTotal).toEqual([{ minor: '50100', currency: 'ILS' }, { minor: '700', currency: 'USD' }]);
+  });
+
+  it('nobody owes: no rows, no totals and a count of zero', async () => {
+    expect(await app.services.collections.listForInstitution(EMPTY, '2026-11')).toMatchObject({ owed: [], owedTotal: [], owedCount: 0 });
+  });
+});
