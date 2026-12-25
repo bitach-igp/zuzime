@@ -47,6 +47,31 @@ interface PostingRow {
   amount_minor: string | bigint | number;
 }
 
+/** The accounts a journal takes from, in account-id order. A journal has one posting per account (`validate`), so each leg is that account's net change. */
+const debitedBy = (postings: readonly Posting[]): string[] => [...new Set(postings.filter((x) => x.amountMinor > 0n).map((x) => x.accountId))].sort();
+
+/** The advisory `wallet:{id}` locks, which every no-overdraft posting of those accounts takes before it reads a balance. */
+async function lockWallets(tx: SqlClient, accountIds: readonly string[]): Promise<void> {
+  for (const id of accountIds) await tx.query(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [`wallet:${id}`]);
+}
+
+/** A caller's open transaction as a database: each `transaction` on it is a savepoint, so a refused write undoes only its own writes. */
+const savepoints = (tx: SqlClient): Database => ({
+  query: (text, params) => tx.query(text, params),
+  transaction: async (fn) => {
+    await tx.query('savepoint ledger_posting');
+    try {
+      const out = await fn(tx);
+      await tx.query('release savepoint ledger_posting');
+      return out;
+    } catch (e) {
+      await tx.query('rollback to savepoint ledger_posting');
+      await tx.query('release savepoint ledger_posting');
+      throw e;
+    }
+  },
+});
+
 export class PostgresLedger {
   private readonly db: Database;
   constructor(db: Database) {
@@ -89,9 +114,9 @@ export class PostgresLedger {
    * transaction is only the check and the writes.
    */
   async postNoOverdraft(input: JournalInput, extraGuard?: (tx: SqlClient) => Promise<void>): Promise<PostedJournal> {
-    const debited = [...new Set(input.postings.filter((x) => x.amountMinor > 0n).map((x) => x.accountId))].sort();
+    const debited = debitedBy(input.postings);
     return this.write(input, async (tx) => {
-      for (const id of debited) await tx.query(`select pg_advisory_xact_lock(hashtextextended($1, 0))`, [`wallet:${id}`]);
+      await lockWallets(tx, debited);
       // The key may have been posted while this request waited for the lock: that journal is the answer, no check, no second write.
       if (await this.findByKey(tx, input.idempotencyKey)) return false;
       if (debited.length > 0) {
@@ -110,6 +135,42 @@ export class PostgresLedger {
       if (extraGuard) await extraGuard(tx);
       return true;
     });
+  }
+
+  /**
+   * `reverse` with `walletsMustHold` (T-2150): a member wallet the journal takes from holds the amount, or INSUFFICIENT_FUNDS and nothing
+   * is written. The balances are read after they are written, under their row locks, so a posting that takes no wallet lock is counted
+   * too; the wallet locks give the turn with `postNoOverdraft`. Lock order: the wallet locks, the guard's, then the balance rows.
+   */
+  private async postWalletsHeld(input: JournalInput, guard?: (tx: SqlClient) => Promise<void>, last?: LastStep): Promise<PostedJournal> {
+    // An account's type never changes, so the wallets are picked before the transaction.
+    const found = await this.db.query<{ id: string }>(`select id::text as id from ledger.account where id = any($1::uuid[]) and type = 'wallet' order by id`, [debitedBy(input.postings)]);
+    const wallets = found.rows.map((r) => r.id);
+    return this.write(
+      input,
+      async (tx) => {
+        await lockWallets(tx, wallets);
+        // The key may have been posted while this request waited: that journal is the answer, nothing is checked.
+        if (await this.findByKey(tx, input.idempotencyKey)) return false;
+        if (guard) await guard(tx);
+        return true;
+      },
+      async (tx, journalId) => {
+        const short = await tx.query<{ id: string; currency: Currency; balance: string }>(
+          `select a.id::text as id, a.currency::text as currency, b.balance_minor::text as balance
+             from ledger.account a join ops.account_balance b on b.account_id = a.id
+            where a.id = any($1::uuid[]) and b.balance_minor > 0 order by a.id limit 1`,
+          [wallets],
+        );
+        const row = short.rows[0];
+        if (row) {
+          // The wallet is credit-normal: what it held is what is below zero before this journal.
+          const before = BigInt(row.balance) - input.postings.filter((x) => x.accountId === row.id).reduce((n, x) => n + x.amountMinor, 0n);
+          throw new DomainError('INSUFFICIENT_FUNDS', 'The wallet no longer holds the amount', { available: (before < 0n ? -before : 0n).toString(), currency: row.currency });
+        }
+        if (last) await last(tx, journalId);
+      },
+    );
   }
 
   private async write(input: JournalInput, guard?: (tx: SqlClient) => Promise<boolean>, last?: LastStep): Promise<PostedJournal> {
@@ -171,23 +232,27 @@ export class PostgresLedger {
    * (so it shows with it). It is dated when it is posted, not when the original was: statements, exports and history group by effective
    * time, and a correction must not rewrite a month already sent. A caller that needs another date names it (T-0552).
    * `opts.guard` is the per-call guard of `post` (T-1232): same replay and rollback behaviour, and it must not call a vendor.
-   * `opts.last` is the last step of `post` (T-2113).
+   * `opts.last` is the last step of `post` (T-2113). `opts.walletsMustHold` posts only while each wallet the reversal takes from holds
+   * the amount (T-2150, `postWalletsHeld`). `opts.within` is a caller's open transaction: the reversal is written there, in a savepoint,
+   * commits with it, and a refusal undoes only the reversal's writes.
    */
-  async reverse(journalId: string, idempotencyKey: string, opts: { effectiveAt?: Date; guard?: (tx: SqlClient) => Promise<void>; last?: LastStep } = {}): Promise<PostedJournal> {
-    const target = await this.findById(journalId);
+  async reverse(
+    journalId: string,
+    idempotencyKey: string,
+    opts: { effectiveAt?: Date; guard?: (tx: SqlClient) => Promise<void>; last?: LastStep; walletsMustHold?: boolean; within?: SqlClient } = {},
+  ): Promise<PostedJournal> {
+    const ledger = opts.within ? new PostgresLedger(savepoints(opts.within)) : this;
+    const target = await ledger.findById(journalId);
     if (!target) throw new DomainError('NOT_FOUND', 'Journal not found');
-    return this.post(
-      {
-        idempotencyKey,
-        kind: 'reversal',
-        reversesId: journalId,
-        ...(target.transferId ? { transferId: target.transferId } : {}),
-        ...(opts.effectiveAt ? { effectiveAt: opts.effectiveAt } : {}),
-        postings: target.postings.map((p) => ({ ...p, amountMinor: -p.amountMinor })),
-      },
-      opts.guard,
-      opts.last,
-    );
+    const input: JournalInput = {
+      idempotencyKey,
+      kind: 'reversal',
+      reversesId: journalId,
+      ...(target.transferId ? { transferId: target.transferId } : {}),
+      ...(opts.effectiveAt ? { effectiveAt: opts.effectiveAt } : {}),
+      postings: target.postings.map((p) => ({ ...p, amountMinor: -p.amountMinor })),
+    };
+    return opts.walletsMustHold ? ledger.postWalletsHeld(input, opts.guard, opts.last) : ledger.post(input, opts.guard, opts.last);
   }
 
   async balance(accountId: string, currency: Currency): Promise<bigint> {
