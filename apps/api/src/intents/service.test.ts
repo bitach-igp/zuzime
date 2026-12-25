@@ -4,6 +4,7 @@
 // new-pair hold and the receiving-currency conversion all apply, and a second approval finds the same send.
 // A load intent (T-1009) runs the member's load the same way, paid by the method the approval names.
 // Expiry (T-1010): the sweep and a late approval never expire an intent whose money already started.
+// TST-AGT-001, TST-AGT-006 (T-2172): the end of a grant declines its pending proposals; what has started is finished as approved.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignJWT } from 'jose';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
@@ -16,6 +17,7 @@ import { requireIdempotencyKey, type Principal } from '../http.ts';
 import type { Database } from '../db.ts';
 import { makeRequest } from '../test-http.ts';
 import { settleKey } from '../p2p/send.ts';
+import { endGrantsFor, revokeGrant } from '../oauth/grants.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad, settleKey as loadSettleKey } from '../wallet/loads.ts';
@@ -1011,5 +1013,141 @@ describe('approving a send that was refused (T-2107, TST-AGT-006)', () => {
     expect(r.intent.status).toBe('approved');
     expect(r.transfer).toMatchObject({ state: 'failed' });
     expect((await approve(i.id)).body).toMatchObject({ status: 'approved', transfer: { state: 'failed' } });
+  });
+});
+
+describe('the end of a grant and its proposals (T-2172, TST-AGT-001, TST-AGT-006)', () => {
+  const conflict = { code: 'IDEMPOTENCY_CONFLICT' };
+  const approve = async (id: string, svc: IntentService = intents) => svc.approve(approveReq(await freshStepUp()), id, 'k');
+  let to: string;
+  beforeAll(async () => {
+    to = (await register('+972501234655')).principal.partyId;
+    await fund(principal.partyId, 50_000n);
+  });
+  async function newGrant(): Promise<string> {
+    const id = uuidv7();
+    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, 'https://a.example/c', $2, $3, 'active', now())`, [id, principal.partyId, ['p2p:propose']]);
+    return id;
+  }
+  const end = (id: string) => revokeGrant(db, app.services.audit, { grantId: id, partyId: principal.partyId, by: { partyId: principal.partyId, role: 'member' }, reason: 'member revoked the assistant' }, clock.now());
+  const sendOf = (grant: string, minor = '100') => intents.propose({ grantId: grant, partyId: principal.partyId, kind: 'p2p', payload: { fromPartyId: principal.partyId, toPartyId: to, amount: { minor, currency: 'ILS' } } }, clock.now());
+  const services = (over: Partial<IntentMoney> = {}, database: Database = db) =>
+    new IntentService(database, app.services.transfers, app.services.stepUp, { p2p: app.services.p2p, loads: app.services.loads, cards: app.services.cards, ...over }, flags);
+  /** A money step that waits `before` or `after` the member's own send until released. */
+  function held(at: 'before' | 'after') {
+    let entered!: () => void;
+    let release!: () => void;
+    const reached = new Promise<void>((r) => (entered = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const svc = services({
+      p2p: {
+        send: async (...a) => {
+          if (at === 'after') await app.services.p2p.send(...a);
+          entered();
+          await gate;
+          return app.services.p2p.send(...a);
+        },
+      },
+    });
+    return { svc, reached, release };
+  }
+
+  it('the member\'s list no longer offers the proposal, and neither an approval nor a decline that comes after takes it', async () => {
+    const g = await newGrant();
+    const i = await sendOf(g);
+    const before = await available(principal.partyId);
+    await end(g);
+    expect((await intents.listPending(principal.partyId, clock.now())).map((x) => x.id)).not.toContain(i.id);
+    expect((await intents.listForMember(principal.partyId, 'pending', clock.now(), 200)).map((x) => x.id)).not.toContain(i.id);
+    expect(await intents.getForMember(principal.partyId, i.id, clock.now())).toMatchObject({ status: 'rejected', decidedAt: clock.now().toISOString() });
+    await expect(approve(i.id)).rejects.toMatchObject(conflict);
+    await expect(intents.reject(principal, i.id, clock.now())).rejects.toMatchObject(conflict);
+    expect(await app.services.transfers.byKey(intentKey(i.id))).toBeUndefined();
+    expect(await available(principal.partyId)).toBe(before);
+  });
+
+  it('an approval that read the proposal before the end, and reads the grant after it, is refused as for a declined proposal', async () => {
+    const g = await newGrant();
+    const i = await sendOf(g);
+    let ended = false;
+    const racing: Database = {
+      query: async (text, params) => {
+        if (!ended && /from agent\.grant g join agent\.client/.test(text)) {
+          ended = true;
+          await end(g);
+        }
+        return db.query(text, params);
+      },
+      transaction: (fn) => db.transaction(fn),
+    };
+    await expect(approve(i.id, services({}, racing))).rejects.toMatchObject({ ...conflict, message: 'Intent is rejected' });
+    expect(await app.services.transfers.byKey(intentKey(i.id))).toBeUndefined();
+  });
+
+  it('an approval that began before the end and has started nothing is refused, and no money moves', async () => {
+    const g = await newGrant();
+    const i = await sendOf(g);
+    const before = await available(principal.partyId);
+    const h = held('before');
+    const approval = approve(i.id, h.svc);
+    approval.catch(() => undefined);
+    await h.reached;
+    await end(g);
+    h.release();
+    await expect(approval).rejects.toMatchObject(conflict);
+    expect((await intents.get(i.id))!.status).toBe('rejected');
+    expect(await app.services.transfers.byKey(intentKey(i.id))).toBeUndefined();
+    expect(await available(principal.partyId)).toBe(before);
+  });
+
+  it('a send whose money started before the end is finished as the member\'s approval', async () => {
+    const g = await newGrant();
+    const i = await sendOf(g);
+    const before = await available(principal.partyId);
+    const h = held('after');
+    const approval = approve(i.id, h.svc);
+    await h.reached;
+    await end(g);
+    expect((await intents.get(i.id))!.status).toBe('pending');
+    h.release();
+    expect((await approval).intent).toMatchObject({ status: 'approved', decidedBy: principal.partyId });
+    expect(await journals(settleKey(intentKey(i.id)))).toBe(1);
+    expect(await available(principal.partyId)).toBe(before - 100n);
+  });
+
+  it('a card change being applied at the end is finished as the member\'s approval', async () => {
+    const g = await newGrant();
+    const cardId = uuidv7();
+    await db.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, 'limit_change', $4, 'pending', $5)`, [cardId, g, principal.partyId, JSON.stringify({ action: 'unfreeze', cardId: uuidv7() }), new Date(clock.now().getTime() + INTENT_TTL_MS)]);
+    let during: string | undefined;
+    const cards: IntentMoney['cards'] = {
+      forParty: async () => [],
+      updateControls: async () => undefined as never,
+      setStatus: async () => {
+        await end(g);
+        during = (await intents.get(cardId))!.status;
+        return undefined as never;
+      },
+    };
+    expect((await approve(cardId, services({ cards }))).intent).toMatchObject({ status: 'approved', decidedBy: principal.partyId });
+    expect(during).toBe('pending');
+  });
+
+  it('the end of every grant of the member leaves a card purchase as it was, and it can still be approved', async () => {
+    const i = await sendOf(await newGrant());
+    const { intent } = await intents.openAgentPurchase({ partyId: principal.partyId, cardId: uuidv7(), tokenId: 'token-end', authId: 'auth-end', amount: money(100n, 'USD'), mcc: '5814', country: 'IL', merchantName: 'Shop' }, clock.now());
+    await endGrantsFor(db, principal.partyId, clock.now());
+    expect((await intents.get(i.id))!.status).toBe('rejected');
+    expect((await approve(intent.id)).intent.status).toBe('approved');
+  });
+
+  it('the member\'s list and a grant\'s pending proposals each have an index', async () => {
+    const r = await db.query<{ indexdef: string }>(`select indexdef from pg_indexes where schemaname = 'agent' and tablename = 'pending_intent' order by indexname`);
+    expect(r.rows.map((x) => x.indexdef)).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/\(party_id, expires_at\)$/),
+        expect.stringMatching(/\(grant_id, id\) WHERE \(status = 'pending'::text\)$/),
+      ]),
+    );
   });
 });

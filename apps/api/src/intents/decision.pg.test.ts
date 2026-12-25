@@ -1,10 +1,13 @@
 // T-2100 (TST-AGT-006): a decline, an expiry and the transfer of an approval on two real connections as `club_app`. PGlite is
 // one connection and cannot show them taking turns. Runs only when TEST_PG_URL and TEST_PG_URL_APP name a migrated
 // Postgres 16 (CI's `postgres` job).
+// T-2172 (TST-AGT-006): an approval and the member's end of the grant take turns: money moves and the proposal reads approved, or neither.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
+import { AuditService } from '../audit/service.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
+import { revokeGrant } from '../oauth/grants.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { makeRequest } from '../test-http.ts';
@@ -234,6 +237,85 @@ run('one decision per intent on two connections (T-2100)', () => {
       await Promise.all([approving, recovering]);
       expect(waited).toBe(true);
       expect(await row(i.id)).toEqual({ status: 'expired', decided_by: null });
+    }, 20_000);
+  });
+
+  describe('an approval and the member\'s end of the grant (T-2172)', () => {
+    /** A pending send whose grant and client have rows. */
+    async function granted() {
+      const i = await pending();
+      const grantId = (await admin.query<{ grant_id: string }>('select grant_id from agent.pending_intent where id = $1', [i.id])).rows[0]!.grant_id;
+      const clientId = `https://assistant.example/${grantId}`;
+      await admin.query(`insert into agent.client (client_id, name, metadata, status, fetched_at) values ($1, 'Assistant', '{}', 'active', $2)`, [clientId, NOW]);
+      await admin.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, '{p2p:propose}', 'active', $4)`, [grantId, clientId, i.partyId, NOW]);
+      await admin.query(`update agent.pending_intent set payload = $2 where id = $1`, [i.id, JSON.stringify({ toPartyId: uuidv7(), amount: { minor: '100', currency: 'ILS' } })]);
+      return { ...i, grantId };
+    }
+    type Granted = Awaited<ReturnType<typeof granted>>;
+    /** The approval, its send being the transfer under the intent's key, made on a transaction that carries `name`. */
+    const approve = (db: PgDatabase, i: Granted, name: string, inside?: () => Promise<void>) =>
+      new IntentService(db, new TransferService(db), { isFresh: async () => true } as never, { p2p: { send: async () => void (await make(db, i, name, inside)) } } as never, new StaticFlags(undefined, { 'p2p.enabled': true }))
+        .approve(makeRequest({ method: 'POST', path: '/intents/x/approve', headers: { 'X-Step-Up': 't' }, principal: { partyId: i.partyId, sessionId: 's' } as never, now: NOW }), i.id, 'k')
+        .then(
+          (r) => r.intent.status as string,
+          (e: { code: string }) => e.code,
+        );
+    const end = (db: Database, i: Granted) => revokeGrant(db, new AuditService(db), { grantId: i.grantId, partyId: i.partyId, by: { partyId: i.partyId, role: 'member' }, reason: 'member revoked the assistant' }, NOW);
+    const grantStatus = async (id: string) => (await admin.query<{ status: string }>('select status from agent.grant where id = $1', [id])).rows[0]!.status;
+
+    it('the end first: the approval waits for it, is refused and moves no money', async () => {
+      const i = await granted();
+      const names = roundNames('t2172', 'end', 'approve');
+      const entered = deferred();
+      const gate = deferred();
+      // Parked after the decline and before the audit chain's lock, which other files take too.
+      const db: Database = {
+        query: (t, p) => a.query(t, p),
+        transaction: (fn) =>
+          a.transaction(async (raw) => {
+            await tagTransaction(raw, names.end);
+            return fn({
+              query: async <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => {
+                const r = await raw.query<R>(t, p);
+                if (/^update agent\.pending_intent/.test(t)) {
+                  entered.release();
+                  await gate.p;
+                }
+                return r;
+              },
+            });
+          }),
+      };
+      const ending = end(db, i);
+      await entered.p;
+      const approving = approve(b, i, names.approve);
+      const waited = await waits('%insert into ops.transfer%', names.approve, names.end);
+      gate.release();
+      expect(await ending).toBe(true);
+      expect(await approving).toBe('IDEMPOTENCY_CONFLICT');
+      expect(waited).toBe(true);
+      expect([await status(i.id), await grantStatus(i.grantId)]).toEqual(['rejected', 'revoked']);
+      expect(await transfers(i.id)).toBe(0);
+    }, 20_000);
+
+    it('the approval first: the end waits for its transfer and leaves it to be finished as approved', async () => {
+      const i = await granted();
+      const names = roundNames('t2172', 'approve', 'end');
+      const entered = deferred();
+      const gate = deferred();
+      const approving = approve(a, i, names.approve, async () => {
+        entered.release();
+        await gate.p;
+      });
+      await entered.p;
+      const ending = end(side(b, names.end).db, i);
+      const waited = await waits('%order by id for update%', names.end, names.approve);
+      gate.release();
+      expect(await ending).toBe(true);
+      expect(await approving).toBe('approved');
+      expect(waited).toBe(true);
+      expect([await status(i.id), await grantStatus(i.grantId)]).toEqual(['approved', 'revoked']);
+      expect(await transfers(i.id)).toBe(1);
     }, 20_000);
   });
 });
