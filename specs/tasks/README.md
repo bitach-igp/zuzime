@@ -1440,4 +1440,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2125](T-2125.md) | INS | An institution's payout account is approved only while the person who recorded it is still in compliance (after T-2124; reviewer-money) | REQ-INS-012 | BUILT 2026-12-25 (#1580). |
 | [T-2139](T-2139.md) | CRD | The API leaves the last four digits out of an inactive physical card (after T-2138; reviewer-money) | REQ-CRD-009 | BUILT 2026-12-25 (#1581). |
 | [T-2123](T-2123.md) | CRD | Unfreezing a card and raising its limits wait out the recovery hold: the app says until when (after T-2122; reviewer) | REQ-AUTH-003, REQ-CRD-004 | BUILT 2026-12-25 (#1577). |
-| [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | READY 2026-12-25 (build-ready). |
+| [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-25 (#1586). |
