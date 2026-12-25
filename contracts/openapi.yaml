@@ -5324,6 +5324,119 @@ paths:
               schema: { $ref: "#/components/schemas/AdminAddonResolution" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/closure-refunds/{id}:
+    get:
+      operationId: getAdminClosureRefund
+      tags: [admin]
+      summary: One refund of an account closure, with its open proposal
+      description: >-
+        REQ-WAL-005, REQ-ADM-002 (T-2134). Any staff token. Ids, the amount in the member's purse, the amount in the currency the load was
+        paid in, the state, whether the refund waits to be paid by hand, and the proposal that waits for its second finance member. No
+        phone and no name. A refund of the other market, another transfer, an unknown id and a malformed one answer the same NOT_FOUND.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }]
+      responses:
+        "200":
+          description: The refund
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminClosureRefund" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/closure-refunds/{id}/resolution:
+    post:
+      operationId: proposeAdminClosureRefundResolution
+      tags: [admin]
+      summary: Propose what happened to a refund that waits to be paid by hand
+      description: >-
+        REQ-WAL-005, REQ-ADM-002 (T-2134). Staff token with the `finance` role. For a refund of this market that waits to be paid by hand,
+        with its amount set aside; any other refund, or one the provider may still pay, answers 409. `paid` takes the bank's payment
+        reference and the day it was paid, from the day of the refund to today in the market's time zone; `not_paid` takes neither. A
+        reference that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent; no other field is taken. The
+        proposal is the first of two approvals and moves nothing; one is open per refund. A repeat with the same Idempotency-Key answers
+        the same proposal; the key with other content answers 409. Audited.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              additionalProperties: false
+              properties:
+                outcome: { type: string, enum: [paid, not_paid] }
+                reference: { type: string, minLength: 1, maxLength: 64, description: "Letters, digits, spaces, dots, hyphens and slashes. Required when paid, refused otherwise" }
+                paidOn: { type: string, format: date, description: "Required when paid, refused otherwise" }
+      responses:
+        "201":
+          description: The proposal, waiting for a second finance member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/closure-refunds/{id}/resolution/approve:
+    post:
+      operationId: approveAdminClosureRefundResolution
+      tags: [admin]
+      summary: Approve the open proposal of a hand-paid refund, which ends the refund
+      description: >-
+        REQ-WAL-005, REQ-ADM-002 (T-2134). Staff token with the `finance` role, another person than the proposer. `proposalId` names the
+        proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. `paid` settles
+        the refund and then closes the member's account if nothing else holds it open; `not_paid` returns the amount to the wallet and ends
+        the refund `failed`. A repeat on an approved proposal posts nothing; for `paid` it finishes a closing step that did not run, and
+        leaves open an account that was used since. A `proposalId` that is not one of this refund's answers 404. Audited.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The proposal after the decision, with the state of the refund
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/closure-refunds/{id}/resolution/reject:
+    post:
+      operationId: rejectAdminClosureRefundResolution
+      tags: [admin]
+      summary: Reject the open proposal of a hand-paid refund; nothing moves
+      description: >-
+        REQ-ADM-002 (T-2134). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being
+        rejected, as for an approval. A reason that quotes an account or card number is refused. The refund and its case stay as they are
+        and a new proposal can be made. Audited.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId, reason]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The proposal, rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/plans:
     get:
       operationId: listAdminPlans
@@ -10178,6 +10291,35 @@ components:
         requestedBy: { type: string, format: uuid }
         expiresAt: { type: string, format: date-time }
         orderState: { type: string, enum: [created, charged, fulfilling, fulfilled, failed, refunded] }
+    AdminClosureRefund:
+      type: object
+      required: [id, partyId, loadTransferId, amount, sourceAmount, state, waitsByHand, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        partyId: { type: string, format: uuid }
+        loadTransferId: { type: string, format: uuid }
+        amount: { $ref: "#/components/schemas/Money", description: "In the member's purse" }
+        sourceAmount: { $ref: "#/components/schemas/Money", description: "In the currency the load was paid in: what goes to the member's bank" }
+        state: { type: string, enum: [created, submitted, pending, pending_hold, settled, failed, reversed, cancelled] }
+        waitsByHand: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        failureCode: { type: string }
+        proposal: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
+    AdminClosureRefundResolution:
+      type: object
+      required: [id, refundId, outcome, status, approvals, required, requestedBy, expiresAt, refundState]
+      properties:
+        id: { type: string, format: uuid }
+        refundId: { type: string, format: uuid }
+        outcome: { type: string, enum: [paid, not_paid] }
+        reference: { type: string, description: "Staff-entered text. Show it as plain text" }
+        paidOn: { type: string, format: date }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        approvals: { type: integer }
+        required: { type: integer }
+        requestedBy: { type: string, format: uuid }
+        expiresAt: { type: string, format: date-time }
+        refundState: { type: string, enum: [created, submitted, pending, pending_hold, settled, failed, reversed, cancelled] }
     RosterImportRequest:
       type: object
       required: [csv, mapping, commit]

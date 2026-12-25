@@ -620,6 +620,86 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/closure-refunds/{id}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * One refund of an account closure, with its open proposal
+         * @description REQ-WAL-005, REQ-ADM-002 (T-2134). Any staff token. Ids, the amount in the member's purse, the amount in the currency the load was paid in, the state, whether the refund waits to be paid by hand, and the proposal that waits for its second finance member. No phone and no name. A refund of the other market, another transfer, an unknown id and a malformed one answer the same NOT_FOUND.
+         */
+        readonly get: operations["getAdminClosureRefund"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/closure-refunds/{id}/resolution": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose what happened to a refund that waits to be paid by hand
+         * @description REQ-WAL-005, REQ-ADM-002 (T-2134). Staff token with the `finance` role. For a refund of this market that waits to be paid by hand, with its amount set aside; any other refund, or one the provider may still pay, answers 409. `paid` takes the bank's payment reference and the day it was paid, from the day of the refund to today in the market's time zone; `not_paid` takes neither. A reference that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent; no other field is taken. The proposal is the first of two approvals and moves nothing; one is open per refund. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited.
+         */
+        readonly post: operations["proposeAdminClosureRefundResolution"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/closure-refunds/{id}/resolution/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve the open proposal of a hand-paid refund, which ends the refund
+         * @description REQ-WAL-005, REQ-ADM-002 (T-2134). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. `paid` settles the refund and then closes the member's account if nothing else holds it open; `not_paid` returns the amount to the wallet and ends the refund `failed`. A repeat on an approved proposal posts nothing; for `paid` it finishes a closing step that did not run, and leaves open an account that was used since. A `proposalId` that is not one of this refund's answers 404. Audited.
+         */
+        readonly post: operations["approveAdminClosureRefundResolution"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/closure-refunds/{id}/resolution/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Reject the open proposal of a hand-paid refund; nothing moves
+         * @description REQ-ADM-002 (T-2134). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being rejected, as for an approval. A reason that quotes an account or card number is refused. The refund and its case stay as they are and a new proposal can be made. Audited.
+         */
+        readonly post: operations["rejectAdminClosureRefundResolution"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/complaints": {
         readonly parameters: {
             readonly query?: never;
@@ -5904,6 +5984,47 @@ export interface components {
             readonly items: readonly components["schemas"]["AdminAssistantClientGrant"][];
             readonly nextCursor?: string;
         };
+        readonly AdminClosureRefund: {
+            /** @description In the member's purse */
+            readonly amount: components["schemas"]["Money"];
+            /** Format: date-time */
+            readonly createdAt: string;
+            readonly failureCode?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** Format: uuid */
+            readonly loadTransferId: string;
+            /** Format: uuid */
+            readonly partyId: string;
+            readonly proposal?: components["schemas"]["AdminClosureRefundResolution"];
+            /** @description In the currency the load was paid in: what goes to the member's bank */
+            readonly sourceAmount: components["schemas"]["Money"];
+            /** @enum {string} */
+            readonly state: "created" | "submitted" | "pending" | "pending_hold" | "settled" | "failed" | "reversed" | "cancelled";
+            readonly waitsByHand: boolean;
+        };
+        readonly AdminClosureRefundResolution: {
+            readonly approvals: number;
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly outcome: "paid" | "not_paid";
+            /** Format: date */
+            readonly paidOn?: string;
+            /** @description Staff-entered text. Show it as plain text */
+            readonly reference?: string;
+            /** Format: uuid */
+            readonly refundId: string;
+            /** @enum {string} */
+            readonly refundState: "created" | "submitted" | "pending" | "pending_hold" | "settled" | "failed" | "reversed" | "cancelled";
+            /** Format: uuid */
+            readonly requestedBy: string;
+            readonly required: number;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
+        };
         readonly AdminComplaint: {
             /** Format: date-time */
             readonly acknowledgedAt?: string;
@@ -10033,6 +10154,145 @@ export interface operations {
                     readonly "application/json": components["schemas"]["OpsCase"];
                 };
             };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly getAdminClosureRefund: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description The refund */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminClosureRefund"];
+                };
+            };
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminClosureRefundResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly outcome: "paid" | "not_paid";
+                    /**
+                     * Format: date
+                     * @description Required when paid, refused otherwise
+                     */
+                    readonly paidOn?: string;
+                    /** @description Letters, digits, spaces, dots, hyphens and slashes. Required when paid, refused otherwise */
+                    readonly reference?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, waiting for a second finance member */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminClosureRefundResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminClosureRefundResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal after the decision, with the state of the refund */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminClosureRefundResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminClosureRefundResolution: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminClosureRefundResolution"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
             readonly default: components["responses"]["Problem"];
         };
     };
