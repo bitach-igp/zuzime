@@ -862,3 +862,31 @@ describe('TST-INS-020, TST-ADM-001: Zuz staff leave an institution without an ac
     }
   });
 });
+
+describe('the lookup of a repeated staff assignment reads an index (TST-ADM-005, T-2181)', () => {
+  it('the plan of the statement assign sends names entry_assign_key_idx, with the key hash as its condition', async () => {
+    const institution = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ha-Mafteach', 'IL')`, [institution]);
+    const token = await staffToken('admin-a');
+    const spy = vi.spyOn(db, 'query');
+    let sent: Parameters<TestDatabase['query']> | undefined;
+    try {
+      await call('POST', `/v1/admin/institutions/${institution}/staff`, { body: { partyId: uuidv7(NOW), role: 'staff', reason: 'Office manager' }, token, key: 'assign-plan-key-1' });
+      sent = spy.mock.calls.find(([sql]) => sql.includes('assignKeyHash'));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sent).toBeDefined();
+    await db.query('set enable_seqscan = off');
+    try {
+      const r = await db.query<Record<string, string>>(`explain ${sent![0]}`, sent![1]);
+      const plan = r.rows.map((row) => Object.values(row).join(' ')).join('\n');
+      expect(plan).toContain('entry_assign_key_idx');
+      expect(plan).toMatch(/Index Cond: \(\(payload ->> 'assignKeyHash'::text\) = /);
+      // The index answers the order too.
+      expect(plan).not.toContain('Sort');
+    } finally {
+      await db.query('reset enable_seqscan');
+    }
+  });
+});
