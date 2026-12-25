@@ -2863,7 +2863,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Lock a USD/ILS quote for 30 seconds
-         * @description REQ-FX-001/002, REQ-WAL-006. Idempotent. Without memberPartyId the caller's purse must cover the amount. FORBIDDEN for a member the caller may not load.
+         * @description REQ-FX-001/002, REQ-WAL-006. Idempotent. Without memberPartyId the caller's purse must cover the amount. FORBIDDEN for a member the caller may not load. 422 VALIDATION_FAILED for an amount too large to store. 429 RATE_LIMITED past 30 new quotes a minute for a caller, with `retryAfterSeconds`; a replay of a quote key is not counted.
          */
         readonly post: operations["createFxQuote"];
         readonly delete?: never;
@@ -4039,7 +4039,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Load a member's purse by card, Apple Pay, Google Pay, ACH or a payment page
-         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT.
+         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused quote. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createLoad"];
         readonly delete?: never;

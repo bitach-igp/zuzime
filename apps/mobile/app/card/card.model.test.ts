@@ -13,7 +13,7 @@ import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
 import { createConsentGate } from '../../src/consent.ts';
 import { createRefusals, type Refusals } from '../../src/refusals.ts';
-import { EMPTY_ADDRESS, addressProblem, cardArt, controlRows, createCardModel, forgetUnsettledOrder, lockedReasons, newCardOffered, orderRowShown, primaryCard, shippingView, statusBanner, unsettledOrder, walletOffered, type CardModel } from './card.model.ts';
+import { EMPTY_ADDRESS, addressProblem, cardArt, cardDigits, cardName, controlRows, createCardModel, forgetUnsettledOrder, lockedReasons, newCardOffered, orderRowShown, primaryCard, shippingView, statusBanner, unsettledOrder, walletOffered, type CardModel } from './card.model.ts';
 import { ActivateCardView } from './activate.tsx';
 import { CardControlsView } from './controls.tsx';
 import { CardHomeView } from './index.tsx';
@@ -1410,5 +1410,43 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     const w = await screen(undefined, [gatedBy(code)]);
     await w.run(action);
     expect(w.model.store.get()).toMatchObject({ busy: false, error });
+  });
+});
+
+describe('TST-CRD-009 the digits shown for a card (T-2138)', () => {
+  it.each([
+    ['inactive', undefined],
+    ['active', '4242'],
+    ['frozen', '4242'],
+    ['closed', '4242'],
+  ] as const)('a %s card', (status, shown) => {
+    expect(cardDigits(physical({ status, last4: '4242' }))).toBe(shown);
+  });
+
+  it('an answer with no digits gives none, whatever the status', () => {
+    for (const status of ['inactive', 'active', 'frozen', 'closed'] as const) {
+      expect(cardDigits({ status })).toBeUndefined();
+      expect(cardDigits({ status, last4: '' })).toBeUndefined();
+    }
+  });
+
+  it('a card with no digits to show is named your new card, in both languages', () => {
+    expect(cardName(physical({ last4: '4242' }), 'en')).toBe('Your new card');
+    expect(cardName(physical({ last4: '4242' }), 'he')).toBe('הכרטיס החדש שלכם');
+    expect(cardName({ status: 'active' }, 'en')).toBe('Your new card');
+    expect(cardName(physical({ status: 'active', last4: '4242' }), 'en')).toBe('Ending 4242');
+    expect(cardName(physical({ status: 'active', last4: '4242' }), 'en', 'member.card')).toBe('Card ending 4242');
+  });
+
+  it('the art of an inactive card holds no digits; an activated one shows them', () => {
+    const waiting = cardArt(physical({ last4: '4242' }));
+    expect(waiting.masked).toBeUndefined();
+    expect(JSON.stringify(waiting)).not.toContain('4242');
+    expect(cardArt(physical({ status: 'active', last4: '4242' })).masked).toBe('•••• 4242');
+  });
+
+  it('the activation copy says where the digits are', () => {
+    expect(t('card.activate.body', 'en')).toBe('Enter the last four digits of the card number printed on your new card, on the front or the back.');
+    expect(t('card.activate.body', 'he')).toBe('הזינו את ארבע הספרות האחרונות של מספר הכרטיס שמודפס על הכרטיס החדש שלכם, מלפנים או מאחור.');
   });
 });

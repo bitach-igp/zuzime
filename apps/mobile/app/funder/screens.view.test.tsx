@@ -381,3 +381,27 @@ describe.each(['en', 'he'] as const)('T-2053 a name that ends in a period is its
     expect(screen.getByTestId('billing-person-m2').textContent).toBe(`A${t('billing.for', locale, { name: run('Ari') })}`);
   });
 });
+
+describe.each(['en', 'he'] as const)('TST-CRD-009 an inactive card as a funder sees it, %s (T-2138)', (locale) => {
+  const withStatus = (status: string) => member(() => ({ ...activity, cards: [{ id: 'c1', last4: '4242', status }] }));
+
+  it('the member screen names it your new card and holds none of its digits', async () => {
+    await mount(<MemberView model={withStatus('inactive')} />, locale);
+    expect(id('member-card-c1').textContent).toContain(t('card.yourNew', locale));
+    expect(document.body.innerHTML).not.toContain('4242');
+  });
+
+  it('the controls screen names it your new card and holds none of its digits', async () => {
+    await mount(<FunderControlsView model={controls([() => ({ ...card, status: 'inactive' })]).model} />, locale);
+    expect(screen.getAllByRole('heading')[0]!.textContent).toBe(t('card.yourNew', locale));
+    expect(document.body.innerHTML).not.toContain('4242');
+  });
+
+  it('both show the digits of an activated card', async () => {
+    await mount(<MemberView model={withStatus('active')} />, locale);
+    expect(id('member-card-c1').textContent).toContain(t('member.card', locale, { last4: '4242' }));
+    cleanup();
+    await mount(<FunderControlsView model={controls([() => card]).model} />, locale);
+    expect(screen.getAllByRole('heading')[0]!.textContent).toBe(t('member.card', locale, { last4: '4242' }));
+  });
+});

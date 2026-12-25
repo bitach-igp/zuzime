@@ -14,7 +14,7 @@ import { createRefusals } from '../../src/refusals.ts';
 import { useSession } from '../../src/session.ts';
 import { useTheme, useThemeMode } from '../../src/theme.ts';
 import { partyIdOf } from '../pay/pay.model.ts';
-import { cardArt, createCardModel, holdsPhysical, lateReport, newCardOffered, orderRowShown, shippingView, statusBanner, walletOffered, type CardModel } from './card.model.ts';
+import { cardArt, cardDigits, cardName, createCardModel, holdsPhysical, lateReport, newCardOffered, orderRowShown, shippingView, statusBanner, walletOffered, type CardModel } from './card.model.ts';
 
 export function useCardModel(): CardModel {
   const api = useApi();
@@ -136,7 +136,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
   return (
     <Screen
       title={t('card.title', locale)}
-      subtitle={`${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}`}
+      subtitle={`${t(`card.type.${card.type}`, locale)} · ${cardName(card, locale)}`}
       testID="screen-card"
       footer={
         card.status === 'frozen' ? (
@@ -152,7 +152,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
       {/* One primary button: with "Unfreeze" in the footer the offer is the second. */}
       <NewCardOffer model={model} {...(card.status === 'frozen' ? { variant: 'secondary' as const } : {})} />
       <Card>
-        <ListRow title={t(`card.status.${card.status}`, locale)} trailing={card.last4} icon={{ name: 'credit-card', tint: 'blue' }} last={!open && !order} />
+        <ListRow title={t(`card.status.${card.status}`, locale)} trailing={cardDigits(card) ?? t('card.yourNew', locale)} icon={{ name: 'credit-card', tint: 'blue' }} last={!open && !order} />
         {shipping?.shipped && !shipping.activated ? <ListRow title={t('card.physical.ordered', locale)} {...(shipping.trackingUrl ? { subtitle: shipping.trackingUrl } : {})} icon={{ name: 'calendar-days', tint: 'orange' }} /> : null}
         {shipping && !shipping.activated ? <ListRow title={t('card.activate.title', locale)} icon={{ name: 'check', tint: 'green' }} onPress={() => router.push(href('/card/activate', { card: card.id }))} /> : null}
         {order ? <ListRow title={t('card.physical.title', locale)} icon={{ name: 'credit-card', tint: 'orange' }} onPress={() => router.push('/card/physical')} last={!open} /> : null}
@@ -189,7 +189,7 @@ export function CardHomeView({ model }: { model: CardModel }) {
 }
 
 /**
- * The card illustration (T-1950): the balance card's gradient without its facets, the type and last four in white, which is
+ * The card illustration (T-1950): the balance card's gradient without its facets, the type and last four (or the name of a new card) in white, which is
  * over 4.5:1 on every stop; the gradient is mirrored in Hebrew. While frozen, not activated or closed the face is the plain
  * muted text colour (never `opacity`, which would dim the text too) and a status chip sits on it: white on it is 6.1:1
  * light, and the dark theme's onAction 8.1:1.
@@ -210,14 +210,14 @@ function CardArtView({ card }: { card: Parameters<typeof cardArt>[0] }) {
     <View
       testID="card-art"
       accessible
-      accessibilityLabel={`${art.brand} ${t(art.typeKey, locale)}. ${t('card.ending', locale, { last4: card.last4 })}${art.overlayKey ? `. ${t(art.overlayKey, locale)}` : ''}`}
+      accessibilityLabel={`${art.brand} ${t(art.typeKey, locale)}. ${cardName(card, locale)}${art.overlayKey ? `. ${t(art.overlayKey, locale)}` : ''}`}
       style={[styles.art, face, { borderRadius: th.radius.card, padding: th.space[5], gap: th.space[6] }, webDirection]}
     >
       <Txt variant="caption" tone={tone}>
         {`${art.brand} · ${t(art.typeKey, locale)}`}
       </Txt>
-      <Txt variant="title2" tone={tone} tabular style={styles.number} testID="card-art-number">
-        {art.masked}
+      <Txt variant="title2" tone={tone} {...(art.masked ? { tabular: true, style: styles.number } : {})} testID="card-art-number">
+        {art.masked ?? t('card.yourNew', locale)}
       </Txt>
       {art.overlayKey ? (
         <View style={[styles.overlay, { backgroundColor: th.color.bg.surface, borderRadius: th.radius.sm, paddingHorizontal: th.space[2] }]} testID="card-art-overlay">

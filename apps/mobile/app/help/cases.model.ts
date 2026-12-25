@@ -145,6 +145,8 @@ export interface CasesModel {
   store: Store<CasesState>;
   start(): void;
   stop(): void;
+  /** The app came to the front or left it: nothing is read while it is away. */
+  setForeground(front: boolean): void;
   load(): Promise<void>;
   more(): Promise<void>;
   openForm(): void;
@@ -158,6 +160,9 @@ export function createCasesModel(deps: Deps & { router: Router }): CasesModel {
   const outbox = createOutbox(deps.newKey);
   const life = createLife(deps.account);
   let wait: ReturnType<typeof setTimeout> | undefined;
+  let front = true;
+  // A read the screen still wants and has not made: the session is not there yet, or the app is away.
+  let due = false;
   /** After another sign-in nothing of the owner's stays. */
   const drop = () => {
     if (!life.lost()) return;
@@ -167,8 +172,9 @@ export function createCasesModel(deps: Deps & { router: Router }): CasesModel {
 
   async function load() {
     clearTimeout(wait);
-    if (!life.owned()) {
-      wait = setTimeout(() => void load(), SESSION_WAIT_MS);
+    due = !front || !life.owned();
+    if (due) {
+      if (front) wait = setTimeout(() => void load(), SESSION_WAIT_MS);
       return;
     }
     const current = life.mark();
@@ -193,13 +199,21 @@ export function createCasesModel(deps: Deps & { router: Router }): CasesModel {
     stop() {
       life.close();
       clearTimeout(wait);
+      due = false;
       outbox.clear();
       store.set(EMPTY_CASES);
+    },
+    setForeground(next) {
+      if (next === front) return;
+      front = next;
+      if (!front) clearTimeout(wait);
+      else if (due) void load();
     },
     async more() {
       const { nextCursor, loadingMore } = store.get();
       if (!nextCursor || loadingMore) return;
       const current = life.mark();
+      if (!current()) return drop();
       store.patch({ loadingMore: true, loadError: undefined });
       try {
         const page = await request((signal) => deps.help.list(nextCursor, signal));

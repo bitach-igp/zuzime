@@ -20,6 +20,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad, settleKey as loadSettleKey } from '../wallet/loads.ts';
 import { TOOLS } from '../mcp/tools/registry.ts';
+import { endAgentPurchasesFor } from './purchase-end.ts';
 import { INTENT_TTL_MS, IntentService, intentKey, intentTransfer, type IntentMoney } from './service.ts';
 import { expectMemberIntent } from './test-contract.ts';
 
@@ -624,6 +625,69 @@ describe('one decision per intent (T-2100)', () => {
     const svc = new IntentService(racing, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, flags);
     await expect(svc.reject(principal, intent.id, clock.now())).rejects.toMatchObject(conflict);
     expect((await intents.get(intent.id))!.status).toBe('approved');
+  });
+});
+
+describe('a card purchase ended by a recovery (T-2126, TST-AUTH-003, TST-CRD-008)', () => {
+  const conflict = { code: 'IDEMPOTENCY_CONFLICT' };
+  let seq = 0;
+  const open = async () => {
+    const n = ++seq;
+    const purchase = { partyId: principal.partyId, cardId: uuidv7(), tokenId: `token-rec-${n}`, authId: `auth-rec-${n}`, amount: money(100n, 'USD'), mcc: '5814', country: 'IL', merchantName: 'Shop' };
+    const { intent } = await intents.openAgentPurchase(purchase, clock.now());
+    return { id: intent.id, purchase };
+  };
+  const approve = async (id: string, svc: IntentService = intents) => svc.approve(approveReq(await freshStepUp()), id, 'k');
+  const recovered = () => db.transaction((tx) => endAgentPurchasesFor(tx, principal.partyId, clock.now()));
+
+  it('cannot be approved, declined or used, reads expired as of the recovery, and the same purchase can be asked for again at once', async () => {
+    const [waiting, unused] = [await open(), await open()];
+    await approve(unused.id);
+    await recovered();
+    for (const { id, purchase } of [waiting, unused]) {
+      expect(await intents.getForMember(principal.partyId, id, clock.now())).toMatchObject({ status: 'expired', decidedAt: clock.now().toISOString() });
+      expect((await intents.get(id))!.decidedBy).toBeUndefined();
+      await expect(approve(id)).rejects.toMatchObject(conflict);
+      await expect(intents.reject(principal, id, clock.now())).rejects.toMatchObject(conflict);
+      expect(await intents.approvedAgentPurchase(principal.partyId, purchase, clock.now())).toBeUndefined();
+      expect(await intents.consumeAgentPurchase(id, purchase.authId)).toBe(false);
+      expect((await intents.get(id))!.payload['consumedAuthId']).toBeUndefined();
+      const again = await intents.openAgentPurchase(purchase, clock.now());
+      expect(again).toMatchObject({ opened: true, intent: { status: 'pending' } });
+      expect(again.intent.id).not.toBe(id);
+    }
+  });
+
+  it('a recovery that lands between an approval reading and writing the purchase stands', async () => {
+    const { id } = await open();
+    let done = false;
+    const racing: Database = {
+      query: async (text, params) => {
+        if (!done && /set status = 'approved'/.test(text)) {
+          done = true;
+          await recovered();
+        }
+        return db.query(text, params);
+      },
+      transaction: (fn) => db.transaction(fn),
+    };
+    const s = app.services;
+    await expect(approve(id, new IntentService(racing, s.transfers, s.stepUp, { p2p: s.p2p, loads: s.loads, cards: s.cards }, flags))).rejects.toMatchObject(conflict);
+    expect((await intents.get(id))!.status).toBe('expired');
+  });
+
+  it('a used approval stays for its authorisation alone, also when that authorisation gives it back after the recovery', async () => {
+    const { id, purchase } = await open();
+    await approve(id);
+    expect(await intents.consumeAgentPurchase(id, purchase.authId)).toBe(true);
+    await recovered();
+    await intents.releaseAgentPurchase(id, purchase.authId);
+    const other = { ...purchase, authId: `${purchase.authId}-other` };
+    expect(await intents.approvedAgentPurchase(principal.partyId, other, clock.now())).toBeUndefined();
+    expect(await intents.consumeAgentPurchase(id, other.authId)).toBe(false);
+    expect((await intents.approvedAgentPurchase(principal.partyId, purchase, clock.now()))?.id).toBe(id);
+    expect(await intents.consumeAgentPurchase(id, purchase.authId)).toBe(true);
+    expect((await intents.get(id))!.status).toBe('approved');
   });
 });
 
