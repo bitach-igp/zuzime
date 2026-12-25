@@ -400,6 +400,24 @@ describe('the member\'s view says what a card proposal would change (TST-AGT-006
     expect(declined).toEqual(await one(m, id));
   });
 
+  it('a proposal on a card not yet activated names no digits, in get, list, decline and approval; active, it names them (TST-CRD-009)', async () => {
+    const m = await register();
+    const c = await card(m);
+    await db.query(`update cards.card set status = 'inactive', type = 'physical' where id = $1`, [c.id]);
+    const [declinedId, approvedId] = [await proposeLimit(m, '100'), await proposeLimit(m)];
+    const proposed = { action: 'set_daily_limit', dailyLimit: ils('5000'), lockedByFunder: false };
+    expect((await one(m, approvedId)).change).toEqual(proposed);
+    const declined = expectMemberIntent((await post(m, `/v1/intents/${declinedId}/decline`, {}, {})).body as View);
+    expect(declined.change).toEqual({ ...proposed, dailyLimit: ils('100') });
+    for (const view of await listed(m)) expect(view.change).not.toHaveProperty('cardLast4');
+    const approved = await approve(m, approvedId);
+    expect(approved.body).toMatchObject({ status: 'approved' });
+    expect(JSON.stringify(approved.body)).not.toContain('cardLast4');
+    await db.query(`update cards.card set status = 'active' where id = $1`, [c.id]);
+    expect((await one(m, approvedId)).change).toEqual({ ...proposed, cardLast4: c.last4 });
+    expect((await listed(m)).map((v) => v.change?.['cardLast4'])).toEqual([c.last4, c.last4]);
+  });
+
   it('a pending limit names the new limit beside the card\'s current one, read as of now; a decided one keeps only the new', async () => {
     const m = await register();
     const c = await card(m);

@@ -33,6 +33,13 @@ describe('TST-WAL-002 the pending load record (T-1769)', () => {
     expect(launch(phone.store).read('p1')).toEqual(RECORD);
   });
 
+  it('keeps the quote the load was sent with, so that a repeat is the same request (T-2062)', () => {
+    const phone = fakeSecure();
+    const quoted = { ...RECORD, body: { ...RECORD.body, quoteId: 'quote-1' } };
+    launch(phone.store).write('p1', quoted);
+    expect(launch(phone.store).read('p1')).toStrictEqual(quoted);
+  });
+
   it('with no native store it stays in memory for the life of the app', () => {
     const web = launch();
     web.write('p1', RECORD);
@@ -53,6 +60,8 @@ describe('TST-WAL-002 the pending load record (T-1769)', () => {
     ['an unknown method', JSON.stringify({ ...RECORD, body: { ...RECORD.body, method: 'cash' } })],
     ['a numeric institution', JSON.stringify({ ...RECORD, body: { ...RECORD.body, enrolmentId: 7 } })],
     ['an empty institution', JSON.stringify({ ...RECORD, body: { ...RECORD.body, enrolmentId: '' } })],
+    ['a numeric quote', JSON.stringify({ ...RECORD, body: { ...RECORD.body, quoteId: 7 } })],
+    ['an empty quote', JSON.stringify({ ...RECORD, body: { ...RECORD.body, quoteId: '' } })],
     ['no body', JSON.stringify({ partyId: 'p1', key: 'key-0001' })],
   ])('%s reads nothing and is deleted', (_name, raw) => {
     const phone = fakeSecure();

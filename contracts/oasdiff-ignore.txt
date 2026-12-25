@@ -225,3 +225,19 @@ GET /admin/cases added the new `addon_refund_closed` enum value to the `items/it
 GET /admin/cases/{id} added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/assign added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`
 POST /admin/cases/{id}/decisions added the new `addon_refund_closed` enum value to the `kind` response property for the response status `200`
+
+# T-2139 (REQ-CRD-009): a card answer carries `last4` (`cardLast4` on a proposal) from activation on, so it is optional. The mobile app, the only client of these routes, is ours and reads an answer without it (T-2138).
+GET /cards the response property `items/items/last4` became optional for the status `200`
+POST /cards/physical the response property `last4` became optional for the status `201`
+POST /cards/virtual the response property `last4` became optional for the status `201`
+GET /cards/{id} the response property `last4` became optional for the status `200`
+POST /cards/{id}/activate the response property `last4` became optional for the status `200`
+GET /cards/{id}/controls the response property `last4` became optional for the status `200`
+PATCH /cards/{id}/controls the response property `oneOf[#/components/schemas/Card]/last4` became optional for the status `200`
+PATCH /cards/{id}/controls the response property `oneOf[#/components/schemas/FunderCard]/last4` became optional for the status `200`
+POST /cards/{id}/status the response property `oneOf[#/components/schemas/Card]/last4` became optional for the status `200`
+POST /cards/{id}/status the response property `oneOf[#/components/schemas/FunderCard]/last4` became optional for the status `200`
+GET /households/{id}/members/{partyId} the response property `cards/items/last4` became optional for the status `200`
+GET /intents the response property `items/items/change/cardLast4` became optional for the status `200`
+GET /intents/{id} the response property `change/cardLast4` became optional for the status `200`
+POST /intents/{id}/decline the response property `change/cardLast4` became optional for the status `200`

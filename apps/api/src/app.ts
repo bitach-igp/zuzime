@@ -440,7 +440,7 @@ function buildServices(o: AppOptions) {
     ...(o.orgIdp?.callbackFloorMs !== undefined ? { floorMs: o.orgIdp.callbackFloorMs } : {}),
   });
   const institutionCredit = new InstitutionCredit(o.db, approvals, audit, kybGate);
-  const payoutAccounts = new PayoutAccounts(o.db, audit);
+  const payoutAccounts = new PayoutAccounts(o.db, audit, roleStanding);
   const fx = new FxService({ db: o.db, port: o.registry.resolve<FxPort>('fx', o.market), rates, ledger, accounts, transfers, memberships, plans, flags, rate: ceremonyRate });
   const provisioning = new ProvisioningService(o.db, cards, detailsTokenProvisioning(cardIssuing), flags);
   const physical = new PhysicalCardService(o.db, cardIssuing, kyc, cards, flags, o.registry.bindingFor('card-issuing', o.market)?.provider ?? 'simulator');

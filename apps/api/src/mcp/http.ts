@@ -50,7 +50,7 @@ export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBod
     },
     card: async (partyId) => {
       const c = await liveCard(partyId);
-      return c ? { id: c.id, status: c.status, controls: c.controls as unknown as Record<string, unknown>, last4: c.last4 } : undefined;
+      return c ? { id: c.id, status: c.status, controls: c.controls as unknown as Record<string, unknown>, ...(c.last4 ? { last4: c.last4 } : {}) } : undefined;
     },
     esimUsage: d.esimUsage,
     setCardStatus: async (partyId, status, principal) => {
