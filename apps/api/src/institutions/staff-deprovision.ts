@@ -264,7 +264,7 @@ export class StaffDeprovisioner {
       let revoked = 0;
       for (const s of await tx.listSessions(partyId)) {
         if (s.revokedAt || (Date.parse(s.createdAt) >= issuedBefore.getTime() && !s.roles.some((r) => ORG_ROLES.has(r)))) continue;
-        await tx.revokeSession(s.sessionId, 'idp_deprovision', at);
+        await tx.endSession(s.sessionId, 'idp_deprovision', at);
         revoked += 1;
       }
       return revoked;
