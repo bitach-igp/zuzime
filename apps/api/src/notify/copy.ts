@@ -1,5 +1,6 @@
-// The words of every SMS, push notice and email, in English and Hebrew (T-1849, T-1850, REQ-NOT-001): `config/notify-copy.json`, typed and loaded for tests and
-// tools. The file is a draft for review, and nothing in the running service reads it: a process takes its templates from its own bindings.
+// The words of every SMS, push notice and email, in English and Hebrew (T-1849, T-1850, REQ-NOT-001): `config/notify-copy.json`, typed and loaded for tests,
+// tools and the boot check. The file is a draft for review. A process takes its words from its own bindings; at boot it reads this file only for the
+// template names a bound provider's map must hold (T-2174, `templatesFor`).
 //
 // `{{key}}` is a data key of the sender, the syntax the SMS and push adapters fill in (EUM, Twilio, Expo). They fill it with the value as it is,
 // and with nothing when the key is not passed. The shapes are the ones the bindings take, one channel at a time: EUM_SMS_TEMPLATES and
@@ -95,6 +96,9 @@ export function parseNoticeCopy(json: string): NoticeCopy {
 }
 
 export const loadNoticeCopy = (): NoticeCopy => parseNoticeCopy(readFileSync(fileURLToPath(new URL('../../../../config/notify-copy.json', import.meta.url)), 'utf8'));
+
+/** The templates the file has words for on one channel: what a process bound to a real provider of that channel can be asked to send. */
+export const templatesFor = (copy: NoticeCopy, channel: NoticeText['channel']): string[] => Object.entries(copy.templates).flatMap(([name, parts]) => (parts[channel] ? [name] : []));
 
 /** Every text of the file, one by one. */
 export function textsOf(copy: NoticeCopy): NoticeText[] {
