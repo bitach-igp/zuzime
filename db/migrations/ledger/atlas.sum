@@ -1,4 +1,4 @@
-h1:ADkqHS7ngGQePJTYUOI+P9+BAYRg4y9UPmEr4ZaviVw=
+h1:6MGYE8AtgdJnTdyUyxuGHmjOKikF12o60Y8N2kbm9y4=
 0001_init.sql h1:ZrrdW7mXkbbIJynu5sFLd2v9tyEB7eNKAr5IFKdeREU=
 0002_ops_cases.sql h1:bRigLmpekJbcbckrtq4u+CpvpxE74ykwBAn5BYDGWXA=
 0003_transfers.sql h1:bJpjeMI+oWyJCk+436SDn0P19BEr8y5kUFEbdFsYWiU=
@@ -71,3 +71,4 @@ h1:ADkqHS7ngGQePJTYUOI+P9+BAYRg4y9UPmEr4ZaviVw=
 0070_help_marker_purge.sql h1:aHn/vcXcX1EDKeYZdVNvoomzTriXWFk4MFQvEZo6XEI=
 0071_pending_intent_index.sql h1:yNmG8REtBWJNYQNblk6EJMIycFa83PI1VHkaEUnyYLQ=
 0072_closure_refund_approval.sql h1:Tt79mmwtxrMHo0XjqOc8gJhxem0PJgfIBZEkXXmNnMQ=
+0073_payout_end_approval.sql h1:iZ6AqHh51FDfxU+sKonFeULVVLeMwv+PgqiHrESLTMY=

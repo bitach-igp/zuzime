@@ -2,6 +2,8 @@
 // its journals, its reserve and its cases agreeing with that end. PGlite is one connection and cannot overlap them. One side is parked right after
 // it locked the payout's row (its first lock, its second, and so on) until the other is seen waiting for it (bounded, never slept for); then both
 // run on. The same without a park, many at once, beside a second payout of the same purse and beside the member's account closure.
+// T-2163 (TST-PO-002, TST-LED-001): the same for a held payout that two finance members end: their approval against the bank's answer, and
+// two approvals at once. One end, one payout journal.
 // Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and TEST_PG_URL_APP (`club_app`: the services under test) both name a
 // migrated Postgres 16. Every party and key is random per run. The rail is a stub in this file: nothing here reaches a host.
 import { randomBytes } from 'node:crypto';
@@ -9,6 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, Secret, toWire, uuidv7 } from '@zuz/domain';
 import type { PayoutPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { PayoutEnds, type Outcome, type PayoutEnd } from '../admin/payout-end.ts';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -18,6 +21,8 @@ import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { AccountService } from '../ledger/accounts.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import { ApprovalService } from '../approvals/service.ts';
+import { AuditService } from '../audit/service.ts';
+import { putMarker } from '../ops/workflow-marker.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
@@ -185,7 +190,43 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
       if (t.state === 'cancelled' || t.failureCode === 'REJECTED' || t.failureCode === 'APPROVAL_EXPIRED') expect(asked).toBe(0);
       return t.state;
     };
-    return { act, expectEnd };
+    const ends = (db: Database) => {
+      const s = service(db);
+      return new PayoutEnds({ db, approvals: s.approvals, audit: new AuditService(db), payouts: s.payouts, transfers: new TransferService(db, 'IL') });
+    };
+    return { act, expectEnd, ends, row, party, amount, heard, payouts: () => service(owner).payouts };
+  }
+  /** A sent payout, held as unconfirmed, with one finance member's proposal for it. */
+  async function proposed(who: Who, setup: 'straight' | 'sent', outcome: Outcome) {
+    const l = await start(who, setup);
+    const t = await l.row();
+    await l.payouts().openHeldCase(t, 'not_final', DUE);
+    await putMarker(owner, { kind: 'payout_unconfirmed', subjectId: t.id, value: 'held' });
+    const body = outcome === 'paid' ? { outcome, reference: 'FT 2026/12.7', paidOn: '2026-12-02' } : { outcome };
+    const finance = () => ({ partyId: uuidv7(), role: 'finance', subject: `finance-${rnd()}` });
+    const p: PayoutEnd = await l.ends(owner).propose(t.id, body, `t2163-${rnd()}`, finance(), DUE);
+    const approve = (db: Database) => l.ends(db).approve(t.id, p.id, finance(), DUE);
+    /** The payout ended once, by hand or by the bank, and its journals, its accounts and its cases agree with that end. */
+    const expectHandEnd = async (handWon: boolean): Promise<void> => {
+      const now = await l.row();
+      const state = handWon ? (outcome === 'paid' ? 'settled' : 'failed') : l.heard.has('settled') ? 'settled' : 'failed';
+      expect(now.state).toBe(state);
+      expect((await owner.query<{ n: number }>(`select count(*)::int as n from ops.transfer_event where transfer_id = $1 and to_state in ('settled', 'failed', 'cancelled')`, [t.id])).rows[0]!.n).toBe(1);
+      const keys = (await owner.query<{ key: string }>('select idempotency_key as key from ledger.journal where transfer_id = $1', [t.id])).rows.map((r) => r.key.slice(t.idempotencyKey.length + 1));
+      expect(keys.filter((k) => k === 'settle')).toHaveLength(1);
+      expect(keys.filter((k) => k === 'settle:reversal')).toHaveLength(state === 'settled' ? 0 : 1);
+      const mine = who === 'institution' ? 'institution_master' : 'wallet';
+      expect(await balances(l.party)).toEqual({ [mine]: state === 'settled' ? FUNDS - l.amount : FUNDS });
+      const request = (await owner.query<{ status: string }>('select status from ops.approval_request where id = $1', [p.id])).rows[0]!.status;
+      expect(request).toBe(handWon ? 'approved' : 'awaiting_second_approval');
+      const cases = (await owner.query<{ key: string; status: string }>(`select dedupe_key as key, status::text from ops.case where kind = 'payout_outcome_unknown' and payload->>'transferId' = $1 order by dedupe_key`, [t.id])).rows;
+      const differs = handWon && [...l.heard].some((h) => (h === 'settled') !== (state === 'settled'));
+      expect(cases).toEqual([
+        { key: `payout_outcome_unknown:${t.id}`, status: handWon ? 'resolved' : 'open' },
+        ...(differs ? [{ key: `payout_outcome_unknown:${t.id}:bank_${state === 'settled' ? 'failed' : 'settled'}`, status: 'open' }] : []),
+      ]);
+    };
+    return { ...l, approve, expectHandEnd };
   }
   /** Whoever is refused is refused for the payout's state: a deadlock, a lock timeout or an overdraft is no answer. */
   const expectTold = (all: readonly PromiseSettledResult<unknown>[]): void => {
@@ -249,6 +290,78 @@ run('two messages for one payout take turns on real Postgres', { timeout: TEST_M
       }
     }
   });
+
+  type Against = [who: Who, setup: 'straight' | 'sent', outcome: Outcome, answer: 'settled' | 'failed'];
+  const AGAINST: readonly Against[] = (['member', 'institution'] as const).flatMap((who): Against[] => [
+    [who, 'sent', 'paid', 'failed'], [who, 'sent', 'not_paid', 'settled'], [who, 'sent', 'paid', 'settled'], [who, 'sent', 'not_paid', 'failed'],
+    [who, 'straight', 'paid', 'failed'], [who, 'straight', 'not_paid', 'settled'],
+  ]);
+
+  it.each(AGAINST.flatMap(([who, setup, outcome, answer]) => (['the approval', 'the answer'] as const).map((first) => [who, setup, outcome, answer, first] as const)))(
+    'T-2163 %s, %s: finance ending it %s and the bank saying %s, %s holding the payout\'s row first: one end, one journal',
+    async (who, setup, outcome, answer, first) => {
+      let waits = 0;
+      for (let nth = 1; ; nth += 1) {
+        const l = await proposed(who, setup, outcome);
+        const names = roundNames('t2163', 'first', 'second');
+        const p = park(nth);
+        const run = (side_: 'the approval' | 'the answer', db: Database) => (side_ === 'the approval' ? l.approve(db) : l.act(answer, db));
+        const one = run(first, side(appDb, names.first, p.after));
+        one.catch(() => undefined);
+        let two: Promise<unknown> = Promise.resolve();
+        try {
+          await Promise.race([p.entered, one.catch(() => undefined)]);
+          if (!p.held()) break;
+          let done = false;
+          two = run(first === 'the approval' ? 'the answer' : 'the approval', side(appDb, names.second)).finally(() => (done = true));
+          two.catch(() => undefined);
+          const wait = waitForLockWait(owner, { like: '%', waiter: names.second, holder: names.first }).then(() => (waits += 1), (e: unknown) => { if (!done) throw e; });
+          await Promise.race([wait, two.catch(() => undefined)]);
+        } finally {
+          p.release();
+          await Promise.allSettled([one, two]);
+        }
+        const [a, b] = await Promise.allSettled([one, two]);
+        expectTold([a!, b!]);
+        // Whoever locked the payout's row first ended it.
+        expect((first === 'the approval' ? a! : b!).status).toBe(first === 'the approval' ? 'fulfilled' : 'rejected');
+        await l.expectHandEnd(first === 'the approval');
+      }
+      expect(waits).toBeGreaterThan(0);
+    },
+  );
+
+  it.each((['member', 'institution'] as const).flatMap((who) => (['paid', 'not_paid'] as const).map((outcome) => [who, outcome] as const)))(
+    'T-2163 %s, %s: two approvals at once end it once',
+    async (who, outcome) => {
+      let waits = 0;
+      for (let nth = 1; ; nth += 1) {
+        const l = await proposed(who, 'sent', outcome);
+        const names = roundNames('t2163', 'first', 'second');
+        const p = park(nth);
+        const one = l.approve(side(appDb, names.first, p.after));
+        one.catch(() => undefined);
+        let two: Promise<unknown> = Promise.resolve();
+        try {
+          await Promise.race([p.entered, one.catch(() => undefined)]);
+          if (!p.held()) break;
+          let done = false;
+          two = l.approve(side(appDb, names.second)).finally(() => (done = true));
+          two.catch(() => undefined);
+          const wait = waitForLockWait(owner, { like: '%', waiter: names.second, holder: names.first }).then(() => (waits += 1), (e: unknown) => { if (!done) throw e; });
+          await Promise.race([wait, two.catch(() => undefined)]);
+        } finally {
+          p.release();
+          await Promise.allSettled([one, two]);
+        }
+        const all = await Promise.allSettled([one, two]);
+        expectTold(all);
+        expect(all[0]!.status).toBe('fulfilled');
+        await l.expectHandEnd(true);
+      }
+      expect(waits).toBeGreaterThan(0);
+    },
+  );
 
   it('two payouts of one purse, one reserving while the other gives its reserve back, do not block each other for good', async () => {
     for (let i = 0; i < 6; i += 1) {
