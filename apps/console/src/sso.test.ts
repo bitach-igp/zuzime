@@ -30,6 +30,7 @@ vi.mock('../app/step-up-flow.ts', () => ({ passkeyStepUp: () => page.stepUp() })
 import { Return } from '../app/sso/return/Return.tsx';
 import { exchangeSso, startSso, startSsoLink } from '../app/sso/actions.ts';
 import SignInPage from '../app/sign-in/page.tsx';
+import { SignIn } from '../app/sign-in/SignIn.tsx';
 import { LinkSso } from '../app/team/LinkSso.tsx';
 import TeamPage from '../app/team/page.tsx';
 import { t, type CopyKey } from './i18n.ts';
@@ -364,7 +365,7 @@ describe('return', () => {
 
   it.each([
     ['refusal', problem(401, 'UNAUTHENTICATED'), 'refused'],
-    ['spent attempts', problem(429, 'RATE_LIMITED'), 'refused'],
+    ['limit', problem(429, 'RATE_LIMITED'), 'tooMany'],
     ['FEATURE_OFF', problem(404, 'FEATURE_OFF'), 'off'],
     ['outage', problem(503, 'PROVIDER_UNAVAILABLE'), 'unavailable'],
     ['no answer', 'down' as const, 'unavailable'],
@@ -707,5 +708,64 @@ describe('the sign-in actions and an API that does not answer (T-2201, TST-AUTH-
     fakeTimers();
     expect(await at20s(call(), api.sent)).toEqual({ answered: { ok: false, error: 'unavailable' } });
     expect(jar.writes.filter(([name]) => name !== DEVICE_COOKIE)).toEqual([]);
+  });
+});
+
+describe("the API's per-address limit (TST-AUTH-008, T-2154)", () => {
+  /** Every call's `x-forwarded-for`, as the console sent it. */
+  const forwarded = (): (string | null)[] => {
+    const seen: (string | null)[] = [];
+    vi.stubGlobal('fetch', (async (url: unknown, init?: RequestInit) => {
+      seen.push(new Headers(init?.headers).get('x-forwarded-for'));
+      return fakeApi(url as string, init);
+    }) as typeof fetch);
+    return seen;
+  };
+  const startAnswer = { status: 200, body: { url: IDP, state: STATE, expiresAt: '2099-01-01T00:00:00.000Z' }, setCookie: [bindingOf(STATE)] };
+  const exchanged = { status: 200, body: { tokens: PAIR, institutionId: INSTITUTION } };
+
+  it("the start and the exchange carry the browser's address as this server's proxy saw it", async () => {
+    // The last entry is the one the console's own load balancer added.
+    page.headers = { 'x-forwarded-for': '6.6.6.6, 198.51.100.7' };
+    const seen = forwarded();
+    reply = startAnswer;
+    expect(await startSso(INSTITUTION, CHALLENGE)).toEqual({ ok: true, url: IDP });
+    expect(jar.writes.map(([n]) => n)).toContain(nameOf(STATE));
+    reply = exchanged;
+    expect(await exchangeSso(CODE, 'v'.repeat(43))).toEqual({ ok: true });
+    expect(seen).toEqual(['198.51.100.7', '198.51.100.7']);
+  });
+
+  it.each([[undefined], ['not an address']])('with the header %s neither call sends an address', async (header) => {
+    page.headers = header === undefined ? {} : { 'x-forwarded-for': header };
+    const seen = forwarded();
+    reply = startAnswer;
+    await startSso(INSTITUTION, CHALLENGE);
+    reply = exchanged;
+    await exchangeSso(CODE, 'v'.repeat(43));
+    expect(seen).toEqual([null, null]);
+  });
+
+  const limited = { status: 429, body: { type: 'about:blank', title: 't', status: 429, code: 'RATE_LIMITED', retryAfterSeconds: 120 } };
+  const WORDS = { en: 'Too many attempts. Try again in a few minutes.', he: 'יותר מדי ניסיונות. נסו שוב בעוד כמה דקות.' } as const;
+
+  it.each(['en', 'he'] as const)('a start past the limit reads as too many tries (%s)', async (locale) => {
+    reply = limited;
+    render(createElement(SignIn, { demo: false, locale, institution: INSTITUTION }));
+    fireEvent.click(screen.getByTestId('sign-in-sso'));
+    await waitFor(() => screen.getByTestId('sign-in-sso-error'), { timeout: 10_000 });
+    expect(screen.getByTestId('sign-in-sso-error').textContent).toBe(WORDS[locale]);
+    expect(window.sessionStorage.length).toBe(0);
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each(['en', 'he'] as const)('an exchange past the limit reads as too many tries (%s)', async (locale) => {
+    reply = limited;
+    window.sessionStorage.setItem(SSO_VERIFIER_KEY, 'v'.repeat(43));
+    window.history.replaceState(null, '', `/sso/return#code=${CODE}`);
+    render(createElement(StrictMode, null, createElement(Return, { locale })));
+    await waitFor(() => expect(screen.getByRole('status').textContent).not.toBe(t('sso.working', locale)), { timeout: 10_000 });
+    expect(screen.getByRole('status').textContent).toBe(WORDS[locale]);
+    expect(screen.getByTestId('sso-sign-in').getAttribute('href')).toBe('/sign-in');
   });
 });
