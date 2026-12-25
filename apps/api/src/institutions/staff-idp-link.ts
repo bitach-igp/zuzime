@@ -119,6 +119,16 @@ export class StaffIdpLinks {
   }
 
   /**
+   * Ends the party's live link, at whichever institution, inside `tx` (T-2121, a closed account): takes the party's link key first, then
+   * answers as `endLive` does.
+   */
+  async endParty(partyId: string, actor: LinkActor, now: Date, reason: string, tx: SqlClient): Promise<(() => Promise<unknown>) | undefined> {
+    await this.lockParty(tx, partyId);
+    const live = (await tx.query<{ institution_id: string }>('select institution_id from org.staff_idp_link where party_id = $1 and unlinked_at is null', [partyId.toLowerCase()])).rows[0];
+    return live && this.endLive(live.institution_id, partyId, actor, now, reason, tx);
+  }
+
+  /**
    * Ends the party's live link in this institution, whatever its subject, with its audit row in one transaction (T-1816). False when the link
    * was ended before, and then nothing is written; NOT_FOUND when the party never had one here. The link ends no earlier than it began.
    * The party's link key comes first (T-2110): a link completion holds it, so this waits for one under way and then ends the link it wrote.

@@ -1,6 +1,13 @@
 // T-1350 the closure-mend job: it hands the injected clock and its limit to the sweep, keeps the cursor between runs, and reports counts only.
 import { describe, expect, it, vi } from 'vitest';
+import { createApp } from '@zuz/api/app';
+import { generateSigningKey } from '@zuz/api/auth/tokens';
+import { putMarker } from '@zuz/api/ops/workflow-marker';
+import { createRegistry } from '@zuz/api/registry';
+import { createTestDatabase } from '@zuz/api/test-db';
 import type { MendDeps } from '@zuz/api/wallet/closure-mend';
+import { uuidv7 } from '@zuz/domain';
+import { buildJobs, loadCatalogueConfig, pgRunLog } from '../jobs.ts';
 import { CLOSURE_MEND_CYCLE_MS, CLOSURE_MEND_LIMIT, ClosureMendJob } from './closure-mend-job.ts';
 
 const NOW = new Date('2026-12-09T09:00:00Z');
@@ -30,7 +37,7 @@ describe('ClosureMendJob (T-1350)', () => {
     expect(CLOSURE_MEND_LIMIT).toBe(50);
     const { db } = dbWith([]);
     const job = new ClosureMendJob({ db, audit: {}, revoker: { revokeForClosure: async () => undefined } } as unknown as MendDeps, () => NOW);
-    expect(await job.run()).toEqual({ ranAt: NOW.toISOString(), marked: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
+    expect(await job.run()).toEqual({ ranAt: NOW.toISOString(), marked: 0, sessionsEnded: 0, staffEnded: 0, audited: 0, grantsEnded: 0, revoked: 0, erased: 0, errors: 0 });
   });
 
   it('keeps its cursor between runs: a full page continues after its last member, a short page wraps', async () => {
@@ -42,4 +49,32 @@ describe('ClosureMendJob (T-1350)', () => {
     const NIL = '00000000-0000-0000-0000-000000000000';
     expect(seenAfter).toEqual([NIL, B, NIL]);
   });
+});
+
+describe('TST-WAL-005, TST-INS-020: the job the worker builds ends the sessions and the staff membership of a closed account (T-2121)', () => {
+  it('finishes a closure that stopped after its commit, once', async () => {
+    const db = await createTestDatabase();
+    try {
+      const later = new Date(NOW.getTime() + 6 * 60_000);
+      const { registry } = createRegistry('sim');
+      const app = createApp({ db, registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => later });
+      const s = app.services;
+      const partyId = uuidv7(NOW);
+      await s.identity.createUser({ partyId, phone: '+12125550900', status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
+      const session = await s.tokens.issue({ partyId, deviceId: 'iphone-1' });
+      const institutionId = uuidv7(NOW);
+      await db.query(`insert into org.institution (id, name, market) values ($1, 'Example School', 'US')`, [institutionId]);
+      await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [partyId, institutionId]);
+      await s.identity.setUserStatus(partyId, 'closed');
+      await putMarker(db, { kind: 'account_closed', subjectId: partyId, value: NOW.toISOString() });
+
+      const job = buildJobs({ app, db, registry, market: 'US', clock: () => later, runs: pgRunLog(db), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'closure-mend')!;
+      expect(await job.run()).toMatchObject({ sessionsEnded: 1, staffEnded: 1, errors: 0 });
+      expect((await db.query('select active from org.staff where party_id = $1', [partyId])).rows).toEqual([{ active: false }]);
+      await expect(s.tokens.verifyAccess(session.accessToken)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+      expect(await job.run()).toMatchObject({ sessionsEnded: 0, staffEnded: 0, errors: 0 });
+    } finally {
+      await db.close();
+    }
+  }, 60_000);
 });

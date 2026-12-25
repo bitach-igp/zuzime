@@ -344,8 +344,8 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const drift = new DirectoryDrift({ db, audit: s.audit, flags: s.flags, port: () => (registry.bindingFor('org-idp', market) ? registry.resolve<OrgIdPPort>('org-idp', market) : undefined), deprovision: s.deprovision, metrics, clock });
   // Expired SSO markers (T-1125) and help-message markers past 12 months (T-2131): a table sweep, no provider and no flag.
   const ssoPurge = new SsoMarkerPurgeJob(db, clock);
-  // Closure steps owed (T-1350): the same revoker, erasure and audit the closure service runs with, built from the app's own services.
-  const closureMend = new ClosureMendJob({ db, audit: s.audit, revoker: new SocialTokenRevoker({ db, links: s.socialLinks, port: () => registry.resolve<FederatedIdPPort>('federated-idp', market) }), erasure: s.erasure, flags: s.flags }, clock);
+  // Closure steps owed (T-1350): the same revoker, erasure, audit, identity, tokens and approvals the closure service runs with, from the app's own services.
+  const closureMend = new ClosureMendJob({ db, audit: s.audit, identity: s.identity, tokens: s.tokens, approvals: s.approvals, revoker: new SocialTokenRevoker({ db, links: s.socialLinks, port: () => registry.resolve<FederatedIdPPort>('federated-idp', market) }), erasure: s.erasure, flags: s.flags }, clock);
   const providerOf = (capability: string): string => registry.bindingFor(capability, market)?.provider ?? 'simulator';
   // eSIM fulfilment (T-1832): this market's paid orders, through its own `esim` binding, read when the run starts. Buying follows the API's flags; refunds and cases run whatever they say.
   const addonFulfil = () => new EsimFulfiller(db, s.orders, { provider: providerOf('esim'), port: registry.resolve<EsimPort>('esim', market) }, s.flags, market).run(clock());

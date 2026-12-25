@@ -1450,6 +1450,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2173](T-2173.md) | MKT | An add-on order and the credit it uses are written together (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-25 (#1588). |
 | [T-2183](T-2183.md) | PLT | Four test suites say the same thing on every run (reviewer) | REQ-ADM-005, REQ-NOT-001 | BUILT 2026-12-25 (#1589). |
 | [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-25 (#1586). |
+| [T-2121](T-2121.md) | WAL | Closing an account ends its staff membership and its sessions (after T-2120; reviewer-money) | REQ-WAL-005, REQ-INS-020 | BUILT 2026-12-25 (#1606). |
 | [T-2132](T-2132.md) | WAL | A closing member's refund that the provider cannot make goes to finance as a case (reviewer-money) | REQ-WAL-005, REQ-ADM-005 | BUILT 2026-12-25 (#1596). |
 | [T-2172](T-2172.md) | AGT | Ending an assistant's access ends its open proposals in the same step (reviewer-money) | REQ-AGT-001, REQ-AGT-006, REQ-ADM-005 | BUILT 2026-12-25 (#1598). |
 | [T-2174](T-2174.md) | NOT | A process starts only when its message provider has every template that process can send (reviewer-money) | REQ-NOT-001, REQ-AUTH-008 | BUILT 2026-12-25 (#1597). |
