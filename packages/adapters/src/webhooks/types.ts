@@ -30,7 +30,13 @@ export interface ClaimedDelivery {
   /** Set by the first claim: no attempt is scheduled at or after it. */
   giveUpAt: string;
   body: string;
+  messageCreatedAt: string;
+  /** How many claims of this delivery, the ones just before this one, were handed back in a row. */
+  handedBack: number;
 }
+
+/** The most one claim takes of one endpoint's due deliveries while other endpoints have due ones. */
+export const ENDPOINT_SHARE = 5;
 
 export interface Ladder {
   leaseMs: number;
@@ -61,7 +67,10 @@ export interface WebhookStore {
   addMessage(message: StoredMessage, tx?: EventsTx): Promise<void>;
   message(messageId: string): Promise<StoredMessage | undefined>;
   /**
-   * Takes due deliveries of active endpoints, atomically between callers, and in the same write moves each one place up
+   * Takes due deliveries of active endpoints: first at most ENDPOINT_SHARE of each endpoint, one of each in turn (every
+   * endpoint's longest due, then every second, and so on), then, for the places left over, the longest due that remain.
+   * Within one turn, and among those left over, the longest due comes first, then by message and by endpoint; the answer
+   * is in the order taken. It does so atomically between callers, and in the same write moves each one place up
    * the ladder, lists a `pending` attempt under the next number of its message and endpoint, and sets what holds if no
    * outcome is ever recorded: the attempt failed when the lease ended, so the delivery is due again one rung after
    * `now + leaseMs`, or never when that place is the last or the time would reach `giveUpAt`.

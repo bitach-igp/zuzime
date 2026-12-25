@@ -2,7 +2,7 @@
 // claim and the conditional writes atomic here.
 import { randomUUID } from 'node:crypto';
 import type { DeliveryAttempt, EventsTx } from '@zuz/ports';
-import { ROTATION_KEY_MEMORY_MS, ROTATION_KEYS_KEPT, type ClaimedDelivery, type ClaimRef, type Ladder, type NewAttempt, type RotatedSecret, type StoredEndpoint, type StoredMessage, type WebhookSecret, type WebhookSecretStore, type WebhookStore } from './types.ts';
+import { ENDPOINT_SHARE, ROTATION_KEY_MEMORY_MS, ROTATION_KEYS_KEPT, type ClaimedDelivery, type ClaimRef, type Ladder, type NewAttempt, type RotatedSecret, type StoredEndpoint, type StoredMessage, type WebhookSecret, type WebhookSecretStore, type WebhookStore } from './types.ts';
 
 interface Delivery {
   messageId: string;
@@ -10,6 +10,8 @@ interface Delivery {
   /** Absent once the delivery has ended, as every delivery of an inactive endpoint has. */
   dueAt?: number;
   position: number;
+  /** The claims handed back since the last one that was not. */
+  handedBack: number;
   /** The latest claim's entry in the list, until its outcome is written. */
   listed?: DeliveryAttempt;
   giveUpAt?: string;
@@ -48,7 +50,7 @@ export class MemoryWebhookStore implements WebhookStore {
     this.messages.set(message.messageId, { ...message });
     for (const e of this.endpoints.values()) {
       if (e.active && e.institutionId === message.institutionId && e.eventTypes.includes(message.type)) {
-        this.deliveries.push({ messageId: message.messageId, endpointId: e.endpointId, dueAt: Date.parse(message.createdAt), position: 0 });
+        this.deliveries.push({ messageId: message.messageId, endpointId: e.endpointId, dueAt: Date.parse(message.createdAt), position: 0, handedBack: 0 });
       }
     }
   }
@@ -60,17 +62,31 @@ export class MemoryWebhookStore implements WebhookStore {
   async claimDue(limit: number, now: Date, ladder: Ladder): Promise<ClaimedDelivery[]> {
     const at = now.getTime();
     const due = this.deliveries.filter((d) => d.dueAt !== undefined && d.dueAt <= at);
-    return due
-      .sort((a, b) => a.dueAt! - b.dueAt! || byText(a.messageId, b.messageId) || byText(a.endpointId, b.endpointId))
+    due.sort((a, b) => a.dueAt! - b.dueAt! || byText(a.messageId, b.messageId) || byText(a.endpointId, b.endpointId));
+    const taken = new Map<string, number>();
+    const share: { d: Delivery; turn: number }[] = [];
+    const over: Delivery[] = [];
+    for (const d of due) {
+      const turn = (taken.get(d.endpointId) ?? 0) + 1;
+      taken.set(d.endpointId, turn);
+      if (turn > ENDPOINT_SHARE) over.push(d);
+      else share.push({ d, turn });
+    }
+    // The sort is stable: within one turn the order by age stays.
+    share.sort((a, b) => a.turn - b.turn);
+    return [...share.map(({ d }) => d), ...over]
       .slice(0, limit)
       .map((d) => {
         d.position += 1;
+        // The claim before this one has no outcome and was not handed back.
+        if (d.listed) d.handedBack = 0;
+        const { body, createdAt: messageCreatedAt } = this.messages.get(d.messageId)!;
         d.listed = this.append({ attemptId: `att_${randomUUID()}`, messageId: d.messageId, endpointId: d.endpointId, status: 'pending', at: now.toISOString() });
         const giveUpAt = (d.giveUpAt ??= new Date(at + ladder.giveUpAfterMs).toISOString());
         const wait = ladder.retryAfterMs[d.position - 1];
         if (wait !== undefined && at + ladder.leaseMs + wait < Date.parse(giveUpAt)) d.dueAt = at + ladder.leaseMs + wait;
         else delete d.dueAt;
-        return { messageId: d.messageId, endpointId: d.endpointId, attemptId: d.listed.attemptId, position: d.position, giveUpAt, body: this.messages.get(d.messageId)!.body };
+        return { messageId: d.messageId, endpointId: d.endpointId, attemptId: d.listed.attemptId, position: d.position, giveUpAt, body, messageCreatedAt, handedBack: d.handedBack };
       });
   }
 
@@ -82,6 +98,7 @@ export class MemoryWebhookStore implements WebhookStore {
     const stored = { ...attempt, attemptId: d.listed.attemptId, attemptNumber: d.listed.attemptNumber };
     this.log[this.log.indexOf(d.listed)] = stored;
     delete d.listed;
+    d.handedBack = 0;
     return { ...stored };
   }
 
@@ -90,6 +107,7 @@ export class MemoryWebhookStore implements WebhookStore {
     if (!d?.listed || d.listed.attemptId !== claim.attemptId || !this.endpoints.get(d.endpointId)?.active) return false;
     if (d.position === 1) delete d.giveUpAt;
     d.position -= 1;
+    d.handedBack += 1;
     d.dueAt = dueAt.getTime();
     this.handedBack.add(d.listed);
     delete d.listed;
