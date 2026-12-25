@@ -1,6 +1,7 @@
 // T-1777 on real Postgres (TST-CRD-001, TST-CRD-005): two connections as `club_app` replacing one closed virtual card at once leave one new
 // row and one new card at the issuer, and the spend of the closed card counts toward the new one's limit. Both requests are held inside
 // the issuer call until each has arrived, so both write after it together. CI's `postgres` job sets both URLs and fails on a skip.
+// T-2157 (TST-CRD-005): two changes of one card at once, held the same way, leave the row with what the processor answers last.
 import { money, uuidv7 } from '@zuz/domain';
 import { CardIssuingSimulator, type Card } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -13,7 +14,7 @@ import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { dispatch } from '../server.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { firstSpendLimitHit, replacedCards } from './jit.ts';
-import { CardService, DEFAULT_VIRTUAL_CONTROLS } from './service.ts';
+import { CardService, controlsToWire, DEFAULT_VIRTUAL_CONTROLS } from './service.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
@@ -21,7 +22,7 @@ const run = ownerUrl && appUrl ? describe : describe.skip;
 const NOW = new Date('2026-11-01T09:00:00Z');
 const template = { type: 'virtual', status: 'active', last4: '4242', currency: 'USD', controls: DEFAULT_VIRTUAL_CONTROLS } as const;
 
-/** Once `meet` is called, holds each issue call until two have arrived. */
+/** Once `meet` is called, holds each issue call until two have arrived, and each controls call likewise. */
 class Meeting extends CardIssuingSimulator {
   readonly made = new Set<string>();
   private arrived = 0;
@@ -31,6 +32,21 @@ class Meeting extends CardIssuingSimulator {
     this.arrived = 0;
     this.made.clear();
     this.both = new Promise((r) => (this.release = r));
+  }
+  private changes = 0;
+  private changesMet: (() => void) | undefined;
+  private bothChanges: Promise<void> | undefined;
+  meetChanges(): void {
+    this.changes = 0;
+    this.bothChanges = new Promise((r) => (this.changesMet = r));
+  }
+  override async updateControls(...args: Parameters<CardIssuingSimulator['updateControls']>): Promise<Card> {
+    const card = await super.updateControls(...args);
+    if (this.bothChanges) {
+      if (++this.changes === 2) this.changesMet!();
+      await this.bothChanges;
+    }
+    return card;
   }
   override async issueCard(input: Parameters<CardIssuingSimulator['issueCard']>[0], key: string): Promise<Card> {
     if (this.both) {
@@ -91,6 +107,28 @@ run('replacing a closed virtual card on real Postgres', () => {
     expect(before).toEqual([first.id]);
     const hit = (minor: bigint) => firstSpendLimitHit(sides[0]!, { cardId: a.id, replaced: before, pendingAccount: pending, now: later, amount: money(minor, 'ILS'), dailyLimit: money(1_000n, 'ILS') });
     expect([await hit(100n), await hit(101n)]).toEqual([undefined, 'daily']);
+  }, 60_000);
+
+  it('two connections changing one card at once leave both changes, the row equal to what the processor holds', async () => {
+    const member = uuidv7(NOW);
+    const s = app.services;
+    const kyc = await s.kyc.start(member, 'T2', `kyc-${member}`, NOW);
+    await dispatch(app, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt-${member}`, sessionId: kyc.sessionId, status: 'approved' }), now: NOW });
+    const { id } = (await s.cards.forParty(member))[0]!;
+
+    sim.meetChanges();
+    const [a, b] = sides.map((side) => new CardService(side, sim, s.kyc, flags));
+    await Promise.all([
+      a!.updateControls(member, id, { atm: true }, `pg-atm-${member}`, NOW, {}),
+      b!.updateControls(member, id, { online: false }, `pg-online-${member}`, NOW, {}),
+    ]);
+    const row = (await owner.query<{ processor_card_id: string; controls: unknown }>(`select processor_card_id, controls from cards.card where id = $1`, [id])).rows[0]!;
+    expect(row.controls).toEqual(controlsToWire((await sim.getCard(row.processor_card_id)).controls));
+    expect(row.controls).toMatchObject({ atm: true, online: false });
+    // A change of status writes its row and markers under the same role.
+    expect(await a!.setStatus(member, id, 'frozen', `pg-freeze-${member}`, NOW, {})).toMatchObject({ status: 'frozen' });
+    expect(await b!.setStatus(member, id, 'active', `pg-unfreeze-${member}`, NOW, {})).toMatchObject({ status: 'active' });
+    expect((await sim.getCard(row.processor_card_id)).status).toBe('active');
   }, 60_000);
 
   // T-2021: one card of the issuer and one workflow meet two unique constraints, and either can be the one that sees the other row first.

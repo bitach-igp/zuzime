@@ -135,4 +135,18 @@ describe('TST-WAL-002 the pending load record (T-1769)', () => {
     s.clear();
     expect(launch(phone.store).read('p1')).toBeUndefined();
   });
+
+  it('reads an old record that carries extra fields, and writes it without them (T-2207)', () => {
+    const phone = fakeSecure();
+    phone.items.set(PENDING_LOAD_KEY, JSON.stringify({ ...RECORD, posts: 2, posting: 'key-0001', body: { ...RECORD.body, posts: 2 } }));
+    const s = launch(phone.store);
+    const read = s.read('p1');
+    expect(read).toStrictEqual(RECORD);
+    s.write('p1', read!);
+    expect(JSON.parse(phone.items.get(PENDING_LOAD_KEY)!)).toStrictEqual(RECORD);
+  });
+
+  it('offers only what is read: no count of the requests made (T-2207)', () => {
+    expect(Object.keys(createPendingLoadStore()).sort()).toEqual(['bind', 'clear', 'done', 'peek', 'read', 'signOuts', 'write']);
+  });
 });
