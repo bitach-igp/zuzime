@@ -7,7 +7,9 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
+import { makeRequest } from '../test-http.ts';
 import { TransferService } from '../transfers/service.ts';
+import { endAgentPurchasesFor } from './purchase-end.ts';
 import { IntentService, intentKey } from './service.ts';
 
 const url = process.env['TEST_PG_URL'];
@@ -164,4 +166,74 @@ run('one decision per intent on two connections (T-2100)', () => {
     expect(waited).toBe(true);
     expect(await transfers(i.id)).toBe(0);
   }, 20_000);
+
+  describe('a card purchase approval and a recovery (T-2126)', () => {
+    async function purchase(): Promise<{ id: string; partyId: string }> {
+      const id = uuidv7();
+      const partyId = uuidv7();
+      parties.push(partyId);
+      await admin.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, 'limit_change', '{"action":"agent_purchase"}', 'pending', $4)`, [id, uuidv7(), partyId, new Date(NOW.getTime() + 3_600_000)]);
+      return { id, partyId };
+    }
+    const stepUp = { isFresh: async () => true } as never;
+    const approve = (db: Database, i: { id: string; partyId: string }) =>
+      new IntentService(db, new TransferService(db), stepUp, undefined as never, new StaticFlags())
+        .approve(makeRequest({ method: 'POST', path: '/intents/x/approve', headers: { 'X-Step-Up': 't' }, principal: { partyId: i.partyId, sessionId: 's' } as never, now: NOW }), i.id, 'k')
+        .then(
+          () => 'approved',
+          (e: { code: string }) => e.code,
+        );
+    /** The approval's write, in a transaction that carries `name` and, when `hold`, stays open until released. */
+    const writing = (base: PgDatabase, name: string, hold = false) => {
+      const entered = deferred();
+      const gate = deferred();
+      const db: Database = {
+        query: <R,>(t: string, p?: readonly unknown[]) =>
+          /set status = 'approved'/.test(t)
+            ? base.transaction(async (tx) => {
+                await tagTransaction(tx, name);
+                const out = await tx.query<R>(t, p);
+                if (hold) {
+                  entered.release();
+                  await gate.p;
+                }
+                return out;
+              })
+            : base.query<R>(t, p),
+        transaction: (fn) => base.transaction(fn),
+      };
+      return { db, entered: entered.p, release: gate.release };
+    };
+    const recover = (db: Database, partyId: string) => db.transaction((tx) => endAgentPurchasesFor(tx, partyId, NOW));
+    const row = async (id: string) => (await admin.query<{ status: string; decided_by: string | null }>('select status, decided_by from agent.pending_intent where id = $1', [id])).rows[0];
+
+    it('the recovery first: the approval waits for it and is refused', async () => {
+      const i = await purchase();
+      const names = roundNames('t2126', 'recovery', 'approve');
+      const first = side(a, names.recovery, true);
+      const recovering = recover(first.db, i.partyId);
+      await first.entered;
+      const approving = approve(writing(b, names.approve).db, i);
+      const waited = await waits("%set status = 'approved'%", names.approve, names.recovery);
+      first.release();
+      await recovering;
+      expect(await approving).toBe('IDEMPOTENCY_CONFLICT');
+      expect(waited).toBe(true);
+      expect(await row(i.id)).toEqual({ status: 'expired', decided_by: null });
+    }, 20_000);
+
+    it('the approval first: the recovery waits for it and ends the unused approval', async () => {
+      const i = await purchase();
+      const names = roundNames('t2126', 'approve', 'recovery');
+      const first = writing(a, names.approve, true);
+      const approving = approve(first.db, i);
+      await first.entered;
+      const recovering = recover(side(b, names.recovery).db, i.partyId);
+      const waited = await waits('%order by id for update%', names.recovery, names.approve);
+      first.release();
+      await Promise.all([approving, recovering]);
+      expect(waited).toBe(true);
+      expect(await row(i.id)).toEqual({ status: 'expired', decided_by: null });
+    }, 20_000);
+  });
 });

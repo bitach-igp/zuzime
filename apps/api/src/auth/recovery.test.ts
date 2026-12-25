@@ -855,6 +855,54 @@ describe('a recovery ends the assistants (T-1991, REQ-AUTH-003)', () => {
     expect(await grants(m.partyId)).toEqual([[grantId, 'active', null]]);
   });
 
+  /** A card change or a card purchase an assistant proposed; an approved one carries the member's decision, a used one its authorisation. */
+  const proposal = async (partyId: string, status: 'pending' | 'approved', payload: Record<string, unknown> = { action: 'agent_purchase' }) => {
+    const id = uuidv7();
+    const decided = status === 'approved';
+    await db.query(
+      `insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at, decided_at, decided_by) values ($1, $2, $3, 'limit_change', $4, $5, $6, $7, $8)`,
+      [id, uuidv7(), partyId, JSON.stringify(payload), status, new Date(NOW.getTime() + 3_600_000), decided ? EARLIER : null, decided ? partyId : null],
+    );
+    return id;
+  };
+  const proposals = async (partyId: string, on: SqlClient = db) =>
+    Object.fromEntries(
+      (await on.query<{ id: string; status: string; decided_at: string | Date | null; decided_by: string | null; used: string | null }>(`select id, status, decided_at, decided_by, payload->>'consumedAuthId' as used from agent.pending_intent where party_id = $1`, [partyId])).rows.map((i) => [
+        i.id,
+        [i.status, i.decided_at === null ? null : new Date(i.decided_at).toISOString(), i.decided_by, i.used],
+      ]),
+    );
+  const USED = { action: 'agent_purchase', consumedAuthId: 'auth-used' };
+
+  it('every pending card purchase of the member and every approved one no authorisation used reads expired, decided at the recovery; a used one is unchanged (T-2126)', async () => {
+    const [m, other] = [await member(), await member()];
+    const [pending, approved, used] = [await proposal(m.partyId, 'pending'), await proposal(m.partyId, 'approved'), await proposal(m.partyId, 'approved', USED)];
+    const change = await proposal(m.partyId, 'pending', { action: 'unfreeze' });
+    const theirs = [await proposal(other.partyId, 'pending'), await proposal(other.partyId, 'approved')];
+    await m.recover();
+    const ended = ['expired', NOW.toISOString(), null, null];
+    expect(await proposals(m.partyId)).toEqual({ [pending]: ended, [approved]: ended, [used]: ['approved', EARLIER.toISOString(), m.partyId, 'auth-used'], [change]: ['pending', null, null, null] });
+    expect(await proposals(other.partyId)).toEqual({ [theirs[0]!]: ['pending', null, null, null], [theirs[1]!]: ['approved', EARLIER.toISOString(), other.partyId, null] });
+  });
+
+  it('a recovery that is refused ends no card purchase (T-2126)', async () => {
+    const m = await member();
+    const [pending, approved] = [await proposal(m.partyId, 'pending'), await proposal(m.partyId, 'approved')];
+    const before = await proposals(m.partyId);
+    const seen: unknown[] = [];
+    const flaky = Object.assign(Object.create(app.services.identity) as typeof app.services.identity, {
+      async upsertDevice(this: { db: SqlClient }) {
+        seen.push(await proposals(m.partyId, this.db));
+        throw new Error('injected');
+      },
+    });
+    const service = new RecoveryService(flaky, app.services.otp, app.services.passkeys, app.services.tokens, new NotifySimulator(), { now: () => NOW });
+    await expect(m.recover(service)).rejects.toThrow('injected');
+    const ended = ['expired', NOW.toISOString(), null, null];
+    expect(seen).toEqual([{ [pending]: ended, [approved]: ended }]);
+    expect(await proposals(m.partyId)).toEqual(before);
+  });
+
   it('the hold refuses a new grant; after it the member lets the same assistant in again', async () => {
     const m = await member();
     const clientId = await client();
