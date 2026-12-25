@@ -42,7 +42,7 @@ export interface ToolContext {
   transactions(accountId: string, memberPartyId: string, since: Date, limit: number, match?: (t: ToolTransaction) => boolean): Promise<{ rows: ToolTransaction[]; more: boolean }>;
   card(memberPartyId: string): Promise<{ id: string; status: string; controls: Record<string, unknown>; last4: string } | undefined>;
   esimUsage(memberPartyId: string): Promise<EsimUsageRow[]>;
-  setCardStatus(memberPartyId: string, status: 'frozen' | 'active', principal: AgentPrincipal): Promise<{ id: string; status: string }>;
+  setCardStatus(memberPartyId: string, status: 'frozen', principal: AgentPrincipal): Promise<{ id: string; status: string }>;
   proposeIntent(kind: 'p2p' | 'load' | 'limit_change', payload: Record<string, unknown>, principal: AgentPrincipal): Promise<{ intentId: string; expiresAt: string }>;
 }
 

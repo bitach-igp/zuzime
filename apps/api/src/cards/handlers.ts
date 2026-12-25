@@ -1,7 +1,7 @@
 // /cards/* (T-0402, T-0404, T-0405, T-0407, T-1777) and the processor's JIT call (T-0403). A member reads their own card:
 // status, controls and wallet tokens only, never PAN, CVV or expiry. A funder has a narrower read
 // of their own (T-1973). Controls are patched by the member or the funder; a funder-set key is locked for the member (REQ-CRD-005). The authorisation path is public to the
-// bearer middleware and authenticated by the processor's signature inside the port.
+// bearer middleware and authenticated by the processor's signature inside the port. In a recovery hold no unfreeze or raise is made (T-2122).
 import { DomainError } from '@zuz/domain';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
@@ -69,10 +69,10 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const key = requireIdempotencyKey(req);
       const b = (req.body ?? {}) as { status?: unknown; reason?: unknown };
       const id = req.params['id'] ?? '';
-      if (b.status === 'frozen') return ok(await change(id, p.partyId, () => cards.setStatus(p.partyId, id, 'frozen', key, req.now)));
+      if (b.status === 'frozen') return ok(await change(id, p.partyId, () => cards.setStatus(p.partyId, id, 'frozen', key, req.now, p)));
       // Unfreezing and closing move money's exposure the other way: both need a fresh step-up.
       await requireStepUp(stepUp, req);
-      if (b.status === 'active') return ok(await change(id, p.partyId, () => cards.setStatus(p.partyId, id, 'active', key, req.now)));
+      if (b.status === 'active') return ok(await change(id, p.partyId, () => cards.setStatus(p.partyId, id, 'active', key, req.now, p)));
       if (b.status === 'closed') {
         const reasons: readonly string[] = ['lost', 'stolen', 'damaged', 'other'];
         const reason = typeof b.reason === 'string' && reasons.includes(b.reason) ? (b.reason as CloseReason) : 'other';
@@ -101,7 +101,7 @@ export function cardHandlers(cards: CardService, jit: JitService, provisioning: 
       const key = requireIdempotencyKey(req);
       if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) throw new DomainError('VALIDATION_FAILED', 'A controls patch is required');
       const id = req.params['id'] ?? '';
-      return ok(await change(id, p.partyId, () => cards.updateControls(p.partyId, id, req.body as ControlsPatch, key, req.now)));
+      return ok(await change(id, p.partyId, () => cards.updateControls(p.partyId, id, req.body as ControlsPatch, key, req.now, p)));
     }),
   };
 }
