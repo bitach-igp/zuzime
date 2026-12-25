@@ -849,7 +849,7 @@ function withSends(sends: PerDiemSend[] = [sendOf('s1', 'held')], opts: { p2p?: 
     const s = model.store.get().sends;
     return s?.status === 'ready' ? s.items.map((x) => x.id) : s?.status;
   };
-  return { model, router, calls, keys, f, shown };
+  return { model, router, calls, keys, f, shown, api: base.api };
 }
 
 describe('TST-WAL-013 the sends on their way (T-1739)', () => {
@@ -985,6 +985,76 @@ describe('TST-PAY-003 cancel a held send from the account screen (T-1739)', () =
     await t.model.cancelSend('s1');
     await t.model.cancelSend('unknown');
     expect(t.keys).toEqual([]);
+  });
+});
+
+describe('T-2065 the sends when the list of accounts cannot be read (TST-WAL-008, TST-PAY-003)', () => {
+  const two = () => [sendOf('s1', 'held'), sendOf('s2', 'held')];
+  const unreadable = async (): Promise<never> => {
+    throw new Error('lost');
+  };
+
+  it('a first load with no list of accounts still reads the sends, and a held one is cancelled', async () => {
+    const t = withSends();
+    t.api.list = unreadable;
+    await t.model.load();
+    expect([t.model.store.get().mode, t.shown()]).toEqual(['error', ['s1']]);
+    await t.model.cancelSend('s1');
+    expect([t.shown(), t.keys.length, t.model.store.get().sendsNotice]).toEqual([[], 1, 'pay.perDiem.cancelled']);
+  });
+
+  it('after a cancel, a retry and a failed list of accounts, the other held send is still cancelled, once', async () => {
+    const t = withSends(two());
+    await t.model.load();
+    const first = t.model.cancelSend('s1');
+    t.api.list = unreadable;
+    await Promise.all([first, t.model.retry()]);
+    expect([t.model.store.get().mode, t.shown()]).toEqual(['error', ['s2']]);
+    await Promise.all([t.model.cancelSend('s2'), t.model.cancelSend('s2')]);
+    await t.model.cancelSend('s2');
+    expect(t.calls.filter((c) => c.startsWith('cancel:'))).toEqual([`cancel:${ID}:s1`, `cancel:${ID}:s2`]);
+    expect(t.shown()).toEqual([]);
+  });
+
+  it('a lost cancel keeps its key across a failed list of accounts', async () => {
+    const t = withSends();
+    await t.model.load();
+    t.f.cancel = new Error('lost');
+    await t.model.cancelSend('s1');
+    t.api.list = unreadable;
+    await t.model.retry();
+    await t.model.cancelSend('s1');
+    expect(t.keys).toEqual(['key-1-00000', 'key-1-00000']);
+  });
+
+  it('a list of sends that fails too has its own retry, which reads it', async () => {
+    const t = withSends();
+    t.api.list = unreadable;
+    t.f.list = new Error('lost');
+    await t.model.load();
+    expect(t.shown()).toBe('failed');
+    delete t.f.list;
+    await t.model.retrySends();
+    expect(t.shown()).toEqual(['s1']);
+  });
+
+  it('a funder, a feature that is off and an account that is not listed ask for no sends', async () => {
+    const funder = withSends(undefined, { viewer: 'funder' });
+    funder.api.funded = unreadable;
+    await funder.model.load();
+    const off = withSends();
+    off.api.list = async () => {
+      throw refusal('FEATURE_OFF', 404);
+    };
+    await off.model.load();
+    const missing = withSends();
+    missing.api.list = async () => ({ items: [] });
+    await missing.model.load();
+    for (const t of [funder, off, missing]) {
+      await t.model.retrySends();
+      await t.model.cancelSend('s1');
+      expect([t.calls, t.shown()]).toEqual([[], undefined]);
+    }
   });
 });
 

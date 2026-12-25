@@ -247,6 +247,14 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
       return undefined;
     }
   };
+  /**
+   * T-2065: the enrolment whose sends are read and cancelled. It does not wait for the list of accounts, which may not be read: the
+   * server checks who owns the enrolment on each of those calls. None for a funder, nor where the screen shows no section.
+   */
+  const sendsId = (): string | undefined => {
+    const { mode } = store.get();
+    return funder || mode === 'off' || mode === 'missing' ? undefined : enrolmentId;
+  };
   const readP2p = async (id: string): Promise<void> => {
     if (funder || !deps.send) return;
     const p2p = await deps.send.p2pOn().catch(() => false);
@@ -256,8 +264,8 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
   const cancelSend = async (sendId: string) => {
     const s = store.get();
     const send = s.sends?.status === 'ready' ? s.sends.items.find((x) => x.id === sendId) : undefined;
-    if (funder || !deps.send || !confirmed || s.cancelling !== undefined || send?.state !== 'held') return;
-    const id = confirmed.enrolmentId;
+    const id = sendsId();
+    if (id === undefined || !deps.send || s.cancelling !== undefined || send?.state !== 'held') return;
     const key = cancelKeys.get(sendId) ?? deps.newKey();
     cancelKeys.set(sendId, key);
     store.patch({ cancelling: sendId, sendsNotice: undefined });
@@ -362,7 +370,10 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     } catch (e) {
       if (mine !== seq) return;
       if (isOff(e)) return store.patch({ mode: 'off' });
-      return store.patch(isDown(e) ? { mode: 'unavailable' } : { mode: 'error', error: refusal(e) });
+      store.patch(isDown(e) ? { mode: 'unavailable' } : { mode: 'error', error: refusal(e) });
+      const id = sendsId();
+      if (id !== undefined) await readSends(id);
+      return;
     }
     if (!item) return store.patch({ mode: 'missing' });
     confirmed = item;
@@ -495,9 +506,10 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     },
     cancelSend,
     async retrySends() {
-      if (!confirmed) return;
+      const id = sendsId();
+      if (id === undefined) return;
       store.patch({ sendsNotice: undefined });
-      await readSends(confirmed.enrolmentId);
+      await readSends(id);
     },
     goHome() {
       deps.router.replace(deps.homeHref ?? '/(tabs)/home');
