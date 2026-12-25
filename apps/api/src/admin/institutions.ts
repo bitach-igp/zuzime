@@ -12,6 +12,9 @@
 // admin lock before the person's, and count the other admins behind it.
 // T-2121: a grant, its approval and an accepted invite read the account's status again under the person's
 // lock and are refused for a closed account.
+// T-2155: a removal or a lower role that leaves the institution with no active admin is made only when the
+// request says `leavesNoAdmin`; a grant keeps the proposer's word for its approval. The count is read behind
+// the institution's admin lock, then the person's, in the transaction that writes.
 import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, uuidv7Time } from '@zuz/domain';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
@@ -63,6 +66,8 @@ interface GrantPayload {
   partyId: string;
   role: StaffRole;
   reason: string;
+  /** The proposer asked for the role also if it leaves the institution with no active admin. */
+  leavesNoAdmin?: boolean;
 }
 
 interface StaffRow {
@@ -105,6 +110,18 @@ export async function otherActiveAdmins(db: Pick<SqlClient, 'query'>, institutio
     [institutionId, partyId],
   );
   return r.rows[0]!.n;
+}
+
+/**
+ * Whether taking this person out of the admin role leaves the institution with no active admin; `false` for someone who is not its admin.
+ * When it does and the request did not say so, 409 `last_admin`. Read in the change's transaction, behind the institution's admin lock and
+ * the person's lock.
+ */
+async function takesLastAdmin(tx: SqlClient, institutionId: string, partyId: string, said: boolean): Promise<boolean> {
+  const seat = await tx.query(`select 1 from org.staff where party_id = $1 and institution_id = $2 and active and role = 'admin'`, [partyId, institutionId]);
+  if (!seat.rowCount || (await otherActiveAdmins(tx, institutionId, partyId))) return false;
+  if (!said) throw new DomainError('IDEMPOTENCY_CONFLICT', "This is the institution's only active admin", { reason: 'last_admin' });
+  return true;
 }
 
 /**
@@ -281,7 +298,7 @@ export class InstitutionAdmin {
    * the same grant and a later re-grant (after a removal) opens a new one. The audit line keeps the
    * key's hash: a key is one (institution, person, role), and a `staff` repeat changes nothing.
    */
-  async assign(input: { idempotencyKey: string; institutionId: string; partyId: unknown; role: unknown; reason: unknown }, actor: Approver, now: Date): Promise<StaffAssignment> {
+  async assign(input: { idempotencyKey: string; institutionId: string; partyId: unknown; role: unknown; reason: unknown; leavesNoAdmin?: unknown }, actor: Approver, now: Date): Promise<StaffAssignment> {
     const reason = requireReason(input.reason);
     if (typeof input.role !== 'string' || !(STAFF_ROLES as readonly string[]).includes(input.role)) throw new DomainError('VALIDATION_FAILED', 'role must be staff, finance or admin');
     if (typeof input.partyId !== 'string' || !isUuidShape(input.partyId)) throw new DomainError('VALIDATION_FAILED', 'partyId must be a uuid');
@@ -294,11 +311,15 @@ export class InstitutionAdmin {
 
     const done = await this.db.transaction(async (tx): Promise<{ row?: StaffRow; repeat?: boolean; grant?: ApprovalRequest }> => {
       await lockStaffPerson(tx, `key:${assignKeyHash}`);
+      if (role !== 'admin') await lockInstitutionAdmins(tx, institutionId);
       await lockStaffPerson(tx, partyId);
       const seen = await this.assigned(tx, assignKeyHash);
       if (seen && (seen.subject !== partyId || seen.payload.institutionId !== institutionId || seen.payload.role !== role)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key made a different assignment');
       // A repeat of a staff key writes nothing, and answers what the first request did.
       if (!(role === 'staff' && seen)) await refuseClosedAccount(tx, partyId);
+      // Asked of a new request only: a repeat under a key that already wrote changes nothing here.
+      const said = input.leavesNoAdmin === true;
+      const none = !seen && role !== 'admin' && (await takesLastAdmin(tx, institutionId, partyId, said));
       if (role === 'staff') {
         // A person has one row, whichever institution it is at now. A repeat answers what the first request did at its own institution, whatever
         // happened to the person since; only `created_at`, which no change rewrites, is taken from the row.
@@ -309,9 +330,9 @@ export class InstitutionAdmin {
           await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.confirm', subject: partyId, reason, payload: { institutionId, role, assignKeyHash } }, now, inTx(tx));
           return { row };
         }
-        return { row: await this.apply(tx, { institutionId, partyId, role, reason }, actor, now, { assignKeyHash }) };
+        return { row: await this.apply(tx, { institutionId, partyId, role, reason }, actor, now, { assignKeyHash, ...(none ? { leavesNoAdmin: true } : {}) }) };
       }
-      const payload: GrantPayload = { institutionId, partyId, role, reason };
+      const payload: GrantPayload = { institutionId, partyId, role, reason, ...(said && role !== 'admin' ? { leavesNoAdmin: true } : {}) };
       let grant = await this.approvals.request({ kind: 'staff_grant', subject: `staff:${institutionId}:${partyId}:${role}:${input.idempotencyKey}`, scope: 'platform', requestedBy: actor, payload: { ...payload } }, now, { tx });
       if (grant.approvals === 0) {
         grant = await this.approvals.decide(grant.id, actor, 'approve', now, { expectedKind: 'staff_grant', reason: 'proposed', tx });
@@ -339,11 +360,14 @@ export class InstitutionAdmin {
     // The member may have joined another institution since the proposal; refuse before deciding.
     if (pre.status === 'awaiting_second_approval') await this.requireAssignable(p.institutionId, p.partyId, now);
     const done = await this.db.transaction(async (tx) => {
+      if (p.role !== 'admin') await lockInstitutionAdmins(tx, p.institutionId);
       await lockStaffPerson(tx, p.partyId);
       await refuseClosedAccount(tx, p.partyId);
       const grant = await this.approvals.decide(grantId, actor, 'approve', now, { expectedKind: 'staff_grant', tx, check: refuseRemovedSince });
       if (grant.status !== 'approved') return { grant };
-      return { grant, row: await this.apply(tx, p, actor, now, { grantId, proposedBy: pre.requestedBy, approvedBy: actor.partyId }) };
+      // A refusal here rolls the decision back with it.
+      const none = p.role !== 'admin' && (await takesLastAdmin(tx, p.institutionId, p.partyId, p.leavesNoAdmin === true));
+      return { grant, row: await this.apply(tx, p, actor, now, { grantId, proposedBy: pre.requestedBy, approvedBy: actor.partyId, ...(none ? { leavesNoAdmin: true } : {}) }) };
     });
     if (!done.row) return { grant: done.grant };
     if (!(await followStaffRole(this.db, this.identity, p.partyId))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This member was removed');
@@ -351,15 +375,18 @@ export class InstitutionAdmin {
   }
 
   /** Ends the open grants, deactivates the member's staff row and strips their org role. Removing someone already removed answers the row, after ending any grant still open. */
-  async remove(input: { institutionId: string; partyId: string; reason: unknown }, actor: Approver, now: Date): Promise<InstitutionStaffMember> {
+  async remove(input: { institutionId: string; partyId: string; reason: unknown; leavesNoAdmin?: unknown }, actor: Approver, now: Date): Promise<InstitutionStaffMember> {
     const reason = requireReason(input.reason);
     await this.requireInstitution(input.institutionId);
     const institutionId = input.institutionId.toLowerCase();
     const partyId = input.partyId.toLowerCase();
     const removed = await this.db.transaction(async (tx) => {
+      await lockInstitutionAdmins(tx, institutionId);
+      await lockStaffPerson(tx, partyId);
+      const none = await takesLastAdmin(tx, institutionId, partyId, input.leavesNoAdmin === true);
       const { row, ended } = await removeStaffRow(tx, this.approvals, institutionId, partyId, now);
       if (!row && ended.length) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.grants_ended', subject: partyId, reason, payload: { institutionId, grantIds: ended } }, now, inTx(tx));
-      if (row) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.remove', subject: partyId, reason, before: { institutionId, role: row.role, active: true }, after: { institutionId, role: row.role, active: false }, payload: { institutionId, role: row.role } }, now, inTx(tx));
+      if (row) await this.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.remove', subject: partyId, reason, before: { institutionId, role: row.role, active: true }, after: { institutionId, role: row.role, active: false }, payload: { institutionId, role: row.role, ...(none ? { leavesNoAdmin: true } : {}) } }, now, inTx(tx));
       return row;
     });
     const row = removed ?? (await this.db.query<StaffRow>('select party_id, institution_id, role, active, created_at from org.staff where party_id = $1 and institution_id = $2', [partyId, institutionId])).rows[0];
@@ -372,7 +399,7 @@ export class InstitutionAdmin {
    * Writes the staff row and its audit line. The upsert moves nobody between institutions: an active row
    * at another institution matches no update, which answers IDEMPOTENCY_CONFLICT.
    */
-  private async apply(tx: SqlClient, g: GrantPayload, actor: Approver, now: Date, extra: Record<string, string>): Promise<StaffRow> {
+  private async apply(tx: SqlClient, g: GrantPayload, actor: Approver, now: Date, extra: Record<string, string | boolean>): Promise<StaffRow> {
     const r = await tx.query<StaffRow>(
       `insert into org.staff (party_id, institution_id, role, active, created_at) values ($1, $2, $3, true, $4)
        on conflict (party_id) do update set institution_id = excluded.institution_id, role = excluded.role, active = true
@@ -474,14 +501,14 @@ export function institutionAdminHandlers(admin: InstitutionAdmin, sso: StaffSsoU
 
     assignAdminInstitutionStaff: route(async (req) => {
       const p = requireStaff(req, 'admin');
-      const b = (req.body ?? {}) as { partyId?: unknown; role?: unknown; reason?: unknown };
-      return created(assignmentBody(await admin.assign({ idempotencyKey: requireIdempotencyKey(req), institutionId: req.params['id'] ?? '', partyId: b.partyId, role: b.role, reason: b.reason }, staffActor(p), req.now)));
+      const b = (req.body ?? {}) as { partyId?: unknown; role?: unknown; reason?: unknown; leavesNoAdmin?: unknown };
+      return created(assignmentBody(await admin.assign({ idempotencyKey: requireIdempotencyKey(req), institutionId: req.params['id'] ?? '', partyId: b.partyId, role: b.role, reason: b.reason, leavesNoAdmin: b.leavesNoAdmin }, staffActor(p), req.now)));
     }),
 
     removeAdminInstitutionStaff: route(async (req) => {
       const p = requireStaff(req, 'admin');
-      const b = (req.body ?? {}) as { reason?: unknown };
-      return ok(await admin.remove({ institutionId: req.params['id'] ?? '', partyId: req.params['partyId'] ?? '', reason: b.reason }, staffActor(p), req.now));
+      const b = (req.body ?? {}) as { reason?: unknown; leavesNoAdmin?: unknown };
+      return ok(await admin.remove({ institutionId: req.params['id'] ?? '', partyId: req.params['partyId'] ?? '', reason: b.reason, leavesNoAdmin: b.leavesNoAdmin }, staffActor(p), req.now));
     }),
 
     // Not behind `auth.orgSso`: it only takes access away.
