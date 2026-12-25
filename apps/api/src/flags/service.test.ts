@@ -12,6 +12,7 @@ import { loadRegistry } from '../billing/capabilities.ts';
 import { createRegistry } from '../registry.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { assertProdSimulatorsSafe, FlagService, isMoneyFlag, MONEY_FLAG } from './service.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let flags: FlagService;
@@ -156,7 +157,7 @@ describe('R8b: institutions.usBankingRecon on a simulator port (T-1520)', () => 
   it('is refused through the app\'s own flip guard with no approval request written; proposing it off is not refused by the guard', async () => {
     const { registry } = createRegistry('sim');
     expect(registry.bindingFor('institution-banking', 'IL')?.mode).toBe('sim');
-    const app = createApp({ db, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod' });
+    const app = approvalsAsGiven(createApp({ db, registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod' }));
     const guarded = app.services.flags;
     expect(guarded).toBeInstanceOf(FlagService); // no `flags` injected: the app builds its own, with the production flip guard
     const flagService = guarded as FlagService;
@@ -181,7 +182,7 @@ describe('webhooks.outbound on the events port (T-1820)', () => {
   }) as typeof registry;
   /** The flag service a production app builds, with the app's own flip guard. */
   const prodFlags = async (r: typeof registry) =>
-    createApp({ db, registry: r, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod' }).services.flags as FlagService;
+    approvalsAsGiven(createApp({ db, registry: r, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, refuseFlagsOnSimulators: true, appEnv: 'prod' })).services.flags as FlagService;
 
   it('refuses the flip at the proposal and again at the approval while the port is a simulator, then completes the two-person flow with another mode bound', async () => {
     expect(registry.bindingFor('events', 'IL')?.mode).toBe('sim');

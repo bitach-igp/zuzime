@@ -13,7 +13,9 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { staffFor, stepUpHeaders } from '../test-staff.ts';
-import { ApprovalService, approversRequired, type ApprovalKind } from './service.ts';
+import { ApprovalService, approversRequired, type ApprovalKind, type Approver } from './service.ts';
+import { roleStanding } from './standing.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let approvals: ApprovalService;
@@ -296,7 +298,7 @@ describe('a route for one kind given a request of another is refused with nothin
   beforeAll(async () => {
     const pair = await generateKeyPair('ES256');
     const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1502', alg: 'ES256', use: 'sig' };
-    const app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => T });
+    const app = approvalsAsGiven(createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => T }));
     const token = (sub: string) => staffFor(db, sub, ['admin', 'finance', 'compliance'], { key: pair.privateKey, kid: 'admin-1502', now: T }).then((x) => x.token(T));
     call = async (url, as) => dispatch(app, { method: 'POST', url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(as)}` }, T), rawBody: '', now: T });
     // An institution admin: OTP, passkey, a role token and a fresh step-up, as in the team tests.
@@ -385,5 +387,149 @@ describe('a risk level change takes two compliance people, neither of them the m
     expect(await decide(r.id, c1, 'approve')).toMatchObject({ approvals: 1, status: 'awaiting_second_approval' });
     for (const decision of ['approve', 'reject'] as const) await expect(decide(r.id, c1, decision)).rejects.toMatchObject({ code: 'FORBIDDEN' });
     expect(await decide(r.id, c2, 'approve')).toMatchObject({ approvals: 2, status: 'approved' });
+  });
+});
+
+// T-2124: the service as it runs, with the role reader, over role rows in the database.
+describe('an approval counts only while its approver holds the role it was given in (T-2124, TST-ADM-002, TST-INS-004, TST-INS-020)', () => {
+  const institutionId = uuidv7();
+  let held: ApprovalService;
+  let serial = 0;
+  beforeAll(async () => {
+    held = new ApprovalService(db, roleStanding);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'T-2124 institution', 'IL')`, [institutionId]);
+  });
+
+  interface Person extends Approver {
+    lose: Record<string, () => Promise<unknown>>;
+    regain: () => Promise<unknown>;
+  }
+  const grant = (staffId: string, role: string) => db.query('insert into identity.staff_role (id, staff_id, role, granted_at) values ($1, $2, $3, $4)', [uuidv7(), staffId, role, now]);
+  const revoke = (staffId: string) => db.query('update identity.staff_role set revoked_at = $2 where staff_id = $1 and revoked_at is null', [staffId, now]);
+  async function zuz(role: string): Promise<Person> {
+    const partyId = uuidv7();
+    await db.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, 'T-2124', $2, $2, 'active', 'invite', $3, $3)`, [partyId, Buffer.from(partyId), now]);
+    await grant(partyId, role);
+    return {
+      partyId,
+      role,
+      lose: {
+        'revoked': () => revoke(partyId),
+        'changed': async () => (await revoke(partyId), grant(partyId, role === 'support' ? 'ops' : 'support')),
+        'suspended': () => db.query(`update identity.staff_account set status = 'suspended' where id = $1`, [partyId]),
+      },
+      regain: () => grant(partyId, role),
+    };
+  }
+  /** `row` is the person's `org.staff` role, `role` the one their approval is recorded in. */
+  async function org(role: string, row: 'finance' | 'admin'): Promise<Person> {
+    const partyId = uuidv7();
+    await db.query('insert into org.staff (party_id, institution_id, role) values ($1, $2, $3)', [partyId, institutionId, row]);
+    const set = (to: string, active: boolean) => db.query('update org.staff set role = $2, active = $3 where party_id = $1', [partyId, to, active]);
+    return { partyId, role, lose: { removed: () => set(row, false), changed: () => set('staff', true) }, regain: () => set(row, true) };
+  }
+
+  interface Shape {
+    person: () => Promise<Person>;
+    losses: readonly string[];
+    /** `request` itself writes the requester's approval. */
+    opensApproved?: true;
+    /** The requester may not approve: the request is someone else's. */
+    otherRequester?: true;
+    amount?: ReturnType<typeof money>;
+    scope?: string;
+    payload?: Record<string, unknown>;
+  }
+  const zuzShape = (role: string, extra: Partial<Shape> = {}): Shape => ({ person: () => zuz(role), losses: ['revoked', 'changed', 'suspended'], ...extra });
+  const orgShape = (role: string, row: 'finance' | 'admin', extra: Partial<Shape> = {}): Shape => ({ person: () => org(role, row), losses: ['removed', 'changed'], ...extra });
+  const large = money(800_000n, 'ILS');
+  /** Every kind: a new one does not compile until it is listed. */
+  const BY_KIND: Record<ApprovalKind, Shape> = {
+    allowance_run: orgShape('finance', 'finance', { opensApproved: true, amount: large, scope: institutionId }),
+    payout: orgShape('finance', 'finance', { opensApproved: true, amount: large, scope: institutionId }),
+    flag_flip: zuzShape('admin'),
+    provider_binding: zuzShape('admin'),
+    ledger_correction: zuzShape('finance', { otherRequester: true }),
+    fx_rate: zuzShape('finance'),
+    staff_grant: zuzShape('admin', { payload: { institutionId } }),
+    institution_deposit: zuzShape('finance', { scope: institutionId }),
+    credit_limit: zuzShape('admin'),
+    kyb_decision: zuzShape('compliance'),
+    price_rule: zuzShape('finance'),
+    plan_version: zuzShape('finance'),
+    legal_publish: zuzShape('admin'),
+    zuz_staff_change: zuzShape('admin', { opensApproved: true }),
+    risk_tier_change: zuzShape('compliance'),
+    fx_conversion_end: zuzShape('finance', { otherRequester: true }),
+    addon_resolution: zuzShape('finance', { opensApproved: true }),
+  };
+  const shapes: [string, ApprovalKind, Shape][] = [
+    ...(Object.entries(BY_KIND) as [ApprovalKind, Shape][]).map(([kind, s]): [string, ApprovalKind, Shape] => [kind, kind, s]),
+    ['staff_grant by the institution\'s admin', 'staff_grant', orgShape('org_admin', 'admin', { payload: { institutionId } })],
+  ];
+
+  /** A request with one approval, `first`'s. */
+  async function opened(kind: ApprovalKind, s: Shape) {
+    const first = await s.person();
+    const subject = `t2124:${kind}:${++serial}`;
+    const requestedBy = s.otherRequester ? await s.person() : first;
+    let r = await held.request({ kind, subject, scope: s.scope ?? 'platform', requestedBy, payload: s.payload ?? {}, ...(s.amount ? { amount: s.amount } : {}) }, now);
+    if (!s.opensApproved) r = await held.decide(r.id, first, 'approve', now, { expectedKind: kind });
+    expect(r).toMatchObject({ required: 2, approvals: 1, status: 'awaiting_second_approval' });
+    const approve = (by: Approver, check?: (seen: number) => void) => held.decide(r.id, by, 'approve', now, { expectedKind: kind, ...(check ? { check: async (row) => check(row.approvals) } : {}) });
+    const run = async () => held.isApproved(kind, subject);
+    return { id: r.id, first, approve, run };
+  }
+
+  it.each(shapes.flatMap(([name, kind, s]) => s.losses.map((loss) => [name, loss, kind, s] as const)))('%s, the first approver\'s role %s before the second approval: the request waits, and the next person with the role completes it', async (_name, loss, kind, s) => {
+    const { id, first, approve, run } = await opened(kind, s);
+    await first.lose[loss]!();
+    expect(await approve(await s.person())).toMatchObject({ status: 'awaiting_second_approval', approvals: 2 });
+    expect(await run()).toBe(false);
+    expect((await db.query(`select 1 from ops.approval_decision where request_id = $1 and decided_by = $2 and decision = 'approve'`, [id, first.partyId])).rows).toHaveLength(1);
+    expect((await approve(await s.person())).status).toBe('approved');
+    expect(await run()).toBe(true);
+  });
+
+  it.each(shapes)('%s, the role given back before the second approval: the first approval counts', async (_name, kind, s) => {
+    const { first, approve, run } = await opened(kind, s);
+    await first.lose[s.losses[0]!]!();
+    await first.regain();
+    expect((await approve(await s.person())).status).toBe('approved');
+    expect(await run()).toBe(true);
+  });
+
+  it.each(shapes)('%s, a second approver who no longer holds the role: the request waits', async (_name, kind, s) => {
+    const { approve, run } = await opened(kind, s);
+    const second = await s.person();
+    await second.lose[s.losses[0]!]!();
+    expect((await approve(second)).status).toBe('awaiting_second_approval');
+    expect(await run()).toBe(false);
+  });
+
+  it.each(shapes)('%s: the check is told how many earlier approvals count', async (_name, kind, s) => {
+    const intact = await opened(kind, s);
+    const lost = await opened(kind, s);
+    await lost.first.lose[s.losses[0]!]!();
+    const seen: number[] = [];
+    await intact.approve(await s.person(), (n) => seen.push(n));
+    await lost.approve(await s.person(), (n) => seen.push(n));
+    expect(seen).toEqual([1, 0]);
+  });
+
+  it('the first of two approvals reads no role rows and takes no floor lock, so a proposal keeps the lock order of admin/team.ts', async () => {
+    const log: string[] = [];
+    const spy = (c: SqlClient): SqlClient => ({ query: (text, params) => (log.push(text), c.query(text, params)) });
+    const spied = new ApprovalService({ query: spy(db).query, transaction: (fn) => db.transaction((tx) => fn(spy(tx))) }, roleStanding);
+    const by = await zuz('admin');
+    await spied.request({ kind: 'zuz_staff_change', subject: 't2124:first', scope: 'platform', requestedBy: by }, now);
+    expect(log.filter((q) => /for share|pg_advisory_xact_lock/.test(q))).toEqual([]);
+  });
+
+  it('a single-approver request is as before', async () => {
+    for (const kind of ['payout', 'allowance_run'] as const) {
+      const r = await held.request({ kind, subject: `t2124:single:${kind}`, scope: uuidv7(), requestedBy: { partyId: uuidv7(), role: 'finance' }, amount: money(100_000n, 'ILS') }, now);
+      expect(r).toMatchObject({ required: 1, approvals: 1, status: 'approved' });
+    }
   });
 });

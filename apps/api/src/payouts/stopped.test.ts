@@ -17,6 +17,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { TransferService, type Transfer } from '../transfers/service.ts';
 import { CHECKING_TEMPLATE, COOL_OFF_MS, FAILED_TEMPLATE, PayoutService, runPayout, type PayoutInput, type PayoutRun } from './service.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -166,7 +167,7 @@ async function expectSent(p: Payout, note = ''): Promise<void> {
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost();
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
+  app = approvalsAsGiven(createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags }));
 }, 60_000);
 afterAll(async () => db.close());
 beforeEach(() => {

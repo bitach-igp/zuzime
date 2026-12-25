@@ -163,12 +163,17 @@ export class AddonResolutions {
     } else {
       // An expiry is written on its own, so that the refusal below does not roll it back.
       if (new Date(req.expiresAt).getTime() <= now.getTime()) await this.approvals.expire(req.id, now);
-      await this.db.transaction(async (tx) => {
+      const settled = await this.db.transaction(async (tx) => {
         const order = await this.lockOrder(tx, orderId);
         const stored = req.payload as unknown as Stored;
         const sold = stored.outcome === 'purchased' ? { vendorOrderId: stored.vendorOrderId!, ...this.open(stored.sealed!) } : undefined;
         if (sold) await tx.query('select pg_advisory_xact_lock(hashtextextended($1::text, 0))', [`esim-iccid:${sold.iccid}`]);
         const decided = await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: ADDON_RESOLUTION_KIND, tx });
+        // A request that still waits for another approval (T-2124) settles nothing; the decision and its audit line are kept.
+        if (decided.status !== 'approved') {
+          await this.written('approve', decided, by, stored.note, now, tx);
+          return false;
+        }
         // Read again under the order's lock: an order that moved since the proposal is refused, and the decision rolls back with it.
         await this.requireUnknown(tx, order);
         if (sold) await this.fulfil(tx, order, sold, now);
@@ -180,7 +185,9 @@ export class AddonResolutions {
           [caseKey(order.id), by.subject, now, `${stored.outcome} (approval ${req.id})`, by.partyId],
         );
         await this.written('approve', decided, by, stored.note, now, tx);
+        return true;
       });
+      if (!settled) return this.view(req);
     }
     if (outcome === 'not_purchased') await this.refund(orderId, now);
     return this.view(req);

@@ -2,15 +2,21 @@
 // approval of a money setting, a flag or a KYB decision and its effect are one transaction, and so is each proposal. Each race holds side A inside its transaction after a marked statement, sees side B's
 // own backend blocked by it (T-1433 `waitForLockWait`), then releases A. PGlite is one connection and cannot show any of it. Runs only
 // when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres (CI's `postgres` job).
+// T-2124: the same way, the loss of an approver's role against the last approval.
 import { randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { uuidv7 } from '@zuz/domain';
+import { Secret, uuidv7 } from '@zuz/domain';
 import { KybSimulator } from '@zuz/ports';
 import { approvalSubject as ruleSubject, parseRule, PriceRules } from '../addons/price-rules.ts';
+import { removeStaffRow } from '../admin/institutions.ts';
+import { StaffRepository } from '../admin/staff-repository.ts';
+import { TeamService } from '../admin/team.ts';
 import { AuditService } from '../audit/service.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { approvalSubject as versionSubject, parseVersion, PlanCatalogue } from '../billing/plan-catalogue.ts';
 import { PlanService } from '../billing/plans.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
+import { InstitutionTeam } from '../institutions/team.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { FlagService } from '../flags/service.ts';
 import { RateService } from '../fx/rates.ts';
@@ -21,7 +27,8 @@ import { InstitutionKyb } from '../institutions/kyb.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { decideKyb } from '../test-institution.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
-import { ApprovalService, type Approver } from './service.ts';
+import { ApprovalService, type ApprovalKind, type Approver } from './service.ts';
+import { roleStanding } from './standing.ts';
 
 const url = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
@@ -391,4 +398,175 @@ run('T-1894 an approval and its effect on two real connections', () => {
       expect(out.map((o) => (o.status === 'fulfilled' ? o.value.version.version : o.reason))).toEqual([start + 1, start + 2]);
     }, 20_000);
   });
+});
+
+/** The statement that takes the share lock on the role rows. */
+const ROLE_ROWS = 'for share';
+
+run('T-2124 the loss of a role and the last approval, on two real connections', () => {
+  let owner: PgDatabase;
+  let app: PgDatabase;
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+
+  beforeAll(() => void ((owner = createPgDatabase(url!, { max: 2 })), (app = createPgDatabase(appUrl!, { max: 6 }))));
+  afterAll(async () => {
+    await app.close();
+    await owner.close();
+  });
+
+  const held = (db: Database) => new ApprovalService(db, roleStanding);
+
+  /** As the other suite's `side`: tagged transactions, held after a marked statement until released. */
+  function side(name: string, marker?: string) {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => (enter = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const db: Database = {
+      query: (t, p) => app.query(t, p),
+      transaction: (fn) =>
+        app.transaction(async (raw) => {
+          await tagTransaction(raw, name);
+          return fn({
+            query: async (t, p) => {
+              const r = await raw.query(t, p);
+              if (marker && t.includes(marker)) {
+                enter();
+                await gate;
+              }
+              return r as never;
+            },
+          });
+        }),
+    };
+    return { db, entered, release };
+  }
+
+  /** A holds after `marker`; B is seen blocked by it in a statement containing `like`; then A goes on. Both outcomes, settled. */
+  async function race<A, B>(marker: string, like: string, first: (db: Database) => Promise<A>, second: (db: Database) => Promise<B>): Promise<[PromiseSettledResult<A>, PromiseSettledResult<B>]> {
+    const names = roundNames('t2124', 'a', 'b');
+    const a = side(names.a, marker);
+    const b = side(names.b);
+    const settle = <T,>(p: Promise<T>): Promise<PromiseSettledResult<T>> => p.then((value) => ({ status: 'fulfilled' as const, value }), (reason: unknown) => ({ status: 'rejected' as const, reason }));
+    const pa = settle(first(a.db));
+    let pb: Promise<PromiseSettledResult<B>> | undefined;
+    try {
+      await Promise.race([a.entered, pa]);
+      pb = settle(second(b.db));
+      await waitForLockWait(owner, { like: `%${like}%`, waiter: names.b, holder: names.a });
+    } finally {
+      a.release();
+    }
+    return Promise.all([pa, pb]);
+  }
+
+  async function zuz(role: string, partyId: string = uuidv7()): Promise<Approver> {
+    await owner.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, 'T-2124', $2, $2, 'active', 'invite', $3, $3)`, [partyId, randomBytes(32), NOW]);
+    await owner.query('insert into identity.staff_role (id, staff_id, role, granted_at) values ($1, $2, $3, $4)', [uuidv7(), partyId, role, NOW]);
+    return { partyId, role };
+  }
+  async function financeAt(institutionId: string): Promise<Approver> {
+    const partyId = uuidv7();
+    await owner.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [partyId, institutionId]);
+    return { partyId, role: 'finance' };
+  }
+
+  /** A request with one approval, and the person who gives the last one. */
+  async function waiting(kind: ApprovalKind, scope: string, person: () => Promise<Approver>) {
+    const [first, last] = [await person(), await person()];
+    const approvals = held(app);
+    let r = await approvals.request({ kind, subject: `t2124:${uuidv7()}`, scope, requestedBy: first, ...(kind === 'payout' ? { amount: { minor: 800_000n, currency: 'ILS' as const } } : {}) }, NOW);
+    if (r.approvals === 0) r = await approvals.decide(r.id, first, 'approve', NOW, { expectedKind: kind });
+    expect(r).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+    return { id: r.id, first, approve: (db: Database) => held(db).decide(r.id, last, 'approve', NOW, { expectedKind: kind }) };
+  }
+  const status = async (id: string) => (await held(app).get(id))!.status;
+
+  const losses = {
+    'its role is revoked': { statement: 'update identity.staff_role', lose: (by: Approver) => (db: Database) => db.transaction((tx) => tx.query('update identity.staff_role set revoked_at = $2 where staff_id = $1 and revoked_at is null', [by.partyId, NOW])) },
+    'its account is suspended': { statement: 'update identity.staff_account', lose: (by: Approver) => (db: Database) => db.transaction((tx) => tx.query(`update identity.staff_account set status = 'suspended' where id = $1`, [by.partyId])) },
+  };
+
+  describe.each(Object.keys(losses) as (keyof typeof losses)[])('the first approver: %s', (what) => {
+    const { statement, lose } = losses[what];
+    it('the loss committed first: the last approval waits for it, and the request waits for another approver', async () => {
+      const w = await waiting('fx_rate', 'platform', () => zuz('finance'));
+      const [a, b] = await race<unknown, unknown>(statement, ROLE_ROWS, lose(w.first), w.approve);
+      expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+      expect(await status(w.id)).toBe('awaiting_second_approval');
+    }, 20_000);
+
+    it('the approval first: the loss waits for it, and the request is approved', async () => {
+      const w = await waiting('fx_rate', 'platform', () => zuz('finance'));
+      const [a, b] = await race<unknown, unknown>(ROLE_ROWS, statement, w.approve, lose(w.first));
+      expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+      expect(await status(w.id)).toBe('approved');
+    }, 20_000);
+  });
+
+  describe('the removal of an institution\'s staff member', () => {
+    const REMOVE = 'update org.staff set active = false';
+    async function payout() {
+      const inst = uuidv7();
+      await owner.query(`insert into org.institution (id, name, market) values ($1, 'T-2124 institution', 'IL')`, [inst]);
+      const w = await waiting('payout', inst, () => financeAt(inst));
+      const remove = (db: Database) => db.transaction((tx) => removeStaffRow(tx, held(db), inst, w.first.partyId, NOW));
+      return { ...w, remove };
+    }
+
+    it('the removal first: the last approval waits for it, and the request waits for another approver', async () => {
+      const w = await payout();
+      const [a, b] = await race<unknown, unknown>(REMOVE, ROLE_ROWS, w.remove, w.approve);
+      expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+      expect(await status(w.id)).toBe('awaiting_second_approval');
+    }, 20_000);
+
+    it('the approval first: the removal waits for it, and the request is approved', async () => {
+      const w = await payout();
+      const [a, b] = await race<unknown, unknown>(ROLE_ROWS, REMOVE, w.approve, w.remove);
+      expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+      expect(await status(w.id)).toBe('approved');
+    }, 20_000);
+  });
+
+  const team = (db: Database) => new TeamService({ repo: new StaffRepository(db, pii), approvals: held(db), audit: new AuditService(db), clock: { now: () => NOW } });
+  const actor = (p: Approver) => ({ subject: p.partyId, partyId: p.partyId });
+
+  // The subject's account id sorts before the proposer's: the order in which a proposal locks the two.
+  it.each(['its proposer proposes on its subject again', 'its subject proposes on its proposer'] as const)('a staff change is approved while %s: the proposal waits for the approval, and both finish', async (which) => {
+    const [low, mid, high] = [uuidv7(), uuidv7(), uuidv7()].sort() as [string, string, string];
+    const [subject, proposer, approver] = [await zuz('admin', low), await zuz('admin', mid), await zuz('admin', high)];
+    const first = await team(app).propose(actor(proposer), { kind: 'roles', staffId: subject.partyId, roles: ['admin', 'ops'] });
+    const [by, on] = which === 'its proposer proposes on its subject again' ? [proposer, subject] : [subject, proposer];
+    const [a, b] = await race<unknown, unknown>(ROLE_ROWS, '', (db) => team(db).approve(first.requestId, actor(approver)), (db) => team(db).propose(actor(by), { kind: 'roles', staffId: on.partyId, roles: ['admin', 'finance'] }));
+    expect([a, b].map((o) => (o.status === 'fulfilled' ? o.status : o.reason))).toEqual(['fulfilled', 'fulfilled']);
+    expect(await status(first.requestId)).toBe('approved');
+  }, 20_000);
+
+  it('two staff grants, each approved by the other\'s person: the second waits, finds its approver\'s role changed, and waits for another', async () => {
+    const inst = uuidv7();
+    await owner.query(`insert into org.institution (id, name, market) values ($1, 'T-2124 institution', 'IL')`, [inst]);
+    const admin = async () => {
+      const partyId = uuidv7();
+      await owner.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [partyId, inst]);
+      return partyId;
+    };
+    const staffTeam = (db: Database) =>
+      new InstitutionTeam({ db, identity: { findUser: async () => undefined, setUserRoles: async () => {} }, approvals: held(db), audit: new AuditService(db), notify: {} as never, webLinks: {} as never });
+    const [proposer1, proposer2, person1, person2] = [await admin(), await admin(), await admin(), await admin()];
+    const propose = async (by: string, on: string) => (await staffTeam(app).change(inst, by, on, { role: 'finance' }, `t2124-${uuidv7()}`, NOW)).grant!.id;
+    const [first, second] = [await propose(proposer1, person1), await propose(proposer2, person2)];
+    const [a, b] = await race<unknown, unknown>('insert into ops.approval_decision', 'org.staff', (db) => staffTeam(db).approve(inst, person2, first, NOW), (db) => staffTeam(db).approve(inst, person1, second, NOW));
+    expect([a, b].map((o) => (o.status === 'fulfilled' ? o.status : o.reason))).toEqual(['fulfilled', 'fulfilled']);
+    expect([await status(first), await status(second)]).toEqual(['approved', 'awaiting_second_approval']);
+  }, 20_000);
+
+  it('two staff changes approved at once, one of them on the other\'s approver: they take turns at the floor lock, and both are applied', async () => {
+    const [p1, a1, p2, a2, subject] = [await zuz('admin'), await zuz('admin'), await zuz('admin'), await zuz('admin'), await zuz('support')];
+    const first = await team(app).propose(actor(p1), { kind: 'roles', staffId: subject.partyId, roles: ['ops'] });
+    const second = await team(app).propose(actor(p2), { kind: 'roles', staffId: a1.partyId, roles: ['admin', 'ops'] });
+    const [a, b] = await race<unknown, unknown>(ROLE_ROWS, 'pg_advisory_xact_lock', (db) => team(db).approve(first.requestId, actor(a1)), (db) => team(db).approve(second.requestId, actor(a2)));
+    expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+    expect([await status(first.requestId), await status(second.requestId)]).toEqual(['approved', 'approved']);
+  }, 20_000);
 });
