@@ -7,10 +7,12 @@
 // - The account takes effect only when a different compliance member approves it: changing where an
 //   institution's money goes is the classic fraud, so it is never one person's call.
 // - A replacement waits the same way, and payouts stop until it is approved. A replaced record is not approved.
+// - The second approval counts only while the member who recorded the account is still in compliance (T-2125).
 // - A payout to any other account is refused and opens a compliance case.
 import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, type Currency } from '@zuz/domain';
 import type { Approver } from '../approvals/service.ts';
+import type { Standing } from '../approvals/standing.ts';
 import type { AuditService } from '../audit/service.ts';
 import { isPgError, PG, type Database } from '../db.ts';
 import { requireStaff, staffActor } from '../admin/staff-token.ts';
@@ -63,9 +65,12 @@ export function sameHolder(a: string, b: string): boolean {
 export class PayoutAccounts {
   private readonly db: Database;
   private readonly audit: AuditService;
-  constructor(db: Database, audit: AuditService) {
+  private readonly standing: Standing | undefined;
+  /** `standing` says who still holds a role (T-2124); without it nothing is approved. */
+  constructor(db: Database, audit: AuditService, standing?: Standing) {
     this.db = db;
     this.audit = audit;
+    this.standing = standing;
   }
 
   async list(institutionId: string): Promise<PayoutAccount[]> {
@@ -112,6 +117,9 @@ export class PayoutAccounts {
       if ((await tx.query('select 1 from org.payout_account_approval where account_id = $1', [accountId])).rows.length) return false;
       const latest = (await tx.query<{ id: string }>('select id from org.payout_account where institution_id = $1 and currency = $2 order by seq desc limit 1', [r.institution_id, r.currency])).rows[0]!;
       if (latest.id !== accountId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A newer record has replaced this payout account', { reason: 'replaced' });
+      // Read on this transaction with a share lock, so a loss of the role and this approval take turns. The kind names a decision of Zuz staff.
+      const recorder = await this.standing?.(tx, { kind: 'kyb_decision', scope: 'platform', payload: {} }, [{ partyId: r.recorded_by, role: 'compliance' }]);
+      if (!recorder?.length) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The member who recorded this account is not in compliance now; someone who has the role records it again', { reason: 'recorder_not_in_compliance' });
       await tx.query('insert into org.payout_account_approval (account_id, approved_by, approved_at) values ($1, $2, $3)', [accountId, actor.partyId, now]);
       return true;
     });

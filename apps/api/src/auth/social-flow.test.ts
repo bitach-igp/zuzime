@@ -87,7 +87,9 @@ async function member(link = true) {
   return { partyId, phone, name, linkBoth, device: `new-${n}` };
 }
 
-const REFUSED = 'zuz://auth/social?error=refused';
+/** The one address every outcome goes to (T-2129): the https one the app claims. */
+const RETURN = 'https://zuzime.com/auth/social';
+const REFUSED = `${RETURN}?error=refused`;
 
 describe('browser sign-in (T-1916, TST-AUTH-004)', () => {
   it.each(['apple', 'google'] as const)('%s: start, callback and exchange end in an ordinary session and one new-device event', async (provider) => {
@@ -97,7 +99,7 @@ describe('browser sign-in (T-1916, TST-AUTH-004)', () => {
     expect(back.status).toBe(302);
     expect(back.body).toBeUndefined();
     expect(back.headers).toMatchObject({ 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
-    expect(locationOf(back)).toMatch(/^zuz:\/\/auth\/social\?code=[A-Za-z0-9_-]{43}$/);
+    expect(locationOf(back)).toMatch(/^https:\/\/zuzime\.com\/auth\/social\?code=[A-Za-z0-9_-]{43}$/);
     const code = new URL(locationOf(back)).searchParams.get('code')!;
     const r = await web.exchange({ code, verifier: flow.verifier, deviceId: m.device });
     expect(r.status).toBe(200);
@@ -211,9 +213,9 @@ describe('browser sign-in (T-1916, TST-AUTH-004)', () => {
   it('a person who cancels comes back as cancelled, an outage as unavailable, and neither leaves a flow', async () => {
     const before = await flows();
     const ends = async (query: Record<string, string>) => locationOf(await web.callback({ state: (await web.start('apple', 'd-end')).state, ...query }));
-    for (const error of ['access_denied', 'user_cancelled_authorize']) expect(await ends({ error })).toBe('zuz://auth/social?error=cancelled');
-    expect(await ends({ code: 'outage' })).toBe('zuz://auth/social?error=unavailable');
-    for (const error of ['server_error', 'temporarily_unavailable']) expect(await ends({ error })).toBe('zuz://auth/social?error=unavailable');
+    for (const error of ['access_denied', 'user_cancelled_authorize']) expect(await ends({ error })).toBe(`${RETURN}?error=cancelled`);
+    expect(await ends({ code: 'outage' })).toBe(`${RETURN}?error=unavailable`);
+    for (const error of ['server_error', 'temporarily_unavailable']) expect(await ends({ error })).toBe(`${RETURN}?error=unavailable`);
     expect(await ends({ code: 'declined' })).toBe(REFUSED);
     expect(await flows()).toBe(before);
   });
@@ -226,7 +228,7 @@ describe('browser sign-in (T-1916, TST-AUTH-004)', () => {
     const flow = await web.start('apple', m.device);
     let fail = (_: Error): void => undefined;
     vi.spyOn(idp(), 'exchangeCode').mockReturnValue(new Promise<FederatedIdentity>((_, reject) => (fail = reject)));
-    expect(await social.callback({ state: flow.state, code: `ok:${m.name}` })).toBe('zuz://auth/social?error=unavailable');
+    expect(await social.callback({ state: flow.state, code: `ok:${m.name}` })).toBe(`${RETURN}?error=unavailable`);
     expect(await flows()).toBe(before);
     fail(new Error('late')); // an answer after the bound is dropped: an unhandled rejection fails the run
     await new Promise((r) => setTimeout(r, 5));
@@ -462,7 +464,7 @@ describe('limits and text (T-1916, TST-AUTH-004)', () => {
     const second = await web.start('apple', m.device);
     vi.spyOn(app.services.identity, 'saveSocialCode').mockRejectedValueOnce(new Error(`driver: ${second.nonce} apple:${m.name}`));
     refused.push(await web.callback({ state: second.state, code: `ok:${m.name}` }));
-    expect(locationOf(refused[1]!)).toBe('zuz://auth/social?error=unavailable');
+    expect(locationOf(refused[1]!)).toBe(`${RETURN}?error=unavailable`);
     const c = await web.code('google', m.name, m.device);
     refused.push(await web.exchange({ ...c, verifier: 'w'.repeat(43) }), await web.signIn('google', 'stranger', m.device));
     const good = await web.exchange(c);

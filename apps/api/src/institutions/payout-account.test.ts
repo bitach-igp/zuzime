@@ -3,7 +3,8 @@
 // - it waits for a second compliance member, never the recorder;
 // - a ₪3,000.00 payout to a different IBAN is refused and opens one compliance case;
 // - a payout to the verified IBAN goes;
-// - a replacement stops payouts until it is approved.
+// - a replacement stops payouts until it is approved;
+// - it is approved only while the member who recorded it is still in compliance (T-2125).
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { DomainError, uuidv7 } from '@zuz/domain';
@@ -13,9 +14,10 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
+import { AuditService } from '../audit/service.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
-import { sameHolder, type PayoutAccount } from './payout-account.ts';
+import { PayoutAccounts, sameHolder, type PayoutAccount } from './payout-account.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -31,7 +33,19 @@ const token = (who: { sub: string; roles: string[] }) =>
   staffFor(db, who.sub, who.roles, { key: privateKey, now: NOW }).then((x) => x.token(NOW));
 const call = async (who: { sub: string; roles: string[] }, method: string, url: string, body?: unknown, key?: string) =>
   dispatch(app, { method, url, headers: await stepUpHeaders(app.services.identity, { authorization: `Bearer ${await token(who)}`, ...(key ? { 'idempotency-key': key } : {}) }, NOW), rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
-const record = (inst: string, iban: string, holderName: string, key: string) => call(CLEO, 'POST', `/v1/admin/institutions/${inst}/payout-accounts`, { iban, holderName, evidenceRef: `kyb-file/${inst}/bank-letter.pdf` }, key);
+const record = (inst: string, iban: string, holderName: string, key: string, by: typeof CLEO = CLEO) => call(by, 'POST', `/v1/admin/institutions/${inst}/payout-accounts`, { iban, holderName, evidenceRef: `kyb-file/${inst}/bank-letter.pdf` }, key);
+const approve = (id: string) => call(CARL, 'POST', `/v1/admin/payout-accounts/${id}/approve`);
+const approvalsOf = async (inst: string) => (await db.query<{ account_id: string }>('select p.account_id from org.payout_account_approval p join org.payout_account a on a.id = p.account_id where a.institution_id = $1 order by a.seq', [inst])).rows.map((r) => r.account_id);
+const approvalAudits = async (inst: string) => (await app.services.audit.list(inst, 20)).filter((e) => e.action === 'institution.payout_account.approve').length;
+/** A compliance member of this test's own, who also holds another role, and the id of their staff account. */
+async function recorder(name: string) {
+  const who = { sub: name, roles: ['compliance', 'support'] };
+  return { who, staffId: (await staffFor(db, who.sub, who.roles, { key: privateKey, now: NOW })).staffId };
+}
+const LOSSES: Record<string, (staffId: string) => Promise<unknown>> = {
+  'the compliance role is revoked': (id) => db.query(`update identity.staff_role set revoked_at = $2 where staff_id = $1 and role = 'compliance'`, [id, NOW]),
+  'the account is suspended': (id) => db.query(`update identity.staff_account set status = 'suspended' where id = $1`, [id]),
+};
 const payout = (inst: string, iban: string, minor: string, key: string) =>
   app.services.payouts.request(inst, { payee: { iban, name: 'Yeshivat Example' }, amount: { minor, currency: 'ILS' }, reference: 'transfer to own account' }, key, NOW, { kind: 'institution', requestedBy: FINANCE, requesterRole: 'finance' });
 const refusal = async (p: Promise<unknown>): Promise<DomainError> => {
@@ -140,5 +154,42 @@ describe('own-name payout accounts (T-0623, TST-INS-012)', () => {
     expect(await summary()).toEqual({ changePending: true });
     await call(CARL, 'POST', `/v1/admin/payout-accounts/${next.id}/approve`);
     expect(await summary()).toEqual({ account: { ibanMasked: expect.stringMatching(/5678$/), holderName: 'Yeshivat Example' }, changePending: false });
+  });
+
+  it.each(Object.keys(LOSSES))('when %s, the account its holder recorded is not approved; recorded again and approved, the new record stands (T-2125)', async (loss) => {
+    const inst = await institution();
+    const first = (await record(inst, OWN, 'Yeshivat Example', `acct-${inst}-1`)).body as PayoutAccount;
+    expect((await approve(first.id)).body).toMatchObject({ status: 'active' });
+    const { who, staffId } = await recorder(`compliance-gone-${inst}`);
+    const next = (await record(inst, OTHER, 'Yeshivat Example', `acct-${inst}-2`, who)).body as PayoutAccount;
+    await LOSSES[loss]!(staffId);
+    expect(await approve(next.id)).toMatchObject({ status: 409, body: { code: 'IDEMPOTENCY_CONFLICT', reason: 'recorder_not_in_compliance' } });
+    expect([await approvalsOf(inst), await approvalAudits(inst)]).toEqual([[first.id], 1]);
+    // The refused record still waits, so no payout goes to it, and none goes to the account it would replace.
+    expect((await refusal(payout(inst, OTHER, '10000', `po-${inst}-a`))).extra).toMatchObject({ reason: 'account_pending_approval' });
+    expect((await refusal(payout(inst, OWN, '10000', `po-${inst}-b`))).extra).toMatchObject({ reason: 'account_pending_approval' });
+    const again = (await record(inst, OTHER, 'Yeshivat Example', `acct-${inst}-3`)).body as PayoutAccount;
+    expect((await approve(again.id)).body).toMatchObject({ status: 'active' });
+    expect((await payout(inst, OTHER, '10000', `po-${inst}-c`)).state).not.toBe('failed');
+    expect(await approvalsOf(inst)).toEqual([first.id, again.id]);
+  });
+
+  it('an approved account stays approved when its recorder later loses the role, and a repeat of the approval answers it (T-2125)', async () => {
+    const inst = await institution();
+    const { who, staffId } = await recorder(`compliance-later-${inst}`);
+    const acct = (await record(inst, OWN, 'Yeshivat Example', `acct-${inst}-1`, who)).body as PayoutAccount;
+    expect((await approve(acct.id)).body).toMatchObject({ status: 'active' });
+    await LOSSES['the compliance role is revoked']!(staffId);
+    expect(await approve(acct.id)).toMatchObject({ status: 200, body: { status: 'active' } });
+    expect([await approvalsOf(inst), await approvalAudits(inst)]).toEqual([[acct.id], 1]);
+    expect((await payout(inst, OWN, '10000', `po-${inst}-a`)).state).not.toBe('failed');
+  });
+
+  it('a service built without the role reader approves nothing (T-2125)', async () => {
+    const inst = await institution();
+    const acct = (await record(inst, OWN, 'Yeshivat Example', `acct-${inst}-1`)).body as PayoutAccount;
+    const bare = new PayoutAccounts(db, new AuditService(db));
+    expect((await refusal(bare.approve(acct.id, { partyId: uuidv7(), role: 'compliance' }, NOW))).extra).toMatchObject({ reason: 'recorder_not_in_compliance' });
+    expect(await approvalsOf(inst)).toEqual([]);
   });
 });
