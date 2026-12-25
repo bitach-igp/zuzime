@@ -1,7 +1,8 @@
 // Monitoring rules v1 (T-0909, REQ-CMP-001). TST-CMP-001 at the rule level: ten sends of ₪490 within
 // an hour are one structuring finding and nine, or ten over a longer hour, are none; the velocity
 // and fan-in / fan-out thresholds; the same data gives the same keys in any order, so a re-run can
-// open no duplicate; a summary is built from numbers and ids only.
+// open no duplicate; a summary is built from numbers and ids only. TST-MKT-001: add-on orders count
+// in velocity with sends and payouts, and in no other rule.
 import { describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { evaluate, fanIn, fanOut, lookbackMs, structuring, THRESHOLDS, velocity, type Movement } from './rules.ts';
@@ -15,6 +16,10 @@ const party = (): string => uuidv7(T0);
 
 let seq = 0;
 const send = (from: string, to: string, minor: bigint, when: Date, kind: Movement['kind'] = 'p2p'): Movement => ({ id: `${when.toISOString()}-${(seq++).toString().padStart(4, '0')}`, kind, fromPartyId: from, toPartyId: to, amount: money(minor, 'ILS'), at: when });
+const order = (from: string, minor: bigint, when: Date): Movement => ({ id: `${when.toISOString()}-o${(seq++).toString().padStart(4, '0')}`, kind: 'addon', fromPartyId: from, amount: money(minor, 'ILS'), at: when });
+const inUsd = (m: Movement): Movement => ({ ...m, amount: money(m.amount.minor, 'USD') });
+/** n add-on orders of `minor` by `from`, ten minutes apart from `start`. */
+const orders = (from: string, minor: bigint, n: number, start = 0): Movement[] => Array.from({ length: n }, (_, i) => order(from, minor, at(start + i * 10)));
 /** n sends of `minor` from `from` to `to`, evenly spread from `start` over `spanMinutes`. */
 const burst = (from: string, to: string, minor: bigint, n: number, start: number, spanMinutes: number): Movement[] => Array.from({ length: n }, (_, i) => send(from, to, minor, at(start + (i * spanMinutes) / Math.max(1, n - 1))));
 
@@ -75,6 +80,51 @@ describe('TST-CMP-001: velocity', () => {
     expect(velocity([...loads, ...allowances])).toEqual([]);
     const received = burst(noa, dan, 1_000n, 30, 0, 60);
     expect(velocity(received).map((f) => f.partyId)).toEqual([noa]);
+  });
+});
+
+describe('TST-CMP-001, TST-MKT-001: add-on orders', () => {
+  it('25 orders in a day are a velocity finding that names them as orders; 24 are none', () => {
+    const many = orders(lior, 1_000n, 25);
+    const f = velocity(many);
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ rule: 'velocity', severity: 'medium', partyId: lior, currency: 'ILS', count: 25, counterparties: 0, total: money(25_000n, 'ILS'), transferIds: [], orderIds: many.map((m) => m.id) });
+    expect(f[0]!.dedupeKey).toBe(`velocity:${lior}:ILS:${many[0]!.id}`);
+    expect(velocity(many.slice(1))).toEqual([]);
+  });
+
+  it('20 orders and 5 sends are one finding; an order is not a recipient', () => {
+    const bought = orders(lior, 1_000n, 20);
+    const sent = burst(lior, dan, 1_000n, 5, 300, 40);
+    const f = velocity([...bought, ...sent]);
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ count: 25, counterparties: 1, total: money(25_000n, 'ILS'), transferIds: sent.map((m) => m.id), orderIds: bought.map((m) => m.id) });
+  });
+
+  it('the amount line is reached by orders alone, and by orders with sends and payouts', () => {
+    const alone = orders(lior, 1_000_000n, 2);
+    expect(velocity(alone)[0]).toMatchObject({ count: 2, total: money(2_000_000n, 'ILS'), transferIds: [], orderIds: alone.map((m) => m.id) });
+    const bought = order(lior, 1_000_000n, at(0));
+    const sent = send(lior, dan, 500_000n, at(10));
+    const paidOut = send(lior, dan, 500_000n, at(20), 'payout');
+    expect(velocity([bought, sent, paidOut])[0]).toMatchObject({ count: 3, total: money(2_000_000n, 'ILS'), transferIds: [sent.id, paidOut.id], orderIds: [bought.id] });
+    expect(velocity([bought, sent])).toEqual([]);
+  });
+
+  it('two currencies stay apart', () => {
+    const mixed = [...orders(lior, 1_000n, 13).map(inUsd), ...burst(lior, dan, 1_000n, 12, 300, 40)];
+    expect(velocity(mixed)).toEqual([]);
+    expect(velocity([order(lior, 300_000n, at(0)), inUsd(order(lior, 300_000n, at(1))), send(lior, dan, 1_600_000n, at(2))])).toEqual([]);
+    const usd = orders(lior, 300_000n, 2).map(inUsd);
+    expect(velocity([...usd, send(lior, dan, 1_000n, at(30))])).toMatchObject([{ currency: 'USD', count: 2, orderIds: usd.map((m) => m.id), transferIds: [] }]);
+  });
+
+  it('structuring, fan-in and fan-out pass over orders', () => {
+    const bought = Array.from({ length: 12 }, (_, i) => order(lior, 49_000n, at(i)));
+    const sent = burst(lior, dan, 49_000n, 9, 20, 20);
+    expect(structuring([...bought, ...sent])).toEqual([]);
+    expect(fanIn(bought)).toEqual([]);
+    expect(fanOut([...bought, ...Array.from({ length: 9 }, (_, i) => send(lior, party(), 2_000n, at(60 + i)))])).toEqual([]);
   });
 });
 

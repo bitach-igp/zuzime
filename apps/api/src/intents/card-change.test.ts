@@ -6,6 +6,7 @@ import { SignJWT } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
 import { CardIssuingError, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock, type CardIssuingPort, type CardIssuingSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey, type SigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -248,6 +249,51 @@ describe('the approval is no weaker than the same change made in the app', () =>
       expect((await approve(m, id)).body).toMatchObject({ code: 'VALIDATION_FAILED' });
       expect((await intent(id)).status).toBe('pending');
     }
+  });
+});
+
+describe('a card proposal in the recovery hold (T-2122, TST-AUTH-003, TST-CRD-004, TST-CRD-005)', () => {
+  /** Puts the account in a hold that ends in `ms`, and signs the member in again so the session carries it. */
+  async function holdFor(m: Member, ms: number): Promise<void> {
+    await app.services.identity.setRestriction(m.principal.partyId, new Date(clock.now().getTime() + ms).toISOString(), 'otp_recovery');
+    await signInAgain(m);
+  }
+  async function signInAgain(m: Member): Promise<void> {
+    m.accessToken = (await app.services.tokens.issue({ partyId: m.principal.partyId, deviceId: 'd' })).accessToken;
+    m.principal = await app.services.tokens.verifyAccess(m.accessToken);
+  }
+  // Shorter than the proposal's 24 hours, so it is still waiting when the hold ends.
+  const LEFT = RECOVERY_HOLD_MS - 3_600_000;
+
+  it.each(['unfreeze', 'a higher limit'])('%s is refused and stays pending; after the hold the same proposal is approved', async (what) => {
+    const m = await register();
+    const c = await card(m);
+    expect((await controls(m, c.id, { dailyLimit: ils('1000') })).status).toBe(200);
+    if (what === 'unfreeze') await freeze(m, c.id);
+    const id = what === 'unfreeze' ? await proposeUnfreeze(m) : await proposeLimit(m, '5000');
+    await holdFor(m, LEFT);
+    const before = await row(c.id);
+    const spies = processorSpies();
+    expect(await approve(m, id)).toMatchObject({ status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: m.principal.restrictedUntil } });
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    expect((await intent(id)).status).toBe('pending');
+    expect(await row(c.id)).toEqual(before);
+
+    clock.advance(LEFT);
+    await signInAgain(m);
+    expect((await approve(m, id)).body).toMatchObject({ status: 'approved' });
+    if (what === 'unfreeze') expect((await row(c.id)).status).toBe('active');
+    else expect((await row(c.id)).controls).toMatchObject({ dailyLimit: ils('5000') });
+  });
+
+  it.each([['a lower limit', '9000'], ['a first limit', undefined]])('%s is approved in the hold', async (_what, current) => {
+    const m = await register();
+    const c = await card(m);
+    if (current) expect((await controls(m, c.id, { dailyLimit: ils(current) })).status).toBe(200);
+    const id = await proposeLimit(m, '5000');
+    await holdFor(m, LEFT);
+    expect((await approve(m, id)).body).toMatchObject({ status: 'approved' });
+    expect((await row(c.id)).controls).toMatchObject({ dailyLimit: ils('5000') });
   });
 });
 

@@ -1,9 +1,9 @@
 import type { SqlClient } from '../db.ts';
 
 // Our own workflow markers live in ops.workflow_marker, not in ops.external_ref (which holds vendor ids only).
-// A marker is write-once: first writer wins on (kind, subject_id, seq) and on (kind, claim); club_app has no update. The one exception is a
-// failed-owner marker (kind `subaccount_owner:{provider}`), which staff clear once the owner is fixed (T-0787, `clearMarker`): the table
-// grants delete, and a BEFORE DELETE trigger refuses every other kind.
+// A marker is write-once: first writer wins on (kind, subject_id, seq) and on (kind, claim); club_app has no update. The table grants delete
+// and a BEFORE DELETE trigger narrows it: a failed-owner marker (kind `subaccount_owner:{provider}`), which staff clear once the owner is
+// fixed (T-0787, `clearMarker`), the SSO kinds once expired (T-1125) and the help message kinds after 12 months (T-2131).
 // Values are party ids, keys and hashes, never PII.
 
 export interface MarkerPut {
@@ -77,6 +77,28 @@ export async function purgeSsoMarkers(db: SqlClient, now: Date, limit: number): 
   const r = await db.query(
     `delete from ops.workflow_marker where (kind, subject_id, seq) in (select kind, subject_id, seq from ops.workflow_marker where kind = any($1::text[]) and created_at < least($2::timestamptz, now() - make_interval(secs => $4::int)) order by created_at, kind, subject_id, seq limit $3)`,
     [[...SSO_MARKER_KINDS], cutoff, limit, SSO_MARKER_RETENTION_MS / 1000],
+  );
+  return r.rowCount;
+}
+
+/** The markers of one help message (T-1857): written when its key is accepted, and again once the partner has it. The table's delete trigger (ledger/0070) holds the same list. */
+export const HELP_MARKER_KINDS = ['help_message', 'help_message_sent'] as const;
+/** How long they are kept (T-2131). The trigger enforces the same against the database clock. */
+export const HELP_MARKER_RETENTION_MONTHS = 12;
+
+/**
+ * Deletes up to `limit` help message markers past their retention, oldest first; the cutoff takes the earlier of the two clocks, as in
+ * `purgeSsoMarkers`. A `help_message` is as old as the later of its own row and its `help_message_sent`, and sorts after it: it goes only
+ * when that second marker is gone or goes in the same batch, and one still waiting on a young second marker takes no place in the batch.
+ */
+export async function purgeHelpMarkers(db: SqlClient, now: Date, limit: number): Promise<number> {
+  const r = await db.query(
+    `delete from ops.workflow_marker where (kind, subject_id, seq) in (
+       select m.kind, m.subject_id, m.seq from ops.workflow_marker m
+         left join ops.workflow_marker s on m.kind = 'help_message' and s.kind = 'help_message_sent' and s.subject_id = m.subject_id and s.seq = m.seq
+        where m.kind = any($1::text[]) and greatest(m.created_at, s.created_at) < least($2::timestamptz, now()) - make_interval(months => $4::int)
+        order by greatest(m.created_at, s.created_at), m.subject_id, m.seq, m.kind desc limit $3)`,
+    [[...HELP_MARKER_KINDS], now, limit, HELP_MARKER_RETENTION_MONTHS],
   );
   return r.rowCount;
 }

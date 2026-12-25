@@ -2,9 +2,10 @@
 // unfreeze), behind `wallet.perDiem`, over dispatch(app), PGlite and the MemberCardSimulator.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { MemberCardSimulator, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
+import { MemberCardSimulator, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
@@ -34,13 +35,13 @@ let noa: Person;
 let avi: Person;
 let institutionId: string;
 
-async function build(perDiem: boolean, signingKey: Awaited<ReturnType<typeof generateSigningKey>>): Promise<App> {
+async function build(perDiem: boolean, signingKey: Awaited<ReturnType<typeof generateSigningKey>>, clock: () => Date = () => NOW): Promise<App> {
   const host = new SimulatorHost();
   for (const capability of ['member-account', 'member-card'] as const) {
     host.registry.register(capability, PROVIDER, () => (capability === 'member-card' ? sim : {}));
     host.registry.bind({ capability, market: 'IL', provider: PROVIDER, mode: 'sandbox' });
   }
-  return createApp({ db, registry: host.registry, market: 'IL', identity, signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.perDiem': perDiem }) });
+  return createApp({ db, registry: host.registry, market: 'IL', identity, signingKey, issuer: 'https://api.zuz.example', clock, flags: new StaticFlags(undefined, { 'wallet.perDiem': perDiem }) });
 }
 
 /** A member with a passkey session and a fresh step-up. */
@@ -70,13 +71,13 @@ async function enrol(partyId: string, o: { card?: boolean; account?: boolean; ca
   return { enrolment, ref };
 }
 
-const call = (app: App, who: { access: string; stepUp?: string } | undefined, method: string, url: string, o: { body?: unknown; key?: string | null; stepUp?: boolean } = {}) =>
+const call = (app: App, who: { access: string; stepUp?: string } | undefined, method: string, url: string, o: { body?: unknown; key?: string | null; stepUp?: boolean; now?: Date } = {}) =>
   dispatch(app, {
     method,
     url,
     headers: { ...(who ? { authorization: `Bearer ${who.access}` } : {}), ...(o.key === null ? {} : o.key ? { 'idempotency-key': o.key } : method === 'POST' ? { 'idempotency-key': KEY } : {}), ...(o.stepUp && who?.stepUp ? { 'x-step-up': who.stepUp } : {}) },
     rawBody: o.body === undefined ? '' : JSON.stringify(o.body),
-    now: NOW,
+    now: o.now ?? NOW,
   });
 const setStatus = (app: App, who: Person | undefined, enrolment: string, status: unknown, o: { key?: string | null; stepUp?: boolean } = {}) => call(app, who, 'POST', `/v1/per-diem/${enrolment}/card/status`, { body: { status }, ...o });
 
@@ -182,6 +183,44 @@ describe('per-diem card routes (T-1222, TST-CRD-004)', () => {
     const r = await setStatus(on, noa, w.enrolment, 'frozen');
     expect([r.status, (r.body as { code: string }).code]).toEqual([503, 'PROVIDER_UNAVAILABLE']);
     expect(JSON.stringify(r.body)).not.toContain(w.ref!);
+  });
+});
+
+// T-2122 (REQ-AUTH-003): in the 24 hours after a recovery the per-diem card is not unfrozen.
+describe('per-diem card in the recovery hold (T-2122, TST-CRD-004)', () => {
+  it('unfreeze answers 403 without reaching the issuer; freeze and read work; after the hold it unfreezes', async () => {
+    const clock = fixedClock(NOW.toISOString()) as AdvanceableClock;
+    const app = await build(true, await generateSigningKey(), () => clock.now());
+    const s = app.services;
+    const phone = '+972501222401';
+    const deviceId = 'recovered-phone';
+    const who = await person(app, phone);
+    const w = await enrol(who.partyId);
+
+    const device = new SimPasskeyDevice();
+    const { otpId } = await s.otp.start({ phone, locale: 'en' });
+    const input = { otpSessionToken: (await s.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'recovery' })).otpSessionToken!, deviceId, deviceName: 'Phone' };
+    const { options } = await s.recovery.recover(input);
+    let tokens = (await s.recovery.recover({ ...input, response: await device.register(options!) })).tokens!;
+    const signedIn = async (): Promise<Person> => {
+      const principal = await s.tokens.verifyAccess(tokens.accessToken);
+      const stepUp = (await s.stepUp.complete(principal, await device.authenticate((await s.stepUp.start(principal)).options))).stepUpToken;
+      return { partyId: principal.partyId, access: tokens.accessToken, stepUp };
+    };
+    let me = await signedIn();
+    const set = (status: string, key: string, stepUp = true) => call(app, me, 'POST', `/v1/per-diem/${w.enrolment}/card/status`, { body: { status }, key, stepUp, now: clock.now() });
+    const read = () => call(app, me, 'GET', `/v1/per-diem/${w.enrolment}/card`, { now: clock.now() });
+
+    expect((await set('frozen', 'held-freeze-01', false)).status).toBe(200);
+    expect(await set('active', 'held-unfreeze-01', false)).toMatchObject({ status: 401, body: { code: 'STEP_UP_REQUIRED' } });
+    expect(await set('active', 'held-unfreeze-01')).toMatchObject({ status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: new Date(NOW.getTime() + RECOVERY_HOLD_MS).toISOString() } });
+    expect(sim.applied(w.ref!)).toBe(1);
+    expect((await read()).body).toEqual({ status: 'frozen' });
+
+    clock.advance(RECOVERY_HOLD_MS);
+    tokens = await s.tokens.refresh(tokens.refreshToken, deviceId);
+    me = await signedIn();
+    expect(await set('active', 'held-unfreeze-01')).toMatchObject({ status: 200, body: { status: 'active' } });
   });
 });
 

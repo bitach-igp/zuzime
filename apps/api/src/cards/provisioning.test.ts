@@ -90,9 +90,9 @@ describe('POST /cards/{id}/provisioning/{wallet} (TST-CRD-006)', () => {
   });
 
   it('a frozen card is refused and an unknown wallet or body is 422', async () => {
-    await app.services.cards.setStatus(member, cardId, 'frozen', 'freeze-p', NOW);
+    await app.services.cards.setStatus(member, cardId, 'frozen', 'freeze-p', NOW, {});
     expect((await provision('apple', { deviceId: 'ipad-2', clientData: {} }, headers({ 'x-step-up': stepUpToken, 'idempotency-key': 'provision-apple-4' }))).status).toBe(422);
-    await app.services.cards.setStatus(member, cardId, 'active', 'unfreeze-p', NOW);
+    await app.services.cards.setStatus(member, cardId, 'active', 'unfreeze-p', NOW, {});
     expect((await provision('samsung', { deviceId: 'ipad-2', clientData: {} }, headers({ 'x-step-up': stepUpToken, 'idempotency-key': 'provision-x-1' }))).status).toBe(422);
     expect((await provision('apple', { deviceId: 'ipad-2' }, headers({ 'x-step-up': stepUpToken, 'idempotency-key': 'provision-x-2' }))).status).toBe(422);
   });
@@ -140,7 +140,7 @@ describe('TST-AUTH-003: the 24-hour recovery hold covers adding a card to a wall
     const r = await call(`/v1/cards/${cardId}/status`, { status: 'frozen' }, NOW);
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ status: 'frozen' });
-    await app.services.cards.setStatus(member, cardId, 'active', 'unfreeze-held', NOW);
+    await app.services.cards.setStatus(member, cardId, 'active', 'unfreeze-held', NOW, {});
   });
 });
 
@@ -163,9 +163,9 @@ describe('token lifecycle webhooks (TST-CRD-007)', () => {
     await tokenEvent({ eventId: 'tok-evt-5', type: 'token.created', tokenId: 'dpan_2', cardId: processorCardId, wallet: 'google', deviceId: 'pixel-1' });
     await tokenEvent({ eventId: 'tok-evt-6', type: 'token.created', tokenId: 'dpan_3', cardId: processorCardId, wallet: 'apple', deviceId: 'watch-1' });
     await tokenEvent({ eventId: 'tok-evt-7', type: 'token.suspended', tokenId: 'dpan_3', cardId: processorCardId, wallet: 'apple', deviceId: 'watch-1' });
-    await app.services.cards.setStatus(member, cardId, 'frozen', 'freeze-q', NOW);
+    await app.services.cards.setStatus(member, cardId, 'frozen', 'freeze-q', NOW, {});
     expect((await tokens()).map((t) => [t.deviceId, t.status])).toEqual([['iphone-1', 'deleted'], ['pixel-1', 'suspended'], ['watch-1', 'suspended']]);
-    await app.services.cards.setStatus(member, cardId, 'active', 'unfreeze-q', NOW);
+    await app.services.cards.setStatus(member, cardId, 'active', 'unfreeze-q', NOW, {});
     expect((await tokens()).map((t) => [t.deviceId, t.status])).toEqual([['iphone-1', 'deleted'], ['pixel-1', 'active'], ['watch-1', 'suspended']]);
   });
 
