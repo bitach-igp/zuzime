@@ -56,7 +56,7 @@ import { ENDED_UNPAID, livePaymentIds, NO_CHARGE_FOUND, openLateCase, openPaidTw
 import { creditAttemptState, creditKey, creditMayHaveMoved, creditStep, recordCreditBegan, recordCreditOutcome, type CreditOutcome } from './load-credit.ts';
 import { credited, conversionMetadata, eventIdOf, institutionMetadata, journalKind, loadState, mapFundingError } from './load-model.ts';
 import { CANNOT_LOAD } from './load-permission.ts';
-import { claimQuote, destination, legs, parse, price, quoteSpentBy } from './load-pricing.ts';
+import { claimQuote, destination, legs, loadedByQuote, parse, price, quoteSpentBy } from './load-pricing.ts';
 import {
   ACH_FLAG, applyVendorState, FUNDING_PROVIDER, HELD_RECHECK_MS, HOLD_JOURNAL_KIND, INSTITUTION_DEPOSIT_JOURNAL_KIND, LOAD_JOURNAL_KIND, LOAD_METHODS, LoadMoved, PURSE_CURRENCIES, RELEASE_JOURNAL_KIND, runLoad, WALLET_FLAG,
   type LoadActivities, type LoadInput, type LoadRun, type LoadState, type LoadView,
@@ -283,14 +283,13 @@ export class LoadService implements LoadActivities {
     if (!found && this.d.hostedOnly && input.method !== 'hosted') throw new DomainError('VALIDATION_FAILED', 'This funding method is not supported');
     // No new load for a closed member or payer, whoever creates it (auto-reload included); a replay of an existing load is settlement's to refuse (T-1351).
     if (!found && (await this.closedParty(input))) throw new DomainError('FORBIDDEN', CANNOT_LOAD);
-    const conversion = found ? undefined : await this.price(input, now, workflowId);
     const kind = input.kind ?? 'load';
-    const t = found ?? (await this.d.transfers.create({ idempotencyKey: workflowId, kind, fromPartyId: input.payerPartyId, toPartyId: input.memberPartyId, amount: input.amount, ...(conversion ? { conversion } : {}) }, now, input.quoteId === undefined ? undefined : claimQuote(input.quoteId, workflowId, now)));
+    const t = found ?? (await this.create(input, kind, workflowId, now));
     // The order is fixed (T-1421), on the transfer held, found or created (a lost create race hands back the winner's): the kind, then the
     // payer, member and amount, and only then the method family, so a refused request never writes the family marker.
     if (t.kind !== kind) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This Idempotency-Key already names another operation');
     if (t.fromPartyId !== input.payerPartyId || t.toPartyId !== input.memberPartyId || t.amount.minor !== input.amount.minor || t.amount.currency !== input.amount.currency) throw KEY_REUSED();
-    if (input.quoteId !== undefined && !(await quoteSpentBy(this.d.db, input.quoteId, workflowId))) throw KEY_REUSED();
+    if (input.quoteId !== undefined ? !(await quoteSpentBy(this.d.db, input.quoteId, workflowId)) : await loadedByQuote(this.d.db, input.payerPartyId, workflowId)) throw KEY_REUSED();
     // First writer wins; a transfer with no marker (made before T-1421, or whose run stopped after the create) takes the next request's family.
     const family = methodFamily(input.method);
     if (!(await putMarker(this.d.db, { kind: FAMILY_MARKER, subjectId: t.id, value: family })) && (await getMarker(this.d.db, FAMILY_MARKER, t.id)) !== family) throw KEY_REUSED();
@@ -299,6 +298,21 @@ export class LoadService implements LoadActivities {
     // A request that names an enrolment goes on only with the one pinned (T-1780), read back after the write: of two requests at once, the one whose pin lost stops here.
     if (input.enrolmentId !== undefined && (await getMarker(this.d.db, ENROLMENT_MARKER, t.id)) !== input.enrolmentId) throw KEY_REUSED();
     return t;
+  }
+
+  /**
+   * Prices and inserts a new load. A refused quote is answered only while the key names no transfer (T-2060): another request of this key may
+   * have made one since `begin` looked, and then this one is its replay.
+   */
+  private async create(input: LoadInput, kind: 'load' | 'deposit', workflowId: string, now: Date): Promise<Transfer> {
+    try {
+      const conversion = await this.price(input, now, workflowId);
+      return await this.d.transfers.create({ idempotencyKey: workflowId, kind, fromPartyId: input.payerPartyId, toPartyId: input.memberPartyId, amount: input.amount, ...(conversion ? { conversion } : {}) }, now, input.quoteId === undefined ? undefined : claimQuote(input.quoteId, workflowId, now));
+    } catch (e) {
+      const made = e instanceof DomainError && e.code === 'QUOTE_EXPIRED' ? await this.d.transfers.byKey(workflowId) : undefined;
+      if (!made) throw e;
+      return made;
+    }
   }
 
   linkedLoad(transfer: Transfer): Promise<string | undefined> {

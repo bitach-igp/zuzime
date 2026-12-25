@@ -84,7 +84,8 @@
             { "scheme": "https", "host": "zuzime.com", "path": "/invite" },
             { "scheme": "https", "host": "zuzime.com", "path": "/join" },
             { "scheme": "https", "host": "zuzime.com", "path": "/link" },
-            { "scheme": "https", "host": "zuzime.com", "pathPrefix": "/connect/" }
+            { "scheme": "https", "host": "zuzime.com", "pathPrefix": "/connect/" },
+            { "scheme": "https", "host": "zuzime.com", "path": "/auth/social" }
           ],
           "category": ["BROWSABLE", "DEFAULT"]
         }
