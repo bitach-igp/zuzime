@@ -3,6 +3,7 @@
 // own backend blocked by it (T-1433 `waitForLockWait`), then releases A. PGlite is one connection and cannot show any of it. Runs only
 // when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres (CI's `postgres` job).
 // T-2124: the same way, the loss of an approver's role against the last approval.
+// T-2178: the same way, a proposer's withdrawal against the second approval.
 import { randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
@@ -280,6 +281,23 @@ run('T-1894 an approval and its effect on two real connections', () => {
     expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
     expect(await activeRates()).toEqual([{ id, source: 'manual' }]);
     expect(await rateAudits([id])).toBe(1);
+  }, 20_000);
+
+  it.each(['withdrawal', 'approval'] as const)('a proposer\'s withdrawal and the second approval of a manual rate at once, the %s first: the other is refused, with one effect and one audit row (T-2178)', async (what) => {
+    await freshPortRate();
+    const proposer = person('finance');
+    const id = (await services(app).rates.propose('USD/ILS', 3_800_000n, proposer, 'T-2178 fixing', NOW)).rate.id;
+    const withdraw = (s: Services) => s.rates.reject(id, proposer, 'T-2178 typed wrong', NOW);
+    const approve = (s: Services) => s.rates.approve(id, person('finance'), NOW);
+    const [first, second] = what === 'withdrawal' ? ([withdraw, approve] as const) : ([approve, withdraw] as const);
+    const [a, b] = await race<unknown, unknown>(REQUEST_ROW, REQUEST_ROW, first, second);
+    expect(a.status).toBe('fulfilled');
+    expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+    const rate = (await services(app).rates.get(id))!;
+    const withdrawn = what === 'withdrawal';
+    expect([rate.status, (await requestStatus(rate.approvalId!)).status]).toEqual(withdrawn ? ['rejected', 'rejected'] : ['active', 'approved']);
+    expect(await count('ops.approval_decision where request_id = $1', [rate.approvalId!])).toBe(withdrawn ? 1 : 2);
+    expect([await rateAudits([id]), await count(`audit.entry where action = 'fx_rate.withdraw' and payload->>'rateId' = $1`, [id])]).toEqual(withdrawn ? [0, 1] : [1, 0]);
   }, 20_000);
 
   it('two credit limits of one institution approved at once: the later one is in force, and each audit row names the limit before it', async () => {
