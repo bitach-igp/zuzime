@@ -20,10 +20,13 @@ function useDeps(): RunDeps {
   );
 }
 
-const errorKey = (code: string): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic');
+const errorKey = (code: string, otherwise: CopyKey = 'error.generic'): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'FORBIDDEN' ? 'error.forbidden' : otherwise);
 
-/** After the sign-in ended the page is not loaded again: that would go to the sign-in and take the words with it. */
-const signedOut = (view: RunView): boolean => view.kind === 'error' && view.code === 'UNAUTHENTICATED';
+/**
+ * After the sign-in ended, or with an outcome that is not confirmed, the page is not loaded again: a load that goes to the sign-in,
+ * or that fails too, would take the words with it.
+ */
+const keepsPage = (view: RunView): boolean => view.kind === 'unknown' || (view.kind === 'error' && view.code === 'UNAUTHENTICATED');
 
 function Outcome({ view, locale }: { view: RunView; locale: Locale }) {
   switch (view.kind) {
@@ -35,6 +38,8 @@ function Outcome({ view, locale }: { view: RunView; locale: Locale }) {
       return <p role="status" data-testid="run-waiting">{t('allowances.run.waiting', locale)}</p>;
     case 'cancelled':
       return <p role="alert" className="error" data-testid="run-cancelled">{t('allowances.stepUp.cancelled', locale)}</p>;
+    case 'unknown':
+      return <p role="alert" className="error" data-testid="run-unknown">{t('allowances.run.unknown', locale)}</p>;
     case 'off':
       return <p role="status" data-testid="run-off">{t('allowances.off', locale)}</p>;
     case 'error':
@@ -49,6 +54,8 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<PreviewView | undefined>();
   const [outcome, setOutcome] = useState<RunView | undefined>();
+  // Dates whose run has no confirmed outcome: until the page is loaded again their warning stays and no Run is offered.
+  const [unconfirmed, setUnconfirmed] = useState<ReadonlySet<string>>(new Set());
   const already = earlierRun(runs, scheduleId, date);
 
   const doPreview = async () => {
@@ -60,9 +67,10 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
   const doRun = async () => {
     setBusy(true);
     const view = await executeRun(deps, scheduleId, date);
-    setOutcome(view);
+    if (view.kind === 'unknown') setUnconfirmed((dates) => new Set(dates).add(date));
+    else setOutcome(view);
     setBusy(false);
-    if (!signedOut(view)) router.refresh();
+    if (!keepsPage(view)) router.refresh();
   };
 
   return (
@@ -101,11 +109,14 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
             </table>
           ) : <p className="muted">{t('allowances.preview.empty', locale)}</p>}
           <p data-testid="preview-total"><strong>{t('allowances.preview.total', locale, { count: preview.run.memberCount, total: fmt(preview.run.total, locale) })}</strong></p>
-          {canRun && !already && preview.run.memberCount > 0 && !outcome ? (
+          {canRun && !already && preview.run.memberCount > 0 && !outcome && !unconfirmed.has(date) ? (
             <button className="primary" type="button" disabled={busy} onClick={() => void doRun()} data-testid="run-go">{t('allowances.run', locale)}</button>
           ) : null}
         </>
-      ) : preview ? <Outcome view={preview.kind === 'off' ? { kind: 'off' } : { kind: 'error', code: preview.code }} locale={locale} /> : null}
+      ) : preview?.kind === 'off' ? <Outcome view={{ kind: 'off' }} locale={locale} /> : preview ? (
+        <p role="alert" className="error" data-testid="preview-error">{t(errorKey(preview.code, 'allowances.preview.failed'), locale)}</p>
+      ) : null}
+      {unconfirmed.has(date) ? <Outcome view={{ kind: 'unknown' }} locale={locale} /> : null}
       {outcome ? <Outcome view={outcome} locale={locale} /> : null}
     </div>
   );
@@ -119,7 +130,7 @@ export function ApproveButton({ scheduleId, runDate, locale }: { scheduleId: str
   const [outcome, setOutcome] = useState<RunView | undefined>();
   return (
     <>
-      <button className="primary" type="button" disabled={busy || !!outcome} onClick={async () => { setBusy(true); const view = await executeRun(deps, scheduleId, runDate); setOutcome(view); setBusy(false); if (!signedOut(view)) router.refresh(); }} data-testid={`approve-${scheduleId}-${runDate}`}>
+      <button className="primary" type="button" disabled={busy || !!outcome} onClick={async () => { setBusy(true); const view = await executeRun(deps, scheduleId, runDate); setOutcome(view); setBusy(false); if (!keepsPage(view)) router.refresh(); }} data-testid={`approve-${scheduleId}-${runDate}`}>
         {t('allowances.approve', locale)}
       </button>
       {outcome ? <Outcome view={outcome} locale={locale} /> : null}

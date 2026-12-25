@@ -29,8 +29,12 @@ export const cohortText = (s: Schedule, locale: Locale): string => t(s.cohort.ki
 /** The preview's rows, summed in minor units. */
 export const rowsTotal = (rows: readonly { amount: Schemas['Money'] }[]): bigint => rows.reduce((n, r) => n + BigInt(r.amount.minor), 0n);
 
-/** Approve is for a different finance member, on a run waiting for them. */
-export const canApprove = (run: RunSummary, role: Role): boolean => run.status === 'awaiting_second_approval' && !run.requestedByMe && role === 'finance';
+/** The list of schedules holds the active ones only: a waiting run whose schedule is not in it is of a stopped schedule. */
+export const stoppedWhileWaiting = (run: RunSummary, active: readonly Pick<Schedule, 'id'>[]): boolean => run.status === 'awaiting_second_approval' && !active.some((s) => s.id === run.scheduleId);
+
+/** Approve is for a different finance member, on a run waiting for them whose schedule is active. */
+export const canApprove = (run: RunSummary, role: Role, active: readonly Pick<Schedule, 'id'>[]): boolean =>
+  run.status === 'awaiting_second_approval' && !run.requestedByMe && role === 'finance' && !stoppedWhileWaiting(run, active);
 
 /** The run already made for this schedule and date, if any: a preview is not a run. */
 export const earlierRun = (runs: readonly RunSummary[], scheduleId: string, date: string): RunSummary | undefined =>
@@ -47,7 +51,20 @@ export type RunView =
   | { kind: 'waiting'; run: RunResult }
   | { kind: 'cancelled' }
   | { kind: 'off' }
+  | { kind: 'unknown' }
   | { kind: 'error'; code: string };
+
+/** A run that may or may not have been made: neither the API's codes nor the console's own. */
+const RUN_UNKNOWN = 'OUTCOME_UNKNOWN';
+
+/**
+ * Only a refusal of the API keeps its code. No answer, a time-out and a 5xx leave open whether the run was made. So does every
+ * conflict: another start or approval of the same run may be paying, and the answer does not say which conflict it is.
+ */
+export function runRefusal(e: unknown): Result<never> {
+  if (!(e instanceof ApiError) || e.status >= 500 || e.status === 408 || e.status === 409) return { ok: false, code: RUN_UNKNOWN };
+  return { ok: false, code: String(e.code ?? e.status) };
+}
 
 export interface RunDeps {
   preview(scheduleId: string, date: string): Promise<Result<RunResult>>;
@@ -58,7 +75,8 @@ export interface RunDeps {
 }
 
 export async function previewRun(d: RunDeps, scheduleId: string, date: string): Promise<PreviewView> {
-  const r = await d.preview(scheduleId, date);
+  // A preview that gets no answer is a failed preview, never a rejection the screen has to catch.
+  const r = await d.preview(scheduleId, date).catch(() => ({ ok: false as const, code: 'NO_ANSWER' }));
   if (!r.ok) return r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
   const total = fromWire(r.value.total);
   // The rows are what the person checks; a total that is not their sum is not shown as a preview.
@@ -69,8 +87,12 @@ export async function previewRun(d: RunDeps, scheduleId: string, date: string): 
 /** Runs (or, for the second finance member, approves) once per key; one step-up and one retry when the API asks. */
 export async function executeRun(d: RunDeps, scheduleId: string, date: string): Promise<RunView> {
   const key = d.newKey();
-  const r = await withStepUp(() => d.run(scheduleId, date, key), d.stepUp);
-  if (!r.ok) return r.code === 'STEP_UP_CANCELLED' ? { kind: 'cancelled' } : r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
+  // A call to the console server that fails leaves the run open too; a ceremony that fails comes before any payment.
+  const r = await withStepUp(
+    () => d.run(scheduleId, date, key).catch(runRefusal),
+    () => d.stepUp().catch(() => false),
+  );
+  if (!r.ok) return r.code === RUN_UNKNOWN ? { kind: 'unknown' } : r.code === 'STEP_UP_CANCELLED' ? { kind: 'cancelled' } : r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
   if (r.value.status === 'awaiting_second_approval') return { kind: 'waiting', run: r.value };
   return { kind: r.value.status === 'failed' ? 'failed' : 'completed', run: r.value };
 }

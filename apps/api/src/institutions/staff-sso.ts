@@ -22,16 +22,20 @@
 //   institution has ended since the start. A one-time code names its link and is redeemed only while that same link is live.
 // - Every refusal is the same 302 `#error=refused` (an IdP outage `#error=unavailable`) padded to one latency floor, with the same reads.
 //   The one write of a refusal after the claim is the consumed state. Reasons go to the closed metric `staff.sso_refused` only.
+// - The public start, the callback and the exchange count by source address and never by institution (T-2154): past the limit they answer
+//   429 before anything is written or asked of the IdP. A request with no public address is not counted (auth/rate-limit.ts).
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DomainError, guarded, isUuidShape, uuidv7, type Metrics } from '@zuz/domain';
 import { OrgIdPError, type OrgIdPPort } from '@zuz/ports';
 import type { AuthEventSink } from '../auth/auth-events.ts';
 import { recordSignIn } from '../auth/passkeys.ts';
+import type { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { TokenPair, TokenService } from '../auth/tokens.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
+import { clientIp, rateBucketOf } from '../client-ip.ts';
 import { isPgError, type Database, type SqlClient } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
 import { getMarker, getMarkers, putMarker } from '../ops/workflow-marker.ts';
@@ -45,6 +49,12 @@ export const CODE_TTL_MS = 60_000;
 export const MAX_VERIFIER_ATTEMPTS = 5;
 export const LINK_STARTS_PER_WINDOW = 5;
 const LINK_WINDOW_MS = 10 * 60_000;
+/** Per source address in one window (T-2154): public starts in one bucket, callbacks and exchanges together in another. */
+export const SSO_RATE_WINDOW_MS = 5 * 60_000;
+export const SSO_STARTS_PER_WINDOW = 20;
+export const SSO_RETURNS_PER_WINDOW = 60;
+const START_BUCKET = 'identity.auth_rate_bucket.sso_start';
+const RETURN_BUCKET = 'identity.auth_rate_bucket.sso_return';
 const MAX_GENERATIONS = 5;
 const ZERO = '00000000-0000-0000-0000-000000000000';
 /** The closed reasons of `staff.sso_refused`; the caller never sees one. */
@@ -145,7 +155,7 @@ export class StaffSso {
     return inst;
   }
 
-  /** Sign-in start (public): the institution must have an SSO record (one FEATURE_OFF answer for all else). No application counter. */
+  /** Sign-in start (public): the institution must have an SSO record (one FEATURE_OFF answer for all else). Counted by address in the handler. */
   async startSignIn(institutionId: string, b: { deviceId: string; challenge: string }, now: Date): Promise<{ body: SsoStart; setCookie: string }> {
     return this.begin(this.institution(institutionId), { mode: 'sign_in', device: b.deviceId, challenge: b.challenge }, SIGN_IN_TTL_MS, now);
   }
@@ -443,7 +453,11 @@ const bad = (m: string): DomainError => new DomainError('VALIDATION_FAILED', m);
 const CONTROL = /[\u0000-\u001F\u007F]/;
 const str = (v: unknown, min: number, max: number): v is string => typeof v === 'string' && v.length >= min && v.length <= max;
 
-export function staffSsoHandlers(sso: StaffSso, stepUp: StepUpService): Record<string, Handler> {
+export function staffSsoHandlers(sso: StaffSso, stepUp: StepUpService, rate: Pick<CeremonyRateLimiter, 'checkKey'>): Record<string, Handler> {
+  const count = async (req: HttpRequest, bucket: string, limit: number): Promise<void> => {
+    const address = clientIp(req);
+    if (address !== undefined) await rate.checkKey(rateBucketOf(address), bucket, req.now, 'Too many sign-in attempts from this network; try again in a few minutes', undefined, limit);
+  };
   const startBody = (req: HttpRequest, link: boolean): { deviceId?: string; challenge: string; inviteToken?: string } => {
     const b = typeof req.body === 'object' && req.body !== null ? (req.body as Record<string, unknown>) : undefined;
     if (!b) throw bad('A JSON body is required');
@@ -456,6 +470,7 @@ export function staffSsoHandlers(sso: StaffSso, stepUp: StepUpService): Record<s
   return {
     startStaffSso: route(async (req) => {
       await sso.requireOn();
+      await count(req, START_BUCKET, SSO_STARTS_PER_WINDOW);
       const b = startBody(req, false);
       return started(await sso.startSignIn(req.params['id'] ?? '', { deviceId: b.deviceId!, challenge: b.challenge }, req.now));
     }),
@@ -466,12 +481,15 @@ export function staffSsoHandlers(sso: StaffSso, stepUp: StepUpService): Record<s
       return started(await sso.startLink(p, req.params['id'] ?? '', startBody(req, true), req.now));
     }),
     completeStaffSso: route(async (req) => {
+      await sso.requireOn();
+      await count(req, RETURN_BUCKET, SSO_RETURNS_PER_WINDOW);
       const header = Object.entries(req.headers).find(([k]) => k.toLowerCase() === 'cookie')?.[1];
       const r = await sso.callback({ code: req.query['code'], state: req.query['state'], error: req.query['error'] }, header, req.now);
       return { status: 302, headers: { location: r.location, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'set-cookie': r.clear } };
     }),
     exchangeStaffSso: route(async (req) => {
       await sso.requireOn();
+      await count(req, RETURN_BUCKET, SSO_RETURNS_PER_WINDOW);
       const b = typeof req.body === 'object' && req.body !== null ? (req.body as Record<string, unknown>) : {};
       if (!str(b['code'], 43, 128) || typeof b['verifier'] !== 'string' || !VERIFIER.test(b['verifier'])) throw bad('code and verifier are required: 43 to 128 characters, the verifier base64url');
       return ok(await sso.exchange({ code: b['code'], verifier: b['verifier'] }, req.now));

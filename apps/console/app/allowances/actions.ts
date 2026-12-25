@@ -1,7 +1,7 @@
 'use server';
 // I07 server actions (T-0610): preview and run as the signed-in finance member (the step-up relay is in
 // app/step-up.ts), create a schedule (T-0627), and stop one (T-1812). Errors come back as codes: server actions do not throw across the wire.
-import { stopRefusal, type Result, type RunResult, type Schedule, type ScheduleRequest, type StopOutcome } from '../../src/allowances.ts';
+import { runRefusal, stopRefusal, type Result, type RunResult, type Schedule, type ScheduleRequest, type StopOutcome } from '../../src/allowances.ts';
 import { asStaff } from '../../src/request.ts';
 
 export async function previewAllowance(scheduleId: string, date: string): Promise<Result<RunResult>> {
@@ -10,7 +10,14 @@ export async function previewAllowance(scheduleId: string, date: string): Promis
 
 /** Runs, or (for the second finance member) approves, the schedule's run for the date. */
 export async function runAllowance(scheduleId: string, date: string, idempotencyKey: string): Promise<Result<RunResult>> {
-  return asStaff((api, id) => api.runAllowance(id, { scheduleId, date, dryRun: false }, idempotencyKey));
+  const r = await asStaff(async (api, id): Promise<Result<RunResult>> => {
+    try {
+      return { ok: true, value: await api.runAllowance(id, { scheduleId, date, dryRun: false }, idempotencyKey) };
+    } catch (e) {
+      return runRefusal(e);
+    }
+  });
+  return r.ok ? r.value : r;
 }
 
 export async function createSchedule(body: ScheduleRequest, idempotencyKey: string): Promise<Result<Schedule>> {
