@@ -13,7 +13,7 @@ import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { InviteService } from './invites.ts';
 import { RosterService } from './roster.ts';
-import { signedUp } from '../test-accounts.ts';
+import { signedUp, testPii } from '../test-accounts.ts';
 import { webLinks } from '../web-links.ts';
 
 let db: TestDatabase;
@@ -323,7 +323,7 @@ describe('REQ-INS-002: a roster invite is built on the configured member app ori
 
   beforeAll(async () => {
     const signingKey = await generateSigningKey();
-    const base = { db, registry: sim.registry, market: 'IL' as const, signingKey, issuer: 'https://api.zuz.example', clock: () => at, appEnv: 'prod' as const };
+    const base = { db, registry: sim.registry, market: 'IL' as const, signingKey, issuer: 'https://api.zuz.example', clock: () => at, appEnv: 'prod' as const, pii: testPii };
     set = createApp({ ...base, webOrigins: { memberApp: `${MEMBER_APP}/` } });
     const shared = { ...base, identity: set.services.identity };
     // The console's origin does not stand in for the member app's.

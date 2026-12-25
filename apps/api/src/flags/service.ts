@@ -120,7 +120,7 @@ export class FlagService implements FeatureFlags {
     return this.db.transaction(async (tx) => {
       const current = await this.isOn(key, { db: tx });
       if (current === value) throw new DomainError('IDEMPOTENCY_CONFLICT', `Flag ${key} is already ${value}`);
-      const req = await this.approvals.request({ kind: 'flag_flip', subject: await this.subject(key, value, now, tx), scope: 'platform', requestedBy: by, payload: { key, from: current, to: value, reason, ...(incident ? { incident } : {}) } }, now, { tx });
+      const req = (await this.waiting(key, value, now, tx)) ?? (await this.approvals.request({ kind: 'flag_flip', subject: await this.subject(key, value, now, tx), scope: 'platform', requestedBy: by, payload: { key, from: current, to: value, reason, ...(incident ? { incident } : {}) } }, now, { tx }));
       if (req.status !== 'pending' && req.status !== 'awaiting_second_approval') throw new DomainError('IDEMPOTENCY_CONFLICT', `A flip of ${key} from its current state was already ${req.status} today`);
       const afterFirst = req.approvals === 0 ? await this.approvals.decide(req.id, by, 'approve', now, { expectedKind: 'flag_flip', reason, tx }) : req;
       if (afterFirst.status === 'approved') await this.flip(tx, afterFirst, by, now);
@@ -130,14 +130,24 @@ export class FlagService implements FeatureFlags {
 
   /** The open proposal to flip `key` to `value` from its current state, if one is waiting for a second admin. */
   async pendingFlip(key: string, value: boolean, now: Date): Promise<ApprovalRequest | undefined> {
-    const open = await this.approvals.find('flag_flip', await this.subject(key, value, now));
-    return open && (open.status === 'pending' || open.status === 'awaiting_second_approval') ? open : undefined;
+    return this.waiting(key, value, now, this.db);
+  }
+
+  /** The first request of this flip from the current state that is open and not expired, whatever day it was made (T-2182). */
+  private async waiting(key: string, value: boolean, now: Date, db: SqlClient): Promise<ApprovalRequest | undefined> {
+    const r = await db.query<{ id: string }>(
+      `select id from ops.approval_request
+        where kind = 'flag_flip' and starts_with(subject, $1) and status in ('pending', 'awaiting_second_approval') and expires_at > $2
+        order by created_at limit 1`,
+      [await this.fromState(key, value, db), now],
+    );
+    return r.rows[0] ? this.approvals.get(r.rows[0].id, db) : undefined;
   }
 
   /**
    * A flip's approval subject names the state being changed (its last flip, or the registry default) and
-   * the day: a duplicate proposal from the same state finds the pending one, and every flip after a change
-   * is a fresh request. Keyed on the day alone, an on → off → on day handed the second "on" the morning's
+   * the day: a duplicate proposal from the same state finds the pending one (`waiting`, on any day until it
+   * expires), and every flip after a change is a fresh request. Keyed on the day alone, an on → off → on day handed the second "on" the morning's
    * already-approved request, and one admin flipped the flag.
    */
   private async subject(key: string, value: boolean, now: Date, db: SqlClient = this.db): Promise<string> {

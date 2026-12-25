@@ -344,7 +344,16 @@ export const ROUTES: readonly Route[] = [
 
 export type HandlerTable = Partial<Record<string, Handler>>;
 
-/** Matches a method + path to a route and its path params. */
+/** A path segment's text, or nothing when its percent escapes do not decode (T-2182). */
+function decodeSegment(segment: string): string | undefined {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Matches a method + path to a route and its path params. A path with a malformed percent escape in a parameter matches none. */
 export function match(method: string, pathname: string): { route: Route; params: Record<string, string> } | undefined {
   for (const route of ROUTES) {
     if (route.method !== method) continue;
@@ -353,7 +362,11 @@ export function match(method: string, pathname: string): { route: Route; params:
     const m = re.exec(pathname);
     if (!m) continue;
     const params: Record<string, string> = {};
-    names.forEach((n, i) => (params[n] = decodeURIComponent(m[i + 1]!)));
+    for (const [i, n] of names.entries()) {
+      const value = decodeSegment(m[i + 1]!);
+      if (value === undefined) return undefined;
+      params[n] = value;
+    }
     return { route, params };
   }
   return undefined;

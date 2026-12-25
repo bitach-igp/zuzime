@@ -278,7 +278,8 @@ export interface AppOptions {
   usCollectionAccountRef?: string;
   /**
    * The process's PII cipher (T-0024): main.ts and the demo pass theirs, so what one process seals another opens.
-   * Defaults to one with throwaway keys, which suits a test: nothing it seals outlives the process.
+   * Required while `appEnv` is preview, staging or prod (T-2182). Elsewhere it defaults to one with throwaway keys, which suits a test:
+   * nothing it seals outlives the process.
    */
   pii?: PiiCipher;
   /** The MCP authorization server (T-1014, ADR-009). The resource defaults to {issuer}/mcp, consent to the app's zuz://connect link. */
@@ -563,6 +564,8 @@ function simulatorFlipGuard(o: AppOptions): ((key: string) => string | undefined
 export function createApp(o: AppOptions): App {
   // T-1532: the two options describe one fact; a disagreement is a wiring fault and the process must not boot (fail secure).
   if (o.refuseFlagsOnSimulators && o.appEnv !== 'prod') throw new Error('refuseFlagsOnSimulators is production-only: appEnv must be prod');
+  // T-2182: keys made up here end with the process. A deployment brings its own, so that what it seals stays readable.
+  if (!o.pii && (o.appEnv === 'preview' || o.appEnv === 'staging' || o.appEnv === 'prod')) throw new Error('createApp needs pii when appEnv is preview, staging or prod');
   const s = buildServices(o);
   // The console lists and flips the stored flags (two-person approved) even when a test or the demo
   // process injects in-memory evaluation flags; those decide what members see, not what the console shows.
@@ -739,7 +742,7 @@ export function createApp(o: AppOptions): App {
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffAuthHandlers({ auth: s.staffAuthServices.auth, stepUp: s.staffAuthServices.stepUp, jwks: o.staffJwks, clock: s.clock }) : {}),
     ...(s.staffAuthServices && o.staffJwks && o.staffJwks.length ? staffPasskeyHandlers(s.staffAuthServices.passkeys) : {}),
     ...(o.staffJwks && o.staffJwks.length ? staffTeamHandlers(s.staffTeam) : {}),
-    ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit), alerts: new AlertService(o.db, s.audit) }),
+    ...adminHandlers({ flags: flagStore, approvals: s.approvals, audit: s.audit, registry: o.registry, market: o.market, customers: new CustomerReadModel({ db: o.db, identity: s.identity, ledger: s.ledger, audit: s.audit, flags: s.flags, limits: s.p2pLimits }), complaints: new ComplaintService(o.db, s.audit, s.identity), alerts: new AlertService(o.db, s.audit) }),
     ...assistantClientHandlers(new AssistantClientAdmin(o.db, s.cimd, s.audit)),
     ...mobileReleaseHandlers({ db: o.db, audit: s.audit, partyPort: o.registry.resolve<unknown>('funding', o.market), enrolmentPort: accountBinding ? o.registry.resolve<unknown>('member-account', o.market) : undefined, homeOf: perDiemHomeOf }),
   };

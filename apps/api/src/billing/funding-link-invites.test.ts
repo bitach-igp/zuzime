@@ -11,7 +11,7 @@ import { StaticFlags } from './capabilities.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { FundingLinkInvite } from './funding-link-invites.ts';
-import { signedUp } from '../test-accounts.ts';
+import { signedUp, testPii } from '../test-accounts.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const MIN = 60_000;
@@ -282,7 +282,7 @@ describe('REQ-WAL-015: a funding-link invite is built on the configured member a
   const PHONE = '+15555550166';
   // One new invite a minute, so a slot spent by a refusal would show.
   const prod = (webOrigins?: { memberApp?: string; console?: string }) => {
-    const a = createApp({ db, registry: sim.registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, identity: wide.services.identity, flags: new StaticFlags(undefined, { 'wallet.funderLink': true }), fundingInviteRatePerMinute: 1, appEnv: 'prod', ...(webOrigins ? { webOrigins } : {}) });
+    const a = createApp({ db, registry: sim.registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, identity: wide.services.identity, flags: new StaticFlags(undefined, { 'wallet.funderLink': true }), fundingInviteRatePerMinute: 1, appEnv: 'prod', pii: testPii, ...(webOrigins ? { webOrigins } : {}) });
     tokens.set(a, tokens.get(wide)!);
     return a;
   };
