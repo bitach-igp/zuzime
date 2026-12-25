@@ -32,6 +32,18 @@ export const AGENTIC_FLAG = 'card.agentic';
 /** Our own budget, under the processor's. Past it we decline rather than let the processor time out on us. */
 export const DECISION_BUDGET_MS = 250;
 export const holdKey = (authId: string): string => `jit:${authId}`;
+/**
+ * A late claim of the hold journal `hold` (SQL alias from the caller's own query) is in force: the journal under `{hold key}:late`, not
+ * reversed, or reversed and put back. A clearing under `{hold key}:end` is no late claim.
+ */
+export const lateClaimed = (hold: string): string => `exists (select 1 from ledger.journal l where l.idempotency_key = ${hold}.idempotency_key || ':late'
+  and (with recursive line(id, n) as (select l.id, 0 union all select x.id, line.n + 1 from line join ledger.journal x on x.reverses_id = line.id) select max(n) % 2 = 0 from line))`;
+/**
+ * The hold counts in the card's daily, monthly and per-minute limits and in spending: no correction reversed it, or a late claim of it is in
+ * force (T-2170). An anti-join on `reverses_id`, which is unique and so indexed; the claim is looked up, by its key, only for a corrected
+ * hold. Keep it an anti-join: as a subquery for every hold it raises the planner's estimate with the size of the journal.
+ */
+export const holdCounts = (hold: string): string => `not exists (select 1 from ledger.journal r where r.reverses_id = ${hold}.id and not ${lateClaimed(hold)})`;
 
 export interface JitDeps {
   db: Database;
@@ -195,7 +207,7 @@ export class JitService {
 
     // Velocity and the plan's card cap in parallel: independent reads, one wait.
     const [recent, membership] = await Promise.all([
-      this.d.db.query<{ n: number }>(`select count(*)::int as n from ledger.journal where kind = 'auth_hold' and metadata->>'cardId' = any($1::text[]) and effective_at > $2`, [[card.id, ...replaced], new Date(now.getTime() - 60_000)]),
+      this.d.db.query<{ n: number }>(`select count(*)::int as n from ledger.journal j where j.kind = 'auth_hold' and j.metadata->>'cardId' = any($1::text[]) and j.effective_at > $2 and ${holdCounts('j')}`, [[card.id, ...replaced], new Date(now.getTime() - 60_000)]),
       this.d.memberships.forMember(card.party_id),
     ]);
     if ((recent.rows[0]?.n ?? 0) >= VELOCITY_LIMIT_PER_MINUTE) return done(decline('LIMIT_EXCEEDED'));
@@ -339,8 +351,8 @@ export type SpendLimitHit = 'daily' | 'monthly';
 /**
  * The first spend limit the authorisation would break, the daily one before the monthly one, or undefined.
  * A limit applies only in the authorisation's currency. One read-only statement sums what this card, and the cards it
- * replaced (`replacedCards`), held on the pending purse: from the start of the UTC month, and (`filter`) from the start of the UTC day,
- * which is never before it. No limit applying means no query. The caller maps either hit to LIMIT_EXCEEDED.
+ * replaced (`replacedCards`), held on the pending purse, in the holds that count (`holdCounts`): from the start of the UTC month, and
+ * (`filter`) from the start of the UTC day, which is never before it. No limit applying means no query. The caller maps either hit to LIMIT_EXCEEDED.
  */
 export async function firstSpendLimitHit(
   db: SqlClient,
@@ -353,7 +365,7 @@ export async function firstSpendLimitHit(
     `select coalesce(sum(-p.amount_minor), 0)::text as month_held,
             coalesce(sum(-p.amount_minor) filter (where j.effective_at >= $4), 0)::text as day_held
        from ledger.journal j join ledger.posting p on p.journal_id = j.id
-      where j.kind = 'auth_hold' and j.metadata->>'cardId' = any($1::text[]) and p.account_id = $2 and j.effective_at >= $3`,
+      where j.kind = 'auth_hold' and j.metadata->>'cardId' = any($1::text[]) and p.account_id = $2 and j.effective_at >= $3 and ${holdCounts('j')}`,
     [[i.cardId, ...(i.replaced ?? [])], i.pendingAccount, startOfUtcMonth(i.now), startOfUtcDay(i.now)],
   );
   if (daily && BigInt(r.rows[0]?.day_held ?? '0') + i.amount.minor > daily.minor) return 'daily';

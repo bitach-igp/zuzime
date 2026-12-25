@@ -128,6 +128,14 @@ describe('blocked copy (T-1334, TST-WAL-010, TST-WAL-011)', () => {
   });
 });
 
+describe('the last admin of an institution (T-2120, TST-WAL-005, TST-INS-020)', () => {
+  it('has its own words in both languages: name another admin first, then close', () => {
+    expect(blockedCopy('LAST_INSTITUTION_ADMIN')).toBe('close.blocked.LAST_INSTITUTION_ADMIN');
+    expect(t(blockedCopy('LAST_INSTITUTION_ADMIN'), 'en')).toBe('You are the only admin of your institution. Name another admin first, then close your account.');
+    expect(t(blockedCopy('LAST_INSTITUTION_ADMIN'), 'he')).toContain('מנו מנהל נוסף');
+  });
+});
+
 describe('pay out before closing (T-1776, TST-WAL-005)', () => {
   const purses = (shekels: string) => [{ currency: 'USD' as const, available: usd('3000'), holds: usd('0') }, { currency: 'ILS' as const, available: ils(shekels), holds: ils('0') }];
   const blocked = (blockedReason: keyof typeof BLOCKED_COPY, shekels: string) => closure({ state: 'blocked', blockedReason, balances: purses(shekels) });

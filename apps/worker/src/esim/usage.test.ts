@@ -228,3 +228,16 @@ describe('T-1854: eSIM notices go through the gate (REQ-NOT-001, REQ-ESIM-003)',
     expect(port.asked).toBe(0);
   });
 });
+
+describe('a data plan used past its end (REQ-ESIM-003, T-2173)', () => {
+  it('more used than bought is 0 percent left, in the record and in the notice (T-2173)', async () => {
+    const owner = uuidv7();
+    await device(owner, `ExponentPushToken[${owner}]`);
+    const { iccid, orderId } = await fulfilledOrder('IL', owner);
+    esim.setUsage(iccid, 6 * 1024);
+    await poller.poll(clock.now());
+    const f = await db.query<{ fulfilment: { leftPct: number } }>('select fulfilment from addons.addon_order where id = $1', [orderId]);
+    expect(f.rows[0]!.fulfilment.leftPct).toBe(0);
+    expect(notify.sent.filter((n) => n.to === `ExponentPushToken[${owner}]`)).toMatchObject([{ template: 'esim.low_data', data: { leftPct: '0', iccidLast4: iccid.slice(-4) } }]);
+  });
+});

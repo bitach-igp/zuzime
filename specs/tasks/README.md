@@ -1429,6 +1429,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2131](T-2131.md) | MKT | The markers of help messages are kept for 12 months (reviewer-money) | REQ-MKT-001 | BUILT 2026-12-25 (#1566). |
 | [T-2122](T-2122.md) | CRD | Unfreezing a card and raising its limits wait out the 24-hour recovery hold: the API (reviewer-money) | REQ-AUTH-003, REQ-CRD-004, REQ-CRD-005 | BUILT 2026-12-25 (#1565). |
 | [T-2136](T-2136.md) | CMP | Transaction monitoring covers add-on orders (reviewer-money) | REQ-CMP-001, REQ-MKT-001 | BUILT 2026-12-25 (#1564). |
+| [T-2120](T-2120.md) | WAL | The last active admin of an institution hands over before closing their account (reviewer-money) | REQ-WAL-005, REQ-INS-020 | BUILT 2026-12-25 (#1578). |
 | [T-2156](T-2156.md) | FX | A conversion whose fee rounds to zero settles, and one with nothing to pay or receive is not quoted (reviewer-money) | REQ-FX-001, REQ-LED-001 | BUILT 2026-12-25 (#1574). |
 | [T-2167](T-2167.md) | NOT | One institution's webhook deliveries never hold up another's, and a secret that cannot be read is tried at growing waits (reviewer-money) | REQ-NOT-002 | BUILT 2026-12-25 (#1575). |
 | [T-2126](T-2126.md) | AGT | Account recovery ends open card-purchase proposals and approvals that were not used (reviewer-money) | REQ-AUTH-003, REQ-CRD-008 | BUILT 2026-12-25 (#1573). |
@@ -1442,3 +1443,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2139](T-2139.md) | CRD | The API leaves the last four digits out of an inactive physical card (after T-2138; reviewer-money) | REQ-CRD-009 | BUILT 2026-12-25 (#1581). |
 | [T-2123](T-2123.md) | CRD | Unfreezing a card and raising its limits wait out the recovery hold: the app says until when (after T-2122; reviewer) | REQ-AUTH-003, REQ-CRD-004 | BUILT 2026-12-25 (#1577). |
 | [T-2176](T-2176.md) | INS | An allowance run that stopped part way is brought to its end by the worker (reviewer-money) | REQ-INS-003, REQ-INS-008, REQ-LED-001 | READY 2026-12-25 (build-ready). |
+| [T-2170](T-2170.md) | CRD | A corrected card hold counts nowhere: not in a limit, the activity list or a family's spending (reviewer-money) | REQ-CRD-005, REQ-WAL-008, REQ-WAL-009 | BUILT 2026-12-25 (#1587). |
+| [T-2173](T-2173.md) | MKT | An add-on order and the credit it uses are written together (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-25 (#1588). |
+| [T-2183](T-2183.md) | PLT | Four test suites say the same thing on every run (reviewer) | REQ-ADM-005, REQ-NOT-001 | BUILT 2026-12-25 (#1589). |
+| [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-25 (#1586). |

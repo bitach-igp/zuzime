@@ -6,16 +6,19 @@
 // flag off answers 404. The provider's own application event maps its id back to OUR institution and ignores one it does not know.
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
-import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
+import { InstitutionBankingError, SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
+import { AuditService } from '../audit/service.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
+import type { Database } from '../db.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { clientIp } from '../client-ip.ts';
 import type { HttpRequest } from '../http.ts';
+import { InstitutionUsBanking } from './us-banking.ts';
 
 let db: TestDatabase;
 const NOW = new Date('2026-11-03T09:00:00Z');
@@ -91,7 +94,7 @@ beforeAll(async () => {
   // A provider that matches organizations by name hands back an entity another institution already holds (here, Ohr's).
   const dupHost = new SimulatorHost();
   dupHost.registry.register('institution-banking', 'simulator', () => ({
-    createEntity: async () => ({ entityRef: ohrEntity }), // a value captured before the call: the test database has one connection, held by the open transaction
+    createEntity: async () => ({ entityRef: ohrEntity }),
     startApplication: async () => {
       formOpened = true;
       return { formUrl: 'https://apply.sim.invalid/other-institutions-form' };
@@ -277,7 +280,11 @@ describe('hardening (Opus review of T-0650)', () => {
   it('two requests with one key at once make one entity and one row; a poll and an event at once append one change', async () => {
     const body = { holder: 'institution', usEntity: { legalName: 'Concurrent Friends', ein: '77-8888888' } };
     const [a, b] = await Promise.all([link('rjAdmin', RJ, { holder: 'institution' }, 'conc-key-0001'), link('rjAdmin', RJ, { holder: 'institution' }, 'conc-key-0001')]);
-    expect([a.status, b.status]).toEqual([201, 201]);
+    // They take turns: one links, the other answers that result or is told the link is under way. The same key then answers it.
+    const [done, other] = a.status === 201 ? [a, b] : [b, a];
+    expect(done.status).toBe(201);
+    expect([201, 409]).toContain(other.status);
+    expect((await link('rjAdmin', RJ, { holder: 'institution' }, 'conc-key-0001')).body).toEqual(done.body);
     expect(body.holder).toBe('institution');
     const before = (await rows(RJ)).length;
     expect(await refs(RJ)).toHaveLength(1);
@@ -287,6 +294,248 @@ describe('hardening (Opus review of T-0650)', () => {
     const after = (await rows(RJ)).map((r) => r.status);
     expect(after.length).toBeLessThanOrEqual(before + 1);
     for (let i = 1; i < after.length; i++) expect(after[i]).not.toBe(after[i - 1]);
+  });
+});
+
+describe('the bank is asked with nothing held (T-2177, TST-INS-022)', () => {
+  const svc = () => main.services.usBanking;
+  const ACTOR = uuidv7(NOW);
+  const PLATFORM = { holder: 'platform' };
+  const ownBody = (legalName: string) => ({ holder: 'institution', usEntity: { legalName, ein: '12-3456789' } });
+  async function school(): Promise<string> {
+    const id = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Claim School', 'IL')`, [id]);
+    return id;
+  }
+  const linkAs = (inst: string, body: unknown, key: string, s: InstitutionUsBanking = svc()) => s.link(inst, ACTOR, body, key, IP, NOW);
+  const outcome = (p: Promise<unknown>) => p.then(() => 'linked', (e: { code?: string }) => e.code);
+  /** What `p` answers, unless it is still waiting for something after 3 seconds. */
+  const soon = <T,>(p: Promise<T>) => Promise.race([p, new Promise<'still waiting'>((r) => setTimeout(() => r('still waiting'), 3_000).unref())]);
+  const lockRow = (inst: string) => db.transaction(async (tx) => (await tx.query('select 1 from org.institution where id = $1 for update', [inst])).rowCount);
+  const keys = async (inst: string) => (await db.query<{ key: string }>('select key from org.us_banking_key where key like $1 order by key', [`link:${inst}:%`])).rows.map((r) => r.key);
+  /** Moves the institution's claim into the past. */
+  const age = (inst: string, seconds: number) => db.query(`update ops.workflow_marker set created_at = created_at - make_interval(secs => $2) where kind = 'us_banking_link' and subject_id = $1`, [inst, seconds]);
+
+  /** The next call of `method` is answered by the bank and then held until `release`. */
+  function held<M extends 'createEntity' | 'createSubAccount' | 'startApplication'>(method: M, then: () => void = () => undefined) {
+    const real = (sim(host)[method] as (input: never) => Promise<never>).bind(sim(host));
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => (enter = r));
+    const released = new Promise<void>((r) => (release = r));
+    const spy = vi.spyOn(sim(host), method as 'createEntity').mockImplementationOnce((async (input: never) => {
+      const answer = await real(input);
+      then();
+      enter();
+      await released;
+      return answer;
+    }) as never);
+    return { entered, release, spy };
+  }
+
+  it('while a link is under way the institution is free, another request is 409, and afterwards the same key answers the first result', async () => {
+    const inst = await school();
+    const bank = held('createSubAccount');
+    const first = linkAs(inst, PLATFORM, 'under-way-0001');
+    try {
+      await bank.entered;
+      expect(await soon(lockRow(inst))).toBe(1);
+      expect(await soon(outcome(linkAs(inst, PLATFORM, 'under-way-0001')))).toBe('IDEMPOTENCY_CONFLICT');
+      expect(await soon(outcome(linkAs(inst, PLATFORM, 'under-way-0002')))).toBe('IDEMPOTENCY_CONFLICT');
+    } finally {
+      bank.release();
+    }
+    const done = await first;
+    expect(await linkAs(inst, PLATFORM, 'under-way-0001')).toEqual(done);
+    expect(await linkAs(inst, PLATFORM, 'under-way-0002')).toEqual(done);
+    expect(bank.spy).toHaveBeenCalledTimes(1);
+    expect(await rows(inst)).toEqual([{ status: 'approved', holder: 'platform' }]);
+    bank.spy.mockRestore();
+  });
+
+  it('a replay asks the bank for the form with nothing held', async () => {
+    const inst = await school();
+    await linkAs(inst, ownBody('Replay Friends'), 'replay-form-0001');
+    const bank = held('startApplication');
+    const replay = linkAs(inst, ownBody('Replay Friends'), 'replay-form-0001');
+    try {
+      await bank.entered;
+      expect(await soon(lockRow(inst))).toBe(1);
+    } finally {
+      bank.release();
+    }
+    expect(await replay).toMatchObject({ status: 'pending', formUrl: expect.any(String) });
+    bank.spy.mockRestore();
+  });
+
+  it('when the bank fails the claim is let go and nothing is linked: the next try, at once, links', async () => {
+    const inst = await school();
+    const down = () => Promise.reject(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down'));
+    for (const method of ['createEntity', 'startApplication'] as const) {
+      const spy = vi.spyOn(sim(host), method).mockImplementationOnce(down);
+      expect(await outcome(linkAs(inst, ownBody('Failing Friends'), 'bank-fails-0001'))).toBe('PROVIDER_UNAVAILABLE');
+      expect([await rows(inst), await refs(inst), await keys(inst)]).toEqual([[], [], []]);
+      spy.mockRestore();
+    }
+    expect(await linkAs(inst, ownBody('Failing Friends'), 'bank-fails-0001')).toMatchObject({ status: 'pending' });
+    expect(await refs(inst)).toHaveLength(1);
+  });
+
+  it('a process that stops after the bank answered leaves a claim that is free after 2 minutes, and the next try links the same account', async () => {
+    const inst = await school();
+    let stopped = false;
+    const gone = () => Promise.reject(new Error('process stopped'));
+    const its: Database = { query: (t, p) => (stopped ? gone() : db.query(t, p)), transaction: (fn) => (stopped ? gone() : db.transaction(fn)) };
+    const stopping = new InstitutionUsBanking({ db: its, flags: new StaticFlags(undefined, { [FLAG]: true }), audit: new AuditService(its), kyb: main.services.kybGate, registry: host.registry, platformEntityRef: () => undefined });
+    const made = vi.spyOn(sim(host), 'createEntity');
+    const bank = held('startApplication', () => (stopped = true));
+    bank.release();
+    await expect(linkAs(inst, ownBody('Stopped Friends'), 'stopped-0001', stopping)).rejects.toThrow('process stopped');
+    expect([await rows(inst), await refs(inst), await keys(inst)]).toEqual([[], [], []]);
+
+    await age(inst, 110);
+    expect(await outcome(linkAs(inst, ownBody('Stopped Friends'), 'stopped-0001'))).toBe('IDEMPOTENCY_CONFLICT');
+    await age(inst, 15);
+    expect(await linkAs(inst, ownBody('Stopped Friends'), 'stopped-0001')).toMatchObject({ status: 'pending', formUrl: expect.any(String) });
+    const answers = await Promise.all(made.mock.results.map((r) => r.value as Promise<{ entityRef: string }>));
+    expect(answers).toHaveLength(2);
+    expect(answers[1]).toEqual(answers[0]);
+    expect(await refs(inst)).toEqual([{ external_id: answers[0]!.entityRef }]);
+    expect(await rows(inst)).toEqual([{ status: 'pending', holder: 'institution' }]);
+    made.mockRestore();
+    bank.spy.mockRestore();
+  });
+
+  it('a request whose claim another has taken writes nothing, while the other is still under way', async () => {
+    const inst = await school();
+    const bank = held('createSubAccount');
+    const slow = linkAs(inst, PLATFORM, 'taken-over-0001');
+    let taker: ReturnType<typeof held> | undefined;
+    let second: Promise<unknown> | undefined;
+    try {
+      await bank.entered;
+      await age(inst, 125);
+      taker = held('createSubAccount');
+      second = linkAs(inst, PLATFORM, 'taken-over-0002');
+      await soon(taker.entered);
+      bank.release();
+      expect(await soon(outcome(slow))).toBe('IDEMPOTENCY_CONFLICT');
+      expect([await rows(inst), await refs(inst), await keys(inst)]).toEqual([[], [], []]);
+      // The older request's end leaves the newer claim in place.
+      expect(await soon(outcome(linkAs(inst, PLATFORM, 'taken-over-0003')))).toBe('IDEMPOTENCY_CONFLICT');
+    } finally {
+      bank.release();
+      taker?.release();
+    }
+    expect(await second).toMatchObject({ status: 'approved' });
+    expect(await keys(inst)).toEqual([`link:${inst}:taken-over-0002`]);
+    expect(await rows(inst)).toHaveLength(1);
+    bank.spy.mockRestore();
+  });
+
+  it('the write reads the institution again: a holder fixed during the call stands, and an approval during the call needs no form', async () => {
+    const other = await school();
+    const bank = held('createSubAccount');
+    const first = linkAs(other, PLATFORM, 'read-again-0001');
+    try {
+      await bank.entered;
+      // The ops action of a change of holder: a row appended.
+      await soon(db.query(`insert into org.institution_us_banking_event (id, institution_id, holder, status, at) values ($1, $2, 'institution', 'pending', $3)`, [uuidv7(NOW), other, NOW]));
+    } finally {
+      bank.release();
+    }
+    expect(await outcome(first)).toBe('IDEMPOTENCY_CONFLICT');
+    expect([await refs(other), await keys(other)]).toEqual([[], []]);
+    expect(await rows(other)).toEqual([{ status: 'pending', holder: 'institution' }]);
+    bank.spy.mockRestore();
+
+    const inst = await school();
+    await linkAs(inst, ownBody('Approved Meanwhile Friends'), 'read-again-0002');
+    const form = held('startApplication');
+    const resumed = linkAs(inst, ownBody('Approved Meanwhile Friends'), 'read-again-0003');
+    try {
+      await form.entered;
+      const ref = (await refs(inst))[0]!.external_id;
+      sim(host).decide(ref);
+      await soon(svc().onProviderApplication(ref, 'approved', NOW));
+    } finally {
+      form.release();
+    }
+    expect(await resumed).toEqual({ status: 'approved', holder: 'institution', sharesPlatformAccount: false });
+    expect((await rows(inst)).map((r) => r.status)).toEqual(['pending', 'approved']);
+    form.spy.mockRestore();
+  });
+
+  it('a caller who loses the role while the bank is asked completes nothing and is given no form; a replay the same', async () => {
+    const losses = [
+      { sql: `update org.staff set role = 'finance' where party_id = $1`, back: `update org.staff set role = 'admin' where party_id = $1`, status: 403, code: 'FORBIDDEN' },
+      { sql: `update org.staff set active = false where party_id = $1`, back: `update org.staff set active = true where party_id = $1`, status: 404, code: 'NOT_FOUND' },
+    ];
+    for (const [i, loss] of losses.entries()) {
+      const inst = await school();
+      const who = `losingAdmin${i}`;
+      await person(main, who, `+97250124003${i}`, ['member', 'org_admin']);
+      const party = people[who]!.partyId;
+      await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [party, inst]);
+      /** The request, with the role taken away while the bank has it. */
+      const losing = async (method: 'createSubAccount' | 'startApplication', body: unknown, key: string) => {
+        const bank = held(method);
+        const answer = link(who, inst, body, key);
+        try {
+          await bank.entered;
+          await soon(db.query(loss.sql, [party]));
+        } finally {
+          bank.release();
+        }
+        const r = await answer;
+        bank.spy.mockRestore();
+        await db.query(loss.back, [party]);
+        expect(r).toMatchObject({ status: loss.status, body: { code: loss.code } });
+        expect(JSON.stringify(r.body)).not.toMatch(/formUrl|https:\/\/apply/);
+      };
+
+      await losing('createSubAccount', PLATFORM, 'lost-role-0001');
+      expect([await rows(inst), await refs(inst), await keys(inst)]).toEqual([[], [], []]);
+      const body = ownBody(`Losing Role Friends ${i}`);
+      await losing('startApplication', body, 'lost-role-0002');
+      expect([await rows(inst), await refs(inst), await keys(inst)]).toEqual([[], [], []]);
+      // The claim was let go: with the role again the same key links, and its replay is refused like the first request.
+      expect(await link(who, inst, body, 'lost-role-0002')).toMatchObject({ status: 201, body: { formUrl: expect.any(String) } });
+      await losing('startApplication', body, 'lost-role-0002');
+      expect(await rows(inst)).toHaveLength(1);
+    }
+  }, 60_000);
+
+  it('an entity is one institution\'s before the form opens: another handed the same one meanwhile is refused and gets no form', async () => {
+    const [mine, theirs] = [await school(), await school()];
+    const made = vi.spyOn(sim(host), 'createEntity');
+    const bank = held('startApplication');
+    const first = linkAs(mine, ownBody('Shared Name Friends'), 'same-entity-0001');
+    try {
+      await bank.entered;
+      made.mockResolvedValueOnce((await (made.mock.results[0]!.value as Promise<{ entityRef: string }>)));
+      expect(await soon(outcome(linkAs(theirs, ownBody('Shared Name Friends'), 'same-entity-0002')))).toBe('IDEMPOTENCY_CONFLICT');
+      expect(bank.spy).toHaveBeenCalledTimes(1);
+    } finally {
+      bank.release();
+    }
+    expect(await first).toMatchObject({ status: 'pending' });
+    expect([await rows(theirs), await refs(theirs)]).toEqual([[], []]);
+    expect(await refs(mine)).toHaveLength(1);
+    made.mockRestore();
+    bank.spy.mockRestore();
+  });
+
+  it('an entity already linked to an institution is refused to another before the form opens', async () => {
+    const [mine, theirs] = [await school(), await school()];
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('institution_us_banking', $1, 'simulator', 'ent_linked_earlier')`, [mine]);
+    const made = vi.spyOn(sim(host), 'createEntity').mockResolvedValueOnce({ entityRef: 'ent_linked_earlier' });
+    const form = vi.spyOn(sim(host), 'startApplication');
+    expect(await outcome(linkAs(theirs, ownBody('Linked Earlier Friends'), 'linked-earlier-0001'))).toBe('IDEMPOTENCY_CONFLICT');
+    expect(form).not.toHaveBeenCalled();
+    expect([await rows(theirs), await refs(theirs)]).toEqual([[], []]);
+    made.mockRestore();
+    form.mockRestore();
   });
 });
 
