@@ -7322,6 +7322,29 @@ paths:
                 properties:
                   items: { type: array, maxItems: 200, items: { $ref: "#/components/schemas/AdminAssistantClient" } }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/assistant-clients/grants:
+    get:
+      operationId: listAdminAssistantClientGrants
+      tags: [admin]
+      summary: Which members gave one assistant client access
+      description: >-
+        REQ-AGT-001, REQ-ADM-005 (T-2190). One client's grants, newest first, in pages. A member is named by id only: no name,
+        phone or call. Each read writes one audit entry with the client and the number shown. An unknown client is an empty
+        list. Staff token only, with the support, ops, finance, compliance or admin role. The client id is a URL, so it travels
+        in the query and not in the path.
+      security: [{ staff: [] }]
+      parameters:
+        - { name: clientId, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 2048 } }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [active, ended] } }
+        - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 200 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: A page of grants
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminAssistantClientGrantPage" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/assistant-clients/block:
     post:
       operationId: blockAdminAssistantClient
@@ -8151,6 +8174,22 @@ components:
         lastUsedAt: { type: string, format: date-time }
         calls: { type: integer, minimum: 0, description: "Tool calls through the client's grants in the last hour, refusals included" }
         rateLimited: { type: integer, minimum: 0, description: Those of the last hour answered 429 }
+    AdminAssistantClientGrant:
+      type: object
+      additionalProperties: false
+      required: [partyId, state, scopes, grantedAt]
+      properties:
+        partyId: { type: string, format: uuid }
+        state: { type: string, enum: [active, ended] }
+        scopes: { type: array, items: { type: string } }
+        grantedAt: { type: string, format: date-time }
+        endedAt: { type: string, format: date-time, description: When the grant ended; present only when it did }
+    AdminAssistantClientGrantPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, maxItems: 100, items: { $ref: "#/components/schemas/AdminAssistantClientGrant" } }
+        nextCursor: { type: string }
     AdminAssistantClientDecision:
       type: object
       required: [clientId, reason]

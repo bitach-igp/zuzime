@@ -11,7 +11,7 @@ import { SimulatorHost } from '@zuz/simulators';
 import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { CONSENT_GATED_OPERATIONS } from '../legal/gate.ts';
 import { ROUTES } from '../routes.ts';
 import { dispatch } from '../server.ts';
@@ -878,27 +878,33 @@ describe('REQ-INS-020: a staff invite is shown before it is accepted (T-1896)', 
     await refusesBoth(who, inv.token, conflict('other_institution', 'Already staff of another institution'));
   });
 
-  /** Runs `change` just before the accept's first statement that starts with `sql`: what another request committed meanwhile. */
-  const justBefore = (sql: string, change: () => Promise<unknown>) => {
-    const real = db.query.bind(db);
+  /** Runs `change` on the accept's own transaction, just before its first statement that starts with `sql`. */
+  const justBefore = (sql: string, change: (tx: SqlClient) => Promise<unknown>) => {
+    const real = db.transaction.bind(db);
     let armed = true;
-    return vi.spyOn(db, 'query').mockImplementation((async (text: string, params?: unknown[]) => {
-      if (armed && text.trimStart().startsWith(sql)) {
-        armed = false;
-        await change();
-      }
-      return real(text, params as never);
-    }) as never);
+    return vi.spyOn(db, 'transaction').mockImplementation((fn) =>
+      real((tx) =>
+        fn({
+          query: async <R,>(text: string, params?: readonly unknown[]) => {
+            if (armed && text.trimStart().startsWith(sql)) {
+              armed = false;
+              await change(tx);
+            }
+            return tx.query<R>(text, params);
+          },
+        }),
+      ),
+    );
   };
 
   it('an accept that loses to a change made after its checks carries the reason too', async () => {
     const [first, late] = [await join('t1896-race-first'), await join('t1896-race-late')];
     const taken = await invite();
-    let spy = justBefore('insert into org.staff_invite_acceptance', () => accept(first, taken.token));
+    let spy = justBefore('insert into org.staff_invite_acceptance', (tx) => tx.query('insert into org.staff_invite_acceptance (invite_id, party_id, accepted_at) select id, $1, $2 from org.staff_invite where token_hash = $3', [people[first]!.partyId, NOW, createHash('sha256').update(taken.token).digest('hex')]));
     expect(told(await accept(late, taken.token))).toMatchObject(conflict('accepted', 'This invite was already accepted'));
     spy.mockRestore();
     const open = await invite();
-    spy = justBefore('insert into org.staff ', () => staffAt(late, SOLO));
+    spy = justBefore('insert into org.staff ', (tx) => tx.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', true)`, [people[late]!.partyId, SOLO]));
     expect(told(await accept(late, open.token))).toMatchObject(conflict('other_institution', 'Already staff of another institution'));
     spy.mockRestore();
   });

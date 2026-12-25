@@ -113,8 +113,10 @@ describe('TST-WAL-002, TST-WAL-005: no new load for a closed member', () => {
     const unfunded = await unfundedRefusal(closed, 'load-unfunded-0002');
     await close(closed, 'closure-payer-0001');
     const create = vi.spyOn(host.simulators.funding, 'createLoad');
-    const r = await postLoad(closed, { memberPartyId: closed.partyId }, 'load-closed-payer1');
-    expect(whole(r)).toEqual(whole(unfunded));
+    // The closure ended their sessions (T-2121): their token answers 401, and the service refuses the payer as it refuses an unfunded one.
+    expect((await postLoad(closed, { memberPartyId: closed.partyId }, 'load-closed-payer1')).status).toBe(401);
+    const own = { payerPartyId: closed.partyId, memberPartyId: closed.partyId, method: 'apple_pay' as const, amount: money(10_000n, 'USD'), paymentMethodId: 'pm_ok' };
+    await expect(runLoad(app.services.loads, own, 'load-closed-payer2', NOW)).rejects.toMatchObject({ code: 'FORBIDDEN', message: (unfunded.body as { detail: string }).detail });
     expect(await transfersTouching(closed.partyId)).toBe(0);
 
     // The payer alone is closed: their member is active. Only the payer half of the check can refuse this.
