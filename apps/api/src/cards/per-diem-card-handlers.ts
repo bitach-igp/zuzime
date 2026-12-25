@@ -1,10 +1,11 @@
 // /per-diem routes (T-1222, REQ-CRD-004, REQ-CRD-005): a member lists their per-diem accounts, reads their per-diem card's status and freezes or
 // unfreezes it, over PerDiemCardService (T-1221), behind `wallet.perDiem`. Freeze needs no step-up; unfreeze needs one younger than 5 minutes
-// (REQ-AUTH-006). Not consent-gated: freezing and unfreezing move no money. The flag is checked first on every route, so FEATURE_OFF answers
+// (REQ-AUTH-006) and is refused in a recovery hold (T-2122). Not consent-gated: freezing and unfreezing move no money. The flag is checked first on every route, so FEATURE_OFF answers
 // before a missing step-up. Answers carry no vendor id, no card ref and no balance.
 // T-1960: the refusal of the list says whether the member sent from a per-diem lately, so that switching per-diem off makes no repeat silent.
 // T-2048: the list names the other enrolments the member sent from lately, so that the sends of one that has ended are still read.
 import { DomainError } from '@zuz/domain';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { SqlClient } from '../db.ts';
@@ -84,6 +85,7 @@ export function perDiemCardHandlers(d: PerDiemCardHandlerDeps): Record<string, H
       if (b.status === 'frozen') return ok(await d.service.freeze(p.partyId, id, key, req.now));
       // Unfreezing lets spending resume: it needs a fresh step-up. Freezing never does.
       await requireStepUp(d.stepUp, req);
+      assertNotRestricted(p, 'card_unfreeze', req.now);
       return ok(await d.service.unfreeze(p.partyId, id, key, req.now));
     }),
   };

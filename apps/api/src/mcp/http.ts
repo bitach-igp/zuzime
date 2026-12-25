@@ -57,7 +57,9 @@ export function toolContext(d: { accounts: Pick<AccountService, 'listAccountsBod
       const c = await liveCard(partyId);
       if (!c) throw new DomainError('NOT_FOUND', 'No card to change');
       // One key per call: a retried freeze is harmless, and the grant names who asked in the card's history.
-      const r = await d.cards.setStatus(partyId, c.id, status, `agent:${principal.grantId}:${uuidv7(now)}`, now);
+      // The assistant acts for the member and only freezes (ToolContext allows nothing else), which no recovery hold stops; its token
+      // carries none. An unfreeze is a proposal the member approves, judged by the member's own hold.
+      const r = await d.cards.setStatus(partyId, c.id, status, `agent:${principal.grantId}:${uuidv7(now)}`, now, {});
       return { id: r.id, status: r.status };
     },
     proposeIntent: async (kind, payload, principal) => {
