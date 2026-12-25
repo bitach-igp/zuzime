@@ -136,6 +136,31 @@ describe('T-1857 HelpCases', () => {
       ['4111 1111 1111 1111 12/27 123', '****1111 **/** ***'],
       ['4111111111111111 exp 12/27 cvv ١٢٣', '****1111 exp **/** cvv ***'],
       ['item 1 4111 1111 1111 1111', 'item 1 ****1111'],
+      // T-2179: groups of two or three, and other marks between the groups.
+      ['41 11 11 11 11 11 11 11', '****1111'],
+      ['411 111 111 111 111 1', '****1111'],
+      ['411 111 111 111 1111', '****1111'],
+      ['411-111-111-111-111-1', '****1111'],
+      ['37 82 82 24 63 10 00 5', '****0005'],
+      ['378 282 246 310 005', '****0005'],
+      ['42 22 22 22 22 22 2', '****2222'],
+      ['41.11.11.11.11.11.11.11', '****1111'],
+      ['41/11/11/11/11/11/11/11', '****1111'],
+      ['411, 111, 111, 111, 111, 1', '****1111'],
+      ['41  11 11    11 11 11 11 11', '****1111'],
+      ['41 11 11 11 11 11 11 11 12/27 123', '****1111 **/** ***'],
+      ['4111/1111/1111/1111', '****1111'],
+      ['4111 / 1111 / 1111 / 1111', '****1111'],
+      ['4111\\1111\\1111\\1111', '****1111'],
+      ['4111,1111,1111,1111', '****1111'],
+      ['4111, 1111, 1111, 1111', '****1111'],
+      ['4111·1111·1111·1111', '****1111'],
+      ['4111        1111        1111        1111', '****1111'],
+      ['４１１１／１１１１／１１１１／１１１１', '****1111'],
+      ['٤١١١، ١١١١، ١١١١، ١١١١', '****1111'],
+      // The same mark with and without a space, and digits written with thousands marks.
+      ['411, 111,111, 111, 111, 1', '****1111'],
+      ['4,111,111,111,111,111', '****1111'],
     ]) {
       expect(await sent(text!), text).toBe(out);
     }
@@ -149,6 +174,21 @@ describe('T-1857 HelpCases', () => {
       'order 1234 5678 9012 3456',
       'order 1234567890123456',
       'order 123456789012',
+      // T-2179: dates, times, amounts, phones and references. Several of these pass the check digit when read straight through.
+      '10/12/2026 - 20/12/2026',
+      '31.12.26, 30.12.26, 29.12.28',
+      '31/12/26, 30/12/26, 29/12/28',
+      '09.00 10.30, 11.00 12.15, 13.00 14.45',
+      '1,250.00, 3,400.50, 12,999.90',
+      '543 216 58 76 527 688 43 21',
+      '54 321 65 87 65 27 688',
+      '050/123/4567, 052/765/4321',
+      '+972-50-123-45-67, +972-52-765-43-21',
+      'ref 450 123 4567892',
+      'ref 4501234 567 892',
+      // Each of these passes the check digit read straight through; no card starts with 0 or 1.
+      '026251111, 039876541',
+      '1000, 2000, 3000, 4000',
     ]) {
       expect(await sent(kept), kept).toBe(kept);
     }
@@ -278,6 +318,9 @@ describe('T-1857 HelpCases', () => {
     await expect(service(port(), true, { pii: newPii() }).addMessage(m, c.caseId, 'yes', key)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
   });
 
+  const numbers = async (member: string, kind: 'help_message' | 'help_message_sent'): Promise<number[]> =>
+    (await db.query<{ seq: number }>('select seq from ops.workflow_marker where kind = $1 and subject_id = $2 order by seq', [kind, member])).rows.map((r) => r.seq);
+
   /** Three open cases a millisecond apart, oldest first, with the partner's ids. */
   async function full(m: string): Promise<{ caseId: string; partner: string }[]> {
     const out = [];
@@ -317,6 +360,21 @@ describe('T-1857 HelpCases', () => {
     await expect(theirs.addMessage(m, c.caseId, 'hi', 'key-mine-2')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(await theirs.get(m, c.caseId)).toMatchObject({ status: 'closed', messages: [] });
     expect(inputs.filter((i) => i.op === 'add')).toHaveLength(0);
+  });
+
+  it('an answer that names no member changes nothing on our row, shows nothing and sends nothing (T-2179)', async () => {
+    const m = uuidv7();
+    const [a] = await full(m);
+    const unnamed = service(port({ getCase: async (id) => ({ ...(await sim.getCase(id)), memberId: '', status: 'closed' }) }));
+    expect(await unnamed.get(m, a!.caseId)).toMatchObject({ status: 'open', messages: [] });
+    await expect(unnamed.addMessage(m, a!.caseId, 'hi', 'key-unnamed-1')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(unnamed.open(m, help(), 'key-unnamed-2')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+    expect((await rows(m)).map((r) => r.state)).toEqual(['open', 'open', 'open']);
+    expect(inputs.filter((i) => i.op === 'add')).toHaveLength(0);
+    expect(await numbers(m, 'help_message')).toEqual([]);
+    // The next answer that names the member is taken as before.
+    await service().addMessage(m, a!.caseId, 'hi', 'key-unnamed-1');
+    expect((await service().get(m, a!.caseId)).status).toBe('in_progress');
   });
 
   it('a partner id that belongs to another case never opens this one', async () => {
@@ -399,9 +457,6 @@ describe('T-1857 HelpCases', () => {
     await expect(closed.addMessage(m, c.caseId, 'thanks', 'key-res-3')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(inputs.filter((i) => i.op === 'add')).toHaveLength(0);
   });
-
-  const numbers = async (member: string, kind: 'help_message' | 'help_message_sent'): Promise<number[]> =>
-    (await db.query<{ seq: number }>('select seq from ops.workflow_marker where kind = $1 and subject_id = $2 order by seq', [kind, member])).rows.map((r) => r.seq);
 
   it('after old markers are purged the member writes on with no number taken twice, a kept key answers its first message, and the hourly limit holds', async () => {
     const m = uuidv7();
