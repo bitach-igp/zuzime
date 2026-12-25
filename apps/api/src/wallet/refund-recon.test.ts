@@ -436,3 +436,33 @@ describe('T-2132: a refund to be paid by hand is left out', () => {
     expect(await cases('refund-recon:%')).toHaveLength(0);
   });
 });
+
+describe('T-2133: a refund finance ended is a break while the provider may still pay it', () => {
+  /** What two finance members leave: the journal they posted says `byHand`, and the refund has ended. */
+  async function ended(how: 'paid' | 'not_paid'): Promise<Made> {
+    const m = await make({ state: how === 'paid' ? 'settled' : 'failed', ageDays: 1 });
+    await app.services.ledger.post({
+      idempotencyKey: how === 'paid' ? settleKey(m.key) : `${m.key}:hold:reversal`, kind: how === 'paid' ? 'refund' : 'reversal', transferId: m.id, effectiveAt: NOW, metadata: { byHand: true },
+      postings: [
+        { accountId: await app.services.accounts.memberAccount(m.party, 'wallet', 'USD'), currency: 'USD', amountMinor: 1000n },
+        { accountId: await app.services.accounts.systemAccount('partner_settlement', 'USD'), currency: 'USD', amountMinor: -1000n },
+      ],
+    });
+    return m;
+  }
+
+  it.each([['paid', 'succeeded'], ['paid', 'pending'], ['not_paid', 'succeeded'], ['not_paid', 'pending']] as const)('ended as %s, the provider says %s: one high case, whatever the amounts match', async (how, status) => {
+    const m = await ended(how);
+    vendor.script = (id) => vendorRefund(id, { status });
+    const r = await recon().run(NOW);
+    expect(r).toMatchObject({ read: 1, breaks: { refund_ended_by_hand: 1 } });
+    expect(await cases('refund-recon:%')).toEqual([{ kind: 'recon_break', severity: 'high', payload: { reason: 'refund_ended_by_hand', transferId: m.id, refundId: m.refundId, provider: 'crowded', day: '2026-12-13', vendorStatus: status, amount: { minor: '1000', currency: 'USD' } } }]);
+  });
+
+  it.each(['paid', 'not_paid'] as const)('ended as %s, the provider says failed: no case', async (how) => {
+    await ended(how);
+    vendor.script = (id) => vendorRefund(id, { status: 'failed' });
+    expect(await recon().run(NOW)).toMatchObject({ read: 1, breaks: {} });
+    expect(await cases('refund-recon:%')).toHaveLength(0);
+  });
+});
