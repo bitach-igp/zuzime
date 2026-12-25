@@ -1095,3 +1095,31 @@ describe('admin deliveries (T-1828, REQ-NOT-002)', () => {
     expect(host.simulators.events.delivered.length).toBe(delivered);
   });
 });
+
+describe('the list of deliveries over all institutions reads an index (TST-NOT-002, T-2181)', () => {
+  it('the plan of the statement adminDeliveries sends names outbound_message_sent_idx and sorts nothing, on the first page and after a cursor', async () => {
+    const at = '2026-11-01T10:00:00.000Z';
+    const cursor = Buffer.from(JSON.stringify({ at, id: 'msg_plan' })).toString('base64url');
+    for (const after of [undefined, cursor]) {
+      const spy = vi.spyOn(db, 'query');
+      let sent: Parameters<TestDatabase['query']> | undefined;
+      try {
+        await new OutboundEventsService(db, sim, ON).adminDeliveries({}, after);
+        sent = spy.mock.calls.find(([sql]) => sql.includes('from notify.outbound_message'));
+      } finally {
+        spy.mockRestore();
+      }
+      expect(sent).toBeDefined();
+      await db.query('set enable_seqscan = off');
+      try {
+        const r = await db.query<Record<string, string>>(`explain ${sent![0]}`, sent![1]);
+        const plan = r.rows.map((row) => Object.values(row).join(' ')).join('\n');
+        expect(plan).toContain('outbound_message_sent_idx');
+        expect(plan).not.toContain('Sort');
+        if (after) expect(plan).toMatch(/Index Cond: \(ROW\(sent_at, message_id\) < ROW\(/);
+      } finally {
+        await db.query('reset enable_seqscan');
+      }
+    }
+  });
+});
