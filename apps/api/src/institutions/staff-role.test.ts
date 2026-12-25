@@ -359,6 +359,7 @@ describe('the routes that ask for an institution role', () => {
     'institutions/staff-idp-link.ts': 1, // the person being linked
     'institutions/staff-names.ts': 1, // display names
     'institutions/staff-sso.ts': 2, // whether a sign-in's person is still active
+    'wallet/closure.ts': 1, // whether the person closing holds an admin seat that no one else covers (T-2120)
   };
   it('look a party up in org.staff only in the written places', () => {
     const found: Record<string, number> = {};

@@ -353,15 +353,16 @@ Neither has a permission, a permission string or a privacy manifest of its own, 
 The required-reason check above applies to both: confirm it against the build's own generated report. A development client made before
 these modules were added does not hold them: make a new one before running this code on a phone.
 
-The return address is `zuz://auth/social`, the fixed address the API sends the browser to (`SOCIAL_APP_ADDRESS` in
-`apps/api/src/auth/social-flow.ts`). It uses the `zuz` scheme already in `app.json`. It is not a page: as a link it moves nothing in an
-open app, and an app launched by it starts at home. What is registered at Apple and Google is the API's own callback, never this address.
+The return address is `https://zuzime.com/auth/social` (T-2129), the fixed address the API sends the browser to (`SOCIAL_APP_ADDRESS` in
+`apps/api/src/auth/social-flow.ts`). The app claims that exact path (T-2128), and accepts exactly that address back from the browser; an
+address on the `zuz` scheme is refused. As a link it moves nothing in an open app, with or without a query, and an app launched by it starts
+at home. Where the app does not take the link, the site serves a static page there (`apps/web/app/auth/social/page.tsx`) that says to go
+back to the app and try again; on Android, coming back to the app ends that try as cancelled, and a new try starts a new flow. What is
+registered at Apple and Google is the API's own callback, never this address.
 
-The app also claims the https address `https://zuzime.com/auth/social` (T-2128), that exact path, and as a link it does the same: nothing,
-with or without a query. Where the app does not take the link, the site serves a static page there (`apps/web/app/auth/social/page.tsx`)
-that says to go back to the app and try again.
-
-The buttons show only while the API lists both providers (`auth.social.enabled`) and never on the web build.
+The sign-in buttons show only while the API lists both providers (`auth.social.enabled`). Those, and the buttons in settings that add a
+provider, are there only on a phone that can take the https return: Android, and iOS 17.4 or later. They are never on the web build.
+Elsewhere the passkey is offered as before.
 
 **Phone checks (H)**, done before the flag goes on for members: on one iPhone and one Android phone with a build that holds the modules, in
 a test environment where the flag is on and the test member has linked both accounts:

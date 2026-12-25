@@ -52,7 +52,7 @@ describe('POST /hooks/stripe (T-0794)', () => {
     const stored = await rows('evt_ok_1');
     expect(stored).toHaveLength(1);
     expect(stored[0]!.processed_at).toBeNull();
-    expect(stored[0]!.payload).toEqual({ event: { eventId: 'evt_ok_1', type: 'invoice.payment_failed', subscriptionId: 'sub_1', attempt: 2 } });
+    expect(stored[0]!.payload).toEqual({ event: { eventId: 'evt_ok_1', type: 'invoice.payment_failed', subscriptionId: 'sub_1', attempt: 2, invoiceId: 'in_evt_ok_1' } });
     // The worker's backlog sees it until T-0795 applies it.
     expect((await app.services.inbound.pending(100, 'stripe')).map((e) => e.eventId)).toContain('evt_ok_1');
   });
@@ -60,7 +60,7 @@ describe('POST /hooks/stripe (T-0794)', () => {
   it('keeps an invoice.paid amount as wire money (bigint-safe)', async () => {
     const raw = stripeEvent('evt_paid_1', 'invoice.paid', /* Stripe's own wire JSON */ JSON.parse('{"id":"in_paid","object":"invoice","subscription":"sub_1","amount_paid":1999,"currency":"usd"}') as Record<string, unknown>);
     expect((await hook(raw, signed(raw))).status).toBe(200);
-    expect((await rows('evt_paid_1'))[0]!.payload).toEqual({ event: { eventId: 'evt_paid_1', type: 'invoice.paid', subscriptionId: 'sub_1', amount: { minor: '1999', currency: 'USD' } } });
+    expect((await rows('evt_paid_1'))[0]!.payload).toEqual({ event: { eventId: 'evt_paid_1', type: 'invoice.paid', subscriptionId: 'sub_1', amount: { minor: '1999', currency: 'USD' }, invoiceId: 'in_paid' } });
   });
 
   it('answers 401 to a forged signature and to a timestamp older than 5 minutes, and stores no event', async () => {
@@ -120,5 +120,24 @@ describe('POST /hooks/stripe (T-0794)', () => {
     expect(res.status).toBeGreaterThanOrEqual(500);
     expect(await rows('evt_nosub')).toHaveLength(0);
     expect(await rejected('evt_nosub')).toHaveLength(0);
+  });
+});
+
+describe('the order of a subscription\'s events (T-2160)', () => {
+  it('the stored event keeps the invoice\'s id and the provider\'s time', async () => {
+    const raw = JSON.stringify({ id: 'evt_timed', object: 'event', type: 'invoice.payment_failed', created: nowSeconds() - 90, data: { object: { id: 'in_timed', object: 'invoice', subscription: 'sub_timed', attempt_count: 1 } } });
+    expect((await hook(raw, signed(raw))).status).toBe(200);
+    expect((await rows('evt_timed'))[0]!.payload).toEqual({ event: { eventId: 'evt_timed', type: 'invoice.payment_failed', subscriptionId: 'sub_timed', attempt: 1, invoiceId: 'in_timed', occurredAt: new Date(NOW.getTime() - 90_000).toISOString() } });
+  });
+
+  it('events are taken by the provider\'s time, then by arrival; an older stored row without that time is ordered by its arrival', async () => {
+    const record = (eventId: string, received: number, occurred?: number) =>
+      app.services.inbound.record({ provider: 'stripe', eventId, signatureOk: true, payload: { event: { eventId, type: 'invoice.payment_failed', subscriptionId: 'sub_order', attempt: 1, ...(occurred === undefined ? {} : { occurredAt: new Date(NOW.getTime() + occurred * 1000).toISOString() }) } }, receivedAt: new Date(NOW.getTime() + received * 1000) });
+    await record('evt_ord_a', 10, 40);
+    await record('evt_ord_b', 20);
+    await record('evt_ord_c', 30, 5);
+    await record('evt_ord_d', 50, 5);
+    const taken = (await app.services.inbound.pendingBilling(200)).filter((e) => e.subscriptionId === 'sub_order');
+    expect(taken.map((e) => e.eventId)).toEqual(['evt_ord_c', 'evt_ord_d', 'evt_ord_b', 'evt_ord_a']);
   });
 });

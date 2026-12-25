@@ -4,7 +4,7 @@
 import { createHmac } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Secret, uuidv7, money } from '@zuz/domain';
-import { BillingError, BillingSimulator, fixedClock, NotifySimulator, type AdvanceableClock } from '@zuz/ports';
+import { BillingError, BillingSimulator, fixedClock, IdempotencyStore, NotifySimulator, type AdvanceableClock } from '@zuz/ports';
 import { createApp, type App } from '@zuz/api/app';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import type { FeatureFlags } from '@zuz/api/billing/capabilities';
@@ -109,7 +109,7 @@ describe('BillingEventsJob (T-0795)', () => {
     expect(noticesFor(m.id)).toHaveLength(1);
   });
 
-  it('(3) the third failure pauses the vendor subscription with key dunning-pause:{id}:3 and the membership, once', async () => {
+  it('(3) the third failure pauses the vendor subscription with key dunning-pause:{id}:{eventId} and the membership, once', async () => {
     const { m, sub } = await membership();
     const pause = vi.spyOn(billing, 'pause');
     for (const n of [1, 2, 3]) {
@@ -118,7 +118,7 @@ describe('BillingEventsJob (T-0795)', () => {
     }
     await job.run();
     expect(pause).toHaveBeenCalledTimes(1);
-    expect(pause).toHaveBeenCalledWith(sub, `dunning-pause:${m.id}:3`);
+    expect(pause).toHaveBeenCalledWith(sub, `dunning-pause:${m.id}:evt_f3_3`);
     pause.mockRestore();
     expect(await memberships.get(m.id)).toMatchObject({ status: 'paused', dunningAttempts: 3 });
     expect((await billing.get(sub)).status).toBe('paused');
@@ -314,7 +314,7 @@ describe('BillingEventsJob (T-0795)', () => {
     await job.run();
     expect(await pendingIds()).toEqual([]);
     expect(pause).toHaveBeenCalledTimes(2);
-    expect(pause).toHaveBeenLastCalledWith(sub, `dunning-pause:${m.id}:3`);
+    expect(pause).toHaveBeenLastCalledWith(sub, `dunning-pause:${m.id}:evt_pu_3`);
     pause.mockRestore();
     expect(await memberships.get(m.id)).toMatchObject({ status: 'paused', dunningAttempts: 3 });
     expect((await billing.get(sub)).status).toBe('paused');
@@ -328,4 +328,234 @@ describe('BillingEventsJob (T-0795)', () => {
     expect(await row('evt_note')).toMatchObject({ error: expect.stringMatching(/No membership/) });
     expect((await row('evt_note'))!.processed_at).not.toBeNull();
   });
+});
+
+describe('T-2160: the billing events of one membership are applied in the order they came (REQ-BIL-002, REQ-BIL-003)', () => {
+  /** A delivery with the provider's time (`after` seconds from NOW) and the invoice's id. */
+  const at = (id: string, type: string, after: number, object: Record<string, unknown>) => JSON.stringify({ id, object: 'event', type, created: seconds() + after, data: { object } });
+  const failedAt = (id: string, sub: string, invoice: string, after: number) => at(id, 'invoice.payment_failed', after, { id: invoice, object: 'invoice', subscription: sub, attempt_count: 1 });
+  const paidAt = (id: string, sub: string, invoice: string, after: number) => at(id, 'invoice.paid', after, { ...(JSON.parse('{"amount_paid":4900}') as Record<string, unknown>), id: invoice, object: 'invoice', subscription: sub, currency: 'usd' });
+  /** Stores `count` failed payments of subscriptions no membership is linked to, received at `receivedAt`. */
+  async function unknownEvents(count: number, receivedAt: Date) {
+    for (let i = 0; i < count; i += 1) {
+      const eventId = `evt_nobody_${String(i).padStart(4, '0')}`;
+      await store.record({ provider: 'stripe', eventId, signatureOk: true, payload: { event: { eventId, type: 'invoice.payment_failed', subscriptionId: `sub_nobody_${i}`, attempt: 1 } }, receivedAt });
+    }
+  }
+  const dropUnknown = () => db.query(`delete from ops.inbound_event where event_id like 'evt_nobody_%'`);
+  const running = async (sub: string, id: string) => {
+    expect(await memberships.get(id)).toMatchObject({ status: 'active', dunningAttempts: 0 });
+    expect((await billing.get(sub)).status).toBe('active');
+  };
+
+  it('a failed payment that errors once, then a paid one: the paid one waits, and the membership ends active with collection running', async () => {
+    const { m, sub } = await membership();
+    await deliver(failedAt('evt_o1_failed', sub, 'in_o1', 0));
+    await deliver(paidAt('evt_o1_paid', sub, 'in_o1', 10));
+    const boom = vi.spyOn(memberships, 'setStatus').mockRejectedValueOnce(new Error('database unavailable'));
+    const first = await job.run();
+    boom.mockRestore();
+    expect(first).toMatchObject({ attempted: 1, applied: 0, failed: [{ eventId: 'evt_o1_failed' }] });
+    expect(await pendingIds()).toEqual(['evt_o1_failed', 'evt_o1_paid']);
+    expect(await job.run()).toMatchObject({ applied: 2, failed: [] });
+    await running(sub, m.id);
+  });
+
+  it('the same two events in the other order of arrival are applied by the provider\'s time: active, collection running', async () => {
+    const { m, sub } = await membership();
+    await deliver(paidAt('evt_o2_a_paid', sub, 'in_o2', 10));
+    await deliver(failedAt('evt_o2_b_failed', sub, 'in_o2', 0));
+    const seen: string[] = [];
+    const spy = new BillingEventsJob(store, { onBillingEvent: (e, n) => (seen.push(e.type), dunning.onBillingEvent(e, n)) }, async () => true, () => NOW);
+    expect(await spy.run()).toMatchObject({ applied: 2, failed: [] });
+    expect(seen).toEqual(['invoice.payment_failed', 'invoice.paid']);
+    await running(sub, m.id);
+  });
+
+  it('a failed payment that arrives after its invoice\'s payment was applied is recorded and changes nothing: no notice, no pause', async () => {
+    const { m, sub } = await membership();
+    await deliver(failedAt('evt_o3_1', sub, 'in_o3_old', 0));
+    await deliver(failedAt('evt_o3_2', sub, 'in_o3_old', 1));
+    await job.run();
+    await deliver(paidAt('evt_o3_paid', sub, 'in_o3_old', 20));
+    await job.run();
+    const told = noticesFor(m.id).length;
+    const pause = vi.spyOn(billing, 'pause');
+    // Two more failures of the next invoice, then the late one of the paid invoice, which would have been the third.
+    await deliver(failedAt('evt_o3_next_1', sub, 'in_o3_new', 30));
+    await deliver(failedAt('evt_o3_next_2', sub, 'in_o3_new', 31));
+    await job.run();
+    await deliver(failedAt('evt_o3_late', sub, 'in_o3_old', 2));
+    expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
+    expect((await row('evt_o3_late'))!.processed_at).not.toBeNull();
+    expect(pause).not.toHaveBeenCalled();
+    pause.mockRestore();
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 2 });
+    expect(noticesFor(m.id)).toHaveLength(told + 2);
+  });
+
+  it('a further failure of a paused membership is recorded and changes nothing, so the payment after it is applied', async () => {
+    const { m, sub } = await membership();
+    for (const n of [1, 2, 3]) await deliver(failedAt(`evt_o8_${n}`, sub, 'in_o8', n));
+    await job.run();
+    expect((await billing.get(sub)).status).toBe('paused');
+    const told = noticesFor(m.id).length;
+    await deliver(failedAt('evt_o8_4', sub, 'in_o8', 4));
+    expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'paused', dunningAttempts: 3 });
+    expect(noticesFor(m.id)).toHaveLength(told);
+    await deliver(paidAt('evt_o8_paid', sub, 'in_o8', 5));
+    expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
+    await running(sub, m.id);
+  });
+
+  /** A stop of the worker: the billing port's keys and their answers are gone; what the provider holds stays. */
+  const restart = () => Reflect.set(billing, 'idem', new IdempotencyStore());
+  const ended = (id: string, sub: string, after: number) =>
+    store.record({ provider: 'stripe', eventId: id, signatureOk: true, payload: { event: { eventId: id, type: 'subscription.updated', subscription: { subscriptionId: sub, customerId: 'cus', planCode: 'club', status: 'cancelled', price: { minor: '4900', currency: 'USD' }, termMonths: 10, currentPeriodEnd: NOW.toISOString() }, occurredAt: new Date(NOW.getTime() + after * 1000).toISOString() } }, receivedAt: NOW });
+
+  it('a pause the provider took before a stop is done when its event is applied again, and the payment after it is applied', async () => {
+    const { m, sub } = await membership();
+    for (const n of [1, 2]) await deliver(failedAt(`evt_r1_${n}`, sub, 'in_r1', n));
+    await job.run();
+    await deliver(failedAt('evt_r1_3', sub, 'in_r1', 3));
+    const boom = vi.spyOn(memberships, 'setStatus').mockRejectedValueOnce(new Error('database unavailable'));
+    expect((await job.run()).failed).toHaveLength(1);
+    boom.mockRestore();
+    expect((await billing.get(sub)).status).toBe('paused');
+    restart();
+    await deliver(paidAt('evt_r1_paid', sub, 'in_r1', 10));
+    expect(await job.run()).toMatchObject({ applied: 2, failed: [] });
+    await running(sub, m.id);
+  });
+
+  it('a resume the provider took before a stop is done when its payment is applied again', async () => {
+    const { m, sub } = await membership();
+    for (const n of [1, 2, 3]) await deliver(failedAt(`evt_r2_${n}`, sub, 'in_r2', n));
+    await job.run();
+    await deliver(paidAt('evt_r2_paid', sub, 'in_r2', 10));
+    const boom = vi.spyOn(memberships, 'setStatus').mockRejectedValueOnce(new Error('database unavailable'));
+    expect((await job.run()).failed).toHaveLength(1);
+    boom.mockRestore();
+    expect((await billing.get(sub)).status).toBe('active');
+    restart();
+    expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
+    await running(sub, m.id);
+  });
+
+  it('a third failure of a subscription ended at the provider is done, so the cancellation behind it cancels the membership, and a later failure changes nothing', async () => {
+    const { m, sub } = await membership();
+    for (const n of [1, 2]) await deliver(failedAt(`evt_r3_${n}`, sub, 'in_r3', n));
+    await job.run();
+    await billing.cancel(sub, 'now', 'ended-at-the-provider');
+    await deliver(failedAt('evt_r3_3', sub, 'in_r3', 3));
+    await ended('evt_r3_ended', sub, 4);
+    expect(await job.run()).toMatchObject({ applied: 2, failed: [] });
+    expect((await memberships.get(m.id))!.status).toBe('cancelled');
+    const told = noticesFor(m.id).length;
+    await deliver(failedAt('evt_r3_late', sub, 'in_r3_next', 5));
+    expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
+    expect((await memberships.get(m.id))!.status).toBe('cancelled');
+    expect(noticesFor(m.id)).toHaveLength(told);
+  });
+
+  it('a second run of failures in one process pauses collection again, and the payment after it resumes', async () => {
+    const { m, sub } = await membership();
+    for (const episode of [1, 2]) {
+      for (const n of [1, 2, 3]) await deliver(failedAt(`evt_r4_${episode}_${n}`, sub, `in_r4_${episode}`, episode * 100 + n));
+      expect(await job.run()).toMatchObject({ applied: 3, failed: [] });
+      expect((await billing.get(sub)).status).toBe('paused');
+      await deliver(paidAt(`evt_r4_${episode}_paid`, sub, `in_r4_${episode}`, episode * 100 + 10));
+      expect(await job.run()).toMatchObject({ applied: 1, failed: [] });
+      await running(sub, m.id);
+    }
+  });
+
+  it('subscriptions with many events waiting behind a failing one leave places for the others', async () => {
+    const healthy = await membership();
+    const stuck = Array.from({ length: 8 }, (_, i) => `sub_stuck_${i}`);
+    for (const [s, sub] of stuck.entries()) {
+      await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('membership', $1, 'stripe', $2)`, [uuidv7(), sub]);
+      for (let i = 0; i < 20; i += 1) {
+        const eventId = `evt_stuck_${s}_${String(i).padStart(2, '0')}`;
+        await store.record({ provider: 'stripe', eventId, signatureOk: true, payload: { event: { eventId, type: 'invoice.payment_failed', subscriptionId: sub, attempt: 1 } }, receivedAt: new Date(NOW.getTime() - 3_600_000 + i * 1000) });
+      }
+    }
+    await unknownEvents(60, new Date(NOW.getTime() - 3_600_000));
+    await deliver(failedAt('evt_r5_healthy', healthy.sub, 'in_r5', 0));
+    const failing = new BillingEventsJob(store, { onBillingEvent: (e, n) => (e.eventId.startsWith('evt_stuck_') ? Promise.reject(new Error('still failing')) : dunning.onBillingEvent(e, n)) }, async () => true, () => NOW);
+    const r = await failing.run();
+    await db.query(`delete from ops.inbound_event where event_id like 'evt_stuck_%'`);
+    await db.query(`delete from ops.external_ref where external_id like 'sub_stuck_%'`);
+    await dropUnknown();
+    expect(r.applied).toBe(1);
+    expect((await memberships.get(healthy.m.id))!.status).toBe('past_due');
+  }, 60_000);
+
+  it('two subscriptions do not wait for each other', async () => {
+    const a = await membership();
+    const b = await membership();
+    await deliver(failedAt('evt_o4_a', a.sub, 'in_o4_a', 0));
+    await deliver(failedAt('evt_o4_b', b.sub, 'in_o4_b', 5));
+    const boom = vi.spyOn(memberships, 'setStatus').mockRejectedValueOnce(new Error('database unavailable'));
+    const r = await job.run();
+    boom.mockRestore();
+    expect(r).toMatchObject({ applied: 1, failed: [{ eventId: 'evt_o4_a' }] });
+    expect((await memberships.get(b.m.id))!.status).toBe('past_due');
+    await job.run();
+    expect(await pendingIds()).toEqual([]);
+  });
+
+  it('an event that keeps failing holds only its own subscription, however many wait behind it', async () => {
+    const stuck = await membership();
+    const other = await membership();
+    for (let i = 0; i < 250; i += 1) {
+      const eventId = `evt_o5_${String(i).padStart(4, '0')}`;
+      await store.record({ provider: 'stripe', eventId, signatureOk: true, payload: { event: { eventId, type: 'invoice.payment_failed', subscriptionId: stuck.sub, attempt: 1, occurredAt: new Date(NOW.getTime() + i * 1000).toISOString() } }, receivedAt: NOW });
+    }
+    await deliver(failedAt('evt_o5_other', other.sub, 'in_o5', 3600));
+    const tried: string[] = [];
+    const failing = new BillingEventsJob(store, { onBillingEvent: (e, n) => (tried.push(e.eventId), e.eventId === 'evt_o5_0000' ? Promise.reject(new Error('still failing')) : dunning.onBillingEvent(e, n)) }, async () => true, () => NOW);
+    expect(await failing.run()).toMatchObject({ applied: 1, failed: [{ eventId: 'evt_o5_0000' }] });
+    expect(tried).toEqual(['evt_o5_0000', 'evt_o5_other']);
+    await db.query(`delete from ops.inbound_event where event_id like 'evt_o5_0%'`);
+  });
+
+  it('300 events of unknown subscriptions take a quarter of a run\'s places, and one of a known subscription is applied in the first run', async () => {
+    const { m, sub } = await membership();
+    await unknownEvents(300, new Date(NOW.getTime() - 3_600_000));
+    await deliver(failedAt('evt_o6_known', sub, 'in_o6', 0));
+    const r = await job.run();
+    expect(r).toMatchObject({ attempted: 51, applied: 1, skipped: 0, unknown: 300 });
+    expect(r.failed).toHaveLength(50);
+    expect((await memberships.get(m.id))!.status).toBe('past_due');
+    await dropUnknown();
+  }, 60_000);
+
+  it('one unknown subscription with many events leaves the unknown places to the others', async () => {
+    const record = (eventId: string, subscriptionId: string, agoMs: number) =>
+      store.record({ provider: 'stripe', eventId, signatureOk: true, payload: { event: { eventId, type: 'invoice.payment_failed', subscriptionId, attempt: 1 } }, receivedAt: new Date(NOW.getTime() - agoMs) });
+    for (let i = 0; i < 60; i += 1) await record(`evt_nobody_many_${String(i).padStart(2, '0')}`, 'sub_nobody_many', 3_600_000);
+    await record('evt_nobody_other', 'sub_nobody_other', 1_800_000);
+    const r = await job.run();
+    await dropUnknown();
+    expect(r.failed.map((f) => f.eventId)).toEqual(['evt_nobody_many_00', 'evt_nobody_other']);
+  });
+
+  it('the lag counts events of unknown subscriptions only after their 24 hours', async () => {
+    const { sub } = await membership();
+    const receivedAt = new Date(NOW.getTime() - 3_600_000);
+    await unknownEvents(300, receivedAt);
+    expect((await job.run()).lagMs).toBe(0);
+    expect(await store.lagMs(NOW)).toBe(0);
+    // A known subscription's event that is still pending counts from the moment it came.
+    await deliver(failedAt('evt_o7_known', sub, 'in_o7', 0));
+    const down = new BillingEventsJob(store, { onBillingEvent: () => Promise.reject(new Error('down')) }, async () => true, () => new Date(NOW.getTime() + 60_000));
+    expect((await down.run()).lagMs).toBe(60_000);
+    await job.run();
+    // Past their 24 hours they count, from the moment they came: this run gives up 50 and the rest are the lag.
+    const after = await lateJob.run();
+    expect(after).toMatchObject({ skipped: 50, unknown: 250, lagMs: LATER.getTime() - receivedAt.getTime() });
+    await dropUnknown();
+  }, 60_000);
 });

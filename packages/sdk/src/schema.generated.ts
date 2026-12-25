@@ -2205,7 +2205,7 @@ export interface paths {
         };
         /**
          * Apple or Google sends the browser back here; it is redirected on to the app with a one-time code
-         * @description REQ-AUTH-004 (T-1916). Public: the one redirect address registered at both providers, so the caller is a browser and the answer is a redirect, never tokens. Every query parameter is optional on purpose: a missing or malformed one is a refusal like any other. The state is good once. The answer is a 302 to the fixed address `zuz://auth/social`: `?code=` with a one-time code valid 60 seconds, for `exchangeSocialSignIn` (or `completeMySocialLink`, when the flow began there); `?error=cancelled` when the person cancelled; `?error=unavailable` for an outage; `?error=refused` for everything else. No address, subject or reason is in it. Not a redirect: 404 FEATURE_OFF while the feature is off or not configured, and 429 RATE_LIMITED past a per-address limit of its own.
+         * @description REQ-AUTH-004 (T-1916). Public: the one redirect address registered at both providers, so the caller is a browser and the answer is a redirect, never tokens. Every query parameter is optional on purpose: a missing or malformed one is a refusal like any other. The state is good once. The answer is a 302 to the fixed address `https://zuzime.com/auth/social`, which the verified app claims (T-2129): `?code=` with a one-time code valid 60 seconds, for `exchangeSocialSignIn` (or `completeMySocialLink`, when the flow began there); `?error=cancelled` when the person cancelled; `?error=unavailable` for an outage; `?error=refused` for everything else. No address, subject or reason is in it. Not a redirect: 404 FEATURE_OFF while the feature is off or not configured, and 429 RATE_LIMITED past a per-address limit of its own.
          */
         readonly get: operations["socialCallback"];
         readonly put?: never;
@@ -4103,7 +4103,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Close the account, refunding what remains to where it came from
-         * @description REQ-WAL-005. Every purse is emptied by refunds against the member's loads before the account closes; holds or an overdrawn purse block it. An open per-diem account, or per-diem money in flight, blocks it with PER_DIEM_OPEN until staff close the account at the bank (REQ-WAL-010). Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Idempotent.
+         * @description REQ-WAL-005. Every purse is emptied by refunds against the member's loads before the account closes; holds or an overdrawn purse block it. An open per-diem account, or per-diem money in flight, blocks it with PER_DIEM_OPEN until staff close the account at the bank (REQ-WAL-010). The only active admin of an institution is blocked with LAST_INSTITUTION_ADMIN until another admin is named (REQ-INS-020). Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Idempotent.
          */
         readonly post: operations["closeAccount"];
         readonly delete?: never;
@@ -6549,7 +6549,7 @@ export interface components {
                 readonly holds: components["schemas"]["Money"];
             }[];
             /** @enum {string} */
-            readonly blockedReason?: "HOLDS_OUTSTANDING" | "OVERDRAWN" | "NO_REFUND_SOURCE" | "REFUND_FAILED" | "PER_DIEM_OPEN";
+            readonly blockedReason?: "HOLDS_OUTSTANDING" | "OVERDRAWN" | "NO_REFUND_SOURCE" | "REFUND_FAILED" | "PER_DIEM_OPEN" | "LAST_INSTITUTION_ADMIN";
             /** Format: date-time */
             readonly closedAt?: string;
             readonly refunds: readonly {

@@ -413,3 +413,27 @@ describe('T-1965: the reserve is taken only while the conversion is submitted', 
     expect(await journals(reserveKey('cl-dead-key'))).toBe(0);
   });
 });
+
+describe('TST-LED-001: a filled conversion whose fee rounds to zero (T-2156)', () => {
+  it('is finished by the sweep, once: the settle journal has no fee leg and the reserve closes', async () => {
+    await fresh();
+    // Ten cents at 3.71: 37 agorot, of which the default 0.75 % rounds to nothing.
+    const q = await svc.quote(member, { from: { minor: '10', currency: 'USD' }, to: 'ILS' }, 'cl-nofee-q', now);
+    expect(q.markup.minor).toBe('0');
+    const before = await usd();
+    host.simulators.fx.setOutage({ convert: 'after-fill' });
+    expect(await outcome(run(q.quoteId, 'cl-nofee-key'))).toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    host.simulators.fx.setOutage({ convert: false });
+    const sweep = async (ms: number) => (await svc.voidStale(at(ms))).filter((t) => t.idempotencyKey === 'cl-nofee-key').map((t) => t.state);
+    expect(await sweep(STALE_CONVERSION_MS + 1)).toEqual(['settled']);
+    expect(await sweep(2 * STALE_CONVERSION_MS)).toEqual([]);
+    expect([await journals(settleKey('cl-nofee-key')), await journals(unreserveKey('cl-nofee-key')), await usd()]).toEqual([1, 0, before - 10n]);
+    const legs = await db.query<{ type: string; currency: string; amount: string }>(`select a.type::text, p.currency::text, p.amount_minor::text as amount from ledger.posting p join ledger.account a on a.id = p.account_id join ledger.journal j on j.id = p.journal_id where j.idempotency_key = $1 order by p.currency::text, a.type::text`, [settleKey('cl-nofee-key')]);
+    expect(legs.rows.map((l) => [l.type, l.currency, l.amount])).toEqual([
+      ['fx_position', 'ILS', '37'],
+      ['wallet', 'ILS', '-37'],
+      ['fx_position', 'USD', '-10'],
+      ['pending', 'USD', '10'],
+    ]);
+  });
+});

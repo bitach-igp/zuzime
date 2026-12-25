@@ -21,6 +21,8 @@ import { STEP_UP_TTL_MS } from './step-up.ts';
 import { generateSigningKey } from './tokens.ts';
 
 const T0 = new Date('2026-12-22T09:00:00Z');
+/** The one address every outcome goes to (T-2129): the https one the app claims. */
+const RETURN = 'https://zuzime.com/auth/social';
 const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
 const base = new StaticFlags();
 let on = true;
@@ -121,6 +123,19 @@ describe('linking (T-1918, TST-AUTH-013)', () => {
     expect(await app.services.socialLinks.takeForRevoke(m.partyId, 'apple')).toBe(provider === 'apple' ? `rt_apple_${m.name}` : undefined);
     expect(await flowsOf(m.partyId)).toBe(0);
     expect(await cases(m.partyId)).toEqual([]);
+  });
+
+  it('every outcome of a link comes back to the one https address, with one code or one error (T-2129)', async () => {
+    const m = await member();
+    const ends = async (query: Record<string, string>) => {
+      const r = await socialBrowser(app).callback({ state: (await m.app.started('apple')).state, ...query });
+      expect(r).toMatchObject({ status: 302, headers: { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' } });
+      return r.headers!['location'];
+    };
+    expect(await ends({ code: `ok:${m.name}` })).toMatch(/^https:\/\/zuzime\.com\/auth\/social\?code=[A-Za-z0-9_-]{43}$/);
+    expect(await ends({ error: 'access_denied' })).toBe(`${RETURN}?error=cancelled`);
+    expect(await ends({ code: 'outage' })).toBe(`${RETURN}?error=unavailable`);
+    expect(await ends({ code: 'declined' })).toBe(`${RETURN}?error=refused`);
   });
 
   it("the start answers the provider's address and stores a flow of this member, session and device, outside any transaction", async () => {
@@ -330,14 +345,14 @@ describe('the Apple token of a link that is not made is revoked (T-1918, TST-AUT
     const real = idp().exchangeCode.bind(idp());
     const [flow, late] = [await m.app.started('apple'), await slow.app.started('apple')];
     const swap = vi.spyOn(idp(), 'exchangeCode').mockImplementationOnce(async (...a) => (await app.services.identity.dropSocialFlows(m.partyId), real(...a)));
-    expect((await socialBrowser(app).callback({ state: flow.state, code: `ok:${m.name}` })).headers!['location']).toBe('zuz://auth/social?error=refused');
+    expect((await socialBrowser(app).callback({ state: flow.state, code: `ok:${m.name}` })).headers!['location']).toBe(`${RETURN}?error=refused`);
     expect(revokes.tokens()).toEqual([`rt_apple_${m.name}`]);
 
     const { identity, tokens, clock, authEvents, socialLinks, revoker } = app.services;
     const social = new SocialFlows({ flags, port: idp, identity, tokens, clock, events: authEvents, links: socialLinks, revoker: () => revoker, callbackUrl: SOCIAL_TEST.callbackUrl, providerWaitMs: 20 });
     let arrive = (_: FederatedIdentity): void => undefined;
     swap.mockReturnValueOnce(new Promise((resolve) => (arrive = resolve)));
-    expect(await social.callback({ state: late.state, code: 'ok:late' })).toBe('zuz://auth/social?error=unavailable');
+    expect(await social.callback({ state: late.state, code: 'ok:late' })).toBe(`${RETURN}?error=unavailable`);
     arrive({ provider: 'apple', subject: 'apple:late', refreshToken: 'rt_apple_late' });
     await vi.waitFor(() => expect(revokes.tokens()).toEqual([`rt_apple_${m.name}`, 'rt_apple_late']));
     await vi.waitFor(async () => expect((await cases(slow.partyId)).map((x) => x.status)).toEqual(['resolved']));

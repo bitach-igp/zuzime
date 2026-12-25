@@ -81,6 +81,9 @@ export const METRIC_DEFS = {
   // Handed back without a request because the signing secret could not be read (T-1992, RUN-05): a rising count is an outage of the secret store.
   'webhook.delivery_deferred': { unit: 'Count', dimensions: [] },
   'webhook.claim_failed': { unit: 'Count', dimensions: [] },
+  // A stored notice whose try failed, or that was dropped undelivered (T-2153), counted by the worker's release run; one the member turned off is not
+  // counted. No dimensions (the template is in the log line). No alarm here.
+  'notice.failed': { unit: 'Count', dimensions: [] },
 } as const satisfies Record<string, MetricDef>;
 export type MetricName = keyof typeof METRIC_DEFS;
 

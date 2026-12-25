@@ -11,7 +11,7 @@
     "defaultProd": false,
     "owner": "Zvi",
     "gates": "Sign in with Apple + Google (both or neither)",
-    "turnOnTrigger": "ADR-004 accepted; SIWA key rotation job live"
+    "turnOnTrigger": "ADR-004 accepted; SIWA key rotation job live; T-2128 and T-2129 merged; the published association files checked on a real iPhone and a real Android phone with a build from the store"
   },
   {
     "key": "auth.orgSso",

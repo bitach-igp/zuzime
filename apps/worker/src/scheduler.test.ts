@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cycle, CYCLE_BUCKET_MS, cycleBucket, type CycleLog, daily, type DailyJob, IDLE, israelClock, type Job, type JobLock, noLock, type RunLog, Scheduler } from './scheduler.ts';
+import { createLogger, JOB_COUNT_FIELDS, type LogFields } from '@zuz/domain';
+import { COUNTS, cycle, CYCLE_BUCKET_MS, cycleBucket, type CycleLog, daily, type DailyJob, IDLE, israelClock, type Job, type JobLock, noLock, type RunLog, Scheduler } from './scheduler.ts';
 
 type Line = { event: string; fields: Record<string, string | number | boolean> };
 
@@ -315,7 +316,7 @@ describe('daily jobs at Israel wall-clock times (T-0023)', () => {
     await runFor('2026-10-19T23:29:00Z', 2, job, runs, log);
     expect(job.runs).toEqual(['2026-10-19T23:30:00.000Z', '2026-10-19T23:31:00.000Z']);
     expect(lines.map((l) => l.event)).toEqual(['job_failed', 'job_ran']);
-    expect(lines[0]!.fields).toMatchObject({ job: 'balance-proof', error: 'Error', code: '57014' });
+    expect(lines[0]!.fields).toMatchObject({ job: 'balance-proof', error: 'Error', code: '57-014' });
     expect([...runs.rows.keys()]).toEqual(['balance-proof@2026-10-20']);
   });
 
@@ -450,5 +451,52 @@ describe('cycle jobs: once per 6-hour bucket (T-1465, TST-LED-004)', () => {
     await a.job.runNow!();
     expect(a.runs).toBe(2);
     expect(log.rows.size).toBe(1);
+  });
+});
+
+// ---- T-2153 (TST-ADM-005): what a job line says, as the logger prints it ---------------------------------------------------
+describe('a job line through the logger (T-2153, TST-ADM-005)', () => {
+  beforeEach(() => vi.useFakeTimers({ now: 0 }));
+  afterEach(() => vi.useRealTimers());
+
+  /** Runs each job once with the worker's logger as the sink. */
+  async function printed(jobs: Job[]): Promise<Record<string, unknown>[]> {
+    const lines: string[] = [];
+    const logger = createLogger({ service: 'worker', write: (l) => lines.push(l) });
+    const s = new Scheduler(jobs, noLock, (event, fields) => logger(event, fields as LogFields));
+    s.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await s.stop();
+    return lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+  }
+  const job = (name: string, run: () => Promise<unknown>): Job => ({ name, scope: 'club', everyMs: 60_000, run });
+
+  it('the scheduler and the logger hold one list of counts', () => {
+    expect([...COUNTS].sort()).toEqual([...JOB_COUNT_FIELDS].sort());
+  });
+
+  it('prints each count and the reason word', async () => {
+    const counts = Object.fromEntries(COUNTS.map((name, i) => [name, i + 1]));
+    const [line] = await printed([job('all', async () => ({ ...counts, skipped: 'flag_off' }))]);
+    expect(line).toMatchObject({ event: 'job_ran', job: 'all', ...counts, skipped: 'flag_off' });
+    expect(line).not.toHaveProperty('dropped');
+  });
+
+  it("leaves out a text or an object under a count's name", async () => {
+    const lines = await printed([job('text', async () => Object.fromEntries(COUNTS.map((name) => [name, 'free text']))), job('object', async () => Object.fromEntries(COUNTS.map((name) => [name, [{ id: 'x' }]])))]);
+    expect(lines).toHaveLength(2);
+    for (const line of lines) expect(Object.keys(line).sort()).toEqual(['at', 'event', 'job', 'level', 'ms', 'service']);
+  });
+
+  it.each([
+    ['23505', '23-505'],
+    ['40001', '40-001'],
+    ['42P01', '42-P01'],
+    ['P0001', 'P0-001'],
+    ['EPIPE', 'EPIPE'],
+    ['PROVIDER_UNAVAILABLE', 'PROVIDER_UNAVAILABLE'],
+  ])('a failed job with the error code %s prints %s', async (code, shown) => {
+    const [line] = await printed([job('broken', () => Promise.reject(Object.assign(new Error('not printed'), { code })))]);
+    expect(line).toMatchObject({ event: 'job_failed', job: 'broken', error: 'Error', code: shown });
   });
 });
