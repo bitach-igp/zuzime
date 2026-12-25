@@ -4,7 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ERROR_CODES } from '@zuz/domain';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
-import type { AddonOrder, AddonOrderDetail, CatalogueItem, ClubApi, EsimUsageApi } from '../../src/api.ts';
+import type { AddonOrder, AddonOrderDetail, CatalogueItem, ClubApi } from '../../src/api.ts';
 import { fakeDevice, supportsOneTapInstall } from '../../src/device.ts';
 import { recordingOpener } from '../../src/linking.ts';
 import { t } from '../../src/i18n.ts';
@@ -60,20 +60,19 @@ function fakeClub(opts: { empty?: boolean; fail?: boolean; fulfil?: 'now' | 'lat
       return { ...made, kind: 'esim', title: items.find((i) => i.sku === made.sku)!.title, createdAt: '2026-11-01T09:00:00Z', updatedAt: '2026-11-01T09:00:00Z' };
     },
   };
-  const esim: EsimUsageApi = { getUsage: async (iccid) => ({ iccid, usedMb: 4200, totalMb: 5120, expiresAt: '2026-11-05T09:00:00Z' }) };
-  return { club, esim, orders };
+  return { club, orders };
 }
 
 const now = () => new Date('2026-11-01T09:00:00Z');
 beforeEach(() => unansweredAsks.clear());
 
 function setup(clubOpts: Parameters<typeof fakeClub>[0] = {}, device = fakeDevice()) {
-  const { club, esim, orders } = fakeClub(clubOpts);
+  const { club, orders } = fakeClub(clubOpts);
   const opener = recordingOpener();
   const router = memoryRouter('/club/esim');
   let n = 0;
-  const model = createEsimModel({ club, esim, device, opener, router, now, newKey: () => `key-${++n}` });
-  const create = () => createEsimModel({ club, esim, device, opener, router, now, newKey: () => `key-${++n}` });
+  const model = createEsimModel({ club, device, opener, router, now, newKey: () => `key-${++n}` });
+  const create = () => createEsimModel({ club, device, opener, router, now, newKey: () => `key-${++n}` });
   return { model, create, orders, opener, router, device };
 }
 
@@ -337,7 +336,7 @@ describe('T-1962 any order of presses, answers and leavings', () => {
               });
             }),
         } as unknown as ClubApi;
-        const model = createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(at), newKey: () => `key-${++keys}`, asks });
+        const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now: () => new Date(at), newKey: () => `key-${++keys}`, asks });
         current = { id, model, leave: model.attach() };
         await model.loadPlans();
         render();
@@ -412,7 +411,7 @@ describe('T-1962 any order of presses, answers and leavings', () => {
             if (how !== 'lost' && made?.state === 'fulfilled') {
               counts.opened += 1;
               installed.delete(made.id);
-              const install = createEsimModel({ club: {} as ClubApi, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim/install'), now: () => new Date(at), newKey: () => 'k', asks });
+              const install = createEsimModel({ club: {} as ClubApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim/install'), now: () => new Date(at), newKey: () => 'k', asks });
               install.watch(made.id);
               expect(install.store.get().order?.id, why()).toBe(made.id);
               if (random() < 0.3) {
@@ -485,7 +484,7 @@ describe('TST-ESIM-001 the price after credit is the server\'s (T-1835, REQ-ESIM
       createAddonOrder: async () => ({ id: 'o1', sku: 'p', state: opts.order?.state ?? 'fulfilled', price: usd(opts.order!.price), creditApplied: usd(opts.order!.credit), fulfilment: { iccid: '899', installUrl: INSTALL } }),
       getAddonOrder: () => new Promise(() => undefined),
     } as unknown as ClubApi;
-    const fresh = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now, newKey: () => 'key-1' });
+    const fresh = () => createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router: memoryRouter('/club/esim'), now, newKey: () => 'key-1' });
     return { model: fresh(), fresh };
   }
   async function checkout(item: Partial<CatalogueItem>) {
@@ -571,7 +570,7 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
 
   /** A checkout for one plan; the first order call is refused with `code`. */
   async function checkout(code: 'CONSENT_REQUIRED' | 'RECOVERY_HOLD', refusals: Refusals | undefined, onOrder: () => void = () => {}) {
-    const { club, esim, orders } = fakeClub();
+    const { club, orders } = fakeClub();
     const sent: string[] = [];
     let n = 0;
     const router = memoryRouter('/club/esim');
@@ -584,7 +583,7 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
         return club.createAddonOrder(input, key);
       },
     };
-    const model = createEsimModel({ club: api, esim, device: fakeDevice(), opener: recordingOpener(), router, now, newKey: () => `key-${++n}`, asks: createUnansweredAsks(), ...(refusals ? { refusals } : {}) });
+    const model = createEsimModel({ club: api, device: fakeDevice(), opener: recordingOpener(), router, now, newKey: () => `key-${++n}`, asks: createUnansweredAsks(), ...(refusals ? { refusals } : {}) });
     await model.loadPlans();
     model.select('esim-il-20gb-30d');
     const kept = () => {
@@ -667,7 +666,7 @@ describe('TST-ESIM-001 the install screen follows the order (T-1836, REQ-ESIM-00
       },
     } as unknown as ClubApi;
     const router = memoryRouter('/club/esim/install?order=ord-1');
-    const create = () => createEsimModel({ club, esim: {} as EsimUsageApi, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(), newKey: () => 'key-1' });
+    const create = () => createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(), newKey: () => 'key-1' });
     return { answer, reads, router, create, model: create() };
   }
   const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
