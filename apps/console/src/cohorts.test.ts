@@ -34,6 +34,7 @@ describe('T-0637 I03 cohorts', () => {
 
   it('refusals read as sentences; each cohort opens I04 filtered to it', () => {
     for (const code of ['VALIDATION_FAILED', 'NOT_FOUND', 'INTERNAL']) for (const locale of ['en', 'he'] as const) expect(COPY[locale][errorKey(code)]).toMatch(/\.$/);
+    expect(errorKey('UNAUTHENTICATED')).toBe('error.signedOut');
     expect(rosterHref({ id: '0190a0a0-0000-7000-8000-000000000001' })).toBe('/roster?cohort=0190a0a0-0000-7000-8000-000000000001');
   });
 });

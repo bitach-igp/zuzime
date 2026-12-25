@@ -43,6 +43,7 @@ describe('T-0639 I04 roster', () => {
     expect(balanceText({ ...avi, balances: [] }, 'en')).toBe('');
     expect(cardKey(avi)).toBe('roster.card.frozen');
     for (const code of ['NOT_FOUND', 'VALIDATION_FAILED', 'FORBIDDEN', 'INTERNAL']) for (const locale of ['en', 'he'] as const) expect(COPY[locale][errorKey(code)]).toMatch(/\.$/);
+    expect(errorKey('UNAUTHENTICATED')).toBe('error.signedOut');
   });
 });
 

@@ -52,10 +52,11 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
     device: request.cookies.get(DEVICE_COOKIE)?.value,
   });
   const goTo = (path: string) => NextResponse.redirect(new URL(path, request.nextUrl.origin), { status: 303 });
-  // The invite button's own post goes on when the session has ended, so that the action can say so.
-  const inviteAction = pathname === STAFF_INVITE_PATH && request.method === 'POST' && request.headers.has('next-action');
+  // A server action's own post goes on when the session has ended, so that the action can say so (T-2210). The action gets the
+  // signed-out landing and no token.
+  const signedOutAction = landing.kind === 'signed_out' && request.method === 'POST' && request.headers.has('next-action');
   let res: NextResponse;
-  if (landing.kind === 'signed_out' && !inviteAction) {
+  if (landing.kind === 'signed_out' && !signedOutAction) {
     res = goTo('/sign-in');
   } else if (landing.kind !== 'signed_out' && pathname === '/' && request.method === 'GET' && isInviteToken(request.cookies.get(INVITE_COOKIE)?.value)) {
     // Sign-in ends at the landing; a waiting invite is the one place it goes on to.
@@ -67,7 +68,9 @@ export default async function proxy(request: NextRequest): Promise<NextResponse>
     if (access) headers.set(ACCESS_HEADER, access);
     res = NextResponse.next({ request: { headers } });
   }
-  for (const c of cookieWrites(write, cfg.CONSOLE_ENVIRONMENT, new Date())) res.cookies.set(c.name, c.value, c.options);
+  // Nothing is written on that post: a cookie write makes the browser load the page again, which goes to the sign-in and takes the
+  // action's words with it. The next page load clears the ended pair.
+  for (const c of cookieWrites(signedOutAction ? undefined : write, cfg.CONSOLE_ENVIRONMENT, new Date())) res.cookies.set(c.name, c.value, c.options);
   return guarded(res);
 }
 

@@ -135,7 +135,7 @@ export async function createSchedule(d: ScheduleDeps, draft: ScheduleDraft, mark
 /** Finance stops a schedule (T-1812); the console offers it to nobody else, and the API decides. */
 export const canStop = (role: Role): boolean => role === 'finance';
 
-export type StopOutcome = { kind: 'stopped' | 'running' | 'forbidden' | 'off' | 'refused' | 'unknown' };
+export type StopOutcome = { kind: 'stopped' | 'running' | 'forbidden' | 'off' | 'signed_out' | 'refused' | 'unknown' };
 
 const RUN_IN_PROGRESS: NonNullable<components['responses']['AllowanceStopRefused']['content']['application/problem+json']['reason']> = 'run_in_progress';
 
@@ -143,6 +143,7 @@ const RUN_IN_PROGRESS: NonNullable<components['responses']['AllowanceStopRefused
 export function stopRefusal(e: unknown): StopOutcome {
   if (!(e instanceof ApiError) || e.status >= 500 || e.status === 408) return { kind: 'unknown' };
   if (e.code === 'FEATURE_OFF') return { kind: 'off' };
+  if (e.code === 'UNAUTHENTICATED') return { kind: 'signed_out' };
   if (e.code === 'FORBIDDEN' || e.code === 'NOT_FOUND') return { kind: 'forbidden' };
   return { kind: e.status === 409 && e.problem['reason'] === RUN_IN_PROGRESS ? 'running' : 'refused' };
 }
@@ -151,6 +152,7 @@ export const STOP_PROBLEM: Record<Exclude<StopOutcome['kind'], 'stopped'>, CopyK
   running: 'allowances.stop.running',
   forbidden: 'error.forbidden',
   off: 'allowances.off',
+  signed_out: 'error.signedOut',
   refused: 'allowances.stop.refused',
   unknown: 'allowances.stop.unknown',
 };

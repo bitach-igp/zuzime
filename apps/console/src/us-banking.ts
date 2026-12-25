@@ -140,6 +140,8 @@ export async function submitCancel(d: UsBankingDeps, requestId: string): Promise
  */
 export function errorKey(code: string, during: 'page' | 'fund' = 'page'): CopyKey {
   switch (code) {
+    case 'UNAUTHENTICATED':
+      return 'error.signedOut';
     case 'FEATURE_OFF':
       return during === 'fund' ? 'usbank.fund.off' : 'usbank.off';
     case 'QUOTE_EXPIRED':

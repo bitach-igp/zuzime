@@ -12,9 +12,9 @@ export function PerDiem({ locale, memberId }: { locale: Locale; memberId: string
   const [busy, setBusy] = useState(false);
   if (answer?.kind === 'hidden') return null;
   const line = answer ? lineOf(answer, locale) : undefined;
-  // An unknown outcome stands, with its key, until the API says what happened: neither "try again" nor a refusal made here replaces it.
+  // An unknown outcome stands, with its key, until the API says what happened: neither "try again", "sign in again" nor a refusal made here replaces it.
   const show = (a: PerDiemAnswer, fromApi: boolean) => {
-    if (answer?.kind === 'unknown' && (!fromApi || a.kind === 'retry')) return;
+    if (answer?.kind === 'unknown' && (!fromApi || a.kind === 'retry' || a.kind === 'signed_out')) return;
     setAnswer(a);
     if (settled(a)) setPress(undefined);
   };
@@ -22,15 +22,16 @@ export function PerDiem({ locale, memberId }: { locale: Locale; memberId: string
     setBusy(true);
     const p = pressFor(press, memberId, () => crypto.randomUUID());
     setPress(p);
-    const passed = await passkeyStepUp().catch(() => false);
+    let ended = false;
+    const passed = await passkeyStepUp(() => (ended = true)).catch(() => false);
     if (!passed) {
-      show({ kind: 'retry' }, false);
+      show({ kind: ended ? 'signed_out' : 'retry' }, false);
       setBusy(false);
       return;
     }
     try {
       const r = await openPerDiem(memberId, p.key);
-      show(r.ok ? r.value : { kind: r.code === 'FORBIDDEN' ? 'gone' : 'retry' }, r.ok);
+      show(r.ok ? r.value : { kind: r.code === 'UNAUTHENTICATED' ? 'signed_out' : r.code === 'FORBIDDEN' ? 'gone' : 'retry' }, r.ok);
     } catch {
       show({ kind: 'unknown' }, false);
     }

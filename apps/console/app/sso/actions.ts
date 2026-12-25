@@ -21,6 +21,7 @@ function errorOf(e: unknown): SsoError {
 /** A link start's answers, by status; an outage as `errorOf` has it. */
 function linkErrorOf(e: unknown): LinkError {
   const status = statusOf(e);
+  if (codeOf(e) === 'UNAUTHENTICATED') return 'signed_out';
   if (status === 404) return 'off';
   if (status === 409) return 'already';
   if (status === 429) return 'tooMany';
@@ -72,6 +73,7 @@ export async function startSso(institutionId: string, challenge: string): Promis
 export async function startSsoLink(challenge: string): Promise<SsoResult<{ url: string }, LinkError>> {
   if (typeof challenge !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(challenge)) return { ok: false, error: 'refused' };
   const { landing, access } = await requestContext();
+  if (landing.kind === 'signed_out') return { ok: false, error: 'signed_out' };
   if (landing.kind !== 'dashboard' || !access) return { ok: false, error: 'refused' };
   const cfg = getConfig();
   const stepUp = (await cookies()).get(STEP_UP_COOKIE)?.value;
