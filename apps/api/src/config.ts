@@ -15,6 +15,7 @@ import { FX_SECOND_PROVIDERS } from '@zuz/simulators';
 import { createPrivateKey } from 'node:crypto';
 import type { JWK } from 'jose';
 import { z } from 'zod';
+import { loadNoticeCopy, templatesFor } from './notify/copy.ts';
 import { isHttpsOrigin } from './web-links.ts';
 
 const jwksJson = z.string().transform((raw, ctx): JWK[] => {
@@ -749,6 +750,23 @@ const FUNDING_ONLY_KEYS = FUNDING_CROWDED_KEYS.slice(2);
 /** The staff mails `StaffAuthService`, `TeamService` and the worker's founding alert send to `STAFF_ALERT_EMAIL` (T-1627). A test scans the sources so this list cannot lag. */
 export const STAFF_MAIL_TEMPLATES = ['zuz_staff.sign_in_failures', 'zuz_staff.suspended', 'zuz_staff.founding_issued'] as const;
 
+/**
+ * T-2174: the notice templates a provider's map may leave out, each beside the flag that is off while no process can send it (`{ template: flag }`).
+ * A closed list: a name is left out here and nowhere else. `config.test.ts` fails for a name the copy no longer has and for a flag that is not off.
+ */
+export const TEMPLATES_LEFT_OUT: Readonly<Record<string, string>> = {};
+
+/** The names of the copy that a provider's map has to hold and does not. The one-time code has its own rule, beside the leg that sends it. */
+export const absentTemplates = (names: readonly string[], map: object, leftOut = TEMPLATES_LEFT_OUT): string[] =>
+  names.filter((n) => n !== AUTH_OTP_TEMPLATE && !Object.hasOwn(map, n) && !Object.hasOwn(leftOut, n));
+
+/** Each notice channel: the key that chooses its provider, its name in the copy, and each real provider's template map. */
+const NOTICE_MAPS = [
+  { port: 'PROVIDER_NOTIFY_SMS', channel: 'sms', maps: { twilio: 'TWILIO_TEMPLATES', 'eum-sms': 'EUM_SMS_TEMPLATES' } },
+  { port: 'PROVIDER_NOTIFY_EMAIL', channel: 'email', maps: { postmark: 'POSTMARK_TEMPLATES', ses: 'SES_TEMPLATES' } },
+  { port: 'PROVIDER_NOTIFY_PUSH', channel: 'push', maps: { expo: 'EXPO_TEMPLATES' } },
+] as const;
+
 const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
   const c = cfg as {
     PROVIDER_MODE_DEFAULT: string;
@@ -794,6 +812,16 @@ const processRules = (cfg: unknown, ctx: z.RefinementCtx) => {
       const absent = STAFF_MAIL_TEMPLATES.filter((n) => !Object.hasOwn(map, n));
       if (absent.length > 0) ctx.addIssue({ code: 'custom', path: [mapKey], message: `required while STAFF_ALERT_EMAIL is set: missing the staff mail template(s) ${absent.join(', ')}` });
     }
+  }
+  // T-2174 (REQ-NOT-001, REQ-AUTH-008): a template that a bound provider's map lacks fails at send time, so the map holds every name the copy has
+  // for its channel. A channel on the simulator has no map and asks for nothing. Names and settings only in the message, never a template.
+  for (const { port, channel, maps } of NOTICE_MAPS) {
+    const provider = c[port] as string;
+    const mapKey = (maps as Readonly<Record<string, string>>)[provider];
+    const map = mapKey === undefined ? undefined : (c[mapKey] as object | undefined);
+    if (mapKey === undefined || map === undefined) continue;
+    const absent = absentTemplates(templatesFor(loadNoticeCopy(), channel), map);
+    if (absent.length > 0) ctx.addIssue({ code: 'custom', path: [mapKey], message: `required while ${port}=${provider}: missing the notice template(s) ${absent.join(', ')}` });
   }
   try {
     parseFxProviders(c['FX_PROVIDERS'] as string | undefined, c['FX_PROVIDER_MODE'] as string | undefined);
