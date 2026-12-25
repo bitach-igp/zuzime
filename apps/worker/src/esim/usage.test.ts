@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { EsimSimulator, IdempotencyStore, NotifyError, NotifySimulator, fixedClock, type AdvanceableClock, type Delivery, type Market, type Notification, type NotifyPort } from '@zuz/ports';
 import { InMemoryIdentityRepository } from '@zuz/api/auth/repository';
+import { sha256Url } from '@zuz/api/crypto/hash';
 import { NoticeGate } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
@@ -162,7 +163,7 @@ describe('T-1854: eSIM notices go through the gate (REQ-NOT-001, REQ-ESIM-003)',
     const { owner, orderId } = await low();
     const port = new Port();
     expect(await pollerOf(port).poll(THREE)).toMatchObject({ polled: 1, lowData: 1, errors: 0 });
-    expect(port.told).toMatchObject([{ channel: 'push', to: `ExponentPushToken[${owner}]`, template: 'esim.low_data', category: 'service', key: `esim:${orderId}:low_data:d1` }]);
+    expect(port.told).toMatchObject([{ channel: 'push', to: `ExponentPushToken[${owner}]`, template: 'esim.low_data', category: 'service', key: `esim:${orderId}:low_data:d1:${sha256Url(`ExponentPushToken[${owner}]`).slice(0, 16)}` }]);
     expect(await marks(orderId)).toEqual(['notify:low_data']);
     expect(await pollerOf(port).poll(hours(1))).toMatchObject({ lowData: 0 });
     expect(port.asked).toBe(1);

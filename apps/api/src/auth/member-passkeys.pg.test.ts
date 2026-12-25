@@ -77,6 +77,8 @@ run('removing a passkey under concurrency (T-1744, TST-AUTH-006)', { timeout: 30
   const COUNTER = 'update identity.passkey set counter';
   const PASSKEY_LOCK = 'identity.passkey where party_id%for update';
   const PUSH_LOCK = 'select push_token_sealed from identity.device%for update';
+  /** A registration's first statement on the device: every member's row for the install id, locked before any write (T-2151). */
+  const INSTALL_LOCK = 'select party_id from identity.device where device_id%for update';
 
   /** Two instances of the app, `holder` stopping once behind `marker`, and a member with a phone (this session) and a tablet, each with a passkey. */
   async function world(marker: string) {
@@ -352,7 +354,7 @@ run('removing a passkey under concurrency (T-1744, TST-AUTH-006)', { timeout: 30
     });
 
     it("a recovery beside another member who registers a push token on the same install, in both orders: both end, the other member's token stays, and only a token the recovery cleared is told (T-2008)", async () => {
-      for (const [first, marker, waits] of [['recovery', PUSH_CLEARED, PUSH_MOVED], ['registration', PUSH_MOVED, PUSH_LOCK]] as const) {
+      for (const [first, marker, waits] of [['recovery', PUSH_CLEARED, INSTALL_LOCK], ['registration', PUSH_MOVED, PUSH_LOCK]] as const) {
         const [w, theirs] = [await world(marker), await world(marker)];
         const deviceId = `shared-${randomUUID()}`;
         const at = w.clock.now().toISOString();
