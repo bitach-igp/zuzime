@@ -111,6 +111,25 @@ describe('the static site, built from a fixture legal API', () => {
     expect(site.read('request-link.js')).toContain("'/p2p/request-links/'");
   });
 
+  it('the sign-in return page (T-2128) is static and bilingual, runs no script of its own beyond /lang.js, sends no referrer and is not indexed', () => {
+    expect(site.files).toContain('auth/social.html');
+    const html = site.read('auth/social.html');
+    expect(html).toContain('<section lang="en" dir="ltr"');
+    expect(html).toContain('<section lang="he" dir="rtl"');
+    expect(html).toContain('Go back to the Zuz app and try again.');
+    expect(html).toContain('חזרו לאפליקציית Zuz ונסו שוב.');
+    expect([...html.matchAll(/<meta name="referrer" content="([^"]*)"/g)].map((m) => m[1])).toEqual(['no-referrer']);
+    expect(html).toContain('name="robots" content="noindex');
+    expect(html).not.toMatch(/http-equiv="refresh"|<form\b/i);
+    // Next puts its own bootstrap on every page (README): beside that, the one script is the shared language one.
+    const sources = (page: string) => [...page.matchAll(/<script\b[^>]*\ssrc="([^"]*)"/g)].map((m) => m[1]!);
+    expect(sources(html).filter((s) => !s.startsWith('/_next/static/'))).toEqual(['/lang.js']);
+    // The same framework files as a page with no client code at all, so none of them belongs to this page.
+    expect(sources(html).sort()).toEqual(sources(site.read('delete-account.html')).sort());
+    const inline = [...html.matchAll(/<script\b(?![^>]*\ssrc=)[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]!);
+    for (const code of inline) expect(code).toMatch(/^(?:\(self\.__next_f=|self\.__next_f\.push\(|\(globalThis\["TURBOPACK"\])/);
+  });
+
   it('the delete-account page the store listing links is built, bilingual, and tells how to close the account in the app', () => {
     const html = site.read('delete-account.html');
     expect(html).toContain('<section lang="en" dir="ltr"');

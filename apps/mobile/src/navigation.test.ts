@@ -506,13 +506,23 @@ describe('route targets (T-1713): every navigation literal in apps/mobile resolv
     for (const name of ['invite', 'join', 'link']) answers.add(systemPathFor(`zuz://${name}?token=t`, { linkHost: LINK_HOST }));
     answers.add(systemPathFor('zuz://connect/abc', { linkHost: LINK_HOST }));
     answers.add(systemPathFor('https://other.invalid/x', { linkHost: LINK_HOST }));
-    const paths = [...answers].map((a) => a.split(/[?#]/)[0]!);
+    // The empty answer is the return address of a browser sign-in (T-2128): the router is told to open nothing.
+    const paths = [...answers].filter((a) => a !== '').map((a) => a.split(/[?#]/)[0]!);
     expect(paths.length).toBeGreaterThanOrEqual(5);
     expect(paths).toEqual(expect.arrayContaining(['/', '/invite', '/join', '/link', '/connect/abc']));
     expect(paths.filter((p) => !resolves(routes, { path: p, dynamic: false }))).toEqual([]);
     expect(read.get('app/+native-intent.tsx')).toContain('systemPathFor');
     expect(read.get('app/+native-intent.tsx')).toMatch(/^export function redirectSystemPath\(/m);
     expect(resolves(routes, { path: '/+native-intent', dynamic: false })).toBe(false);
+  });
+
+  it('deep links: the https return address of a browser sign-in opens nothing and has no route; an address beside it goes home (T-2128)', () => {
+    const at = (url: string) => systemPathFor(url, { linkHost: LINK_HOST });
+    for (const tail of ['', '?code=t', '?error=cancelled', '#f', '?code=t#f']) expect(at(`https://${LINK_HOST}/auth/social${tail}`), tail).toBe('');
+    for (const url of [`https://other.invalid/auth/social?code=t`, `https://${LINK_HOST}/auth/social/x?code=t`, `https://${LINK_HOST}/auth/social/?code=t`]) {
+      expect(at(url), url).toBe('/');
+    }
+    expect(resolves(routes, { path: '/auth/social', dynamic: false })).toBe(false);
   });
 
   it('the screens a tapped notice opens are read as targets too (T-1855)', () => {
