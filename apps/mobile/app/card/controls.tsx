@@ -5,7 +5,7 @@ import { Banner, Button, Card, EmptyState, ListRow, Screen, Skeleton, Toggle, Tx
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
 import { finish, useParams, useRouter } from '../../src/navigation.ts';
-import { controlRows, type CardModel } from './card.model.ts';
+import { cardName, controlRows, type CardModel } from './card.model.ts';
 import { useChosenCard, useCardModel } from './index.tsx';
 
 export default function CardControlsScreen() {
@@ -45,7 +45,7 @@ export function CardControlsView({ model }: { model: CardModel }) {
   // Assistant purchases are listed only while they are on.
   const rows = controlRows(card, locale).filter((r) => r.key !== 'agentPurchases' || s.agenticOn);
   return (
-    <Screen writing={s.busy} title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${t('card.ending', locale, { last4: card.last4 })}`} testID="screen-card-controls">
+    <Screen writing={s.busy} title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${cardName(card, locale)}`} testID="screen-card-controls">
       {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="controls-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
       <Card>

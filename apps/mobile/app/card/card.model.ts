@@ -6,7 +6,7 @@ import { format } from '@zuz/domain';
 import { errorIs, type Card, type CardControlsPatch, type CardsApi, type ProvisioningPayload, type ShipTo } from '../../src/api.ts';
 import type { DeviceInfo } from '../../src/device.ts';
 import type { CopyKey, Locale } from '../../src/i18n.ts';
-import { intlLocale } from '../../src/i18n.ts';
+import { intlLocale, t } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import type { Href, Router } from '../../src/navigation.ts';
 import type { Refusals } from '../../src/refusals.ts';
@@ -128,21 +128,32 @@ export function statusBanner(card: Card): { key: CopyKey; tone: 'danger' | 'info
   return undefined;
 }
 
+/** The digits to show for a card (T-2138): none while it is not activated, or when the answer has none. */
+export const cardDigits = (card: { status?: string | undefined; last4?: string | undefined }): string | undefined => (card.status === 'inactive' ? undefined : card.last4 || undefined);
+
+/** How a card is named: by its digits, or as the new card when there are none to show. */
+export function cardName(card: Parameters<typeof cardDigits>[0], locale: Locale, key: 'card.ending' | 'member.card' = 'card.ending'): string {
+  const last4 = cardDigits(card);
+  return last4 ? t(key, locale, { last4 }) : t('card.yourNew', locale);
+}
+
 /**
- * What the card illustration shows (T-0674): the type, the last four digits and nothing else (no number, expiry or code ever
- * reaches this screen), dimmed with a label over it while the card is frozen, not yet activated or closed.
+ * What the card illustration shows (T-0674): the type, the digits `cardDigits` answers and nothing else (no number, expiry or
+ * code ever reaches this screen), dimmed with a label over it while the card is frozen, not yet activated or closed.
  */
 export interface CardArt {
   /** T-1191: the brand on the card face is always Zuz; there is no field for the issuing bank's name. */
   brand: 'Zuz';
   state: Card['status'];
   typeKey: CopyKey;
-  masked: string;
+  /** Absent when there are no digits to show: the face names the card instead. */
+  masked?: string;
   dimmed: boolean;
   overlayKey?: CopyKey;
 }
 export function cardArt(card: Card): CardArt {
-  const base = { brand: 'Zuz' as const, state: card.status, typeKey: `card.type.${card.type}` as CopyKey, masked: `•••• ${card.last4}` };
+  const digits = cardDigits(card);
+  const base = { brand: 'Zuz' as const, state: card.status, typeKey: `card.type.${card.type}` as CopyKey, ...(digits ? { masked: `•••• ${digits}` } : {}) };
   if (card.status === 'frozen') return { ...base, dimmed: true, overlayKey: 'card.art.frozen' };
   if (card.status === 'inactive') return { ...base, dimmed: true, overlayKey: 'card.status.inactive' };
   if (card.status === 'closed') return { ...base, dimmed: true, overlayKey: 'card.status.closed' };
