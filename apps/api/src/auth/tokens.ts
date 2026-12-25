@@ -104,29 +104,28 @@ export class TokenService {
     const { session, isCurrent } = found;
     if (session.revokedAt) throw new DomainError('UNAUTHENTICATED', 'Session revoked');
     if (!isCurrent) {
-      await this.repo.revokeSession(session.sessionId, 'refresh_token_reuse', now.toISOString());
+      await this.repo.endSession(session.sessionId, 'refresh_token_reuse', now.toISOString());
       throw new DomainError('UNAUTHENTICATED', 'Refresh token reuse detected; device signed out');
     }
     if (session.deviceId !== deviceId) {
-      await this.repo.revokeSession(session.sessionId, 'device_mismatch', now.toISOString());
+      await this.repo.endSession(session.sessionId, 'device_mismatch', now.toISOString());
       throw new DomainError('UNAUTHENTICATED', 'Refresh token presented from another device; device signed out');
     }
     if (Date.parse(session.refreshExpiresAt) <= now.getTime()) {
-      await this.repo.revokeSession(session.sessionId, 'expired', now.toISOString());
+      await this.repo.endSession(session.sessionId, 'expired', now.toISOString());
       throw new DomainError('UNAUTHENTICATED', 'Refresh token expired');
     }
     const next = newRefreshToken();
-    // One transaction, the account row shared first (T-1889). A refusal is returned, not thrown, so that the revocation commits.
+    // One transaction, the account row shared first (T-1889).
     const out = await this.repo.withTransaction(async (tx) => {
       const user = await tx.shareUser(session.partyId);
-      if (!user || user.status === 'closed') {
-        await tx.revokeSession(session.sessionId, 'account_closed', now.toISOString());
-        return undefined;
-      }
+      if (!user || user.status === 'closed') return 'closed';
       if (!(await tx.rotateSession(session.sessionId, sha256Url(next), session.currentRefreshHash))) return undefined;
       return { restriction: await tx.getRestriction(session.partyId) };
     });
-    if (!out) throw new DomainError('UNAUTHENTICATED', 'Session ended');
+    // After that transaction: the end of a session takes the account row `for update`, which two holders of a share could not both get.
+    if (out === 'closed') await this.repo.endSession(session.sessionId, 'account_closed', now.toISOString());
+    if (!out || out === 'closed') throw new DomainError('UNAUTHENTICATED', 'Session ended');
     return this.pair({ ...session, currentRefreshHash: sha256Url(next) }, next, out.restriction);
   }
 
@@ -171,7 +170,7 @@ export class TokenService {
       if (!family || family.revokedAt) return;
       const now = this.clock.now();
       if (Date.parse(family.refreshExpiresAt) <= now.getTime()) {
-        await tx.revokeSession(sessionId, 'expired', now.toISOString());
+        await tx.endSession(sessionId, 'expired', now.toISOString());
         return;
       }
       await this.revokeDevice(partyId, deviceId, 'signed_out', tx);
@@ -193,13 +192,18 @@ export class TokenService {
     return n;
   }
 
-  /** `on` is the repository to revoke through: a transaction's (T-1884, recovery), so the revocations commit with it; this service's own by default. */
+  /**
+   * `on` is the repository to revoke through: a transaction's (T-1884, recovery), so the revocations commit with it; this service's own by default.
+   * Each session is ended with its device's push token (T-2151), except by a recovery, which clears the tokens itself afterwards and tells the
+   * devices whose token it cleared (T-2008).
+   */
   async revokeAll(partyId: string, reason: string, on: IdentityRepository = this.repo): Promise<number> {
     const at = this.clock.now().toISOString();
     let n = 0;
     for (const s of await on.listSessions(partyId)) {
       if (!s.revokedAt) {
-        await on.revokeSession(s.sessionId, reason, at);
+        if (reason === 'otp_recovery') await on.revokeSession(s.sessionId, reason, at);
+        else await on.endSession(s.sessionId, reason, at);
         n += 1;
       }
     }

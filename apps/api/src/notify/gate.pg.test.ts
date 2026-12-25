@@ -64,6 +64,42 @@ run('T-1851 NoticeGate on real Postgres as club_app', () => {
     duringSend = () => sleep(5);
   }, TEST_MS);
 
+  const ENDED = new Date('2026-06-01T00:00:00Z');
+  const daysAfter = (n: number) => new Date(ENDED.getTime() + n * 86_400_000);
+  /** `n` rows as they stand after an end at `doneAt`, or still queued with none. */
+  const insert = async (n: number, state: 'queued' | 'sent' | 'dropped', doneAt: Date | null): Promise<string[]> => {
+    const r = await admin.query<{ id: string }>(
+      `insert into notify.queued_notice (id, party_id, channel, template, category, data, idempotency_key, release_at, give_up_at, state, done_at, created_at)
+       select i, gen_random_uuid(), 'sms', 'a.b', 'money', '{}', 'pg-' || i, $2, $2, $3::notify.notice_state, $4, $2
+         from (select gen_random_uuid() as i from generate_series(1, $1::int)) g returning id`,
+      [n, ENDED, state, doneAt],
+    );
+    return r.rows.map((x) => x.id);
+  };
+  const ids = async () => (await admin.query<{ id: string }>('select id from notify.queued_notice')).rows.map((r) => r.id).sort();
+
+  it('a purge deletes at most 500 notices that ended more than 90 days ago, and keeps the younger and the queued (T-2175)', async () => {
+    await insert(300, 'sent', ENDED);
+    await insert(201, 'dropped', ENDED);
+    const kept = [...(await insert(1, 'sent', daysAfter(1))), ...(await insert(1, 'dropped', daysAfter(30))), ...(await insert(1, 'queued', null))].sort();
+    // The first to be young enough to stay ended exactly 90 days before this time.
+    const now = daysAfter(91);
+    expect(await gate().purge(now)).toBe(500);
+    expect(await gate().purge(now)).toBe(1);
+    expect(await gate().purge(now)).toBe(0);
+    expect(await ids()).toEqual(kept);
+  }, TEST_MS);
+
+  it('the database refuses to delete a queued notice, whatever its age, and lets a finished one go (T-2175)', async () => {
+    const [queued] = await insert(1, 'queued', null);
+    const [sent] = await insert(1, 'sent', ENDED);
+    for (const db of [app, admin]) await expect(db.query('delete from notify.queued_notice where id = $1', [queued])).rejects.toThrow('a queued notice is never deleted');
+    // One statement over both deletes neither.
+    await expect(app.query('delete from notify.queued_notice')).rejects.toThrow('a queued notice is never deleted');
+    expect(await ids()).toEqual([queued, sent].sort());
+    expect((await app.query('delete from notify.queued_notice where id = $1', [sent])).rowCount).toBe(1);
+  }, TEST_MS);
+
   it('two releases at once send each notice once', async () => {
     const keys = await queue(40);
     const [a, b] = await Promise.all([gate().release(MORNING, 100), gate().release(MORNING, 100)]);

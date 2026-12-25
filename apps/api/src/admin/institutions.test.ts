@@ -513,6 +513,19 @@ describe('sso unlink: an admin ends a staff member\'s IdP link and sessions (T-1
     expect((await s.tokens.verifyAccess(again.tokens!.accessToken)).roles).toEqual(['member', 'org_staff']);
   });
 
+  it('the unlinked person\'s devices get no notice, the other staff\'s do (TST-AUTH-008, TST-NOT-001)', async () => {
+    const [party, colleague] = [await member(), await member()];
+    for (const [who, deviceId] of [[party, 't2151-a'], [party, 't2151-b'], [colleague, 't2151-c']] as const) {
+      await app.services.identity.upsertDevice({ partyId: who, deviceId, firstSeenAt: NOW.toISOString(), lastSeenAt: NOW.toISOString(), pushToken: `ExponentPushToken[${deviceId}]` });
+      await session(who, deviceId);
+    }
+    // A push notice goes to the devices that hold a token.
+    const targets = async (who: string) => (await app.services.identity.listDevices(who)).flatMap((d) => (d.pushToken ? [d.deviceId] : []));
+    expect(await unlink(party)).toMatchObject({ status: 200, body: { sessionsRevoked: 2 } });
+    expect(await targets(party)).toEqual([]);
+    expect(await targets(colleague)).toEqual(['t2151-c']);
+  });
+
   it('a failed revoke is finished by calling again: a repeat that ends sessions is audited with its own actor and reason, one that ends none writes nothing', async () => {
     const party = await member();
     await session(party);
