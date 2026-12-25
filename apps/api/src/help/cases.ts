@@ -63,8 +63,8 @@ const COLUMNS = 'id, kind, provider, state, request_hash, opened_at, updated_at'
 
 const view = (r: Row): HelpCase => ({ caseId: r.id, kind: r.kind, status: r.state, openedAt: new Date(r.opened_at).toISOString(), updatedAt: new Date(r.updated_at).toISOString() });
 
-/** Digits of any script, written with the usual separators. */
-const DIGIT_RUN = /\p{Nd}(?:[\s._\-\u2010-\u2015\u2212]{0,3}\p{Nd})*/gu;
+/** Digits of any script, parted by at most eight of: spaces, dots, dashes, underscores, slashes, commas. */
+const DIGIT_RUN = /\p{Nd}(?:[\s._\-\u2010-\u2015\u2212/\\\u2044\u2215,\u060C\u066C\u00B7\u2022\u2219\u22C5]{0,8}\p{Nd})*/gu;
 
 const digitValue = (digit: string): number => {
   const code = digit.codePointAt(0)!;
@@ -77,8 +77,23 @@ const luhn = (digits: string): boolean =>
   [...digits].reverse().reduce((sum, c, i) => sum + (i % 2 ? (Number(c) > 4 ? Number(c) * 2 - 9 : Number(c) * 2) : Number(c)), 0) % 10 === 0;
 
 /**
+ * Whether groups of these sizes, with `marks` between them, are how a card is written, and not dates or phone numbers: every group but
+ * the last of 4 or more; or all of those of 2, or all of 3 (the first of which may be shorter), with one same mark throughout and a last
+ * group of 4 or less.
+ */
+function cardGroups(sizes: number[], marks: string[]): boolean {
+  const leading = sizes.slice(0, -1);
+  if (leading.every((size) => size >= 4)) return true;
+  const [first, ...middle] = leading;
+  const twos = first === 2 && middle.every((size) => size === 2);
+  const threes = first! <= 3 && middle.every((size) => size === 3);
+  return (twos || threes) && sizes.at(-1)! <= 4 && new Set(marks).size === 1;
+}
+
+/**
  * The first card number in a run of digits: 13 to 19 of them that pass Luhn, starting and ending where a written group does (anywhere
- * in an unbroken group of more than 16), every group but the last of 4 or more, so dates and phone numbers are not read as cards.
+ * in an unbroken group of more than 16), in groups a card is written in. A card starts with 2 to 9: a number that starts with 0 or 1 is
+ * a phone or an amount.
  * The usual lengths are tried first, so digits written after a card are not taken for its end.
  */
 function findCard(run: string): { from: number; to: number; last4: string } | undefined {
@@ -94,9 +109,12 @@ function findCard(run: string): { from: number; to: number; last4: string } | un
   for (const i of [...edges].sort((a, b) => a - b)) {
     for (const length of [/^3[47]/.test(digits.slice(i)) ? 15 : 16, 16, 15, 19, 18, 17, 14, 13]) {
       const j = i + length;
-      if (!edges.has(j) || !luhn(digits.slice(i, j))) continue;
+      if (/^[01]/.test(digits.slice(i)) || !edges.has(j) || !luhn(digits.slice(i, j))) continue;
       const cuts = [i, ...starts.filter((s) => s > i && s < j)];
-      if (cuts.every((c, k) => k === cuts.length - 1 || cuts[k + 1]! - c >= 4)) return { from: found[i]!.index, to: found[j - 1]!.index + found[j - 1]![0].length, last4: digits.slice(j - 4, j) };
+      const sizes = cuts.map((c, k) => (cuts[k + 1] ?? j) - c);
+      // The mark that parts each group from the one before it, spaces aside: spaces alone are one same mark, however many.
+      const marks = cuts.slice(1).map((c) => run.slice(found[c - 1]!.index + found[c - 1]![0].length, found[c]!.index).replace(/\s+/g, ''));
+      if (cardGroups(sizes, marks)) return { from: found[i]!.index, to: found[j - 1]!.index + found[j - 1]![0].length, last4: digits.slice(j - 4, j) };
     }
   }
   return undefined;
@@ -207,6 +225,7 @@ export class HelpCases {
     const text = cleanMessage(message);
     if (row.state === 'opening') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This case is not open yet');
     const found = await this.sync(member, row);
+    if (found === null) throw new DomainError('PROVIDER_UNAVAILABLE', 'The help service is not available; try again');
     const claim = `${member}:${key}`;
     const value = this.hashOf(MESSAGE_HASH, row.id, text);
     const delivered = (await this.d.db.query(`select 1 from ops.workflow_marker where kind = 'help_message_sent' and claim = $1 and value = $2`, [claim, value])).rows.length > 0;
@@ -293,7 +312,8 @@ export class HelpCases {
 
   /**
    * Reads the case from the partner and keeps its status on our row. A case the partner does not know, or holds for another member, is
-   * recorded `closed` and answers undefined: nothing of it is read or written.
+   * recorded `closed` and answers undefined: nothing of it is read or written. An answer that names no member answers null and changes
+   * nothing: nothing of it is read or written either.
    */
   private async sync(member: string, row: Row) {
     const externalId = await refOf(this.d.db, REF, row.id, row.provider);
@@ -305,6 +325,7 @@ export class HelpCases {
         throw e;
       }
     });
+    if (answer && !answer.memberId) return null;
     const found = answer?.memberId === member ? answer : undefined;
     await this.d.db.query('update ops.help_case set state = $2, updated_at = $3 where id = $1 and state <> $2', [row.id, found?.status ?? 'closed', this.d.clock()]);
     return found;
