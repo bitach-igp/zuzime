@@ -100,7 +100,7 @@ run('TST-WAL-006: loads that share a quote take turns on real Postgres (T-2060)'
     const made = async () => (await owner.query<{ idempotency_key: string }>('select idempotency_key from ops.transfer where from_party_id = $1', [party])).rows.map((r) => r.idempotency_key);
     return { input, key, made };
   }
-  const outcome = <T,>(p: Promise<T>) => p.then((value) => ({ value, code: undefined }), (e: { code?: string }) => ({ value: undefined, code: e.code }));
+  const outcome = <T,>(p: Promise<T>) => p.then((value) => ({ value, code: undefined, spent: undefined }), (e: { code?: string; extra?: { quoteSpent?: boolean } }) => ({ value: undefined, code: e.code, spent: e.extra?.quoteSpent }));
 
   /** `first` is parked after `at`; `second` is started, seen waiting for the quote's row, and then both finish. */
   async function inTurn(at: (sql: string) => boolean, first: { key: string; now: Date; input: LoadInput }, second: { key: string; now: Date; input: LoadInput }) {
@@ -124,7 +124,8 @@ run('TST-WAL-006: loads that share a quote take turns on real Postgres (T-2060)'
     const [one, two] = [r.key(), r.key()];
     const [a, b] = await inTurn(CLAIM, { key: one, now: NOW, input: r.input }, { key: two, now: NOW, input: r.input });
     expect(a.value?.transfer.state).toBe('settled');
-    expect(b.code).toBe('QUOTE_EXPIRED');
+    // Refused by its claim, after the price was read (T-2061).
+    expect(b).toMatchObject({ code: 'QUOTE_EXPIRED', spent: true });
     expect(await r.made()).toEqual([one]);
   });
 
@@ -161,8 +162,8 @@ run('TST-WAL-006: loads that share a quote take turns on real Postgres (T-2060)'
       priced.release();
       refusing.release();
     }
-    expect((await late).code).toBe('QUOTE_EXPIRED');
-    expect((await early).code).toBe('QUOTE_EXPIRED');
+    expect(await late).toMatchObject({ code: 'QUOTE_EXPIRED', spent: true });
+    expect(await early).toMatchObject({ code: 'QUOTE_EXPIRED', spent: true });
     expect(await r.made()).toEqual([]);
   });
 });

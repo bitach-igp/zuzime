@@ -1,4 +1,4 @@
-// TST-WAL-006 (T-2059; REQ-WAL-006, REQ-FX-002): the markup and total a payer is shown when adding money are the ones the load charges.
+// TST-WAL-006 (T-2059, T-2061; REQ-WAL-006, REQ-FX-002): the markup and total a payer is shown when adding money are the ones the load charges.
 // A quote naming the member to be loaded is priced with that member's markup under the load's own permission check, needs no balance, is
 // refused by POST /fx/conversions, and POST /loads given its id charges it once. Over the funding simulator and PGlite with a real passkey.
 import { randomBytes } from 'node:crypto';
@@ -101,6 +101,7 @@ describe('the shown markup and total are the charged ones', () => {
     const q = await quoted('q-not-convertible');
     const res = await call('POST', '/v1/fx/conversions', { quoteId: q.quoteId }, { 'idempotency-key': 'convert-load-quote', 'x-step-up': stepUpToken });
     expect(res.body).toMatchObject({ code: 'QUOTE_EXPIRED' });
+    expect(res.body).not.toHaveProperty('quoteSpent');
     expect(await byKey('convert-load-quote')).toBeUndefined();
     expect(await purse(member, 'USD')).toBe(10_000n);
     expect((await load({ quoteId: q.quoteId }, 'load-after-convert')).status).toBe(201);
@@ -132,6 +133,41 @@ describe('the shown markup and total are the charged ones', () => {
     expect((await load({ quoteId: q.quoteId }, 'load-void-other')).body).toMatchObject({ code: 'QUOTE_EXPIRED' });
     expect(await byKey('load-void')).toBeUndefined();
     expect(await byKey('load-void-other')).toBeUndefined();
+  });
+
+  it('a refusal says the quote is spent only when this server has spent or voided it (T-2061)', async () => {
+    const q = await quoted('q-says-spent');
+    const refusal = { code: 'QUOTE_EXPIRED', quoteId: q.quoteId, quoteSpent: true };
+    // Voided by this refusal, then found voided: under the same key and under another.
+    expect((await load({ quoteId: q.quoteId }, 'load-says-spent', later(31_000))).body).toMatchObject(refusal);
+    expect((await load({ quoteId: q.quoteId }, 'load-says-spent')).body).toMatchObject(refusal);
+    expect((await load({ quoteId: q.quoteId }, 'load-says-spent-other')).body).toMatchObject(refusal);
+    // Charged by another load.
+    const charged = await quoted('q-says-charged');
+    expect((await load({ quoteId: charged.quoteId }, 'load-says-charged')).status).toBe(201);
+    expect((await load({ quoteId: charged.quoteId }, 'load-says-charged-other')).body).toMatchObject({ code: 'QUOTE_EXPIRED', quoteSpent: true });
+  });
+
+  it('a refusal that spent nothing of the payer does not say so (T-2061)', async () => {
+    const child = await kid('says-nothing');
+    const theirs = await app.services.fx.quote(child, { from: USD_100, to: 'ILS', memberPartyId: child }, 'q-says-theirs', NOW);
+    // A quote a conversion claimed under this very key, its transfer not yet made: something may still be made under the key.
+    const claimed = (await call('POST', '/v1/fx/quotes', { from: { minor: '1', currency: 'USD' }, to: 'ILS' }, { 'idempotency-key': 'q-says-claimed' })).body as Quote;
+    await db.query('update ops.fx_quote set spent_key = $2, spent_at = $3 where id = $1', [claimed.quoteId, 'load-says-claimed', NOW]);
+    for (const [name, quoteId] of [['theirs', theirs.quoteId], ['unknown', 'cq_unknown'], ['claimed', claimed.quoteId]] as const) {
+      const res = await load({ quoteId }, `load-says-${name}`);
+      expect(res.body, name).toMatchObject({ code: 'QUOTE_EXPIRED' });
+      expect(res.body, name).not.toHaveProperty('quoteSpent');
+    }
+  });
+
+  it('a load quote answers with its member, also on replay, and a conversion quote with none (T-2061)', async () => {
+    const child = await kid('echo');
+    // As the books write the id, whatever case the request used.
+    for (let i = 0; i < 2; i++) expect((await quote('q-echo-kid', { memberPartyId: child.toUpperCase() })).body).toMatchObject({ memberPartyId: child });
+    const conversion = await quote('q-echo-conversion', { memberPartyId: undefined, from: { minor: '1', currency: 'USD' } });
+    expect(conversion.status).toBe(201);
+    expect(conversion.body).not.toHaveProperty('memberPartyId');
   });
 
   it('a replay of a quoted load without its quote is a conflict', async () => {
@@ -208,6 +244,7 @@ describe('the shown markup and total are the charged ones', () => {
     const keys = ['load-once-a', 'load-once-b'];
     const both = await Promise.all(keys.map((k) => load({ quoteId: q.quoteId }, k)));
     expect(both.map((r) => r.status).sort()).toEqual([201, 409]);
+    expect(both.find((r) => r.status === 409)!.body).toMatchObject({ code: 'QUOTE_EXPIRED', quoteSpent: true });
     expect((await Promise.all(keys.map(byKey))).filter(Boolean)).toHaveLength(1);
     expect((await load({ quoteId: q.quoteId }, 'load-once-c')).body).toMatchObject({ code: 'QUOTE_EXPIRED' });
   });

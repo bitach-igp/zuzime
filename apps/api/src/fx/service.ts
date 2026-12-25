@@ -90,6 +90,8 @@ export interface FxQuoteView {
   /** When the server priced it (T-0533): a client times the lock as expiresAt − quotedAt, never against its own clock. */
   quotedAt: string;
   expiresAt: string;
+  /** A load quote only (T-2061): the member it was priced for. */
+  memberPartyId?: string;
 }
 
 /** One conversion of the caller's list (T-1966). */
@@ -1181,7 +1183,7 @@ function sameUse(h: HeldQuote, loadFor: string | undefined): HeldQuote {
 
 function view(h: HeldQuote): FxQuoteView {
   const q = h.quote;
-  return { quoteId: q.quoteId, from: toWire(q.from), total: toWire(q.total), markup: toWire(q.markup), markupBps: Number(q.markupBps), rate: rateString(q.rateScaled), rateVersion: h.rateVersion, quotedAt: h.quotedAt, expiresAt: q.expiresAt };
+  return { quoteId: q.quoteId, from: toWire(q.from), total: toWire(q.total), markup: toWire(q.markup), markupBps: Number(q.markupBps), rate: rateString(q.rateScaled), rateVersion: h.rateVersion, quotedAt: h.quotedAt, expiresAt: q.expiresAt, ...(h.loadMemberPartyId ? { memberPartyId: h.loadMemberPartyId } : {}) };
 }
 
 /** `ops.workflow_marker` kind of a conversion key closed for good (T-1965): the subject is the per-diem close's, of member and key. Never deleted. */

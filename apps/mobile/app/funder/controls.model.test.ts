@@ -4,6 +4,8 @@
 // needs no passkey and unfreezing does; refusals read as sentences.
 import { describe, expect, it } from 'vitest';
 import type { Card, CardControlsPatch, CardsApi, FunderCardsApi } from '../../src/api.ts';
+import { ERROR_CODES } from '@zuz/domain';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { COPY } from '../../src/i18n.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { BLOCKABLE, createControlsModel, isBlocked, refusal, withCategory, withCountry } from './controls.model.ts';
@@ -31,7 +33,7 @@ const CARD: Card = {
 type Call = { op: 'controls'; patch: CardControlsPatch; key: string } | { op: 'status'; status: string; key: string };
 
 /** A fake card API: applies patches the way the server does, locking the keys a funder names. */
-function setup(script: { fail?: Error[]; status?: Card['status'] } = {}) {
+function setup(script: { fail?: Error[]; status?: Card['status']; locale?: 'en' | 'he' } = {}) {
   let card: Card = { ...structuredClone(CARD), ...(script.status ? { status: script.status } : {}) };
   const calls: Call[] = [];
   const fail = [...(script.fail ?? [])];
@@ -58,7 +60,7 @@ function setup(script: { fail?: Error[]; status?: Card['status'] } = {}) {
       return card;
     },
   };
-  const model = createControlsModel({ cards, newKey: () => `key-${++n}-0000` }, 'c1');
+  const model = createControlsModel({ cards, newKey: () => `key-${++n}-0000`, ...(script.locale ? { locale: script.locale } : {}) }, 'c1');
   return { model, calls, card: () => card };
 }
 
@@ -173,3 +175,32 @@ describe('T-0412 P09 funder card controls', () => {
   });
 });
 
+
+// T-2123: unfreezing the card waits out the recovery hold.
+describe('T-2123 the recovery hold on unfreeze (TST-AUTH-003, TST-CRD-004)', () => {
+  const UNTIL = '2026-12-10T09:00:00Z';
+  const held = () => new ApiError(ERROR_CODES.RECOVERY_HOLD, { type: 'about:blank', title: 'RECOVERY_HOLD', status: ERROR_CODES.RECOVERY_HOLD, code: 'RECOVERY_HOLD', restrictedUntil: UNTIL } as ApiProblem);
+  const endIn = (locale: 'en' | 'he') => new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const keys = (calls: Call[]) => calls.map((c) => c.key);
+
+  it.each(['en', 'he'] as const)('says until when, leaves the card frozen, and the next try takes a new key (%s)', async (locale) => {
+    const { model, calls } = setup({ status: 'frozen', locale, fail: [held(), held()] });
+    await model.load();
+    const before = model.store.get().card;
+    await model.unfreeze();
+    expect(model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until: endIn(locale) }, busy: false, needsStepUp: false });
+    expect(model.store.get().card).toEqual(before);
+    await model.unfreeze();
+    await model.unfreeze();
+    expect(new Set(keys(calls)).size).toBe(3);
+    expect(model.store.get()).toMatchObject({ card: { status: 'active' }, error: undefined, errorVars: undefined, notice: 'controls.unfrozen' });
+  });
+
+  it('a freeze right after works', async () => {
+    const { model } = setup({ status: 'frozen', fail: [held()] });
+    await model.load();
+    await model.unfreeze();
+    await model.freeze();
+    expect(model.store.get()).toMatchObject({ card: { status: 'frozen' }, error: undefined, notice: 'controls.frozen' });
+  });
+});
