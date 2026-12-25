@@ -8,6 +8,12 @@ export type MyInstitution = Schemas['MyInstitution'];
 export type Result<T> = { ok: true; value: T } | { ok: false; code: string };
 export type TokenPair = Schemas['TokenPair'];
 
+/**
+ * How long a call to the API waits for its answer, reads included (T-2201); a shorter signal of a caller's own still ends first.
+ * The calls `institutionApi` makes on its `unlimited` client are not on this clock.
+ */
+export const API_TIMEOUT_MS = 20_000;
+
 /** What the session needs from the API; tests pass a fake. */
 export interface ConsoleApi {
   myInstitution(accessToken: string): Promise<MyInstitution>;
@@ -29,7 +35,7 @@ function forwardingFetch(base: typeof fetch | undefined, clientIp: string | unde
 export function consoleApi(baseUrl: string, fetchImpl?: typeof fetch): ConsoleApi & SignInApi {
   const client = (token?: string, clientIp?: string) => {
     const f = forwardingFetch(fetchImpl, clientIp);
-    return createClient({ baseUrl, ...(f ? { fetch: f } : {}), ...(token ? { getAccessToken: () => token } : {}) });
+    return createClient({ baseUrl, timeoutMs: API_TIMEOUT_MS, ...(f ? { fetch: f } : {}), ...(token ? { getAccessToken: () => token } : {}) });
   };
   return {
     myInstitution: (accessToken) => client(accessToken).get('/me/institution'),
@@ -54,7 +60,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
   // The API reads the person's address from X-Forwarded-For (the bank's application form wants it): the console's server forwards the browser's, and
   // CONSOLE_API_URL is the internal ALB (T-0069), which appends this task's private address after it; the API skips that one private hop.
   const forwarding = forwardingFetch(opts.fetch, opts.clientIp);
-  const c = createClient({
+  const options = {
     baseUrl,
     ...(forwarding ? { fetch: forwarding } : {}),
     getAccessToken: () => accessToken,
@@ -63,24 +69,28 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     newIdempotencyKey: () => {
       throw new Error('Every console call that takes an idempotency key names it');
     },
-  });
+  };
+  const c = createClient({ ...options, timeoutMs: API_TIMEOUT_MS });
+  // No limit of the client's own: a new schedule, a fee bill, a withdrawal and a bank pull wait for the API's answer, and a US
+  // collection ends at the longer signal its caller gives.
+  const unlimited = createClient(options);
   return {
     schedules: (id: string) => c.get('/institutions/{id}/allowance-schedules', { path: { id } }),
-    createSchedule: (id: string, body: Schemas['AllowanceScheduleRequest'], idempotencyKey: string) => c.post('/institutions/{id}/allowance-schedules', { path: { id }, body, idempotencyKey }),
+    createSchedule: (id: string, body: Schemas['AllowanceScheduleRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/allowance-schedules', { path: { id }, body, idempotencyKey }),
     /** T-1812: no body, no key and no step-up; stopping a stopped schedule answers the same. */
     stopSchedule: (id: string, scheduleId: string) => c.post('/institutions/{id}/allowance-schedules/{scheduleId}/stop', { path: { id, scheduleId } }),
     runs: (id: string) => c.get('/institutions/{id}/allowance-runs', { path: { id } }),
     runAllowance: (id: string, body: Schemas['AllowanceRunRequest'], idempotencyKey: string) => c.post('/institutions/{id}/allowance-runs', { path: { id }, body, idempotencyKey }),
     stepUp: (response?: unknown) => c.post('/auth/step-up', { body: response ? { response: response as Record<string, never> } : {} }),
     collections: (id: string, month: string) => c.get('/institutions/{id}/collections', { path: { id }, query: { month } }),
-    billMembers: (id: string, body: Schemas['FeeBillRequest'], idempotencyKey: string) => c.post('/institutions/{id}/fee-items', { path: { id }, body, idempotencyKey }),
+    billMembers: (id: string, body: Schemas['FeeBillRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/fee-items', { path: { id }, body, idempotencyKey }),
     /** T-1813: the body holds the funders' contacts; they are in nothing else of the call. */
     collectFeeBatchInUs: (id: string, batchId: string, funders: { feeItemId: string; name: string; email: string; mobile: string }[], idempotencyKey: string, signal: AbortSignal) =>
-      c.post('/institutions/{id}/fee-batches/{batchId}/us-collection', { path: { id, batchId }, body: { funders }, idempotencyKey, signal }),
+      unlimited.post('/institutions/{id}/fee-batches/{batchId}/us-collection', { path: { id, batchId }, body: { funders }, idempotencyKey, signal }),
     exportCollections: (id: string, month: string, format: 'csv' | 'xlsx') => c.get('/institutions/{id}/collections/export', { path: { id }, query: { month, format } }),
     payouts: (id: string, cursor?: string) => c.get('/institutions/{id}/payouts', { path: { id }, query: cursor ? { cursor } : {} }),
     payoutAccount: (id: string) => c.get('/institutions/{id}/payout-account', { path: { id } }),
-    createPayout: (id: string, body: Schemas['InstitutionPayoutRequest'], idempotencyKey: string) => c.post('/institutions/{id}/payouts', { path: { id }, body, idempotencyKey }),
+    createPayout: (id: string, body: Schemas['InstitutionPayoutRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/payouts', { path: { id }, body, idempotencyKey }),
     approvePayout: (id: string, idempotencyKey: string) => c.post('/payouts/{id}/approve', { path: { id }, idempotencyKey }),
     rejectPayout: (id: string, reason: string, idempotencyKey: string) => c.post('/payouts/{id}/reject', { path: { id }, body: { reason }, idempotencyKey }),
     achPulls: (id: string) => c.get('/institutions/{id}/ach-pulls', { path: { id } }),
@@ -93,7 +103,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     placeInCohort: (id: string, cohortId: string, memberIds: string[], idempotencyKey: string) => c.post('/institutions/{id}/cohorts/{cohortId}/members', { path: { id, cohortId }, body: { memberIds }, idempotencyKey }),
     importRoster: (id: string, body: Schemas['RosterImportRequest'], idempotencyKey: string) => c.post('/institutions/{id}/rosters', { path: { id }, body, idempotencyKey }),
     createCohort: (id: string, body: { name: string; startsOn: string; endsOn: string }, idempotencyKey: string) => c.post('/institutions/{id}/cohorts', { path: { id }, body, idempotencyKey }),
-    createAchPull: (id: string, body: Schemas['InstitutionAchPullRequest'], idempotencyKey: string) => c.post('/institutions/{id}/ach-pulls', { path: { id }, body, idempotencyKey }),
+    createAchPull: (id: string, body: Schemas['InstitutionAchPullRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/ach-pulls', { path: { id }, body, idempotencyKey }),
     usBanking: (id: string, signal?: AbortSignal) => c.get('/institutions/{id}/us-banking', { path: { id }, ...(signal ? { signal } : {}) }),
     startUsBanking: (id: string, body: { holder: 'platform' | 'institution'; usEntity?: { legalName: string; ein: string } }, idempotencyKey: string) => c.post('/institutions/{id}/us-banking', { path: { id }, body, idempotencyKey }),
     usFunding: (id: string) => c.get('/institutions/{id}/us-funding', { path: { id } }),
@@ -130,6 +140,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
 export function memberApi(baseUrl: string, accessToken: string, opts: { fetch?: typeof fetch } = {}) {
   const c = createClient({
     baseUrl,
+    timeoutMs: API_TIMEOUT_MS,
     ...(opts.fetch ? { fetch: opts.fetch } : {}),
     getAccessToken: () => accessToken,
     newIdempotencyKey: () => {

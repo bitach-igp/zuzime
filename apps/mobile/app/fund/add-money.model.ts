@@ -420,8 +420,9 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     take(record);
     keyQuote = record.body.quoteId;
     const { memberPartyId } = record.body;
-    // The form, should it return, is on the account the payment was for, while that account is still offered.
-    if (store.get().members.some((m) => m.partyId === memberPartyId)) store.patch({ ...forMember(memberPartyId), memberPartyId });
+    // The form, should it return, is on the account the payment was for, while that account is still offered, with a way to pay offered for it.
+    const s = store.get();
+    if (s.members.some((m) => m.partyId === memberPartyId)) store.patch({ ...forMember(memberPartyId), memberPartyId, method: pickMethod(s.method, offeredMethods({ ...s, memberPartyId })) });
     store.patch({ held: heldFrom(record, true), attemptKey: record.key, pending: undefined, receipt: undefined, error: undefined, notice: undefined, needsStepUp: false });
   };
 

@@ -259,6 +259,9 @@ const staffConflict = (detail: string): string | undefined => {
   return /account is /.test(detail) ? 'account' : undefined;
 };
 
+/** How long any call to the API waits for its answer, reads included (T-2201). */
+export const API_TIMEOUT_MS = 20_000;
+
 /** How long a create is waited for before its outcome counts as unknown (T-1800): well inside the load balancer's own limit. */
 const CREATE_TIMEOUT_MS = 20_000;
 
@@ -509,6 +512,7 @@ export function httpAdminData(o: HttpAdminDataOptions): AdminData & { apiFor(mar
   const clientFor = (baseUrl: string, fetchImpl: typeof fetch | undefined = o.fetch): Client =>
     createClient({
       baseUrl,
+      timeoutMs: API_TIMEOUT_MS,
       ...(fetchImpl ? { fetch: fetchImpl } : {}),
       getAccessToken: async () => o.signer.sign(await o.actor(), o.clock ? await o.clock() : undefined),
       // The SDK asks only for the operations that declare X-Step-Up; no cookie sends an empty header, which the API refuses with STEP_UP_REQUIRED.

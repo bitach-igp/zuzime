@@ -12,7 +12,7 @@ import { createConsentGate } from '../../src/consent.ts';
 import { createRefusals, type Refusals } from '../../src/refusals.ts';
 import { memoryRouter } from '../../src/navigation.ts';
 import { recordingOpener, type Opener } from '../../src/linking.ts';
-import { createAddMoneyModel, HOSTED_DETAILS, REQUEST_TIMEOUT_MS, RETURN_GAP_MS, METHODS, methodsFor, type PaymentSheet, parseAmount, type AddMoneyModel } from './add-money.model.ts';
+import { createAddMoneyModel, HOSTED_DETAILS, REQUEST_TIMEOUT_MS, RETURN_GAP_MS, METHODS, methodsFor, offeredMethods, type PaymentSheet, parseAmount, type AddMoneyModel, type AddMoneyState } from './add-money.model.ts';
 
 const NOW = new Date('2026-11-01T09:00:00Z');
 const SELF = '0190a0a0-0000-7000-8000-000000000001';
@@ -2307,5 +2307,41 @@ describe('the load is charged at the quote the member saw (T-2062, TST-WAL-006)'
   it('a load that failed drops its quote, so the next one is priced anew', async () => {
     const t = await pay(createPendingLoadStore(), { loads: [{ ...done, state: 'failed' }] });
     expect(t.model.store.get()).toMatchObject({ quote: undefined, secondsLeft: 0, error: { key: 'fund.declined' } });
+  });
+});
+
+describe('TST-WAL-002 taking over a payment left open (T-2207)', () => {
+  const BOTH: FundMember[] = [{ partyId: SELF, self: true }, { partyId: OTHER, self: false }];
+  const left = (memberPartyId: string, method: 'card' | 'hosted'): PendingLoad => ({ partyId: SELF, key: 'key-left', body: { memberPartyId, amount: AMOUNT, method, purseCurrency: 'USD' } });
+
+  /** A screen with `method` chosen for `from`, which then finds a payment recorded elsewhere. */
+  async function takeOver(sheet: boolean, from: string, method: 'ach' | 'hosted', record: PendingLoad) {
+    const pending = createPendingLoadStore();
+    const t = setup({ ach: true, members: BOTH, pending, partyId: () => SELF, ...(sheet ? {} : { sheet: 'none' as const }) });
+    await t.model.load();
+    t.model.setMember(from);
+    t.model.setMethod(method);
+    expect(t.model.store.get().method).toBe(method);
+    const seen: AddMoneyState[] = [];
+    t.model.store.subscribe(() => void seen.push(t.model.store.get()));
+    pending.write(SELF, record);
+    await t.model.confirm();
+    expect(t.loads).toEqual([]);
+    // No state on the way holds a way to pay that its person is not offered.
+    for (const s of seen) if (s.method) expect(offeredMethods(s)).toContain(s.method);
+    return t.model.store.get();
+  }
+
+  it('for a person not offered the chosen method, the first offered takes its place', async () => {
+    expect(await takeOver(true, SELF, 'hosted', left(OTHER, 'card'))).toMatchObject({ memberPartyId: OTHER, method: 'card', attemptKey: 'key-left' });
+  });
+
+  it('for a person offered no method, none is chosen', async () => {
+    const s = await takeOver(false, SELF, 'hosted', left(OTHER, 'card'));
+    expect([s.memberPartyId, s.method]).toEqual([OTHER, undefined]);
+  });
+
+  it('a chosen method that the person is offered stays, whatever the payment used', async () => {
+    expect(await takeOver(true, OTHER, 'ach', left(SELF, 'card'))).toMatchObject({ memberPartyId: SELF, method: 'ach' });
   });
 });

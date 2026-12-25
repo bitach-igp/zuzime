@@ -1,5 +1,5 @@
 // TST-AUTH-009 (c, f, T-1490): the session lookup and the cookie.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify } from 'jose';
 import { consoleSigner } from './console-assertion.ts';
 import { clearedStaffSessionCookie, resolveStaffSession, cookieName, STAFF_SESSION_COOKIE_BASE, staffSessionCookie, type StaffSessionApi } from './staff-session.ts';
@@ -114,5 +114,40 @@ describe('the zuz_admin_staff cookie (TST-AUTH-009 f)', () => {
 
   it('the cleared cookie is empty and expires at once with the same attributes', () => {
     expect(clearedStaffSessionCookie({ environment: 'production', protocol: 'https:' })).toEqual({ name: '__Host-zuz_admin_staff', value: '', httpOnly: true, secure: true, sameSite: 'strict', path: '/', maxAge: 0 });
+  });
+});
+
+/** A `fetch` that never answers; `sent` resolves when a request reaches it. */
+function silentApi() {
+  let reached: () => void = () => undefined;
+  const sent = new Promise<void>((r) => (reached = r));
+  const fetch = (() => (reached(), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+  return { fetch, sent };
+}
+/** What the call has come to once 20 seconds have passed since its request was sent, and not a millisecond before. */
+async function at20s(call: Promise<unknown>, sent: Promise<void>): Promise<unknown> {
+  let outcome: unknown = 'waiting';
+  void call.then((v) => (outcome = { answered: v }), (e: unknown) => (outcome = e));
+  await sent;
+  await vi.advanceTimersByTimeAsync(19_999);
+  expect(outcome).toBe('waiting');
+  await vi.advanceTimersByTimeAsync(1);
+  return outcome;
+}
+// Only the timers are faked: signing a token and reading a module take real turns of the event loop.
+const fakeTimers = () => void vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+describe('a session lookup with no answer (T-2201, TST-AUTH-007)', () => {
+  it('ends in 20 seconds even when the fetch does not heed its signal, and signs nobody out', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const api = silentApi();
+    const signer = await consoleSigner(await exportJWK(privateKey), 'admin-1');
+    fakeTimers();
+    try {
+      const outcome = await at20s(resolveStaffSession({ baseUrl: 'https://api-il.zuz.example/v1', signer, fetch: api.fetch }, 'the-secret'), api.sent);
+      expect(outcome).toMatchObject({ name: 'TimeoutError' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
