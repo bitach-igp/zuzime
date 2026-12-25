@@ -23,6 +23,7 @@ import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts'
 import { StaffAuthService } from './staff-auth.ts';
 import { FOUNDING_INVITE_TTL_MS, inviteHash, newInviteCode } from './staff-invites.ts';
 import { StaffRepository } from './staff-repository.ts';
+import { StaffStepUpService, staffStepUpKey } from './staff-step-up.ts';
 import { STAFF_FLOOR_LOCK, TeamService, type StaffActor } from './team.ts';
 
 const url = process.env['TEST_PG_URL'];
@@ -242,5 +243,116 @@ run('T-1487 team changes on two real connections', () => {
     expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', message: 'This change cannot be made now' } });
     const open1 = await owner.query(`select 1 from ops.approval_request where kind = 'zuz_staff_change' and payload->>'staffId' = $1`, [t.id]);
     expect(open1.rowCount).toBe(1);
+  }, 30_000);
+});
+
+// T-2189: in this file for the shared-database constraint above (it makes an admin to suspend with). It leaves no live admin grant.
+run('TST-AUTH-006, TST-ADM-002 (T-2189) a staff step-up against the end of its session on two real connections', () => {
+  let owner: PgDatabase;
+  let app: PgDatabase;
+  beforeAll(() => void ((owner = createPgDatabase(url!, { max: 2 })), (app = createPgDatabase(appUrl!, { max: 8 }))));
+  afterAll(async () => {
+    await owner.query(`update identity.staff_role set revoked_at = now() where role = 'admin' and revoked_at is null`);
+    await app.close();
+    await owner.close();
+  });
+
+  const clock = fixedClock(new Date().toISOString());
+  const port = new AuthSimulator(clock);
+  const limiter = (db: Database) => new CeremonyRateLimiter({ repo: new PostgresIdentityRepository(db, pii), index: (v, c) => pii.index(v, c), limitPerMinute: 1000, bucketContext: 'identity.auth_rate_bucket.staff' });
+  const settle = <T>(p: Promise<T>) => p.then((value) => ({ status: 'fulfilled' as const, value }), (reason: unknown) => ({ status: 'rejected' as const, reason }));
+  const stepUps = async (key: string) => (await owner.query(`select 1 from identity.step_up_token where session_id = $1`, [key])).rowCount;
+
+  /** An enrolled staff member with a live session and a signed step-up assertion, and an admin who can suspend them. */
+  const arrange = async () => {
+    const repo = new StaffRepository(app, pii);
+    const account = async (status: string, role: string) => {
+      const id = await repo.createAccount({ displayName: 'Step Race', email: `step-${uuidv7()}@zuz.example`, status, createdVia: 'invite', now: clock.now() });
+      await repo.grantRole({ staffId: id, role, now: clock.now(), approvalId: uuidv7() });
+      return id;
+    };
+    const staffId = await account('invited', 'support');
+    const admin = await account('active', 'admin');
+    const code = newInviteCode();
+    await repo.createInvite({ staffId, kind: 'invite', approvalId: uuidv7(), codeHash: inviteHash(code), issuedAt: clock.now(), expiresAt: new Date(clock.now().getTime() + FOUNDING_INVITE_TTL_MS) });
+    const device = new SimPasskeyDevice();
+    const auth = new StaffAuthService({ repo, port, audit: new AuditService(app), clock, limiter: limiter(app) });
+    await auth.enrol({ code, response: await device.register((await auth.enrol({ code })).options!) });
+    const sessionId = await repo.insertSession({ staffId, secretHash: uuidv7(), now: clock.now(), expiresAt: new Date(clock.now().getTime() + 3_600_000) });
+    const key = staffStepUpKey(sessionId);
+    const stepUp = (db: Database, identityDb: Database = db) => new StaffStepUpService({ repo: new StaffRepository(db, pii), identity: new PostgresIdentityRepository(identityDb, pii), port, audit: new AuditService(db), clock, limiter: limiter(app) });
+    const { options } = await stepUp(app).start({ staffId, key });
+    const response = await device.authenticate(options);
+    return { staffId, admin, sessionId, key, stepUp, complete: (s: StaffStepUpService) => s.complete({ staffId, key }, response) };
+  };
+
+  const ends = {
+    suspension: {
+      run: (db: Database, w: { admin: string; staffId: string }) => new TeamService({ repo: new StaffRepository(db, pii), approvals: new ApprovalService(db), audit: new AuditService(db), clock }).suspend({ subject: w.admin, partyId: w.admin }, w.staffId, 'Suspended during a step-up'),
+      holdAfter: 'delete from identity.step_up_token',
+      waitsOn: 'from identity.staff_account where id = $1 for update',
+    },
+    'sign-out': {
+      run: (db: Database, w: { sessionId: string }) => new StaffAuthService({ repo: new StaffRepository(db, pii), port, audit: new AuditService(db), clock, limiter: limiter(app) }).signOut(w.sessionId),
+      holdAfter: 'update identity.staff_session set revoked_at',
+      waitsOn: 'from identity.staff_session where id = $1 and staff_id',
+    },
+  };
+
+  it.each(['suspension', 'sign-out'] as const)('the %s goes first: the step-up waits for it, is refused and writes nothing', async (kind) => {
+    const w = await arrange();
+    const end = ends[kind];
+    const names = roundNames('t2189e', 'a', 'b');
+    let held!: () => void;
+    const heldP = new Promise<void>((r) => (held = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    let a, b;
+    try {
+      const pa = settle(end.run(side(app, names.a, end.holdAfter, held, gate), w));
+      await Promise.race([heldP, pa]);
+      const pb = settle(w.complete(w.stepUp(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()), app)));
+      await waitForLockWait(owner, { like: `%${end.waitsOn}%`, waiter: names.b, holder: names.a });
+      open();
+      [a, b] = await Promise.all([pa, pb]);
+    } finally {
+      open();
+    }
+    expect(a.status).toBe('fulfilled');
+    expect(b).toMatchObject({ status: 'rejected', reason: { code: 'UNAUTHENTICATED', message: 'Step-up failed' } });
+    expect(await stepUps(w.key)).toBe(0);
+  }, 30_000);
+
+  it('the step-up goes first: the suspension waits for it and removes what it wrote', async () => {
+    const w = await arrange();
+    const names = roundNames('t2189s', 'a', 'b');
+    let held!: () => void;
+    const heldP = new Promise<void>((r) => (held = r));
+    let open!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    let ended!: () => void;
+    const endedP = new Promise<void>((r) => (ended = r));
+    // Holds any step-up insert sent on the pool until the suspension commits.
+    const outside: Database = {
+      query: async (t, p) => {
+        if (t.includes('insert into identity.step_up_token')) await endedP;
+        return app.query(t, p);
+      },
+      transaction: (f) => app.transaction(f),
+    };
+    let a, b;
+    try {
+      const pa = settle(w.complete(w.stepUp(side(app, names.a, 'insert into audit.entry', held, gate), outside)));
+      await Promise.race([heldP, pa]);
+      const pb = settle(ends.suspension.run(side(app, names.b, '\u0000never', () => undefined, Promise.resolve()), w)).finally(ended);
+      await waitForLockWait(owner, { like: '%from identity.staff_account where id = any%', waiter: names.b, holder: names.a });
+      open();
+      [a, b] = await Promise.all([pa, pb]);
+    } finally {
+      open();
+      ended();
+    }
+    expect([a.status, b.status]).toEqual(['fulfilled', 'fulfilled']);
+    expect(await stepUps(w.key)).toBe(0);
   }, 30_000);
 });

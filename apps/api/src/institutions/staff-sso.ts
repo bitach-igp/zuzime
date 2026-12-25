@@ -395,6 +395,7 @@ export class StaffSso {
         if ((await getMarker(this.d.db, 'sso_code_released', row.subject_id, g)) !== undefined) continue;
         throw fail('exchange_unknown');
       }
+      let confirming = false;
       try {
         // The device first (as passkey and social sign-in do), from the STORED state's device id, on the claimed generation only: a replayed or
         // refused code never reaches here. A failed write fails the exchange and releases the claim like a failed issue (fail closed: no token
@@ -404,11 +405,14 @@ export class StaffSso {
         // T-1816: the link is read again in the session's own transaction, behind the account row it shares. An admin's unlink locks that row
         // before it ends the sessions, so a sign-in it did not see reads the ended link here.
         const tokens = await this.d.tokens.issue({ partyId: rec.party, deviceId: rec.device }, async (_tx, sql) => {
+          confirming = true;
           if (!(await linkLive(sql ?? this.d.db))) throw fail('exchange_stale');
         });
         return { tokens, institutionId: rec.inst };
       } catch (e) {
         await putMarker(this.d.db, { kind: 'sso_code_released', subjectId: row.subject_id, seq: g, value: 'released' });
+        // `issue` refuses a closed account before it asks `confirm` (T-2189): counted here, as a closure read above is.
+        if (!confirming && e instanceof DomainError && e.code === 'UNAUTHENTICATED') throw fail('exchange_stale');
         throw e;
       }
     }
