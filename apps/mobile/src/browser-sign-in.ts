@@ -28,6 +28,8 @@ export interface BrowserSignIn {
 }
 
 const VERIFIER_BYTES = 32;
+/** The first iOS whose sign-in browser can end on an https address (T-2129). */
+const IOS_HTTPS_RETURN = { release: 17, point: 4 };
 /** The one-time code of the API: 43 characters of base64url. */
 const CODE = /^[A-Za-z0-9_-]{43}$/;
 
@@ -87,7 +89,8 @@ export function createBrowserSignIn(browser: BrowserModule, crypto: CryptoModule
       let result: { type: string; url?: string };
       open = true;
       try {
-        result = await browser.openAuthSessionAsync(url, SOCIAL_RETURN_ADDRESS);
+        // On iOS the option is what makes the browser end on an https address; Android answers when the app is opened by it.
+        result = await browser.openAuthSessionAsync(url, SOCIAL_RETURN_ADDRESS, { preferUniversalLinks: true });
       } catch {
         return { status: 'unavailable' };
       } finally {
@@ -109,7 +112,19 @@ export function createBrowserSignIn(browser: BrowserModule, crypto: CryptoModule
   return { run, end };
 }
 
-/** Absent on web and in a build without the browser: a screen then offers nothing that needs it. */
+/**
+ * The browser sign-in of this phone, only where it can take the https return (T-2129): Android, and iOS 17.4 or later. `platform` is React
+ * Native's `Platform`.
+ */
+export function phoneBrowserSignIn(platform: { OS: string; Version?: string | number }, browser: BrowserModule, crypto: CryptoModule): BrowserSignIn | undefined {
+  if (platform.OS === 'android') return createBrowserSignIn(browser, crypto);
+  if (platform.OS !== 'ios') return undefined;
+  const [release = 0, point = 0] = String(platform.Version).split('.').map(Number);
+  const takes = release > IOS_HTTPS_RETURN.release || (release === IOS_HTTPS_RETURN.release && point >= IOS_HTTPS_RETURN.point);
+  return takes ? createBrowserSignIn(browser, crypto) : undefined;
+}
+
+/** Absent on web, on a phone that cannot take the https return and in a build without the browser: a screen then offers nothing that needs it. */
 export const BrowserSignInContext = createContext<BrowserSignIn | undefined>(undefined);
 export const BrowserSignInProvider = BrowserSignInContext.Provider;
 export const useBrowserSignIn = (): BrowserSignIn | undefined => useContext(BrowserSignInContext);

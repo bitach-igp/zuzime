@@ -15,9 +15,9 @@ export const BILLING_WEBHOOK_FLAG = 'billing.stripe';
 
 /** The stored form of a `BillingEvent`: money as wire strings so bigint survives JSON. */
 export type StoredBillingEvent =
-  | { eventId: string; type: 'invoice.paid'; subscriptionId: string; amount: { minor: string; currency: string } }
-  | { eventId: string; type: 'invoice.payment_failed'; subscriptionId: string; attempt: number }
-  | { eventId: string; type: 'subscription.updated'; subscription: Omit<Extract<BillingEvent, { type: 'subscription.updated' }>['subscription'], 'price'> & { price: { minor: string; currency: string } } };
+  | { eventId: string; type: 'invoice.paid'; subscriptionId: string; amount: { minor: string; currency: string }; invoiceId?: string; occurredAt?: string }
+  | { eventId: string; type: 'invoice.payment_failed'; subscriptionId: string; attempt: number; invoiceId?: string; occurredAt?: string }
+  | { eventId: string; type: 'subscription.updated'; subscription: Omit<Extract<BillingEvent, { type: 'subscription.updated' }>['subscription'], 'price'> & { price: { minor: string; currency: string } }; occurredAt?: string };
 
 /** What `/hooks/stripe` stores: the parsed event, or, for a verified event type the port does not handle, its type for the job to skip. */
 export type StoredBillingPayload = { event: StoredBillingEvent } | { unmapped: { code: 'INVALID_STATE'; type?: string } };

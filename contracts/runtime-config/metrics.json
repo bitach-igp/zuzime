@@ -29,6 +29,10 @@
       "name": "job.failure"
     },
     {
+      "dimensions": [],
+      "name": "notice.failed"
+    },
+    {
       "dimensions": [
         "provider"
       ],

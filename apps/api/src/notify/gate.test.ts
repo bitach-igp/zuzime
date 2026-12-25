@@ -14,7 +14,7 @@ import { CLAIMABLE_TEMPLATE } from '../p2p/recipient-invite.ts';
 import { RECEIVED_TEMPLATE } from '../p2p/send.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { noticeAmount } from './amount.ts';
-import { MAX_TRIES, NoticeGate, type GateDeps, type GateNotice } from './gate.ts';
+import { MAX_TRIES, NoticeGate, type GateDeps, type GateNotice, type Released } from './gate.ts';
 import { PostgresPreferenceStore } from './preferences.ts';
 
 const DAY = new Date('2026-11-01T10:00:00Z'); // 12:00 in Israel
@@ -773,5 +773,117 @@ describe("the zone in force is the one of the phone's country (T-2010)", () => {
     expect(await outcomes(later(night, 15 * MIN))).toEqual(['moved']);
     expect(port.asked).toEqual([]);
     expect(await outcomes(at('2026-11-04T12:00:00Z'))).toEqual(['sent']);
+  });
+});
+
+describe('a release tells each outcome as it happens (T-2153, TST-NOT-001)', () => {
+  const queue = async (n: GateNotice = text(), partyId?: string) => {
+    const p = partyId ?? (await member());
+    expect(await gate.send(p, n, newKey(), NIGHT)).toMatchObject({ action: 'queued' });
+    return p;
+  };
+  /** Three notices due at once, `t.0` first. */
+  const three = async () => {
+    for (let i = 0; i < 3; i += 1) await queue(text({ template: `t.${i}` }));
+    await db.query(`update notify.queued_notice set release_at = release_at - (3 - substr(template, 3)::int) * interval '1 minute'`);
+  };
+  /** A gate that records each claim in `seen`; the claim numbered `failsAt` fails. */
+  const watched = (seen: string[], failsAt = 0) => {
+    let claims = 0;
+    return newGate({
+      db: {
+        transaction: db.transaction,
+        query: (t, v) => {
+          if (!t.includes('skip locked')) return db.query(t, v);
+          seen.push('claim');
+          return (claims += 1) === failsAt ? Promise.reject(new Error('down')) : db.query(t, v);
+        },
+      },
+    });
+  };
+
+  it('calls back once for each notice, in order, before the next is taken', async () => {
+    await three();
+    const seen: string[] = [];
+    const told: Released[] = [];
+    const out = await watched(seen).release(MORNING, 10, (r) => {
+      seen.push(r.template);
+      told.push(r);
+    });
+    expect(seen).toEqual(['claim', 't.0', 'claim', 't.1', 'claim', 't.2', 'claim']);
+    expect(told).toEqual(out);
+  });
+
+  it('a callback that throws does not stop the run', async () => {
+    await three();
+    const told: string[] = [];
+    const out = await gate.release(MORNING, 10, (r) => {
+      told.push(r.template);
+      throw new Error('sink');
+    });
+    expect(out.map((r) => r.outcome)).toEqual(['sent', 'sent', 'sent']);
+    expect(told).toEqual(['t.0', 't.1', 't.2']);
+  });
+
+  it('a run that stops part way has told what it took', async () => {
+    await three();
+    const told: string[] = [];
+    await expect(watched([], 2).release(MORNING, 10, (r) => told.push(r.template))).rejects.toThrow('down');
+    expect(told).toEqual(['t.0']);
+  });
+
+  it.each([
+    ['refused for good by the provider', { status: 'failed', failureCode: 'INVALID_RECIPIENT' }],
+    ['refused as a template the provider does not have', new NotifyError('VALIDATION_FAILED', 'no such template')],
+  ] as const)('marks a notice %s as undelivered', async (_what, answer) => {
+    await queue();
+    port.answer = () => answer;
+    expect(await gate.release(MORNING, 10)).toMatchObject([{ outcome: 'dropped', undelivered: true }]);
+  });
+
+  it('marks a notice dropped after its last try, or past its time, as undelivered; a try that leaves it queued is `failed`', async () => {
+    await queue();
+    port.answer = () => new NotifyError('PROVIDER_UNAVAILABLE', 'down');
+    const [first] = await gate.release(MORNING, 10);
+    expect(first).toMatchObject({ outcome: 'failed' });
+    expect(first).not.toHaveProperty('undelivered');
+    await db.query('update notify.queued_notice set attempts = $1', [MAX_TRIES - 1]);
+    expect(await gate.release(later(MORNING, 5 * MIN), 10)).toMatchObject([{ outcome: 'dropped', undelivered: true }]);
+    await queue();
+    expect(await gate.release(later(MORNING, 48 * 60 * MIN), 10)).toMatchObject([{ outcome: 'dropped', undelivered: true }]);
+  });
+
+  it.each([
+    ['for an opt-out', true, []],
+    ['as undelivered', false, [true]],
+  ] as const)('only the claim that ends a notice marks it: a later claim ends it %s while the first is still asking', async (_what, optsOut, marks) => {
+    const p = await queue();
+    const second: Released[] = [];
+    let asked = 0;
+    port.answer = async () => {
+      // The first send outlasts its wait: a second worker claims the notice and ends it before the first has its refusal.
+      if ((asked += 1) === 1) {
+        if (optsOut) await prefs.set(p, { optOut: ['money'] }, MORNING);
+        second.push(...(await newGate().release(later(MORNING, 5 * MIN), 1)));
+      }
+      return { status: 'failed', failureCode: 'INVALID_RECIPIENT' };
+    };
+    const first = await gate.release(MORNING, 1);
+    expect([...second, ...first].map((r) => r.outcome)).toEqual(['dropped', 'dropped']);
+    expect(first[0]).not.toHaveProperty('undelivered');
+    expect(second.flatMap((r) => (r.undelivered ? [r.undelivered] : []))).toEqual(marks);
+  });
+
+  it('does not mark a notice that ends because the member turned it off', async () => {
+    const [byPreference, byList, byClosing] = [await queue(), await queue(text({ template: REQUEST_RECEIVED_TEMPLATE })), await queue()];
+    await prefs.set(byPreference, { optOut: ['money'] }, THREE);
+    await optOuts.record(await phoneOf(byList), SYSTEM_ACTOR, THREE);
+    await identity.setUserStatus(byClosing, 'closed');
+    const ended = await gate.release(MORNING, 10);
+    await queue();
+    port.answer = () => ({ status: 'failed', failureCode: 'UNSUBSCRIBED' });
+    ended.push(...(await gate.release(MORNING, 10)));
+    expect(ended.map((r) => r.outcome)).toEqual(['dropped', 'dropped', 'dropped', 'dropped']);
+    for (const r of ended) expect(r).not.toHaveProperty('undelivered');
   });
 });

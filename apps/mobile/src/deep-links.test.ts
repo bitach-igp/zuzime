@@ -119,8 +119,9 @@ describe('systemPathFor: the allowlist (a)', () => {
 
 describe('the return address of a browser sign-in (T-1919, TST-AUTH-004)', () => {
   const CODE = 'a'.repeat(43);
-  // The same five forms on the `zuz` scheme and on the link host (T-2128): neither, a code, an error, a fragment.
-  const RETURNS = ['zuz://auth/social', 'https://zuzime.com/auth/social'].flatMap((a) => [a, `${a}?code=${CODE}`, `${a}?error=cancelled`, `${a}?code=${CODE}#x`, `${a}#code=${CODE}`]);
+  // The five forms of the https address on the link host (T-2128): neither, a code, an error, a fragment.
+  const forms = (a: string) => [a, `${a}?code=${CODE}`, `${a}?error=cancelled`, `${a}?code=${CODE}#x`, `${a}#code=${CODE}`];
+  const RETURNS = forms('https://zuzime.com/auth/social');
 
   it('the link rule answers nothing for it, so an open app stays where it is', () => {
     for (const url of RETURNS) {
@@ -137,6 +138,14 @@ describe('the return address of a browser sign-in (T-1919, TST-AUTH-004)', () =>
     for (const url of ['zuz://auth', 'zuz://auth/', 'zuz://auth/social/', 'zuz://auth/social/x', 'zuz://auth/socialx', 'zuz://social/auth', 'zuz://user@auth/social', 'zuz://auth:80/social', 'https://auth/social', `zuz://auth/social?code=${'a'.repeat(2100)}`]) {
       expect(systemPathFor(url, opts), url).toBe('/');
       expect(redirectSystemPath({ path: url, initial: false }), url).toBe('/');
+    }
+  });
+
+  it('the same path on the app scheme is not the return address: it is an unknown link, and goes home (T-2129)', () => {
+    for (const url of forms('zuz://auth/social')) {
+      expect(systemPathFor(url, opts), url).toBe('/');
+      expect(redirectSystemPath({ path: url, initial: false }), url).toBe('/');
+      expect(redirectSystemPath({ path: url, initial: true }), url).toBe('/');
     }
   });
 
