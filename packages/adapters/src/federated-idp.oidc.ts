@@ -1,11 +1,13 @@
 // Shared OIDC authorization-code machinery for the Apple and Google FederatedIdPPort adapters
 // (T-0117, REQ-AUTH-004/005). No vendor SDK: an injected `fetch` talks to the token, JWKS and revoke
-// endpoints; `jose` verifies the id_token offline against the cached JWKS. The adapter never retries;
+// endpoints; `jose` verifies the id_token offline against the cached JWKS. Every request ends at its time limit, the reading of its answer
+// included, as a lost connection does (T-2169). The adapter never retries;
 // the one JWKS refetch on an unknown `kid` is key rotation handling, not a retry of a failed call.
 // The identity is the provider and the subject; other claims of the id_token are not read out. Tokens, codes, verifiers and client secrets never appear in error messages or logs.
 import { createHash } from 'node:crypto';
 import { createLocalJWKSet, errors as joseErrors, jwtVerify, type JSONWebKeySet, type JWTPayload } from 'jose';
 import { type Clock, FederatedIdPError, type FederatedAuthorization, type FederatedIdentity, type FederatedIdPPort, type FederatedProvider, IdempotencyStore } from '@zuz/ports';
+import { SEND_TIMEOUT_MS, withinLimit } from './time-limit.ts';
 
 export type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
@@ -112,8 +114,11 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
     // In-process replay guard; the durable idempotency boundary is the caller's idempotency key.
     return this.revocations.run(idempotencyKey, async () => {
       const res = await this.post(this.opts.endpoints.revoke, await this.revokeBody(refreshToken));
-      if (res.status === 429 || res.status >= 500) throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `${provider} revoke endpoint returned ${res.status}`);
-      if (!res.ok && !(await this.alreadyRevoked(res))) throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `${provider} refused the revocation (${res.status})`);
+      // PROVIDER_UNAVAILABLE is no answer, which the caller asks again; any other refusal is the provider's last word (T-2169).
+      // `invalid_client` refuses our own credentials and says nothing about the token, so it is no answer too.
+      if (res.status === 408 || res.status === 429 || res.status >= 500) throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `${provider} revoke endpoint returned ${res.status}`);
+      if (!res.ok && (await readJson(res.clone()))?.['error'] === 'invalid_client') throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `${provider} refused our client credentials (${res.status})`);
+      if (!res.ok && !(await this.alreadyRevoked(res))) throw new FederatedIdPError('INVALID_CODE', `${provider} refused the revocation (${res.status})`);
       return { revoked: true as const, auditRef: `${provider}-revoke:${crypto.randomUUID()}:${this.clock.now().toISOString()}` };
     });
   }
@@ -139,7 +144,7 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
 
   protected async post(url: string, form: Record<string, string>): Promise<Response> {
     try {
-      return await this.fetch(url, {
+      return await this.request(url, {
         method: 'POST',
         headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
         body: new URLSearchParams(form).toString(),
@@ -147,6 +152,20 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
     } catch {
       throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `${this.provider} endpoint unreachable`);
     }
+  }
+
+  /** One request. Its answer is read inside the limit, and at the limit the request is aborted, which lets its connection go. */
+  private request(url: string, init: RequestInit): Promise<Response> {
+    return withinLimit(
+      SEND_TIMEOUT_MS,
+      async (signal) => {
+        const res = await this.fetch(url, { ...init, signal });
+        return new Response((await res.text()) || null, { status: res.status });
+      },
+      () => {
+        throw new Error('timeout');
+      },
+    );
   }
 
   private async verifyIdToken(idToken: string): Promise<VerifiedClaims> {
@@ -185,7 +204,7 @@ export abstract class OidcFederatedIdPAdapter implements FederatedIdPPort {
     if (this.jwks && now - this.jwks.fetchedAt < maxAge) return this.jwks.set;
     let res: Response;
     try {
-      res = await this.fetch(this.opts.endpoints.jwks, { method: 'GET', headers: { accept: 'application/json' } });
+      res = await this.request(this.opts.endpoints.jwks, { method: 'GET', headers: { accept: 'application/json' } });
     } catch {
       throw new FederatedIdPError('PROVIDER_UNAVAILABLE', `${this.provider} JWKS unreachable`);
     }

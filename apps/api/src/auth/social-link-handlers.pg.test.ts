@@ -139,19 +139,16 @@ run('linking under concurrency (T-1918, TST-AUTH-013)', () => {
     expect(await w.race(await w[change](w.holder), complete, like)).toMatchObject([done, answered(401, 'UNAUTHENTICATED')]);
     expect([await w.linked(), await w.events(), await w.token()]).toEqual([[], [], undefined]);
     expect(w.revoked()).toEqual([`rt_apple_${w.name}`]);
-    expect(await w.cases()).toEqual(['resolved']);
+    expect(await w.cases()).toEqual([]);
   });
 
-  it.each([
-    ['recovery', ['resolved']],
-    ['closure', []],
-  ] as const)('a completion first: the %s waits, then ends the link and revokes its token', async (change, cases) => {
+  it.each(['recovery', 'closure'] as const)('a completion first: the %s waits, then ends the link and revokes its token', async (change) => {
     const w = await world(LINK_WRITTEN);
     const complete = await w.completion(w.holder);
     expect(await w.race(complete, await w[change](w.waiter), USER_LOCK)).toMatchObject([answered(200), done]);
     expect([await w.linked(), await w.events(), await w.token()]).toEqual([[], ['sign_in_method_added'], undefined]);
     expect(w.revoked()).toEqual([`rt_apple_${w.name}`]);
-    expect(await w.cases()).toEqual(cases);
+    expect(await w.cases()).toEqual([]);
   });
 
   it('a completion first: the end of its session waits, and the link stands', async () => {
