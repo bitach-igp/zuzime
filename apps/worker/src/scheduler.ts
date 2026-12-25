@@ -7,6 +7,7 @@
 // runs finish and schedules nothing more. The money sweeps call the same deterministic bodies the API runs. Nightly
 // jobs ride the same loop through `daily()` below, and a sweep that must run once per 6-hour bucket across the club through `cycle()`.
 
+import { loggedClass } from '@zuz/api/events/store';
 import { guarded, stdoutMetrics, type Metrics } from '@zuz/domain';
 
 /**
@@ -38,11 +39,14 @@ export interface JobLock {
 
 export type Log = (event: string, fields: Record<string, string | number | boolean>) => void;
 
-/** Error identity safe to log: the class name and a code if it carries one, never the message or a payload. */
+/**
+ * Error identity safe to log: the class name and a code if it carries one, never the message or a payload. A database error code is written
+ * as the event store writes it (`23-505`), so the logger keeps it; a code with no digit is a word and stays as it is.
+ */
 export function errorFields(e: unknown): Record<string, string> {
   const name = e instanceof Error ? e.name : typeof e;
   const code = typeof e === 'object' && e !== null && 'code' in e && typeof (e as { code: unknown }).code === 'string' ? (e as { code: string }).code : undefined;
-  return { error: name, ...(code ? { code } : {}) };
+  return { error: name, ...(code ? { code: /\d/.test(code) ? loggedClass(code) : code } : {}) };
 }
 
 export class Scheduler {
@@ -230,11 +234,12 @@ export const noLock: JobLock = { withLock: async (_job, fn) => ({ ran: true, val
 
 /**
  * A sweep that reports `vendorReads` (how often it asked a vendor) has it on its log line, so what a sweep costs shows in the logs (T-0681);
- * the outbox drain's `published` and `failed` (T-0687) and its webhook delivery counts (T-1826) ride the same way, as does the number of errors of the
- * refunds the load sweep follows (`followErrors`, T-2014), and so do a `skipped` reason word (T-1483) and the class of a `deliveryError`, as `error`.
- * Only those keys are copied, never anything else a result carries.
+ * the outbox drain's `published` and `failed` (T-0687) and its webhook delivery counts (T-1826) ride the same way, as do the number of errors of the
+ * refunds the load sweep follows (`followErrors`, T-2014), a job's `errors`, the load notices' `noticesSent` and `noticesFailed` and the fee step's
+ * `feeErrors` (T-2153), and so do a `skipped` reason word (T-1483) and the class of a `deliveryError`, as `error`.
+ * Only those keys are copied, never anything else a result carries. The logger keeps the same list (`JOB_COUNT_FIELDS`).
  */
-const COUNTS = ['vendorReads', 'published', 'failed', 'delivered', 'retried', 'exhausted', 'unrecorded', 'deferred', 'followErrors'] as const;
+export const COUNTS = ['vendorReads', 'published', 'failed', 'delivered', 'retried', 'exhausted', 'unrecorded', 'deferred', 'followErrors', 'errors', 'noticesSent', 'noticesFailed', 'feeErrors'] as const;
 
 function countsOf(value: unknown): Record<string, number | string> {
   const v = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};

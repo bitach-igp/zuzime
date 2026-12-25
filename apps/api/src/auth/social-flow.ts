@@ -2,7 +2,8 @@
 // and a configured pair of providers. Passkeys stay the primary sign-in. Three steps, the state of a flow in identity.social_flow (T-1914):
 //  - start: the app sends the S256 challenge of a verifier it keeps; the server mints the state and the nonce and answers the provider's URL.
 //  - callback: the provider sends the browser back. The state is taken once, the provider's code is exchanged here (the port checks the id
-//    token and its nonce) and the browser is sent to the ONE fixed app address with a one-time code, or with one of three plain outcomes.
+//    token and its nonce) and the browser is sent to the ONE fixed https address the app claims with a one-time code, or with one of three
+//    plain outcomes.
 //  - exchange: the code, the app's verifier and the device give the token pair. The code is taken first and stays spent.
 // Only a member already linked to the subject comes in: no account is made, and no address is read or matched. The link is read again in the
 // transaction that writes the session, under the account row (T-1889). The provider is asked with no transaction open and for a bounded time.
@@ -23,8 +24,8 @@ import type { SocialLinks } from './social-links.ts';
 import { inTime, SOCIAL_FLAG, SOCIAL_PROVIDERS, type SocialTokenRevoker } from './social.ts';
 import type { TokenPair, TokenService } from './tokens.ts';
 
-/** The one address the browser is sent on to: fixed, never from a request. */
-export const SOCIAL_APP_ADDRESS = 'zuz://auth/social';
+/** The one address the browser is sent on to: fixed, never from a request. An https one, which only the verified app claims (T-2129). */
+export const SOCIAL_APP_ADDRESS = 'https://zuzime.com/auth/social';
 const CALLBACK_BUCKET = 'identity.auth_rate_bucket.social_callback';
 
 /** 256 random bits; a code and an S256 challenge both have this form. */

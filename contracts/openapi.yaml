@@ -183,7 +183,8 @@ paths:
       description: >-
         REQ-AUTH-004 (T-1916). Public: the one redirect address registered at both providers, so the caller is a browser and the answer is
         a redirect, never tokens. Every query parameter is optional on purpose: a missing or malformed one is a refusal like any other.
-        The state is good once. The answer is a 302 to the fixed address `zuz://auth/social`: `?code=` with a one-time code valid 60
+        The state is good once. The answer is a 302 to the fixed address `https://zuzime.com/auth/social`, which the verified app claims
+        (T-2129): `?code=` with a one-time code valid 60
         seconds, for `exchangeSocialSignIn` (or `completeMySocialLink`, when the flow began there); `?error=cancelled` when the person cancelled; `?error=unavailable` for an outage;
         `?error=refused` for everything else. No address, subject or reason is in it. Not a redirect: 404 FEATURE_OFF while the feature is
         off or not configured, and 429 RATE_LIMITED past a per-address limit of its own.

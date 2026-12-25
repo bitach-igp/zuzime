@@ -8,9 +8,12 @@
 export type LogValue = string | number | boolean;
 export type LogLevel = 'info' | 'warning' | 'error';
 
+/** The counts a job's line may carry: the same list as the worker scheduler's `COUNTS`, and its test holds them equal. */
+export const JOB_COUNT_FIELDS = ['vendorReads', 'published', 'failed', 'delivered', 'retried', 'exhausted', 'unrecorded', 'deferred', 'followErrors', 'errors', 'noticesSent', 'noticesFailed', 'feeErrors'] as const;
+
 /** The only fields a line may carry (besides `at`, `level`, `service`, `market` and `event`, which the logger sets). */
-const NUMBER_FIELDS = ['status', 'durationMs', 'ms', 'port', 'drainMs', 'jobs', 'published', 'failed', 'delivered', 'retried', 'exhausted', 'unrecorded', 'deferred'] as const;
-const TEXT_FIELDS = ['market', 'route', 'method', 'job', 'error', 'code', 'message', 'signal', 'mode', 'role'] as const;
+const NUMBER_FIELDS = ['status', 'durationMs', 'ms', 'port', 'drainMs', 'jobs', ...JOB_COUNT_FIELDS] as const;
+const TEXT_FIELDS = ['market', 'route', 'method', 'job', 'error', 'code', 'message', 'signal', 'mode', 'role', 'skipped'] as const;
 const ID_FIELDS = ['requestId', 'traceId'] as const;
 /** The per-port provider choice: port name to adapter name, both short identifiers. */
 const MAP_FIELDS = ['providers'] as const;

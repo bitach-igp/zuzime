@@ -9,7 +9,7 @@ import { PostgresIdentityRepository } from '@zuz/api/auth/pg-repository';
 import { generateSigningKey } from '@zuz/api/auth/tokens';
 import { loadRegistry, StaticFlags, type FeatureFlags } from '@zuz/api/billing/capabilities';
 import { decideKyb } from '@zuz/api/test-institution';
-import { Secret, uuidv7 } from '@zuz/domain';
+import { createLogger, createMetrics, Secret, uuidv7, type LogFields } from '@zuz/domain';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
 import { linkRef } from '@zuz/api/ops/external-ref';
 import type { Transfer } from '@zuz/api/transfers/service';
@@ -38,6 +38,17 @@ const isJobLike = (code: string): boolean =>
 const modules = readdirSync(SRC, { recursive: true, encoding: 'utf8' })
   .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'))
   .map((f) => f.split('\\').join('/'));
+
+/** One run of a job under the scheduler, as the worker's logger prints it. */
+async function printedLine(job: Job): Promise<Record<string, unknown>> {
+  const lines: string[] = [];
+  const logger = createLogger({ service: 'worker', write: (l) => lines.push(l) });
+  const scheduler = new Scheduler([job], noLock, (event, fields) => logger(event, fields as LogFields));
+  scheduler.start();
+  await vi.waitFor(() => expect(lines).toHaveLength(1), { timeout: 10_000 });
+  await scheduler.stop();
+  return JSON.parse(lines[0]!) as Record<string, unknown>;
+}
 
 describe('the job table covers every job (T-0022)', () => {
   const table = read('jobs.ts');
@@ -170,6 +181,22 @@ describe('buildJobs (T-0022)', () => {
     expect(results.get('load-sweep')).not.toHaveProperty('followErrors');
   });
 
+  it('the load sweep gives the counts of its notices at the top, so its line has them (T-2153, TST-NOT-001)', async () => {
+    const sweep = jobs.find((j) => j.name === 'load-sweep')!;
+    const notices = vi.spyOn(LoadNoticesStep.prototype, 'run');
+    try {
+      notices.mockResolvedValueOnce({ scanned: 3, sent: 2, deferred: 0, suppressed: 0, failed: 1 });
+      expect(await printedLine(sweep)).toMatchObject({ job: 'load-sweep', noticesSent: 2, noticesFailed: 1, failed: 0 });
+      // A notice step that answered no counts gives none.
+      notices.mockResolvedValueOnce({ error: true });
+      const report = await sweep.run();
+      expect(report).not.toHaveProperty('noticesSent');
+      expect(report).not.toHaveProperty('noticesFailed');
+    } finally {
+      notices.mockRestore();
+    }
+  });
+
   it('the outbox drain answers its own counts beside the webhook deliveries, none of them on the simulator (T-1826)', () => {
     expect(results.get('outbox-publish')).toEqual({ published: 0, failed: 0, delivered: 0, retried: 0, exhausted: 0, unrecorded: 0, deferred: 0 });
   });
@@ -284,7 +311,7 @@ describe('load-sweep follows the refunds of loads (T-2014)', () => {
       scheduler.start();
       await vi.waitFor(() => expect(lines).toHaveLength(1), { timeout: 10_000 });
       await scheduler.stop();
-      expect(lines).toEqual([{ event: 'job_ran', job: 'load-sweep', ms: expect.any(Number) as number, vendorReads: 0, failed: 0, followErrors: 1 }]);
+      expect(lines).toEqual([{ event: 'job_ran', job: 'load-sweep', ms: expect.any(Number) as number, vendorReads: 0, failed: 0, followErrors: 1, noticesSent: 0, noticesFailed: 0 }]);
       down.mockRestore();
       order.length = 0;
 
@@ -750,6 +777,7 @@ describe('notice-release (T-1852)', () => {
   let answer: (n: Notification) => void = () => undefined;
   const workers = {} as Record<'IL' | 'US', Job>;
   let il: ReturnType<typeof createApp>;
+  let ilRegistry: ReturnType<typeof createRegistry>['registry'];
   const lines: string[] = [];
 
   const portOf = (by: Market): NotifyPort => ({
@@ -773,7 +801,7 @@ describe('notice-release (T-1852)', () => {
         registry.bind({ capability: 'notify', market: m, provider: `recorder-${m}`, mode: 'sim' });
       }
       const app = createApp({ db: ndb, registry, market, signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', identity, clock: () => now });
-      if (market === 'IL') il = app;
+      if (market === 'IL') [il, ilRegistry] = [app, registry];
       workers[market] = buildJobs({ app, db: ndb, registry, market, clock: () => now, runs: pgRunLog(ndb), catalogue: loadCatalogueConfig() }).find((j) => j.name === 'notice-release')!;
     }
   }, 60_000);
@@ -902,6 +930,56 @@ describe('notice-release (T-1852)', () => {
     // The whole line, so nothing else is on it.
     expect(lines.map((l) => JSON.parse(l) as ReturnType<typeof line>).sort(byId)).toEqual([line(good, 'sent'), line(bad, 'failed')].sort(byId));
     for (const kept of [good.phone, bad.phone, good.partyId, bad.partyId, reference, '50.00']) expect(lines.join()).not.toContain(kept);
+  });
+
+  /** The IL worker's job with its metrics going to `metrics`. */
+  const withMetrics = (metrics: ReturnType<typeof createMetrics>): Job => buildJobs({ app: il, db: ndb, registry: ilRegistry, market: 'IL', clock: () => now, runs: pgRunLog(ndb), catalogue: loadCatalogueConfig(), metrics }).find((j) => j.name === 'notice-release')!;
+  function counted() {
+    const written: Record<string, unknown>[] = [];
+    const job = withMetrics(createMetrics({ write: (l) => void written.push(JSON.parse(l) as Record<string, unknown>) }));
+    return { job, failed: () => written.filter((w) => 'notice.failed' in w) };
+  }
+
+  it('a provider that is down adds one to notice.failed for each notice; a send and a notice the member turned off add nothing (T-2153, TST-NOT-002)', async () => {
+    const [a, b, off] = [await member(), await member(), await member()];
+    for (const m of [a, b, off]) await queue(m.partyId);
+    await prefs.set(off.partyId, { optOut: ['money'] }, now);
+    answer = () => {
+      throw new Error('down');
+    };
+    now = MORNING;
+    const { job, failed } = counted();
+    expect(await job.run()).toEqual({ ...NONE, dropped: 1, failed: 2 });
+    expect(failed()).toMatchObject([{ 'notice.failed': 1 }, { 'notice.failed': 1 }]);
+    answer = () => undefined;
+    now = later(MORNING, 5 * 60_000);
+    expect(await job.run()).toEqual({ ...NONE, sent: 2 });
+    expect(failed()).toHaveLength(2);
+  });
+
+  it('a notice dropped after its last try adds one to notice.failed (T-2153, TST-NOT-002)', async () => {
+    await queue((await member()).partyId);
+    await ndb.query('update notify.queued_notice set attempts = 7');
+    answer = () => {
+      throw new Error('down');
+    };
+    now = MORNING;
+    const { job, failed } = counted();
+    expect(await job.run()).toEqual({ ...NONE, dropped: 1 });
+    expect(failed()).toHaveLength(1);
+  });
+
+  it('a metric sink that throws changes nothing of the run (T-2153, TST-NOT-002)', async () => {
+    for (let i = 0; i < 2; i += 1) await queue((await member()).partyId);
+    answer = () => {
+      throw new Error('down');
+    };
+    now = MORNING;
+    let asked = 0;
+    const broken = { ...createMetrics({ write: () => undefined }), put: () => { asked += 1; throw new Error('sink'); } };
+    expect(await withMetrics(broken).run()).toEqual({ ...NONE, failed: 2 });
+    expect(asked).toBe(2);
+    expect(lines.map((l) => (JSON.parse(l) as { outcome: string }).outcome)).toEqual(['failed', 'failed']);
   });
 
   it('a run takes at most 200 notices, and the next run takes the rest', async () => {
@@ -1136,6 +1214,16 @@ describe('addon-fulfil (T-1833, TST-ESIM-001)', () => {
     expect(bought).not.toHaveBeenCalled();
     expect((await app.services.orders.get(order.id))?.state).toBe('charged');
   });
+
+  it('an order that could not be handled is on the line of the run as one of its errors (T-2153, TST-ADM-005)', async () => {
+    await charged();
+    const get = vi.spyOn(app.services.orders, 'get').mockRejectedValueOnce(new Error('down'));
+    try {
+      expect(await printedLine(jobs.find((j) => j.name === 'addon-fulfil')!)).toMatchObject({ job: 'addon-fulfil', errors: 1 });
+    } finally {
+      get.mockRestore();
+    }
+  });
 });
 
 // ---- T-2025 (REQ-BIL-002): the billing job finishes the membership requests no answer reached -----------------------------------
@@ -1202,6 +1290,8 @@ describe('billing-events finishes unfinished membership requests (T-2025)', () =
 describe('allowance-pending finishes a stopped fee payment (T-2104, TST-INS-006)', () => {
   const NOW = new Date('2026-11-10T09:00:00Z');
   const ALLOWANCE = { recorded: 0, blocked: 0, paid: 0, failed: 0, notSent: 0, pending: 0, closed: 0 };
+  /** How many rows of the fee step failed: a count, whatever its name suggests to the money lint. */
+  const feeErrorsOf = (n: number) => ({ feeErrors: n });
   let fdb: TestDatabase;
   let app: ReturnType<typeof createApp>;
   let job: Job;
@@ -1241,7 +1331,17 @@ describe('allowance-pending finishes a stopped fee payment (T-2104, TST-INS-006)
   it('a fee pass whose rows all failed is still in the answer', async () => {
     const counts = { paid: 0, stopped: 0, errors: { Error: 1 } };
     vi.spyOn(app.services.collections, 'finishStopped').mockResolvedValueOnce(counts);
-    expect(await job.run()).toEqual({ ...ALLOWANCE, fees: counts });
+    expect(await job.run()).toEqual({ ...ALLOWANCE, fees: counts, ...feeErrorsOf(1) });
+  });
+
+  it('gives the number of errors of the fee step at the top, so the line of the run has it (T-2153, TST-ADM-005)', async () => {
+    const fees = vi.spyOn(app.services.collections, 'finishStopped');
+    fees.mockResolvedValueOnce({ paid: 0, stopped: 0, errors: { Error: 1 } });
+    expect(await printedLine(job)).toMatchObject({ job: 'allowance-pending', ...feeErrorsOf(1) });
+    fees.mockResolvedValueOnce({ paid: 0, stopped: 0, errors: { Error: 2, '23-505': 1 } });
+    expect(await job.run()).toMatchObject(feeErrorsOf(3));
+    fees.mockResolvedValueOnce({ paid: 1, stopped: 0, errors: {} });
+    expect(await job.run()).not.toHaveProperty('feeErrors');
   });
 
   it('a throw in the allowance pass still runs the fee pass, and is rethrown', async () => {
