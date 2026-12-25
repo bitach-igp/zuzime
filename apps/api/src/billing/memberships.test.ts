@@ -2,6 +2,7 @@
 // needs a fresh step-up and the flag; the member is the caller or someone who accepted the caller's invite; a key is its caller's;
 // the plan and term are checked before the billing vendor hears of it; and a member's existing membership is not displaced.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { FakeStripe, StripeBillingAdapter } from '@zuz/adapters';
 import { money, uuidv7 } from '@zuz/domain';
 import { BillingError, SIM_OTP_CODE, SimPasskeyDevice, type BillingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -13,6 +14,7 @@ import { dispatch } from '../server.ts';
 import { signedUp } from '../test-accounts.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { StaticFlags } from './capabilities.ts';
+import { MembershipService } from './memberships.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -693,5 +695,69 @@ describe('one subscription per request, also after an answer that never came (T-
       expect(await refs(member)).toHaveLength(1);
       expect(await state(id)).toMatchObject({ status: 'accepted', member_party_id: member });
     });
+  });
+});
+
+// T-2161 (REQ-BIL-002, REQ-BIL-003): an answer of 401, 403 or 409 decides nothing about the request. The Stripe adapter runs here, over the fake.
+describe('an answer that decides nothing leaves the request open (T-2161)', () => {
+  const keys = { secretKey: 'sk_test_fake_key', webhookSecret: 'whsec_fake_signing_secret' };
+  // One fake for the block: its ids do not start over, and the database holds each once.
+  const fake = new FakeStripe(keys);
+  function stripe() {
+    const port = new StripeBillingAdapter({ ...keys, planProducts: { 'demo-club-us': 'prod_club' }, fetch: fake.fetch });
+    const service = new MembershipService(db, app.services.plans, port);
+    const [member, funder] = [uuidv7(NOW), uuidv7(NOW)];
+    const make = (key: string, funderEmail = 'f@example.com') => service.create({ idempotencyKey: key, memberPartyId: member, funderPartyId: funder, funderEmail, planCode: 'demo-club-us' }, NOW);
+    const sent = (key: string) => fake.calls.filter((c) => c.method === 'POST' && c.path === '/v1/subscriptions' && c.idempotencyKey?.startsWith(key)).map((c) => c.idempotencyKey);
+    const statuses = async () => (await db.query<{ status: string }>('select status from billing.membership where member_party_id = $1 order by status', [member])).rows.map((r) => r.status);
+    const refs = async () => (await db.query(`select 1 from billing.membership m join ops.external_ref x on x.entity_type = 'membership' and x.entity_id = m.id where m.member_party_id = $1`, [member])).rows.length;
+    return { fake, service, funder, make, sent, statuses, refs };
+  }
+  const answers = [
+    [401, 'api_key_invalid'],
+    [403, undefined],
+    [409, 'idempotency_key_in_use'],
+  ] as const;
+
+  it.each(answers)('%s and then a good answer: one membership, one subscription, one key', async (status, code) => {
+    const t = stripe();
+    const key = `t2161-sub-${status}`;
+    await t.service.ensureCustomer(t.funder, 'f@example.com');
+    t.fake.answerNext('POST', status, 'invalid_request_error', code);
+    await expect(t.make(key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await t.statuses()).toEqual(['incomplete']);
+    await expect(t.make(`${key}-other`)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await t.make(key)).status).toBe('active');
+    expect(await t.statuses()).toEqual(['active']);
+    expect(await t.refs()).toBe(1);
+    expect(t.sent(key)).toEqual([key, key]);
+  });
+
+  it.each(answers)('%s on the customer or on a cancel is 503, and the same key then gets through', async (status, code) => {
+    const t = stripe();
+    const key = `t2161-cus-${status}`;
+    t.fake.answerNext('POST', status, 'invalid_request_error', code);
+    await expect(t.make(key)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(await t.statuses()).toEqual([]);
+    const made = await t.make(key);
+    expect(made.status).toBe('active');
+    t.fake.answerNext('POST', status, 'invalid_request_error', code);
+    await expect(t.service.cancel(made.id, t.funder, `${key}-cancel`)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect((await t.service.cancel(made.id, t.funder, `${key}-cancel`)).cancelAt).toBeTruthy();
+  });
+
+  it.each([
+    ['a declined card', 402, 'card_error', 'card_declined', 'VALIDATION_FAILED'],
+    ['an unknown customer', 404, 'invalid_request_error', 'resource_missing', 'VALIDATION_FAILED'],
+    ['a request the vendor will not run', 400, 'invalid_request_error', 'parameter_invalid', 'VALIDATION_FAILED'],
+  ] as const)('a definite refusal (%s) frees the member', async (name, status, type, code, answer) => {
+    const t = stripe();
+    const key = `t2161-refused-${status}`;
+    await t.service.ensureCustomer(t.funder, 'f@example.com');
+    t.fake.answerNext('POST', status, type, code);
+    await expect(t.make(key), name).rejects.toMatchObject({ code: answer });
+    expect(await t.statuses()).toEqual(['cancelled']);
+    expect((await t.make(`${key}-again`)).status).toBe('active');
+    expect(await t.refs()).toBe(1);
   });
 });
