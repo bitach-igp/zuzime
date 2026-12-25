@@ -5458,6 +5458,125 @@ paths:
               schema: { $ref: "#/components/schemas/AdminClosureRefundResolution" }
         "401": { $ref: "#/components/responses/Problem" }
         default: { $ref: "#/components/responses/Problem" }
+  /admin/payouts/held:
+    get:
+      operationId: listAdminHeldPayouts
+      tags: [admin]
+      summary: The payouts held as unconfirmed, oldest first, each with its open proposal
+      description: >-
+        REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `admin`, `finance` or `ops` role. The payouts of this API's
+        market that are held because the bank's outcome is not known and that have not ended, oldest first; `nextCursor` is present while
+        there are more. Each has its amount, the kind of payer, the last four characters of the account, its times, its status, the key
+        the bank is asked by (shown as given), the bank's own reference when one is recorded, and the proposal that waits for its second finance member.
+        No full account number and no name of a payer or a beneficiary. A `cursor` this API did not give answers VALIDATION_FAILED.
+        Answers with the payout flag off too.
+      security: [{ staff: [] }]
+      parameters:
+        - { $ref: "#/components/parameters/Cursor" }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        "200":
+          description: A page of held payouts
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminHeldPayoutPage" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/payouts/{id}/end-proposals:
+    post:
+      operationId: proposeAdminPayoutEnd
+      tags: [admin]
+      summary: Propose how a payout held as unconfirmed ended at the bank
+      description: >-
+        REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role. For a payout of this market that is held as
+        unconfirmed; any other, or one that has ended or whose money is going back, answers 409. `paid` takes the bank's payment
+        reference and the day it was paid, from the day of the payout to today in the market's time zone; `not_paid` takes neither, and
+        answers 409 when the account that paid is closed. A reference that reads as an IBAN or a card number is refused, and a refusal
+        never quotes what was sent; no other field is taken. The proposal is the first of two approvals and moves nothing; one is open per
+        payout. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited. Works
+        with the payout flag off too.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              additionalProperties: false
+              properties:
+                outcome: { type: string, enum: [paid, not_paid] }
+                reference: { type: string, minLength: 1, maxLength: 64, description: "Letters, digits, spaces, dots, hyphens and slashes. Required when paid, refused otherwise" }
+                paidOn: { type: string, format: date, description: "Required when paid, refused otherwise" }
+      responses:
+        "201":
+          description: The proposal, waiting for a second finance member
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPayoutEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/payouts/{id}/end-proposals/approve:
+    post:
+      operationId: approveAdminPayoutEnd
+      tags: [admin]
+      summary: Approve the open proposal of a held payout, which ends the payout
+      description: >-
+        REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role, another person than the proposer. `proposalId`
+        names the proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. `paid`
+        settles the payout over its payout journal; `not_paid` gives the money back to the account it came from and fails the payout, and
+        a member who paid is told once. A payout the bank has ended in the meantime answers 409 and nothing is posted. A repeat on an approved
+        proposal posts nothing. A `proposalId` that is not one of this payout's answers 404. Audited. Works with the payout flag off too.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The proposal after the decision, with the status of the payout
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPayoutEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
+  /admin/payouts/{id}/end-proposals/reject:
+    post:
+      operationId: rejectAdminPayoutEnd
+      tags: [admin]
+      summary: Reject the open proposal of a held payout; nothing moves
+      description: >-
+        REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role, another person than the proposer. `proposalId` names the
+        proposal being rejected, as for an approval. A reason that quotes an account or card number is refused. The payout and its case
+        stay as they are and a new proposal can be made. Audited.
+      security: [{ staff: [] }]
+      parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }, { $ref: "#/components/parameters/IdempotencyKey" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proposalId, reason]
+              additionalProperties: false
+              properties:
+                proposalId: { type: string, format: uuid }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200":
+          description: The proposal, rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminPayoutEnd" }
+        "401": { $ref: "#/components/responses/Problem" }
+        default: { $ref: "#/components/responses/Problem" }
   /admin/plans:
     get:
       operationId: listAdminPlans
@@ -10371,6 +10490,41 @@ components:
         requestedBy: { type: string, format: uuid }
         expiresAt: { type: string, format: date-time }
         refundState: { type: string, enum: [created, submitted, pending, pending_hold, settled, failed, reversed, cancelled] }
+    AdminHeldPayoutPage:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: "#/components/schemas/AdminHeldPayout" } }
+        nextCursor: { type: string }
+    AdminHeldPayout:
+      type: object
+      required: [id, payerKind, amount, state, createdAt, heldAt, payoutKey]
+      properties:
+        id: { type: string, format: uuid }
+        payerKind: { type: string, enum: [member, institution] }
+        amount: { $ref: "#/components/schemas/Money" }
+        ibanLast4: { type: string, description: "The last four characters of the account" }
+        state: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, rejected, cancelled], description: "The payout's status now" }
+        createdAt: { type: string, format: date-time }
+        heldAt: { type: string, format: date-time }
+        payoutKey: { type: string, description: "The key the payout was sent under: what the bank is asked by. Text the caller chose; show it as plain text" }
+        bankReference: { type: string, description: "The bank's own id of the payout, when one is recorded" }
+        proposal: { $ref: "#/components/schemas/AdminPayoutEnd" }
+    AdminPayoutEnd:
+      type: object
+      required: [id, payoutId, outcome, status, approvals, required, requestedBy, expiresAt, payoutState]
+      properties:
+        id: { type: string, format: uuid }
+        payoutId: { type: string, format: uuid }
+        outcome: { type: string, enum: [paid, not_paid] }
+        reference: { type: string, description: "Staff-entered text. Show it as plain text" }
+        paidOn: { type: string, format: date }
+        status: { type: string, enum: [pending, awaiting_second_approval, approved, rejected, expired] }
+        approvals: { type: integer }
+        required: { type: integer }
+        requestedBy: { type: string, format: uuid }
+        expiresAt: { type: string, format: date-time }
+        payoutState: { type: string, enum: [cooling_off, awaiting_second_approval, submitted, processing, settled, failed, reversed, rejected, cancelled] }
     RosterImportRequest:
       type: object
       required: [csv, mapping, commit]

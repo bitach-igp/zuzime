@@ -1486,5 +1486,6 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2169](T-2169.md) | AUTH | A sign-in with Apple is revoked to its end, and each request to a sign-in provider has a time limit (reviewer-money) | REQ-AUTH-004, REQ-AUTH-005 | BUILT 2026-12-25 (#1626). |
 | [T-2155](T-2155.md) | INS | Zuz staff leave an institution without an active admin only when the request says so (after T-2120; reviewer-money) | REQ-INS-020, REQ-ADM-001 | BUILT 2026-12-25 (#1625). |
 | [T-2181](T-2181.md) | PLT | Two reads of the console use an index (reviewer-money) | REQ-ADM-005, REQ-NOT-002 | BUILT 2026-12-25 (#1628). |
+| [T-2164](T-2164.md) | PO | The console API lists held payouts and takes the two decisions that end one (after T-2163; reviewer-money) | REQ-PO-002, REQ-ADM-002, REQ-ADM-005 | BUILT 2026-12-25 (#1634). |
 | [T-2135](T-2135.md) | ADM | The admin page of a hand-paid refund (after T-2134; reviewer-money) | REQ-WAL-005, REQ-ADM-005 | BUILT 2026-12-25 (#1633). |
 | [T-2213](T-2213.md) | ADM | Ops case hints name every case, and a form total fits the request limit (after T-2135; reviewer) | REQ-ADM-005 | READY 2026-12-25 (build-ready). |
