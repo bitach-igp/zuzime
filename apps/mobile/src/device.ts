@@ -1,6 +1,6 @@
 // Device facts and OS permissions the screens need, behind a context so tests inject them.
-// The root layout binds the browser's APIs on web (src/web-device.ts, T-0528); a phone build binds expo-device, expo-location and
-// expo-clipboard (src/native-device.ts, T-1254).
+// The root layout binds the browser's APIs on web (src/web-device.ts, T-0528); a phone build binds expo-device and expo-clipboard
+// (src/native-device.ts, T-1254).
 import { createContext, useContext } from 'react';
 
 export interface DeviceInfo {
@@ -11,19 +11,6 @@ export interface DeviceInfo {
   esimCapable: boolean;
   /** The hardware model on a phone ("iPhone 15"), a label for the passkey device list; never the owner's own name for the phone. Absent on web. */
   model?: string | undefined;
-}
-
-export interface Position {
-  lat: number;
-  lng: number;
-  accuracyM: number;
-}
-
-export type LocationResult = { status: 'granted'; position: Position } | { status: 'denied' } | { status: 'unavailable' };
-
-export interface Location {
-  /** Asks for foreground permission if needed and returns one fix. Never caches across cases. */
-  requestOnce(): Promise<LocationResult>;
 }
 
 export interface Clipboard {
@@ -49,7 +36,6 @@ export interface Contacts {
 
 export interface Device {
   info: DeviceInfo;
-  location: Location;
   clipboard: Clipboard;
   /** Absent on devices without a camera (the pay screens treat it as unavailable). */
   camera?: Camera;
@@ -73,13 +59,11 @@ export function supportsOneTapInstall(info: DeviceInfo): boolean {
 
 export function fakeDevice(
   over: Partial<DeviceInfo> = {},
-  location: LocationResult = { status: 'granted', position: { lat: 31.77, lng: 35.21, accuracyM: 12 } },
   extras: { scan?: ScanResult; contact?: ContactsResult } = {},
 ): Device & { copied: string[] } {
   const copied: string[] = [];
   return {
     info: { platform: 'ios', osVersion: '17.4', esimCapable: true, ...over },
-    location: { requestOnce: async () => location },
     clipboard: { copy: async (t) => void copied.push(t) },
     ...(extras.scan ? { camera: { scanOnce: async () => extras.scan! } } : {}),
     ...(extras.contact ? { contacts: { pickOne: async () => extras.contact! } } : {}),
