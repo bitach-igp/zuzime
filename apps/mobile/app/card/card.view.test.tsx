@@ -106,15 +106,17 @@ const shown = () => document.body.textContent ?? '';
 
 /** Opened screens act on `id`; activate prints no card's digits, so it shows its card by the call it sends. */
 async function expectCard(path: string, id: string, activated: string[]) {
-  const [own, other] = id === physical.id ? [physical.last4, virtual.last4] : [virtual.last4, physical.last4];
+  // The physical card is not activated yet (T-2138): it goes by its name, and its digits are on no screen.
+  const name = t('card.yourNew', 'en');
+  const [own, other] = id === physical.id ? [name, virtual.last4] : [virtual.last4, name];
+  expect(document.body.innerHTML).not.toContain(physical.last4);
   if (path !== '/card/activate') {
     expect(shown()).toContain(own);
     expect(shown()).not.toContain(other);
     return;
   }
   // The whole markup: text, field values, placeholders, labels and hints.
-  expect(document.body.innerHTML).not.toContain(own);
-  expect(document.body.innerHTML).not.toContain(other);
+  expect(document.body.innerHTML).not.toContain(virtual.last4);
   await act(async () => void fireEvent.change(screen.getByTestId('activate-last4'), { target: { value: '0000' } }));
   await act(async () => void fireEvent.click(screen.getByTestId('activate-submit')));
   expect(activated).toEqual([id]);
@@ -803,7 +805,7 @@ describe('TST-CRD-001 get a new card (T-1778)', () => {
     expect(screen.getByTestId('card-freeze')).toBeTruthy();
     await tap('card-new');
     expect(shown()).toContain(t('card.new.done', 'en'));
-    expect(shown()).toContain(t('card.ending', 'en', { last4: fresh.last4 }));
+    expect(shown()).toContain(t('card.ending', 'en', { last4: fresh.last4! }));
   });
 
   it.each([['no card at all', [], true]] as [string, Card[], boolean][])('card home with %s shows the identity step', async (_name, cards, virtualFlag) => {
@@ -867,7 +869,7 @@ describe('TST-CRD-001 get a new card (T-1778)', () => {
     await settle();
     await tap('card-new');
     expect(shown()).toContain(t(word, 'en'));
-    expect(shown()).toContain(t('card.ending', 'en', { last4: virtual.last4 }));
+    expect(shown()).toContain(t('card.ending', 'en', { last4: virtual.last4! }));
     expect(shown()).not.toContain(physical.last4);
     expect(screen.getAllByRole('button').map((b) => b.getAttribute('data-testid')).sort()).toEqual(['card-new', 'flow-done']);
   });
@@ -1127,5 +1129,73 @@ describe('TST-CRD-004 two card paths and only closed cards (T-1972)', () => {
     expect(screen.queryByTestId('control-online')).toBeNull();
     await act(async () => void fireEvent.click(screen.getByTestId('controls-back')));
     expect(router.current()).toBe('/card');
+  });
+});
+
+describe.each(['en', 'he'] as const)('TST-CRD-009 an inactive card on the screens, %s (T-2138)', (locale) => {
+  const waiting: Card = { ...physical, last4: '4242' };
+  const SCREENS = [
+    { path: '/card', Target: CardHomeScreen },
+    { path: '/card/controls', Target: CardControlsScreen },
+    { path: '/card/lost', Target: LostCardScreen },
+    { path: '/card/activate', Target: ActivateCardScreen },
+  ] as const;
+
+  it.each(SCREENS)('$path holds none of its digits in text, label or picture', async ({ Target }) => {
+    mount(Target, { card: waiting.id }, async () => ({ items: [waiting] }), { locale });
+    await settle();
+    expect(document.body.innerHTML).not.toContain('4242');
+  });
+
+  it.each(SCREENS.slice(0, 3))('$path names it your new card', async ({ Target }) => {
+    mount(Target, { card: waiting.id }, async () => ({ items: [waiting] }), { locale });
+    await settle();
+    expect(shown()).toContain(t('card.yourNew', locale));
+  });
+
+  it('the picture is read out and drawn as your new card', async () => {
+    mount(CardHomeScreen, {}, async () => ({ items: [waiting] }), { locale });
+    await settle();
+    expect(screen.getByTestId('card-art').getAttribute('aria-label')).toContain(t('card.yourNew', locale));
+    expect(screen.getByTestId('card-art-number').textContent).toBe(t('card.yourNew', locale));
+  });
+
+  it.each(SCREENS.slice(0, 3))('$path shows the digits once the card is activated', async ({ Target }) => {
+    mount(Target, { card: waiting.id }, async () => ({ items: [{ ...waiting, status: 'active' }] }), { locale });
+    await settle();
+    expect(shown()).toContain(t('card.ending', locale, { last4: '4242' }));
+    expect(shown()).not.toContain(t('card.yourNew', locale));
+  });
+
+  it('activation: a short entry sends nothing, a wrong one gives no hint, the right one shows the digits on card home', async () => {
+    let held = waiting;
+    const asked: string[] = [];
+    const listCards = async () => ({ items: [held] });
+    const activate: CardsApi['activate'] = async (_id, last4) => {
+      asked.push(last4);
+      if (last4 !== held.last4) throw Object.assign(new Error('wrong'), { code: 'VALIDATION_FAILED', status: 422 });
+      held = { ...held, status: 'active' };
+      return held;
+    };
+    const enter = async (value: string) => {
+      await act(async () => void fireEvent.change(screen.getByTestId('activate-last4'), { target: { value } }));
+      await act(async () => void fireEvent.click(screen.getByTestId('activate-submit')));
+    };
+    const opened = mount(ActivateCardScreen, { card: waiting.id }, listCards, { locale, activate });
+    await settle();
+    expect(shown()).toContain(t('card.activate.body', locale));
+    await enter('424');
+    expect(asked).toEqual([]);
+    await enter('9999');
+    expect(shown()).toContain(t('card.activate.wrong', locale));
+    expect(document.body.innerHTML).not.toContain('4242');
+    await enter('4242');
+    expect(asked).toEqual(['9999', '4242']);
+    expect(shown()).toContain(t('card.activate.done', locale));
+    opened.view.unmount();
+
+    mount(CardHomeScreen, {}, listCards, { locale });
+    await settle();
+    expect(shown()).toContain(t('card.ending', locale, { last4: '4242' }));
   });
 });
