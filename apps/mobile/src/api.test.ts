@@ -9,7 +9,12 @@ import { COPY, t as copy, type CopyKey } from './i18n.ts';
 import { PasskeyCancelled } from './passkeys.ts';
 import { memorySession } from './session.ts';
 
-const unused = () => Promise.reject(new Error('not used'));
+/** For a test whose calls all go through the shared client. */
+const noPinned = {
+  clientFor: (): never => {
+    throw new Error('not used');
+  },
+};
 
 function bound() {
   const bodies: { path: string; body: Record<string, unknown> }[] = [];
@@ -18,7 +23,7 @@ function bound() {
     return new Response(JSON.stringify({ options: { challenge: 'c' } }), { status: 200, headers: { 'content-type': 'application/json' } });
   }) as typeof globalThis.fetch;
   const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
-  const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+  const api = sdkApi(client, memorySession('install-7f3a'), noPinned);
   return { api, bodies };
 }
 
@@ -59,7 +64,7 @@ describe('browser sign-in binding (T-1919, TST-AUTH-004)', () => {
       seen.push({ method: init?.method ?? 'GET', path: new URL(url).pathname + new URL(url).search, body: init?.body ? JSON.parse(String(init.body)) : undefined, headers: new Headers(init?.headers) });
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
-    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), noPinned);
     await api.social.providers();
     await api.social.start({ provider: 'apple', challenge: 'C' });
     await api.social.exchange({ code: 'K', verifier: 'V' });
@@ -80,7 +85,7 @@ describe('sign-in methods binding (T-1920, TST-AUTH-013)', () => {
       return init?.method === 'DELETE' ? new Response(null, { status: 204 }) : new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: () => 'access', getStepUpToken: () => 'step-up' });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(client, memorySession('install-7f3a'), noPinned);
     await api.signInMethods.list();
     await api.signInMethods.start({ provider: 'google', challenge: 'C' });
     await api.signInMethods.complete({ code: 'K', verifier: 'V' });
@@ -105,7 +110,7 @@ describe('passkeys and devices binding (T-1746, REQ-AUTH-006, REQ-AUTH-007)', ()
       return init?.method === 'DELETE' ? new Response(null, { status: 204 }) : new Response('{"items":[]}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: () => 'access', getStepUpToken: () => `step-up-${(stepUps += 1)}` });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]).passkeysAndDevices;
+    const api = sdkApi(client, memorySession('install-7f3a'), noPinned).passkeysAndDevices;
     expect(await api.passkeys()).toEqual({ items: [] });
     expect(await api.devices()).toEqual({ items: [] });
     expect(stepUps).toBe(0);
@@ -134,7 +139,7 @@ describe('adding a passkey binding (T-1747, REQ-AUTH-006)', () => {
     const make = (getAccessToken: () => string | undefined, stepUpToken?: string) => createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}) });
     const session = memorySession('install-7f3a');
     session.signIn(pair(token('m1')));
-    const api = sdkApi(make(() => session.accessToken() ?? session.otpSession()), session, { clientFor: (t: string, su?: string) => make(() => t, su), stepUp: async () => `tap-${(taps += 1)}`, ...(renew ? { renew: async () => renew(session) } : {}) } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(make(() => session.accessToken() ?? session.otpSession()), session, { clientFor: (t: string, su?: string) => make(() => t, su), stepUp: async () => `tap-${(taps += 1)}`, ...(renew ? { renew: async () => renew(session) } : {}) });
     return { api, session, seen, taps: () => taps };
   }
 
@@ -195,7 +200,7 @@ describe('request links and recipient invites binding (T-1136)', () => {
       return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { 'content-type': answer.status >= 400 ? 'application/problem+json' : 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
-    return { api: sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]), seen };
+    return { api: sdkApi(client, memorySession('install-7f3a'), noPinned), seen };
   }
   const problem = (status: number, code: string) => ({ status, body: { type: 'about:blank', title: code, status, code } });
 
@@ -304,7 +309,7 @@ describe('push registration binding (T-1258)', () => {
     const baseUrl = 'http://localhost:3000/v1';
     const client = createClient({ baseUrl, fetch, getAccessToken: () => 'CURRENT-ACCESS' });
     const clientFor = (accessToken: string) => createClient({ baseUrl, fetch, getAccessToken: () => accessToken });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused }, clientFor } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(client, memorySession('install-7f3a'), { clientFor });
     return { api, seen };
   }
 
@@ -342,7 +347,7 @@ describe('per-diem binding (T-1355)', () => {
       return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { 'content-type': answer.status >= 400 ? 'application/problem+json' : 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
-    return { api: sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]), seen, stepUps: () => stepUps };
+    return { api: sdkApi(client, memorySession('install-7f3a'), noPinned), seen, stepUps: () => stepUps };
   }
   const problem = (status: number, code: string) => ({ status, body: { type: 'about:blank', title: code, status, code } });
   const noHeaders = (s: Seen) => Object.keys(s.headers).filter((h) => /idempotency|step-up/i.test(h));
@@ -461,7 +466,7 @@ describe('card status step-up (T-1771)', () => {
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
-    return { api: sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]), seen, stepUps: () => stepUps };
+    return { api: sdkApi(client, memorySession('install-7f3a'), noPinned), seen, stepUps: () => stepUps };
   }
 
   it('frozen sends no step-up', async () => {
@@ -514,7 +519,7 @@ describe('funding-link binding (T-1372)', () => {
       return answer.status === 204 ? new Response(null, { status: 204 }) : new Response(JSON.stringify(answer.body), { status: answer.status, headers: { 'content-type': answer.status >= 400 ? 'application/problem+json' : 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
-    return { api: sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]), seen, stepUps: () => stepUps };
+    return { api: sdkApi(client, memorySession('install-7f3a'), noPinned), seen, stepUps: () => stepUps };
   }
   const problem = (status: number, code: string) => ({ status, body: { type: 'about:blank', title: code, status, code } });
   const hdr = (s: Seen, name: RegExp) => Object.keys(s.headers).filter((h) => name.test(h));
@@ -611,7 +616,7 @@ describe('problemOf (T-1419)', () => {
       return new Response(JSON.stringify({ type: 'about:blank', title: 'IDEMPOTENCY_CONFLICT', status: 409, code: 'IDEMPOTENCY_CONFLICT', reason: 'start_new_send' }), { status: 409, headers: { 'content-type': 'application/problem+json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => 'STEP-UP' });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(client, memorySession('install-7f3a'), noPinned);
     const err = await api.pay.send({ toPartyId: '22222222-2222-7222-8222-222222222222', amount: { minor: '5000', currency: 'ILS' } } as never, 'idem-key-t1419-0001').then(() => undefined, (e: unknown) => e);
     expect(seen).toHaveLength(1);
     expect(seen[0]!['idempotency-key']).toBe('idem-key-t1419-0001');
@@ -683,7 +688,7 @@ describe('payment request cancel binding (T-1750)', () => {
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: {}, concierge: {} } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(client, memorySession('install-7f3a'), noPinned);
     await api.pay.cancelRequest('r1', 'cancel-request-r1');
     expect(seen).toEqual([['POST', '/v1/requests/r1/cancel', 'cancel-request-r1']]);
   });
@@ -699,7 +704,7 @@ describe('payout binding (T-1775)', () => {
       return new Response('{}', { status: 201, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getStepUpToken: () => { stepUps += 1; return 'STEP-UP'; } });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(client, memorySession('install-7f3a'), noPinned);
     const body = { payee: { iban: 'IL620108000000099999999', name: 'Dana Levi' }, amount: { minor: '125050', currency: 'ILS' as const }, reference: 'Rent' };
     await api.payouts.create(body, 'k-12345678');
     expect([seen[0]!.method, seen[0]!.url, seen[0]!.body]).toEqual(['POST', '/v1/payouts', body]);
@@ -716,7 +721,7 @@ describe('member payout binding (T-1776)', () => {
       seen.push({ method: init?.method ?? 'GET', path: u.pathname + u.search, key: headers.get('idempotency-key'), stepUp: [...headers.keys()].find((h) => h.includes('step-up')) ?? null, body: init?.body });
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
-    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), noPinned);
     await api.payouts.list();
     await api.payouts.list('c 1');
     await api.payouts.get('p1');
@@ -816,7 +821,7 @@ describe('T-1966 the caller\'s conversions', () => {
       seen.push(`${init?.method ?? 'GET'} ${new URL(url).pathname}`);
       return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
-    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), noPinned);
     return { api, seen };
   };
 
@@ -825,7 +830,7 @@ describe('T-1966 the caller\'s conversions', () => {
     try {
       let signal: AbortSignal | null | undefined;
       const fetch = ((_: URL, init?: RequestInit) => ((signal = init?.signal), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
-      const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+      const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), noPinned);
       const reading = api.fx.conversions().then(() => 'answered', (e: Error) => e.message);
       await vi.advanceTimersByTimeAsync(SEND_CALL_TIMEOUT_MS);
       expect(await reading).toBe('The call took too long');
@@ -1243,7 +1248,7 @@ describe('help case binding (T-1859)', () => {
       seen.push({ method: init?.method ?? 'GET', path: u.pathname + u.search, key: new Headers(init?.headers).get('idempotency-key'), body: init?.body ? JSON.parse(String(init.body)) : undefined });
       return new Response(JSON.stringify({ items: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
-    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), noPinned);
     const id = '0190b1c2-0000-7000-8000-000000000001';
     await api.help.list();
     await api.help.list(id);
@@ -1260,7 +1265,7 @@ describe('help case binding (T-1859)', () => {
     const signal = new AbortController().signal;
     const signals: unknown[] = [];
     const spy = createClient({ baseUrl: 'http://localhost:3000/v1', fetch: (async (_url: URL, init?: RequestInit) => (signals.push(init?.signal), new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }))) as typeof globalThis.fetch });
-    const bound = sdkApi(spy, memorySession('install-7f3a'), { esim: { usage: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const bound = sdkApi(spy, memorySession('install-7f3a'), noPinned);
     await bound.help.list(undefined, signal);
     await bound.help.open({ kind: 'help', message: 'hi' }, 'key-00000001', signal);
     await bound.help.get(id, signal);
@@ -1278,7 +1283,7 @@ describe('notification preferences binding (T-1844)', () => {
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(client, memorySession('install-7f3a'), noPinned);
     await api.notificationPreferences.get();
     await api.notificationPreferences.set({ language: null });
     expect(seen).toEqual([
@@ -1296,7 +1301,7 @@ describe('notification preferences calls can be abandoned (T-1844)', () => {
       return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, concierge: { start: unused } } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(client, memorySession('install-7f3a'), noPinned);
     const abort = new AbortController();
     await api.notificationPreferences.get(abort.signal);
     await api.notificationPreferences.set({ language: 'he' }, abort.signal);
@@ -1315,7 +1320,7 @@ describe('sign-out binding (T-1743, REQ-AUTH-007)', () => {
     const renew = vi.fn(async () => 'ACCESS-OF-THE-NEXT-MEMBER');
     const client = createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: renew });
     const clientFor = (token: string) => createClient({ baseUrl: 'http://localhost:3000/v1', fetch, getAccessToken: () => token });
-    const api = sdkApi(client, memorySession('install-7f3a'), { esim: { usage: unused }, clientFor, renew } as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(client, memorySession('install-7f3a'), { clientFor, renew });
     const abort = new AbortController();
     await expect(api.session.signOut('REFRESH-1', abort.signal)).resolves.toBeUndefined();
     expect(seen.map(({ method, path, body }) => ({ method, path, body }))).toEqual([{ method: 'POST', path: '/v1/auth/sign-out', body: undefined }]);
@@ -1328,11 +1333,10 @@ describe('sign-out binding (T-1743, REQ-AUTH-007)', () => {
 });
 
 describe('add-on order reads (T-1836, REQ-ESIM-001)', () => {
-  const order = (id: string, state: string, over: object = {}) => ({ id, sku: 's', kind: 'esim', title: 'p', state, price: { minor: '2500', currency: 'USD' }, creditApplied: { minor: '0', currency: 'USD' }, createdAt: '2026-11-01T09:00:00Z', updatedAt: '2026-11-01T09:00:00Z', ...over });
-  const usage = { usedMb: 100, totalMb: 1024, leftPct: 90, expiresAt: '2026-11-20T00:00:00Z', polledAt: '2026-11-10T08:00:00Z' };
+  const order = (id: string, state: string) => ({ id, sku: 's', kind: 'esim', title: 'p', state, price: { minor: '2500', currency: 'USD' }, creditApplied: { minor: '0', currency: 'USD' }, createdAt: '2026-11-01T09:00:00Z', updatedAt: '2026-11-01T09:00:00Z' });
 
   /** The API over pages of orders, in the order given, and the one-order read of each. */
-  function orders(pages: ReturnType<typeof order>[][], details: Record<string, object> = {}) {
+  function orders(pages: ReturnType<typeof order>[][]) {
     const seen: string[] = [];
     const signals: (AbortSignal | null | undefined)[] = [];
     const fetch = (async (url: URL, init?: RequestInit) => {
@@ -1341,10 +1345,10 @@ describe('add-on order reads (T-1836, REQ-ESIM-001)', () => {
       signals.push(init?.signal);
       const id = u.pathname.split('/')[3];
       const n = Number(u.searchParams.get('cursor') ?? 0);
-      const body = id ? { ...pages.flat().find((o) => o.id === id), ...details[id] } : { items: pages[n] ?? [], ...(n + 1 < pages.length ? { nextCursor: String(n + 1) } : {}) };
+      const body = id ? pages.flat().find((o) => o.id === id) ?? {} : { items: pages[n] ?? [], ...(n + 1 < pages.length ? { nextCursor: String(n + 1) } : {}) };
       return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as typeof globalThis.fetch;
-    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), {} as unknown as Parameters<typeof sdkApi>[2]);
+    const api = sdkApi(createClient({ baseUrl: 'http://localhost:3000/v1', fetch }), memorySession('install-7f3a'), noPinned);
     return { api, seen, signals };
   }
 
@@ -1357,20 +1361,5 @@ describe('add-on order reads (T-1836, REQ-ESIM-001)', () => {
     await o.api.club.getAddonOrder('a/b?c', signal);
     expect(o.seen).toEqual(['GET /v1/addon-orders', 'GET /v1/addon-orders?kind=esim&cursor=1', 'GET /v1/addon-orders/o1', 'GET /v1/addon-orders/a%2Fb%3Fc']);
     expect([o.signals[1], o.signals[3]]).toEqual([signal, signal]);
-  });
-
-  it('the usage of a number is read from the eSIM order that holds it, across pages', async () => {
-    const o = orders([[order('o1', 'fulfilling'), order('o2', 'fulfilled')], [order('o3', 'fulfilled')]], {
-      o2: { fulfilment: { iccid: '111' }, usage: { ...usage, usedMb: 1 } },
-      o3: { fulfilment: { iccid: '899' }, usage },
-    });
-    await expect(o.api.esim.getUsage('899')).resolves.toEqual({ iccid: '899', usedMb: 100, totalMb: 1024, expiresAt: '2026-11-20T00:00:00Z' });
-    expect(o.seen).toEqual(['GET /v1/addon-orders?kind=esim', 'GET /v1/addon-orders/o2', 'GET /v1/addon-orders?kind=esim&cursor=1', 'GET /v1/addon-orders/o3']);
-  });
-
-  it('a number with no usage read yet answers as unavailable, and one no order holds as not found', async () => {
-    const o = orders([[order('o1', 'fulfilled')]], { o1: { fulfilment: { iccid: '899' } } });
-    await expect(o.api.esim.getUsage('899')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', status: 503 });
-    await expect(o.api.esim.getUsage('900')).rejects.toMatchObject({ code: 'NOT_FOUND', status: 404 });
   });
 });

@@ -1,9 +1,10 @@
 // T-1758 (REQ-WAL-015): the "seen" flags of the one-time prompts live in the secure store on a phone and in localStorage on the web,
-// and only the flag value is written. A "launch" here is a fresh copy of the gate module, so nothing held in memory carries over.
+// and only the flag value is written, and a sign-out leaves it (TST-WAL-015). A "launch" here is a fresh copy of the gate module, so nothing held in memory carries over.
 import { describe, expect, it, vi } from 'vitest';
 import type * as IntentModel from '../app/intent.model.ts';
 import { createSeenStore } from './seen-store.ts';
-import type { SecureKeyStore } from './secure-session.ts';
+import { secureSession, SESSION_KEY, type SecureKeyStore } from './secure-session.ts';
+import { createSignOut } from './sign-out.ts';
 
 const A = '0190aaaa-0000-7000-8000-00000000000a';
 const B = '0190aaaa-0000-7000-8000-00000000000b';
@@ -43,6 +44,23 @@ describe('one-time prompts are remembered (T-1758)', () => {
       [`profile.prompted.${A}`, '1'],
     ]);
     const second = await launch();
+    expect(second.createIntentGate({ store: createSeenStore({ secure }), accountId: A }).shouldShow()).toBe(false);
+    expect(second.createProfileGate({ store: createSeenStore({ secure }), accountId: A }).shouldShow()).toBe(false);
+  });
+
+  it('a prompt marked as seen stays seen after a sign-out and a new sign-in on the same phone', async () => {
+    const { items, secure } = phone();
+    const pair = { accessToken: `h.${btoa(JSON.stringify({ sub: A }))}.s`, refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z' };
+    const session = secureSession(secure, 'install-1');
+    session.signIn(pair);
+    const first = await launch();
+    for (const gate of [first.createIntentGate, first.createProfileGate]) gate({ store: createSeenStore({ secure }), accountId: A }).markSeen();
+    createSignOut({ session, client: async () => undefined, afterClear: () => undefined })();
+    await vi.waitFor(() => expect(items.has(SESSION_KEY)).toBe(false));
+
+    const second = await launch();
+    secureSession(secure, 'install-1').signIn(pair);
+    expect(items.has(SESSION_KEY)).toBe(true);
     expect(second.createIntentGate({ store: createSeenStore({ secure }), accountId: A }).shouldShow()).toBe(false);
     expect(second.createProfileGate({ store: createSeenStore({ secure }), accountId: A }).shouldShow()).toBe(false);
   });

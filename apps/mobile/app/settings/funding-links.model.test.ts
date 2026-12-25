@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import type { FundingLinkApi } from '../../src/api.ts';
 import { memoryRouter } from '../../src/navigation.ts';
-import { createFundingLinksEntryModel, createFundingLinksModel } from './funding-links.model.ts';
+import { createFundingLinksModel } from './funding-links.model.ts';
 
 const problem = (code: string, status: number) => Object.assign(new Error(code), { code, status });
 const A = '0190aaaa-0000-7000-8000-00000000000a';
@@ -113,26 +113,5 @@ describe('funding links model', () => {
     await model.load();
     model.invite();
     expect(router.current()).toBe('/funder/link-invite');
-  });
-});
-
-describe('the Settings entry', () => {
-  const entry = (caps: () => Promise<{ features: Record<string, boolean> }>) => {
-    const router = memoryRouter('/settings/profile');
-    return { model: createFundingLinksEntryModel({ capabilities: caps, router }), router };
-  };
-  it('is visible only while wallet.funderLink is on, and opens the screen', async () => {
-    const on = entry(async () => ({ features: { 'wallet.funderLink': true } }));
-    await on.model.load();
-    expect(on.model.store.get().visible).toBe(true);
-    on.model.open();
-    expect(on.router.current()).toBe('/settings/funding-links');
-    for (const caps of [async () => ({ features: { 'wallet.funderLink': false } }), async () => ({ features: {} }), () => Promise.reject(new Error('x'))]) {
-      const off = entry(caps);
-      await off.model.load();
-      expect(off.model.store.get().visible).toBe(false);
-      off.model.open();
-      expect(off.router.current()).toBe('/settings/profile');
-    }
   });
 });

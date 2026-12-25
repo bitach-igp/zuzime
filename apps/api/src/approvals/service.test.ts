@@ -379,6 +379,19 @@ describe('a refund paid by hand is settled by two finance members (T-2133, TST-A
   });
 });
 
+describe('a held payout is ended by two finance members (T-2163, TST-ADM-002)', () => {
+  it('the new kind needs two finance members: the proposal is the first, and a different finance member gives the second', async () => {
+    expect(approversRequired('payout_end')).toBe(2);
+    const r = await approvals.request({ kind: 'payout_end', subject: 'payout-end:t2163', scope: 'platform', requestedBy: finance1, payload: {} }, now);
+    expect(r).toMatchObject({ required: 2, approvals: 1, status: 'awaiting_second_approval' });
+    const decide = (by: { partyId: string; role: string }, decision: 'approve' | 'reject') => approvals.decide(r.id, by, decision, now, { expectedKind: 'payout_end' });
+    for (const by of [staff, admin1, finance1, { partyId: finance2.partyId, role: 'ops' }, { partyId: finance2.partyId, role: 'org_admin' }]) {
+      for (const decision of ['approve', 'reject'] as const) await expect(decide(by, decision)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    }
+    expect(await decide(finance2, 'approve')).toMatchObject({ approvals: 2, status: 'approved' });
+  });
+});
+
 describe('a risk level change takes two compliance people, neither of them the member (T-1911, TST-ADM-007)', () => {
   const member = uuidv7();
   const c1 = { partyId: uuidv7(), role: 'compliance' };
@@ -476,6 +489,7 @@ describe('an approval counts only while its approver holds the role it was given
     fx_conversion_end: zuzShape('finance', { otherRequester: true }),
     addon_resolution: zuzShape('finance', { opensApproved: true }),
     closure_refund: zuzShape('finance', { opensApproved: true }),
+    payout_end: zuzShape('finance', { opensApproved: true }),
   };
   const shapes: [string, ApprovalKind, Shape][] = [
     ...(Object.entries(BY_KIND) as [ApprovalKind, Shape][]).map(([kind, s]): [string, ApprovalKind, Shape] => [kind, kind, s]),
