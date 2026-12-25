@@ -636,3 +636,43 @@ describe('link', () => {
     expect(screen.getByTestId('sso-team').getAttribute('href')).toBe('/team');
   });
 });
+
+/** A `fetch` that never answers; `sent` resolves when a request reaches it. */
+function silentApi() {
+  let reached: () => void = () => undefined;
+  const sent = new Promise<void>((r) => (reached = r));
+  const fetch = (() => (reached(), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+  return { fetch, sent };
+}
+/** What the call has come to once 20 seconds have passed since its request was sent, and not a millisecond before. */
+async function at20s(call: Promise<unknown>, sent: Promise<void>): Promise<unknown> {
+  let outcome: unknown = 'waiting';
+  void call.then((v) => (outcome = { answered: v }), (e: unknown) => (outcome = e));
+  await sent;
+  await vi.advanceTimersByTimeAsync(19_999);
+  expect(outcome).toBe('waiting');
+  await vi.advanceTimersByTimeAsync(1);
+  return outcome;
+}
+// Only the timers are faked: signing a token and reading a module take real turns of the event loop.
+const fakeTimers = () => void vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+describe('the sign-in actions and an API that does not answer (T-2201, TST-AUTH-007)', () => {
+  const signedInMember = () => {
+    const access = `h.${Buffer.from(JSON.stringify({ sub: '0192f3a0-0000-7000-8000-0000000000aa' })).toString('base64url')}.s`;
+    page.headers = { [LANDING_HEADER]: encodeLanding({ kind: 'dashboard', institution: { id: INSTITUTION, name: 'Institution' }, role: 'admin' } as never), [ACCESS_HEADER]: access };
+  };
+  afterEach(() => void vi.useRealTimers());
+
+  it.each([
+    ['the start', () => startSso(INSTITUTION, CHALLENGE)],
+    ['the link start', () => (signedInMember(), startSsoLink(CHALLENGE))],
+    ['the exchange', () => exchangeSso(CODE, 'v'.repeat(43))],
+  ])('%s ends in 20 seconds as unavailable', async (_name, call) => {
+    const api = silentApi();
+    vi.stubGlobal('fetch', api.fetch);
+    fakeTimers();
+    expect(await at20s(call(), api.sent)).toEqual({ answered: { ok: false, error: 'unavailable' } });
+    expect(jar.writes.filter(([name]) => name !== DEVICE_COOKIE)).toEqual([]);
+  });
+});

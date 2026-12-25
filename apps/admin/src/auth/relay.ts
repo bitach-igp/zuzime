@@ -5,7 +5,7 @@ import { cookies, headers } from 'next/headers';
 import { createClient } from '@zuz/sdk';
 import { getConfig } from '../config.ts';
 import { currentActor } from '../ui/actor.ts';
-import { panelClock } from '../data/http.ts';
+import { API_TIMEOUT_MS, panelClock } from '../data/http.ts';
 import { browserIpFrom } from './client-ip.ts';
 import { consoleSigner } from './console-assertion.ts';
 import { assertionClock } from './staff-session.ts';
@@ -48,7 +48,7 @@ export async function stepUpDeps() {
   const cfg = apiConfig();
   const signer = await staffSigner(cfg.ADMIN_API_SIGNING_KEY, cfg.ADMIN_API_SIGNING_KID);
   const clock = cfg.ADMIN_CLOCK_URL ? panelClock(cfg.ADMIN_CLOCK_URL) : undefined;
-  const client = createClient({ baseUrl: cfg.ADMIN_API_URL_IL, getAccessToken: async () => signer.sign(actor, clock ? await clock() : undefined) });
+  const client = createClient({ baseUrl: cfg.ADMIN_API_URL_IL, timeoutMs: API_TIMEOUT_MS, getAccessToken: async () => signer.sign(actor, clock ? await clock() : undefined) });
   const api: StepUpApi = { stepUp: (response) => client.post('/admin/auth/step-up', { body: response ? { response: response as Record<string, never> } : {} }) };
   return { api, jar: await cookieJar(), now: () => new Date(), where: where() };
 }

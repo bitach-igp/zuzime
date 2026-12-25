@@ -1,7 +1,8 @@
 // T-1501 (TST-AUTH-006 at the console): the passkey calls over the real SDK against a fake API that answers 401 STEP_UP_REQUIRED until the right
 // X-Step-Up arrives. The Remove route handler and the add actions run for real: a missing step-up is the prompt's business (303 with the code, or 401
 // to the prompt's fetch), the last passkey is a worded 409, and the token only ever travels as a header, never into a result.
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { exportJWK, generateKeyPair } from 'jose';
 import { STEP_UP_PROMPT_HEADER } from '../ui/step-up-copy.ts';
 
 const FRESH = 'su_fresh';
@@ -119,5 +120,66 @@ describe('the API wrapper', () => {
     lastOne = true;
     await expect(api.remove('aB3_xZ')).rejects.toMatchObject({ kind: 'conflict', message: 'Add another passkey before removing this one' });
     await expect(api.remove('aB3_xZ')).rejects.toBeInstanceOf(PasskeyError);
+  });
+});
+
+/** A `fetch` that never answers; `sent` resolves when a request reaches it. */
+function silentApi() {
+  let reached: () => void = () => undefined;
+  const sent = new Promise<void>((r) => (reached = r));
+  const fetch = (() => (reached(), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+  return { fetch, sent };
+}
+/** What the call has come to once 20 seconds have passed since its request was sent, and not a millisecond before. */
+async function at20s(call: Promise<unknown>, sent: Promise<void>): Promise<unknown> {
+  let outcome: unknown = 'waiting';
+  void call.then((v) => (outcome = { answered: v }), (e: unknown) => (outcome = e));
+  await sent;
+  await vi.advanceTimersByTimeAsync(19_999);
+  expect(outcome).toBe('waiting');
+  await vi.advanceTimersByTimeAsync(1);
+  return outcome;
+}
+// Only the timers are faked: signing a token and reading a module take real turns of the event loop.
+const fakeTimers = () => void vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+describe('the built passkey client and an API that does not answer (T-2201, TST-AUTH-007)', () => {
+  async function built() {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    for (const [k, v] of Object.entries({
+      NODE_ENV: 'development',
+      ADMIN_ENVIRONMENT: 'local',
+      ADMIN_BASE_URL: 'http://localhost:3001',
+      ADMIN_DATA: 'api',
+      ADMIN_API_URL_IL: 'http://localhost:4000/v1',
+      ADMIN_API_SIGNING_KEY: JSON.stringify(await exportJWK(privateKey)),
+      ADMIN_API_SIGNING_KID: 'admin-1',
+    }))
+      vi.stubEnv(k, v);
+    const api = silentApi();
+    vi.stubGlobal('fetch', api.fetch);
+    vi.doUnmock('./passkeys-server.ts');
+    const { currentPasskeysApi } = await import('./passkeys-server.ts');
+    return { passkeys: await currentPasskeysApi(), sent: api.sent };
+  }
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it('a read ends in 20 seconds', async () => {
+    const t = await built();
+    fakeTimers();
+    expect(await at20s(t.passkeys.list(), t.sent)).toMatchObject({ name: 'TimeoutError' });
+  });
+
+  it('a removal ends in 20 seconds and reads as neither done nor refused', async () => {
+    const t = await built();
+    const { PasskeyError } = await import('./passkeys-api.ts');
+    fakeTimers();
+    const outcome = await at20s(t.passkeys.remove('aB3_xZ'), t.sent);
+    expect(outcome).toMatchObject({ name: 'TimeoutError' });
+    expect(outcome).not.toBeInstanceOf(PasskeyError);
   });
 });

@@ -138,3 +138,41 @@ describe('the proxy\'s session lookup signs at the shared clock (TST-AUTH-009 h,
     await expect(verifyAt(bearers[0]!, new Date(Date.now() + DAY_MS + 60_000))).rejects.toThrow();
   });
 });
+
+/** A `fetch` that never answers; `sent` resolves when a request reaches it. */
+function silentApi() {
+  let reached: () => void = () => undefined;
+  const sent = new Promise<void>((r) => (reached = r));
+  const fetch = (() => (reached(), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+  return { fetch, sent };
+}
+/** What the call has come to once 20 seconds have passed since its request was sent, and not a millisecond before. */
+async function at20s(call: Promise<unknown>, sent: Promise<void>): Promise<unknown> {
+  let outcome: unknown = 'waiting';
+  void call.then((v) => (outcome = { answered: v }), (e: unknown) => (outcome = e));
+  await sent;
+  await vi.advanceTimersByTimeAsync(19_999);
+  expect(outcome).toBe('waiting');
+  await vi.advanceTimersByTimeAsync(1);
+  return outcome;
+}
+// Only the timers are faked: signing a token and reading a module take real turns of the event loop.
+const fakeTimers = () => void vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+describe('the step-up call of an API that does not answer (T-2201, TST-AUTH-007)', () => {
+  it('ends in 20 seconds', async () => {
+    await setup({ clockUrl: undefined });
+    const api = silentApi();
+    vi.stubGlobal('fetch', api.fetch);
+    vi.doMock('../ui/actor.ts', () => ({ currentActor: async () => ({ subject: 'ada', roles: ['support'], sessionId: 's1' }) }));
+    const { stepUpDeps } = await import('./relay.ts');
+    const deps = await stepUpDeps();
+    fakeTimers();
+    try {
+      expect(await at20s(deps.api.stepUp(undefined), api.sent)).toMatchObject({ name: 'TimeoutError' });
+    } finally {
+      vi.useRealTimers();
+      vi.doUnmock('../ui/actor.ts');
+    }
+  });
+});
