@@ -82,11 +82,11 @@ describe('RecoveryService (REQ-AUTH-003)', () => {
     expect(() => assertNotRestricted(principal, 'card_freeze', s.clock.now())).not.toThrow();
   });
 
-  it('unfreezing a card and raising its limit are held to the last millisecond of the 24 hours, and open from its end (T-2122)', () => {
+  it('unfreezing a card, raising its limit and replacing a closed one are held to the last millisecond of the 24 hours, and open from its end (T-2122, T-2141)', () => {
     const now = new Date('2026-11-10T09:00:00Z');
     const restrictedUntil = new Date(now.getTime() + RECOVERY_HOLD_MS).toISOString();
     const at = (ms: number) => new Date(now.getTime() + ms);
-    for (const action of ['card_unfreeze', 'card_limit_raise'] as const) {
+    for (const action of ['card_unfreeze', 'card_limit_raise', 'card_replace'] as const) {
       for (const inHold of [at(0), at(RECOVERY_HOLD_MS - 1)]) expect(() => assertNotRestricted({ restrictedUntil }, action, inHold), action).toThrow(expect.objectContaining({ code: 'RECOVERY_HOLD', extra: { restrictedUntil } }));
       expect(() => assertNotRestricted({ restrictedUntil }, action, at(RECOVERY_HOLD_MS)), action).not.toThrow();
       expect(() => assertNotRestricted({}, action, at(0)), action).not.toThrow();
