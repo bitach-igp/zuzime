@@ -6,14 +6,14 @@ import type * as ReactNative from 'react-native';
 import type { HelpCaseThread } from '../../src/api.ts';
 import { COPY, type Locale } from '../../src/i18n.ts';
 import { recordingOpener } from '../../src/linking.ts';
-import { memoryRouter } from '../../src/navigation.ts';
+import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { memorySession } from '../../src/session.ts';
-import type { SupportContacts } from '../../src/support.ts';
+import { SupportProvider, type SupportContacts } from '../../src/support.ts';
 import { createRootDeps, RootLayoutView } from '../_layout.tsx';
 import { createStore } from '../../src/model.ts';
 import CaseScreen, { CaseView } from './case.tsx';
-import type { CaseModel, CaseState } from './cases.model.ts';
-import CasesScreen from './cases.tsx';
+import type { CaseModel, CaseState, CasesModel, CasesState } from './cases.model.ts';
+import CasesScreen, { CasesView } from './cases.tsx';
 
 // react-native-web drops `dataDetectorType`, so the Text here records it on the element.
 vi.mock('react-native', async (orig) => {
@@ -134,6 +134,37 @@ describe('help case screens (T-1859)', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     visibility.mockRestore();
     expect(calls).toEqual(['front', 'start', 'away', 'stop']);
+  });
+
+  it('the list tells its model the state of the app while it is shown (T-2214)', () => {
+    const calls: string[] = [];
+    const model = {
+      store: createStore<CasesState>({ status: 'loading', items: [], loadingMore: false, writable: false, form: false, kind: 'help', text: '', sending: false }),
+      start: () => calls.push('start'),
+      stop: () => calls.push('stop'),
+      setForeground: (front: boolean) => calls.push(front ? 'front' : 'away'),
+    } as unknown as CasesModel;
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    const change = (state: DocumentVisibilityState) => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    try {
+      const view = render(
+        <RouterProvider value={memoryRouter('/help/cases')}>
+          <SupportProvider value={support}>
+            <CasesView model={model} />
+          </SupportProvider>
+        </RouterProvider>,
+      );
+      change('visible');
+      change('hidden');
+      view.unmount();
+      change('visible');
+    } finally {
+      visibility.mockRestore();
+    }
+    expect(calls).toEqual(['away', 'start', 'front', 'away', 'stop']);
   });
 
   for (const locale of ['en', 'he'] as const) {

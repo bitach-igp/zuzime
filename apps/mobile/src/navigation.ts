@@ -11,6 +11,12 @@ export type Href = string;
 /** The 'What do you want to do today?' choice (T-1113): outside the tabs, so it has no tab bar and the member leaves it with Skip to home. */
 export const INTENT_HREF = '/intent';
 
+export const SIGN_IN_HREF = '/(auth)/sign-in';
+export const EMERGENCY_HREF = '/help/emergency';
+
+/** The emergency screen (T-2137) opens with no session and whatever the member owes: it shows nothing of an account and asks the API for nothing. */
+export const isEmergency = (segments: readonly string[]): boolean => `/${segments.join('/')}` === EMERGENCY_HREF;
+
 export interface Router {
   push(href: Href): void;
   replace(href: Href): void;
@@ -112,11 +118,12 @@ export const isTabRoot = (segments: readonly string[]): boolean => TABS.some((t)
 /**
  * Whether a route has a back button (T-1943), and where it leads when nothing is behind (a link, a notice, a reload): the first screen
  * of the route's tab, or Home. Undefined, for no button: signed out, a tab's first screen, the first-time choice and the `(auth)`
- * screens, all but the identity check, which is opened from Home.
+ * screens, all but the identity check, which is opened from Home. Signed out, only the emergency screen has one, to sign-in (T-2137).
  */
 export function backParent(segments: readonly string[], signedIn: boolean): Href | undefined {
   const [first] = segments;
-  if (!signedIn || first === undefined || first.startsWith('+') || `/${first}` === INTENT_HREF || isTabRoot(segments)) return undefined;
+  if (!signedIn) return isEmergency(segments) ? SIGN_IN_HREF : undefined;
+  if (first === undefined || first.startsWith('+') || `/${first}` === INTENT_HREF || isTabRoot(segments)) return undefined;
   if (first === '(auth)' && segments[1] !== 'kyc') return undefined;
   return (TABS.find((t) => t.root === first) ?? TABS[0]!).href;
 }

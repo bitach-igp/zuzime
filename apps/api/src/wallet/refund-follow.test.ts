@@ -22,6 +22,7 @@ import { runLoad } from './loads.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
 import { followRefunds, type FollowDeps } from './refund-follow.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 const NOW = new Date('2026-11-02T09:00:00Z');
 const MINUTE = 60_000;
@@ -53,7 +54,7 @@ beforeAll(async () => {
   host.registry.register('member-account', 'simulator', () => bank);
   host.registry.bind({ capability: 'member-account', market: 'US', provider: 'simulator', mode: 'sandbox' });
   const signingKey = await generateSigningKey();
-  const build = (wallet: boolean) => createApp({ db, registry: host.registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': wallet }), pii, identity: new PostgresIdentityRepository(db, pii) });
+  const build = (wallet: boolean) => approvalsAsGiven(createApp({ db, registry: host.registry, market: 'US', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': wallet }), pii, identity: new PostgresIdentityRepository(db, pii) }));
   app = build(true);
   off = build(false);
   institutionId = uuidv7(NOW);

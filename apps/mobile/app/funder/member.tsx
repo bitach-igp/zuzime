@@ -14,6 +14,7 @@ import { isolate, oneLine } from '../(tabs)/home.model.ts';
 import { fmt } from './plans.model.ts';
 import { createMemberModel, type MemberModel, type Row } from './member.model.ts';
 import { rowIcon } from '../(tabs)/activity.model.ts';
+import { cardName } from '../card/card.model.ts';
 import type { Transaction } from '../../src/api.ts';
 
 /** The tile of a row, as activity rows are drawn (T-1947): from its title's kind and its direction. */
@@ -88,7 +89,7 @@ export function MemberView({ model }: { model: MemberModel }) {
         <Card testID="member-cards">
           <SectionTitle title={t('member.cards.title', locale)} />
           {s.cards.map((c, i) => (
-            <ListRow key={c.id} title={t('member.card', locale, { last4: c.last4 })} subtitle={t(`member.card.${c.status === 'frozen' ? 'frozen' : 'active'}`, locale)} icon={{ name: 'credit-card', tint: c.status === 'frozen' ? 'pink' : 'blue' }} onPress={() => model.openControls(c.id)} last={i === s.cards.length - 1} testID={`member-card-${c.id}`} />
+            <ListRow key={c.id} title={cardName(c, locale, 'member.card')} subtitle={t(`member.card.${c.status === 'frozen' ? 'frozen' : 'active'}`, locale)} icon={{ name: 'credit-card', tint: c.status === 'frozen' ? 'pink' : 'blue' }} onPress={() => model.openControls(c.id)} last={i === s.cards.length - 1} testID={`member-card-${c.id}`} />
           ))}
         </Card>
       ) : null}

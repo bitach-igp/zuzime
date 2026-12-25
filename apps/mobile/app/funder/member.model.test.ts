@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
 import type { FunderApi, MemberActivity } from '../../src/api.ts';
+import { cardDigits, cardName } from '../card/card.model.ts';
 import { barsFor, createMemberModel, rowFor } from './member.model.ts';
 
 class Problem extends Error {
@@ -92,5 +93,28 @@ describe('T-0538 P06 child detail', () => {
     const down = setup(new Problem('PROVIDER_UNAVAILABLE', 503));
     await down.model.load();
     expect([down.model.store.get().mode, down.model.store.get().error]).toEqual(['error', 'common.error.generic']);
+  });
+});
+
+describe('TST-CRD-009 the digits a funder is shown for a member’s card (T-2138)', () => {
+  it.each([
+    ['inactive', undefined, 'Your new card'],
+    ['active', '4242', 'Card ending 4242'],
+    ['frozen', '4242', 'Card ending 4242'],
+    ['closed', '4242', 'Card ending 4242'],
+  ] as const)('a %s card', async (status, digits, name) => {
+    const { model } = setup({ ...activity, cards: [{ ...activity.cards[0]!, type: 'physical', status }] });
+    await model.load();
+    const card = model.store.get().cards[0]!;
+    expect(cardDigits(card)).toBe(digits);
+    expect(cardName(card, 'en', 'member.card')).toBe(name);
+  });
+
+  it('an answer with no digits gives none', async () => {
+    const { last4: _none, ...bare } = activity.cards[0]!;
+    const { model } = setup({ ...activity, cards: [bare as MemberActivity['cards'][number]] });
+    await model.load();
+    expect(cardDigits(model.store.get().cards[0]!)).toBeUndefined();
+    expect(cardName(model.store.get().cards[0]!, 'he', 'member.card')).toBe('הכרטיס החדש שלכם');
   });
 });
