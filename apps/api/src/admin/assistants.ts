@@ -1,6 +1,6 @@
 // Assistant clients for staff (T-1873, REQ-AGT-003, REQ-AGT-008, REQ-ADM-001): the registered clients as a list, and block or
-// unblock one. A block is one transaction: the client row, every active grant of that client, the audit row. Lock order: the
-// request's key, client row, grants, audit chain. A member's approval takes the client row (shared) before the grant, so the two cannot pass each
+// unblock one. A block is one transaction: the client row, every active grant of that client with its pending proposals (T-2172),
+// the audit row. Lock order: the request's key, client row, grants, their proposals, audit chain. A member's approval takes the client row (shared) before the grant, so the two cannot pass each
 // other. An unblock gives no grant back: a member connects again through the consent screen. The list and these two name no member.
 // Staff also end one member's grant (T-1874, REQ-AGT-009): `oauth/grants.ts` writes it and its audit row.
 // Staff read what one member's grant did (T-1877): the member's own page, from `oauth/activity.ts`.
@@ -13,9 +13,9 @@ import { iso } from '../dates.ts';
 import { ok, requireIdempotencyKey, route, type Handler, type HttpRequest, type Principal } from '../http.ts';
 import type { CimdRegistry } from '../mcp/cimd.ts';
 import { grantActivity, type ActivityPage } from '../oauth/activity.ts';
-import { revokeGrant } from '../oauth/grants.ts';
+import { endGrants, revokeGrant } from '../oauth/grants.ts';
 import { findByClaim, getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { requireStaff, staffActor } from './staff-token.ts';
+import { requireStaff } from './staff-token.ts';
 
 const READ_ROLES = ['support', 'ops', 'finance', 'compliance', 'admin'] as const;
 const WRITE_ROLES = ['compliance', 'admin'] as const;
@@ -107,8 +107,8 @@ export class AssistantClientAdmin {
       if (!(await this.bind(tx, key, ['block', clientId, reason, by.partyId], now))) return;
       if ((await this.lock(tx, clientId)) === 'blocked') return;
       await this.cimd.block(tx, clientId, reason);
-      const ended = await tx.query(`update agent.grant set status = 'revoked', revoked_at = $2 where client_id = $1 and status = 'active' returning id`, [clientId, now]);
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'agent.client.block', subject: clientId, reason, payload: { grantsEnded: ended.rows.length } }, now, inTx(tx));
+      const ended = await endGrants(tx, { clientId }, now);
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'agent.client.block', subject: clientId, reason, payload: { grantsEnded: ended.grants.length, proposalsDeclined: ended.declined } }, now, inTx(tx));
     });
     return this.one(clientId, now);
   }
@@ -175,7 +175,7 @@ function reasonOf(req: HttpRequest): string {
   return reason;
 }
 
-/** The staff member, under the role that allows a block or an unblock. */
+/** The staff member, under the role that allows the write: a block, an unblock or a revoke. */
 const decider = (p: Principal): Actor => ({ partyId: p.partyId, role: p.roles.includes('compliance') ? 'compliance' : 'admin' });
 
 /** The key and the body of a block or an unblock: the client id is a URL, so it travels in the body and not in the path. */
@@ -212,7 +212,7 @@ export function assistantClientHandlers(admin: AssistantClientAdmin): Record<'li
     }),
     revokeAdminAgentGrant: route(async (req) => {
       const p = requireStaff(req, ...WRITE_ROLES);
-      return ok(await admin.revokeGrant(req.params['id'] ?? '', req.params['grantId'] ?? '', reasonOf(req), staffActor(p), req.now));
+      return ok(await admin.revokeGrant(req.params['id'] ?? '', req.params['grantId'] ?? '', reasonOf(req), decider(p), req.now));
     }),
   };
 }

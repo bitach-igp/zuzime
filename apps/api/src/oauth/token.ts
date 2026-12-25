@@ -7,6 +7,7 @@
 //     - a refresh token: opaque, stored as a hash, good for 30 days.
 // - `refresh_token`: rotates; the old one stops working. Presenting one already rotated is taken as theft and
 //   revokes the whole grant, so the next /mcp call is 401 (the validator checks the grant on every call).
+// Either revocation declines the grant's pending proposals (T-2172).
 // A revoked grant (the grants screen, T-1006) refreshes nothing: every exchange checks the grant is active, that
 // its party's account is not closed (T-1865) and that its client is not blocked (T-1873).
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -18,7 +19,7 @@ import type { Database, SqlClient } from '../db.ts';
 import { route, type Handler, type HttpResponse } from '../http.ts';
 import { MCP_FLAG, type OAuthConfig } from './authorize.ts';
 import { codeHash } from './consent.ts';
-import { GRANT_PARTY_NOT_CLOSED_SQL } from './grants.ts';
+import { endGrants, GRANT_PARTY_NOT_CLOSED_SQL } from './grants.ts';
 
 export const ACCESS_TTL_S = 600;
 export const REFRESH_TTL_MS = 30 * 86_400_000;
@@ -90,7 +91,7 @@ export class TokenEndpoint {
         // A code that was already exchanged came back: whoever holds it is not the client that first used it.
         const used = await tx.query<{ grant_id: string }>(`select grant_id from agent.authorization_request where code_hash = $1 and status = 'exchanged'`, [codeHash(code)]);
         if (!used.rows[0]) return 'bad';
-        await tx.query(`update agent.grant set status = 'revoked', revoked_at = $2 where id = $1 and status = 'active'`, [used.rows[0].grant_id, now]);
+        await endGrants(tx, { id: used.rows[0].grant_id }, now);
         return 'replayed';
       }
       if (new Date(r.code_expires_at) <= now || r.client_id !== f('client_id') || r.redirect_uri !== f('redirect_uri') || s256(verifier) !== r.code_challenge) return 'bad';
@@ -117,7 +118,7 @@ export class TokenEndpoint {
       if (!r || r.client_id !== f('client_id')) throw bad();
       if (r.rotated_at) {
         // A token already traded in came back: someone else holds the family. The whole grant goes.
-        await tx.query(`update agent.grant set status = 'revoked', revoked_at = $2 where id = $1 and status = 'active'`, [r.grant_id, now]);
+        await endGrants(tx, { id: r.grant_id }, now);
         return true;
       }
       if (r.status !== 'active' || !r.party_open || !r.client_active || new Date(r.expires_at) <= now) throw bad();

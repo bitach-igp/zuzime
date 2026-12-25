@@ -137,12 +137,13 @@ which way the money went. There is no `currency` key: do not put a sign or a cur
   for push). On a rollback, the templates first, then the release. A placeholder with no data key renders as nothing, and a data key with no placeholder is
   ignored: neither fails the send.
 - `p2p.request_received` goes to a member another member asked for money, `p2p.request_declined` to the member who asked (T-1752). Add both, in `en` and `he`, to the
-  SMS map of the environment before `p2p.enabled` is turned on there. A process starts without them; until they are bound the provider's adapter refuses the text, the call
-  answers as usual and the log has one line per text (`payment_request.received_text_failed`, `payment_request.declined_text_failed`) with the request id.
-  A text that waited for the end of quiet hours is refused by the `notice-release` job instead, whose line `notice_released` has the outcome `dropped`.
+  SMS map of the environment before the release that needs them: with a real SMS provider bound, a process does not start without them. A text the provider's adapter
+  still refuses leaves the call answering as usual, with one line per text in the log (`payment_request.received_text_failed`,
+  `payment_request.declined_text_failed`) with the request id. A text that waited for the end of quiet hours is refused by the `notice-release` job instead, whose
+  line `notice_released` has the outcome `dropped`.
 - `money.per_diem_send_returned`, `money.per_diem_send_failed` and `money.per_diem_send_cancelled` tell a sender that a per-diem send came back or never left
-  (T-1901). Add all three, in `en` and `he`, to the SMS map of the environment before per-diem sends are turned on there. A process starts without them; a text the
-  adapter refuses is dropped and the send is still marked, so it is not asked for again. The drop is otherwise silent (the job's counts are not logged): its one
+  (T-1901). Add all three, in `en` and `he`, to the SMS map of the environment before the release that needs them: with a real SMS provider bound, a process does not
+  start without them. A text the adapter still refuses is dropped and the send is still marked, so it is not asked for again. The drop is otherwise silent (the job's counts are not logged): its one
   signal is the warn line `per_diem_send.notice_dropped`, with the send id. A text that waited for the end of quiet hours is refused by the `notice-release` job
   instead, whose line `notice_released` has the outcome `dropped`.
 - Size: a dollar amount keeps an English SMS in the GSM alphabet (160 characters, 153 in each part of a longer one). The shekel sign is not in that alphabet, so an
@@ -170,6 +171,8 @@ node tools/notify-copy.mjs --list             # template, channel and bytes of e
 - In the copy, `<bdi>` holds a name, `<p dir="auto">` the words a member wrote, and `<span dir="ltr">` an id, a code or a phone number, so each reads in its own direction.
 - A release that sends a new push template goes out after its template is in the Expo map of the environment (`security.passkey_removed` with T-2008): make the map with
   the tool, set `EXPO_TEMPLATES`, then release.
+- The same order holds for any new template on any channel bound to a real provider: the maps first, then the release. A process does not start while a name the
+  notice copy has for that channel is absent from the provider's map, and the message names the absent names and the setting.
 - Postmark keeps its templates at Postmark, so this file is not its map (`POSTMARK_TEMPLATES` holds aliases). There, write a value as `{{key}}`, which Postmark escapes in
   an HTML body, never as `{{{key}}}`.
 
