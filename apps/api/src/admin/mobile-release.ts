@@ -1,0 +1,118 @@
+// Staff release a mobile that a refused open left claimed (T-2052, REQ-INS-022, REQ-PAY-001): `releaseMobile` of the bound port (T-2051),
+// for a party (the `funding` binding) or an enrolment (the `member-account` binding, in the institution's home). The adapter alone decides
+// what may be released; nothing here refuses a holder it would allow. `STAFF_STEP_UP_OPS` asks for the step-up.
+//
+// The mobile is passed to the port and nowhere else: not to the audit, a log line or an answer. A reason that looks like it carries a
+// number is refused. The port's own error text is never passed on.
+//
+// The audit entry of the request is committed before the port is asked, so a release is on record even if the call stops after it;
+// `mobile.released` follows only when the port released something. A repeat releases nothing and answers `released: false`, so the
+// operation takes no Idempotency-Key.
+import { DomainError, isUuidShape } from '@zuz/domain';
+import { FundingAccountError, MemberAccountError, type FundingAccountPort, type MemberAccountPort, type ReleaseMobileResult } from '@zuz/ports';
+import type { AuditService } from '../audit/service.ts';
+import type { Database } from '../db.ts';
+import { ok, route, type Handler, type HttpRequest } from '../http.ts';
+import { requireStaff } from './staff-token.ts';
+
+const ROLES = ['ops', 'admin'] as const;
+const FIELDS = ['partyId', 'enrolmentId', 'mobile', 'reason'];
+const MOBILE = /^\+[1-9]\d{7,14}$/;
+/** Nine or more digits, however they are spaced or punctuated. A date (eight) passes. */
+const PHONE_LIKE = /\d(?:[\s().\-/]*\d){8,}/;
+const MAX_REASON = 500;
+
+export interface MobileReleaseDeps {
+  db: Database;
+  audit: AuditService;
+  /** The `funding` binding; it releases only where it has `releaseMobile`. */
+  partyPort: unknown;
+  /** The `member-account` binding, or `undefined` where there is none. */
+  enrolmentPort: unknown;
+  /** `perDiemHome` (T-1220). */
+  homeOf: (institutionId: string) => Promise<string | undefined>;
+}
+
+interface Input {
+  target: 'party' | 'enrolment';
+  id: string;
+  mobile: string;
+  reason: string;
+}
+
+const invalid = (message: string): DomainError => new DomainError('VALIDATION_FAILED', message);
+const off = (): DomainError => new DomainError('FEATURE_OFF', 'Releasing a mobile is not available');
+
+/** Messages here are fixed: none repeats a value or a field name from the request. */
+function parse(body: unknown): Input {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) throw invalid('Body must be a JSON object');
+  const b = body as Record<string, unknown>;
+  if (Object.keys(b).some((k) => !FIELDS.includes(k))) throw invalid('Unknown field in body');
+  const { partyId, enrolmentId, mobile } = b;
+  if ((partyId === undefined) === (enrolmentId === undefined)) throw invalid('Exactly one of partyId and enrolmentId is required');
+  const id = partyId ?? enrolmentId;
+  if (typeof id !== 'string' || !isUuidShape(id)) throw invalid('partyId or enrolmentId must be a UUID');
+  if (typeof mobile !== 'string' || !MOBILE.test(mobile)) throw invalid('mobile must be E.164');
+  const reason = typeof b['reason'] === 'string' ? b['reason'].trim() : '';
+  if (!reason || reason.length > MAX_REASON) throw invalid(`reason must be 1 to ${MAX_REASON} characters`);
+  // NFKC folds full-width digits. The last seven digits also catch the national form and a number quoted in part.
+  const plain = reason.normalize('NFKC');
+  if (PHONE_LIKE.test(plain) || plain.replace(/\D/g, '').includes(mobile.slice(-7))) throw invalid('reason must not contain a phone number');
+  return { target: partyId === undefined ? 'enrolment' : 'party', id, mobile, reason };
+}
+
+const releases = <P extends { releaseMobile?: unknown }>(port: unknown): port is P & Required<Pick<P, 'releaseMobile'>> =>
+  typeof (port as { releaseMobile?: unknown } | null | undefined)?.releaseMobile === 'function';
+
+/** The port's error as ours, with fixed text: an unknown one goes on and is answered as a 500 with no detail. */
+function mapPortError(e: unknown): unknown {
+  if (!(e instanceof FundingAccountError) && !(e instanceof MemberAccountError)) return e;
+  switch (e.code) {
+    case 'DUPLICATE_MOBILE':
+      return new DomainError('IDEMPOTENCY_CONFLICT', 'The mobile is still in use at the provider and was not released');
+    case 'PROVIDER_UNAVAILABLE':
+      return new DomainError('PROVIDER_UNAVAILABLE', 'The provider could not be asked. Nothing was released; try again later.');
+    case 'VALIDATION_FAILED':
+      return invalid('The provider binding did not accept the request');
+    default:
+      return e;
+  }
+}
+
+export function mobileReleaseHandlers(d: MobileReleaseDeps): Record<string, Handler> {
+  /** The port call for this target, checked for availability before anything is written. */
+  const prepare = async ({ target, id, mobile }: Input): Promise<() => Promise<ReleaseMobileResult>> => {
+    if (target === 'party') {
+      const port = d.partyPort;
+      if (!releases<FundingAccountPort>(port)) throw off();
+      return () => port.releaseMobile({ partyId: id, mobile });
+    }
+    const port = d.enrolmentPort;
+    if (!releases<MemberAccountPort>(port)) throw off();
+    // Any status: a claim can outlive the enrolment's.
+    const member = (await d.db.query<{ institution_id: string }>('select institution_id from org.member where id = $1', [id])).rows[0];
+    if (!member) throw new DomainError('NOT_FOUND', 'Enrolment not found');
+    const homeRef = await d.homeOf(member.institution_id);
+    if (!homeRef) throw off();
+    return () => port.releaseMobile({ subjectId: id, homeRef, mobile });
+  };
+
+  return {
+    releaseAdminMobile: route(async (req: HttpRequest) => {
+      const p = requireStaff(req, ...ROLES);
+      const input = parse(req.body);
+      const release = await prepare(input);
+      const actorRole = ROLES.find((r) => p.roles.includes(r))!;
+      const entry = { actorId: p.partyId, actorRole, subject: input.id, reason: input.reason, payload: { target: input.target } };
+      await d.audit.record({ ...entry, action: 'mobile.release_requested' }, req.now);
+      let result: ReleaseMobileResult;
+      try {
+        result = await release();
+      } catch (e) {
+        throw mapPortError(e);
+      }
+      if (result.released) await d.audit.record({ ...entry, action: 'mobile.released' }, req.now);
+      return ok({ released: result.released });
+    }),
+  };
+}

@@ -122,6 +122,7 @@ describe('POST /admin/mobile-releases (T-2052)', () => {
     const body = { partyId, mobile: MOBILE, reason: 'refused open' };
     expect(answerOf(await post(body, { stepUp: false }))).toEqual([401, 'STEP_UP_REQUIRED']);
     expect(answerOf(await post(body, { who: finance }))).toEqual([403, 'FORBIDDEN']);
+    await app.services.identity.createUser({ partyId, phone: '+972501112233', status: 'active', roles: ['member'], createdAt: NOW.toISOString() });
     const member = (await app.services.tokens.issue({ partyId, deviceId: 'web', roles: ['member'] })).accessToken;
     expect(answerOf(await post(body, { token: member, stepUp: false }))).toEqual([403, 'FORBIDDEN']);
     expect([asked.length, (await audit(partyId)).length]).toEqual([0, 0]);
