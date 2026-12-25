@@ -1,8 +1,9 @@
 // Transaction monitoring rules v1 (T-0909, REQ-CMP-001). Pure functions over a window of movements:
 // structuring (many sends each kept just under the P2P hold line), velocity (too many or too much
 // out of one purse in a day) and fan-in / fan-out (one party facing many counterparties in a day).
-// A finding names the party, the rule, the window and the transfer ids and carries a dedupe key
-// anchored on the first transfer of the pattern, so the same data always yields the same key and a
+// An add-on order is a movement with no second party: velocity counts it, the other rules pass over it.
+// A finding names the party, the rule, the window and the transfer and order ids and carries a dedupe
+// key anchored on the first movement of the pattern, so the same data always yields the same key and a
 // re-run opens nothing twice. Member notes never reach a rule: a movement is ids, kind, amount, time.
 import { format, money, type Currency, type Money } from '@zuz/domain';
 import { DAY, HOUR } from '@zuz/ports';
@@ -35,8 +36,9 @@ export interface Finding {
   /** Distinct counterparties in the window (fan-in: senders, fan-out: recipients). */
   counterparties: number;
   window: { start: Date; end: Date };
-  /** In time order; the first is the anchor of the dedupe key. */
+  /** The transfers and the add-on orders of the window, each in time order; the first movement of the two is the anchor of the dedupe key. */
   transferIds: string[];
+  orderIds: string[];
   summary: string;
   dedupeKey: string;
 }
@@ -67,7 +69,7 @@ export const THRESHOLDS: Thresholds = {
 export const lookbackMs = (t: Thresholds = THRESHOLDS): number => Math.max(t.structuring.windowMs, t.velocity.windowMs, t.fanIn.windowMs, t.fanOut.windowMs);
 
 /** Money leaving a member's purse by their own hand. Loads come in, allowances are the institution's. */
-const OUTGOING: ReadonlySet<MovementKind> = new Set(['p2p', 'payout']);
+const OUTGOING: ReadonlySet<MovementKind> = new Set(['p2p', 'payout', 'addon']);
 
 const byTime = (a: Movement, b: Movement): number => a.at.getTime() - b.at.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
@@ -125,7 +127,8 @@ const finding = (rule: RuleKind, caseKind: CaseKind, severity: Severity, partyId
     total: money(sum(win), currency),
     counterparties,
     window: { start: first.at, end: new Date(first.at.getTime() + windowMs) },
-    transferIds: win.map((m) => m.id),
+    transferIds: win.filter((m) => m.kind !== 'addon').map((m) => m.id),
+    orderIds: win.filter((m) => m.kind === 'addon').map((m) => m.id),
     summary,
     dedupeKey: `${rule}:${partyId}:${currency}:${first.id}`,
   };
