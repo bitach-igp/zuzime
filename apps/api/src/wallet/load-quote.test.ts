@@ -1,6 +1,7 @@
 // TST-WAL-006 (T-2059; REQ-WAL-006, REQ-FX-002): the markup and total a payer is shown when adding money are the ones the load charges.
 // A quote naming the member to be loaded is priced with that member's markup under the load's own permission check, needs no balance, is
 // refused by POST /fx/conversions, and POST /loads given its id charges it once. Over the funding simulator and PGlite with a real passkey.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock } from '@zuz/ports';
@@ -82,8 +83,7 @@ describe('the shown markup and total are the charged ones', () => {
     const stranger = uuidv7(NOW);
     expect((await quote('q-stranger', { memberPartyId: stranger })).body).toMatchObject({ code: 'FORBIDDEN' });
     const closed = await kid('closed');
-    await db.query(`insert into identity.party (id, type, market, legal_name, created_at) values ($1, 'person', 'US', 'x', $2) on conflict (id) do nothing`, [closed, NOW]);
-    await db.query(`insert into identity.user_account (party_id, status, created_at) values ($1, 'closed', $2) on conflict (party_id) do update set status = 'closed'`, [closed, NOW]);
+    await db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $2, 'closed', $3)`, [closed, randomBytes(16), NOW]);
     expect((await quote('q-closed', { memberPartyId: closed })).body).toMatchObject({ code: 'FORBIDDEN' });
     expect((await quote('q-not-an-id', { memberPartyId: 7 })).status).toBe(422);
   });
@@ -146,7 +146,7 @@ describe('the shown markup and total are the charged ones', () => {
   });
 
   it('a quote is charged once, also by two loads at once', async () => {
-    const q = await quoted('q-once');
+    const q = await quoted('q-charged-once');
     const keys = ['load-once-a', 'load-once-b'];
     const both = await Promise.all(keys.map((k) => load({ quoteId: q.quoteId }, k)));
     expect(both.map((r) => r.status).sort()).toEqual([201, 409]);
