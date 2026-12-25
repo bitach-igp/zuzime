@@ -22,6 +22,14 @@ export interface Subscription {
   cancelAt?: string;
 }
 
+/** What a customer holds at the provider, as the resolution of a request reads it (T-2162). */
+export interface SubscriptionsByKey {
+  /** Those that carry the request's key, in any status; one that can never start reads `cancelled`. */
+  keyed: Subscription[];
+  /** The ids of those that carry no request key and have not ended. */
+  unkeyed: string[];
+}
+
 export type WalletButtons = { applePay: boolean; googlePay: boolean };
 
 export interface PaymentSheet {
@@ -41,6 +49,11 @@ export interface BillingPort {
    * asking the vendor, so it says nothing about an earlier call under the key.
    */
   createSubscription(input: { customerId: string; planCode: string; price: Money; termMonths: number; startedAt: string }, idempotencyKey: string): Promise<Subscription>;
+  /**
+   * The customer's subscriptions that carry `requestKey` in their metadata, the key `createSubscription` was called with and writes
+   * on each subscription it makes, and the live ones that carry no key (T-2162). A failure to read the whole list throws.
+   */
+  subscriptionsByKey(customerId: string, requestKey: string): Promise<SubscriptionsByKey>;
   pause(subscriptionId: string, idempotencyKey: string): Promise<Subscription>;
   resume(subscriptionId: string, idempotencyKey: string): Promise<Subscription>;
   cancel(subscriptionId: string, at: 'now' | 'period_end', idempotencyKey: string): Promise<Subscription>;
