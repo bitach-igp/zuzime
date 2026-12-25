@@ -364,7 +364,8 @@ function isFxListItem(v: unknown): v is FxListItem {
 
 /** M11 convert (T-0509): a 30 s quote and the conversion at it. */
 export interface FxApi {
-  quote(input: { from: MoneyWire; to: 'USD' | 'ILS' }, idempotencyKey: string): Promise<FxQuote>;
+  /** `memberPartyId` asks for the price of adding money to that member's purse (T-2062). */
+  quote(input: { from: MoneyWire; to: 'USD' | 'ILS'; memberPartyId?: string }, idempotencyKey: string): Promise<FxQuote>;
   convert(quoteId: string, idempotencyKey: string): Promise<FxConversion>;
 }
 
@@ -386,6 +387,8 @@ export interface LoadRequest {
   consent?: boolean;
   /** The member's own enrolment the payment goes to, only with `hosted` (T-1780). */
   enrolmentId?: string;
+  /** The quote the member accepted, only when its answer named the member (T-2062). */
+  quoteId?: string;
 }
 
 export interface FundApi {

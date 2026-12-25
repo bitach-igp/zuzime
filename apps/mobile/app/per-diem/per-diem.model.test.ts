@@ -1002,3 +1002,51 @@ describe('TST-WAL-008 the other person and the note (T-1739)', () => {
     expect(JSON.stringify(funder.store.get().rows, (_, v) => (typeof v === 'bigint' ? String(v) : v))).not.toMatch(/Cal R|rent/);
   });
 });
+
+// T-2123: unfreezing the card waits out the recovery hold.
+describe('T-2123 the recovery hold on unfreeze (TST-AUTH-003, TST-CRD-004)', () => {
+  const UNTIL = '2026-12-10T09:00:00Z';
+  const held = () => refusal('RECOVERY_HOLD', 403, { restrictedUntil: UNTIL });
+  const endIn = (locale: 'en' | 'he') => new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+
+  async function frozen(locale: 'en' | 'he') {
+    const t = setup();
+    let n = 0;
+    const model = createPerDiemModel({ perDiem: t.api, router: memoryRouter('/per-diem'), now: () => NOW, newKey: () => `key-${++n}-00000`, enrolmentId: ID, locale });
+    await model.load();
+    await model.freeze();
+    return { t, model };
+  }
+
+  it.each(['en', 'he'] as const)('says until when, leaves the card frozen, and the next try takes a new key (%s)', async (locale) => {
+    const { t, model } = await frozen(locale);
+    t.f.set = { applies: false, err: held() };
+    await model.unfreeze();
+    expect(model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until: endIn(locale) }, card: 'frozen', busy: false, needsStepUp: false });
+    await model.unfreeze();
+    expect(t.keys[2]).not.toBe(t.keys[1]);
+    delete t.f.set;
+    await model.unfreeze();
+    expect(t.keys[3]).not.toBe(t.keys[2]);
+    expect(model.store.get()).toMatchObject({ card: 'active', error: undefined, errorVars: undefined, notice: 'perDiem.card.activeDone' });
+  });
+
+  it('a freeze right after works', async () => {
+    const { t, model } = await frozen('en');
+    t.f.set = { applies: false, err: held() };
+    await model.unfreeze();
+    delete t.f.set;
+    await model.freeze();
+    expect(model.store.get()).toMatchObject({ card: 'frozen', error: undefined, notice: 'perDiem.card.frozenDone' });
+  });
+
+  it('a hold that follows a passkey prompt asks for no passkey', async () => {
+    const { t, model } = await frozen('en');
+    t.f.set = { applies: false, err: problem('STEP_UP_REQUIRED', 401) };
+    await model.unfreeze();
+    expect(model.store.get().needsStepUp).toBe(true);
+    t.f.set = { applies: false, err: held() };
+    await model.unfreeze();
+    expect(model.store.get()).toMatchObject({ error: 'common.recoveryHold', needsStepUp: false });
+  });
+});

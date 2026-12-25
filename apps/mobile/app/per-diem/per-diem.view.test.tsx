@@ -2,13 +2,14 @@
 // T-1357 TST-WAL-013: the per-diem screen over the T-1356 model and a fake PerDiemApi, in English and Hebrew.
 import { afterEach, describe, expect, it } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import type { PerDiemApi, PerDiemCard, PerDiemFunderView, PerDiemReport, PerDiemSend } from '../../src/api.ts';
-import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
-import { BackContext, memoryRouter, RouterProvider } from '../../src/navigation.ts';
+import { ApiProvider, type Api, type PerDiemApi, type PerDiemCard, type PerDiemFunderView, type PerDiemReport, type PerDiemSend } from '../../src/api.ts';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
+import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
+import { BackContext, memoryRouter, ParamsProvider, RouterProvider } from '../../src/navigation.ts';
 import { NowProvider } from '../../src/clock.ts';
 import { whenText } from '../(tabs)/activity.model.ts';
 import { createPerDiemModel } from './per-diem.model.ts';
-import { PerDiemView } from './index.tsx';
+import PerDiemScreen, { PerDiemView } from './index.tsx';
 
 afterEach(cleanup);
 const NOW = new Date('2026-12-09T10:00:00Z');
@@ -551,5 +552,77 @@ describe('PerDiemView sends while the report cannot be read (T-2057, TST-WAL-008
     fireEvent.click(screen.getByTestId('per-diem-retry'));
     expect(screen.getByTestId('skeleton')).toBeTruthy();
     expect(backOff()).toBe(true);
+  });
+});
+
+describe.each(['en', 'he'] as const)('T-2123 an unfreeze refused in the recovery hold, %s', (locale) => {
+  const UNTIL = '2026-12-10T09:00:00Z';
+
+  it('is read out with its end, and the button can be pressed again', async () => {
+    const perDiem = {
+      list: async () => ({ items: [{ enrolmentId: 'e1', institutionId: 'i1', institutionName: 'Yeshiva', hasCard: true }] }),
+      card: async () => ({ status: 'frozen' }),
+      report: async () => report('USD'),
+      funder: async () => ({ candidates: [] }),
+      sends: async () => ({ items: [] }),
+      setCardStatus: async () => {
+        throw new ApiError(403, { type: 'about:blank', title: 'RECOVERY_HOLD', status: 403, code: 'RECOVERY_HOLD', restrictedUntil: UNTIL } as ApiProblem);
+      },
+    };
+    const api = { perDiem, feeAuthorization: { get: async () => ({ enabled: false }) }, club: { getCapabilities: async () => ({ features: {} }) } } as unknown as Api;
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={memoryRouter('/per-diem?enrolment=e1')}>
+          <NowProvider value={() => NOW}>
+            <ApiProvider value={api}>
+              <ParamsProvider value={{ enrolment: 'e1' }}>
+                <PerDiemScreen />
+              </ParamsProvider>
+            </ApiProvider>
+          </NowProvider>
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await settle();
+    fireEvent.click(screen.getByTestId('per-diem-unfreeze'));
+    await settle();
+    const until = new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    expect(screen.getByRole('alert').textContent).toContain(t('common.recoveryHold', locale, { until }));
+    expect(screen.getByTestId('per-diem-unfreeze').getAttribute('aria-busy')).not.toBe('true');
+    expect(screen.getByTestId('per-diem-unfreeze').getAttribute('aria-disabled')).not.toBe('true');
+    expect(screen.getByTestId('per-diem-frozen')).toBeTruthy();
+  });
+
+  it('is said with its end also on a month that could not be read', async () => {
+    let refuse = () => {};
+    let reads = 0;
+    const perDiem = {
+      list: async () => ({ items: [{ enrolmentId: 'e1', institutionId: 'i1', institutionName: 'Yeshiva', hasCard: true }] }),
+      card: async () => ({ status: 'frozen' as const }),
+      report: async () => {
+        if (reads++) throw new Error('INTERNAL');
+        return report('USD');
+      },
+      funder: async () => ({ candidates: [] }),
+      setCardStatus: () =>
+        new Promise<never>((_ok, fail) => {
+          refuse = () => fail(new ApiError(403, { type: 'about:blank', title: 'RECOVERY_HOLD', status: 403, code: 'RECOVERY_HOLD', restrictedUntil: UNTIL } as ApiProblem));
+        }),
+    } as unknown as PerDiemApi;
+    const model = createPerDiemModel({ perDiem, router: memoryRouter('/per-diem'), now: () => NOW, newKey: () => 'key-0123456789', enrolmentId: 'e1', locale });
+    render(
+      <LocaleProvider value={locale}>
+        <RouterProvider value={memoryRouter('/per-diem')}>
+          <PerDiemView model={model} />
+        </RouterProvider>
+      </LocaleProvider>,
+    );
+    await settle();
+    fireEvent.click(screen.getByTestId('per-diem-unfreeze'));
+    fireEvent.click(screen.getByTestId('per-diem-prev'));
+    await settle();
+    await act(async () => refuse());
+    const until = new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    expect(screen.getByTestId('per-diem-unavailable').textContent).toContain(t('common.recoveryHold', locale, { until }));
   });
 });

@@ -705,6 +705,19 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     expect([w.approvals.length, h.gate.get().pending, h.router.history]).toEqual([1, false, ['/here']]);
   });
 
+  it.each([
+    ['an unfreeze', unfreeze()],
+    ['a raise', cardChange({ currentDailyLimit: usd('5000') })],
+  ] as const)('T-2123 %s refused in the recovery hold reads as the hold sentence and leaves the proposal open', async (_what, change) => {
+    const h = helper();
+    const s = setup([change], { refusals: h.refusals, approveErrors: [gatedBy('RECOVERY_HOLD')] });
+    await s.model.load();
+    await s.model.open(change.id);
+    await s.model.approve();
+    expect(s.approvals).toHaveLength(1);
+    expect(s.model.store.get()).toMatchObject({ error: { key: 'common.recoveryHold', vars: { until } }, busy: false, needsStepUp: false, approved: undefined, current: { status: 'pending' }, items: [{ id: change.id }] });
+  });
+
   it('the step-up stays the screen\'s own business', async () => {
     const h = helper();
     const w = await opened({ refusals: h.refusals, approveErrors: [new Problem('STEP_UP_REQUIRED', 401)] });

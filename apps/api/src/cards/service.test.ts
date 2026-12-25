@@ -10,7 +10,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { CardService, controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, FREEZE_MARKER, ISSUE_SLA_MS, issueWorkflowId, UNFREEZE_MARKER } from './service.ts';
+import { CardService, controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, FREEZE_MARKER, funderCardView, ISSUE_SLA_MS, issueWorkflowId, UNFREEZE_MARKER } from './service.ts';
 import type { Database } from '../db.ts';
 import { signedUp } from '../test-accounts.ts';
 import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
@@ -254,6 +254,7 @@ describe("a refusal of the issuer is in our own words (TST-CRD-009)", () => {
     await approveT2(party);
     const virtual = (await cards.forParty(party))[0]!;
     const ordered = await physical.order(party, HOME, `words-order-${code}`, NOW);
+    const digits = (await db.query<{ last4: string }>(`select last4 from cards.card where id = $1`, [ordered.id])).rows[0]!.last4;
     const other = uuidv7(NOW);
     await approveT2(other);
 
@@ -264,7 +265,7 @@ describe("a refusal of the issuer is in our own words (TST-CRD-009)", () => {
       ['virtual controls', () => cards.updateControls(party, virtual.id, { online: false }, `words-controls-${code}`, NOW, {})],
       ['virtual details', () => cards.detailsToken(party, virtual.id)],
       ['virtual close', () => physical.close(party, virtual.id, 'lost', `words-close-v-${code}`, NOW)],
-      ['physical activation', () => physical.activate(party, ordered.id, ordered.last4, `words-activate-${code}`, NOW)],
+      ['physical activation', () => physical.activate(party, ordered.id, digits, `words-activate-${code}`, NOW)],
       ['physical close', () => physical.close(party, ordered.id, 'lost', `words-close-p-${code}`, NOW)],
       ['physical order', () => physical.order(other, HOME, `words-order-other-${code}`, NOW)],
     ];
@@ -278,6 +279,38 @@ describe("a refusal of the issuer is in our own words (TST-CRD-009)", () => {
     warn.mockRestore();
     expect(lines).toHaveLength(changes.length);
     for (const line of lines) expect(JSON.parse(line)).toEqual({ level: 'warn', event: 'card_issuer_refused', code });
+  });
+});
+
+describe('the digits of a card not yet activated (TST-CRD-009, REQ-CRD-009)', () => {
+  const HOME = { name: 'Noa Example', line1: 'Herzl 12', city: 'Jerusalem', postalCode: '9100000', country: 'IL' as const };
+  const flags = new StaticFlags(undefined, { 'card.virtual': true, 'card.physical': true });
+
+  it('a card view and a funder view hold them in every state but inactive; a virtual card has them', async () => {
+    const port = host.registry.resolve<CardIssuingPort>('card-issuing', 'IL');
+    const cards = new CardService(db, port, app.services.kyc, flags);
+    const physical = new PhysicalCardService(db, port, app.services.kyc, cards, flags);
+    const party = uuidv7(NOW);
+    await approveT2(party);
+    const virtual = (await cards.forParty(party))[0]!;
+    expect(virtual.last4).toMatch(/^.{4}$/);
+    const ordered = await physical.order(party, HOME, 'digits-order-1', NOW);
+    expect(ordered).not.toHaveProperty('last4');
+    const stored = (await db.query<{ last4: string }>(`select last4 from cards.card where id = $1`, [ordered.id])).rows[0]!.last4;
+    for (const [status, shown] of [['inactive', false], ['active', true], ['frozen', true], ['closed', true]] as const) {
+      await db.query(`update cards.card set status = $2 where id = $1`, [ordered.id, status]);
+      const view = (await cards.getCard(party, ordered.id))!;
+      const listed = (await cards.forParty(party)).find((c) => c.id === ordered.id)!;
+      for (const answer of [view, listed, funderCardView(view), funderCardView({ ...view, last4: stored })]) {
+        if (shown) expect(answer, status).toMatchObject({ last4: stored });
+        else expect(answer, status).not.toHaveProperty('last4');
+      }
+    }
+    // A replacement for the closed one is inactive again.
+    const replacement = await physical.order(party, HOME, 'digits-order-2', NOW);
+    expect(replacement).toMatchObject({ status: 'inactive' });
+    expect(replacement).not.toHaveProperty('last4');
+    expect((await cards.getCard(party, virtual.id))!.last4).toBe(virtual.last4);
   });
 });
 
