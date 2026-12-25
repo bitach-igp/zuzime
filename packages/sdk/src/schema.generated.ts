@@ -1604,6 +1604,86 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/payouts/{id}/end-proposals": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Propose how a payout held as unconfirmed ended at the bank
+         * @description REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role. For a payout of this market that is held as unconfirmed; any other, or one that has ended or whose money is going back, answers 409. `paid` takes the bank's payment reference and the day it was paid, from the day of the payout to today in the market's time zone; `not_paid` takes neither, and answers 409 when the account that paid is closed. A reference that reads as an IBAN or a card number is refused, and a refusal never quotes what was sent; no other field is taken. The proposal is the first of two approvals and moves nothing; one is open per payout. A repeat with the same Idempotency-Key answers the same proposal; the key with other content answers 409. Audited. Works with the payout flag off too.
+         */
+        readonly post: operations["proposeAdminPayoutEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/payouts/{id}/end-proposals/approve": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Approve the open proposal of a held payout, which ends the payout
+         * @description REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal the approver read: one that was rejected or ran out of time answers 409, whatever was proposed after it. `paid` settles the payout over its payout journal; `not_paid` gives the money back to the account it came from and fails the payout, and a member who paid is told once. A payout the bank has ended in the meantime answers 409 and nothing is posted. A repeat on an approved proposal posts nothing. A `proposalId` that is not one of this payout's answers 404. Audited. Works with the payout flag off too.
+         */
+        readonly post: operations["approveAdminPayoutEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/payouts/{id}/end-proposals/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Reject the open proposal of a held payout; nothing moves
+         * @description REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `finance` role, another person than the proposer. `proposalId` names the proposal being rejected, as for an approval. A reason that quotes an account or card number is refused. The payout and its case stay as they are and a new proposal can be made. Audited.
+         */
+        readonly post: operations["rejectAdminPayoutEnd"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/admin/payouts/held": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * The payouts held as unconfirmed, oldest first, each with its open proposal
+         * @description REQ-PO-002, REQ-ADM-002, REQ-ADM-005 (T-2164). Staff token with the `admin`, `finance` or `ops` role. The payouts of this API's market that are held because the bank's outcome is not known and that have not ended, oldest first; `nextCursor` is present while there are more. Each has its amount, the kind of payer, the last four characters of the account, its times, its status, the key the bank is asked by (shown as given), the bank's own reference when one is recorded, and the proposal that waits for its second finance member. No full account number and no name of a payer or a beneficiary. A `cursor` this API did not give answers VALIDATION_FAILED. Answers with the payout flag off too.
+         */
+        readonly get: operations["listAdminHeldPayouts"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/phone-opt-outs": {
         readonly parameters: {
             readonly query?: never;
@@ -6235,6 +6315,33 @@ export interface components {
             readonly pendingFlip?: components["schemas"]["ApprovalRequest"];
             readonly value: boolean;
         };
+        readonly AdminHeldPayout: {
+            readonly amount: components["schemas"]["Money"];
+            /** @description The bank's own id of the payout, when one is recorded */
+            readonly bankReference?: string;
+            /** Format: date-time */
+            readonly createdAt: string;
+            /** Format: date-time */
+            readonly heldAt: string;
+            /** @description The last four characters of the account */
+            readonly ibanLast4?: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly payerKind: "member" | "institution";
+            /** @description The key the payout was sent under: what the bank is asked by. Text the caller chose; show it as plain text */
+            readonly payoutKey: string;
+            readonly proposal?: components["schemas"]["AdminPayoutEnd"];
+            /**
+             * @description The payout's status now
+             * @enum {string}
+             */
+            readonly state: "cooling_off" | "awaiting_second_approval" | "submitted" | "processing" | "settled" | "failed" | "reversed" | "rejected" | "cancelled";
+        };
+        readonly AdminHeldPayoutPage: {
+            readonly items: readonly components["schemas"]["AdminHeldPayout"][];
+            readonly nextCursor?: string;
+        };
         readonly AdminInstitution: {
             readonly activeStaff: number;
             /** Format: date-time */
@@ -6296,6 +6403,28 @@ export interface components {
         readonly AdminMobileReleaseResult: {
             /** @description False when this call released nothing */
             readonly released: boolean;
+        };
+        readonly AdminPayoutEnd: {
+            readonly approvals: number;
+            /** Format: date-time */
+            readonly expiresAt: string;
+            /** Format: uuid */
+            readonly id: string;
+            /** @enum {string} */
+            readonly outcome: "paid" | "not_paid";
+            /** Format: date */
+            readonly paidOn?: string;
+            /** Format: uuid */
+            readonly payoutId: string;
+            /** @enum {string} */
+            readonly payoutState: "cooling_off" | "awaiting_second_approval" | "submitted" | "processing" | "settled" | "failed" | "reversed" | "rejected" | "cancelled";
+            /** @description Staff-entered text. Show it as plain text */
+            readonly reference?: string;
+            /** Format: uuid */
+            readonly requestedBy: string;
+            readonly required: number;
+            /** @enum {string} */
+            readonly status: "pending" | "awaiting_second_approval" | "approved" | "rejected" | "expired";
         };
         /** @description One pending request, with what the reviewer needs. The text fields are the member's own untrusted plain text. */
         readonly AdminQualification: {
@@ -11996,6 +12125,146 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly proposeAdminPayoutEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly outcome: "paid" | "not_paid";
+                    /**
+                     * Format: date
+                     * @description Required when paid, refused otherwise
+                     */
+                    readonly paidOn?: string;
+                    /** @description Letters, digits, spaces, dots, hyphens and slashes. Required when paid, refused otherwise */
+                    readonly reference?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, waiting for a second finance member */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminPayoutEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly approveAdminPayoutEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal after the decision, with the status of the payout */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminPayoutEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly rejectAdminPayoutEnd: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Client-generated key; replays return the original response for 24 h. */
+                readonly "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path: {
+                readonly id: components["parameters"]["Id"];
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** Format: uuid */
+                    readonly proposalId: string;
+                    readonly reason: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description The proposal, rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminPayoutEnd"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly listAdminHeldPayouts: {
+        readonly parameters: {
+            readonly query?: {
+                readonly cursor?: components["parameters"]["Cursor"];
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description A page of held payouts */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminHeldPayoutPage"];
+                };
+            };
             readonly default: components["responses"]["Problem"];
         };
     };

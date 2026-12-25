@@ -79,6 +79,8 @@ import { caseHandlers, OpsCases } from './admin/cases.ts';
 import { adminAddonOrderHandlers, AdminAddonOrderReads } from './admin/addon-orders.ts';
 import { adminAddonResolutionHandlers, AddonResolutions } from './admin/addon-resolution.ts';
 import { adminClosureRefundHandlers, ClosureRefunds } from './admin/closure-refunds.ts';
+import { PayoutEnds } from './admin/payout-end.ts';
+import { adminPayoutEndHandlers } from './admin/payout-end-handlers.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
 import { dashboardHandlers, InstitutionDashboard } from './institutions/dashboard.ts';
@@ -671,6 +673,7 @@ export function createApp(o: AppOptions): App {
     ...adminAddonOrderHandlers(new AdminAddonOrderReads(o.db, o.market)),
     ...adminAddonResolutionHandlers(new AddonResolutions({ db: o.db, approvals: s.approvals, audit: s.audit, orders: s.orders, pii: s.pii, market: o.market })),
     ...adminClosureRefundHandlers(new ClosureRefunds({ db: o.db, approvals: s.approvals, audit: s.audit, closure: s.closure, transfers: s.transfers, market: o.market })),
+    ...adminPayoutEndHandlers(new PayoutEnds({ db: o.db, approvals: s.approvals, audit: s.audit, payouts: s.payouts, transfers: s.transfers })),
     ...planCatalogueHandlers(s.planCatalogue),
     ...funderInviteHandlers(s.funderInvites),
     ...fundingLinkInviteHandlers(s.fundingLinkInvites),
