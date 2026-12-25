@@ -74,6 +74,8 @@ export interface EsimState {
   checkout?: Checkout | undefined;
   busy: boolean;
   order?: OrderView | undefined;
+  /** The price of an order not yet charged, where it is not the one first seen for the plan (T-2208). */
+  priceNow?: Money | undefined;
   install?: InstallView | undefined;
   /** The install screen's order: being read for the first time, known, or not one there is to show. */
   lookup?: 'loading' | 'ready' | 'unknown' | undefined;
@@ -84,7 +86,7 @@ export interface EsimState {
   usage?: UsageView | undefined;
   /** The order the usage screen has read. `usage` is absent until its provider has been asked. */
   usageOrder?: { id: string; state: AddonOrder['state'] } | undefined;
-  /** The member has an eSIM, or one on its way: the plans link to "My eSIMs". */
+  /** The member has an eSIM, or one on its way. The plans link to "My eSIMs" unless a read has said there is none. */
   hasEsims?: boolean | undefined;
   copied: boolean;
   error?: CopyKey | undefined;
@@ -126,12 +128,14 @@ export function planRow(item: CatalogueItem): PlanRow {
   return { sku: item.sku, title: item.title, price: fromWire(item.price), dataGb: gb ? Number(gb) : undefined, days: days ? Number(days) : undefined, ...after };
 }
 
+const differs = (a: Money, b: Money) => a.minor !== b.minor || a.currency !== b.currency;
+
 /** Only a charged order has one: `created` has taken no money, and the failed states are told by what the read says was charged. */
 function receiptOf(o: Pick<AddonOrder, 'state'> & Partial<Pick<AddonOrder, 'price' | 'creditApplied'>>, shown: Money): Receipt | undefined {
   if (o.state !== 'charged' && o.state !== 'fulfilling' && o.state !== 'fulfilled') return undefined;
   if (!o.price || !o.creditApplied) return undefined;
   const charged = fromWire(o.price);
-  return { charged, credit: fromWire(o.creditApplied), changed: charged.minor !== shown.minor || charged.currency !== shown.currency };
+  return { charged, credit: fromWire(o.creditApplied), changed: differs(charged, shown) };
 }
 
 /** iOS universal links carry the LPA string in `carddata`; Android links may carry it in `lpa` or be the LPA itself. */
@@ -157,7 +161,7 @@ export interface HeldOrder {
 }
 
 /** What is said of a purchase that was answered where no screen could say so. */
-export type LateWord = 'esim.was.bought' | 'esim.unconfirmed' | 'esim.refunded' | 'esim.failed';
+export type LateWord = 'esim.was.bought' | 'esim.notConfirmed' | 'esim.unconfirmed' | 'esim.refunded' | 'esim.failed';
 /** The screen that was attached last: an answer to an earlier one is not in front of the member. */
 let newestScreen = 0;
 
@@ -172,10 +176,13 @@ let purchases = 0;
 let signOuts = 0;
 /** Orders "Installed" has dropped: a late second answer about one does not bring it back. */
 const installedOrders = new Set<string>();
+/** By an order's key: the price first seen for its plan, and the price of an order answered with nothing charged (T-2208). */
+const openPrices = new Map<string, { first: Money; now?: Money | undefined }>();
 /** For a sign-out: an answer that arrives after it is not kept. */
 export const forgetEsimPurchase = (): void => {
   signOuts += 1;
   installedOrders.clear();
+  openPrices.clear();
   heldPurchases.set({ orders: [] });
 };
 
@@ -235,6 +242,8 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
   let mine: number | undefined;
   /** The keys whose words this screen has shown. */
   const shownWords = new Set<string>();
+  /** The orders whose other price this screen has said. */
+  const priceSaid = new Set<string>();
   /** Moves with each usage read: only the newest one is shown (T-1950). */
   let usageRead = 0;
 
@@ -408,7 +417,7 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       if (!plan) return store.patch({ error: 'checkout.notFound' });
       checkoutKey = deps.newKey();
       const checkout: Checkout = { plan, creditApplied: plan.priceAfterCredit !== undefined, total: plan.priceAfterCredit ?? plan.price };
-      store.patch({ checkout, error: undefined, order: undefined, install: undefined });
+      store.patch({ checkout, error: undefined, order: undefined, priceNow: undefined, install: undefined });
     },
 
     clearSelection() {
@@ -425,16 +434,19 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
       // The line may have promised to finish a purchase that has been answered since: this press says how it went and buys nothing.
       const owed = asks.words(ask.member, 'esim').find((w) => w.intent[0] === sku);
       if (owed) {
-        store.patch({ error: owed.word as LateWord });
+        const open = owed.word === 'esim.notConfirmed';
+        const price = open ? openPrices.get(owed.key) : undefined;
+        store.patch({ error: owed.word as LateWord, priceNow: price?.now && differs(price.now, price.first) ? price.now : undefined });
         asks.told(owed.key);
-        checkoutKey = deps.newKey();
+        // An order not confirmed is still the one this plan's key names.
+        checkoutKey = open ? owed.key : deps.newKey();
         gate.pause();
         return;
       }
       if (!gate.press(ask)) return;
       // Finishing an earlier try is not a new purchase.
       const repeat = asks.keyOf(ask) !== undefined;
-      store.patch({ busy: true, error: undefined });
+      store.patch({ busy: true, error: undefined, priceNow: undefined });
       const asked = screen;
       const current = () => asked === screen && (mine === undefined || mine === newestScreen);
       const signedIn = signOuts;
@@ -455,7 +467,10 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
         heldPurchases.set({ orders: [...rest, entry].sort((a, b) => b.n - a.n), open: unseen ? cur.open : order.id });
       };
       const plan = s.checkout.plan.title;
-      const shown = s.checkout.total;
+      const { total } = s.checkout;
+      /** The price first seen under the key that goes out. */
+      let shown = total;
+      let sent = '';
       const quoted = checkoutKey;
       try {
         const o = await asks.send(
@@ -464,6 +479,9 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
           (key) => {
             // The key that goes out is this checkout's from here on: a second press answers the same order.
             checkoutKey = key;
+            sent = key;
+            shown = openPrices.get(key)?.first ?? total;
+            openPrices.set(key, { first: shown });
             return deps.club.createAddonOrder({ sku }, key);
           },
           (a) => typeof a?.id === 'string' && a.id !== '' && typeof a.state === 'string',
@@ -471,7 +489,8 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
             gone: () => !current(),
             word: (ending): LateWord => {
               if ('error' in ending) return errorIs(ending.error, { code: 'IDEMPOTENCY_CONFLICT' }) ? 'esim.unconfirmed' : 'esim.failed';
-              return ending.answer.state === 'refunded' ? 'esim.refunded' : ending.answer.state === 'failed' ? 'esim.failed' : 'esim.was.bought';
+              const { state } = ending.answer;
+              return state === 'refunded' ? 'esim.refunded' : state === 'failed' ? 'esim.failed' : state === 'created' ? 'esim.notConfirmed' : 'esim.was.bought';
             },
           },
         );
@@ -484,10 +503,29 @@ export function createEsimModel(deps: EsimDeps): EsimModel {
           store.patch({ busy: false, order: undefined, install: undefined, copied: false, error: o.state === 'refunded' ? 'esim.refunded' : 'esim.failed' });
           return;
         }
+        // Nothing charged and no eSIM: not a purchase. The member stays on the plan and the key stays with it.
+        if (o.state === 'created') {
+          const price = o.price ? fromWire(o.price) : undefined;
+          openPrices.set(sent, { first: shown, now: price });
+          const priceNow = price && differs(price, shown) ? price : undefined;
+          // The next press would pay the other price, so it has to be read first.
+          if (priceNow) {
+            priceSaid.add(o.id);
+            gate.pause();
+          }
+          store.patch({ busy: false, order: undefined, priceNow, install: undefined, copied: false, error: 'esim.notConfirmed' });
+          return;
+        }
         const install = installFor(order);
         store.patch({ busy: false, order, ...(install ? { install } : { install: undefined }), copied: false });
         hold(order, !current());
         if (!current()) return;
+        // Another price is said here first; a next press, with the same key, goes on.
+        if (receipt?.changed && !priceSaid.has(o.id)) {
+          priceSaid.add(o.id);
+          gate.pause();
+          return;
+        }
         deps.router.push(href('/club/esim/install', { order: order.id }));
       } catch (e) {
         const conflict = errorIs(e, { code: 'IDEMPOTENCY_CONFLICT' }) && definiteRefusal(e) !== undefined;
