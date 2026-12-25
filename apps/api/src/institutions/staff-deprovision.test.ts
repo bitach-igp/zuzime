@@ -645,6 +645,43 @@ describe('a directory removal ends the sessions behind the account row lock (TST
     expect(await live(party)).toBe(0);
   });
 
+  // T-2151: the push token of a device is what a notice is sent to.
+  const pushTargets = async (party: string) => (await app.services.identity.listDevices(party)).flatMap((d) => (d.pushToken ? [d.deviceId] : [])).sort();
+  const device = (party: string, deviceId: string) => app.services.identity.upsertDevice({ partyId: party, deviceId, firstSeenAt: NOW.toISOString(), lastSeenAt: NOW.toISOString(), pushToken: `ExponentPushToken[${deviceId}]` });
+
+  it.each(['the event', 'a re-drive bounded by the removal time'] as const)('%s: a removed person\'s devices get no notice, the other staff\'s do (TST-NOT-001)', async (how) => {
+    const bounded = how !== 'the event';
+    const tag = bounded ? 'pushb' : 'pushe';
+    const party = await staffer(tag, OHR, 'staff');
+    const other = await staffer(`${tag}-other`, OHR, 'staff');
+    await links.link(OHR, `idp-${tag}`, party, SYSTEM, NOW);
+    for (const [who, deviceId] of [[party, `${tag}-a`], [party, `${tag}-b`], [other, `${tag}-c`]] as const) {
+      await device(who, deviceId);
+      await open(who, deviceId);
+    }
+    await open(party, `${tag}-a`);
+    if (bounded) {
+      await db.query('update org.staff set active = false where party_id = $1', [party]);
+      await make().finish({ institutionId: OHR, partyId: party, eventId: `evt-${tag}`, adminNone: false }, { issuedBefore: new Date(Date.now() + 60_000) });
+    } else await make().remove(OHR, `idp-${tag}`, `evt-${tag}`, NOW, { reason: 'test' });
+    expect(await pushTargets(party)).toEqual([]);
+    expect(await pushTargets(other)).toEqual([`${tag}-c`]);
+  });
+
+  it('a bounded re-drive keeps the token of a device a later member session is live on (TST-NOT-001)', async () => {
+    const party = await staffer('pushlater', OHR, 'staff');
+    await device(party, 'later-a');
+    await open(party, 'later-a');
+    await db.query('update org.staff set active = false where party_id = $1', [party]);
+    // The removal time: only the sessions above and those carrying an institution role are older than it.
+    const issuedBefore = new Date((await app.services.identity.listSessions(party)).reduce((max, s) => Math.max(max, Date.parse(s.createdAt)), 0) + 1);
+    await app.services.identity.setUserRoles(party, ['member']);
+    await app.services.identity.createSession({ sessionId: uuidv7(NOW), partyId: party, deviceId: 'later-a', roles: ['member'], currentRefreshHash: uuidv7(NOW), rotatedHashes: [], createdAt: issuedBefore.toISOString(), refreshExpiresAt: new Date(NOW.getTime() + 24 * 3_600_000).toISOString() });
+    await make().finish({ institutionId: OHR, partyId: party, eventId: 'evt-pushlater', adminNone: false }, { issuedBefore });
+    expect(await live(party)).toBe(1);
+    expect(await pushTargets(party)).toEqual(['later-a']);
+  });
+
   it('the same event again ends nothing opened after the removal', async () => {
     const party = await staffer('lockr', OHR, 'staff');
     await links.link(OHR, 'idp-lockr', party, SYSTEM, NOW);

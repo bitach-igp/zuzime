@@ -22,6 +22,8 @@ export function walletHandlers(loads: LoadService, stepUp: StepUpService, flags:
       const payerIp = clientIp(req);
       return created(await loads.request(p.partyId, req.body, key, req.now, payerIp ? { payerIp } : {}));
     }),
+    // T-2158: the maker's read of their own load. No flag, step-up or key: it starts nothing.
+    getLoad: route(async (req) => ok(await loads.read(requirePrincipal(req).partyId, req.params['id'] ?? '', req.now))),
     getAutoReload: route(async (req) => {
       const p = requirePrincipal(req);
       return ok(await autoReload.get(p.partyId, req.params['id'] ?? '', req.now));

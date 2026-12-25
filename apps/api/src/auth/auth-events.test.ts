@@ -385,8 +385,8 @@ describe('T-1917 sign_in_method_added and sign_in_method_removed', () => {
     expect(alertsTo(m.token)).toHaveLength(3);
   });
 
-  // An event sent before a deploy must answer the same key after it, or the device is alerted a second time.
-  it('the push key of an older event kind is the event and the device only, whatever token the device holds', async () => {
+  // An event asked for before the change must answer the same key after it, until it ends.
+  it('an event of an older kind asked for before 2026-12-26 keeps the key of the event and the device only', async () => {
     const m = await member('sm3', '+972501917003');
     await app.services.authEvents.emit({ type: 'new_device_sign_in', partyId: m.partyId, deviceId: 'laptop-sm3', at: NOW.toISOString() });
     await app.services.authEvents.emit({ type: 'passkey_added', partyId: m.partyId, deviceId: 'laptop-sm3', at: NOW.toISOString(), credentialId: 'cred-sm3' });
@@ -566,5 +566,53 @@ describe('T-1846: a security alert is in the member\'s language (REQ-NOT-001)', 
     const consumer = new AuthEventDelivery({ db: languageRead(answer), identity: app.services.identity, notify: () => host.simulators.notify, clock: { now: () => NOW }, metrics: { put: () => undefined } });
     expect(await consumer.run()).toMatchObject({ delivered: 1, failed: 0 });
     expect(alertsTo(m.token).map((n) => [n.template, n.category, n.locale])).toEqual([['security.new_device_sign_in', 'security', 'en']]);
+  });
+});
+
+describe('a push key names the token of its device (T-2175, TST-NOT-001)', () => {
+  const kinds = [
+    ['new_device_sign_in', 'nd', {}],
+    ['passkey_added', 'pk', { credentialId: 'cred-tk' }],
+  ] as const;
+
+  it.each(kinds)('%s: a token that changes between two tries is sent to, and the same token gets one notice', async (type, tag, extra) => {
+    // The first moment an event is keyed by token too.
+    const at = new Date('2026-12-26T00:00:00Z');
+    let now = at;
+    const partyId = crypto.randomUUID();
+    const [first, second, steady, slow] = ['first', 'second', 'steady', 'slow'].map((n) => `ExponentPushToken[tk-${tag}-${n}]`) as [string, string, string, string];
+    const device = async (deviceId: string, pushToken: string) => app.services.identity.upsertDevice({ partyId, deviceId, firstSeenAt: at.toISOString(), lastSeenAt: at.toISOString(), pushToken });
+    await device(`changing-${tag}`, first);
+    await device(`steady-${tag}`, steady);
+    await device(`slow-${tag}`, slow);
+    await app.services.authEvents.emit({ type, partyId, deviceId: `new-${tag}`, at: at.toISOString(), ...extra } as AuthEvent);
+    // Idempotent by key. The first token is refused for good; `slow` is rate limited once, so the event is tried again.
+    const byKey = new Map<string, Delivery>();
+    const reached: string[] = [];
+    let limits = 1;
+    const port: NotifyPort = {
+      send: async (n, k) => {
+        const prior = byKey.get(k);
+        if (prior) return prior;
+        const failureCode = n.to === first ? 'INVALID_RECIPIENT' : n.to === slow && limits-- > 0 ? 'RATE_LIMITED' : undefined;
+        const d: Delivery = { messageId: `t${byKey.size}`, channel: 'push', ...(failureCode ? { status: 'failed', failureCode } : { status: 'sent' }) };
+        if (!failureCode && n.to.includes(`tk-${tag}-`)) reached.push(n.to);
+        byKey.set(k, d);
+        return d;
+      },
+      getDelivery: (id) => host.simulators.notify.getDelivery(id),
+    };
+    const consumer = new AuthEventDelivery({ db, identity: app.services.identity, notify: () => port, clock: { now: () => now }, metrics: { put: () => undefined } });
+    await consumer.run();
+    expect(reached).toEqual([steady]);
+    await device(`changing-${tag}`, second);
+    now = new Date(at.getTime() + authEventBackoffMs(1));
+    await consumer.run();
+    expect([...reached].sort()).toEqual([second, slow, steady].sort());
+    const id = (await db.query<{ id: string }>('select id from ops.auth_event where party_id = $1', [partyId])).rows[0]!.id;
+    const keyOf = (deviceId: string, token: string) => `auth-event:${id}:${sha256Url(deviceId).slice(0, 22)}:${sha256Url(token).slice(0, 16)}`;
+    expect([...byKey.keys()].filter((k) => k.startsWith(`auth-event:${id}:`)).sort()).toEqual(
+      [keyOf(`changing-${tag}`, first), keyOf(`changing-${tag}`, second), keyOf(`steady-${tag}`, steady), keyOf(`slow-${tag}`, slow), `${keyOf(`slow-${tag}`, slow)}:r1`].sort(),
+    );
   });
 });

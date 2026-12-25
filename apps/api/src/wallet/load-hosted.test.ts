@@ -61,7 +61,7 @@ async function rig(kind: 'sim' | 'crowded', o: { ach?: boolean } = {}) {
   const client = new CrowdedClient({ baseUrl: 'https://sandbox.fake.invalid/api/v1', token: 'tok', fetch: fake.fetch });
   const members = new CrowdedMemberAccounts({ client, chapterId: chapter, hmacKey: MAC_KEY, now: () => T });
   const sim = new FundingSimulator(fixedClock(T.toISOString()));
-  const inner: FundingPort = kind === 'sim' ? sim : new CrowdedFunding({ client, chapterId: chapter, hmacKey: MAC_KEY, achHoldDays: 3, redirectHosts: ['app.example'], now: () => T });
+  const inner: FundingPort = kind === 'sim' ? sim : new CrowdedFunding({ client, chapterId: chapter, hmacKey: MAC_KEY, achHoldDays: 3, redirectHosts: ['app.example'], pageTtlMs: 3_600_000, now: () => T });
   const hooks = { url: undefined as string | undefined };
   const rewrite = (l: VendorLoad): VendorLoad => (hooks.url && l.action ? { ...l, action: { ...l.action, url: hooks.url } } : l);
   const port = {
@@ -77,7 +77,9 @@ async function rig(kind: 'sim' | 'crowded', o: { ach?: boolean } = {}) {
   const details = { read: vi.fn(async (p: string) => ({ firstName: 'Test', lastName: 'Member', email: `${p}@example.test`, mobile: mobiles.get(p) ?? (mobiles.set(p, `+1415555${String(4000 + seq++)}`), mobiles.get(p)!) })) };
   const flags = new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': o.ach ?? true });
   const svc = new LoadService({ db, port, ledger: s.ledger, accounts: s.accounts, transfers: s.transfers, memberships: s.memberships, flags, provider, fundingAccounts: accounts, details });
-  const create = walletHandlers(svc, s.stepUp, flags, s.autoReload, s.closure)['createLoad']!;
+  const handlers = walletHandlers(svc, s.stepUp, flags, s.autoReload, s.closure);
+  const create = handlers['createLoad']!;
+  const read = (m: Member, id: string, now: Date) => handlers['getLoad']!(makeRequest({ method: 'GET', path: `/v1/loads/${id}`, params: { id }, principal: m.principal, now }));
   const post = (m: Member, body: Record<string, unknown>, key: string, xff: string | null = XFF) =>
     create(makeRequest({ method: 'POST', path: '/v1/loads', principal: m.principal, now: T, headers: { 'idempotency-key': key, 'x-step-up': m.stepUp, ...(xff ? { 'x-forwarded-for': xff } : {}) }, body: { memberPartyId: m.partyId, amount: USD_100, method: 'hosted', consent: true, ...body } }));
   const count = async (sql: string, args: unknown[] = []) => Number((await db.query<{ n: string }>(sql, args)).rows[0]!.n);
@@ -92,7 +94,7 @@ async function rig(kind: 'sim' | 'crowded', o: { ach?: boolean } = {}) {
     expect(port.createLoad).not.toHaveBeenCalled();
   };
   const pay = (l: VendorLoad, how: 'card' | 'ach' = 'card') => (kind === 'sim' ? sim.payHosted(l.loadId, how) : fake.payIntent(`${chapter}:-:${l.loadId.split(':')[2]}`, how));
-  return { kind, s, svc, port, ensure, hooks, sim, fake, post, count, transfers, journals, intents, available, untouched, pay };
+  return { kind, s, svc, port, ensure, hooks, sim, fake, post, read, count, transfers, journals, intents, available, untouched, pay };
 }
 
 describe.each(['sim', 'crowded'] as const)('a hosted load gets through (T-1430, %s)', (kind) => {
@@ -185,6 +187,43 @@ describe.each(['sim', 'crowded'] as const)('a hosted load gets through (T-1430, 
     expect((await r.post(m, {}, key)).body).toMatchObject({ state: 'on_hold', holdUntil: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) });
     expect(await r.journals(key, holdKey)).toBe(1);
     expect(await r.journals(key)).toBe(0);
+  });
+
+  it('GET /loads/{id} (T-2158, TST-WAL-002): the page is there while open and gone after payment', async () => {
+    const m = await fresh();
+    const posted = (await r.post(m, {}, `g1-${kind}-0001`)).body as LoadView;
+    const open = await r.read(m, posted.id, T);
+    expect(open.status).toBe(200);
+    expect(open.body).toEqual(posted);
+    await r.pay(await vendorLoad(posted.id), 'card');
+    const paid = await r.read(m, posted.id, new Date(T.getTime() + 10_000));
+    expect(paid.body).toMatchObject({ id: posted.id, state: 'settled' });
+    expect(paid.body).not.toHaveProperty('action');
+    expect(paid.body).not.toHaveProperty('clientSecret');
+    expect(await r.journals(`g1-${kind}-0001`)).toBe(1);
+  });
+
+  it('GET /loads/{id} (T-2158, TST-WAL-003): the page is gone from the instant it expires', async () => {
+    const m = await fresh();
+    const posted = (await r.post(m, {}, `g2-${kind}-0001`)).body as LoadView;
+    const expiresAt = Date.parse(posted.action!.expiresAt!);
+    expect((await r.read(m, posted.id, new Date(expiresAt - 10_000))).body).toEqual(posted);
+    const lapsed = await r.read(m, posted.id, new Date(expiresAt));
+    expect(lapsed.status).toBe(200);
+    expect(lapsed.body).toMatchObject({ id: posted.id, state: 'requires_action' });
+    expect(lapsed.body).not.toHaveProperty('action');
+  });
+
+  it('GET /loads/{id} (T-2158): a page url that is not https is left out of the answer', async () => {
+    const m = await fresh();
+    const posted = (await r.post(m, {}, `g3-${kind}-0001`)).body as LoadView;
+    r.hooks.url = 'http://pay.example/x';
+    const res = await r.read(m, posted.id, T);
+    r.hooks.url = undefined;
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ id: posted.id, state: 'requires_action' });
+    expect(res.body).not.toHaveProperty('action');
+    expect(JSON.stringify(res.body)).not.toContain('pay.example');
   });
 
   it('H6: a non-https page url is 503 PROVIDER_UNAVAILABLE with no url in the body; the transfer stays submitted and linked, with no journal', async () => {

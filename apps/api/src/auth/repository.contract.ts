@@ -471,6 +471,104 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[same]']);
     });
 
+    it("dropPushToken clears the party's own row only, whatever it holds, and writes nothing for an unknown device", async () => {
+      const repo = await make();
+      const [a, b] = [randomUUID(), randomUUID()];
+      const row = (partyId: string) => ({ partyId, deviceId: 'shared', firstSeenAt: at(0), lastSeenAt: at(0), pushToken: 'ExponentPushToken[same]' });
+      await repo.upsertDevice(row(a));
+      await repo.upsertDevice(row(b));
+      await repo.dropPushToken(a, 'shared');
+      await repo.dropPushToken(a, 'nope');
+      expect((await repo.listDevices(a)).map((d) => d.pushToken)).toEqual([undefined]);
+      expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[same]']);
+    });
+
+    // T-2151: ending a session and clearing the push token of a device nothing is signed in on, as one step.
+    describe('endSession (TST-AUTH-007, TST-NOT-001)', () => {
+      const family = (partyId: string, deviceId: string, expiresAt = at(60 * 24 * 30)): SessionFamily => ({ sessionId: randomUUID(), partyId, deviceId, roles: ['member'], currentRefreshHash: randomUUID(), rotatedHashes: [], createdAt: at(0), refreshExpiresAt: expiresAt });
+      async function world() {
+        const repo = await make();
+        const partyId = randomUUID();
+        await repo.createUser({ partyId, phone: phone(), status: 'active', roles: ['member'], createdAt: T0 });
+        const [d1, d2] = [`one-${partyId}`, `two-${partyId}`];
+        const device = (deviceId: string, who = partyId) => repo.upsertDevice({ partyId: who, deviceId, firstSeenAt: at(0), lastSeenAt: at(0), pushToken: `ExponentPushToken[${deviceId}]` });
+        await device(d1);
+        await device(d2);
+        const open = async (deviceId: string, who = partyId, expiresAt?: string) => {
+          const s = family(who, deviceId, expiresAt);
+          await repo.createSession(s);
+          return s.sessionId;
+        };
+        const tokens = async (who = partyId) => (await repo.listDevices(who)).map((d) => d.pushToken ?? '').sort();
+        const state = async (sessionId: string) => {
+          const s = (await repo.findSession(sessionId))!;
+          return [s.revokedReason, s.revokedAt];
+        };
+        return { repo, partyId, d1, d2, device, open, tokens, state };
+      }
+      const held = (...ids: string[]) => ids.map((d) => `ExponentPushToken[${d}]`).sort();
+
+      it('keeps the token while another live session is on the device, and clears it with the last one', async () => {
+        const w = await world();
+        const [a, b] = [await w.open(w.d1), await w.open(w.d1)];
+        await w.open(w.d2);
+        await w.repo.endSession(a, 'refresh_token_reuse', at(5));
+        expect(await w.state(a)).toEqual(['refresh_token_reuse', at(5)]);
+        expect(await w.tokens()).toEqual(held(w.d1, w.d2));
+        await w.repo.endSession(b, 'expired', at(6));
+        expect(await w.state(b)).toEqual(['expired', at(6)]);
+        expect(await w.tokens()).toEqual(['', ...held(w.d2)]);
+      });
+
+      it('a session past its own expiry is not a live one', async () => {
+        const w = await world();
+        const a = await w.open(w.d1);
+        await w.open(w.d1, w.partyId, at(5));
+        await w.repo.endSession(a, 'device_mismatch', at(5));
+        expect(await w.tokens()).toEqual(['', ...held(w.d2)]);
+      });
+
+      it('repeated on an ended session it leaves the reason, clears a device with nothing live on it and keeps one signed in since', async () => {
+        const w = await world();
+        const a = await w.open(w.d1);
+        await w.repo.revokeSession(a, 'earlier', at(1));
+        await w.repo.endSession(a, 'later', at(5));
+        expect(await w.state(a)).toEqual(['earlier', at(1)]);
+        expect(await w.tokens()).toEqual(['', ...held(w.d2)]);
+        await w.device(w.d1);
+        await w.open(w.d1);
+        await w.repo.endSession(a, 'later', at(6));
+        expect(await w.tokens()).toEqual(held(w.d1, w.d2));
+      });
+
+      it("counts the same person's sessions only, and never touches another party's row on the device id", async () => {
+        const w = await world();
+        const other = randomUUID();
+        await w.device(w.d1, other);
+        await w.open(w.d1, other);
+        await w.repo.endSession(await w.open(w.d1), 'refresh_token_reuse', at(5));
+        expect(await w.tokens()).toEqual(['', ...held(w.d2)]);
+        expect(await w.tokens(other)).toEqual(held(w.d1));
+      });
+
+      it('an unknown session changes nothing', async () => {
+        const w = await world();
+        const a = await w.open(w.d1);
+        await expect(w.repo.endSession(randomUUID(), 'expired', at(5))).resolves.toBeUndefined();
+        expect(await w.state(a)).toEqual([undefined, undefined]);
+        expect(await w.tokens()).toEqual(held(w.d1, w.d2));
+      });
+
+      it('is one transaction: when the token cannot be cleared the session stays live', async () => {
+        const w = await world();
+        const a = await w.open(w.d1);
+        const failing = Object.assign(Object.create(w.repo) as IdentityRepository, { dropPushToken: async () => Promise.reject(new Error('store down')) });
+        await expect(failing.endSession(a, 'expired', at(5))).rejects.toThrow('store down');
+        expect(await w.state(a)).toEqual([undefined, undefined]);
+        expect(await w.tokens()).toEqual(held(w.d1, w.d2));
+      });
+    });
+
     it('rotates a refresh family, finds it by the current and by a rotated hash, and revokes it once', async () => {
       const repo = await make();
       const partyId = randomUUID();

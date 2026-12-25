@@ -1470,8 +1470,11 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2178](T-2178.md) | FX | Every open rate proposal is on the list, and its proposer can withdraw it (after T-2124; reviewer-money) | REQ-ADM-003, REQ-ADM-002, REQ-FX-003 | BUILT 2026-12-25 (#1612). |
 | [T-2210](T-2210.md) | INS | An institution console action says when the sign-in has ended (after T-2201; reviewer-money) | REQ-AUTH-008, REQ-INS-020 | BUILT 2026-12-25 (#1610). |
 | [T-2208](T-2208.md) | ESIM | eSIM and order screens say what is known (after T-2207; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-MKT-001 | BUILT 2026-12-25 (#1611). |
+| [T-2151](T-2151.md) | AUTH | A device's push token ends with the last live session on that device (after T-2121; reviewer-money) | REQ-AUTH-007, REQ-AUTH-008, REQ-NOT-001 | BUILT 2026-12-25 (#1618). |
 | [T-2133](T-2133.md) | WAL | Two finance members settle a refund that was paid by hand (after T-2132, T-2124; reviewer-money) | REQ-WAL-005, REQ-ADM-002, REQ-ADM-005 | BUILT 2026-12-25 (#1619). |
 | [T-2209](T-2209.md) | CRD | Card screens read again on return, and their words match the rules (after T-2123, T-2138, T-2208; reviewer-money) | REQ-CRD-001, REQ-CRD-002, REQ-CRD-008, REQ-CRD-009, REQ-CRD-010 | BUILT 2026-12-25 (#1616). |
 | [T-2154](T-2154.md) | AUTH | The institution sign-in routes count requests by the browser's address (reviewer-money) | REQ-AUTH-008 | BUILT 2026-12-25 (#1617). |
 | [T-2211](T-2211.md) | INS | Allowances and small words of the institution console (after T-2210; reviewer-money) | REQ-INS-003, REQ-INS-004 | BUILT 2026-12-25 (#1615). |
 | [T-2134](T-2134.md) | WAL | Finance settles a hand-paid refund through the admin API (after T-2133; reviewer-money) | REQ-WAL-005, REQ-ADM-002 | READY 2026-12-25 (build-ready). |
+| [T-2158](T-2158.md) | WAL | A member reads one of their own loads without a passkey (reviewer-money) | REQ-WAL-002, REQ-WAL-003 | BUILT 2026-12-25 (#1620). |
+| [T-2175](T-2175.md) | NOT | A finished notice is kept for 90 days with nothing personal in it, and a push key names its device's token (reviewer-money) | REQ-NOT-001 | BUILT 2026-12-25 (#1621). |
