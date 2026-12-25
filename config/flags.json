@@ -53,28 +53,28 @@
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "eSIM purchase",
-    "turnOnTrigger": "Airalo agreement + sandbox certification; T-1962 is merged; T-2023 is merged; T-1837 is merged"
+    "turnOnTrigger": "Airalo agreement + sandbox certification; T-1962 is merged; T-2023 is merged; T-1837 is merged; T-2136 is merged; monitoring.rules is on"
   },
   {
     "key": "esim.holafly",
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "Unlimited eSIM SKU",
-    "turnOnTrigger": "Holafly agreement; T-1962 is merged; T-2023 is merged; T-1837 is merged"
+    "turnOnTrigger": "Holafly agreement; T-1962 is merged; T-2023 is merged; T-1837 is merged; T-2136 is merged; monitoring.rules is on"
   },
   {
     "key": "insurance.coverGenius",
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "Supplemental cover",
-    "turnOnTrigger": "Distribution agreement + disclosures approved"
+    "turnOnTrigger": "Distribution agreement + disclosures approved; T-2136 is merged; monitoring.rules is on"
   },
   {
     "key": "concierge.partner",
     "defaultProd": false,
     "owner": "Kathleen",
     "gates": "Partner case bridge",
-    "turnOnTrigger": "SLA signed"
+    "turnOnTrigger": "SLA signed; T-2136 is merged; monitoring.rules is on"
   },
   {
     "key": "wallet.enabled",

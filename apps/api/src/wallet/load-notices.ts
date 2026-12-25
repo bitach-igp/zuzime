@@ -16,6 +16,9 @@
 // follows an answer; a quiet-hours deferral (of the SMS) or a throw writes none and a later run sends. Keys are deduped in one process only, so, as with the per-diem notices,
 // a crash between the send and the marker can repeat a notice from a new process (and, from the same one, a push to a token the member changed to since). Overlapping runs are kept apart by the caller (T-1783), which also never
 // `flush`es the NotifyService.
+// A send that throws got no answer (T-2152): it writes a `load_notice_try` marker (the load's id, the try's number), and the next try of that notice waits
+// (`../notify/retry-wait.ts`), under the same key, until the lookback ends. A load that waits takes no place in a page and no part of the throws in a row, and
+// the report counts it in `waiting`. A quiet-hours deferral is not a try.
 // Limits (T-1783): `mayStart` is asked before each load, and LOAD_NOTICE_MAX_THROWS loads in a row whose send or read threw end the run; any answer starts
 // that count again. A load not reached has no marker, so a later run tells it, and the report says `stopped`.
 import { createHash } from 'node:crypto';
@@ -26,6 +29,7 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { noticeAmount } from '../notify/amount.ts';
 import { memberLanguage } from '../notify/language.ts';
+import { recordTry, waitingSql } from '../notify/retry-wait.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
 import { PAGE_EXPIRED } from './load-cases.ts';
 import { WALLET_FLAG } from './flag.ts';
@@ -33,6 +37,7 @@ import { MEMBER_CLOSED } from './member-closed.ts';
 import { PUSH_DEVICE_MAX_AGE_DAYS } from './per-diem-notices.ts';
 
 export const LOAD_NOTICE_MARKER_KIND = 'load_notice';
+export const LOAD_NOTICE_TRY_KIND = 'load_notice_try';
 export const LOAD_NOTICE_LOOKBACK_MS = 48 * 3_600_000;
 export const LOAD_NOTICE_PAGE = 200;
 export const LOAD_NOTICE_MAX_PAGES = 10;
@@ -63,6 +68,8 @@ export interface LoadNoticeSweep {
   suppressed: number;
   /** A send or read that threw (left unmarked), or a delivery answered `failed` with no other channel (marked). */
   failed: number;
+  /** Loads that owe a notice and were not read, because their last send got no answer and its wait is not over. Absent when none. */
+  waiting?: number;
   /** Set when the run ended with loads it did not start: `mayStart` answered false, or too many throws in a row. */
   stopped?: 'budget' | 'errors';
 }
@@ -79,9 +86,22 @@ interface Row {
   received_minor: string | null;
   received_currency: Currency | null;
   updated_at: Date | string;
+  /** The sends of this load's notice that got no answer. */
+  tries: string | number;
 }
 
 type Answer = 'sent' | 'deferred' | 'suppressed' | 'failed';
+
+/** The loads that owe a notice: $1 the market, $2 and $3 the row the page is read on from, $4 and $5 the failure codes never told, $6 the notice-marker kind. */
+const OWED = `from ops.transfer t
+           join ops.workflow_marker f on f.kind = 'load_method_family' and f.subject_id = t.id and f.seq = 0 and f.value in ('bank', 'hosted')
+           cross join lateral (select exists (select 1 from ops.transfer_event e where e.transfer_id = t.id and e.to_state = 'pending_hold') as held) h
+          where t.kind = 'load' and t.market = $1 and (t.updated_at, t.id) > ($2, $3)
+            and ((t.state = 'settled' and h.held) or (t.state = 'failed' and coalesce(t.failure_code, '') not in ($4, $5)))
+            and not exists (select 1 from ledger.journal z where z.idempotency_key = t.idempotency_key || ':closed')
+            and not exists (select 1 from ops.workflow_marker m where m.kind = $6 and m.subject_id = t.id and m.seq = 0)`;
+/** A load of `OWED` whose notice still waits: $7 the try-marker kind, $8 the run's time. */
+const WAITING = waitingSql('t.id', '$7', '$8');
 
 export class LoadNotices {
   private readonly d: LoadNoticesDeps;
@@ -95,20 +115,18 @@ export class LoadNotices {
     const size = this.d.page ?? LOAD_NOTICE_PAGE;
     let after: [Date | string, string] = [new Date(now.getTime() - LOAD_NOTICE_LOOKBACK_MS), '00000000-0000-0000-0000-000000000000'];
     let throwsInARow = 0;
+    const owed = [this.d.market, ...after, PAGE_EXPIRED, MEMBER_CLOSED, LOAD_NOTICE_MARKER_KIND] as const;
+    const waiting = Number((await this.d.db.query<{ n: string | number }>(`select count(*) as n ${OWED} and ${WAITING}`, [...owed, LOAD_NOTICE_TRY_KIND, now])).rows[0]?.n ?? 0);
+    if (waiting > 0) out.waiting = waiting;
     for (let page = 0; page < LOAD_NOTICE_MAX_PAGES; page += 1) {
       // A settled load with no hold owes nothing, so it is left out here and never takes a place in a page.
       const r = await this.d.db.query<Row>(
         `select t.id, t.state, h.held, t.from_party_id, t.to_party_id, t.amount_minor::text as amount_minor, t.currency::text as currency,
-                t.received_minor::text as received_minor, t.received_currency::text as received_currency, t.updated_at
-           from ops.transfer t
-           join ops.workflow_marker f on f.kind = 'load_method_family' and f.subject_id = t.id and f.seq = 0 and f.value in ('bank', 'hosted')
-           cross join lateral (select exists (select 1 from ops.transfer_event e where e.transfer_id = t.id and e.to_state = 'pending_hold') as held) h
-          where t.kind = 'load' and t.market = $1 and (t.updated_at, t.id) > ($2, $3)
-            and ((t.state = 'settled' and h.held) or (t.state = 'failed' and coalesce(t.failure_code, '') not in ($4, $5)))
-            and not exists (select 1 from ledger.journal z where z.idempotency_key = t.idempotency_key || ':closed')
-            and not exists (select 1 from ops.workflow_marker m where m.kind = $6 and m.subject_id = t.id and m.seq = 0)
-          order by t.updated_at, t.id limit $7`,
-        [this.d.market, ...after, PAGE_EXPIRED, MEMBER_CLOSED, LOAD_NOTICE_MARKER_KIND, size],
+                t.received_minor::text as received_minor, t.received_currency::text as received_currency, t.updated_at,
+                (select count(*) from ops.workflow_marker y where y.kind = $7 and y.subject_id = t.id) as tries
+           ${OWED} and not ${WAITING}
+          order by t.updated_at, t.id limit $9`,
+        [this.d.market, ...after, PAGE_EXPIRED, MEMBER_CLOSED, LOAD_NOTICE_MARKER_KIND, LOAD_NOTICE_TRY_KIND, now, size],
       );
       out.scanned += r.rows.length;
       for (const row of r.rows) {
@@ -128,6 +146,11 @@ export class LoadNotices {
     try {
       const event: LoadNoticeEvent = row.state === 'settled' ? 'released' : row.held ? 'returned' : 'failed';
       const answer = await this.tell(row, event, now);
+      if (answer === 'unanswered') {
+        await recordTry(this.d.db, LOAD_NOTICE_TRY_KIND, row.id, Number(row.tries), event, now);
+        out.failed += 1;
+        return false;
+      }
       if (answer === 'deferred') out.deferred += 1;
       else if (await putMarker(this.d.db, { kind: LOAD_NOTICE_MARKER_KIND, subjectId: row.id, value: event })) out[answer] += 1;
       return true;
@@ -138,7 +161,7 @@ export class LoadNotices {
     }
   }
 
-  private async tell(row: Row, event: LoadNoticeEvent, now: Date): Promise<Answer> {
+  private async tell(row: Row, event: LoadNoticeEvent, now: Date): Promise<Answer | 'unanswered'> {
     const partyId = event === 'released' ? row.to_party_id : row.from_party_id;
     // The amount and its currency come from the same side.
     const told = event === 'released' && row.received_minor !== null ? money(BigInt(row.received_minor), row.received_currency!) : money(BigInt(row.amount_minor), row.currency);
@@ -159,7 +182,9 @@ export class LoadNotices {
 
     let pushFailed = false;
     if (device?.pushToken) {
-      const o = await this.d.notify.send(partyId, { channel: 'push', to: device.pushToken, ...notice }, `${key}:push:${createHash('sha256').update(device.pushToken).digest('hex').slice(0, 16)}`);
+      // A send that throws got no answer; its error is not kept, as it may carry a phone or a token.
+      const o = await this.d.notify.send(partyId, { channel: 'push', to: device.pushToken, ...notice }, `${key}:push:${createHash('sha256').update(device.pushToken).digest('hex').slice(0, 16)}`).catch(() => undefined);
+      if (!o) return 'unanswered';
       if (o.action === 'deferred') return 'deferred';
       if (o.action === 'sent') {
         if (o.delivery.status !== 'failed') return 'sent';
@@ -175,7 +200,8 @@ export class LoadNotices {
     }
     const phone = (await this.d.identity.findUser(partyId))?.phone;
     if (!phone) return pushFailed ? 'failed' : 'suppressed';
-    const o = await this.d.notify.send(partyId, { channel: 'sms', to: phone, ...notice }, key);
+    const o = await this.d.notify.send(partyId, { channel: 'sms', to: phone, ...notice }, key).catch(() => undefined);
+    if (!o) return 'unanswered';
     if (o.action === 'deferred') return 'deferred';
     if (o.action === 'suppressed') return pushFailed ? 'failed' : 'suppressed';
     return o.delivery.status === 'failed' ? 'failed' : 'sent';

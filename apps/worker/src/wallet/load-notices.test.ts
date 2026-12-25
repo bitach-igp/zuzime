@@ -156,7 +156,7 @@ describe('TST-WAL-003 load notices in the worker (T-1783)', () => {
     expect(order).toEqual(['money', 'notice']);
   });
 
-  it('a notify port that throws leaves the sweep report as it was and counts one provider error; the next cycle sends', async () => {
+  it('a notify port that throws leaves the sweep report as it was and counts one provider error; a cycle after the wait sends', async () => {
     const w = await world();
     await w.load(true);
     const money_ = await new LoadWorkflow(w.app.services.loads, w.built.registry.resolve('funding', 'US'), () => now).sweep();
@@ -167,6 +167,7 @@ describe('TST-WAL-003 load notices in the worker (T-1783)', () => {
     expect(notices).toEqual(counts({ scanned: 1, failed: 1 }));
     expect(w.errors()).toEqual(['notify']);
     w.channel.throwAll = false;
+    now = new Date(now.getTime() + 5 * 60_000); // T-2152: the send got no answer, so its next try waits
     expect((await w.cycle()).notices).toEqual(counts({ scanned: 1, sent: 1 }));
     expect(w.errors()).toEqual(['notify']);
   });

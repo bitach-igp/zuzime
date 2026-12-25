@@ -11,7 +11,7 @@ import { generateSigningKey } from '../auth/tokens.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { AuditService, hashState } from '../audit/service.ts';
-import type { Database } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { reserveKey, unreserveKey } from '../fx/service.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import type { TransferKind } from '../transfers/service.ts';
@@ -364,7 +364,7 @@ describe('a correction and its transfer take turns (T-1998)', () => {
   /** A request on record for a journal whose transfer is open now, whatever it was when the request was made. */
   const asked = async (journalId: string) =>
     (await app.services.approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:t1998-${++seq}`, scope: 'platform', requestedBy: { partyId: staffOf(db, 'fin-1').staffId, role: 'finance' }, payload: { journalId, reason: 'posted twice' } }, NOW)).id;
-  const reopen = (id: string) => db.query(`update ops.transfer set state = 'pending' where id = $1`, [id]);
+  const reopen = (id: string, on: SqlClient = db) => on.query(`update ops.transfer set state = 'pending' where id = $1`, [id]);
   const endAgain = (id: string) => db.query(`update ops.transfer set state = 'settled' where id = $1`, [id]);
   const again = (id: string) => call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, 'fin-4');
   const WAIT = 'has not ended: wait for its end';
@@ -413,7 +413,7 @@ describe('a correction and its transfer take turns (T-1998)', () => {
     const id = await asked(f.journalId);
     const real = app.services.ledger.reverse.bind(app.services.ledger);
     app.services.ledger.reverse = async (...a: Parameters<typeof real>) => {
-      await reopen(f.id);
+      await reopen(f.id, a[2]?.within);
       return real(...a);
     };
     try {
@@ -702,6 +702,127 @@ describe('a correction and a refund of the load take turns (T-2013)', () => {
     const paid = await app.services.ledger.post({ idempotencyKey: `${key}:settle`, kind: 'refund', transferId: refundId, postings: legs });
     await correctIt(paid.id);
     expectRefused(await proposeAny(l.journal(steps[0])), words('settled', refundId));
+  });
+});
+
+describe('a correction that takes from a wallet is posted only while the wallet holds it (T-2150)', () => {
+  const AMOUNT = 700n;
+  type Cur = 'ILS' | 'USD';
+  const wallet = (currency: Cur = 'ILS') => app.services.accounts.memberAccount(uuidv7(), 'wallet', currency);
+  const leg = (accountId: string, amountMinor: bigint, currency: Cur = 'ILS') => ({ accountId, currency, amountMinor });
+  let n = 0;
+  const move = (postings: ReturnType<typeof leg>[], kind = 'adjustment') => app.services.ledger.post({ idempotencyKey: `t2150-${++n}-move`, kind, postings });
+  /** What the wallet holds: its account is credit-normal. */
+  const holds = async (id: string, currency: Cur = 'ILS') => -(await app.services.ledger.balance(id, currency));
+  const spend = (id: string, amount: bigint, currency: Cur = 'ILS') => move([leg(id, amount, currency), leg(currency === 'ILS' ? acct.ils3 : acct.usd2, -amount, currency)]);
+  const give = (id: string, amount: bigint, currency: Cur = 'ILS') => spend(id, -amount, currency);
+  const approve = (id: string, who: string) => call('POST', `/v1/admin/ledger-corrections/${id}/approve`, undefined, who);
+  const entries = async (journalId: string) => (await app.services.audit.list(`journal:${journalId}`)).filter((e) => e.action === 'ledger_correction.execute').length;
+  /** A card hold that was released, so the release gave the wallet the amount; correcting the release takes it back. */
+  async function released() {
+    const [mine, pending] = [await wallet(), await app.services.accounts.memberAccount(uuidv7(), 'pending', 'ILS')];
+    const key = `jit:t2150-${++n}`;
+    await app.services.ledger.post({ idempotencyKey: key, kind: 'auth_hold', postings: [leg(mine, AMOUNT), leg(pending, -AMOUNT)] });
+    const release = await app.services.ledger.post({ idempotencyKey: `${key}:end`, kind: 'auth_release', postings: [leg(pending, AMOUNT), leg(mine, -AMOUNT)] });
+    // The hold took the amount from a wallet that held nothing, and the release gave it back: the wallet starts empty.
+    expect(await holds(mine)).toBe(0n);
+    return { mine, pending, journalId: release.id };
+  }
+  /** A request with its first approval, so the next one is the second. */
+  async function oneApproval(journalId: string): Promise<string> {
+    const p = await proposeAny(journalId);
+    expect(p.status, JSON.stringify(body(p))).toBe(201);
+    const id = body(p)['id'] as string;
+    expect((await approve(id, 'fin-2')).status).toBe(200);
+    return id;
+  }
+  const expectShort = (r: { status: number; body?: unknown }) => {
+    expect(r.status).toBe(422);
+    expect(body(r)).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    expect(JSON.stringify(body(r))).toContain('The wallet no longer holds the amount');
+  };
+  /** The posted reversal's sum per currency. */
+  const sums = async (r: { body?: unknown }) => {
+    const { journalId } = body(r)['reversal'] as { journalId: string };
+    const rows = await db.query<{ currency: string; n: string }>('select currency::text as currency, sum(amount_minor)::text as n from ledger.posting where journal_id = $1 group by 1 order by 1', [journalId]);
+    return rows.rows.map((x) => [x.currency, BigInt(x.n)]);
+  };
+
+  it.each([['the wallet full', 5_000n], ['exactly the amount', AMOUNT]] as const)('with %s the correction of a released hold is posted', async (_name, held) => {
+    const f = await released();
+    await give(f.mine, held);
+    const id = await oneApproval(f.journalId);
+    const done = await approve(id, 'fin-3');
+    expect(done.status, JSON.stringify(body(done))).toBe(200);
+    expect(await holds(f.mine)).toBe(held - AMOUNT);
+    expect(await sums(done)).toEqual([['ILS', 0n]]);
+    expect([await reversalsOf(f.journalId), await entries(f.journalId)]).toEqual([1, 1]);
+  });
+
+  it('with one minor unit less than the amount it is refused, nothing is posted and the request stays open; it posts once the money is back', async () => {
+    const f = await released();
+    await give(f.mine, AMOUNT);
+    const id = await oneApproval(f.journalId);
+    await spend(f.mine, 1n);
+    const pending = await holds(f.pending);
+    for (let i = 0; i < 2; i += 1) expectShort(await approve(id, 'fin-3'));
+    expect([await holds(f.mine), await holds(f.pending)]).toEqual([AMOUNT - 1n, pending]);
+    expect([await reversalsOf(f.journalId), await entries(f.journalId)]).toEqual([0, 0]);
+    expect(await app.services.approvals.get(id)).toMatchObject({ status: 'awaiting_second_approval', approvals: 1 });
+
+    await give(f.mine, 1n);
+    const done = await approve(id, 'fin-3');
+    expect(done.status, JSON.stringify(body(done))).toBe(200);
+    expect(body(done)).toMatchObject({ status: 'approved', approvals: 2 });
+    expect(await holds(f.mine)).toBe(0n);
+    expect(await sums(done)).toEqual([['ILS', 0n]]);
+    expect([await reversalsOf(f.journalId), await entries(f.journalId)]).toEqual([1, 1]);
+  });
+
+  it('a refused request can be rejected', async () => {
+    const f = await released();
+    const id = await oneApproval(f.journalId);
+    expectShort(await approve(id, 'fin-3'));
+    const rejected = await call('POST', `/v1/admin/ledger-corrections/${id}/reject`, { reason: 'the money was spent' }, 'fin-3');
+    expect(rejected.status, JSON.stringify(body(rejected))).toBe(200);
+    expect(body(rejected)).toMatchObject({ status: 'rejected' });
+    expect(await reversalsOf(f.journalId)).toBe(0);
+  });
+
+  it('a request approved before, with no reversal yet, is refused the same way and posts once the wallet holds the amount', async () => {
+    const f = await released();
+    const { id } = await app.services.approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:t2150-${++n}`, scope: 'platform', requestedBy: { partyId: staffOf(db, 'fin-1').staffId, role: 'finance' }, payload: { journalId: f.journalId, reason: 'posted twice' } }, NOW);
+    for (const who of ['fin-2', 'fin-3']) await app.services.approvals.decide(id, { partyId: (await staffFor(db, who, ['finance'], { key: privateKey, now: NOW })).staffId, role: 'finance' }, 'approve', NOW, { expectedKind: 'ledger_correction' });
+    expectShort(await approve(id, 'fin-4'));
+    expect(await reversalsOf(f.journalId)).toBe(0);
+    await give(f.mine, AMOUNT);
+    expect((await approve(id, 'fin-4')).status).toBe(200);
+    expect([await reversalsOf(f.journalId), await holds(f.mine)]).toEqual([1, 0n]);
+  });
+
+  it('a correction that only gives to the wallet is posted at a zero balance', async () => {
+    const mine = await wallet();
+    await give(mine, AMOUNT);
+    const sent = await move([leg(mine, AMOUNT), leg(acct.ils3, -AMOUNT)]);
+    expect(await holds(mine)).toBe(0n);
+    const done = await approve(await oneApproval(sent.id), 'fin-3');
+    expect(done.status, JSON.stringify(body(done))).toBe(200);
+    expect(await holds(mine)).toBe(AMOUNT);
+    expect(await sums(done)).toEqual([['ILS', 0n]]);
+  });
+
+  it('a journal in two currencies is corrected only when each wallet holds its amount', async () => {
+    const [ils, usd] = [await wallet('ILS'), await wallet('USD')];
+    const j = await move([leg(acct.ils3, AMOUNT), leg(ils, -AMOUNT), leg(acct.usd2, 90n, 'USD'), leg(usd, -90n, 'USD')], 'fx');
+    await spend(usd, 1n, 'USD');
+    const id = await oneApproval(j.id);
+    expectShort(await approve(id, 'fin-3'));
+    expect([await holds(ils), await holds(usd, 'USD'), await reversalsOf(j.id)]).toEqual([AMOUNT, 89n, 0]);
+    await give(usd, 1n, 'USD');
+    const done = await approve(id, 'fin-3');
+    expect(done.status, JSON.stringify(body(done))).toBe(200);
+    expect([await holds(ils), await holds(usd, 'USD')]).toEqual([0n, 0n]);
+    expect(await sums(done)).toEqual([['ILS', 0n], ['USD', 0n]]);
   });
 });
 
