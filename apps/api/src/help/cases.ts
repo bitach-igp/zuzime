@@ -219,13 +219,15 @@ export class HelpCases {
         return;
       }
       const now = this.d.clock();
-      const count = await tx.query<{ total: number; recent: number }>(
-        `select count(*)::int as total, (count(*) filter (where created_at > $2))::int as recent from ops.workflow_marker where kind = 'help_message' and subject_id = $1`,
+      // Old markers are purged (T-2131): the number follows the highest the member holds, of either kind, never how many there are.
+      const counted = await tx.query<{ next: number; recent: number }>(
+        `select coalesce(max(seq) + 1, 0)::int as next, (count(*) filter (where kind = 'help_message' and created_at > $2))::int as recent
+           from ops.workflow_marker where kind in ('help_message', 'help_message_sent') and subject_id = $1`,
         [member, new Date(now.getTime() - HOUR_MS)],
       );
-      const { total, recent } = count.rows[0]!;
+      const { next, recent } = counted.rows[0]!;
       if (recent >= MAX_MESSAGES_PER_HOUR) throw new DomainError('LIMIT_EXCEEDED', `At most ${MAX_MESSAGES_PER_HOUR} messages an hour`);
-      await tx.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, claim, created_at) values ('help_message', $1, $2, $3, $4, $5)`, [member, total, value, claim, now]);
+      await tx.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, claim, created_at) values ('help_message', $1, $2, $3, $4, $5)`, [member, next, value, claim, now]);
     });
 
     const externalId = (await refOf(this.d.db, REF, row.id, row.provider))!;

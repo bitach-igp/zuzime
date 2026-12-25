@@ -13,6 +13,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { CardService, controlsFromWire, controlsToWire, DEFAULT_VIRTUAL_CONTROLS, FREEZE_MARKER, ISSUE_SLA_MS, issueWorkflowId, UNFREEZE_MARKER } from './service.ts';
 import type { Database } from '../db.ts';
 import { signedUp } from '../test-accounts.ts';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { PhysicalCardService } from './physical.ts';
 
 let db: TestDatabase;
@@ -165,7 +166,7 @@ describe('freeze cascades to tokens (TST-CRD-004) and funder controls override (
   });
 
   it('freezing suspends every active wallet token and stops the next authorisation; unfreezing revives only what the freeze suspended', async () => {
-    const frozen = await app.services.cards.setStatus(member, cardId, 'frozen', 'freeze-1', NOW);
+    const frozen = await app.services.cards.setStatus(member, cardId, 'frozen', 'freeze-1', NOW, {});
     expect(frozen.status).toBe('frozen');
     expect(frozen.tokens.map((t) => [t.deviceId, t.status])).toEqual([['iphone-1', 'suspended'], ['pixel-1', 'suspended'], ['ipad-1', 'suspended']]);
     const rows = await db.query<{ token_id: string; last_event_id: string | null }>(`select token_id, last_event_id from cards.card_token where card_id = $1 order by token_id`, [cardId]);
@@ -177,13 +178,13 @@ describe('freeze cascades to tokens (TST-CRD-004) and funder controls override (
     const auth = await dispatch(app, { method: 'POST', url: '/v1/jit/card-authorizations', headers: signed.headers, rawBody: signed.rawBody, now: NOW });
     expect(auth.body).toEqual({ result: 'DECLINED', reason: 'CARD_FROZEN' });
     // Idempotent: the same key answers the same, and a second freeze is a no-op.
-    expect((await app.services.cards.setStatus(member, cardId, 'frozen', 'freeze-1', NOW)).status).toBe('frozen');
+    expect((await app.services.cards.setStatus(member, cardId, 'frozen', 'freeze-1', NOW, {})).status).toBe('frozen');
 
-    const active = await app.services.cards.setStatus(funder, cardId, 'active', 'unfreeze-1', NOW);
+    const active = await app.services.cards.setStatus(funder, cardId, 'active', 'unfreeze-1', NOW, {});
     expect(active.status).toBe('active');
     expect(active.tokens.map((t) => [t.deviceId, t.status])).toEqual([['iphone-1', 'active'], ['pixel-1', 'active'], ['ipad-1', 'suspended']]);
     expect((await db.query<{ last_event_id: string }>(`select last_event_id from cards.card_token where token_id = 'tok_a'`)).rows[0]).toEqual({ last_event_id: UNFREEZE_MARKER });
-    await expect(app.services.cards.setStatus(uuidv7(NOW), cardId, 'frozen', 'x', NOW)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(app.services.cards.setStatus(uuidv7(NOW), cardId, 'frozen', 'x', NOW, {})).rejects.toMatchObject({ code: 'NOT_FOUND' });
   });
 
   it('a funder PATCH applies and locks its keys; the member sees lockedByFunder and is refused on them with the reason', async () => {
@@ -259,8 +260,8 @@ describe("a refusal of the issuer is in our own words (TST-CRD-009)", () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     refusing = true;
     const changes: [string, () => Promise<unknown>][] = [
-      ['virtual freeze', () => cards.setStatus(party, virtual.id, 'frozen', `words-freeze-${code}`, NOW)],
-      ['virtual controls', () => cards.updateControls(party, virtual.id, { online: false }, `words-controls-${code}`, NOW)],
+      ['virtual freeze', () => cards.setStatus(party, virtual.id, 'frozen', `words-freeze-${code}`, NOW, {})],
+      ['virtual controls', () => cards.updateControls(party, virtual.id, { online: false }, `words-controls-${code}`, NOW, {})],
       ['virtual details', () => cards.detailsToken(party, virtual.id)],
       ['virtual close', () => physical.close(party, virtual.id, 'lost', `words-close-v-${code}`, NOW)],
       ['physical activation', () => physical.activate(party, ordered.id, ordered.last4, `words-activate-${code}`, NOW)],
@@ -403,8 +404,8 @@ describe('replacing a closed virtual card (T-1777, TST-CRD-001)', () => {
   it('a closed card stays closed: a freeze or a controls change whose write comes after the close is refused, and the replacement has the controls of the close', async () => {
     const limit = { dailyLimit: { minor: '700', currency: 'ILS' } };
     const changes: [string, (cards: CardService, party: string, id: string) => Promise<unknown>][] = [
-      ['freeze', (cards, party, id) => cards.setStatus(party, id, 'frozen', `late-freeze:${id}`, later(50))],
-      ['controls', (cards, party, id) => cards.updateControls(party, id, limit, `late-controls:${id}`, later(50))],
+      ['freeze', (cards, party, id) => cards.setStatus(party, id, 'frozen', `late-freeze:${id}`, later(50), {})],
+      ['controls', (cards, party, id) => cards.updateControls(party, id, limit, `late-controls:${id}`, later(50), {})],
     ];
     for (const [name, change] of changes) {
       const m = await member();
@@ -425,5 +426,39 @@ describe('replacing a closed virtual card (T-1777, TST-CRD-001)', () => {
       expect(await app.services.cards.replaceVirtual(m.party, `after-${name}-1`, later(60)), name).toMatchObject({ status: 'active', controls: m.card.controls });
       expect((await rows(m.party)).filter((r) => r.status !== 'closed'), name).toHaveLength(1);
     }
+  });
+});
+
+describe('the recovery hold on a card (T-2122, REQ-AUTH-003, TST-CRD-004)', () => {
+  const ils = (minor: string) => ({ minor, currency: 'ILS' });
+  const held = { restrictedUntil: new Date(NOW.getTime() + RECOVERY_HOLD_MS).toISOString() };
+  const hold = { code: 'RECOVERY_HOLD', extra: held };
+  const sim = () => host.registry.resolve<CardIssuingPort>('card-issuing', 'IL') as CardIssuingSimulator;
+
+  async function limitedCard(): Promise<{ party: string; id: string }> {
+    const party = uuidv7(NOW);
+    await approveT2(party);
+    const id = (await app.services.cards.forParty(party))[0]!.id;
+    await app.services.cards.updateControls(party, id, { dailyLimit: ils('1000') }, `first:${party}`, NOW, held);
+    return { party, id };
+  }
+
+  it('refuses an unfreeze and a raise before the issuer is asked, and leaves the card as it was; from the end of the hold both go through', async () => {
+    const { party, id } = await limitedCard();
+    await app.services.cards.setStatus(party, id, 'frozen', `freeze:${party}`, NOW, held);
+    const spies = [vi.spyOn(sim(), 'setStatus'), vi.spyOn(sim(), 'updateControls')];
+    await expect(app.services.cards.setStatus(party, id, 'active', `unfreeze:${party}`, NOW, held)).rejects.toMatchObject(hold);
+    await expect(app.services.cards.updateControls(party, id, { dailyLimit: ils('1001') }, `raise:${party}`, NOW, held)).rejects.toMatchObject(hold);
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    for (const s of spies) s.mockRestore();
+    expect(await app.services.cards.getCard(party, id)).toMatchObject({ status: 'frozen', controls: { dailyLimit: ils('1000') } });
+    const end = new Date(NOW.getTime() + RECOVERY_HOLD_MS);
+    expect(await app.services.cards.setStatus(party, id, 'active', `unfreeze:${party}`, end, held)).toMatchObject({ status: 'active' });
+    expect(await app.services.cards.updateControls(party, id, { dailyLimit: ils('1001') }, `raise:${party}`, end, held)).toMatchObject({ controls: { dailyLimit: ils('1001') } });
+  });
+
+  it('a lower limit goes through in the hold', async () => {
+    const { party, id } = await limitedCard();
+    expect(await app.services.cards.updateControls(party, id, { dailyLimit: ils('999') }, `lower:${party}`, NOW, held)).toMatchObject({ controls: { dailyLimit: ils('999') } });
   });
 });
