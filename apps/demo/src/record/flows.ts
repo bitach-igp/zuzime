@@ -516,6 +516,27 @@ export async function memberApi(key: string): Promise<ReturnType<typeof createCl
   return client;
 }
 
+/**
+ * P07 as the web app offers it: one way to pay, the banking partner's payment page, which the member agrees to
+ * before Add opens. The local stack does not serve that page, so a recording stops here, without pressing Add,
+ * and puts the money in with `memberLoad`.
+ */
+export async function showPaymentPage(rec: Recording): Promise<void> {
+  await expect(rec.member.getByTestId('fund-method-only')).toBeVisible();
+  await expect(rec.member.getByTestId('fund-hosted-notice')).toBeVisible();
+  const add = rec.member.getByTestId('fund-confirm');
+  await expect(add).toBeDisabled();
+  await rec.member.getByTestId('fund-hosted-consent').click();
+  await expect(add).toBeEnabled();
+}
+
+/** Money put into the persona's own purse by API (`POST /loads`, their passkey), from the simulator's `pm_ok` source. */
+export async function memberLoad(key: string, input: { memberPartyId: string; minor: bigint; currency: 'USD' | 'ILS'; method: 'card' | 'ach'; idempotencyKey: string; purseCurrency?: 'USD' | 'ILS'; quoteId?: string }) {
+  const { minor, currency, idempotencyKey, ...rest } = input;
+  const api = await memberApi(key);
+  return api.post('/loads', { body: { ...rest, amount: { minor: minor.toString(), currency }, paymentMethodId: 'pm_ok' }, idempotencyKey });
+}
+
 /** The vendor's id for a transfer (a payout at the rail, a load at the funding provider), for a panel hook (T-0927). */
 export async function vendorIdOf(transferId: string): Promise<string> {
   const r = (await (await fetch(`${URLS.stack}/?vendorOf=${transferId}`)).json()) as { vendorId?: string };

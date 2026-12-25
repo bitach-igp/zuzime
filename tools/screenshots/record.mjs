@@ -264,12 +264,16 @@ const SCENARIOS = [
       await goInApp(page, '/fund/add-money');
       await page.getByTestId('screen-add-money').waitFor();
       await page.getByTestId('fund-amount').fill('50');
+      // The web app's one way to pay, the payment page, agreed to as the recordings show it; a changed input asks again.
+      await page.getByTestId('fund-method-only').waitFor();
+      await page.getByTestId('fund-hosted-consent').click();
       await shoot(page, 'T-0524-add-money-form.png');
       await page.getByTestId('fund-amount').fill('100');
       await page.getByTestId('fund-currency-USD').click();
       await page.getByTestId('fund-purse-ILS').click();
       const quote = page.getByTestId('fund-quote-card');
       await quote.waitFor({ timeout: 30_000 });
+      await page.getByTestId('fund-hosted-consent').click();
       await shoot(page, 'T-0524-add-money-quote.png');
       // No receipt here: the web build pays on the bank's own page, which the local stack does not serve (the manifest says so).
       await context.close();

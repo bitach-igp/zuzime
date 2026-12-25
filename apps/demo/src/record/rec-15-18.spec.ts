@@ -6,7 +6,7 @@
 // §15 to §18 in minor units.
 import { expect, test } from '@playwright/test';
 import { INSTITUTION, PERSONAS } from '../personas.ts';
-import { backToHome, customerByApi, fillSteady, homeAvailable, memberApi, minorOf, money, openInstitution, openPath, openRecording, panel, partyByPhone, reopenMember, signInInstitution, signInMember, staffApi, URLS, usd, vendorIdOf } from './flows.ts';
+import { backToHome, customerByApi, fillSteady, homeAvailable, memberApi, memberLoad, minorOf, money, openInstitution, openPath, openRecording, panel, partyByPhone, reopenMember, signInInstitution, signInMember, staffApi, URLS, usd, vendorIdOf } from './flows.ts';
 
 const phone = (key: string) => PERSONAS.find((p) => p.key === key)!.phone;
 const units = (minor: bigint): string => minor.toLocaleString('en-US');
@@ -125,28 +125,19 @@ test('REC-17 account closure refunds', async ({ browser }) => {
 test('REC-18 ledger reversal and the nightly balance proof', async ({ browser }) => {
   const rec = await openRecording(browser, { id: 'REC-18', name: 'ledger-reversals', title: 'A reversal is a new journal; the nightly proof checks the ledger (money-flows §18)', persona: 'avi' });
   const avi = await partyByPhone(phone('avi'));
-  const seen: { load?: { id: string; state: string } } = {};
-  rec.page.on('response', async (r) => {
-    if (r.request().method() === 'POST' && r.url().endsWith('/loads') && r.ok()) seen.load = await r.json();
-  });
   await rec.caption('Avi adds $50.00 from his bank by ACH. The bank holds it for 3 business days.');
   await signInMember(rec);
   const before = await rec.console360(avi, 'Avi before');
-  await rec.member.getByTestId('home-quick-add').click();
-  await rec.member.getByTestId('fund-amount').fill('50');
-  await rec.member.getByTestId('fund-currency-USD').click();
-  await rec.member.getByTestId('fund-purse-USD').click();
-  await rec.member.getByTestId('fund-method-ach').click();
-  await rec.member.getByTestId('fund-ach-notice').waitFor();
-  await rec.member.getByTestId('fund-confirm').click();
-  await rec.member.getByTestId('fund-receipt-hold').waitFor({ timeout: 60_000 });
+  await rec.caption('API: POST /loads with Avi\'s passkey step-up. This recording is about the reversal, so the money goes in by API.');
+  const load = await memberLoad('avi', { memberPartyId: avi, minor: 5_000n, currency: 'USD', method: 'ach', idempotencyKey: 'rec18-load' });
+  expect(load.state).toBe('on_hold');
   const held = await rec.console360(avi, 'on hold');
   expect(held.USD.holds - before.USD.holds).toBe(5_000n);
   expect(held.USD.available).toBe(before.USD.available);
   await rec.caption('Journal load_hold: Dr partner_settlement USD 5,000; Cr Avi\'s pending USD 5,000. Nothing is available yet.');
 
   await rec.caption('Panel: the bank returns the debit during the hold (an ACH return). Its signed webhook reaches the API.');
-  const signed = (await panel.hook('funding', 'settle', { loadId: await vendorIdOf(seen.load!.id), status: 'failed' })).result as { headers: Record<string, string>; rawBody: string };
+  const signed = (await panel.hook('funding', 'settle', { loadId: await vendorIdOf(load.id), status: 'failed' })).result as { headers: Record<string, string>; rawBody: string };
   const hook = await fetch(`${URLS.api}/hooks/funding`, { method: 'POST', headers: { 'content-type': 'application/json', ...signed.headers }, body: signed.rawBody });
   expect(hook.ok).toBe(true);
   const returned = await rec.console360(avi, 'after the return');
