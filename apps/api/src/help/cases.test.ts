@@ -1,10 +1,12 @@
 // T-1857 (REQ-MKT-001): a member's help case and its messages through the concierge port, on PGlite and the simulator.
+// T-2131 (TST-MKT-001): message numbering and the hourly limit once old message markers have been purged.
 import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLogger, Secret, uuidv7 } from '@zuz/domain';
 import { ConciergeError, ConciergeSimulator, fixedClock, type ConciergePort } from '@zuz/ports';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
+import { purgeHelpMarkers } from '../ops/workflow-marker.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { HelpCases, type HelpCasesDeps } from './cases.ts';
@@ -396,6 +398,40 @@ describe('T-1857 HelpCases', () => {
     const closed = service(port({ getCase: async (id) => ({ ...(await sim.getCase(id)), status: 'closed' }) }));
     await expect(closed.addMessage(m, c.caseId, 'thanks', 'key-res-3')).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
     expect(inputs.filter((i) => i.op === 'add')).toHaveLength(0);
+  });
+
+  const numbers = async (member: string, kind: 'help_message' | 'help_message_sent'): Promise<number[]> =>
+    (await db.query<{ seq: number }>('select seq from ops.workflow_marker where kind = $1 and subject_id = $2 order by seq', [kind, member])).rows.map((r) => r.seq);
+
+  it('after old markers are purged the member writes on with no number taken twice, a kept key answers its first message, and the hourly limit holds', async () => {
+    const m = uuidv7();
+    const current = now;
+    now = new Date('2025-10-01T09:00:00Z');
+    const c = await service().open(m, help(), 'key-purge-0');
+    await service().addMessage(m, c.caseId, 'old one', 'key-purge-1');
+    await service().addMessage(m, c.caseId, 'old two', 'key-purge-2');
+    now = current;
+    const kept = await service().addMessage(m, c.caseId, 'kept', 'key-purge-3');
+    expect(await purgeHelpMarkers(db, now, 100)).toBe(4);
+    expect(await numbers(m, 'help_message')).toEqual([2]);
+    await service().addMessage(m, c.caseId, 'next', 'key-purge-4');
+    await service().addMessage(m, c.caseId, 'after', 'key-purge-5');
+    expect(await numbers(m, 'help_message')).toEqual([2, 3, 4]);
+    expect(await numbers(m, 'help_message_sent')).toEqual([2, 3, 4]);
+    expect(await service().addMessage(m, c.caseId, 'kept', 'key-purge-3')).toEqual(kept);
+    expect((await service().get(m, c.caseId)).messages.filter((x) => x.text === 'kept')).toHaveLength(1);
+    expect(await numbers(m, 'help_message')).toEqual([2, 3, 4]);
+    for (let i = 0; i < 17; i++) await service().addMessage(m, c.caseId, `note ${i}`, `key-purge-note-${i}`);
+    await expect(service().addMessage(m, c.caseId, 'one more', 'key-purge-over')).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED' });
+  });
+
+  it('a new message takes a number above every marker the member holds, so its second marker is written', async () => {
+    const m = uuidv7();
+    const c = await service().open(m, help(), 'key-high-0');
+    await db.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, created_at) values ('help_message_sent', $1, 5, 'v', $2)`, [m, now]);
+    await service().addMessage(m, c.caseId, 'hello', 'key-high-1');
+    expect(await numbers(m, 'help_message')).toEqual([6]);
+    expect(await numbers(m, 'help_message_sent')).toEqual([5, 6]);
   });
 
   it('no log line, audit entry or stored column holds message text', async () => {

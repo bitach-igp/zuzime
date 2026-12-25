@@ -64,6 +64,18 @@ export function validatePatch(patch: ControlsPatch): void {
   if (patch.release !== undefined && (!Array.isArray(patch.release) || patch.release.some((k) => !isKey(k)))) throw new DomainError('VALIDATION_FAILED', 'release must name control keys');
 }
 
+/**
+ * Whether going from `current` to `next` is a raise (T-2122): a daily or monthly limit the card has becomes higher, is taken away or
+ * changes currency. A first limit on a card with none is not one.
+ */
+export function isRaise(current: CardControls, next: CardControls): boolean {
+  return (['dailyLimit', 'monthlyLimit'] as const).some((key) => {
+    const was = current[key];
+    const will = next[key];
+    return was !== undefined && (will === undefined || will.currency !== was.currency || will.minor > was.minor);
+  });
+}
+
 export interface Applied {
   controls: CardControls;
   lockedByFunder: ControlKey[];

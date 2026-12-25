@@ -21,6 +21,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { settleKey, type LoadInput, type LoadService } from './loads.ts';
 import { applyClosedRefund, closedKey, closedRefundKey, markRefundRead, openUnconfirmedRefundCase, pendingClosedRefunds, REFUND_UNCONFIRMED_AFTER_MS } from './load-closed.ts';
 import { MEMBER_CLOSED } from './member-closed.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -72,7 +73,7 @@ const mainPii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
-  app = createApp({ db, registry: host.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true }), pii: mainPii, identity: new PostgresIdentityRepository(db, mainPii) });
+  app = approvalsAsGiven(createApp({ db, registry: host.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'funding.ach': true }), pii: mainPii, identity: new PostgresIdentityRepository(db, mainPii) }));
 }, 60_000);
 afterAll(async () => db.close());
 

@@ -20,6 +20,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { Transfer } from '../transfers/service.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { FX_UNCLEAR_CASE_AFTER_MS, FxService, rateString, reserveKey, settleKey, STALE_CONVERSION_MS, type FxConversionView, type FxQuoteView } from './service.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -51,7 +52,7 @@ const systemBalance = async (type: string, currency: string) => BigInt((await db
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true }) });
+  app = approvalsAsGiven(createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true }) }));
   const s = app.services;
   const started = await s.otp.start({ phone: '+972506000001', locale: 'he' });
   const verified = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
@@ -843,7 +844,7 @@ describe('T-1196: the hedge leg on the router (TST-FX-006, TST-FX-007)', () => {
     const freshFx = async () => {
       const fdb = await createTestDatabase();
       const fhost = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
-      const fapp = createApp({ db: fdb, registry: fhost.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true }) });
+      const fapp = approvalsAsGiven(createApp({ db: fdb, registry: fhost.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true }) }));
       const s = fapp.services;
       const fmember = uuidv7(NOW);
       await s.accounts.provisionMember(fmember);

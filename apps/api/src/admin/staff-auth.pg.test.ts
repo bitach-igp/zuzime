@@ -215,7 +215,7 @@ run('T-1487 team changes on two real connections', () => {
     }
   }, 30_000);
 
-  it('(m) two proposals for the same staff member on two connections: the account row lock lets one write the request and the other is a conflict', async () => {
+  it('(m) two proposals for the same staff member on two connections: the floor lock lets one write the request and the other is a conflict', async () => {
     await noAdmins();
     const [x, y, t] = [await mk(['admin']), await mk(['admin']), await mk(['support'])] as const;
     const names = roundNames('t1487m', 'a', 'b');
@@ -231,7 +231,7 @@ run('T-1487 team changes on two real connections', () => {
       const pa = settle(sideA.propose(x.actor, { kind: 'roles', staffId: t.id, roles: ['support', 'ops'] }));
       await Promise.race([heldP, pa]);
       const pb = settle(sideB.propose(y.actor, { kind: 'roles', staffId: t.id, roles: ['support', 'finance'] }));
-      await waitForLockWait(owner, { like: `%${LOCK}%`, waiter: names.b, holder: names.a });
+      await waitForLockWait(owner, { like: `%${STAFF_FLOOR_LOCK}%`, waiter: names.b, holder: names.a }); // a proposal's first lock (T-2124)
       open();
       [a, b] = await Promise.all([pa, pb]);
     } finally {

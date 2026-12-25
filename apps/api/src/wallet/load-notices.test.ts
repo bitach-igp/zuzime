@@ -87,7 +87,8 @@ const sweep = (at: Date = now, n: LoadNotices = notices) => {
   clock = at;
   return n.sweep(at);
 };
-const counts = (c: Partial<Record<'scanned' | 'sent' | 'deferred' | 'suppressed' | 'failed', number>> = {}) => ({ scanned: 0, sent: 0, deferred: 0, suppressed: 0, failed: 0, ...c });
+const later = (minutes: number) => new Date(now.getTime() + minutes * 60_000);
+const counts = (c: Partial<Record<'scanned' | 'sent' | 'deferred' | 'suppressed' | 'failed' | 'waiting', number>> = {}) => ({ scanned: 0, sent: 0, deferred: 0, suppressed: 0, failed: 0, ...c });
 
 interface Person {
   id: string;
@@ -123,6 +124,7 @@ const release = (t: Transfer) => app.services.loads.release(t, now);
 const returned = (t: Transfer, code = 'R01_INSUFFICIENT') => app.services.loads.fail(t, code, now);
 
 const marker = async (t: Transfer) => (await db.query<{ value: string }>(`select value from ops.workflow_marker where kind = 'load_notice' and subject_id = $1`, [t.id])).rows[0]?.value;
+const tries = async (t: Transfer) => (await db.query<{ seq: number }>(`select seq from ops.workflow_marker where kind = 'load_notice_try' and subject_id = $1 order by seq`, [t.id])).rows.map((r) => r.seq);
 const sms = (who: Person, template: string, t: Transfer, m = t.amount) => ({ channel: 'sms', to: who.phone, template, locale: 'en', category: 'money', data: { amount: format(m), transferId: t.id } });
 const messages = () => port.sent.map(({ messageId: _id, ...m }) => m);
 
@@ -300,6 +302,7 @@ describe('TST-NOT-001 load notices (T-1782)', () => {
     expect(await sweep(night)).toEqual(counts({ scanned: 1, deferred: 1 }));
     expect(port.sent).toHaveLength(0);
     expect(await marker(t)).toBeUndefined();
+    expect(await tries(t)).toEqual([]);
     expect(await sweep(new Date(night.getTime() + 9 * HOUR))).toEqual(counts({ scanned: 1, sent: 1 }));
     expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
   });
@@ -385,24 +388,24 @@ describe('TST-NOT-001 load notices (T-1782)', () => {
     expect(port.sent).toHaveLength(1);
   });
 
-  it('a thrown send writes no marker and the next run sends it', async () => {
+  it('a thrown send writes no notice marker and a run after the wait sends it', async () => {
     const { t } = await failedLoad();
     port.throwNext = 1;
     expect(await sweep()).toEqual(counts({ scanned: 1, failed: 1 }));
     expect(await marker(t)).toBeUndefined();
-    expect(await sweep()).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(await sweep(later(5))).toEqual(counts({ scanned: 1, sent: 1 }));
     expect(await marker(t)).toBe('failed');
   });
 
-  it('a push answered failed whose SMS throws is sent as exactly one SMS by the next run', async () => {
+  it('a push answered failed whose SMS throws is sent as exactly one SMS by a run after the wait', async () => {
     const { a, t } = await failedLoad();
     await device(a, 'ExponentPushToken[gone]');
     port.failPush = true;
     port.throwSms = 1;
     expect(await sweep()).toEqual(counts({ scanned: 1, failed: 1 }));
     expect(await marker(t)).toBeUndefined();
-    expect(await sweep()).toEqual(counts({ scanned: 1, sent: 1 }));
-    expect(await sweep()).toEqual(counts());
+    expect(await sweep(later(5))).toEqual(counts({ scanned: 1, sent: 1 }));
+    expect(await sweep(later(5))).toEqual(counts());
     expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
   });
 
@@ -487,7 +490,7 @@ describe('TST-WAL-003 load notices limits (T-1783)', () => {
 
     let calls = 0;
     const send: LoadNoticesDeps['notify']['send'] = (partyId, n, key) => (++calls === 50 ? notify.send(partyId, n, key) : Promise.reject(new Error('unreachable')));
-    const report = await build({ notify: { send } }).sweep(now);
+    const report = await build({ notify: { send } }).sweep(later(5));
     expect(report).toEqual(counts({ scanned: 51, sent: 1, failed: 50 }));
     expect(report).not.toHaveProperty('stopped');
   }, 60_000);
@@ -580,4 +583,64 @@ describe('T-1848: a load notice carries the amount as text (REQ-NOT-001)', () =>
     await sweep();
     expect(sent.map((n) => [n.channel, n.data])).toEqual([['push', { amount: '$25.00', transferId: t.id }], ['sms', { amount: '$25.00', transferId: t.id }]]);
   });
+});
+
+describe('TST-NOT-001 TST-WAL-002 load notices: a send with no answer waits before the next try (T-2152)', () => {
+  const failedLoad = async () => {
+    const a = await person();
+    return { a, t: await load(a, a, { pm: 'pm_declined' }) };
+  };
+  /** A push, which quiet hours never hold back, so the sends follow the waits alone. */
+  const byPush = (a: Person) => identity.upsertDevice({ partyId: a.id, deviceId: 'phone-1', pushToken: 'ExponentPushToken[waits]', firstSeenAt: now.toISOString(), lastSeenAt: now.toISOString() });
+  /** A sweep every 5 minutes from `now`, past the 48 hour lookback: the minutes at which the channel was asked, and the notices sent. */
+  const everyFiveMinutes = async (answersFrom = Number.POSITIVE_INFINITY) => {
+    const asked: number[] = [];
+    let sent = 0;
+    for (let minute = 0; minute <= 50 * 60; minute += 5) {
+      port.throwNext = minute < answersFrom ? 1_000 : 0;
+      const before = port.keys.length;
+      sent += (await sweep(later(minute))).sent;
+      for (let i = before; i < port.keys.length; i += 1) asked.push(minute);
+    }
+    return { asked, sent };
+  };
+
+  it('a channel that throws for 48 hours is asked after 5, 15 and 60 minutes and then every 4 hours, under one key, the last time inside the lookback', async () => {
+    const { a, t } = await failedLoad();
+    await byPush(a);
+    const { asked, sent } = await everyFiveMinutes();
+    expect(sent).toBe(0);
+    expect(asked).toEqual([0, 5, 20, 80, ...Array.from({ length: 11 }, (_, i) => 80 + 240 * (i + 1))]);
+    expect(asked.length).toBeLessThanOrEqual(16);
+    expect(asked.at(-1)).toBeLessThanOrEqual(48 * 60);
+    expect(asked.at(-1)).toBeGreaterThan(44 * 60);
+    expect(new Set(port.keys)).toEqual(new Set([`load-notice:${t.id}:failed:push:${createHash('sha256').update('ExponentPushToken[waits]').digest('hex').slice(0, 16)}`]));
+    expect(await tries(t)).toEqual(Array.from({ length: 15 }, (_, i) => i));
+    expect(await marker(t)).toBeUndefined();
+  }, 60_000);
+
+  it('a channel that answers after 2 hours gets one notice', async () => {
+    const { a, t } = await failedLoad();
+    await byPush(a);
+    const { asked, sent } = await everyFiveMinutes(120);
+    expect(asked).toEqual([0, 5, 20, 80, 320]);
+    expect(sent).toBe(1);
+    expect(messages()).toEqual([{ ...sms(a, 'wallet.load.failed', t), channel: 'push', to: 'ExponentPushToken[waits]' }]);
+    expect(await marker(t)).toBe('failed');
+  }, 60_000);
+
+  it('a hundred waiting rows take no place in a page and no part of the errors in a row, and a fresh one behind them is sent', async () => {
+    for (let i = 0; i < 100; i += 1) {
+      await failedLoad();
+      now = new Date(now.getTime() + 1_000);
+    }
+    port.throwNext = 100;
+    expect(await sweep()).toEqual({ ...counts({ scanned: 100, failed: LOAD_NOTICE_MAX_THROWS }), stopped: 'errors' });
+    // The fifty that wait are not read, so the next fifty are reached and the run does not end on their errors.
+    expect(await sweep()).toEqual(counts({ scanned: 50, failed: 50, waiting: 50 }));
+    now = new Date(now.getTime() + 1_000);
+    const { a, t } = await failedLoad();
+    expect(await sweep(now, build({ page: 1 }))).toEqual(counts({ scanned: 1, sent: 1, waiting: 100 }));
+    expect(messages()).toEqual([sms(a, 'wallet.load.failed', t)]);
+  }, 120_000);
 });

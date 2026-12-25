@@ -14,7 +14,7 @@ and every step is keyed by it.
 | `catalogue/sync` | T-0702 | Pulls vendor packages into the catalogue with the markup policy |
 | `esim/usage` | T-0710 | Usage polling and low-data / expiry notifications |
 | `fx/refresh-rates` | T-0513 | Every 5 minutes, publishes the FX port's mid as the club rate for 15 minutes unless a manual rate is active (ADR-007) |
-| `monitoring/` | T-0909 | Transaction monitoring rules v1 over the last day of `ops.transfer`; one `ops.case` per finding for the compliance console, behind `monitoring.rules` |
+| `monitoring/` | T-0909, T-2136 | Transaction monitoring rules v1 over the last day of `ops.transfer` and `addons.addon_order`; one `ops.case` per finding for the compliance console, behind `monitoring.rules` |
 
 ## Running it (T-0022)
 
@@ -56,7 +56,7 @@ their own flag checks.
 | `card-release-holds` | `cards/release-holds` | 1 h |
 | `addon-fulfil` | `addons/fulfil` (this market's paid eSIM orders end fulfilled, or failed and refunded, with one vendor purchase at most; buys only while the provider's flag is on; T-1832, T-1833) | 10 s |
 | `esim-usage` | `esim/usage` | 1 h |
-| `sso-marker-purge` | `institutions/sso-marker-purge` (expired SSO markers, 70 min after writing, T-1125) | 15 min |
+| `sso-marker-purge` | `institutions/sso-marker-purge` (expired SSO markers, 70 min after writing, T-1125; help message markers, 12 months after writing, T-2131) | 15 min |
 | `founding-alert` | `staff/founding-alert` (mails `STAFF_ALERT_EMAIL` once per founding invite, then sets `announced_at`; unset means mark and log only; T-1503) | 1 min |
 | `closure-mend` | `wallet/closure-mend-job` (the closure steps with no marker: the audit row, the Apple revoke, the erasure; backfills pre-T-1346 closures first; T-1350) | 15 min |
 | `directory-drift` | `institutions/directory-drift`, dark behind `auth.orgSso` (T-0791) | 10 min |
@@ -90,12 +90,16 @@ pnpm --filter @zuz/worker start        # needs the environment above
 docker build -f apps/worker/Dockerfile .  # from the repository root
 ```
 
-## Monitoring rules v1 (T-0909)
+## Monitoring rules v1 (T-0909, T-2136)
 
 `monitoring/rules.ts` is pure: movements in, findings out. `monitoring/job.ts` reads the last 24 hours
-of `p2p` and `payout` transfers (every attempt, whatever became of it), runs the rules and opens one
-`ops.case` per finding. Fan-in and fan-out are listed by the console as `velocity` cases with the rule
-in the payload. A case payload is ids, counts, amounts and times; a member's note never reaches it.
+of `p2p`, `payout` and `allowance` transfers and of add-on orders of every kind (every attempt, whatever
+became of it), runs the rules and opens one `ops.case` per finding. An order's amount is what the member
+pays after credit; an order that costs nothing is left out. It counts in velocity, in number and in
+amount, with the member's sends and payouts in the same currency; it has no second party, so structuring,
+fan-in and fan-out pass over it and it is not a recipient. Fan-in and fan-out are listed by the console as
+`velocity` cases with the rule in the payload. A case payload is ids (`transferIds`, and `orderIds` when
+the pattern has orders), counts, amounts and times; a member's note never reaches it.
 
 | Rule | Window | Fires when | Case kind, severity |
 | --- | --- | --- | --- |
@@ -104,7 +108,8 @@ in the payload. A case payload is ids, counts, amounts and times; a member's not
 | fan-in | 24 hours | sends received from 10 or more different members | `velocity` (`rule: fan_in`), medium |
 | fan-out | 24 hours | sends made to 10 or more different members | `velocity` (`rule: fan_out`), medium |
 
-Dedupe is twofold. A finding's key is anchored on the first transfer of the pattern, so a re-run over
-the same data opens nothing twice. An undecided case (no disposition, or `in_review`) for the same
+Dedupe is twofold. A finding's key is anchored on the first transfer or order of the pattern, so a re-run
+over the same data opens nothing twice, and a pattern that shares a transfer or an order with a case of
+the same party and rule is already covered. An undecided case (no disposition, or `in_review`) for the same
 party and rule suppresses a new one until compliance records `cleared` or `escalated` in the console;
 the next pattern after that opens a fresh case. Thresholds live in `THRESHOLDS`; change them there.

@@ -1,4 +1,4 @@
-h1:CJwUH/12Fi5iqohwyFMVVBVW5rbUb80UbD5NHGHCg2k=
+h1:Kbg1PXMS+QVSY6njKAJBlJeQBTHASuSJU8b+CI2W/A0=
 0001_init.sql h1:ZrrdW7mXkbbIJynu5sFLd2v9tyEB7eNKAr5IFKdeREU=
 0002_ops_cases.sql h1:bRigLmpekJbcbckrtq4u+CpvpxE74ykwBAn5BYDGWXA=
 0003_transfers.sql h1:bJpjeMI+oWyJCk+436SDn0P19BEr8y5kUFEbdFsYWiU=
@@ -67,3 +67,5 @@ h1:CJwUH/12Fi5iqohwyFMVVBVW5rbUb80UbD5NHGHCg2k=
 0066_fx_hedge_fill.sql h1:KQX7XyOp0wpINl6Lzl80WMUa8oRkL+Xg2hRSpypISBE=
 0067_intent_decision.sql h1:XH1D7tt1guc0GT8KdAjaamvULY0KSLD5HhBfNcZCgOQ=
 0068_addon_resolution_approval.sql h1:FgnjyLY5TYw+ahVAuHwJyfeZmVCxMzFWN63bSni0Afs=
+0069_fx_quote_load.sql h1:Us1B0nxqMSXTmOwcZG53pCeARUiNFKZhkd0eeg7rpWc=
+0070_help_marker_purge.sql h1:aHn/vcXcX1EDKeYZdVNvoomzTriXWFk4MFQvEZo6XEI=

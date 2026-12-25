@@ -211,11 +211,11 @@ describe('freeze and tokens (TST-CRD-004)', () => {
   });
 
   it('a freeze through the card service declines the next authorisation and suspends the live token; unfreezing restores both', async () => {
-    const frozen = await app.services.cards.setStatus(noa, cardId, 'frozen', 'jit-freeze', NOW);
+    const frozen = await app.services.cards.setStatus(noa, cardId, 'frozen', 'jit-freeze', NOW, {});
     expect(frozen.tokens.find((t) => t.deviceId === 'iphone-8')?.status).toBe('suspended');
     expect((await authorize({ amount: 10n })).body).toEqual({ result: 'DECLINED', reason: 'CARD_FROZEN' });
     expect((await authorize({ amount: 10n, tokenId: 'tok_live' })).body).toEqual({ result: 'DECLINED', reason: 'CARD_FROZEN' });
-    await app.services.cards.setStatus(noa, cardId, 'active', 'jit-unfreeze', NOW);
+    await app.services.cards.setStatus(noa, cardId, 'active', 'jit-unfreeze', NOW, {});
     expect((await authorize({ amount: 10n, tokenId: 'tok_live' })).body).toMatchObject({ result: 'APPROVED' });
     expect((await authorize({ amount: 10n, tokenId: 'tok_susp' })).body).toEqual({ result: 'DECLINED', reason: 'CARD_FROZEN' });
   });
@@ -808,7 +808,7 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
     const cards = app.services.cards;
     const live = async () => (await cards.forParty(party)).find((c) => c.status !== 'closed')!;
     const wire = (minor: bigint) => ({ minor: minor.toString(), currency: 'ILS' as const });
-    await cards.updateControls(party, (await live()).id, { ...(limits.daily ? { dailyLimit: wire(limits.daily) } : {}), ...(limits.monthly ? { monthlyLimit: wire(limits.monthly) } : {}) }, `limits:${party}`, NOW);
+    await cards.updateControls(party, (await live()).id, { ...(limits.daily ? { dailyLimit: wire(limits.daily) } : {}), ...(limits.monthly ? { monthlyLimit: wire(limits.monthly) } : {}) }, `limits:${party}`, NOW, {});
     let n = 0;
     /** Closes the live card and replaces it. */
     const replace = async (now: Date) => {

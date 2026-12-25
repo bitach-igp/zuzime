@@ -37,6 +37,7 @@ const AT = {
   transfer: { statement: /from ops\.transfer where id = \$1 for update/, waits: '%ops.transfer%for update%' },
   balance: { statement: /insert into ops\.account_balance/, waits: '%insert into ops.account_balance%' },
   journal: { statement: /insert into ledger\.journal/, waits: '%insert into ledger.journal%' },
+  wallet: { statement: /pg_advisory_xact_lock\(hashtextextended\(\$1, 0\)\)/, waits: '%pg_advisory_xact_lock(hashtextextended($1, 0))%' },
 };
 type Point = (typeof AT)[keyof typeof AT];
 
@@ -242,21 +243,38 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
     entries: (await owner.query<{ actor: string; reversal: string }>(`select actor_id as actor, payload->>'reversalJournalId' as reversal from audit.entry where subject = $1 and action = 'ledger_correction.execute'`, [`journal:${journalId}`])).rows,
   });
 
-  // T-2113: two finance users finish one approved correction at the same moment. With a transfer the second waits for its row, with none for the journal's key.
+  /** A journal between two club accounts, on the transfer named or on none: its correction takes from no wallet, so it takes no wallet lock. */
+  async function movedInClub(transferId?: string) {
+    const { accounts, ledger } = seed.services;
+    const [a, b] = [await accounts.systemAccount('partner_settlement', 'ILS'), await accounts.systemAccount('fee_income', 'ILS')];
+    const postings = [{ accountId: a, currency: 'ILS' as const, amountMinor: AMOUNT }, { accountId: b, currency: 'ILS' as const, amountMinor: -AMOUNT }];
+    return (await ledger.post({ idempotencyKey: `t2150-${randomBytes(6).toString('hex')}`, kind: 'adjustment', postings, ...(transferId ? { transferId } : {}) })).id;
+  }
+
+  // T-2113: two finance users finish one approved correction at the same moment. The second waits for the first one's lock: the wallet's
+  // when the correction takes from one (T-2150), else the transfer's row, else the journal's key.
   it.each([
-    ['a transfer', 'one user', AT.transfer],
-    ['a transfer', 'the other user', AT.transfer],
-    ['no transfer', 'one user', AT.journal],
-    ['no transfer', 'the other user', AT.journal],
+    ['a transfer and a wallet', 'one user', AT.wallet],
+    ['a transfer and a wallet', 'the other user', AT.wallet],
+    ['no transfer and a wallet', 'one user', AT.wallet],
+    ['no transfer and a wallet', 'the other user', AT.wallet],
+    ['a transfer and club accounts', 'one user', AT.transfer],
+    ['a transfer and club accounts', 'the other user', AT.transfer],
+    ['no transfer and club accounts', 'one user', AT.journal],
+    ['no transfer and club accounts', 'the other user', AT.journal],
   ] as const)('two executions of one correction of a journal with %s, %s first: one reversal, one entry naming the first, and both answers show it', async (of, order, at) => {
     let journalId: string;
     let correct: Awaited<ReturnType<typeof approved>>;
-    if (of === 'a transfer') {
+    if (of.startsWith('a transfer')) {
       const f = await flow('settle');
       await f.step(owner);
       [journalId, correct] = [f.journalId, f.correct];
+      if (of === 'a transfer and club accounts') {
+        journalId = await movedInClub(f.id);
+        correct = await approved(journalId, `t2150-${randomBytes(6).toString('hex')}`);
+      }
     } else {
-      journalId = (await moved()).journalId;
+      journalId = of === 'no transfer and a wallet' ? (await moved()).journalId : await movedInClub();
       correct = await approved(journalId, `t2113-${randomBytes(6).toString('hex')}`);
     }
     const users = [finance(), finance()];
@@ -283,5 +301,32 @@ run('a correction and a step of its transfer take turns on real Postgres', { tim
     for (const a of answers) expect(a.status, String((a as PromiseRejectedResult).reason)).toBe('fulfilled');
     expect((await written(m.journalId)).entries).toHaveLength(1);
     expect((await owner.query('select 1 from audit.entry where subject = $1', [`test:${key}`])).rows).toHaveLength(1);
+  });
+
+  // T-2150: the second approval of a correction that takes from a wallet, against money leaving that wallet.
+  it.each([
+    ['a send', 'the correction', AT.wallet],
+    ['a send', 'the send', AT.wallet],
+    // A debit that takes no wallet lock: the balance row is the only turn the two have.
+    ['another debit', 'the other debit', AT.balance],
+  ] as const)('the second approval of a correction and %s from the same wallet, %s first: one of the two takes the money and the wallet never reads below zero', async (kind, order, at) => {
+    const { accounts, ledger } = seed.services;
+    const [mine, theirs] = [await accounts.memberAccount(uuidv7(), 'wallet', 'ILS'), await accounts.memberAccount(uuidv7(), 'wallet', 'ILS')];
+    const legs = (from: string, to: string) => [{ accountId: from, currency: 'ILS' as const, amountMinor: AMOUNT }, { accountId: to, currency: 'ILS' as const, amountMinor: -AMOUNT }];
+    const key = `t2150-${randomBytes(6).toString('hex')}`;
+    const given = await ledger.post({ idempotencyKey: key, kind: 'adjustment', postings: legs(theirs, mine) });
+    const approvals = new ApprovalService(owner);
+    const { id } = await approvals.request({ kind: 'ledger_correction', subject: `ledger-correction:${key}`, scope: 'platform', requestedBy: finance(), payload: { journalId: given.id, reason: 'posted twice' } }, NOW);
+    await approvals.decide(id, finance(), 'approve', NOW, { expectedKind: 'ledger_correction' });
+    const correct = (db: Database) => new LedgerCorrections(db, new ApprovalService(db), new PostgresLedger(db), new AuditService(db)).approve(id, finance(), NOW);
+    const out = { idempotencyKey: `${key}:out`, kind: 'p2p', postings: legs(mine, theirs) };
+    const send = (db: Database) => (kind === 'a send' ? new PostgresLedger(db).postNoOverdraft(out) : new PostgresLedger(db).post(out));
+    const correctionFirst = order === 'the correction';
+    const [first, second] = await (correctionFirst ? turns(correct, send, at) : turns(send, correct, at));
+    expect(first!.status).toBe('fulfilled');
+    expect(second).toMatchObject({ status: 'rejected', reason: { code: 'INSUFFICIENT_FUNDS' } });
+    expect(await ledger.balance(mine, 'ILS')).toBe(0n);
+    expect((await written(given.id)).reversals).toHaveLength(correctionFirst ? 1 : 0);
+    expect(await approvals.get(id)).toMatchObject(correctionFirst ? { status: 'approved', approvals: 2 } : { status: 'awaiting_second_approval', approvals: 1 });
   });
 });

@@ -14,6 +14,7 @@ import { StaffRepository } from '@zuz/api/admin/staff-repository';
 import { inviteHash, INVITE_TTL_MS, newInviteCode } from '@zuz/api/admin/staff-invites';
 import { STAFF_AUDIENCE, STAFF_ISSUER } from '@zuz/api/admin/staff-token';
 import { ApprovalService } from '@zuz/api/approvals/service';
+import { roleStanding } from '@zuz/api/approvals/standing';
 import { issueFoundingInvites } from '@zuz/api/bootstrap/bootstrap';
 import type { PiiCipher } from '@zuz/api/crypto/pii';
 import type { Database } from '@zuz/api/db';
@@ -198,7 +199,7 @@ export async function seedStaffAccount(env: StaffEnv, persona: StaffPersona, rol
   if (roles.length === 0) throw new Error(`refused: ${persona.sub} has no role`);
   if (approvers.proposer === approvers.approver) throw new Error('refused: the demo approval needs two different admins');
   const repo = new StaffRepository(env.db, env.pii);
-  const approvals = new ApprovalService(env.db);
+  const approvals = new ApprovalService(env.db, roleStanding);
   return repo.transaction(async (tx) => {
     const found = await tx.findAccountByEmail(persona.email);
     if (found?.status === 'active') return { staffId: found.id };

@@ -16,6 +16,7 @@ import { COOL_OFF_MS, reserveKey, runPayout, settleKey } from '../payouts/servic
 import { HOLD_MS } from '../p2p/holds.ts';
 import { LedgerCorrections } from './ledger-correction.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase; let app: App; let host: SimulatorHost;
 const NOW = new Date('2026-11-10T09:00:00Z');
@@ -28,7 +29,7 @@ const jid = async (key: string) => (await db.query<{ id: string }>('select id fr
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost(fixedClock(NOW.toISOString()) as AdvanceableClock);
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'payouts.nium': true, 'p2p.enabled': true, 'funding.ach': true }) });
+  app = approvalsAsGiven(createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'payouts.nium': true, 'p2p.enabled': true, 'funding.ach': true }) }));
 }, 60_000);
 afterAll(async () => db.close());
 afterEach(() => vi.restoreAllMocks());

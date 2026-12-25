@@ -1,9 +1,10 @@
 // Two-person approval service (T-0605, REQ-INS-004, REQ-ADM-002), shared by institutions and the
 // admin console. A request names how many distinct approvers it needs; a person decides once;
 // the requester cannot be an approver of their own money request; over-threshold amounts and
-// money flags always need two.
+// money flags always need two. An approval counts only while its approver holds the role it was given in (T-2124, `standing.ts`).
 import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
+import type { Standing } from './standing.ts';
 
 
 export type ApprovalKind = 'allowance_run' | 'payout' | 'flag_flip' | 'provider_binding' | 'ledger_correction' | 'fx_rate' | 'staff_grant' | 'institution_deposit' | 'credit_limit' | 'kyb_decision' | 'price_rule' | 'plan_version' | 'legal_publish' | 'zuz_staff_change' | 'risk_tier_change' | 'fx_conversion_end' | 'addon_resolution';
@@ -66,14 +67,20 @@ export interface DecideOptions {
    * (a later decide without a tx marks it expired).
    */
   tx?: SqlClient;
-  /** Runs on the locked row after the role rules and before the decision is written; a thrown DomainError rolls the decision back. */
+  /**
+   * Runs on the locked row after the role rules and before the decision is written; a thrown DomainError rolls the decision back. The
+   * row's `approvals` are the earlier ones that count, so `row.approvals + 1 >= row.required` says this approval completes the request.
+   */
   check?: (row: ApprovalRequest, tx: SqlClient) => Promise<void>;
 }
 
 export class ApprovalService {
   private readonly db: Database;
-  constructor(db: Database) {
+  private readonly standing: Standing | undefined;
+  /** `standing` says whose approvals count; every place that runs the service passes one (`standing.test.ts` holds that). */
+  constructor(db: Database, standing?: Standing) {
     this.db = db;
+    this.standing = standing;
   }
 
   /**
@@ -168,15 +175,23 @@ export class ApprovalService {
       // reject, only another person decides.
       if (r.kind === 'risk_tier_change' && (by.role !== 'compliance' || by.partyId === r.payload['partyId'])) throw new DomainError('FORBIDDEN', 'Only compliance, and never the member concerned, decides a risk level change');
       if (r.kind === 'risk_tier_change' && by.partyId === r.requested_by && (decision === 'reject' || r.approvals > 0)) throw new DomainError('FORBIDDEN', 'A different compliance person decides a risk level change');
-      if (opts.check) await opts.check(toRequest(r), tx);
+      // Whose approvals count is read only when this one could complete the request, and after the rules above, which read every decision.
+      let earlier = r.approvals;
+      let own = 1;
+      if (this.standing && decision === 'approve' && r.required >= 2 && r.approvals + 1 >= r.required) {
+        const given = await tx.query<{ decided_by: string; role: string }>(`select decided_by, role from ops.approval_decision where request_id = $1 and decision = 'approve'`, [requestId]);
+        const held = await this.standing(tx, toRequest(r), [...given.rows.map((d) => ({ partyId: d.decided_by, role: d.role })), by]);
+        own = held.includes(by) ? 1 : 0;
+        earlier = held.length - own;
+      }
+      if (opts.check) await opts.check({ ...toRequest(r), approvals: earlier }, tx);
       // `on conflict`, not a caught unique violation: a Postgres error would abort the caller's transaction.
       const inserted = await tx.query('insert into ops.approval_decision (id, request_id, decided_by, role, decision, reason, at) values ($1, $2, $3, $4, $5, $6, $7) on conflict (request_id, decided_by) do nothing returning id', [uuidv7(now), requestId, by.partyId, by.role, decision, reason ?? null, now]);
       if (inserted.rows.length === 0) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This person already decided');
       if (decision === 'reject') {
         await tx.query(`update ops.approval_request set status = 'rejected', decided_at = $2 where id = $1`, [requestId, now]);
       } else {
-        const approvals = r.approvals + 1;
-        const status: ApprovalStatus = approvals >= r.required ? 'approved' : 'awaiting_second_approval';
+        const status: ApprovalStatus = earlier + own >= r.required ? 'approved' : 'awaiting_second_approval';
         await tx.query(`update ops.approval_request set status = $2, decided_at = case when $2 = 'approved' then $3 else decided_at end where id = $1`, [requestId, status, now]);
       }
       const after = await tx.query<Row>('select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = $2) as approvals from ops.approval_request r where r.id = $1', [requestId, 'approve']);
