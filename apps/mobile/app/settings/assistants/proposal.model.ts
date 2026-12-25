@@ -15,7 +15,7 @@ import { intlLocale, type CopyKey, type Locale } from '../../../src/i18n.ts';
 import { createStore, type Store } from '../../../src/model.ts';
 import { href } from '../../../src/navigation.ts';
 import type { Refusals } from '../../../src/refusals.ts';
-import { needsPasskey } from '../../card/card.model.ts';
+import { cardDigits, needsPasskey } from '../../card/card.model.ts';
 
 export interface Problem {
   key: CopyKey;
@@ -79,8 +79,11 @@ export function sentence(p: MemberIntent, locale: Locale): { key: CopyKey; vars:
     default: {
       const c = namedChange(p);
       if (!c) return { key: 'proposal.limitChange', vars: {} };
-      if (c.action === 'unfreeze') return { key: 'proposal.unfreeze', vars: { last4: c.cardLast4 } };
-      return { key: 'proposal.setLimit', vars: { last4: c.cardLast4, amount: fmt(fromWire(c.dailyLimit!), locale) } };
+      // The proposal carries no card status: the digits are the ones the answer has, if any.
+      const last4 = cardDigits({ last4: c.cardLast4 });
+      if (c.action === 'unfreeze') return last4 ? { key: 'proposal.unfreeze', vars: { last4 } } : { key: 'proposal.unfreeze.new', vars: {} };
+      const limit = fmt(fromWire(c.dailyLimit!), locale);
+      return last4 ? { key: 'proposal.setLimit', vars: { last4, amount: limit } } : { key: 'proposal.setLimit.new', vars: { amount: limit } };
     }
   }
 }

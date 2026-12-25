@@ -17,6 +17,7 @@ import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { PostgresAllowanceActivities } from './allowance/activities.ts';
 import { run, workflowId } from './allowance/workflow.ts';
 import { signedUp } from '../test-accounts.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -74,7 +75,7 @@ beforeAll(async () => {
   const pair = await generateKeyPair('ES256');
   privateKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW, flags: new StaticFlags(undefined, { 'institutions.money': true, 'payouts.nium': true }) });
+  app = approvalsAsGiven(createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW, flags: new StaticFlags(undefined, { 'institutions.money': true, 'payouts.nium': true }) }));
   const s = app.services;
   activities = new PostgresAllowanceActivities(db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, () => NOW);
   financeToken = (await s.tokens.issue({ partyId: await signedUp(s.identity, FINANCE, ['org_finance']), deviceId: 'web', roles: ['org_finance'] })).accessToken;

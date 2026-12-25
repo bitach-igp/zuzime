@@ -1416,12 +1416,16 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2114](T-2114.md) | INS | A provider payment counts for one US fee only; seen on another fee it opens a case (after T-2105; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1541). |
 | [T-2118](T-2118.md) | INS | The allowance resume pass ends a per-diem payment that can no longer start, so its run finishes (after T-2112; reviewer-money) | REQ-INS-003, REQ-INS-029 | BUILT 2026-12-24 (#1546). |
 | [T-2119](T-2119.md) | UX | The Home and Settings state tests have the time they need on a loaded runner (after T-2056; reviewer) | REQ-UX-001 | BUILT 2026-12-24 (#1551). |
+| [T-2124](T-2124.md) | ADM | An approval counts only while its approver holds the role it was given in (reviewer-money) | REQ-ADM-002, REQ-INS-004, REQ-INS-020 | BUILT 2026-12-25 (#1567). |
 | [T-2150](T-2150.md) | LED | A ledger correction that takes money from a wallet is posted only while the wallet holds it (reviewer-money) | REQ-LED-001, REQ-ADM-002, REQ-CRD-003 | BUILT 2026-12-25 (#1562). |
 | [T-2130](T-2130.md) | P2P | One payer gets at most 20 payment-request texts in 24 hours, from everyone together (reviewer-money) | REQ-PAY-004 | BUILT 2026-12-25 (#1559). |
 | [T-2152](T-2152.md) | NOT | An unanswered money notice is asked again after growing waits (reviewer-money) | REQ-NOT-001, REQ-WAL-002 | BUILT 2026-12-25 (#1561). |
 | [T-2200](T-2200.md) | APP | The member app asks for no location (reviewer) | — | BUILT 2026-12-25 (#1560). |
 | [T-2127](T-2127.md) | P2P | A member in the recovery hold can claim a request link, and an account reads as active when the hold is over (reviewer-money) | REQ-AUTH-003, REQ-PAY-004 | BUILT 2026-12-25 (#1558). |
+| [T-2137](T-2137.md) | UX | The emergency screen opens when signed out (reviewer) | REQ-UX-001 | BUILT 2026-12-25 (#1568). |
 | [T-2131](T-2131.md) | MKT | The markers of help messages are kept for 12 months (reviewer-money) | REQ-MKT-001 | BUILT 2026-12-25 (#1566). |
 | [T-2122](T-2122.md) | CRD | Unfreezing a card and raising its limits wait out the 24-hour recovery hold: the API (reviewer-money) | REQ-AUTH-003, REQ-CRD-004, REQ-CRD-005 | BUILT 2026-12-25 (#1565). |
 | [T-2136](T-2136.md) | CMP | Transaction monitoring covers add-on orders (reviewer-money) | REQ-CMP-001, REQ-MKT-001 | BUILT 2026-12-25 (#1564). |
 | [T-2126](T-2126.md) | AGT | Account recovery ends open card-purchase proposals and approvals that were not used (reviewer-money) | REQ-AUTH-003, REQ-CRD-008 | READY 2026-12-25 (build-ready). |
+| [T-2214](T-2214.md) | UX | Help cases wait for a sign-in only while the app is in front (reviewer) | — | BUILT 2026-12-25 (#1569). |
+| [T-2138](T-2138.md) | CRD | The app shows an inactive physical card without its digits (reviewer) | REQ-CRD-009 | BUILT 2026-12-25 (#1571). |

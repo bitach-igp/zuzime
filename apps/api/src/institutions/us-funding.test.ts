@@ -15,6 +15,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { paymentReference } from './deposits.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let main: App;
@@ -86,11 +87,11 @@ beforeAll(async () => {
   const base = { db, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW, flags };
   const platform = await platformEntity(host, 'holder_platform_subaccounts Israel Global Pay, LLC');
   collectionAccount = (await sim(host).createSubAccount({ entityRef: platform, institutionId: uuidv7(NOW), idempotencyKey: 'collection-acct-0001' })).subAccountRef;
-  main = createApp({ ...base, registry: host.registry, signingKey: await generateSigningKey(), usBankingPlatformEntityRef: platform, usCollectionCounterpartyRef: 'cp_zuz', usCollectionAccountRef: collectionAccount });
+  main = approvalsAsGiven(createApp({ ...base, registry: host.registry, signingKey: await generateSigningKey(), usBankingPlatformEntityRef: platform, usCollectionCounterpartyRef: 'cp_zuz', usCollectionAccountRef: collectionAccount }));
   const pooledPlatform = await platformEntity(pooledHost, 'holder_platform_pooled Israel Global Pay, LLC');
   // Two simulator hosts in one database would mint the same ids, which the provider-id ownership check refuses: the pooled host starts later.
   for (let i = 0; i < 8; i++) await sim(pooledHost).createSubAccount({ entityRef: pooledPlatform, institutionId: uuidv7(NOW), idempotencyKey: `pad-${i}-0000` });
-  pooled = createApp({ ...base, registry: pooledHost.registry, signingKey: await generateSigningKey(), usBankingPlatformEntityRef: pooledPlatform, usCollectionCounterpartyRef: 'cp_zuz', usCollectionAccountRef: collectionAccount });
+  pooled = approvalsAsGiven(createApp({ ...base, registry: pooledHost.registry, signingKey: await generateSigningKey(), usBankingPlatformEntityRef: pooledPlatform, usCollectionCounterpartyRef: 'cp_zuz', usCollectionAccountRef: collectionAccount }));
   await db.query(`insert into org.institution (id, name, market) values ($1, 'Own Entity School', 'IL'), ($2, 'Sub Account School', 'IL'), ($3, 'Pooled School', 'IL'), ($4, 'Unlinked School', 'IL')`, [OWN, SUB, POOL, FRESH]);
   const staff = async (app: App, name: string, phone: string, inst: string, role: 'admin' | 'finance' | 'staff') => {
     await person(app, name, phone, ['member', `org_${role}`]);
