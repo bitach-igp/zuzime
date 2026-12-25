@@ -1,6 +1,7 @@
 // T-1752 (REQ-PAY-004): the texts of a payment request, end to end over PGlite and the simulators. One text to the payer when a request
 // arrives and one to the requester when it is declined; a paid request is told by the send's own `money.p2p_received`. A requester's
-// requests send at most REQUEST_TEXTS_PER_DAY arrival texts in any 24 hours. The answer of a call never depends on a text.
+// requests send at most REQUEST_TEXTS_PER_DAY arrival texts in any 24 hours, and one payer gets at most PAYER_TEXTS_PER_DAY in any
+// 24 hours from everyone together (T-2130). The answer of a call never depends on a text.
 // Creates at once on several connections are in requests.pg.test.ts: PGlite is one connection.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
@@ -18,7 +19,7 @@ import { staffFor } from '../test-staff.ts';
 import { runLoad } from '../wallet/loads.ts';
 import { HOLD_MS } from './holds.ts';
 import { SYSTEM_ACTOR } from './opt-out.ts';
-import { PaymentRequestNotices, REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE, REQUEST_TEXTS_PER_DAY } from './request-notices.ts';
+import { PaymentRequestNotices, PAYER_TEXTS_PER_DAY, REQUEST_DECLINED_TEMPLATE, REQUEST_RECEIVED_TEMPLATE, REQUEST_TEXTS_PER_DAY } from './request-notices.ts';
 import { MAX_PARTICIPANTS, payKey, REQUEST_TTL_MS, type PaymentRequestView, type SplitView } from './requests.ts';
 import { RECEIVED_TEMPLATE, runSend } from './send.ts';
 
@@ -427,11 +428,11 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       expect(texts(b, REQUEST_RECEIVED_TEMPLATE)).toHaveLength(REQUEST_TEXTS_PER_DAY);
       expect(texts(c)).toEqual([]);
       // Another requester has their own.
-      await ask(other, b);
-      expect(texts(b, REQUEST_RECEIVED_TEMPLATE)).toHaveLength(REQUEST_TEXTS_PER_DAY + 1);
+      await ask(other, c);
+      expect(texts(c)).toHaveLength(1);
       now = new Date(T0.getTime() + DAY);
       await ask(a, c);
-      expect(texts(c)).toHaveLength(1);
+      expect(texts(c)).toHaveLength(2);
     });
 
     it('a request made past the limit is never told: a retry after the window sends none, and a new request does', async () => {
@@ -464,7 +465,7 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       expect(texts(b)).toEqual([]);
     });
 
-    it('the count is read after the lock of the requester', async () => {
+    it('the counts are read after the lock of the requester and then that of the payer', async () => {
       const [a, b] = await pair();
       const seen: string[] = [];
       const transaction = db.transaction.bind(db);
@@ -472,8 +473,82 @@ describe('payment request notices (T-1752, REQ-PAY-004)', () => {
       await ask(a, b);
       const at = (part: string) => seen.findIndex((q) => q.includes(part));
       expect(at(`pg_advisory_xact_lock(hashtextextended('request-text:'`)).toBe(0);
-      expect(at('count(*)')).toBe(1);
-      expect(at('insert into ops.workflow_marker')).toBe(2);
+      expect(at(`pg_advisory_xact_lock(hashtextextended('request-text-payer:'`)).toBe(1);
+      expect(at('count(*)')).toBe(2);
+      expect(at('insert into ops.workflow_marker')).toBe(4);
+    });
+  });
+
+  describe('the texts one payer gets in 24 hours (T-2130)', () => {
+    const inbox = async (who: Member) => ((await call(who, 'GET', '/v1/requests')).body as { items: PaymentRequestView[] }).items.map((x) => x.id);
+    /** One request to `payer` from each of `n` new members. */
+    const askedByNew = async (payer: Member, n: number) => {
+      for (let i = 0; i < n; i += 1) await ask(await member(), payer);
+    };
+
+    it('is 20', () => {
+      expect(PAYER_TEXTS_PER_DAY).toBe(20);
+    });
+
+    it('20 requests from 20 people send 20 texts; the next sends none, is in the inbox and is never told; a text is possible again 24 hours after the first', async () => {
+      const payer = await member();
+      await askedByNew(payer, 1);
+      now = new Date(T0.getTime() + 60_000);
+      await askedByNew(payer, PAYER_TEXTS_PER_DAY - 1);
+      expect(texts(payer)).toHaveLength(PAYER_TEXTS_PER_DAY);
+
+      now = new Date(T0.getTime() + DAY - 1);
+      const [late, k] = [await member(), key()];
+      const past = await ask(late, payer, '5000', k);
+      expect(past.status).toBe('open');
+      expect(await inbox(payer)).toContain(past.id);
+      expect(texts(payer)).toHaveLength(PAYER_TEXTS_PER_DAY);
+
+      now = new Date(T0.getTime() + DAY);
+      expect((await ask(late, payer, '5000', k)).id).toBe(past.id);
+      expect(texts(payer)).toHaveLength(PAYER_TEXTS_PER_DAY);
+      // Only the first has left the window: one more text, and no second.
+      await askedByNew(payer, 2);
+      expect(texts(payer)).toHaveLength(PAYER_TEXTS_PER_DAY + 1);
+    });
+
+    it('a text past the limit of the requester does not use up that of the payer', async () => {
+      const [a, other, payer, b] = [await member(), await member(), await member(), await member()];
+      for (let i = 0; i < REQUEST_TEXTS_PER_DAY; i += 1) await ask(a, other);
+      for (let i = 0; i < 3; i += 1) await ask(a, payer);
+      expect(texts(payer)).toEqual([]);
+      for (let i = 0; i < PAYER_TEXTS_PER_DAY; i += 1) await ask(b, payer);
+      expect(texts(payer)).toHaveLength(PAYER_TEXTS_PER_DAY);
+    });
+
+    it('a text past the limit of the payer does not use up that of the requester', async () => {
+      const [a, full, b, fresh] = [await member(), await member(), await member(), await member()];
+      for (let i = 0; i < PAYER_TEXTS_PER_DAY; i += 1) await ask(b, full);
+      for (let i = 0; i < 3; i += 1) await ask(a, full);
+      expect(texts(full)).toHaveLength(PAYER_TEXTS_PER_DAY);
+      for (let i = 0; i < REQUEST_TEXTS_PER_DAY; i += 1) await ask(a, fresh);
+      expect(texts(fresh)).toHaveLength(REQUEST_TEXTS_PER_DAY);
+    });
+
+    it('a request whose first marker is already taken takes nothing from the payer on a retry', async () => {
+      const [a, payer, b, k] = [await member(), await member(), await member(), key()];
+      const post = () => call(a, 'POST', '/v1/requests', { payerPartyId: payer.id, amount: ils('5000') }, k);
+      vi.spyOn(PaymentRequestNotices.prototype, 'received').mockRejectedValueOnce(new Error('stopped'));
+      await post();
+      const { id } = (await db.query<{ id: string }>('select id from ops.payment_request where idempotency_key = $1', [k])).rows[0]!;
+      await db.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, claim) values ('request_text', $1, 1, $2, $3)`, [a.id, String(now.getTime()), id]);
+      expect((await post()).status).toBe(201);
+      expect(texts(payer)).toEqual([]);
+      for (let i = 0; i < PAYER_TEXTS_PER_DAY; i += 1) await ask(b, payer);
+      expect(texts(payer)).toHaveLength(PAYER_TEXTS_PER_DAY);
+    });
+
+    it('a payer who opted out gets none, whoever asks', async () => {
+      const payer = await member();
+      await app.services.phoneOptOuts.record(payer.phone, SYSTEM_ACTOR, now);
+      await askedByNew(payer, 3);
+      expect(texts(payer)).toEqual([]);
+      expect(await inbox(payer)).toHaveLength(3);
     });
   });
 

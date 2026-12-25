@@ -609,7 +609,8 @@ export class ClosureService {
    *    row takes the user row.
    *  - a ledger correction (`approvals/ledger-correction.ts`, T-1998) is such a posting: the `ops.transfer` row of the transfer its first journal
    *    belongs to, then the `card-hold:` advisory lock when that journal is a card hold's, then the balance rows. It takes no user row, and nothing
-   *    that holds a card hold's lock waits for a transfer row. Of a load it reads the refund too (T-2013), with no lock on it: whoever holds a
+   *    that holds a card hold's lock waits for a transfer row. Ahead of these it takes the `wallet:{id}` locks of the wallets it takes from, and
+   *    the second approval holds its `ops.approval_request` row before all of them (T-2150). Of a load it reads the refund too (T-2013), with no lock on it: whoever holds a
    *    load's row never waits for the row of a refund, so the submit of a refund, here and in load-closed.ts, may wait for the load's.
    *  - a load credit journal takes the member's `identity.user_account` `for share` (its guard), THEN the `ops.account_balance` rows in account-id
    *    order; this closure takes the user row `for update`, THEN the balance rows `for share` in account-id order. Both take the user row first, so

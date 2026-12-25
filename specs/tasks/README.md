@@ -1397,6 +1397,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2056](T-2056.md) | UX | Home goes from the four actions to recent activity; Pay out and the family rows are on Settings (after T-1946; reviewer-money) | REQ-UX-001 | phase 1 · CODED 2026-12-24 (#1542); the review is owed. Was: SLICED 2026-12-24. |
 | [T-2057](T-2057.md) | UX | The account screen keeps a held send and its cancel when the report cannot be read (after T-1739; reviewer-money) | REQ-WAL-008, REQ-PAY-003 | phase 1 · CODED 2026-12-25 (#1555); the review is owed. Was: SLICED 2026-12-24. |
 | [T-2058](T-2058.md) | WAL | A per-diem send's view and list do not name a recipient whose account is closed (after T-1737; reviewer-money) | REQ-WAL-008, REQ-PAY-001 | phase 1 · CODED 2026-12-25 (#1556); the review is owed. Was: SLICED 2026-12-25. |
+| [T-2059](T-2059.md) | WAL | A quote for adding money is the price the load charges (after T-0519; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1563); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |
 | [T-2103](T-2103.md) | INS | A purse payment of a fee is decided under the fee's lock, and one that is refused ends its transfer (after T-2012; reviewer-money) | REQ-INS-006, REQ-INS-023, REQ-LED-001 | phase 1 · BUILT 2026-12-24 (#1533). |
 | [T-2105](T-2105.md) | INS | Each US fee has a provider collection of its own, so two fees of one payer have two payment pages (after T-2002; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1532). |
@@ -1415,6 +1416,9 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2114](T-2114.md) | INS | A provider payment counts for one US fee only; seen on another fee it opens a case (after T-2105; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1541). |
 | [T-2118](T-2118.md) | INS | The allowance resume pass ends a per-diem payment that can no longer start, so its run finishes (after T-2112; reviewer-money) | REQ-INS-003, REQ-INS-029 | BUILT 2026-12-24 (#1546). |
 | [T-2119](T-2119.md) | UX | The Home and Settings state tests have the time they need on a loaded runner (after T-2056; reviewer) | REQ-UX-001 | BUILT 2026-12-24 (#1551). |
+| [T-2150](T-2150.md) | LED | A ledger correction that takes money from a wallet is posted only while the wallet holds it (reviewer-money) | REQ-LED-001, REQ-ADM-002, REQ-CRD-003 | BUILT 2026-12-25 (#1562). |
+| [T-2130](T-2130.md) | P2P | One payer gets at most 20 payment-request texts in 24 hours, from everyone together (reviewer-money) | REQ-PAY-004 | BUILT 2026-12-25 (#1559). |
+| [T-2152](T-2152.md) | NOT | An unanswered money notice is asked again after growing waits (reviewer-money) | REQ-NOT-001, REQ-WAL-002 | BUILT 2026-12-25 (#1561). |
 | [T-2200](T-2200.md) | APP | The member app asks for no location (reviewer) | — | BUILT 2026-12-25 (#1560). |
 | [T-2127](T-2127.md) | P2P | A member in the recovery hold can claim a request link, and an account reads as active when the hold is over (reviewer-money) | REQ-AUTH-003, REQ-PAY-004 | BUILT 2026-12-25 (#1558). |
 | [T-2131](T-2131.md) | MKT | The markers of help messages are kept for 12 months (reviewer-money) | REQ-MKT-001 | READY 2026-12-25 (build-ready). |
