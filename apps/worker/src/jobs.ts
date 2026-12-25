@@ -346,8 +346,19 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const drift = new DirectoryDrift({ db, audit: s.audit, flags: s.flags, port: () => (registry.bindingFor('org-idp', market) ? registry.resolve<OrgIdPPort>('org-idp', market) : undefined), deprovision: s.deprovision, metrics, clock });
   // Expired SSO markers (T-1125) and help-message markers past 12 months (T-2131): a table sweep, no provider and no flag.
   const ssoPurge = new SsoMarkerPurgeJob(db, clock);
+  const socialRevoker = new SocialTokenRevoker({ db, links: s.socialLinks, port: () => registry.resolve<FederatedIdPPort>('federated-idp', market) });
   // Closure steps owed (T-1350): the same revoker, erasure, audit, identity, tokens and approvals the closure service runs with, from the app's own services.
-  const closureMend = new ClosureMendJob({ db, audit: s.audit, identity: s.identity, tokens: s.tokens, approvals: s.approvals, revoker: new SocialTokenRevoker({ db, links: s.socialLinks, port: () => registry.resolve<FederatedIdPPort>('federated-idp', market) }), erasure: s.erasure, flags: s.flags }, clock);
+  const closureMend = new ClosureMendJob({ db, audit: s.audit, identity: s.identity, tokens: s.tokens, approvals: s.approvals, revoker: socialRevoker, erasure: s.erasure, flags: s.flags }, clock);
+  // The same job sweeps the Apple tokens that wait for their revoke (T-2169), whether the sign-in flag is on or not. Each part runs whatever
+  // the other did; the first error is rethrown once both are done.
+  const closureAndSocial = async () => {
+    const [mend] = await Promise.allSettled([closureMend.run()]);
+    const [social] = await Promise.allSettled([socialRevoker.sweep(clock())]);
+    if (mend.status === 'rejected') throw mend.reason;
+    if (social.status === 'rejected') throw social.reason;
+    // The errors of both at the top level, where the scheduler's log line takes its counts from.
+    return { ...mend.value, social: social.value, errors: mend.value.errors + social.value.errors };
+  };
   const providerOf = (capability: string): string => registry.bindingFor(capability, market)?.provider ?? 'simulator';
   // eSIM fulfilment (T-1832): this market's paid orders, through its own `esim` binding, read when the run starts. Buying follows the API's flags; refunds and cases run whatever they say.
   const addonFulfil = () => new EsimFulfiller(db, s.orders, { provider: providerOf('esim'), port: registry.resolve<EsimPort>('esim', market) }, s.flags, market).run(clock());
@@ -444,7 +455,7 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     { name: 'directory-drift', scope: 'market', everyMs: DRIFT_CYCLE_MS, run: () => drift.run() },
     { name: 'founding-alert', scope: 'club', everyMs: FOUNDING_ALERT_CYCLE_MS, run: () => foundingAlert.run() },
     { name: 'sso-marker-purge', scope: 'club', everyMs: SSO_PURGE_CYCLE_MS, run: () => ssoPurge.run() },
-    { name: 'closure-mend', scope: 'club', everyMs: CLOSURE_MEND_CYCLE_MS, run: () => closureMend.run() },
+    { name: 'closure-mend', scope: 'club', everyMs: CLOSURE_MEND_CYCLE_MS, run: closureAndSocial },
     { name: 'per-diem-notices', scope: 'market', everyMs: PER_DIEM_NOTICES_CYCLE_MS, run: () => perDiemNotices.run() },
     { name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS, run: allowanceAndFees },
     { name: 'per-diem-moves', scope: 'market', everyMs: PER_DIEM_MOVES_CYCLE_MS, run: () => perDiemMoves.run() },

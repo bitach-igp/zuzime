@@ -569,6 +569,8 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
 
   const cases = async (partyId: string) =>
     (await db.query<{ dedupe_key: string; status: string; payload: { provider: string } }>(`select dedupe_key, status, payload from ops.case where kind = 'apple_revoke_failed' and payload->>'partyId' = $1 order by opened_at, id`, [partyId])).rows;
+  /** The tokens of a member that wait for a new try (T-2169). */
+  const kept = async (partyId: string) => Number((await db.query<{ n: string }>('select count(*) as n from identity.social_revocation where party_id = $1', [partyId])).rows[0]!.n);
   const sealed = async (partyId: string) => (await app.services.identity.findFederatedToken(partyId, 'apple'))!;
   const hashOf = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
@@ -638,31 +640,30 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
     const real = idp().revoke.bind(idp());
     const atRevoke: unknown[] = [];
     const revoke = vi.spyOn(idp(), 'revoke').mockImplementationOnce(async (...args) => {
-      atRevoke.push(await m.links(), (await cases(m.partyId)).map((c) => c.status));
+      atRevoke.push(await m.links(), await kept(m.partyId));
       return real(...args);
     });
     await m.recover();
     expect(revoke.mock.calls).toEqual([['apple', 'apple-token-success', key]]);
-    // The link is already gone and the case is already there when the provider is called.
-    expect(atRevoke).toEqual([[], ['open']]);
-    expect((await cases(m.partyId)).map((c) => c.status)).toEqual(['resolved']);
+    // The link is already gone and the token is already kept when the provider is called.
+    expect(atRevoke).toEqual([[], 1]);
+    expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 0]);
     revoke.mockRestore();
   });
 
-  it('a failed Apple revoke leaves one open case and the recovery stands', async () => {
+  it('an Apple revoke with no answer keeps the token and the recovery stands', async () => {
     const m = await member();
     await m.link();
-    const revoke = vi.spyOn(idp(), 'revoke').mockRejectedValueOnce(new FederatedIdPError('PROVIDER_UNAVAILABLE', 'down'));
+    const revoke = vi.spyOn(idp(), 'revoke').mockRejectedValue(new FederatedIdPError('PROVIDER_UNAVAILABLE', 'down'));
     const done = await m.recover();
     expect(done.tokens).toBeDefined();
     expect(await m.links()).toEqual([]);
-    const open = await cases(m.partyId);
-    expect(open.map((c) => [c.status, c.payload.provider])).toEqual([['open', 'apple']]);
-    expect(JSON.stringify(open)).not.toContain('apple-token');
+    expect(revoke).toHaveBeenCalledTimes(3);
+    expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 1]);
     revoke.mockRestore();
   });
 
-  it('a stop between the commit and the revoke leaves one open case and the recovery stands', async () => {
+  it('a stop between the commit and the revoke keeps the token and the recovery stands', async () => {
     const m = await member();
     await m.link();
     const stop = vi.spyOn(SocialTokenRevoker.prototype, 'revokeEnded').mockRejectedValueOnce(new Error('process stopped'));
@@ -670,7 +671,7 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
     stop.mockRestore();
     expect(await m.links()).toEqual([]);
     expect((await app.services.identity.findUser(m.partyId))!.status).toBe('restricted');
-    expect((await cases(m.partyId)).map((c) => c.status)).toEqual(['open']);
+    expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 1]);
   });
 
   it('an account with no link, and an Apple link with no stored token, recover with no revoke and no case', async () => {
@@ -695,7 +696,7 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
     await m.recover();
     expect(revoke.mock.calls.map((c) => c[1])).toEqual(['apple-token-first', 'apple-token-second']);
     expect(new Set(revoke.mock.calls.map((c) => c[2])).size).toBe(2);
-    expect((await cases(m.partyId)).map((c) => c.status)).toEqual(['resolved', 'resolved']);
+    expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 0]);
     revoke.mockRestore();
   });
 
@@ -707,11 +708,11 @@ describe('recovery ends the links (T-1917, TST-AUTH-013)', () => {
     const spies = [
       ...(['log', 'info', 'warn', 'error', 'debug', 'trace'] as const).map((k) => vi.spyOn(console, k).mockImplementation(keep)),
       ...[process.stdout, process.stderr].map((out) => vi.spyOn(out, 'write').mockImplementation((chunk: unknown) => (keep(String(chunk)), true))),
-      vi.spyOn(idp(), 'revoke').mockRejectedValueOnce(new FederatedIdPError('PROVIDER_UNAVAILABLE', 'down: apple-token-unlogged')),
+      vi.spyOn(idp(), 'revoke').mockRejectedValue(new FederatedIdPError('PROVIDER_UNAVAILABLE', 'down: apple-token-unlogged')),
     ];
     try {
       await m.recover();
-      expect(idp().revoke).toHaveBeenCalledTimes(1);
+      expect(idp().revoke).toHaveBeenCalledTimes(3);
     } finally {
       for (const spy of spies) spy.mockRestore();
     }

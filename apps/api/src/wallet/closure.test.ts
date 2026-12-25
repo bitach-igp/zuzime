@@ -1051,7 +1051,7 @@ describe('T-0692: closing revokes the Apple token', () => {
     spy.mockRestore();
   });
 
-  it('a revoke failure does not block the closure: one case, no token in it, and the token is erased', async () => {
+  it('a revoke with no answer does not block the closure: the link ends, and after the last try one case with no token in it', async () => {
     const m = await register('+12125550405');
     await linkApple(m.partyId);
     const logs = [vi.spyOn(console, 'log'), vi.spyOn(console, 'error'), vi.spyOn(console, 'warn'), vi.spyOn(console, 'info')];
@@ -1060,13 +1060,16 @@ describe('T-0692: closing revokes the Apple token', () => {
     expect(r.body).toMatchObject({ state: 'closed' });
     expect(JSON.stringify(r.body)).not.toContain(TOKEN);
     expect(await tokenRows(m.partyId)).toBe(0);
-    const rows = await cases(m.partyId);
-    expect(rows).toEqual([{ kind: 'apple_revoke_failed', severity: 'high', payload: { partyId: m.partyId, provider: 'apple', failure: 'PROVIDER_UNAVAILABLE' } }]);
-    expect(JSON.stringify(rows)).not.toContain(TOKEN);
-    // A second close finds no token and opens no second case.
+    expect(await cases(m.partyId)).toEqual([]);
+    // A second close finds no token and asks no more.
     await app.services.closure.close(m.partyId, NOW);
-    expect(spy).toHaveBeenCalledTimes(1);
-    expect(await cases(m.partyId)).toHaveLength(1);
+    expect(spy).toHaveBeenCalledTimes(3);
+    const revoker = new SocialTokenRevoker({ db, links: app.services.socialLinks, port: () => host.simulators['federated-idp'] });
+    const later = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
+    for (const at of [10, 70, 430]) await revoker.sweep(later(at));
+    const rows = await cases(m.partyId);
+    expect(rows).toEqual([{ kind: 'apple_revoke_failed', severity: 'high', payload: { partyId: m.partyId, provider: 'apple', failure: 'PROVIDER_UNAVAILABLE', lastTriedAt: later(430).toISOString() } }]);
+    expect(JSON.stringify(rows)).not.toContain(TOKEN);
     for (const l of logs) {
       expect(JSON.stringify(l.mock.calls)).not.toContain(TOKEN);
       l.mockRestore();
