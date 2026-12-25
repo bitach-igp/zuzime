@@ -17,9 +17,11 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { IntentService } from '../intents/service.ts';
 import { TransferService } from '../transfers/service.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
+import { CardService } from '../cards/service.ts';
 import { McpTokenValidator } from './auth.ts';
 import { allowedRedirectUri, cimdFetcher, CimdRegistry } from './cimd.ts';
 import { McpGateway } from './gateway.ts';
+import { toolContext as cardToolContext } from './http.ts';
 import { metadataUrl, protectedResourceMetadata } from './metadata.ts';
 import type { ToolContext } from './tools/registry.ts';
 
@@ -29,6 +31,7 @@ const CLIENT = 'https://assistant.example/.well-known/oauth-client';
 let db: TestDatabase;
 let key: { privateKey: CryptoKey; publicKey: CryptoKey };
 let gateway: McpGateway;
+let validator: McpTokenValidator;
 let intents: IntentService;
 const member = uuidv7();
 const grantId = uuidv7();
@@ -70,7 +73,7 @@ beforeAll(async () => {
   db = await createTestDatabase();
   key = await generateKeyPair('ES256', { extractable: true });
   const jwk = await exportJWK(key.publicKey);
-  const validator = new McpTokenValidator(db, { jwks: { keys: [{ ...jwk, kid: 'k1', alg: 'ES256', use: 'sig' }] }, issuer: AS }, RESOURCE);
+  validator = new McpTokenValidator(db, { jwks: { keys: [{ ...jwk, kid: 'k1', alg: 'ES256', use: 'sig' }] }, issuer: AS }, RESOURCE);
   const repo = new InMemoryIdentityRepository();
   intents = new IntentService(db, new TransferService(db), new StepUpService(new AuthSimulator(), repo, { now: () => now }), { p2p: { send: () => Promise.reject(new Error('approval is not exercised here')) }, loads: { request: () => Promise.reject(new Error('approval is not exercised here')) }, cards: { forParty: async () => [{ id: uuidv7(), type: 'virtual', status: 'frozen', last4: '0001', controls: { blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } }, lockedByFunder: [], tokens: [] }], setStatus: () => Promise.reject(new Error('approval is not exercised here')), updateControls: () => Promise.reject(new Error('approval is not exercised here')) } }, new StaticFlags());
   gateway = new McpGateway({ resource: RESOURCE, authorizationServers: [AS] }, db, validator, toolContext);
@@ -135,6 +138,30 @@ describe('/mcp specifics', () => {
     expect(providerCalls).toEqual([{ credential: 'service-account' }]);
     const audit = await db.query<{ client_id: string; tool: string; status: number }>('select client_id, tool, status from agent.call where grant_id = $1 order by id desc limit 1', [grantId]);
     expect(audit.rows[0]).toEqual({ client_id: CLIENT, tool: 'list_transactions', status: 200 });
+  });
+
+  it('get_card_status leaves out the digits of a card not yet activated, and answers them once it is (TST-CRD-009)', async () => {
+    const cards = new CardService(db, {} as never, {} as never, new StaticFlags());
+    const unused = () => Promise.reject(new Error('not exercised here'));
+    const over = new McpGateway({ resource: RESOURCE, authorizationServers: [AS] }, db, validator, (at) =>
+      cardToolContext({ accounts: { listAccountsBody: unused }, cards, intents: { propose: unused }, transactions: { page: unused, reversedAmong: unused }, esimUsage: unused }, at));
+    const owner = uuidv7();
+    const grant = uuidv7();
+    await db.query(`insert into agent.grant (id, client_id, party_id, scopes, status, created_at) values ($1, $2, $3, $4, 'active', now())`, [grant, CLIENT, owner, ['card:status:read']]);
+    const cardId = uuidv7();
+    await db.query(
+      `insert into cards.card (id, party_id, processor, processor_card_id, cardholder_id, type, status, last4, currency, controls, workflow_id, issued_at, updated_at)
+       values ($1, $2, 'simulator', 'mcp:digits', 'ch_mcp', 'physical', 'inactive', '7391', 'USD', $3, 'mcp:digits', $4, $4)`,
+      [cardId, owner, JSON.stringify({ blockedMccs: [], atm: false, online: true, agentPurchases: { mode: 'off' } }), now],
+    );
+    const token = await tokenFor(['card:status:read'], { sub: owner, grantId: grant });
+    const answer = () => over.call(`Bearer ${token}`, { name: 'get_card_status', arguments: {} }, { now });
+    const inactive = await answer();
+    expect(inactive).toMatchObject({ status: 200, body: { data: { id: cardId, status: 'inactive' } } });
+    expect((inactive.body as { data: object }).data).not.toHaveProperty('last4');
+    expect(JSON.stringify(inactive.body).replaceAll(cardId, '')).not.toContain('7391');
+    await db.query(`update cards.card set status = 'active' where id = $1`, [cardId]);
+    expect(await answer()).toMatchObject({ status: 200, body: { data: { id: cardId, status: 'active', last4: '7391' } } });
   });
 
   it('revoking the grant makes the next call 401 (TST-AGT-008)', async () => {

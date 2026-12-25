@@ -9176,12 +9176,12 @@ components:
           type: array
           items:
             type: object
-            required: [id, type, status, last4, lockedByFunder]
+            required: [id, type, status, lockedByFunder]
             properties:
               id: { type: string, format: uuid }
               type: { type: string, enum: [virtual, physical] }
               status: { type: string }
-              last4: { type: string }
+              last4: { type: string, description: "Absent while the card is inactive (not yet activated)" }
               lockedByFunder: { type: array, items: { type: string } }
     MembershipRequest:
       type: object
@@ -9915,11 +9915,11 @@ components:
     FunderCard:
       type: object
       additionalProperties: false
-      required: [id, status, last4, controls, lockedByFunder]
+      required: [id, status, controls, lockedByFunder]
       properties:
         id: { type: string, format: uuid }
         status: { type: string, enum: [inactive, active, frozen, closed] }
-        last4: { type: string }
+        last4: { type: string, description: "Absent while the card is inactive (not yet activated)" }
         controls:
           type: object
           additionalProperties: false
@@ -9932,12 +9932,12 @@ components:
         lockedByFunder: { type: array, items: { type: string } }
     Card:
       type: object
-      required: [id, type, status, last4, controls, lockedByFunder, tokens]
+      required: [id, type, status, controls, lockedByFunder, tokens]
       properties:
         id: { type: string, format: uuid }
         type: { type: string, enum: [virtual, physical] }
         status: { type: string, enum: [inactive, active, frozen, closed] }
-        last4: { type: string }
+        last4: { type: string, description: "Absent while the card is inactive (not yet activated); answered once it is active" }
         controls: { $ref: "#/components/schemas/CardControls" }
         lockedByFunder: { type: array, items: { type: string }, description: Control keys the funder set; disabled for the member with a reason (REQ-CRD-005) }
         tokens:
@@ -10564,10 +10564,10 @@ components:
             member's own card. Everything the assistant wrote stays in `untrusted`. Absent when the stored
             proposal names no known change or no card of this member, and while it waits on a card that is
             closed: it cannot be approved then.
-          required: [action, cardLast4, lockedByFunder]
+          required: [action, lockedByFunder]
           properties:
             action: { type: string, enum: [unfreeze, set_daily_limit] }
-            cardLast4: { type: string, pattern: "^[0-9A-Za-z_]{4}$", description: "The last four characters of the card the proposal names, digits on a real card" }
+            cardLast4: { type: string, pattern: "^[0-9A-Za-z_]{4}$", description: "The last four characters of the card the proposal names, digits on a real card. Absent while that card is inactive (not yet activated)" }
             dailyLimit: { $ref: "#/components/schemas/Money", description: "set_daily_limit only: the proposed limit. It replaces the current one and binds spending in its own currency only" }
             currentDailyLimit: { $ref: "#/components/schemas/Money", description: "set_daily_limit while pending: the card's daily limit as of now; absent when the card has none" }
             lockedByFunder: { type: boolean, description: "The funder set the daily limit, so approval would be refused. Always false for an unfreeze" }
