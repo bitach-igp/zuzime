@@ -3,8 +3,9 @@
 // finds no card number.
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
-import { CardIssuingError, SIM_OTP_CODE, SimPasskeyDevice, type CardIssuingPort, type CardIssuingSimulator } from '@zuz/ports';
+import { CardIssuingError, SIM_OTP_CODE, SimPasskeyDevice, fixedClock, type AdvanceableClock, type CardIssuingPort, type CardIssuingSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -258,5 +259,150 @@ describe('replace a closed virtual card (T-1777, TST-CRD-001)', () => {
     expect((await sim().getCard(row.processor_card_id)).controls).toEqual({ dailyLimit: { minor: 50_000n, currency: 'ILS' }, blockedMccs: ['7995'], atm: false, online: false, agentPurchases: 'off' });
     expect(await patch(m, id, { dailyLimit: { minor: '90000', currency: 'ILS' } }, 'member-try-1')).toMatchObject({ status: 403, body: { lockedByFunder: ['dailyLimit'] } });
     expect((await patch(funder, id, { dailyLimit: { minor: '60000', currency: 'ILS' } }, 'funder-lock-2')).status).toBe(200);
+  });
+});
+
+// T-2122 (REQ-AUTH-003, REQ-CRD-004/005): in the 24 hours after a recovery a card is not unfrozen and its limits are not raised.
+describe('a card in the recovery hold (T-2122, TST-CRD-004, TST-CRD-005)', () => {
+  const ils = (minor: string) => ({ minor, currency: 'ILS' });
+  let clock: AdvanceableClock;
+  let held: App;
+  let phones = 0;
+  const sim = () => host.registry.resolve<CardIssuingPort>('card-issuing', 'IL') as CardIssuingSimulator;
+  beforeAll(async () => {
+    clock = fixedClock(NOW.toISOString()) as AdvanceableClock;
+    held = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => clock.now(), flags: new StaticFlags(undefined, { 'card.virtual': true }) });
+    const s = held.services;
+    await s.plans.ensurePlan('club', 'Zuz');
+    await s.plans.createVersion({ planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A signed-in member with a fresh step-up; `withCard` approves them for T2, which issues a virtual card. */
+  async function person(withCard = true) {
+    const s = held.services;
+    const phone = `+97250400${String(++phones).padStart(4, '0')}`;
+    const deviceId = `phone-${phones}`;
+    let device = new SimPasskeyDevice();
+    const otp = async (purpose: 'register' | 'recovery') => (await s.otp.verify({ otpId: (await s.otp.start({ phone, locale: 'en' })).otpId, code: SIM_OTP_CODE, purpose })).otpSessionToken!;
+    const enrol = { otpSessionToken: await otp('register'), deviceId, deviceName: 'Phone' };
+    const first = await s.passkeys.register(enrol);
+    let tokens = (await s.passkeys.register({ ...enrol, response: await device.register(first.options!) })).tokens!;
+    let stepUp = '';
+    const signedIn = async () => {
+      const principal = await s.tokens.verifyAccess(tokens.accessToken);
+      stepUp = (await s.stepUp.complete(principal, await device.authenticate((await s.stepUp.start(principal)).options))).stepUpToken;
+      return principal.partyId;
+    };
+    const party = await signedIn();
+    if (withCard) {
+      const kyc = await s.kyc.start(party, 'T2', `kyc-${party}`, clock.now());
+      await dispatch(held, { method: 'POST', url: '/v1/hooks/kyc', headers: { 'x-sim-signature': 'sim' }, rawBody: JSON.stringify({ eventId: `evt-${party}`, sessionId: kyc.sessionId, status: 'approved' }), now: clock.now() });
+    }
+    const send = (method: string, url: string, headers: Record<string, string> = {}, body?: unknown) =>
+      dispatch(held, { method, url: `/v1${url}`, headers: { authorization: `Bearer ${tokens.accessToken}`, ...headers }, rawBody: body === undefined ? '' : JSON.stringify(body), now: clock.now() });
+    let keys = 0;
+    const key = () => `hold-${deviceId}-${++keys}`;
+    return {
+      party,
+      send,
+      cardId: async () => (await s.cards.forParty(party))[0]!.id,
+      patch: (id: string, body: unknown, k = key()) => send('PATCH', `/cards/${id}/controls`, { 'idempotency-key': k }, body),
+      status: (id: string, status: string, withStepUp = true) => send('POST', `/cards/${id}/status`, { 'idempotency-key': key(), ...(withStepUp ? { 'x-step-up': stepUp } : {}) }, { status }),
+      /** OTP recovery onto a new passkey: every token from here carries the hold. */
+      async recover() {
+        device = new SimPasskeyDevice();
+        const input = { otpSessionToken: await otp('recovery'), deviceId, deviceName: 'Phone' };
+        const { options } = await s.recovery.recover(input);
+        tokens = (await s.recovery.recover({ ...input, response: await device.register(options!) })).tokens!;
+        await signedIn();
+      },
+      /** The same session once the clock has moved on: a new access token and step-up. */
+      async resume() {
+        tokens = await s.tokens.refresh(tokens.refreshToken, deviceId);
+        await signedIn();
+      },
+    };
+  }
+  const row = async (id: string) => (await db.query<{ status: string; controls: unknown }>(`select status, controls from cards.card where id = $1`, [id])).rows[0]!;
+  const issuerSpies = () => [vi.spyOn(sim(), 'setStatus'), vi.spyOn(sim(), 'updateControls')];
+  const refusal = { status: 403, body: { code: 'RECOVERY_HOLD', restrictedUntil: expect.any(String) } };
+  const RAISES = {
+    'a higher daily limit': { dailyLimit: ils('2001') },
+    'a higher monthly limit': { monthlyLimit: ils('5001') },
+    'the daily limit taken away': { dailyLimit: null },
+    'the monthly limit taken away': { monthlyLimit: null },
+    'the daily limit in another currency': { dailyLimit: { minor: '1', currency: 'USD' } },
+    'a lower daily limit beside a higher monthly one': { dailyLimit: ils('100'), monthlyLimit: ils('5001') },
+    'a raise beside another control': { dailyLimit: ils('2001'), online: false },
+  };
+
+  it('the owner: unfreeze and every raise answer 403 without reaching the issuer; freeze, lower and read work; after the hold all work', async () => {
+    const owner = await person();
+    const id = await owner.cardId();
+    expect((await owner.patch(id, { dailyLimit: ils('1000'), monthlyLimit: ils('5000') })).status).toBe(200);
+    expect((await owner.status(id, 'frozen')).status).toBe(200);
+    const first = await owner.patch(id, { dailyLimit: ils('2000') }, 'raise-before-hold');
+    expect(first.status).toBe(200);
+    await owner.recover();
+
+    // The repeat of a raise that went through before the hold.
+    const repeat = await owner.patch(id, { dailyLimit: ils('2000') }, 'raise-before-hold');
+    expect([repeat.status, repeat.body]).toEqual([200, first.body]);
+
+    const before = await row(id);
+    const spies = issuerSpies();
+    expect(await owner.status(id, 'active', false)).toMatchObject({ status: 401, body: { code: 'STEP_UP_REQUIRED' } });
+    expect(await owner.status(id, 'active')).toMatchObject(refusal);
+    for (const [name, patch] of Object.entries(RAISES)) expect(await owner.patch(id, patch), name).toMatchObject(refusal);
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    expect(await row(id)).toEqual(before);
+
+    expect(await owner.patch(id, { dailyLimit: ils('900'), monthlyLimit: ils('4000') })).toMatchObject({ status: 200, body: { controls: { dailyLimit: ils('900'), monthlyLimit: ils('4000') } } });
+    expect((await owner.patch(id, { online: false })).status).toBe(200);
+    expect((await owner.status(id, 'frozen', false)).status).toBe(200);
+    expect((await owner.send('GET', `/cards/${id}`)).status).toBe(200);
+
+    clock.advance(RECOVERY_HOLD_MS);
+    await owner.resume();
+    expect(await owner.status(id, 'active')).toMatchObject({ status: 200, body: { status: 'active' } });
+    expect(await owner.patch(id, { dailyLimit: ils('3000'), monthlyLimit: null })).toMatchObject({ status: 200, body: { controls: { dailyLimit: ils('3000') } } });
+  });
+
+  it('the owner in the hold sets a first limit, freezes and closes', async () => {
+    const owner = await person();
+    const id = await owner.cardId();
+    await owner.recover();
+    expect(await owner.patch(id, { dailyLimit: ils('1000') })).toMatchObject({ status: 200, body: { controls: { dailyLimit: ils('1000') } } });
+    expect(await owner.status(id, 'frozen', false)).toMatchObject({ status: 200, body: { status: 'frozen' } });
+    expect(await owner.status(id, 'closed')).toMatchObject({ status: 200, body: { status: 'closed' } });
+  });
+
+  it('a funder whose own account is in the hold: the same, on the card they pay for', async () => {
+    const owner = await person();
+    const funder = await person(false);
+    await held.services.memberships.create({ idempotencyKey: `m:${owner.party}`, memberPartyId: owner.party, funderPartyId: funder.party, funderEmail: 'f@example.com', planCode: 'club' }, clock.now());
+    const id = await owner.cardId();
+    expect((await funder.patch(id, { dailyLimit: ils('1000'), monthlyLimit: ils('5000') })).status).toBe(200);
+    expect((await owner.status(id, 'frozen')).status).toBe(200);
+    await funder.recover();
+
+    const before = await row(id);
+    const spies = issuerSpies();
+    expect(await funder.status(id, 'active')).toMatchObject(refusal);
+    expect(await funder.patch(id, { dailyLimit: ils('1001') })).toMatchObject(refusal);
+    expect(await funder.patch(id, { monthlyLimit: null })).toMatchObject(refusal);
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    expect(await row(id)).toEqual(before);
+
+    expect((await funder.patch(id, { dailyLimit: ils('900') })).status).toBe(200);
+    expect((await funder.status(id, 'frozen', false)).status).toBe(200);
+    expect((await funder.send('GET', `/cards/${id}/controls`)).status).toBe(200);
+
+    clock.advance(RECOVERY_HOLD_MS);
+    await funder.resume();
+    expect(await funder.status(id, 'active')).toMatchObject({ status: 200, body: { status: 'active' } });
+    expect((await funder.patch(id, { dailyLimit: ils('1001'), monthlyLimit: null })).status).toBe(200);
+    expect(await row(id)).toMatchObject({ status: 'active', controls: { dailyLimit: ils('1001') } });
   });
 });
