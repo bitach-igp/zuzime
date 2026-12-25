@@ -3,7 +3,7 @@
 // the id in its address (T-1836): the activation code is held in memory only, never logged and never put in a route. Usage is read
 // from the order, by its id (T-1837).
 import { fromWire, type Money } from '@zuz/domain';
-import { definiteRefusal, errorIs, within, type AddonOrder, type AddonOrderDetail, type CatalogueItem, type ClubApi, type EsimUsageApi } from '../../src/api.ts';
+import { definiteRefusal, errorIs, within, type AddonOrder, type AddonOrderDetail, type CatalogueItem, type ClubApi } from '../../src/api.ts';
 import { supportsOneTapInstall, type Device } from '../../src/device.ts';
 import { unitName, type CopyKey } from '../../src/i18n.ts';
 import type { Opener } from '../../src/linking.ts';
@@ -96,8 +96,6 @@ export interface EsimState {
 
 export interface EsimDeps {
   club: ClubApi;
-  /** Read by ICCID. No screen calls it since usage is read from the order (T-1837). */
-  esim?: EsimUsageApi;
   device: Device;
   opener: Opener;
   router: Router;

@@ -60,6 +60,11 @@ export const AUTH_EVENT_WINDOW_MS = 7 * 86_400_000;
 export const AUTH_EVENT_MAX_ATTEMPTS = 8;
 /** The wait after the n-th failed try: 1 minute, doubling, at most 1 hour. */
 export const authEventBackoffMs = (attempt: number): number => Math.min(60_000 * 2 ** (attempt - 1), 3_600_000);
+/**
+ * The push key of an event names the device's token (a hash). A new-device or added-passkey event asked for before this time keeps the key it had, the
+ * event and the device only, until it ends (T-2175). Such events have all left the window a week after it.
+ */
+const TOKEN_KEYS_FROM = Date.parse('2026-12-26T00:00:00Z');
 /** How far behind the window the expiry check looks: an event that left it while the worker was down longer than this is not counted. */
 const EXPIRY_LOOKBACK_MS = 86_400_000;
 
@@ -227,14 +232,14 @@ export class AuthEventDelivery {
 
   /**
    * Sends the alert to every other device of the member with a push token; the device that signed in is never told about itself. A changed
-   * sign-in method (T-1917) and a removed passkey (T-2008) go to every device with a push token, and their key also names the token (a hash).
+   * sign-in method (T-1917) and a removed passkey (T-2008) go to every device with a push token.
    * Returns the number of devices the provider accepted.
    * - A thrown error (the provider unreachable) fails the whole event, which is retried with backoff.
    * - A `failed` result with RATE_LIMITED or PROVIDER_UNAVAILABLE is transient: the other devices are still tried, then the event fails
    *   (TransientDeliveryError) and is retried with backoff.
    * - Any other `failed` result (INVALID_RECIPIENT, UNSUBSCRIBED) is that device's final answer: not counted, not retried.
-   * Keys: the port is idempotent by key, so a device is first asked under `auth-event:{event}:{device hash}`; a device already sent answers
-   * its cached result and is not alerted again. Only a device whose answer under that key is a transient failure is asked again, under
+   * Keys: the port is idempotent by key, so a device is first asked under `auth-event:{event}:{device hash}:{token hash}` (see
+   * `TOKEN_KEYS_FROM`); a device already sent answers its cached result and is not alerted again, and one with a new token is asked anew. Only a device whose answer under that key is a transient failure is asked again, under
    * `…:r1`, then `…:r2`, up to the number of tries already recorded, stopping at the first answer that is not transient. Each suffix is used
    * at most once per device: a device that succeeded under `…:r1` answers that cached success on every later try and never gets a second alert.
    */
@@ -242,13 +247,14 @@ export class AuthEventDelivery {
     const port = this.d.notify();
     const method = e.type === 'sign_in_method_added' || e.type === 'sign_in_method_removed';
     const everyDevice = method || e.type === 'passkey_removed';
+    const byToken = everyDevice || Date.parse(e.at) >= TOKEN_KEYS_FROM;
     const targets = (await this.d.identity.listDevices(e.partyId)).filter((d) => (everyDevice || d.deviceId !== e.deviceId) && d.pushToken);
     const locale = targets.length ? await memberLanguageWithin(this.d.db, e.partyId) : 'en';
     let sent = 0;
     let transient = false;
     for (const t of targets) {
       // The adapter answers a repeated key from its store, and that answer belongs to one token.
-      const base = `auth-event:${eventId}:${sha256Url(t.deviceId).slice(0, 22)}${everyDevice ? `:${sha256Url(t.pushToken!).slice(0, 16)}` : ''}`;
+      const base = `auth-event:${eventId}:${sha256Url(t.deviceId).slice(0, 22)}${byToken ? `:${sha256Url(t.pushToken!).slice(0, 16)}` : ''}`;
       const message = { channel: 'push' as const, to: t.pushToken!, template: AUTH_EVENT_TEMPLATES[e.type], locale, data: method ? { provider: e.provider, at: e.at } : { at: e.at }, category: 'security' as const };
       try {
         let outcome: 'sent' | 'final' | 'transient' = 'transient';

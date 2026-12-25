@@ -33,7 +33,7 @@
 // it and tests drive it without a vendor; `LoadService` is both the activities and the HTTP-facing entry. The vendor's
 // client secret leaves in the response and is never stored or logged. A hosted load (T-1430) carries the payer's consent from the body and
 // their IP from the connection, and answers with the vendor's payment page.
-import { DomainError, fromWire, toWire, type Currency, type Posting } from '@zuz/domain';
+import { DomainError, fromWire, isUuidShape, toWire, type Currency, type Posting } from '@zuz/domain';
 import { FundingError, isHttpsUrl, isPublicIp, type FundingAccountPort, type FundingCreditPort, type FundingPort, type Load as VendorLoad } from '@zuz/ports';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
@@ -84,6 +84,10 @@ export { NO_CHARGE_FOUND };
 export const SEND_SETTLED_MS = 30 * 60_000;
 /** A load still `submitted` this long after it was made, that nobody can look up or that auto-reload waits for, is a case for finance (T-2024). */
 export const UNANSWERED_CASE_AFTER_MS = 24 * 3_600_000;
+/** A member's read asks the vendor about one load at most this often (T-2158); between asks the stored state is answered. */
+const MEMBER_READ_RECHECK_MS = 10_000;
+/** Where a load stands after a look at it, and what the vendor still waits for. */
+type Standing = Omit<LoadRun, 'workflowId' | 'replayed'>;
 /** The vendor statuses that mean a payer paid, or is paying, a page we expired. */
 const PAID_STATUSES = new Set<string>(['succeeded', 'on_hold', 'processing']);
 
@@ -272,6 +276,40 @@ export class LoadService implements LoadActivities {
     }
     const run = await runLoad(this, input, key, now);
     return this.view(run);
+  }
+
+  // ---- the member's read (T-2158) ----
+
+  /**
+   * GET /loads/{id}: the `Load` of a load the caller made; anything else is NOT_FOUND. It never carries the card sheet's client secret, and carries
+   * the payment page only while the payer can still finish on it. No flag: a load made before `wallet.enabled` went off is still followed.
+   */
+  async read(partyId: string, id: string, now: Date): Promise<LoadView> {
+    const t = isUuidShape(id) ? await this.d.transfers.get(id) : undefined;
+    if (t?.kind !== 'load' || t.fromPartyId !== partyId) throw new DomainError('NOT_FOUND', 'No such load');
+    const { transfer, awaiting, action } = await this.lookAgain(t, now);
+    const open = action && isHttpsUrl(action.url) && !(action.expiresAt && now.getTime() >= Date.parse(action.expiresAt)) ? action : undefined;
+    return this.view({ workflowId: t.idempotencyKey, transfer, ...(awaiting ? { awaiting } : {}), ...(open ? { action: open } : {}) });
+  }
+
+  /**
+   * A `submitted` load with a vendor load (it waits for the payer or the vendor) is read there and moved as the sweep moves it; any other answers
+   * as stored. The claim on `ops.load_check` is one statement, so reads at the same time ask once, and an ask by the sweep counts too. A vendor
+   * that does not answer, or an answer that is refused, leaves the stored state.
+   */
+  private async lookAgain(t: Transfer, now: Date): Promise<Standing> {
+    const loadId = t.state === 'submitted' ? await this.vendorLoadOf(t.id) : undefined;
+    if (!loadId) return { transfer: t };
+    const claim = await this.d.db.query(
+      `insert into ops.load_check (transfer_id, last_asked_at) values ($1, $2) on conflict (transfer_id) do update set last_asked_at = excluded.last_asked_at where ops.load_check.last_asked_at <= $3`,
+      [t.id, now, new Date(now.getTime() - MEMBER_READ_RECHECK_MS)]);
+    if (claim.rowCount === 0) return { transfer: t };
+    try {
+      return (await this.readAndApply(loadId, now)) ?? { transfer: t };
+    } catch (e) {
+      if (!(e instanceof FundingError || e instanceof DomainError)) throw e;
+      return { transfer: (await this.d.transfers.get(t.id)) ?? t };
+    }
   }
 
   // ---- activities ----
@@ -658,7 +696,7 @@ export class LoadService implements LoadActivities {
     const load: VendorLoad = { ...p.load, amount: fromWire(p.load.amount) };
     const transfer = await this.byVendorLoad(load.loadId);
     if (!transfer) return undefined;
-    return this.applyToTransfer(transfer, load, now);
+    return (await this.applyToTransfer(transfer, load, now)).transfer;
   }
 
   /**
@@ -669,6 +707,11 @@ export class LoadService implements LoadActivities {
    * (a return after release is a platform loss and who bears it is the owner's to decide, T-0742).
    */
   async applyVendorLoad(loadId: string, now: Date): Promise<Transfer | undefined> {
+    return (await this.readAndApply(loadId, now))?.transfer;
+  }
+
+  /** `applyVendorLoad`, keeping what the vendor still waits for and its payment page (in the response only, never stored). */
+  private async readAndApply(loadId: string, now: Date): Promise<Standing | undefined> {
     let vendor: VendorLoad;
     try {
       vendor = await this.d.port.getLoad(loadId);
@@ -683,26 +726,26 @@ export class LoadService implements LoadActivities {
     const linkedId = (await this.vendorLoadOf(transfer.id)) ?? vendor.loadId;
     if (transfer.state === 'settled' && vendor.status === 'failed') {
       await this.openReturnedCase(transfer, linkedId, vendor.failureCode ?? 'VENDOR_FAILED', 'after_release', now);
-      return transfer;
+      return { transfer };
     }
     return this.applyToTransfer(transfer, { ...vendor, loadId: linkedId }, now);
   }
 
-  private async applyToTransfer(transfer: Transfer, load: VendorLoad, now: Date): Promise<Transfer> {
+  private async applyToTransfer(transfer: Transfer, load: VendorLoad, now: Date): Promise<Standing> {
     if (load.amount.minor !== transfer.amount.minor || load.amount.currency !== transfer.amount.currency) throw new DomainError('VALIDATION_FAILED', 'Webhook amount differs from the transfer');
     // A vendor return reported after the MEMBER_CLOSED refusal (T-1399): a case for people, nothing posted, no state change.
     if (transfer.state === 'failed' && transfer.failureCode === MEMBER_CLOSED && load.status === 'failed') {
       await openClosedLateReturnCase(this.d.db, transfer, await this.d.transfers.byKey(closedRefundKey(transfer.id)), load.failureCode ?? 'VENDOR_FAILED', now);
-      return transfer;
+      return { transfer };
     }
     // A payment after the sweep failed the load as unpaid (T-1460, T-2024): one case for people, nothing posted.
     if (transfer.state === 'failed' && ENDED_UNPAID.has(transfer.failureCode)) {
       await this.followExpired(transfer, load, now);
-      return transfer;
+      return { transfer };
     }
-    if (transfer.state === 'failed' || transfer.state === 'cancelled' || transfer.state === 'reversed') return transfer;
+    if (transfer.state === 'failed' || transfer.state === 'cancelled' || transfer.state === 'reversed') return { transfer };
     await this.notePayments(transfer, load, now);
-    return (await applyVendorState(this, transfer, load, transfer.idempotencyKey, now)).transfer;
+    return applyVendorState(this, transfer, load, transfer.idempotencyKey, now);
   }
 
   /**

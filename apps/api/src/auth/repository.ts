@@ -251,6 +251,11 @@ export interface IdentityRepository {
    * and write nothing. It never touches another party's row on the same device id (unlike `setPushToken`, which moves a token between parties).
    */
   clearPushTokenIf(partyId: string, deviceId: string, token: string): Promise<boolean>;
+  /**
+   * Clears the push token of the party's own device row without opening it (T-2151), so ending a session never depends on a stored value
+   * being readable. For a caller that holds the account row `for update`, which a registration shares: nothing newer can be overwritten.
+   */
+  dropPushToken(partyId: string, deviceId: string): Promise<void>;
 
   createSession(s: SessionFamily): Promise<void>;
   findSession(sessionId: string): Promise<SessionFamily | undefined>;
@@ -261,6 +266,13 @@ export interface IdentityRepository {
    */
   rotateSession(sessionId: string, newHash: string, previousHash: string): Promise<boolean>;
   revokeSession(sessionId: string, reason: string, at: string): Promise<void>;
+  /**
+   * The end of a session (T-2151): revokes it, unless it has ended already, and then, when the person has no other session live at `at`
+   * on its device, clears the push token of their row for that device. One transaction (a savepoint when nested) behind the account row,
+   * locked `for update` as sign-out locks it, so a caller that shares that row ends its transaction first. A session that ended before
+   * counts as ended: its device is looked at all the same. An unknown session changes nothing.
+   */
+  endSession(sessionId: string, reason: string, at: string): Promise<void>;
   listSessions(partyId: string): Promise<readonly SessionFamily[]>;
 
   setRestriction(partyId: string, until: string, reason: Restriction['reason']): Promise<void>;
@@ -352,6 +364,17 @@ export interface IdentityRepository {
    * overrides (it derives from `this`), so a test that replaces one method still sees it inside.
    */
   withTransaction<T>(fn: (repo: IdentityRepository, sql: SqlClient | undefined) => Promise<T>): Promise<T>;
+}
+
+/** `endSession` inside its transaction, the account row locked: one decision for both repositories. */
+export async function endSessionLocked(tx: IdentityRepository, sessionId: string, reason: string, at: string): Promise<void> {
+  const ended = await tx.findSession(sessionId);
+  if (!ended) return;
+  const { partyId, deviceId } = ended;
+  await tx.revokeSession(sessionId, reason, at);
+  const live = (s: SessionFamily) => !s.revokedAt && Date.parse(s.refreshExpiresAt) > Date.parse(at);
+  if ((await tx.listSessions(partyId)).some((s) => s.deviceId === deviceId && live(s))) return;
+  await tx.dropPushToken(partyId, deviceId);
 }
 
 export class InMemoryIdentityRepository implements IdentityRepository {
@@ -519,6 +542,11 @@ export class InMemoryIdentityRepository implements IdentityRepository {
     return true;
   }
 
+  async dropPushToken(partyId: string, deviceId: string) {
+    const own = this.devices.get(`${partyId}|${deviceId}`);
+    if (own?.pushToken) this.put(this.devices, `${partyId}|${deviceId}`, { partyId: own.partyId, deviceId: own.deviceId, firstSeenAt: own.firstSeenAt, lastSeenAt: own.lastSeenAt });
+  }
+
   async createSession(s: SessionFamily) {
     this.put(this.sessions, s.sessionId, s);
   }
@@ -541,6 +569,9 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   async revokeSession(sessionId: string, reason: string, at: string) {
     const s = this.sessions.get(sessionId);
     if (s && !s.revokedAt) this.put(this.sessions, sessionId, { ...s, revokedAt: at, revokedReason: reason });
+  }
+  async endSession(sessionId: string, reason: string, at: string) {
+    await this.withTransaction((tx) => endSessionLocked(tx, sessionId, reason, at));
   }
   async listSessions(partyId: string) {
     return [...this.sessions.values()].filter((s) => s.partyId === partyId);

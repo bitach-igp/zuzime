@@ -388,6 +388,85 @@ describe('signOut ends one device (T-1742, REQ-AUTH-007)', () => {
         await s.svc.signOut(token);
         expect(await s.reasons(partyId)).toEqual(['signed_out']);
       });
+
+      // T-2151: a device's push token ends with the last live session on that device (TST-AUTH-007, TST-AUTH-008, TST-NOT-001).
+      const TABLET = 'ExponentPushToken[tablet]';
+      type Stack = Awaited<ReturnType<typeof stack>>;
+      /** Each way a refresh ends its session: what it does to a fresh sign-in, the refresh that is refused, its answer and the reason kept. */
+      const ENDINGS = {
+        'with a used token': { reason: 'refresh_token_reuse', message: 'Refresh token reuse detected; device signed out', prepare: async (s: Stack, token: string) => (await s.svc.refresh(token, s.phone), () => s.svc.refresh(token, s.phone)) },
+        'from another device': { reason: 'device_mismatch', message: 'Refresh token presented from another device; device signed out', prepare: async (s: Stack, token: string) => () => s.svc.refresh(token, s.tablet) },
+        'after its expiry': { reason: 'expired', message: 'Refresh token expired', prepare: async (s: Stack, token: string) => (s.clock.advance(30 * 24 * 3_600_000), () => s.svc.refresh(token, s.phone)) },
+        'on a closed account': { reason: 'account_closed', message: 'Session ended', prepare: async (s: Stack, token: string) => (await s.repo.setUserStatus(s.partyId, 'closed'), () => s.svc.refresh(token, s.phone)) },
+      };
+
+      it.each(Object.entries(ENDINGS))('a refresh %s clears the push token of its device, keeps another device\'s and answers as before', async (_name, ending) => {
+        const s = await stack();
+        const pair = await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        await s.addDevice(s.tablet, TABLET);
+        const refresh = await ending.prepare(s, pair.refreshToken);
+        await expect(refresh()).rejects.toMatchObject({ ...refused, message: ending.message });
+        expect(await s.reasons()).toEqual([ending.reason]);
+        expect([await s.pushOf(s.phone), await s.pushOf(s.tablet)]).toEqual([undefined, TABLET]);
+      });
+
+      it.each(Object.entries(ENDINGS).filter(([name]) => name !== 'on a closed account'))('a refresh %s keeps the push token while a second session is live on the device', async (_name, ending) => {
+        const s = await stack();
+        const pair = await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        const refresh = await ending.prepare(s, pair.refreshToken);
+        const second = await s.signIn();
+        await expect(refresh()).rejects.toMatchObject(refused);
+        await expect(s.svc.verifyAccess(second.accessToken)).resolves.toMatchObject({ deviceId: s.phone });
+        expect(await s.pushOf(s.phone)).toBe(PUSH);
+      });
+
+      it('a session ended after the refresh read it is still looked at: the token of a device with nothing live is cleared', async () => {
+        const s = await stack();
+        const first = await s.signIn();
+        await s.svc.refresh(first.refreshToken, s.phone);
+        await s.addDevice(s.phone, PUSH);
+        const read = s.repo.findSessionByRefreshHash;
+        s.repo.findSessionByRefreshHash = async (hash) => {
+          const found = await read.call(s.repo, hash);
+          await s.repo.revokeSession(found!.session.sessionId, 'revoked', s.clock.now().toISOString());
+          return found;
+        };
+        await expect(s.svc.refresh(first.refreshToken, s.phone)).rejects.toMatchObject(refused);
+        s.repo.findSessionByRefreshHash = read;
+        expect(await s.reasons()).toEqual(['revoked']);
+        expect(await s.pushOf(s.phone)).toBeUndefined();
+      });
+
+      it('signing out a family past its 30 days clears the push token when nothing else is live on the device', async () => {
+        const s = await stack();
+        const old = await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        s.clock.advance(30 * 24 * 3_600_000);
+        await s.svc.signOut(old.refreshToken);
+        expect(await s.reasons()).toEqual(['expired']);
+        expect(await s.pushOf(s.phone)).toBeUndefined();
+      });
+
+      it('ending every session clears the push token of each of those devices', async () => {
+        const s = await stack();
+        for (const deviceId of [s.phone, s.phone, s.tablet]) await s.signIn(deviceId);
+        await s.addDevice(s.phone, PUSH);
+        await s.addDevice(s.tablet, TABLET);
+        expect(await s.svc.revokeAll(s.partyId, 'idp_unlink')).toBe(3);
+        expect([await s.pushOf(s.phone), await s.pushOf(s.tablet)]).toEqual([undefined, undefined]);
+        expect(await s.svc.revokeAll(s.partyId, 'idp_unlink')).toBe(0);
+      });
+
+      it('a recovery ends the sessions and leaves the tokens to its own clearing, which tells the devices it cleared', async () => {
+        const s = await stack();
+        await s.signIn();
+        await s.addDevice(s.phone, PUSH);
+        expect(await s.svc.revokeAll(s.partyId, 'otp_recovery')).toBe(1);
+        expect(await s.reasons()).toEqual(['otp_recovery']);
+        expect(await s.pushOf(s.phone)).toBe(PUSH);
+      });
     });
   }
 });

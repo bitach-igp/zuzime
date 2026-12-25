@@ -5,7 +5,7 @@
 // release job is tested in the worker). TST-WAL-006: a load names the purse it credits; into the other
 // currency it converts at the club rate, priced once, and a missing or stale rate refuses it before the
 // vendor is asked. Over the funding simulator and PGlite with a real passkey and step-up.
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DomainError, money, uuidv7 } from '@zuz/domain';
 import { FundingAccountError, FundingAccountSimulator, FundingError, FundingSimulator, fixedClock, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type FundingCreditPort, type FundingPort, type Load as VendorLoad } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -2876,5 +2876,147 @@ describe.each([
       await l.expectEnd('settled', method);
       expect((await db.query(`select 1 from ops.case where dedupe_key like '%' || $1`, [(await l.row()).id])).rows).toEqual([]);
     }
+  });
+});
+
+describe('GET /loads/{id}: a member reads their own load (T-2158, TST-WAL-002, TST-WAL-003)', () => {
+  const at = (ms: number) => new Date(NOW.getTime() + ms);
+  const read = (id: string, o: { now?: Date; token?: string; app?: App } = {}) =>
+    dispatch(o.app ?? app, { method: 'GET', url: `/v1/loads/${id}`, headers: { authorization: `Bearer ${o.token ?? access}` }, rawBody: '', now: o.now ?? NOW });
+  const vendor = () => host.simulators.funding;
+  const secret = 'pi_secret_of_a_read_1c9d';
+  let n = 0;
+  let other = '';
+
+  beforeAll(async () => {
+    const s = app.services;
+    const started = await s.otp.start({ phone: '+12125550188', locale: 'en' });
+    const verified = await s.otp.verify({ otpId: started.otpId, code: SIM_OTP_CODE, purpose: 'register' });
+    const device = new SimPasskeyDevice();
+    const r1 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'iphone-read', deviceName: 'Noa' });
+    const r2 = await s.passkeys.register({ otpSessionToken: verified.otpSessionToken!, deviceId: 'iphone-read', deviceName: 'Noa', response: await device.register(r1.options!) });
+    other = r2.tokens!.accessToken;
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A card load the vendor left waiting: submitted and linked. `says` is what the vendor answers on the next read. */
+  const waiting = async () => {
+    const real = vendor().createLoad.bind(vendor());
+    const create = vi.spyOn(vendor(), 'createLoad').mockImplementationOnce(async (i, k) => ({ ...(await real(i, k)), status: 'requires_action', clientSecret: secret }));
+    const key = `load-read-${++n}-key`;
+    const posted = (await load({ method: 'card' }, key)).body as LoadView;
+    create.mockRestore();
+    expect(posted).toMatchObject({ state: 'requires_action', clientSecret: secret });
+    const says: Partial<VendorLoad> = { status: 'processing' };
+    // The simulator's own read, so a second spy in one test never calls the first.
+    const realGet = (Object.getPrototypeOf(vendor()) as FundingSimulator).getLoad.bind(vendor());
+    const asked = vi.spyOn(vendor(), 'getLoad').mockImplementation(async (id) => ({ ...(await realGet(id)), ...says }));
+    return { id: posted.id, key, says, asked };
+  };
+
+  it('a settled, a held and a declined load answer the Load that POST /loads answered, with no step-up and no key, and the vendor is not asked', async () => {
+    for (const [body, key] of [
+      [{}, 'load-read-settled'],
+      [{ method: 'ach', paymentMethodId: 'pm_bank' }, 'load-read-held'],
+      [{ paymentMethodId: 'pm_declined' }, 'load-read-declined'],
+    ] as const) {
+      const posted = (await load(body, key)).body as LoadView;
+      const asked = vi.spyOn(vendor(), 'getLoad');
+      const r = await read(posted.id);
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual(posted);
+      expect(asked).not.toHaveBeenCalled();
+      asked.mockRestore();
+    }
+  });
+
+  it('a load not yet sent answers created, and one whose request got no answer answers processing: the vendor is not asked', async () => {
+    const t = await app.services.transfers.create({ idempotencyKey: 'load-read-created', kind: 'load', fromPartyId: member, toPartyId: member, amount: money(10_000n, 'USD') }, NOW);
+    expect((await read(t.id)).body).toEqual({ id: t.id, state: 'created', amount: USD_100 });
+    await load({ paymentMethodId: 'pm_outage' }, 'load-read-unlinked');
+    const unlinked = (await app.services.transfers.byKey('load-read-unlinked'))!;
+    const asked = vi.spyOn(vendor(), 'getLoad');
+    const found = vi.spyOn(vendor(), 'findLoad');
+    expect((await read(unlinked.id)).body).toEqual({ id: unlinked.id, state: 'processing', amount: USD_100 });
+    expect(asked).not.toHaveBeenCalled();
+    expect(found).not.toHaveBeenCalled();
+  });
+
+  it('another member\'s id, a load someone else made for the member, a send, a deposit, an unknown id and a malformed id are all 404, and the vendor is not asked', async () => {
+    const w = await waiting();
+    const make = (kind: 'p2p' | 'load' | 'deposit', from: string, key: string) =>
+      app.services.transfers.create({ idempotencyKey: key, kind, fromPartyId: from, toPartyId: member, amount: money(100n, 'USD') }, NOW);
+    const send = await make('p2p', member, 'load-read-a-send');
+    const forMe = await make('load', uuidv7(NOW), 'load-read-for-me');
+    const deposit = await make('deposit', member, 'load-read-deposit');
+    expect((await read(w.id, { token: other })).body).toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    for (const id of [send.id, forMe.id, deposit.id, uuidv7(NOW), 'not-a-uuid']) expect((await read(id)).body, id).toMatchObject({ status: 404, code: 'NOT_FOUND' });
+    expect(w.asked).not.toHaveBeenCalled();
+  });
+
+  it('a waiting load is asked about and moved: requires_action carries no client secret; succeeded settles with one journal; failed and on_hold follow', async () => {
+    const w = await waiting();
+    w.says.status = 'requires_action';
+    w.says.clientSecret = secret;
+    const first = await read(w.id);
+    expect(first.body).toEqual({ id: w.id, state: 'requires_action', amount: USD_100 });
+    expect(JSON.stringify(first.body)).not.toContain(secret);
+    const before = await available();
+    w.says.status = 'succeeded';
+    expect((await read(w.id, { now: at(10_000) })).body).toEqual({ id: w.id, state: 'settled', amount: USD_100 });
+    expect((await read(w.id, { now: at(20_000) })).body).toEqual({ id: w.id, state: 'settled', amount: USD_100 });
+    expect(w.asked).toHaveBeenCalledTimes(2);
+    expect(await journals(w.key)).toBe(1);
+    expect(await available()).toBe(before + 10_000n);
+
+    const f = await waiting();
+    f.says.status = 'failed';
+    expect((await read(f.id)).body).toEqual({ id: f.id, state: 'failed', amount: USD_100 });
+    const h = await waiting();
+    h.says.status = 'on_hold';
+    h.says.holdUntil = '2026-11-05T09:00:00.000Z';
+    expect((await read(h.id)).body).toEqual({ id: h.id, state: 'on_hold', amount: USD_100, holdUntil: '2026-11-05' });
+  });
+
+  it('ten reads in a second ask the vendor once, together or one by one; it is asked again 10 seconds after the last ask', async () => {
+    const together = await waiting();
+    const all = await Promise.all(Array.from({ length: 10 }, (_, i) => read(together.id, { now: at(i * 100) })));
+    expect(all.map((r) => r.status)).toEqual(Array(10).fill(200));
+    expect(together.asked).toHaveBeenCalledTimes(1);
+    together.asked.mockRestore();
+
+    const w = await waiting();
+    for (let i = 0; i < 10; i += 1) expect((await read(w.id, { now: at(i * 100) })).body).toMatchObject({ state: 'processing' });
+    expect((await read(w.id, { now: at(9_999) })).status).toBe(200);
+    expect(w.asked).toHaveBeenCalledTimes(1);
+    await read(w.id, { now: at(10_000) });
+    expect(w.asked).toHaveBeenCalledTimes(2);
+  });
+
+  it('when the vendor is down, does not know the load or answers another amount, the stored state is answered and nothing moves', async () => {
+    for (const answer of [
+      () => Promise.reject(new FundingError('PROVIDER_UNAVAILABLE', 'down')),
+      () => Promise.reject(new FundingError('UNKNOWN_LOAD', 'gone')),
+      () => Promise.resolve({ loadId: 'vl_x', method: 'card' as const, status: 'succeeded' as const, amount: money(1n, 'USD') }),
+    ]) {
+      const w = await waiting();
+      const loadId = (await vendorLoadOf(w.id))!;
+      w.asked.mockImplementation(async () => ({ ...(await answer()), loadId }));
+      const r = await read(w.id);
+      expect(r.status).toBe(200);
+      expect(r.body).toEqual({ id: w.id, state: 'processing', amount: USD_100 });
+      expect(await app.services.transfers.get(w.id)).toMatchObject({ state: 'submitted' });
+      expect(await journals(w.key)).toBe(0);
+      w.asked.mockRestore();
+    }
+  });
+
+  it('with wallet.enabled off a load made before is still followed', async () => {
+    const w = await waiting();
+    const off = createApp({ db, registry: host.registry, market: 'US', signingKey, identity: app.services.identity, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags() });
+    w.says.status = 'succeeded';
+    const r = await read(w.id, { app: off });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ id: w.id, state: 'settled', amount: USD_100 });
   });
 });
