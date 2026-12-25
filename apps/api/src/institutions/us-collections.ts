@@ -14,7 +14,7 @@
 //   - age: after CLAIM_MS its own provider calls have long timed out, so the next request takes the next number. That is safe because it does not create
 //     blindly: it first reads what the provider holds (`findPaymentPage`; a collection is looked up by its title, which carries the fee id, inside the
 //     adapter's create). A page found is linked, none found lets one be made; a page that cannot be told to be this fee's, a list that is not whole and a
-//     linked page that is no longer listed open one case and make none.
+//     linked page that is no longer listed open one case and make none. A linked page listed with no address that can be shown opens none: it is not ready.
 // A fee with a linked page and no collection of its own has that page in its batch's collection (`fee_batch_us_collection`), and it is read there.
 // A request that comes back after its claim aged out finds the fee linked by a later one: the first link stands, and its own page is not answered. A payment
 // on a page that is not linked marks nothing; the nightly reconciliation opens `payment_without_page` for it (T-0654).
@@ -33,6 +33,7 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { SqlClient, Database } from '../db.ts';
 import { created, requireIdempotencyKey, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
+import { errorClassOf } from '../events/store.ts';
 import { openCase } from '../ops/cases.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
@@ -190,7 +191,8 @@ export class UsCollections {
       if (waiting !== undefined) throw new DomainError('PROVIDER_UNAVAILABLE', 'A payment page is not ready yet: try again shortly', { feeItemId: waiting, linked: out.length });
     } catch (e) {
       // The answer carries no pages, and the pages are there: `linked` counts the fees this request answered a page for.
-      if (out.length > 0) await audit('Fee batch partly collected in the US', { linked: out.length });
+      // The caller gets the error that stopped the request, also when this write fails.
+      if (out.length > 0) await audit('Fee batch partly collected in the US', { linked: out.length }).catch((failed: unknown) => console.warn(JSON.stringify({ level: 'warn', event: 'us_fee_collection.audit_not_written', error: errorClassOf(failed) })));
       throw e;
     }
     await audit('Fee batch collected in the US', {});
@@ -224,6 +226,8 @@ export class UsCollections {
         return refused(e);
       });
       page = found.page;
+      // The linked page, listed with no address that can be shown: the payer is offered nothing yet. Only a linked page is answered so, and it has no claim.
+      if (page?.paymentUrl === '') return undefined;
       if (!page && linked !== undefined && found.strays.includes(linked)) throw otherContact();
       // Only a whole, empty list lets a page be made; otherwise a person decides.
       if (!page && (linked !== undefined || found.incomplete || found.strays.length > 0)) {
