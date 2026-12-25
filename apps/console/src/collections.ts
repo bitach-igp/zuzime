@@ -27,13 +27,14 @@ const add = (totals: Map<string, bigint>, m: Money) => totals.set(m.currency, (t
 const asMap = (list: readonly Money[]) => new Map(list.map((m) => [m.currency, BigInt(m.minor)]));
 const same = (a: Map<string, bigint>, b: Map<string, bigint>) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
 
-/** True when the paid and owed totals the API sent equal the sums of their rows, per currency, in bigint. */
+/** True when the totals the API sent equal the sums of their rows, per currency, in bigint. An owed list shorter than `owedCount` cannot add up to its total, which is over every owed fee. */
 export function totalsMatch(c: Collections): boolean {
   const paid = new Map<string, bigint>();
   const owed = new Map<string, bigint>();
   for (const i of c.items) add(paid, i.amount);
   for (const o of c.owed) add(owed, o.amount);
-  return same(paid, asMap(c.total)) && same(owed, asMap(c.owedTotal));
+  const short = c.owed.length < (c.owedCount ?? 0);
+  return same(paid, asMap(c.total)) && (short || same(owed, asMap(c.owedTotal)));
 }
 
 /** One row per student and currency: what they owe, what they paid this month, and the receipts. */
