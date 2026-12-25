@@ -337,10 +337,29 @@ describe('telling payouts apart, and a cancel in flight (T-1776)', () => {
     });
     await press('payout-cancel');
     await press('payout-cancel-yes');
-    expect(screen.getByTestId('payout-retry')).toBeTruthy();
+    await press('payout-retry');
     await press('payout-cancel');
     await press('payout-cancel-yes');
     expect(screen.queryByTestId('payout-retry')).toBeNull();
+  });
+});
+
+describe('TST-PO-001 no cancel on an earlier read (T-2206, REQ-PO-001)', () => {
+  it.each(['en', 'he'] as const)('offers no cancel and no question while the payout could not be read again, and both after a good read (%s)', async (locale) => {
+    let reads = 0;
+    await open(locale, '/payout/p1', {
+      get: async () => (++reads === 2 ? Promise.reject(new TypeError('network')) : (mine() as never)),
+      cancel: async () => Promise.reject(new TypeError('network')),
+    });
+    await press('payout-cancel');
+    await press('payout-cancel-yes');
+    expect(screen.getByTestId('payout-detail')).toBeTruthy();
+    expect(screen.getByTestId('payout-retry')).toBeTruthy();
+    for (const id of ['payout-cancel', 'payout-cancel-yes', 'payout-cancel-no']) expect(screen.queryByTestId(id), id).toBeNull();
+    expect(shown()).not.toContain(t('payout.cancel.ask', locale));
+    await press('payout-retry');
+    await press('payout-cancel');
+    expect(screen.getByTestId('payout-cancel-yes')).toBeTruthy();
   });
 });
 

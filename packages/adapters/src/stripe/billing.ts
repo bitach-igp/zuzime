@@ -25,6 +25,11 @@ export interface StripeBillingOptions {
 }
 
 const SUPPORTED_CURRENCIES: ReadonlySet<string> = new Set(['usd', 'ils']);
+/**
+ * Statuses that say nothing of the object or the request, for any method (T-2161, as in the funding adapter): 401 and 403 are about our key, and 409
+ * is a request that is still being answered. None says whether what was asked was made, so none is a refusal.
+ */
+const NO_ANSWER: ReadonlySet<number> = new Set([401, 403, 409]);
 
 export class StripeBillingAdapter implements BillingPort {
   private readonly client: StripeClient;
@@ -198,10 +203,10 @@ export class StripeBillingAdapter implements BillingPort {
       if (e instanceof BillingError) throw e;
       if (e instanceof StripeTransportError) throw new BillingError('PROVIDER_UNAVAILABLE', e.message);
       if (e instanceof StripeApiError) {
-        if (e.isOutage) throw new BillingError('PROVIDER_UNAVAILABLE', `Stripe ${e.status} ${e.type}`);
+        if (e.isOutage || NO_ANSWER.has(e.status)) throw new BillingError('PROVIDER_UNAVAILABLE', `Stripe ${e.status} ${e.type}`);
         if (e.isMissing && map.missing) throw map.missing();
         if (e.type === 'card_error') throw new BillingError('CARD_DECLINED', e.declineCode ?? e.code ?? 'card_declined');
-        if (e.code === 'idempotency_key_in_use' || e.type === 'idempotency_error') throw new BillingError('INVALID_STATE', 'Idempotency key reused with different parameters');
+        if (e.type === 'idempotency_error') throw new BillingError('INVALID_STATE', 'Idempotency key reused with different parameters');
         const why = `Stripe refused the request (${e.code ?? e.type})`;
         if (map.refused && (e.status === 400 || e.status === 402)) throw map.refused(why);
         throw new BillingError('INVALID_STATE', why);

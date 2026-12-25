@@ -533,3 +533,34 @@ describe('payout detail, further (T-1776)', () => {
     expect(h.calls).toEqual(['get:p1', 'get:p1']);
   });
 });
+
+describe('TST-PO-001 no cancel on an earlier read (T-2206, REQ-PO-001)', () => {
+  const stale = () => detail({ get: [row(), new TypeError('network'), row()], cancel: [new TypeError('network')] });
+
+  it('opens no question and sends no cancel while what is shown could not be read again; a good read brings the cancel back', async () => {
+    const h = await stale();
+    await cancelNow(h.model);
+    expect(h.state()).toMatchObject({ stale: true, asking: false });
+    await cancelNow(h.model);
+    expect(h.state().asking).toBe(false);
+    // Also with a question left open.
+    h.model.store.patch({ asking: true });
+    await h.model.cancel();
+    expect(h.calls.filter((c) => c.startsWith('cancel'))).toHaveLength(1);
+    await h.model.load();
+    expect(h.state()).toMatchObject({ stale: false, asking: false });
+    h.model.ask();
+    expect(h.state().asking).toBe(true);
+  });
+
+  it('a question open when the read fails is closed', async () => {
+    const wait = pending();
+    const h = await detail({ get: [row(), new TypeError('network')], cancel: [wait.promise.then(() => Promise.reject(new TypeError('network')))] });
+    h.model.ask();
+    const cancelling = h.model.cancel();
+    h.model.store.patch({ asking: true });
+    wait.answer();
+    await cancelling;
+    expect(h.state()).toMatchObject({ stale: true, asking: false });
+  });
+});
