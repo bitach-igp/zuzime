@@ -1400,6 +1400,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2059](T-2059.md) | WAL | A quote for adding money is the price the load charges (after T-0519; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1563); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2060](T-2060.md) | WAL | A refused load quote stays refused (after T-2059; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1572); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2061](T-2061.md) | WAL | A load says when its quote is spent, and a load quote names its member (after T-2060; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1576); the review is owed. Was: SLICED 2026-12-25. |
+| [T-2062](T-2062.md) | WAL | The app adds money at the quote the member saw (after T-2061; reviewer-money) | REQ-WAL-006, REQ-FX-002, REQ-WAL-002 | phase 1 · CODED 2026-12-25 (#1582); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |
 | [T-2103](T-2103.md) | INS | A purse payment of a fee is decided under the fee's lock, and one that is refused ends its transfer (after T-2012; reviewer-money) | REQ-INS-006, REQ-INS-023, REQ-LED-001 | phase 1 · BUILT 2026-12-24 (#1533). |
 | [T-2105](T-2105.md) | INS | Each US fee has a provider collection of its own, so two fees of one payer have two payment pages (after T-2002; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1532). |
@@ -1434,5 +1435,6 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2214](T-2214.md) | UX | Help cases wait for a sign-in only while the app is in front (reviewer) | — | BUILT 2026-12-25 (#1569). |
 | [T-2138](T-2138.md) | CRD | The app shows an inactive physical card without its digits (reviewer) | REQ-CRD-009 | BUILT 2026-12-25 (#1571). |
 | [T-2129](T-2129.md) | AUTH | A sign-in with Apple or Google comes back to the app through a verified https link (after T-2128; reviewer-money) | REQ-AUTH-004 | BUILT 2026-12-25 (#1583). |
+| [T-2125](T-2125.md) | INS | An institution's payout account is approved only while the person who recorded it is still in compliance (after T-2124; reviewer-money) | REQ-INS-012 | BUILT 2026-12-25 (#1580). |
 | [T-2139](T-2139.md) | CRD | The API leaves the last four digits out of an inactive physical card (after T-2138; reviewer-money) | REQ-CRD-009 | BUILT 2026-12-25 (#1581). |
 | [T-2123](T-2123.md) | CRD | Unfreezing a card and raising its limits wait out the recovery hold: the app says until when (after T-2122; reviewer) | REQ-AUTH-003, REQ-CRD-004 | BUILT 2026-12-25 (#1577). |
