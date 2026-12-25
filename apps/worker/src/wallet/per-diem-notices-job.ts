@@ -7,14 +7,13 @@
 // T-1647 part A: the `notify` it passes also carries `getDelivery`, so the sweep can read the receipt of a push the channel accepted as `queued`.
 // T-1647 part B: a receipt read as failed is an SMS owed, sent through the same `notify.send` (the gate, never `flush`); the identity store's `listDevices` and `clearPushTokenIf` clear the token it names.
 //
-// No overlap (T-1223 review notes): "never two" holds within one process and one notify key store only, so this job must not run twice
-// at once. Three layers: (1) the Scheduler times the next run from the END of the last (scheduler.ts, `runOnce`), so one worker never
-// overlaps a job with itself; (2) the advisory lock (lock.ts, `advisoryLock`) skips a run while another worker task holds the job's lock;
-// (3) this class skips a call that arrives while a run is still going (a manual `run()`, a test, a future caller), answering `skipped`;
-// defence in depth: unreachable under the Scheduler, which never calls a job while its run is going.
-// ASSUMPTION, owner decision pending: the notify adapters dedupe a key in memory, so a crash between the send and its marker, or a
-// lock lost with a dropped connection, can still send a row twice. Until a durable notify-key store or a claim-before-send exists,
-// run ONE worker replica per market.
+// One worker at a time for a market, while the lock's session lives (lock.ts). (1) The job has `market` scope (jobs.ts), so its advisory lock (lock.ts, `advisoryLock`) is the market's: a
+// worker task that finds it held skips the run; the run gives it back when it ends. (2) The Scheduler times the next run from the END of the last
+// (scheduler.ts, `runOnce`), so one worker does not overlap a job with itself. (3) This class answers `skipped` to a call that arrives while a run
+// is still going (a manual `run()`, a test), which the Scheduler does not make.
+// What was told is kept in markers (ops/workflow-marker.ts): the sweep sends under the row's notify key, writes the row's marker after the
+// channel's answer, and sends no new notice for a marked row. A send that throws, and an SMS held for quiet hours, leave the row unmarked for a
+// later run (`PerDiemNotices`, whose header has the detail).
 // With `notify.projectionNotices` on (T-1447) the sweep reads the projection's rows and makes no vendor call, so the job asks for no port: the
 // `member-account` binding is not resolved. It still needs `notify`, and the provider name (the projection's accounts are keyed under it).
 // NEVER call NotifyService.flush() from here: its deferred list holds duplicates and phone numbers, counts each copy as sent, and a
