@@ -14,7 +14,8 @@ import { BLOCKABLE_ORDER, COUNTRIES, createControlsModel, isBlocked, type Contro
 export default function FunderControlsScreen() {
   const api = useApi();
   const id = useParams()['card'] ?? '';
-  const model = useMemo(() => createControlsModel({ cards: api.cards, newKey: uuidv7 }, id), [api, id]);
+  const locale = useLocale();
+  const model = useMemo(() => createControlsModel({ cards: api.cards, newKey: uuidv7, locale }, id), [api, id, locale]);
   return <FunderControlsView model={model} named={id !== ''} />;
 }
 
@@ -77,7 +78,7 @@ export function FunderControlsView({ model, named = true }: { model: ControlsMod
     <Screen writing={s.busy} title={cardName(card, locale, 'member.card')} testID="screen-funder-controls" footer={footer}>
       {frozen ? <Banner tone="danger" body={t('card.banner.frozen', locale)} /> : null}
       {s.needsStepUp ? <Banner tone="info" body={t('controls.stepUp', locale)} testID="controls-stepup" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="controls-error" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} testID="controls-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="controls-notice" /> : null}
       <Txt tone="secondary">{t('controls.intro', locale)}</Txt>
 

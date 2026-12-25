@@ -4,8 +4,9 @@
 // change keeps its Idempotency-Key, so a timeout or a passkey prompt never turns one tap into two changes; a new change
 // takes a new key. Freezing needs no passkey; unfreezing does, as it does for the member.
 import { errorIs, type CardControlsPatch, type FunderCard, type FunderCardChangesApi, type FunderCardsApi } from '../../src/api.ts';
-import type { CopyKey } from '../../src/i18n.ts';
+import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
+import { holdProblem } from '../../src/refusals.ts';
 import { needsPasskey } from '../card/card.model.ts';
 
 /** The controls P09 sets. Limits and agent purchases have screens of their own. */
@@ -33,11 +34,15 @@ export interface ControlsState {
   needsStepUp: boolean;
   notice?: CopyKey | undefined;
   error?: CopyKey | undefined;
+  /** The values of `error`'s sentence, where it has any: the end of a recovery hold. */
+  errorVars?: Record<string, string> | undefined;
 }
 
 export interface ControlsDeps {
   cards: FunderCardChangesApi & FunderCardsApi;
   newKey: () => string;
+  /** The language the end of a recovery hold is written in; the app always gives it. */
+  locale?: Locale;
 }
 
 /** Whether every code of a category is refused; one missing code lets the category through. */
@@ -97,7 +102,7 @@ export function createControlsModel(deps: ControlsDeps, cardId: string): Control
     if (store.get().busy) return;
     if (last !== change) pending.clear();
     last = change;
-    store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
+    store.patch({ busy: true, needsStepUp: false, error: undefined, errorVars: undefined, notice: undefined });
     try {
       const card = await call(keyFor(change));
       // Any success settles the card: a key that timed out but landed must not be replayed after a later change.
@@ -105,6 +110,12 @@ export function createControlsModel(deps: ControlsDeps, cardId: string): Control
       store.patch({ card, busy: false, notice });
     } catch (e) {
       if (needsPasskey(e)) return store.patch({ busy: false, needsStepUp: true });
+      // T-2123: an unfreeze waits out a recovery hold. The refusal is definite: a later try is a new request.
+      const hold = holdProblem(e, deps.locale ?? 'en');
+      if (hold) {
+        pending.delete(change);
+        return store.patch({ busy: false, error: hold.key, errorVars: hold.vars });
+      }
       // A definite refusal is final for that change: its key is spent, a retry is a new request.
       if (errorIs(e, { code: 'NOT_FOUND' }) || errorIs(e, { code: 'VALIDATION_FAILED' }) || errorIs(e, { code: 'FORBIDDEN' })) pending.delete(change);
       store.patch({ busy: false, error: refusal(e) });
