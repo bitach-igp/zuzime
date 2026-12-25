@@ -120,6 +120,27 @@ describe('GET /cards/{id}/controls, the funder read (T-1973, TST-CRD-005)', () =
   });
 });
 
+describe('a card not yet activated (TST-CRD-009, REQ-CRD-009)', () => {
+  const key = (n: number) => ({ 'idempotency-key': `digits-patch-${n}` });
+  // The funder's patch and the owner's name different controls: a key the funder sets is locked for the owner.
+  const patch = (p: Person, n: number) => p.send('PATCH', `/cards/${cardId}/controls`, key(n), p === ben ? { online: true } : { atm: false });
+  afterAll(async () => void (await db.query(`update cards.card set locked_by_funder = '{}' where id = $1`, [cardId])));
+
+  it('answers neither the funder nor the owner its digits, in a read or a change, until it is active', async () => {
+    await db.query(`update cards.card set status = 'inactive', type = 'physical' where id = $1`, [cardId]);
+    const { last4: _, ...without } = NARROW();
+    const inactive = [await read(ben), await patch(ben, 1)];
+    for (const r of inactive) expect(r).toMatchObject({ status: 200, body: { id: cardId, status: 'inactive' } });
+    expect(inactive[0]!.body).toEqual({ ...without, status: 'inactive' });
+    const owners = [await patch(dana, 2), await dana.send('GET', `/cards/${cardId}`)];
+    for (const r of owners) expect(r).toMatchObject({ status: 200, body: { id: cardId, type: 'physical', status: 'inactive' } });
+    for (const r of [...inactive, ...owners]) expect(r.body).not.toHaveProperty('last4');
+
+    await db.query(`update cards.card set status = 'active' where id = $1`, [cardId]);
+    for (const r of [await read(ben), await patch(ben, 3), await patch(dana, 4)]) expect(r.body).toMatchObject({ last4: expect.stringMatching(/^\d{4}$/) });
+  });
+});
+
 describe('what a change answers the funder (T-1973)', () => {
   const status = (p: Person, to: 'frozen' | 'active', key: string) => p.send('POST', `/cards/${cardId}/status`, { 'idempotency-key': key, 'x-step-up': p.stepUp }, { status: to });
 

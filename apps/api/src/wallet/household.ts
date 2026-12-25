@@ -128,7 +128,7 @@ export class HouseholdService {
       })
       .sort((a, b) => (BigInt(b.amount.minor) > BigInt(a.amount.minor) ? 1 : BigInt(b.amount.minor) < BigInt(a.amount.minor) ? -1 : a.category.localeCompare(b.category)));
     const name = await this.d.displayNames.get(memberPartyId);
-    const cards = (await this.d.cards.forParty(memberPartyId)).map((c) => ({ id: c.id, type: c.type, status: c.status, last4: c.last4, lockedByFunder: c.lockedByFunder }));
+    const cards = (await this.d.cards.forParty(memberPartyId)).map((c) => ({ id: c.id, type: c.type, status: c.status, ...(c.last4 ? { last4: c.last4 } : {}), lockedByFunder: c.lockedByFunder }));
     return { partyId: memberPartyId, displayName: name.displayName ?? 'Member', transactions, spendByCategory, cards };
   }
 

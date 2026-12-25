@@ -7,7 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { ERROR_CODES } from '@zuz/domain';
 import { ApiError, type ApiProblem } from '@zuz/sdk';
 import type { Card, CardsApi, ShipTo } from '../../src/api.ts';
-import { t, type CopyKey } from '../../src/i18n.ts';
+import { LocaleProvider, t, type CopyKey } from '../../src/i18n.ts';
 import { memoryRouter, RouterProvider } from '../../src/navigation.ts';
 import { NoPasskey, PasskeyCancelled } from '../../src/passkeys.ts';
 import { createUnansweredAsks } from '../../src/unanswered-asks.ts';
@@ -1448,5 +1448,83 @@ describe('TST-CRD-009 the digits shown for a card (T-2138)', () => {
   it('the activation copy says where the digits are', () => {
     expect(t('card.activate.body', 'en')).toBe('Enter the last four digits of the card number printed on your new card, on the front or the back.');
     expect(t('card.activate.body', 'he')).toBe('הזינו את ארבע הספרות האחרונות של מספר הכרטיס שמודפס על הכרטיס החדש שלכם, מלפנים או מאחור.');
+  });
+});
+
+// T-2123: unfreezing a card and raising a limit wait out the recovery hold.
+describe('T-2123 the recovery hold on unfreeze and on a limit (TST-AUTH-003, TST-CRD-004)', () => {
+  const UNTIL = '2026-11-02T09:00:00Z';
+  const held = () => new ApiError(ERROR_CODES.RECOVERY_HOLD, { type: 'about:blank', title: 'RECOVERY_HOLD', status: ERROR_CODES.RECOVERY_HOLD, code: 'RECOVERY_HOLD', restrictedUntil: UNTIL } as ApiProblem);
+  const endIn = (locale: 'en' | 'he') => new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  const limit = { minor: '9000', currency: 'USD' as const };
+
+  async function screen(locale: 'en' | 'he', card: Card, answers: { status?: unknown[]; controls?: unknown[] }) {
+    const f = fakeCards([card]);
+    const keys: string[] = [];
+    const api: CardsApi = {
+      ...f.api,
+      async setStatus(id, status, key, reason) {
+        if (status === 'active') {
+          keys.push(key);
+          const e = answers.status?.shift();
+          if (e) throw e;
+        }
+        return f.api.setStatus(id, status, key, reason);
+      },
+      async updateControls(id, patch, key) {
+        keys.push(key);
+        const e = answers.controls?.shift();
+        if (e) throw e;
+        return f.api.updateControls(id, patch, key);
+      },
+    };
+    const router = memoryRouter('/card');
+    const refusals = createRefusals({ gate: createConsentGate(), router, locale });
+    const model = createCardModel({ cards: api, router, me: 'm1', asks: createUnansweredAsks(), newKey: () => `k${++minted}`, deviceId: () => 'd', capabilities: async () => ({ features: {} }), refusals });
+    await model.load();
+    const html = (View: FunctionComponent<{ model: CardModel }>) => renderToStaticMarkup(createElement(RouterProvider, { value: router }, createElement(LocaleProvider, { value: locale, children: createElement(View, { model }) })));
+    return { model, router, keys, calls: f.calls, html };
+  }
+
+  it.each(['en', 'he'] as const)('a refused unfreeze says until when and leaves the card as it is (%s)', async (locale) => {
+    const w = await screen(locale, virtual({ status: 'frozen' }), { status: [held(), held()] });
+    const before = w.model.store.get().cards;
+    await w.model.unfreeze();
+    expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until: endIn(locale) }, busy: false, needsStepUp: false });
+    expect(w.model.store.get().cards).toEqual(before);
+    expect(w.router.history).toEqual(['/card']);
+    const home = w.html(CardHomeView);
+    expect(home).toContain(t('common.recoveryHold', locale, { until: endIn(locale) }));
+    expect(home).not.toContain('aria-busy="true"');
+    await w.model.unfreeze();
+    expect(new Set(w.keys).size).toBe(2);
+    // The hold is over: the next try is a request of its own, and it lands.
+    await w.model.unfreeze();
+    expect(new Set(w.keys).size).toBe(3);
+    expect(w.model.selected()?.status).toBe('active');
+    expect(w.model.store.get().error).toBeUndefined();
+  });
+
+  it.each(['en', 'he'] as const)('a refused raise says until when and keeps the limit, and a freeze right after works (%s)', async (locale) => {
+    const w = await screen(locale, virtual({ controls: controls({ dailyLimit: { minor: '5000', currency: 'USD' } }) }), { controls: [held()] });
+    const before = w.model.store.get().cards;
+    await w.model.setLimit('dailyLimit', limit);
+    expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', errorVars: { until: endIn(locale) }, busy: false, needsStepUp: false });
+    expect(w.model.store.get().cards).toEqual(before);
+    expect(w.html(CardControlsView)).toContain(t('common.recoveryHold', locale, { until: endIn(locale) }));
+    await w.model.freeze();
+    expect(w.model.selected()?.status).toBe('frozen');
+    expect(w.model.store.get().error).toBeUndefined();
+    await w.model.setLimit('dailyLimit', limit);
+    expect(new Set(w.keys).size).toBe(2);
+    expect(w.model.selected()?.controls.dailyLimit).toEqual(limit);
+  });
+
+  it('a hold that follows a passkey prompt asks for no passkey', async () => {
+    const w = await screen('en', virtual(), { controls: [problem('STEP_UP_REQUIRED', 401), held()] });
+    await w.model.setLimit('dailyLimit', limit);
+    expect(w.model.store.get().needsStepUp).toBe(true);
+    await w.model.setLimit('dailyLimit', limit);
+    expect(w.model.store.get()).toMatchObject({ error: 'common.recoveryHold', needsStepUp: false });
   });
 });
