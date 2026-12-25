@@ -4,11 +4,13 @@
 // (bounded, never slept for); then both run on. The same for two Closes, for the two ends of one refund, and for the closure's own transaction.
 // Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and TEST_PG_URL_APP (`club_app`: the services under test) both name a
 // migrated Postgres 16. Every party and key is random per run.
+// T-2133 (TST-ADM-002): also two finance members at one refund paid by hand: two proposals, two approvals, an approval and a rejection.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, Secret, uuidv7 } from '@zuz/domain';
 import { FundingError, type CardIssuingPort, type CardIssuingSimulator, type FundingPort, type Refund } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { ClosureRefunds, type FinanceActor, type HandSettlement } from '../admin/closure-refunds.ts';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -17,6 +19,7 @@ import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { dispatch } from '../server.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { refundKey, type ClosureView } from './closure.ts';
@@ -445,5 +448,70 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
       expect(await m.status()).toBe(after.state === 'closed' ? 'closed' : 'active');
       if (after.state === 'closed') expect(await m.purse()).toEqual([0n, 0n]);
     }
+  });
+
+  /** Finance at one refund paid by hand (T-2133), as one process sees it. */
+  const finance = (db: Database) => {
+    const app = approvalsAsGiven(appOn(db));
+    return new ClosureRefunds({ db, approvals: app.services.approvals, audit: app.services.audit, closure: app.services.closure, transfers: app.services.transfers, market: 'IL' });
+  };
+  const staff = (): FinanceActor => ({ partyId: uuidv7(), role: 'finance', subject: `finance-${rnd()}` });
+  const PAID_BY_HAND = { outcome: 'paid', reference: 'FT 26344/2', paidOn: '2026-12-10' };
+  const REFUND_LOCK: Match = (sql) => sql === 'select 1 from ops.transfer where id = $1 for update';
+  const ON_REFUND = { like: '%from ops.transfer where id = $1 for update%' };
+  const outcome = (p: Promise<HandSettlement>): Promise<string> => p.then((v) => v.status, (e: unknown) => (e as { code: string }).code);
+  /** A member whose Close met a provider that cannot refund: one refund, to be paid by hand. */
+  async function byHand() {
+    const m = await closing();
+    const l = await m.load(80_000n);
+    expect((await m.close(appDb, { refund: async () => Promise.reject(new FundingError('UNSUPPORTED_METHOD', 'no refunds here')) })).state).toBe('refunding');
+    const id = (await seed.services.transfers.byKey(l.key))!.id;
+    const ends = async () => ({
+      ...(await m.refund(l.key)),
+      requests: (await owner.query<{ s: string }>(`select status as s from ops.approval_request where kind = 'closure_refund' and payload->>'transferId' = $1 order by created_at, id`, [id])).rows.map((r) => r.s),
+      audits: (await owner.query<{ a: string }>('select action as a from audit.entry where subject = $1 order by seq', [`transfer:${id}`])).rows.map((r) => r.a),
+    });
+    return { m, id, ends };
+  }
+
+  it('two proposals for one refund at once, the second waiting for the first: one is open, the other is refused', async () => {
+    const { id, ends } = await byHand();
+    const [a, b] = await overlap((db) => outcome(finance(db).propose(id, PAID_BY_HAND, `t2133-${rnd()}`, staff(), NOW)), REFUND_LOCK, (db) => outcome(finance(db).propose(id, PAID_BY_HAND, `t2133-${rnd()}`, staff(), NOW)), ON_REFUND);
+    expect([a, b]).toEqual(['awaiting_second_approval', 'IDEMPOTENCY_CONFLICT']);
+    expect(await ends()).toMatchObject({ requests: ['awaiting_second_approval'], audits: ['closure_refund.propose'] });
+  });
+
+  it('one key used for two refunds at once: the second waits for the first and is refused', async () => {
+    const [one, two] = [await byHand(), await byHand()];
+    const key = `t2133-${rnd()}`;
+    const keyLock: Match = (_sql, params) => String(params?.[0]).startsWith('closure-refund:');
+    const [a, b] = await overlap((db) => outcome(finance(db).propose(one.id, PAID_BY_HAND, key, staff(), NOW)), keyLock, (db) => outcome(finance(db).propose(two.id, PAID_BY_HAND, key, staff(), NOW)), ON_WALLET);
+    expect([a, b]).toEqual(['awaiting_second_approval', 'IDEMPOTENCY_CONFLICT']);
+    expect(await two.ends()).toMatchObject({ requests: [], audits: [] });
+  });
+
+  it.each([
+    ['approval', 'approval', 'paid'],
+    ['approval', 'rejection', 'paid'],
+    ['rejection', 'approval', 'paid'],
+    ['approval', 'approval', 'not_paid'],
+    ['approval', 'rejection', 'not_paid'],
+    ['rejection', 'approval', 'not_paid'],
+  ] as const)('%s first and %s second, of one proposal at once (%s): one end, one journal', async (first, second, how) => {
+    const { m, id, ends } = await byHand();
+    const p = await finance(appDb).propose(id, how === 'paid' ? PAID_BY_HAND : { outcome: how }, `t2133-${rnd()}`, staff(), NOW);
+    const decide = (what: 'approval' | 'rejection') => (db: Database) => outcome(what === 'approval' ? finance(db).approve(id, p.id, staff(), NOW) : finance(db).reject(id, p.id, 'not at the bank', staff(), NOW));
+    const [a, b] = await overlap(decide(first), REFUND_LOCK, decide(second), ON_REFUND);
+    expect([a, b]).toEqual([first === 'approval' ? 'approved' : 'rejected', 'IDEMPOTENCY_CONFLICT']);
+    const approved = first === 'approval';
+    expect(await ends()).toEqual({
+      state: !approved ? 'submitted' : how === 'paid' ? 'settled' : 'failed',
+      journals: !approved ? ['hold'] : how === 'paid' ? ['hold', 'settle'] : ['hold', 'hold:reversal'],
+      requests: [approved ? 'approved' : 'rejected'],
+      audits: ['closure_refund.propose', approved ? 'closure_refund.approve' : 'closure_refund.reject'],
+    });
+    expect(await m.purse()).toEqual(!approved ? [0n, 80_000n] : how === 'paid' ? [0n, 0n] : [80_000n, 0n]);
+    expect(await m.status()).toBe(approved && how === 'paid' ? 'closed' : 'active');
+    await m.neverBelowZero();
   });
 });
