@@ -95,11 +95,11 @@ export class RecoveryService {
    * its commit leaves the account as it was and the otp-session unspent. Notices, the Apple revoke, then tokens, come after the commit; a
    * member whose tokens could not be issued signs in with the new passkey.
    *
-   * Lock order (closure.ts holds the whole list): the `identity.otp_session` row, the `identity.user_account` row `for update`, then that
-   * member's session and passkey rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
+   * Lock order (docs/ops/lock-order.md holds the shared list): the `identity.otp_session` row, the `identity.user_account` row `for update`,
+   * then that member's passkey and session rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
    * their `identity.social_flow` rows, the new `identity.social_revocation` row of each revoke (a key of its own token only),
-   * the member's `agent.grant` rows (T-1991), the member's card-purchase rows of `agent.pending_intent` in id order (T-2126: the user row
-   * first, then the intents in id order), the new passkey row, and the member's device rows (T-2008).
+   * the member's `agent.grant` rows (T-1991) and their pending proposals (T-2172), the member's card-purchase rows of `agent.pending_intent` in
+   * id order (T-2126: the user row first, then the intents in id order), the new passkey row, and the member's device rows (T-2008).
    */
   async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
     const now = this.clock.now();
