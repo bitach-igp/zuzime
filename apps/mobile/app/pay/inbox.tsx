@@ -1,8 +1,9 @@
 // M18 request inbox: what the member owes (pay or decline) and what they asked for, then history.
-// Names and notes are other members' text: shown as written.
+// Names and notes are other members' text. A name is shown in its own run; a note is a marked line of its own, apart from the app's (T-2206).
 // T-1960: paying like an earlier send asks first; a screen that was left while the lists were read pays nothing.
-import { Fragment, useEffect } from 'react';
+import { useEffect } from 'react';
 import { View } from 'react-native';
+import type { PaymentRequest } from '../../src/api.ts';
 import { Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
 import { t, useLocale } from '../../src/i18n.ts';
 import { useStore } from '../../src/model.ts';
@@ -10,7 +11,17 @@ import { useTheme } from '../../src/theme.ts';
 import { useSession } from '../../src/session.ts';
 import { RepeatNotice } from './confirm.tsx';
 import { PerDiemNotice, usePayModel } from './index.tsx';
-import { askedByLine, askLine, formatMoney, inboxView, onItsWay, partyIdOf, type PayModel } from './pay.model.ts';
+import { askedByLine, askLine, formatMoney, inboxView, noteLine, onItsWay, partyIdOf, type PayModel } from './pay.model.ts';
+
+/** Its own element, so it is seen and read out apart from the lines the app wrote. */
+function Note({ r }: { r: PaymentRequest }) {
+  const line = noteLine(r, useLocale());
+  return line ? (
+    <Txt tone="secondary" testID={`inbox-note-${r.id}`}>
+      {line}
+    </Txt>
+  ) : null;
+}
 
 export default function InboxScreen() {
   const session = useSession();
@@ -61,7 +72,7 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
           {v.owed.map((r) => (
             <Card key={r.id} testID={`inbox-owed-${r.id}`}>
               <Txt variant="title2">{askLine(r, locale)}</Txt>
-              {r.note ? <Txt tone="secondary">{r.note}</Txt> : null}
+              <Note r={r} />
               {onItsWay(r) ? (
                 <Banner tone="info" body={t('pay.inbox.onItsWay.owed', locale)} />
               ) : (
@@ -82,7 +93,8 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
           <SectionTitle title={t('pay.inbox.asked', locale)} />
           {v.asked.map((r) => (
             <Card key={r.id} testID={`inbox-asked-${r.id}`}>
-              <ListRow title={formatMoney(r.amount, locale)} {...(r.note ? { subtitle: r.note } : {})} {...(onItsWay(r) ? {} : { trailing: t('pay.inbox.expires', locale, { date: date(r.expiresAt) }) })} last />
+              <ListRow title={formatMoney(r.amount, locale)} {...(onItsWay(r) ? {} : { trailing: t('pay.inbox.expires', locale, { date: date(r.expiresAt) }) })} last />
+              <Note r={r} />
               {onItsWay(r) ? (
                 <Banner tone="info" body={t('pay.inbox.onItsWay.asked', locale)} />
               ) : s.confirmingCancel === r.id ? (
@@ -104,13 +116,14 @@ export function InboxView({ model, me }: { model: PayModel; me: string }) {
             // T-1281 (REQ-PAY-004): an expired request has a way on. Who asked can ask again; the other is told to have them ask.
             const expired = r.status === 'expired';
             const mine = r.requesterPartyId === me;
-            // Who asked, the note and that line, each on its own line.
-            const subtitle = [askedByLine(r, locale), r.note, expired && !mine ? t('pay.inbox.expired.theirs', locale) : undefined].filter(Boolean).join('\n');
+            // The app's lines, each on its own; the note follows as an element of its own.
+            const subtitle = [askedByLine(r, locale), expired && !mine ? t('pay.inbox.expired.theirs', locale) : undefined].filter(Boolean).join('\n');
             return (
-              <Fragment key={r.id}>
+              <View key={r.id}>
                 <ListRow title={formatMoney(r.amount, locale)} {...(subtitle ? { subtitle } : {})} trailing={t(`pay.inbox.status.${r.status}`, locale)} last={i === v.history.length - 1} />
+                <Note r={r} />
                 {expired && mine ? <Button label={t('pay.inbox.askAgain', locale)} variant="tertiary" accessibilityLabel={t('pay.inbox.askAgain.label', locale, { amount: formatMoney(r.amount, locale) })} onPress={() => model.askAgain(r.id)} testID={`inbox-again-${r.id}`} /> : null}
-              </Fragment>
+              </View>
             );
           })}
         </Card>

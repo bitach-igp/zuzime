@@ -5,6 +5,8 @@
 // T-1710: the deep-link paths the runbook lists (section 0 row on the AASA file and the Android filter, the section 1
 // Android row, the section 2 paragraph) are the paths of `APP_LINK_PATHS` in `apps/mobile/src/deep-links.ts`, and the
 // `/link` path names the route file that answers it.
+// T-2205: every flag a row of the section 7 data table names is a flag of `config/flags.json`, and the turn-on words of the
+// flags whose data is declared when they go on name the store step that comes first.
 // Node only: `node --test tools/mobile-release-doc.test.mjs`. It reads files and nothing else.
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
@@ -158,4 +160,53 @@ test('(i) the path readers throw on a wrong shape (the test bites)', () => {
   assert.throws(() => androidRow('## 1. Ids\n\n| What |\n\n## 2. Next\n'), /found 0/);
   const src = "export const APP_LINK_PATHS: readonly P[] = Object.freeze(\n  [\n    { kind: 'exact', path: '/a' },\n    { kind: 'prefix', path: '/b/' },\n  ].map((e) => e),\n);";
   assert.deepEqual(appLinkPaths(src), ['/a', '/b/*']);
+});
+
+// T-2205: the data table of section 7 and the flag registry.
+const dataRows = (text) => {
+  const lines = section(text, 7)
+    .split('\n')
+    .filter((l) => l.startsWith('|'));
+  const cells = (line) => line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  const header = cells(lines[0] ?? '');
+  const data = header.indexOf('Data');
+  const when = header.indexOf('When');
+  assert.ok(data >= 0 && when >= 0, 'the data table has no Data and When columns');
+  return lines.slice(2).map((l) => ({ data: cells(l)[data], when: cells(l)[when] }));
+};
+const namedFlags = (when) => [...when.matchAll(/`([a-z0-9]+\.[A-Za-z0-9.]+)`/g)].map((m) => m[1]);
+const registry = () => new Map(JSON.parse(read('config/flags.json')).map((f) => [f.key, f]));
+
+// The rows that wait for a flag whose turn-on words carry the store step.
+const STORE_FIRST = [
+  { row: 'Recipient profile', flag: 'phase1.recipientProfile' },
+  { row: 'Qualification review', flag: 'phase1.qualification' },
+];
+const STORE_STEP = /before the flag is turned on[^;]*privacy manifest entry[^;]*native build with it[^;]*both store forms/;
+
+test('(j) every flag a row of the data table names is a flag of the registry', () => {
+  const flags = registry();
+  const named = dataRows(read(MOBILE)).flatMap((r) => namedFlags(r.when).map((flag) => ({ data: r.data, flag })));
+  assert.ok(named.length >= 10, `only ${named.length} flags named`);
+  assert.deepEqual(named.filter((n) => !flags.has(n.flag)), []);
+});
+
+test('(k) the qualification features each have a row that waits for their flag, which defaults off', () => {
+  const rows = dataRows(read(MOBILE));
+  const flags = registry();
+  for (const { row, flag } of STORE_FIRST) {
+    const found = only(rows.filter((r) => r.data.startsWith(row)), `${row} row`);
+    assert.ok(found.when.startsWith(`When \`${flag}\` is on`), `${row}: ${found.when}`);
+    assert.equal(flags.get(flag)?.defaultProd, false, flag);
+  }
+});
+
+test('(l) the turn-on words of those flags name the store step that comes first', () => {
+  const flags = registry();
+  for (const { flag } of STORE_FIRST) assert.match(flags.get(flag)?.turnOnTrigger ?? '', STORE_STEP, flag);
+});
+
+test('(m) the data table reader throws on a wrong shape (the test bites)', () => {
+  assert.throws(() => dataRows('## 7. Privacy\n\n| a | b |\n|---|---|\n\n## 8. Next\n'), /no Data and When columns/);
+  assert.deepEqual(dataRows('## 7. Privacy\n\n| Data | When |\n|---|---|\n| x | When `a.b` is on |\n\n## 8. Next\n'), [{ data: 'x', when: 'When `a.b` is on' }]);
 });
