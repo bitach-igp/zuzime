@@ -1463,3 +1463,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2215](T-2215.md) | PLT | The demo recordings add money the way the web app does (reviewer) | REQ-WAL-002 | BUILT 2026-12-25 (#1608). |
 | [T-2201](T-2201.md) | AUTH | A request has a time limit, and goes out as the member who made it (reviewer-money) | REQ-AUTH-007, REQ-PAY-005 | BUILT 2026-12-25 (#1607). |
 | [T-2207](T-2207.md) | WAL | Add money: words and method follow what is offered (after T-2206; reviewer-money) | REQ-WAL-002 | BUILT 2026-12-25 (#1605). |
+| [T-2202](T-2202.md) | AUTH | A new passkey keeps its device name, and sign-in ends cleanly (after T-2137, T-2201; reviewer-money) | REQ-AUTH-001, REQ-AUTH-003, REQ-AUTH-004 | READY 2026-12-25 (build-ready). |

@@ -109,27 +109,20 @@ describe('M03 sign-in: passkey first (TST-AUTH-002)', () => {
     expect(model.store.get().error).toBe('signin.error.locked');
   });
 
-  it('registerPasskey carries the device name when there is one, and has no such key when there is none (T-1254)', async () => {
-    const withName = setup({}, fakeAuthenticator(), undefined, 'iPhone 15');
-    withName.model.cantUsePasskey();
-    withName.model.setPhone('+972501234567');
-    await withName.model.sendCode();
-    withName.model.setCode('123456');
-    await withName.model.submitCode();
-    await withName.model.createPasskey();
-    // The name rides the first call (the options request), where the server records the device; the signed response needs none.
-    expect(withName.inputs).toHaveLength(2);
-    expect(withName.inputs[0]).toMatchObject({ purpose: 'recovery', deviceName: 'iPhone 15' });
-
-    const without = setup();
-    without.model.cantUsePasskey();
-    without.model.setPhone('+972501234567');
-    await without.model.sendCode();
-    without.model.setCode('123456');
-    await without.model.submitCode();
-    await without.model.createPasskey();
-    expect(without.inputs).toHaveLength(2);
-    expect(without.inputs.some((input) => 'deviceName' in input)).toBe(false);
+  it.each(['register', 'recovery'] as const)('a new passkey (%s) carries the device name on both requests, and with no model neither has the key (T-1254, T-2202)', async (purpose) => {
+    for (const name of ['iPhone 15', undefined]) {
+      const m = setup({}, fakeAuthenticator(), undefined, name);
+      if (purpose === 'register') m.model.startSignUp();
+      else m.model.cantUsePasskey();
+      m.model.setPhone('+972501234567');
+      await m.model.sendCode();
+      m.model.setCode('123456');
+      await m.model.submitCode();
+      await m.model.createPasskey();
+      expect(m.inputs.map((i) => [i.purpose, i.response !== undefined])).toEqual([[purpose, false], [purpose, true]]);
+      // The server takes the name from the request that brings the response.
+      expect(m.inputs.map((i) => ('deviceName' in i ? i.deviceName : 'no key'))).toEqual(name ? [name, name] : ['no key', 'no key']);
+    }
   });
 
   it('recovery sign-in ends in a passkey enrolment and surfaces the 24 h hold', async () => {
@@ -809,5 +802,205 @@ describe('continue with Apple or Google (T-1919, TST-AUTH-004)', () => {
   it('the not-linked line says passkey first and Settings after, in both languages', () => {
     expect(COPY.en['signin.social.notLinked']).toMatch(/passkey.*Settings/);
     expect(COPY.he['signin.social.notLinked']).toMatch(/מפתח.*הגדרות/);
+  });
+});
+
+describe('a sign-in that answers a hold waits for Continue (T-2202, TST-AUTH-003)', () => {
+  const material = [{ docKey: 'terms', version: 1, title: { en: 't', he: 't' }, body: { en: 'b', he: 'b' }, hash: 'h', material: true, effectiveAt: '2026-11-01T00:00:00Z', reason: 'first' }] as MyConsents['pending'];
+  const unset = { category: null, program: null, israelConnection: null, updatedAt: null };
+  const set = { category: 'other' as const, program: null, israelConnection: null, updatedAt: 'x' };
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  function held(o: { restricted?: boolean; pending?: MyConsents['pending']; profile?: typeof unset | typeof set } = {}) {
+    const { api } = fakeAuthApi({ restricted: o.restricted ?? true });
+    const session = memorySession('test-install');
+    const router = memoryRouter('/sign-in');
+    const mine = vi.fn(async () => ({ accepted: [], pending: o.pending ?? [] }));
+    const sent = vi.fn();
+    const finishing = vi.fn(() => sent);
+    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session, router, now, locale: 'en', legal: { mine }, gate: createConsentGate(), profile: { get: async () => o.profile ?? set }, finishing });
+    return { model, session, router, mine, sent, finishing };
+  }
+  const recover = async (m: ReturnType<typeof held>) => {
+    m.model.cantUsePasskey();
+    m.model.setPhone('+972501234567');
+    await m.model.sendCode();
+    m.model.setCode('123456');
+    await m.model.submitCode();
+    await m.model.createPasskey();
+  };
+
+  it.each([
+    ['the consent owed', { pending: material }, '/(auth)/consent?returnTo=%2F(auth)%2Fprofile%3FreturnTo%3D%252F'],
+    ['the profile step', { profile: unset }, '/(auth)/profile?returnTo=%2F'],
+    ['home', {}, '/'],
+  ])('nothing moves before Continue, which leads to %s, once', async (_name, o, path) => {
+    for (const way of ['recovery', 'passkey'] as const) {
+      const m = held(o);
+      await (way === 'recovery' ? recover(m) : m.model.signInWithPasskey());
+      await flush();
+      expect(m.session.accessToken(), way).toBeDefined();
+      expect(m.model.store.get(), way).toMatchObject({ mode: 'done', recoveryHold: true, busy: false });
+      expect(m.router.history, way).toEqual(['/sign-in']);
+      expect(m.mine, way).not.toHaveBeenCalled();
+      expect(m.finishing, way).toHaveBeenCalledTimes(1);
+      expect(m.sent, way).not.toHaveBeenCalled();
+      m.model.continueAfterHold();
+      expect(m.model.store.get().busy, way).toBe(true);
+      m.model.continueAfterHold();
+      await flush();
+      expect(m.router.current(), way).toBe(path);
+      expect(m.mine, way).toHaveBeenCalledTimes(1);
+      expect(m.sent, way).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('with no hold the member goes on alone', async () => {
+    const m = held({ restricted: false });
+    await m.model.signInWithPasskey();
+    await flush();
+    expect(m.router.current()).toBe('/');
+    expect(m.sent).toHaveBeenCalledTimes(1);
+  });
+
+  it('Continue after the session has ended starts the sign-in over and asks nothing', async () => {
+    const m = held();
+    await m.model.signInWithPasskey();
+    m.session.signOut();
+    m.model.continueAfterHold();
+    await flush();
+    expect(m.model.store.get()).toMatchObject({ mode: 'passkey', recoveryHold: false, busy: false });
+    expect(m.mine).not.toHaveBeenCalled();
+    expect(m.router.history).toEqual(['/sign-in']);
+  });
+
+  it('a screen that is gone holds back no step owed, whether it left before the answer or after', async () => {
+    const after = held({ pending: material });
+    await after.model.signInWithPasskey();
+    after.model.leave();
+    const before = held({ pending: material });
+    before.model.leave();
+    await before.model.signInWithPasskey();
+    await flush();
+    for (const m of [after, before]) {
+      expect(m.router.current()).toContain('/(auth)/consent');
+      expect(m.sent).toHaveBeenCalledTimes(1);
+    }
+  });
+});
+
+describe('a pair that comes after another way in was chosen (T-2202, TST-AUTH-004)', () => {
+  const jwt = (sub: string) => `h.${btoa(JSON.stringify({ sub }))}.s`;
+  const pairFor = (sub: string, refreshToken: string) => ({ accessToken: jwt(sub), refreshToken, accessExpiresAt: '2026-11-01T09:10:00Z' });
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  type Pair = ReturnType<typeof pairFor>;
+
+  /** Both buttons shown; every exchange, and every passkey answer, waits for the test. */
+  async function late(end: (refreshToken: string) => Promise<unknown> = async () => undefined) {
+    const exchanges: { resolve: (v: { tokens: Pair }) => void; reject: (e: Error) => void }[] = [];
+    const answers: { resolve: (p: Pair) => void; reject: (e: Error) => void }[] = [];
+    const social = {
+      providers: async () => ({ providers: ['apple', 'google'] }),
+      start: async () => ({ url: 'https://provider.example/a', expiresAt: '2026-11-01T09:10:00Z' }),
+      exchange: () => new Promise((resolve, reject) => void exchanges.push({ resolve, reject })),
+    } as unknown as SocialApi;
+    const browser: BrowserSignIn = { run: async (begin) => (await begin('CHALLENGE'), { status: 'code', code: 'CODE', verifier: 'VERIFIER' }), end: () => undefined };
+    const waits = () => new Promise<{ tokens: Pair }>((resolve, reject) => void answers.push({ resolve: (tokens) => resolve({ tokens }), reject }));
+    const api: AuthApi = {
+      ...fakeAuthApi().api,
+      authenticatePasskey: async ({ response }) => (response ? waits() : { options: {} as Record<string, never> }),
+      registerPasskey: async ({ response }) => (response ? waits() : { options: {} as Record<string, never> }),
+    };
+    const endSession = vi.fn(end);
+    const session = memorySession('test-install');
+    const router = memoryRouter('/sign-in');
+    const model = createSignInModel({ api, authenticator: fakeAuthenticator(), session, router, now, locale: 'en', social, browser, endSession });
+    await flush();
+    void model.continueWith('apple');
+    await flush();
+    const arrive = async (i = 0, tokens = pairFor('one', 'rt-late')) => {
+      exchanges[i]!.resolve({ tokens });
+      await flush();
+    };
+    return { model, session, router, endSession, exchanges, answers, arrive };
+  }
+
+  it.each(['cantUsePasskey', 'startSignUp'] as const)('after %s it is not used and its session is ended, once', async (leave) => {
+    const s = await late();
+    s.model[leave]();
+    const state = s.model.store.get();
+    await s.arrive();
+    expect(s.session.current()).toBeUndefined();
+    expect(s.endSession.mock.calls).toEqual([['rt-late']]);
+    expect(s.model.store.get()).toEqual(state);
+    expect(s.router.history).toEqual(['/sign-in']);
+  });
+
+  it('the other button is another way in too', async () => {
+    const s = await late();
+    void s.model.continueWith('google');
+    await s.arrive(0);
+    expect(s.session.current()).toBeUndefined();
+    expect(s.endSession.mock.calls).toEqual([['rt-late']]);
+  });
+
+  it("another member signed in here keeps their session, and the unused one is ended", async () => {
+    const s = await late();
+    const passkey = s.model.signInWithPasskey();
+    await flush();
+    s.answers[0]!.resolve(pairFor('two', 'rt-passkey'));
+    await passkey;
+    await s.arrive();
+    expect(s.session.current()?.refreshToken).toBe('rt-passkey');
+    expect(s.endSession.mock.calls).toEqual([['rt-late']]);
+  });
+
+  it('the same member signed in here keeps their session: the server ends every session of a member on a device, so none is asked for', async () => {
+    const s = await late();
+    const passkey = s.model.signInWithPasskey();
+    await flush();
+    s.answers[0]!.resolve(pairFor('one', 'rt-passkey'));
+    await passkey;
+    await s.arrive();
+    expect(s.session.current()?.refreshToken).toBe('rt-passkey');
+    expect(s.endSession).not.toHaveBeenCalled();
+  });
+
+  it('while the other way in is still out, nothing is ended until it has answered', async () => {
+    for (const way of ['passkey', 'recovery', 'social'] as const) {
+      for (const outcome of ['the same member', 'nobody'] as const) {
+        const s = await late();
+        if (way === 'passkey') void s.model.signInWithPasskey();
+        else if (way === 'recovery') {
+          s.model.cantUsePasskey();
+          s.model.setPhone('+972501234567');
+          await s.model.sendCode();
+          s.model.setCode('123456');
+          await s.model.submitCode();
+          void s.model.createPasskey();
+        } else void s.model.continueWith('google');
+        await flush();
+        // The first exchange is apple's; with the social way a second, google's, is out.
+        await s.arrive(0);
+        expect(s.endSession, `${way} ${outcome}`).not.toHaveBeenCalled();
+        const tokens = pairFor('one', 'rt-other');
+        const other = way === 'social' ? { resolve: (p: Pair) => s.exchanges[1]!.resolve({ tokens: p }), reject: s.exchanges[1]!.reject } : s.answers[0]!;
+        if (outcome === 'the same member') other.resolve(tokens);
+        else other.reject(new Error('offline'));
+        await flush();
+        expect(s.endSession.mock.calls, `${way} ${outcome}`).toEqual(outcome === 'nobody' ? [['rt-late']] : []);
+      }
+    }
+  });
+
+  it('a failure to end it changes nothing on the screen', async () => {
+    for (const end of [async () => Promise.reject(new TypeError('offline')), () => { throw new Error('no such call'); }]) {
+      const s = await late(end as () => Promise<unknown>);
+      s.model.startSignUp();
+      const state = s.model.store.get();
+      await s.arrive();
+      expect(s.endSession).toHaveBeenCalledTimes(1);
+      expect(s.model.store.get()).toEqual(state);
+    }
   });
 });
