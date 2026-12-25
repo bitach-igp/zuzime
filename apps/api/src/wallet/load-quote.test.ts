@@ -161,6 +161,16 @@ describe('the shown markup and total are the charged ones', () => {
     }
   });
 
+  it("a load that names a conversion's quote leaves it unspent (T-2062)", async () => {
+    const q = (await call('POST', '/v1/fx/quotes', { from: USD_100, to: 'ILS' }, { 'idempotency-key': 'q-conversion-kept' })).body as Quote;
+    if (!q.quoteId) throw new Error('no quote');
+    const res = await load({ quoteId: q.quoteId }, 'load-with-conversion-quote');
+    expect(res.body).toMatchObject({ code: 'QUOTE_EXPIRED' });
+    expect(res.body).not.toHaveProperty('quoteSpent');
+    expect(await spentKey(q.quoteId)).toBeNull();
+    expect(await byKey('load-with-conversion-quote')).toBeUndefined();
+  });
+
   it('a load quote answers with its member, also on replay, and a conversion quote with none (T-2061)', async () => {
     const child = await kid('echo');
     // As the books write the id, whatever case the request used.

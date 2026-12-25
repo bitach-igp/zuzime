@@ -112,7 +112,7 @@ describe('P07 add money (T-0524)', () => {
     model.setAmount('100');
     expect(quotes).toEqual([]);
     await model.setPurse('ILS');
-    expect(quotes).toEqual([{ from: { minor: '10000', currency: 'USD' }, to: 'ILS' }]);
+    expect(quotes).toEqual([{ from: { minor: '10000', currency: 'USD' }, to: 'ILS', memberPartyId: SELF }]);
     expect(model.store.get().quote).toMatchObject({ rateVersion: 12, total: { minor: '37000' } });
     await model.confirm();
     expect(loads[0]!.input).toMatchObject({ amount: { minor: '10000', currency: 'USD' }, purseCurrency: 'ILS' });
@@ -2074,5 +2074,170 @@ describe('consent and recovery hold (T-1755, REQ-AUTH-003)', () => {
     s.model.setAmount('100');
     await s.model.confirm();
     expect(s.model.store.get()).toMatchObject({ busy: false, error: { key: 'common.error.generic' } });
+  });
+});
+
+describe('the load is charged at the quote the member saw (T-2062, TST-WAL-006)', () => {
+  const lost = () => new TypeError('Failed to fetch');
+  const spent = () => refuse(409, 'QUOTE_EXPIRED', undefined, { quoteId: 'q1', quoteSpent: true });
+  const done: Load = { id: 'l1', amount: AMOUNT, state: 'settled' };
+  const PLAIN = { memberPartyId: SELF, amount: AMOUNT, method: 'card', purseCurrency: 'ILS' };
+  const QUOTED = { ...PLAIN, quoteId: 'q1' };
+  const named = (quoteId = 'q1', memberPartyId = SELF): FxQuote => ({ ...quoteFor('10000', '37000'), quoteId, memberPartyId });
+  const flush = async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  };
+  function gate() {
+    let open!: () => void;
+    const shut = new Promise<void>((r) => (open = r));
+    return { shut, open };
+  }
+
+  /** A screen over a shared record store, so a second call is a second screen or the app after a restart. */
+  async function screen(pending: PendingLoadStore, opts: Parameters<typeof setup>[0] = {}) {
+    const t = setup({ pending, partyId: () => SELF, ...opts });
+    await t.model.load();
+    return t;
+  }
+  /** $100 into the shekel purse by card, confirmed once. */
+  async function pay(pending: PendingLoadStore, opts: Parameters<typeof setup>[0] = {}) {
+    const t = await screen(pending, { quotes: [named()], ...opts });
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    await t.model.confirm();
+    return t;
+  }
+
+  it('the quote names the member whose purse is loaded, also one the payer funds, and the load carries it', async () => {
+    const t = setup({ members: [{ partyId: SELF, self: true }, { partyId: ANOTHER_MEMBER, self: false }], quotes: [named('q1', ANOTHER_MEMBER.toUpperCase())] });
+    await t.model.load();
+    t.model.setMember(ANOTHER_MEMBER);
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    expect(t.quotes).toEqual([{ from: AMOUNT, to: 'ILS', memberPartyId: ANOTHER_MEMBER }]);
+    await t.model.confirm();
+    expect(t.loads.map((l) => l.input)).toEqual([{ ...QUOTED, memberPartyId: ANOTHER_MEMBER }]);
+  });
+
+  it.each([
+    ['an older server, which names no member', quoteFor('10000', '37000')],
+    ['a quote that names someone else', named('q1', ANOTHER_MEMBER)],
+  ])('%s: the load is sent without a quote', async (_name, quote) => {
+    const t = await pay(createPendingLoadStore(), { quotes: [quote] });
+    expect(t.loads.map((l) => l.input)).toStrictEqual([PLAIN]);
+  });
+
+  it('a load into the same currency carries no quote', async () => {
+    const t = await screen(createPendingLoadStore(), { quotes: [named()] });
+    t.model.setAmount('100');
+    await t.model.setPurse('ILS');
+    await t.model.setPurse('USD');
+    await t.model.confirm();
+    expect(t.loads.map((l) => l.input)).toStrictEqual([{ ...PLAIN, purseCurrency: 'USD' }]);
+  });
+
+  it('a refused quote lets the payment go, reads a new one and sends nothing until the member confirms again', async () => {
+    const pending = createPendingLoadStore();
+    const t = await pay(pending, { quotes: [named(), named('q2')], loads: [spent()] });
+    expect(t.loads).toHaveLength(1);
+    expect(t.model.store.get()).toMatchObject({ held: undefined, quote: { quoteId: 'q2' }, notice: { key: 'fund.quote.expired' } });
+    expect(pending.read(SELF)).toBeUndefined();
+    await t.model.confirm();
+    expect(t.loads.map((l) => l.input.quoteId)).toEqual(['q1', 'q2']);
+  });
+
+  it('a lost answer, then a restart: the same request is repeated, let go on a spent quote, and the form is shown again with a new quote', async () => {
+    const phone = new Map<string, string>();
+    const secure = { WHEN_UNLOCKED_THIS_DEVICE_ONLY: 6, getItem: (k: string) => phone.get(k) ?? null, setItem: (k: string, v: string) => void phone.set(k, v), deleteItemAsync: async (k: string) => void phone.delete(k) };
+    const launch = () => {
+      const store = createPendingLoadStore();
+      store.bind(secure);
+      return store;
+    };
+    const first = await pay(launch(), { loads: [lost()] });
+    expect(first.model.store.get().held).toBeDefined();
+
+    const pending = launch();
+    const next = await screen(pending, { loads: [spent()], quotes: [named('q2')] });
+    expect(next.loads).toEqual([{ input: QUOTED, key: 'key-2' }]); // the repeat, and nothing else
+    expect(pending.read(SELF)).toBeUndefined();
+    expect(next.quotes).toEqual([{ from: AMOUNT, to: 'ILS', memberPartyId: SELF }]);
+    expect(next.model.store.get()).toMatchObject({ held: undefined, receipt: undefined, amountText: '100', currency: 'USD', purse: 'ILS', memberPartyId: SELF, method: 'card', attemptKey: undefined, quote: { quoteId: 'q2' }, notice: { key: 'fund.quote.expired' } });
+    await next.model.confirm();
+    expect(next.loads.map((l) => l.input.quoteId)).toEqual(['q1', 'q2']);
+    expect(next.loads[1]!.key).not.toBe('key-2');
+  });
+
+  it('a lost answer, then a check in the same run: let go on a spent quote, and the next confirm is under a new key', async () => {
+    const pending = createPendingLoadStore();
+    const t = await pay(pending, { quotes: [named(), named('q2')], loads: [lost(), spent()] });
+    await t.model.confirm(); // the payment is held, so this checks it
+    expect(t.model.store.get()).toMatchObject({ held: undefined, quote: { quoteId: 'q2' } });
+    expect(t.loads).toHaveLength(2);
+    await t.model.confirm();
+    expect(t.loads.map((l) => [l.key, l.input.quoteId])).toEqual([['key-2', 'q1'], ['key-2', 'q1'], ['key-4', 'q2']]);
+  });
+
+  it.each([
+    ['a conflict', refuse(409, 'IDEMPOTENCY_CONFLICT')],
+    ['a conflict that carries the field', refuse(409, 'IDEMPOTENCY_CONFLICT', undefined, { quoteSpent: true })],
+    ['an expired quote not said to be spent', refuse(409, 'QUOTE_EXPIRED')],
+    ['a field that is not true', refuse(409, 'QUOTE_EXPIRED', undefined, { quoteSpent: 'true' })],
+    ['an error with no problem body', new Problem('QUOTE_EXPIRED', 409)],
+    ['a server error', refuse(500, 'INTERNAL')],
+    ['a lost answer', lost()],
+  ])('%s on the repeat keeps the payment, and every repeat is the same request', async (_name, answer) => {
+    const pending = createPendingLoadStore();
+    await pay(pending, { loads: [lost()] });
+    const next = await screen(pending, { loads: [answer, done] });
+    expect(pending.read(SELF)?.body).toEqual(QUOTED);
+    expect(next.model.store.get().held).toBeDefined();
+    expect(next.quotes).toEqual([]);
+    await next.model.confirm();
+    expect(next.loads).toEqual([{ input: QUOTED, key: 'key-2' }, { input: QUOTED, key: 'key-2' }]);
+  });
+
+  it('a payment sent without a quote is not let go by the field', async () => {
+    const pending = createPendingLoadStore();
+    await pay(pending, { quotes: [quoteFor('10000', '37000')], loads: [lost()] });
+    await screen(pending, { loads: [spent()] });
+    expect(pending.read(SELF)?.body).toStrictEqual(PLAIN);
+  });
+
+  it('a payment the server has already answered with a load is not let go by the field', async () => {
+    const pending = createPendingLoadStore();
+    const t = await pay(pending, { sheet: 'cancelled', loads: [{ id: 'l1', amount: AMOUNT, state: 'requires_action', clientSecret: 's' }, spent()] });
+    await t.model.confirm();
+    expect(t.loads).toHaveLength(2);
+    expect(pending.read(SELF)).toMatchObject({ answered: true, body: QUOTED });
+  });
+
+  it('a late refusal of an older quote leaves the later payment under the same key recorded', async () => {
+    const pending = createPendingLoadStore();
+    const one = gate();
+    const two = gate();
+    let posts = 0;
+    const a = await screen(pending, { quotes: [named(), named('q2')], loads: [spent(), lost()], onPost: () => (++posts === 1 ? one.shut : undefined) });
+    a.model.setAmount('100');
+    await a.model.setPurse('ILS');
+    const paying = a.model.confirm();
+    const b = setup({ pending, partyId: () => SELF, loads: [spent()], onPost: () => two.shut });
+    const opening = b.model.load(); // takes up the payment of q1 and repeats it
+    await flush();
+    expect(b.loads.map((l) => l.input.quoteId)).toEqual(['q1']);
+    one.open();
+    await paying;
+    await a.model.confirm(); // q2, whose answer is lost
+    expect(pending.read(SELF)?.body.quoteId).toBe('q2');
+    two.open();
+    await opening;
+    expect(pending.read(SELF)?.body.quoteId).toBe('q2');
+    expect(b.model.store.get().held).toBeDefined();
+    expect(b.quotes).toEqual([]);
+  });
+
+  it('a load that failed drops its quote, so the next one is priced anew', async () => {
+    const t = await pay(createPendingLoadStore(), { loads: [{ ...done, state: 'failed' }] });
+    expect(t.model.store.get()).toMatchObject({ quote: undefined, secondsLeft: 0, error: { key: 'fund.declined' } });
   });
 });
