@@ -128,13 +128,17 @@ describe('the auth port with the SMS one-time-code leg (T-1692)', () => {
     const metrics = createMetrics({ write: (l) => lines.push(l) });
     const { registry } = createRegistry('sandbox', systemClock(), { ...overridesFor(eum.client, {}, { prefixes: ['+972'], daily: 5, hourly: 2 }, own), authPasskey: passkey }, metrics);
     const auth = registry.resolve<AuthPort>('auth', 'IL');
-    await expect(auth.startOtp('+14155550123')).rejects.toMatchObject({ code: 'OTP_DESTINATION_UNSUPPORTED' }); // a destination refusal
-    for (let i = 0; i < 2; i++) await auth.startOtp('+972501118888');
+    const unlisted = '+14155550123';
+    const admitted = '+972501118888';
+    const refused = ['+972501119990', '+972501119991', '+972501119992'];
+    await expect(auth.startOtp(unlisted)).rejects.toMatchObject({ code: 'OTP_DESTINATION_UNSUPPORTED' }); // a destination refusal
+    for (let i = 0; i < 2; i++) await auth.startOtp(admitted);
     expect(lines.filter((l) => l.includes('auth.otp_ceiling_refused'))).toHaveLength(0);
-    for (let i = 0; i < 3; i++) await expect(auth.startOtp(`+97250111999${i}`)).rejects.toMatchObject({ code: 'OTP_SATURATED' });
+    for (const phone of refused) await expect(auth.startOtp(phone)).rejects.toMatchObject({ code: 'OTP_SATURATED' });
     const emitted = lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l['auth.otp_ceiling_refused'] === 1);
     expect(emitted).toHaveLength(3);
-    expect(JSON.stringify(emitted)).not.toContain('97250');
+    // Whole numbers, without the plus: the time in a line can hold a short run of the same digits.
+    for (const phone of [unlisted, admitted, ...refused]) expect(JSON.stringify(emitted)).not.toContain(phone.slice(1));
     expect(eum.bodies).toHaveLength(2);
     await own.close();
   }, PG_BUILD_TIMEOUT_MS);
