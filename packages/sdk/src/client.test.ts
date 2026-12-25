@@ -1,4 +1,4 @@
-import { describe, expect, expectTypeOf, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { ERROR_CODES, fromWire, toWire, money } from '@zuz/domain';
 import { ApiError, createClient, operationHeaders, type Schemas } from './client.ts';
 import fs from 'node:fs';
@@ -517,5 +517,144 @@ describe('GET /status carries the public growth.referral answer (T-1716)', () =>
     const generated = fs.readFileSync(new URL('./schema.generated.ts', import.meta.url), 'utf8');
     const block = /readonly ServiceStatus: \{([\s\S]*?)\n {8}\};/.exec(generated)?.[1] ?? '';
     expect(block).toMatch(/readonly features: \{\s+readonly "growth\.referral": boolean;\s+\};/);
+  });
+});
+
+describe('a request has a time limit (TST-PAY-005, REQ-AUTH-007)', () => {
+  const BASE = 'https://api.zuz.example/v1';
+  const ID = '11111111-1111-4111-8111-111111111111';
+  const never = <T,>() => new Promise<T>(() => undefined);
+  const after = <T,>(ms: number, value: T) => new Promise<T>((r) => void setTimeout(() => r(value), ms));
+  const ok = () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });
+
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  /** How a call stands now: still waiting, answered, or failed with what. */
+  function watch(call: Promise<unknown>) {
+    const state: { done: boolean; error?: unknown; value?: unknown } = { done: false };
+    void call.then(
+      (value) => Object.assign(state, { done: true, value }),
+      (error: unknown) => Object.assign(state, { done: true, error }),
+    );
+    return state;
+  }
+
+  /** A `fetch` that records each request's signal and answers as `answer` says; like the platform's, it rejects when the signal aborts. */
+  function heeding(answer: () => Promise<Response> = never) {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetch = ((_url: URL, init?: RequestInit) => {
+      signals.push(init?.signal);
+      return new Promise<Response>((resolve, reject) => {
+        const abort = () => reject(new DOMException('aborted', 'AbortError'));
+        if (init?.signal?.aborted) return abort();
+        init?.signal?.addEventListener('abort', abort);
+        void answer().then(resolve, reject);
+      });
+    }) as typeof globalThis.fetch;
+    return { fetch, signals };
+  }
+
+  const expectNoAnswer = (error: unknown) => {
+    expect(error).toBeInstanceOf(Error);
+    expect(error).not.toBeInstanceOf(ApiError);
+    expect((error as Error).name).toBe('TimeoutError');
+  };
+
+  it('a fetch that never answers ends at the limit and not before, and its request is aborted', async () => {
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const fetch = ((_url: URL, init?: RequestInit) => (signals.push(init?.signal), never<Response>())) as typeof globalThis.fetch;
+    const state = watch(createClient({ baseUrl: BASE, fetch, timeoutMs: 10_000 }).get('/status'));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(state.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(state.done).toBe(true);
+    expectNoAnswer(state.error);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([200, 409])('a body that never ends (HTTP %i) ends at the limit, and is no answer', async (status) => {
+    const fetch = (async () => ({ status, ok: status === 200, text: () => never<string>() }) as unknown as Response) as typeof globalThis.fetch;
+    const state = watch(createClient({ baseUrl: BASE, fetch, timeoutMs: 10_000 }).get('/status'));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(state.done).toBe(true);
+    expectNoAnswer(state.error);
+  });
+
+  it('the limit counts from the send: a slow access token and a slow step-up do not count', async () => {
+    const sent: number[] = [];
+    const net = heeding(() => (sent.push(Date.now()), after(9_000, ok())));
+    const client = createClient({ baseUrl: BASE, fetch: net.fetch, timeoutMs: 10_000, getAccessToken: () => after(60_000, 'tok'), getStepUpToken: () => after(120_000, 'su'), newIdempotencyKey: () => 'generated-key' });
+    const state = watch(client.post('/cards/{id}/status', { path: { id: ID }, body: { status: 'active' }, stepUp: true }));
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(sent).toHaveLength(1);
+    expect(state.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(state).toEqual({ done: true, value: {} });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the caller's signal alone ends the call, with and without a limit set", async () => {
+    for (const limit of [{}, { timeoutMs: 10_000 }]) {
+      const net = heeding();
+      const caller = new AbortController();
+      const state = watch(createClient({ baseUrl: BASE, fetch: net.fetch, ...limit }).get('/status', { signal: caller.signal }));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(state.done).toBe(false);
+      caller.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      expect((state.error as Error).name).toBe('AbortError');
+      expect(net.signals[0]?.aborted).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
+  it('a signal already aborted when the call is made reaches the request aborted', async () => {
+    const net = heeding();
+    const caller = new AbortController();
+    caller.abort();
+    const state = watch(createClient({ baseUrl: BASE, fetch: net.fetch, timeoutMs: 10_000 }).get('/status', { signal: caller.signal }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect((state.error as Error).name).toBe('AbortError');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("with both, the limit ends the call when it comes first, and leaves the caller's signal alone", async () => {
+    const net = heeding();
+    const caller = new AbortController();
+    const state = watch(createClient({ baseUrl: BASE, fetch: net.fetch, timeoutMs: 10_000 }).get('/status', { signal: caller.signal }));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expectNoAnswer(state.error);
+    expect(net.signals[0]?.aborted).toBe(true);
+    expect(caller.signal.aborted).toBe(false);
+  });
+
+  it.each([
+    ['an answer', () => Promise.resolve(ok())],
+    ['a 204', () => Promise.resolve(new Response(null, { status: 204 }))],
+    ['a problem', () => Promise.resolve(new Response('{"code":"FORBIDDEN"}', { status: 403 }))],
+    ['a lost connection', () => Promise.reject(new TypeError('lost'))],
+  ])('%s leaves no timer and no listener on the caller signal', async (_name, answer) => {
+    const caller = new AbortController();
+    const added = vi.spyOn(caller.signal, 'addEventListener');
+    const removed = vi.spyOn(caller.signal, 'removeEventListener');
+    const state = watch(createClient({ baseUrl: BASE, fetch: heeding(answer).fetch, timeoutMs: 10_000 }).get('/status', { signal: caller.signal }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(state.done).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(removed.mock.calls.map((c) => c[1])).toEqual(added.mock.calls.map((c) => c[1]));
+  });
+
+  it("without the option the call waits, and the request carries the caller's signal or none", async () => {
+    const net = heeding();
+    const client = createClient({ baseUrl: BASE, fetch: net.fetch });
+    const caller = new AbortController();
+    const bare = watch(client.get('/status'));
+    const signalled = watch(client.get('/status', { signal: caller.signal }));
+    await vi.advanceTimersByTimeAsync(24 * 3_600_000);
+    expect([bare.done, signalled.done]).toEqual([false, false]);
+    expect(net.signals).toEqual([undefined, caller.signal]);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

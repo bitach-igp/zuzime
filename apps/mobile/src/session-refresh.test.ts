@@ -1,9 +1,9 @@
 // Restore the stored session on launch and refresh it before it expires (T-1251, TST-AUTH-007): the T-1250 fake secure store, a fake
 // clock and the SDK client over a recording `fetch`. No network, no native code.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createClient } from '@zuz/sdk';
+import { ApiError, createClient } from '@zuz/sdk';
 import type { Now } from './clock.ts';
-import { createSessionRefresher, REFRESH_SKEW_MS, sdkRefresh, type SessionRefresher } from './session-refresh.ts';
+import { API_TIMEOUT_MS, createSessionRefresher, REFRESH_SKEW_MS, sdkRefresh, type SessionRefresher } from './session-refresh.ts';
 import { secureSession, SESSION_KEY, type SecureKeyStore } from './secure-session.ts';
 import type { Session, TokenPair } from './session.ts';
 
@@ -413,5 +413,121 @@ describe('check asks the server at once whether the session still lives (T-1743,
     await Promise.all([call, check]);
     expect(t.refreshCalls.map((c) => c.authorization)).toEqual(['Bearer REFRESH-SECRET-1', 'Bearer REFRESH-SECRET-2']);
     expect(t.session.current()).toEqual(rotated(3));
+  });
+});
+
+describe('a request that waited for a refresh goes out as the member who made it (T-2201, TST-AUTH-007, TST-PAY-005)', () => {
+  const jwt = (sub: string, n: number) => `h.${btoa(JSON.stringify({ sub, n }))}.s`;
+  const pairOf = (sub: string, n: number, over: Partial<TokenPair> = {}): TokenPair => ({ accessToken: jwt(sub, n), refreshToken: `REFRESH-${sub}-${n}`, accessExpiresAt: iso(START + 3_600_000), ...over });
+  const A = 'member-a';
+  const B = 'member-b';
+
+  /** A launch as member A, whose refresh answers when `release` is called. */
+  function held(over: Partial<TokenPair> = {}) {
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((r) => (release = r));
+    const t = launch({
+      items: { [SESSION_KEY]: JSON.stringify(pairOf(A, 1, { accessExpiresAt: iso(START + 10 * 60_000), ...over })) },
+      answer: async () => {
+        await slow;
+        return { status: 200, body: pairOf(A, 2) };
+      },
+    });
+    return { ...t, release: () => release() };
+  }
+  /** Member A is signed in, their token is about to expire, and one request waits for the refresh. */
+  async function waiting() {
+    const t = held();
+    await t.refresher.restore();
+    t.clock.t = START + 10 * 60_000 - 30_000;
+    const call = t.callApi().then(
+      () => 'sent' as const,
+      (e: unknown) => e,
+    );
+    await flush();
+    expect(t.refreshCalls).toHaveLength(1);
+    expect(t.apiCalls).toHaveLength(0);
+    return { ...t, call };
+  }
+  const expectNotSent = async (t: { call: Promise<unknown>; apiCalls: Seen[] }) => {
+    const outcome = await t.call;
+    expect(outcome).toBeInstanceOf(Error);
+    expect(outcome).not.toBeInstanceOf(ApiError);
+    expect(t.apiCalls).toHaveLength(0);
+  };
+
+  it('a plain refresh: the request carries the new token', async () => {
+    const t = await waiting();
+    t.release();
+    expect(await t.call).toBe('sent');
+    expect(t.apiCalls.map((c) => c.authorization)).toEqual([`Bearer ${jwt(A, 2)}`]);
+  });
+
+  it("sign-out during the refresh, then another member's sign-in: the request is not sent; the other member's own goes out as theirs", async () => {
+    const t = await waiting();
+    t.session.signOut();
+    t.session.signIn(pairOf(B, 1));
+    const theirs = t.callApi();
+    t.release();
+    await expectNotSent({ call: t.call, apiCalls: [] });
+    await theirs;
+    expect(t.apiCalls.map((c) => c.authorization)).toEqual([`Bearer ${jwt(B, 1)}`]);
+  });
+
+  it('another member signed in over the first one: the request is not sent', async () => {
+    const t = await waiting();
+    t.session.signIn(pairOf(B, 1));
+    t.release();
+    await expectNotSent(t);
+  });
+
+  it('the same member signing in again: the request carries their new token', async () => {
+    const t = await waiting();
+    t.session.signOut();
+    t.session.signIn(pairOf(A, 7));
+    t.release();
+    expect(await t.call).toBe('sent');
+    expect(t.apiCalls.map((c) => c.authorization)).toEqual([`Bearer ${jwt(A, 7)}`]);
+  });
+
+  it("the first request after launch waits for the restore and goes out as that session's member", async () => {
+    const t = held({ accessExpiresAt: iso(START - 1000) });
+    void t.refresher.restore();
+    const call = t.callApi();
+    t.release();
+    await call;
+    expect(t.apiCalls.map((c) => c.authorization)).toEqual([`Bearer ${jwt(A, 2)}`]);
+  });
+
+  it('a request made during the restore is not sent when another member has signed in by then', async () => {
+    const t = held({ accessExpiresAt: iso(START - 1000) });
+    void t.refresher.restore();
+    const call = t.callApi().then(
+      () => 'sent' as const,
+      (e: unknown) => e,
+    );
+    await flush();
+    t.session.signIn(pairOf(B, 1));
+    t.release();
+    await expectNotSent({ call, apiCalls: t.apiCalls });
+  });
+});
+
+describe('the refresh call has the app\'s time limit too (T-2201, TST-AUTH-007)', () => {
+  it('a fetch that does not heed the abort still ends at the limit', async () => {
+    vi.useFakeTimers();
+    try {
+      expect(API_TIMEOUT_MS).toBe(30_000);
+      const fetch = (() => new Promise<Response>(() => undefined)) as typeof globalThis.fetch;
+      let outcome: unknown = 'waiting';
+      void sdkRefresh({ baseUrl: API, fetch })('REFRESH-SECRET-1', 'install-1').then(() => (outcome = 'answered'), (e: unknown) => (outcome = e));
+      await vi.advanceTimersByTimeAsync(API_TIMEOUT_MS - 1);
+      expect(outcome).toBe('waiting');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toBeInstanceOf(Error);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

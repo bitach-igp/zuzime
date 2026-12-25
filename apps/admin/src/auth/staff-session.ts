@@ -1,7 +1,7 @@
 // The staff passkey session, server side (T-1490, ADR-020 section 3): the `__Host-zuz_admin_staff` cookie holds the session secret and the
 // proxy resolves it through `GET /admin/auth/session` on every gated page request. Nothing here logs the secret or the assertion.
 import { ApiError, createClient } from '@zuz/sdk';
-import { panelClock } from '../data/http.ts';
+import { API_TIMEOUT_MS, panelClock } from '../data/http.ts';
 import { consoleAssertion, type ConsoleSigner } from './console-assertion.ts';
 
 /** The cookie's base name. The name on the wire comes from `cookieName`; a cookie under the bare base name is never read outside a local console (T-1510). */
@@ -74,7 +74,7 @@ export async function resolveStaffSession(api: StaffSessionApi, secret: string, 
     }
     return res;
   };
-  const client = createClient({ baseUrl: api.baseUrl, fetch: fetchWithHop, getAccessToken: () => assertion });
+  const client = createClient({ baseUrl: api.baseUrl, timeoutMs: API_TIMEOUT_MS, fetch: fetchWithHop, getAccessToken: () => assertion });
   let body: unknown;
   try {
     body = await client.get('/admin/auth/session', { staffSession: secret, signal: AbortSignal.timeout(5000) });
