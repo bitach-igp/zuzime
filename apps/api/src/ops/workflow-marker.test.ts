@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { purgeSsoMarkers, SSO_MARKER_KINDS, SSO_MARKER_RETENTION_MS, clearMarker, findByClaim, getMarker, getMarkers, putMarker } from './workflow-marker.ts';
+import { HELP_MARKER_KINDS, purgeHelpMarkers, purgeSsoMarkers, SSO_MARKER_KINDS, SSO_MARKER_RETENTION_MS, clearMarker, findByClaim, getMarker, getMarkers, putMarker } from './workflow-marker.ts';
 
 // TST-WAL-003: our own workflow markers are write-once rows in ops.workflow_marker (T-0768).
 describe('ops.workflow_marker store', () => {
@@ -345,5 +345,67 @@ describe('ops.workflow_marker SSO purge guard (T-1125)', () => {
     // a caller clock behind the database keeps the caller's stricter cutoff
     const behind = new Date(Date.now() - 24 * 60 * 60_000);
     expect(await purgeSsoMarkers(db, behind, 1000)).toBe(0);
+  });
+});
+
+// T-2131 (ledger/0069), TST-MKT-001: the markers of help messages may be deleted by club_app once 12 months old by the database clock.
+describe('ops.workflow_marker help message purge guard (T-2131)', () => {
+  let db: TestDatabase;
+  beforeAll(async () => {
+    db = await createTestDatabase();
+  }, 120_000);
+  afterAll(async () => {
+    await db.close();
+  });
+  const del = (kind: string, id: string) => db.asRole('club_app', (c) => c.query('delete from ops.workflow_marker where kind = $1 and subject_id = $2', [kind, id]));
+  /** A row `days` days past 12 months old (negative: that many days short of it). */
+  const put = (kind: string, id: string, days: number, seq = 0) =>
+    db.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, created_at) values ($1, $2, $3, 'keyed-value', now() - interval '12 months' - make_interval(days => $4::int))`, [kind, id, seq, days]);
+  const exists = async (kind: string, id: string) => (await db.query('select 1 from ops.workflow_marker where kind = $1 and subject_id = $2', [kind, id])).rowCount > 0;
+
+  it('the two help kinds: a row one day past 12 months is deleted by club_app, one a day short is refused and kept', async () => {
+    expect([...HELP_MARKER_KINDS]).toEqual(['help_message', 'help_message_sent']);
+    for (const kind of HELP_MARKER_KINDS) {
+      const old = uuidv7();
+      const young = uuidv7();
+      await put(kind, old, 1);
+      await put(kind, young, -1);
+      await del(kind, old);
+      expect(await exists(kind, old), kind).toBe(false);
+      const err = await del(kind, young).then(() => undefined, (e: unknown) => e as Error);
+      expect(err?.message, kind).toMatch(/a help message marker may be deleted only after 12 months/);
+      for (const leak of [kind, young, 'keyed-value']) expect(err!.message).not.toContain(leak);
+      expect(await exists(kind, young), kind).toBe(true);
+    }
+  });
+
+  it('look-alike kinds stay write-once at any age, the other rules hold, and the function stays without PUBLIC execute', async () => {
+    for (const kind of ['help_messag', 'help_message_', 'help_message_sentx', 'HELP_MESSAGE', 'xhelp_message', 'help', 'credit_outcome', 'payout_payee']) {
+      const id = uuidv7();
+      await put(kind, id, 365);
+      await expect(del(kind, id), kind).rejects.toThrow('only a failed-owner marker may be deleted');
+      expect(await exists(kind, id), kind).toBe(true);
+    }
+    const sso = uuidv7();
+    await put('sso_code', sso, 1);
+    await del('sso_code', sso);
+    expect(await exists('sso_code', sso)).toBe(false);
+    const f = await db.query<{ ok: boolean }>(`select has_function_privilege('public', 'ops.workflow_marker_delete_guard()', 'EXECUTE') as ok`);
+    expect(f.rows[0]!.ok).toBe(false);
+  });
+
+  it('purgeHelpMarkers takes the earlier of the caller clock and the database clock', async () => {
+    const old = uuidv7();
+    const young = uuidv7();
+    await put('help_message', old, 1);
+    await put('help_message', young, -1);
+    // A caller clock behind the database keeps the caller's stricter cutoff.
+    const behind = new Date(Date.now() - 30 * 24 * 60 * 60_000);
+    expect(await purgeHelpMarkers(db, behind, 1000)).toBe(0);
+    // One running ahead selects nothing the database still keeps, so the batch is not refused.
+    const ahead = new Date(Date.now() + 30 * 24 * 60 * 60_000);
+    expect(await purgeHelpMarkers(db, ahead, 1000)).toBe(1);
+    expect(await exists('help_message', old)).toBe(false);
+    expect(await exists('help_message', young)).toBe(true);
   });
 });
