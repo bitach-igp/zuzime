@@ -375,10 +375,12 @@ describe('a corrected hold is over (TST-CRD-003, T-1899)', () => {
       await write(authId);
       const posting = transactions.filter((log) => log.some((t) => t.includes('insert into ledger.journal')));
       expect(posting).toHaveLength(1);
-      const at = (needle: string) => posting[0]!.findIndex((t) => t.includes(needle));
+      // A correction posts in a savepoint of the transaction that records its approval (T-2150): the posting starts there.
+      const from = Math.max(0, posting[0]!.indexOf('savepoint ledger_posting'));
+      const at = (needle: string) => posting[0]!.slice(from).findIndex((t) => t.includes(needle));
       expect(at("hashtextextended('card-hold:'")).toBeGreaterThan(-1);
-      // The one statement ahead of the lock is the ledger's replay check of the writer's own key.
-      expect(at("hashtextextended('card-hold:'")).toBeLessThanOrEqual(1);
+      // The one statement of the posting ahead of the lock is the ledger's replay check of the writer's own key.
+      expect(at("hashtextextended('card-hold:'")).toBeLessThanOrEqual(from === 0 ? 1 : 2);
       expect(at("hashtextextended('card-hold:'")).toBeLessThan(at('insert into ledger.journal'));
     }
   });
