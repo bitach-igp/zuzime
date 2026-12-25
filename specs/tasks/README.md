@@ -1460,5 +1460,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2161](T-2161.md) | BIL | A billing answer that decides nothing about the request leaves it open (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | BUILT 2026-12-25 (#1601). |
 | [T-2206](T-2206.md) | PAY | Small steps of paying: one key per cancel, a late refusal, a note that reads as a note, no cancel on an old answer (after T-2120, T-2138; reviewer-money) | REQ-PAY-003, REQ-PAY-004, REQ-PAY-005, REQ-PO-001 | BUILT 2026-12-25 (#1600). |
 | [T-2205](T-2205.md) | OPS | The store declarations of the qualification features come before their flags (after T-2128, T-2129, T-2200; reviewer) | — | BUILT 2026-12-25 (#1599). |
-| [T-2215](T-2215.md) | PLT | The demo recordings add money the way the web app does (reviewer) | REQ-WAL-002 | READY 2026-12-25 (build-ready). |
+| [T-2215](T-2215.md) | PLT | The demo recordings add money the way the web app does (reviewer) | REQ-WAL-002 | BUILT 2026-12-25 (#1608). |
 | [T-2207](T-2207.md) | WAL | Add money: words and method follow what is offered (after T-2206; reviewer-money) | REQ-WAL-002 | BUILT 2026-12-25 (#1605). |
