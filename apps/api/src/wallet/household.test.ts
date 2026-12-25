@@ -140,9 +140,9 @@ describe('a funder reads the same card spend as the member (TST-WAL-009, T-1891)
   };
   const clearLate = async (id: string, charged: bigint, at: Date) => post('card_clearing', `jit:${id}:late`, [[wallet, charged], [await app.services.accounts.systemAccount('partner_settlement', 'USD'), -charged]], at, { authId: id });
 
-  const read = async (now: Date) => {
-    const activity = await app.services.households.member(party('lee'), party('gil'), party('lee'), now);
-    const view = await app.services.households.get(party('lee'), party('lee'), now);
+  const read = async (now: Date, funder = 'lee', member = 'gil') => {
+    const activity = await app.services.households.member(party(funder), party(member), party(funder), now);
+    const view = await app.services.households.get(party(funder), party(funder), now);
     return { byCategory: Object.fromEntries(activity.spendByCategory.map((c) => [c.category, c.amount.minor])), lastSpend: view.members[0]!.lastSpend, rows: activity.transactions.filter((t) => t.kind === 'card').map((t) => `${t.amount.minor} ${t.state}`) };
   };
 
@@ -186,6 +186,56 @@ describe('a funder reads the same card spend as the member (TST-WAL-009, T-1891)
     await clearLate('late', 650n, nextMonth);
     expect(await read(later(30))).toMatchObject({ byCategory: { shopping: '650' }, lastSpend: { amount: { minor: '650', currency: 'USD' }, at: later(20).toISOString() } });
     expect((await read(nextMonth)).byCategory).toEqual({});
+  });
+
+  it('a corrected hold is in no category and is no last purchase (T-2170)', async () => {
+    for (const who of ['ofer', 'ido']) {
+      const partyId = uuidv7(NOW);
+      people[who] = { partyId, token: (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };
+    }
+    await app.services.memberships.create({ idempotencyKey: 'seed-ofer-ido', memberPartyId: party('ido'), funderPartyId: party('ofer'), funderEmail: 'ofer@example.com', planCode: 'demo-club-us' }, NOW);
+    wallet = await app.services.accounts.memberAccount(party('ido'), 'wallet', 'USD');
+    pending = await app.services.accounts.memberAccount(party('ido'), 'pending', 'USD');
+    const correct = async (journalId: string) => app.services.ledger.reverse(journalId, `fix:${journalId}`, { effectiveAt: later(60) });
+
+    await correct((await hold('only', 800n, later(40), '5812')).id);
+    expect(await read(later(61), 'ofer', 'ido')).toEqual({ byCategory: {}, lastSpend: undefined, rows: ['800 reversed'] });
+
+    await hold('kept', 500n, later(41), '5411');
+    await correct((await hold('newer', 900n, later(42), '5411')).id);
+    expect(await read(later(61), 'ofer', 'ido')).toEqual({
+      byCategory: { groceries: '500' },
+      lastSpend: { amount: { minor: '500', currency: 'USD' }, at: later(41).toISOString(), mcc: '5411', country: 'US' },
+      rows: ['900 reversed', '500 pending', '800 reversed'],
+    });
+
+    // Claimed after the correction: the family reads what the claim took, without the amount held beside it.
+    const held = await hold('claimed', 600n, later(43), '5411');
+    await correct(held.id);
+    const claim = await clearLate('claimed', 350n, later(44));
+    expect(await read(later(61), 'ofer', 'ido')).toEqual({
+      byCategory: { groceries: '850' },
+      lastSpend: { amount: { minor: '350', currency: 'USD' }, at: later(43).toISOString(), mcc: '5411', country: 'US' },
+      rows: ['950 settled', '900 reversed', '500 pending', '800 reversed'],
+    });
+
+    await correct(claim.id);
+    expect(await read(later(61), 'ofer', 'ido')).toEqual({
+      byCategory: { groceries: '500' },
+      lastSpend: { amount: { minor: '500', currency: 'USD' }, at: later(41).toISOString(), mcc: '5411', country: 'US' },
+      rows: ['950 reversed', '900 reversed', '500 pending', '800 reversed'],
+    });
+
+    // Released first, then the release and the hold corrected: the claim is still all the family reads.
+    const freed = await hold('freed', 400n, later(45), '5411');
+    await correct((await release('freed', 400n, later(46))).id);
+    await correct(freed.id);
+    await clearLate('freed', 250n, later(47));
+    expect(await read(later(61), 'ofer', 'ido')).toEqual({
+      byCategory: { groceries: '750' },
+      lastSpend: { amount: { minor: '250', currency: 'USD' }, at: later(45).toISOString(), mcc: '5411', country: 'US' },
+      rows: ['250 settled', '950 reversed', '900 reversed', '500 pending', '800 reversed'],
+    });
   });
 });
 

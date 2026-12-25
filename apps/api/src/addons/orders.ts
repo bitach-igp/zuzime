@@ -162,18 +162,11 @@ export class AddonOrderService {
       throw e;
     }
     const id = uuidv7(now);
-    let q;
-    try {
-      q = await this.credit.apply(input.membership, item, quantity, id, now);
-    } catch (e) {
-      // A racing create with this key may have taken the whole credit after our quote: the key's order is the answer, not LIMIT_EXCEEDED.
-      const winner = e instanceof DomainError && e.code === 'LIMIT_EXCEEDED' ? await this.byKey(input.idempotencyKey) : undefined;
-      if (winner) return this.answer(this.sameRequest(winner, input.memberPartyId, input.sku, quantity), now);
-      throw e;
-    }
     const cost = money(item.cost.minor * BigInt(quantity), item.cost.currency);
     try {
+      // The credit's use and the order's row are one transaction (T-2173): an order that is not written uses no credit, and a credit used names its order.
       await this.db.transaction(async (tx) => {
+        const q = await this.credit.apply(input.membership, item, quantity, id, now, tx);
         await tx.query(
           `insert into addons.addon_order (id, idempotency_key, member_party_id, sku, kind, provider, quantity, state, cost_minor, price_minor, list_price_minor, credit_minor, currency, created_at, updated_at, market)
            values ($1, $2, $3, $4, $5, $6, $7, 'created', $8, $9, $10, $11, $12, $13, $13, $14)`,
@@ -183,12 +176,12 @@ export class AddonOrderService {
         await enqueue(tx, 'addon_order', id, 'addon_order.created', { sku: item.sku, kind: item.kind, price: q.price, credit: q.credit });
       });
     } catch (e) {
-      // An insert that committed but whose reply was lost leaves a real order under this attempt's id: its consumption is the order's, so keep it
-      // and carry on to the charge. Only with no row under `id` is the consumption orphaned and handed back, whatever the failure was.
-      // Known window, left open (T-0557 As-built): a crash between credit.apply and the insert strands the consumption.
+      // A transaction that committed but whose reply was lost leaves a real order under this attempt's id, its credit with it: carry on to the charge.
       if (!(await this.get(id))) {
-        await this.restoreCredit(id);
-        if (isPgError(e, PG.UNIQUE_VIOLATION)) return this.answer(this.sameRequest((await this.byKey(input.idempotencyKey))!, input.memberPartyId, input.sku, quantity), now);
+        // A racing create with this key may have taken the credit or the key after our reads: the key's order is the answer.
+        const raced = (e instanceof DomainError && e.code === 'LIMIT_EXCEEDED') || isPgError(e, PG.UNIQUE_VIOLATION);
+        const winner = raced ? await this.byKey(input.idempotencyKey) : undefined;
+        if (winner) return this.answer(this.sameRequest(winner, input.memberPartyId, input.sku, quantity), now);
         throw e;
       }
     }

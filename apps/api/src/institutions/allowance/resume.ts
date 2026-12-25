@@ -9,18 +9,22 @@
 // A leg still `created` that can no longer start (the member closed, or the institution's home changed) ends `failed` unsent (T-2118), so its
 // row is final and its run can close. With `wallet.perDiem` off nothing is ended.
 //
+// `closeStoppedLedgerRuns` (T-2176) is the ledger rail's: a run still `running` longer than an attempt may take is ended under the run lock, each
+// transfer by its own journals. It starts no payment.
+//
 // Locks: the leg lock and the run lock are never held together, and `creditPerDiem` never runs while the run lock is held. The run is
 // closed in its own transaction under the run lock `recordRun` takes (`allowance-run:{workflowId}`), only when the latest attempt's
 // `allowance_ended` marker exists, the run is still `running`, there are at least `member_count` rows and none is pending.
 import { DomainError, type Money } from '@zuz/domain';
-import type { SqlClient } from '../../db.ts';
+import type { Database, SqlClient } from '../../db.ts';
 import { openCase } from '../../ops/cases.ts';
+import { putMarker } from '../../ops/workflow-marker.ts';
 import { enqueue } from '../../transfers/outbox.ts';
 import { PER_DIEM_FLAG } from '../../wallet/member-accounts.ts';
 import { anyClosed } from '../../wallet/member-closed.ts';
 import { creditNote, creditPerDiem, type PerDiemCreditDeps } from '../../wallet/per-diem-credit.ts';
 import { lockLeg } from '../../wallet/per-diem-leg.ts';
-import { CLOSED_END, ENDED_KIND, endUnsent, lockRun, RAIL_KIND, STARTED_KIND, STORED_NOTE } from './activities.ts';
+import { ALLOWANCE_ATTEMPT_STALE_MS, CLOSED_END, endByJournal, ENDED_KIND, endUnsent, lockRun, PER_DIEM_NOTE, RAIL_KIND, RUN_STOPPED_END, STARTED_KIND, STORED_NOTE } from './activities.ts';
 import type { AllowanceActivities } from './workflow.ts';
 
 export interface ResumeDeps extends PerDiemCreditDeps {
@@ -231,5 +235,91 @@ async function closeRun(deps: ResumeDeps, wf: string, now: Date): Promise<boolea
       });
     }
     return true;
+  });
+}
+
+export interface StoppedRunsResult {
+  /** Payments this pass recorded `paid`: their journal was posted. */
+  paid: number;
+  /** Payments ended unsent. */
+  notSent: number;
+  /** The workflow ids of the runs this pass closed. */
+  closed: string[];
+}
+
+/** The ledger-rail runs an attempt left `running`, oldest first. A run that fails never stops the others; the first error is raised after the pass. */
+export async function closeStoppedLedgerRuns(deps: { db: Database }, now: Date, limit = 50): Promise<StoppedRunsResult> {
+  const out: StoppedRunsResult = { paid: 0, notSent: 0, closed: [] };
+  const runs = await deps.db.query<{ workflow_id: string }>(
+    `select r.workflow_id from org.allowance_run r
+      where r.status = 'running' and r.started_at <= $1
+        and not exists (select 1 from ops.workflow_marker rail where rail.kind = $2 and rail.subject_id = r.schedule_id and rail.seq = (r.run_date - date '1970-01-01') and rail.value = 'per_diem')
+      order by r.started_at, r.workflow_id
+      limit $3`,
+    [new Date(now.getTime() - ALLOWANCE_ATTEMPT_STALE_MS), RAIL_KIND, limit],
+  );
+  let fault: unknown;
+  for (const { workflow_id: wf } of runs.rows) {
+    try {
+      const r = await closeStoppedRun(deps.db, wf, now);
+      if (!r) continue;
+      out.paid += r.paid;
+      out.notSent += r.notSent;
+      out.closed.push(wf);
+    } catch (e) {
+      fault ??= e;
+    }
+  }
+  if (fault !== undefined) throw fault;
+  return out;
+}
+
+/**
+ * One transaction under the run lock, which a start and a ledger payment's posting take too: either sees what the other wrote. The latest
+ * attempt's age is read under it, so a run being worked on is not taken. Payments with no transfer get no row; the run's failures count them.
+ */
+async function closeStoppedRun(db: Database, wf: string, now: Date): Promise<{ paid: number; notSent: number } | undefined> {
+  return db.transaction(async (tx) => {
+    await lockRun(tx, wf);
+    const run = await tx.query<{ status: string; schedule_id: string; institution_id: string; run_date: string; member_count: number; currency: string; started_at: string | Date }>(
+      `select r.status, r.schedule_id, s.institution_id, r.run_date::text as run_date, r.member_count, r.currency, r.started_at
+         from org.allowance_run r join org.allowance_schedule s on s.id = r.schedule_id where r.workflow_id = $1`,
+      [wf],
+    );
+    const r = run.rows[0];
+    if (!r || r.status !== 'running') return undefined;
+    const runDate = r.run_date.slice(0, 10);
+    const latest = (await tx.query<{ seq: number; value: string }>('select seq, value from ops.workflow_marker where kind = $1 and subject_id = $2 order by seq desc limit 1', [STARTED_KIND(runDate), r.schedule_id])).rows[0];
+    // A start time that is not a number counts as old, as in `startRun`.
+    if (now.getTime() - (latest ? Number(latest.value) : new Date(r.started_at).getTime()) < ALLOWANCE_ATTEMPT_STALE_MS) return undefined;
+    const done = { paid: 0, notSent: 0 };
+    // A per-diem leg is a payment at the bank and is never ended here.
+    const legs = await tx.query<{ id: string; idempotency_key: string; to_party_id: string; state: string; failure_code: string | null }>(
+      `select id, idempotency_key, to_party_id, state, failure_code from ops.transfer where kind = 'allowance' and starts_with(idempotency_key, $1) and (note is null or note not like $2) order by id for update`,
+      [`${wf}:`, `${PER_DIEM_NOTE}%`],
+    );
+    for (const t of legs.rows) {
+      const written = await endByJournal(tx, t, RUN_STOPPED_END, now);
+      if (written) done[written === 'paid' ? 'paid' : 'notSent'] += 1;
+    }
+    // The attempts so far are over: `payMember` posts nothing more for them.
+    if (latest) await putMarker(tx, { kind: ENDED_KIND(runDate), subjectId: r.schedule_id, seq: latest.seq, value: 'stopped' });
+    const c = await tx.query<{ paid: number; unpaid: number; total: string }>(
+      `select count(*) filter (where ap.status = 'paid')::int as paid, count(*) filter (where ap.status <> 'paid')::int as unpaid,
+              coalesce(sum(t.amount_minor) filter (where ap.status = 'paid'), 0)::text as total
+         from org.allowance_payment ap left join ops.transfer t on t.idempotency_key = ap.transfer_key where ap.workflow_id = $1`,
+      [wf],
+    );
+    const { paid, unpaid, total } = c.rows[0]!;
+    // A student the run never reached has no row and is counted all the same.
+    const failures = Math.max(unpaid, r.member_count - paid);
+    const status = failures === 0 ? 'completed' : 'failed';
+    await tx.query('update org.allowance_run set status = $2, failures = $3, completed_at = $4 where workflow_id = $1', [wf, status, failures, now]);
+    // One completion event per ledger run, as `emitSummary` sends it.
+    const sent = await tx.query(`select 1 from ops.outbox where aggregate = 'allowance_run' and type = 'allowance.run.completed' and payload->>'workflowId' = $1`, [wf]);
+    if (sent.rowCount === 0) {
+      await enqueue(tx, 'allowance_run', r.schedule_id, 'allowance.run.completed', { institutionId: r.institution_id, workflowId: wf, status, paid: String(paid), failures: String(failures), total: { minor: BigInt(total), currency: r.currency } });
+    }
+    return done;
   });
 }

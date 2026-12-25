@@ -5,7 +5,7 @@
 //   POST /v2/orders/topups (package_id, iccid)                -> then usage
 // Airalo has no idempotency header, so mutating calls are guarded by a local IdempotencyStore keyed
 // by the workflow's key (also sent as the order `description` for reconciliation). No retries here.
-// An order key whose request may have reached Airalo is not sent again (in memory; see EsimPort.order).
+// An order key whose request may have reached Airalo is not sent again (in memory; see EsimPort.order); a top-up key likewise (T-2173).
 import type { Currency } from '@zuz/domain';
 import { type Clock, EsimError, type EsimOrder, type EsimOutcome, type EsimPackage, type EsimPort, type EsimUsage, IdempotencyStore } from '@zuz/ports';
 import { isRecord, str } from '../json.ts';
@@ -24,8 +24,11 @@ export interface AiraloEsimOptions {
 
 const MB_PER_GB = 1024;
 
-/** Statuses that, answering the order request, say Airalo bought nothing. Any other is unknown. */
+/** Statuses that, answering the order or top-up request, say Airalo bought nothing. Any other is unknown. */
 const REFUSED_ORDER_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404, 422, 429]);
+
+/** Whether a purchase request's failure says Airalo bought nothing: it was never sent, or it was refused. */
+const boughtNothing = (e: unknown): boolean => wasNotSent(e) || (e instanceof AiraloApiError && REFUSED_ORDER_STATUSES.has(e.status));
 
 /** iOS 17.4+ one-tap install (REQ-ESIM-001); Android reads the QR derived from the same LPA string. */
 export const appleInstallUrl = (lpa: string): string => `https://esimsetup.apple.com/esim_qrcode_provisioning?carddata=${encodeURIComponent(lpa)}`;
@@ -39,6 +42,9 @@ export class AiraloEsimAdapter implements EsimPort {
   private readonly ordering = new Map<string, Promise<EsimOrder>>();
   /** Keys whose order request may have reached Airalo. Only that request's own refusal removes one. */
   private readonly sent = new Set<string>();
+  /** The same two for top-ups, whose keys are their own. */
+  private readonly toppingUp = new Map<string, Promise<EsimUsage>>();
+  private readonly sentTopUps = new Set<string>();
 
   constructor(opts: AiraloEsimOptions) {
     this.client = new AiraloClient({ clientId: opts.clientId, clientSecret: opts.clientSecret, ...(opts.baseUrl ? { baseUrl: opts.baseUrl } : {}), ...(opts.fetch ? { fetch: opts.fetch } : {}), ...(opts.clock ? { clock: opts.clock } : {}) });
@@ -92,10 +98,25 @@ export class AiraloEsimAdapter implements EsimPort {
   }
 
   async topUp(iccid: string, sku: string, idempotencyKey: string): Promise<EsimUsage> {
-    return this.topUps.run(idempotencyKey, async () => {
-      await this.call(() => this.client.post('/v2/orders/topups', { package_id: sku, iccid, description: idempotencyKey }), { unknownSku: sku, unknownIccid: iccid });
-      return this.getUsage(iccid);
-    });
+    const running = this.toppingUp.get(idempotencyKey);
+    if (running) return running;
+    const attempt = this.topUps.run(idempotencyKey, () => this.placeTopUp(iccid, sku, idempotencyKey)).finally(() => this.toppingUp.delete(idempotencyKey));
+    this.toppingUp.set(idempotencyKey, attempt);
+    return attempt;
+  }
+
+  private async placeTopUp(iccid: string, sku: string, idempotencyKey: string): Promise<EsimUsage> {
+    if (this.sentTopUps.has(idempotencyKey)) throw new EsimError('PROVIDER_UNAVAILABLE', 'An earlier Airalo top-up for this key has no known outcome', 'unknown');
+    this.sentTopUps.add(idempotencyKey);
+    await this.call(
+      () =>
+        this.client.post('/v2/orders/topups', { package_id: sku, iccid, description: idempotencyKey }, { redirect: 'manual' }).catch((e: unknown) => {
+          if (boughtNothing(e)) this.sentTopUps.delete(idempotencyKey);
+          throw e;
+        }),
+      { unknownSku: sku, unknownIccid: iccid },
+    );
+    return this.getUsage(iccid);
   }
 
   async getUsage(iccid: string): Promise<EsimUsage> {
@@ -128,7 +149,7 @@ export class AiraloEsimAdapter implements EsimPort {
       return await fn();
     } catch (e) {
       if (e instanceof EsimError) throw e;
-      const refused = map.purchase === true && (wasNotSent(e) || (e instanceof AiraloApiError && REFUSED_ORDER_STATUSES.has(e.status)));
+      const refused = map.purchase === true && boughtNothing(e);
       const outcome: EsimOutcome = refused ? 'refused' : 'unknown';
       if (e instanceof AiraloTransportError) throw new EsimError('PROVIDER_UNAVAILABLE', e.message, outcome);
       if (e instanceof AiraloApiError) {

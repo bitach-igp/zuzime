@@ -24,7 +24,7 @@ import { KybGate } from '../kyb-gate.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { InstitutionUsBanking } from '../us-banking.ts';
 import { ALLOWANCE_ATTEMPT_STALE_MS, LATE_LEG_CASE, lateLegKey, PostgresAllowanceActivities, RAIL_KIND, STARTED_KIND } from './activities.ts';
-import { orphanBlockedKey, ORPHAN_LEG, sweepOrphanLegs } from './orphan-legs.ts';
+import { orphanBlockedKey, ORPHAN_LEG, sweepOrphanLedgerLegs, sweepOrphanLegs } from './orphan-legs.ts';
 import { resumePendingAllowances, type ResumeDeps } from './resume.ts';
 import { transferKey, workflowId } from './workflow.ts';
 
@@ -56,6 +56,8 @@ let transfers: TransferService;
 let sim: SpySim;
 let deps: ResumeDeps;
 let n = 0;
+let ledger: PostgresLedger;
+let accounts: AccountService;
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -67,8 +69,8 @@ beforeAll(async () => {
   const platform = await bank.createEntity({ holder: 'platform', institutionId: uuidv7(NOW), legalName: 'holder_platform_subaccounts Israel Global Pay, LLC', ein: '98-7654321', idempotencyKey: 'platform-setup-0001' });
   bank.decide(platform.entityRef);
   banking = new InstitutionUsBanking({ db, flags: new StaticFlags(undefined, { 'institutions.usBanking': true }), audit, kyb, registry: host.registry, platformEntityRef: () => platform.entityRef });
-  const ledger = new PostgresLedger(db);
-  const accounts = new AccountService(db, ledger);
+  ledger = new PostgresLedger(db);
+  accounts = new AccountService(db, ledger);
   transfers = new TransferService(db);
   sim = new SpySim();
   const flags = { isOn: async (k: string) => k === 'wallet.perDiem', keys: () => ['wallet.perDiem'] } as unknown as StaticFlags;
@@ -136,7 +138,7 @@ const AGO = (ms: number) => new Date(NOW.getTime() - ms);
 
 // A sweep reads every orphan in the database, so a test starts with none left over from another one.
 beforeEach(async () => {
-  await db.query(`update ops.transfer set created_at = 'infinity' where kind = 'allowance' and note like 'pda1:%'`);
+  await db.query(`update ops.transfer set created_at = 'infinity' where kind = 'allowance'`);
 });
 
 /** The run as a crashed attempt left it: its attempts started (markers 0..attempts-1), the per-diem rail chosen, the status as given. */
@@ -382,5 +384,95 @@ describe('sweepOrphanLegs (TST-INS-029)', () => {
     expect(await cases(s)).toHaveLength(0);
     expect(await blockedCases(keyOf(s, a))).toEqual([{ kind: LATE_LEG_CASE, severity: 'high', payload: { transferKey: keyOf(s, a), reason: 'rail_conflict' } }]);
     expect(await sweep()).toEqual({ recorded: 0, blocked: 0 });
+  });
+});
+
+describe('an open ledger transfer with no payment row, under a run that ended (T-2176, TST-INS-003, TST-LED-001)', () => {
+  const ledgerSweep = (now = NOW, limit = 50) => sweepOrphanLedgerLegs({ db }, now, limit);
+  const state = async (key: string) => (await transfers.byKey(key))?.state;
+  /** A ledger transfer of the run that stopped before its journal, or after it when `journal`. */
+  async function leg(s: School, st: Student, at: Date, o: { submit?: boolean; journal?: boolean } = {}) {
+    const t = await transfers.create({ idempotencyKey: keyOf(s, st), kind: 'allowance', toPartyId: st.party, amount: usd(2_500n) }, at);
+    if (o.submit ?? true) await transfers.apply(t.id, 'submit', at);
+    if (!o.journal) return undefined;
+    await accounts.provisionMember(st.party);
+    const [master, wallet] = [await accounts.institutionAccount(s.id, 'USD'), await accounts.memberAccount(st.party, 'wallet', 'USD')];
+    return ledger.post({ idempotencyKey: `${keyOf(s, st)}:settle`, kind: 'allowance', transferId: t.id, effectiveAt: at, postings: [{ accountId: master, currency: 'USD', amountMinor: 2_500n }, { accountId: wallet, currency: 'USD', amountMinor: -2_500n }] });
+  }
+  const journals = async () => (await db.query<{ n: number }>('select count(*)::int as n from ledger.journal')).rows[0]!.n;
+
+  it('with a journal it is settled and recorded paid, with none it ends failed unsent; one case, and a second sweep does nothing', async () => {
+    const s = await school();
+    const [a, b, c] = [await student(s), await student(s), await student(s)];
+    await seedRun(s, 'failed', 1, 'ledger');
+    const j = await leg(s, a, AGO(2 * HOUR), { journal: true });
+    await leg(s, b, AGO(2 * HOUR));
+    await leg(s, c, AGO(2 * HOUR), { submit: false });
+    const before = await journals();
+    expect(await ledgerSweep()).toEqual({ recorded: 3 });
+    expect([await state(keyOf(s, a)), await state(keyOf(s, b)), await state(keyOf(s, c))]).toEqual(['settled', 'failed', 'failed']);
+    expect(await row(s, a)).toMatchObject({ status: 'paid', error: null });
+    expect(await row(s, b)).toMatchObject({ status: 'failed', error: 'run_stopped' });
+    expect(await row(s, c)).toMatchObject({ status: 'failed', error: 'run_stopped' });
+    expect((await db.query<{ journal_id: string }>('select journal_id from org.allowance_payment where transfer_key = $1', [keyOf(s, a)])).rows[0]!.journal_id).toBe(j!.id);
+    expect(await journals()).toBe(before);
+    expect(await cases(s)).toHaveLength(1);
+    expect(await events(s)).toBe(0);
+    expect(await ledgerSweep()).toEqual({ recorded: 0 });
+    expect(await cases(s)).toHaveLength(1);
+  });
+
+  it('left alone: a young one, one under a running run, one with a row, a per-diem run and a per-diem leg', async () => {
+    const [young, running, rowed, perDiem] = [await school(), await school(), await school(), await school()];
+    const [a, b, c, d] = [await student(young), await student(running), await student(rowed), await student(perDiem)];
+    await seedRun(young, 'failed', 1, 'ledger');
+    await seedRun(running, 'running', 1, 'ledger');
+    await seedRun(rowed, 'failed', 1, 'ledger');
+    await seedRun(perDiem, 'failed');
+    await leg(young, a, AGO(ALLOWANCE_ATTEMPT_STALE_MS));
+    await leg(running, b, AGO(2 * HOUR));
+    await leg(rowed, c, AGO(2 * HOUR));
+    await db.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error) values ($1, $2, $3, 'failed', 1, 'x')`, [rowed.wf, c.party, keyOf(rowed, c)]);
+    await leg(perDiem, d, AGO(2 * HOUR));
+    const noted = await student(young);
+    await rawLeg(keyOf(young, noted), AGO(2 * HOUR));
+    expect(await ledgerSweep()).toEqual({ recorded: 0 });
+    for (const key of [keyOf(young, a), keyOf(running, b), keyOf(rowed, c), keyOf(perDiem, d)]) expect(await state(key)).toBe('submitted');
+    expect(await state(keyOf(young, noted))).toBe('created');
+  });
+
+  it('oldest first within the limit; an older one under a running run takes no place in it', async () => {
+    const [s, live] = [await school(), await school()];
+    const [a, b, c] = [await student(s), await student(s), await student(live)];
+    await seedRun(s, 'completed', 1, 'ledger');
+    await seedRun(live, 'running', 1, 'ledger');
+    await leg(live, c, AGO(4 * HOUR));
+    await leg(s, a, AGO(2 * HOUR));
+    await leg(s, b, AGO(3 * HOUR));
+    expect(await ledgerSweep(NOW, 1)).toEqual({ recorded: 1 });
+    expect([await state(keyOf(s, a)), await state(keyOf(s, b))]).toEqual(['submitted', 'failed']);
+  });
+
+  it('a run that started again between the read and the lock keeps its transfer; a failed one never stops the others', async () => {
+    const [s, t] = [await school(), await school()];
+    const [a, b] = [await student(s), await student(t)];
+    await seedRun(s, 'failed', 1, 'ledger');
+    await seedRun(t, 'failed', 1, 'ledger');
+    await leg(s, a, AGO(3 * HOUR));
+    await leg(t, b, AGO(2 * HOUR));
+    let calls = 0;
+    const racing = {
+      db: Object.assign(Object.create(db) as TestDatabase, {
+        transaction: async <T,>(fn: Parameters<TestDatabase['transaction']>[0]) => {
+          calls += 1;
+          if (calls === 1) throw new Error('connection reset');
+          await db.query(`update org.allowance_run set status = 'running' where workflow_id = $1`, [t.wf]);
+          return db.transaction(fn) as Promise<T>;
+        },
+      }),
+    };
+    await expect(sweepOrphanLedgerLegs(racing, NOW)).rejects.toThrow('connection reset');
+    expect(calls).toBe(2);
+    expect([await state(keyOf(s, a)), await state(keyOf(t, b))]).toEqual(['submitted', 'submitted']);
   });
 });
