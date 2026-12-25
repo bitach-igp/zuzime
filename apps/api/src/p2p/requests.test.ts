@@ -648,7 +648,7 @@ describe('T-1961 TST-PAY-004 one split per key', () => {
     vi.spyOn(notifySim(), 'send').mockImplementation((x, k) => (depth.push(open), send(x, k)));
     for (let i = 0; i < 2; i += 1) expect((await post(a, 't1961-locks', [b, c], '9000')).status).toBe(201);
     expect(depth).toEqual([0, 0]);
-    expect(new Set(locks.filter((l) => l.length > 0).map((l) => l.join('>')))).toEqual(new Set(['split-key', 'request-text']));
+    expect(new Set(locks.filter((l) => l.length > 0).map((l) => l.join('>')))).toEqual(new Set(['split-key', 'request-text>request-text-payer']));
     vi.restoreAllMocks();
   });
 
