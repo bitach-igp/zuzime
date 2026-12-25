@@ -1424,4 +1424,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2131](T-2131.md) | MKT | The markers of help messages are kept for 12 months (reviewer-money) | REQ-MKT-001 | BUILT 2026-12-25 (#1566). |
 | [T-2122](T-2122.md) | CRD | Unfreezing a card and raising its limits wait out the 24-hour recovery hold: the API (reviewer-money) | REQ-AUTH-003, REQ-CRD-004, REQ-CRD-005 | BUILT 2026-12-25 (#1565). |
 | [T-2136](T-2136.md) | CMP | Transaction monitoring covers add-on orders (reviewer-money) | REQ-CMP-001, REQ-MKT-001 | BUILT 2026-12-25 (#1564). |
-| [T-2128](T-2128.md) | AUTH | The site and the app claim one https address for the return of a browser sign-in (reviewer-money) | REQ-AUTH-004 | READY 2026-12-25 (build-ready). |
+| [T-2128](T-2128.md) | AUTH | The site and the app claim one https address for the return of a browser sign-in (reviewer-money) | REQ-AUTH-004 | BUILT 2026-12-25 (#1570). |
