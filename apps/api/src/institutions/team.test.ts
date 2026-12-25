@@ -3,7 +3,7 @@
 // Rivka proposed. Dov cannot approve his own role, nor can Rivka a second time; Avi, the second admin, approves with
 // a step-up and Dov is finance. Staff answer 403 on every team change. Rivka removes Dov: his next call is refused.
 // The last admin cannot be demoted; a single-admin institution's grant waits in the admin console's queue.
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
@@ -543,6 +543,14 @@ describe('removing a member and changing a role are whole (TST-INS-020, T-1932)'
   const approve = (gid: string, who = 'avi') => call(who, 'POST', `/institutions/${OHR}/staff-grants/${gid}/approve`, undefined, { stepUp: true });
   const failAudit = () => vi.spyOn(app.services.audit, 'record').mockRejectedValueOnce(new Error('between the steps'));
   const failRole = () => vi.spyOn(app.services.identity, 'setUserRoles').mockRejectedValueOnce(new Error('between the steps'));
+  /** Runs `between` ahead of the next transaction: after a change has read its target and before it writes. */
+  const beforeNextTransaction = (between: () => Promise<void>) => {
+    const real = db.transaction.bind(db);
+    vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => {
+      await between();
+      return real(fn);
+    });
+  };
 
   it('a removal ends the open grants of that person here, and no others; a person added again gets a new grant', async () => {
     const party = await member('w-ended');
@@ -621,8 +629,7 @@ describe('removing a member and changing a role are whole (TST-INS-020, T-1932)'
 
   it('a change to staff that runs after a removal writes nothing and leaves no role', async () => {
     const party = await member('w-late-lower', 'finance');
-    const team = app.services.team as unknown as { requireAnotherAdmin: () => Promise<void> };
-    vi.spyOn(team, 'requireAnotherAdmin').mockImplementationOnce(async () => {
+    beforeNextTransaction(async () => {
       expect((await change(party, { active: false }, 'w-late-remove')).status).toBe(200);
     });
     expect((await change(party, { role: 'staff' }, 'w-late-lower-1')).status).toBe(409);
@@ -633,8 +640,7 @@ describe('removing a member and changing a role are whole (TST-INS-020, T-1932)'
     const move = async (party: string) => void (await db.query('update org.staff set institution_id = $2, active = true where party_id = $1', [party, SOLO]));
     // moved before the removal's transaction
     const early = await member('w-moves-early', 'finance');
-    const team = app.services.team as unknown as { requireAnotherAdmin: () => Promise<void> };
-    vi.spyOn(team, 'requireAnotherAdmin').mockImplementationOnce(async () => move(early));
+    beforeNextTransaction(() => move(early));
     expect((await change(early, { active: false }, 'w-moves-early-1')).status).toBe(404);
     expect((await row(early))!.active).toBe(true);
     // moved after it, before the answer is read
@@ -928,5 +934,57 @@ describe('REQ-INS-020: a staff invite is shown before it is accepted (T-1896)', 
     expect(of('getStaffInvite')).toEqual({ method: 'GET', path: '/staff-invites/{token}', operationId: 'getStaffInvite' });
     expect(of('acceptStaffInvite').public).toBeUndefined();
     for (const id of ['getStaffInvite', 'acceptStaffInvite']) expect(CONSENT_GATED_OPERATIONS).not.toContain(id);
+  });
+});
+
+describe('the last admin: an admin whose account is closed does not count (TST-INS-020, T-2120)', () => {
+  const inst = uuidv7(NOW);
+  const gone = uuidv7(NOW);
+  // The second approver of a grant: still an admin by the row, which is what an approval asks, on a closed account.
+  const signer = uuidv7(NOW);
+  const account = (party: string, status: 'active' | 'closed') =>
+    db.query(
+      `insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, $4, $5)
+       on conflict (party_id) do update set status = excluded.status`,
+      [party, randomBytes(32), randomBytes(16), status, NOW],
+    );
+  const patch = (body: unknown, key: string) => call('keeper', 'PATCH', `/institutions/${inst}/team/${people['keeper']!.partyId}`, body, { key });
+  const row = async (party: string) => (await db.query<{ role: string; active: boolean }>('select role, active from org.staff where party_id = $1', [party])).rows[0];
+  const LAST = { status: 409, body: { code: 'IDEMPOTENCY_CONFLICT', detail: expect.stringContaining('at least one admin') } };
+
+  beforeAll(async () => {
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Example School', 'IL')`, [inst]);
+    await person('keeper', '+972547712001', ['member', 'org_admin']);
+    for (const party of [people['keeper']!.partyId, gone, signer]) await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [party, inst]);
+    for (const party of [gone, signer]) await account(party, 'closed');
+  });
+
+  it('neither a demotion nor a removal leaves only a closed account as admin', async () => {
+    expect(await patch({ role: 'staff' }, 'keeper-demote-1')).toMatchObject(LAST);
+    expect(await patch({ active: false }, 'keeper-remove-1')).toMatchObject(LAST);
+    expect(await row(people['keeper']!.partyId)).toEqual({ role: 'admin', active: true });
+  });
+
+  it('a grant that would demote the only active admin is refused at its approval, and nothing is decided', async () => {
+    const keeper = people['keeper']!.partyId;
+    const by = { partyId: gone, role: 'org_admin' };
+    const grant = await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${inst}:${keeper}:finance:t2120`, scope: `institution:${inst}`, requestedBy: by, payload: { institutionId: inst, partyId: keeper, role: 'finance', reason: 'r' } }, NOW);
+    await app.services.approvals.decide(grant.id, by, 'approve', NOW, { expectedKind: 'staff_grant', reason: 'proposed' });
+    await expect(app.services.team.approve(inst, signer, grant.id, NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await app.services.approvals.get(grant.id))!.status).toBe('awaiting_second_approval');
+    expect(await row(keeper)).toEqual({ role: 'admin', active: true });
+  });
+
+  it('a grant that leaves the only active admin an admin is approved', async () => {
+    const keeper = people['keeper']!.partyId;
+    const by = { partyId: gone, role: 'org_admin' };
+    const grant = await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${inst}:${keeper}:admin:t2120`, scope: `institution:${inst}`, requestedBy: by, payload: { institutionId: inst, partyId: keeper, role: 'admin', reason: 'r' } }, NOW);
+    await app.services.approvals.decide(grant.id, by, 'approve', NOW, { expectedKind: 'staff_grant', reason: 'proposed' });
+    expect(await app.services.team.approve(inst, signer, grant.id, NOW)).toMatchObject({ grant: { status: 'approved' }, staff: { role: 'admin' } });
+  });
+
+  it('with the other account active again, the same change applies', async () => {
+    await account(gone, 'active');
+    expect(await patch({ role: 'staff' }, 'keeper-demote-2')).toMatchObject({ status: 200, body: { staff: { role: 'staff', active: true } } });
   });
 });

@@ -18,17 +18,24 @@ import type { AuditService } from '../audit/service.ts';
 import { assertNotRestricted } from '../auth/recovery.ts';
 import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
-import { allowBankCall, type Database, type SqlClient } from '../db.ts';
+import type { Database, SqlClient } from '../db.ts';
 import { clientIp } from '../client-ip.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
-import { institutionStaff, type StaffOf } from './staff-role.ts';
+import { institutionStaff, staffStill, type StaffOf } from './staff-role.ts';
 import { linkRef } from '../ops/external-ref.ts';
+import { findByClaim, putMarker } from '../ops/workflow-marker.ts';
 import type { KybGate } from './kyb-gate.ts';
 
 export const US_BANKING_FLAG = 'institutions.usBanking';
 const ENTITY_TYPE = 'institution_us_banking';
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 const EIN = /^\d{2}-?\d{7}$/;
+// Markers of a link under way (write-once rows): the institution's claim and its end, and the entity held for it before the form opens.
+const LINK_CLAIM = 'us_banking_link';
+const LINK_END = 'us_banking_link_end';
+const ENTITY_CLAIM = 'us_banking_entity';
+/** How long an unended claim keeps other requests out: a process that stopped holds its institution no longer. */
+const LINK_CLAIM_MS = 120_000;
 
 export type UsBankingHolder = 'platform' | 'institution';
 
@@ -85,70 +92,126 @@ export class InstitutionUsBanking {
   }
 
   /**
-   * Links (or resumes) the institution's US account. The same key and body answer the same result; nothing is created twice. It all runs
-   * in one transaction under a lock on the institution's row, so two requests for one institution (the same key twice, or two keys, or two
-   * holders) take turns. The provider is called inside it: an admin action, rare, and a rollback leaves nothing half-linked here (the
-   * provider's own idempotency, and the adapter's ledger, take it from there on a retry).
+   * Links (or resumes) the institution's US account. The same key and body answer the same result; nothing is created twice. One request
+   * links at a time: it takes the institution's claim in a short transaction, asks the bank with no transaction open, and writes the result
+   * in a second one that reads the claim and the institution again. Another request meanwhile is told to try again. A claim whose process
+   * stopped is free after `LINK_CLAIM_MS`; the bank then hears the same key again. `check` says the caller may still link: it is read after
+   * the bank answered, before anything is written or the form's address is given.
    */
-  async link(institutionId: string, actorId: string, rawBody: unknown, key: string, ip: string | undefined, now: Date): Promise<UsBankingLink> {
+  async link(institutionId: string, actorId: string, rawBody: unknown, key: string, ip: string | undefined, now: Date, check?: (tx: SqlClient) => Promise<void>): Promise<UsBankingLink> {
     await this.requireFlag();
     const body = parseLink(rawBody);
     const hash = sha256(JSON.stringify(body));
     const ledgerKey = `link:${institutionId}:${key}`;
-    const link = await this.d.db.transaction(async (tx) => {
-      await allowBankCall(tx);
-      const inst = (await tx.query<{ market: 'IL' | 'US' }>('select market from org.institution where id = $1 for update', [institutionId])).rows[0];
-      if (!inst) throw new DomainError('NOT_FOUND', 'Institution not found');
-      const port = this.d.registry.resolve<InstitutionBankingPort>('institution-banking', inst.market);
-      const provider = this.d.registry.bindingFor('institution-banking', inst.market)?.provider ?? 'simulator';
-      const cur = await this.latest(institutionId, tx);
-      const prior = (await tx.query<{ body_hash: string; result: UsBankingLink }>('select body_hash, result from org.us_banking_key where key = $1', [ledgerKey])).rows[0];
-      if (prior) {
-        if (prior.body_hash !== hash) throw new DomainError('IDEMPOTENCY_CONFLICT', 'That key was used for a different request');
-        // A replay answers the stored result. The hosted form's link is not kept (it is the applicant's to use): the bank is asked for it again.
-        const ref = await this.refOf(institutionId, tx);
-        const open = cur?.holder === 'institution' && (cur.status === 'pending' || cur.status === 'needs_info');
-        const form = open && ref && ip ? await port.startApplication({ entityRef: ref.externalId, applicantIp: ip }).catch(asDomain) : undefined;
-        return { ...prior.result, ...(cur ? { status: cur.status } : {}), ...(form ? { formUrl: form.formUrl } : {}) };
-      }
-      if (cur && cur.holder !== body.holder) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This institution is linked the other way; changing it is an ops action');
+    const start = await this.take(institutionId, ledgerKey, hash, body.holder);
+    const port = this.d.registry.resolve<InstitutionBankingPort>('institution-banking', start.market);
+    let link: UsBankingLink;
+    if ('prior' in start) {
+      // A replay answers the stored result. The hosted form's link is not kept (it is the applicant's to use): the bank is asked for it again.
+      const { prior, cur } = start;
+      const ref = await this.refOf(institutionId);
+      const open = cur?.holder === 'institution' && (cur.status === 'pending' || cur.status === 'needs_info');
+      const form = open && ref && ip ? await port.startApplication({ entityRef: ref.externalId, applicantIp: ip }).catch(asDomain) : undefined;
+      if (check) await this.d.db.transaction(check);
+      link = { ...prior, ...(cur ? { status: cur.status } : {}), ...(form ? { formUrl: form.formUrl } : {}) };
+    } else {
+      const { market, cur, seq } = start;
+      const provider = this.d.registry.bindingFor('institution-banking', market)?.provider ?? 'simulator';
       // The provider hears our key scoped to the institution: two institutions sending the same key share nothing.
       const scoped = `${institutionId}:${key}`;
-      const out = body.holder === 'platform' ? await this.linkPlatform(tx, institutionId, scoped, cur, port, provider, now) : await this.linkOwn(tx, institutionId, scoped, body.usEntity, inst.market, cur, ip, port, provider, now);
-      await tx.query('insert into org.us_banking_key (key, body_hash, result, created_at) values ($1, $2, $3, $4) on conflict (key) do nothing', [ledgerKey, hash, JSON.stringify({ status: out.status, holder: out.holder, sharesPlatformAccount: out.sharesPlatformAccount }), now]);
-      return out;
-    });
+      try {
+        const write = body.holder === 'platform' ? await this.askPlatform(institutionId, scoped, cur, port, provider, now) : await this.askOwn(institutionId, seq, scoped, body.usEntity, market, cur, ip, port, provider, now);
+        link = await this.d.db.transaction(async (tx) => {
+          await this.lockInstitution(tx, institutionId);
+          await check?.(tx);
+          const taken = await tx.query('select 1 from ops.workflow_marker where kind = $1 and subject_id = $2 and seq > $3', [LINK_CLAIM, institutionId, seq]);
+          if (taken.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Another request took over linking this account; try again');
+          const read = await this.latest(institutionId, tx);
+          sameHolder(read, body.holder);
+          const out = await write(tx, read);
+          await tx.query('insert into org.us_banking_key (key, body_hash, result, created_at) values ($1, $2, $3, $4) on conflict (key) do nothing', [ledgerKey, hash, JSON.stringify({ status: out.status, holder: out.holder, sharesPlatformAccount: out.sharesPlatformAccount }), now]);
+          await this.endClaim(tx, institutionId, seq);
+          return out;
+        });
+      } catch (e) {
+        // The claim is let go so the next try starts at once. Should that fail too, it is free after `LINK_CLAIM_MS`.
+        await this.endClaim(this.d.db, institutionId, seq).catch(() => undefined);
+        throw e;
+      }
+    }
     await this.d.audit.record({ actorId, actorRole: 'org_admin', action: 'institution.us_banking.link', subject: institutionId, reason: `US banking: ${body.holder}`, payload: { institutionId, holder: body.holder, status: link.status } }, now);
     return link;
   }
 
-  private async linkPlatform(tx: SqlClient, institutionId: string, key: string, cur: Latest | undefined, port: InstitutionBankingPort, provider: string, now: Date): Promise<UsBankingLink> {
-    if (cur && (await this.refOf(institutionId, tx))) return { status: cur.status, holder: 'platform', sharesPlatformAccount: cur.sharesPlatformAccount };
+  /** The first transaction of a link, under the institution's lock: a key already answered, or else the institution's claim. */
+  private async take(institutionId: string, ledgerKey: string, hash: string, holder: UsBankingHolder): Promise<{ market: 'IL' | 'US'; cur: Latest | undefined } & ({ prior: UsBankingLink } | { seq: number })> {
+    return this.d.db.transaction(async (tx) => {
+      const market = await this.lockInstitution(tx, institutionId);
+      const cur = await this.latest(institutionId, tx);
+      const prior = (await tx.query<{ body_hash: string; result: UsBankingLink }>('select body_hash, result from org.us_banking_key where key = $1', [ledgerKey])).rows[0];
+      if (prior) {
+        if (prior.body_hash !== hash) throw new DomainError('IDEMPOTENCY_CONFLICT', 'That key was used for a different request');
+        return { market, cur, prior: prior.result };
+      }
+      sameHolder(cur, holder);
+      const underWay = await tx.query(
+        `select 1 from ops.workflow_marker c where c.kind = $1 and c.subject_id = $2 and c.created_at > now() - make_interval(secs => $3)
+           and not exists (select 1 from ops.workflow_marker e where e.kind = $4 and e.subject_id = c.subject_id and e.seq = c.seq)`,
+        [LINK_CLAIM, institutionId, LINK_CLAIM_MS / 1000, LINK_END],
+      );
+      if (underWay.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This account is being linked by another request; try again shortly');
+      const seq = (await tx.query<{ seq: number }>('select coalesce(max(seq), 0) + 1 as seq from ops.workflow_marker where kind = $1 and subject_id = $2', [LINK_CLAIM, institutionId])).rows[0]!.seq;
+      await putMarker(tx, { kind: LINK_CLAIM, subjectId: institutionId, seq, value: 'asked' });
+      return { market, cur, seq };
+    });
+  }
+
+  private async lockInstitution(tx: SqlClient, institutionId: string): Promise<'IL' | 'US'> {
+    const inst = (await tx.query<{ market: 'IL' | 'US' }>('select market from org.institution where id = $1 for update', [institutionId])).rows[0];
+    if (!inst) throw new DomainError('NOT_FOUND', 'Institution not found');
+    return inst.market;
+  }
+
+  private async endClaim(client: SqlClient, institutionId: string, seq: number): Promise<void> {
+    await putMarker(client, { kind: LINK_END, subjectId: institutionId, seq, value: 'ended' });
+  }
+
+  /** What the bank is asked for a sub-account; answers the write that records it, given the status as read in the writing transaction. */
+  private async askPlatform(institutionId: string, key: string, cur: Latest | undefined, port: InstitutionBankingPort, provider: string, now: Date): Promise<Write> {
+    if (cur && (await this.refOf(institutionId))) return async (_tx, read) => ({ status: read!.status, holder: 'platform', sharesPlatformAccount: read!.sharesPlatformAccount });
     const platformRef = this.d.platformEntityRef();
     if (!platformRef) throw new DomainError('VALIDATION_FAILED', 'The platform banking account is not set up yet');
     const sub = await port.createSubAccount({ entityRef: platformRef, institutionId, idempotencyKey: key }).catch(asDomain);
-    await this.claimRef(tx, institutionId, provider, sub.subAccountRef);
-    const shares = !sub.hasOwnAccountNumber;
-    await this.appendIfChanged(tx, institutionId, 'platform', 'approved', 'sub_account', shares, key, now);
-    return { status: 'approved', holder: 'platform', sharesPlatformAccount: shares };
+    return async (tx) => {
+      await this.claimRef(tx, institutionId, provider, sub.subAccountRef);
+      const shares = !sub.hasOwnAccountNumber;
+      await this.appendIfChanged(tx, institutionId, 'platform', 'approved', 'sub_account', shares, key, now);
+      return { status: 'approved', holder: 'platform', sharesPlatformAccount: shares };
+    };
   }
 
-  private async linkOwn(tx: SqlClient, institutionId: string, key: string, usEntity: { legalName: string; ein: string } | undefined, market: 'IL' | 'US', cur: Latest | undefined, ip: string | undefined, port: InstitutionBankingPort, provider: string, now: Date): Promise<UsBankingLink> {
-    if (cur?.status === 'approved') return { status: 'approved', holder: 'institution', sharesPlatformAccount: false };
+  /** What the bank is asked for an institution's own entity: the entity, once, and the hosted form; answers the write that records them. */
+  private async askOwn(institutionId: string, seq: number, key: string, usEntity: { legalName: string; ein: string } | undefined, market: 'IL' | 'US', cur: Latest | undefined, ip: string | undefined, port: InstitutionBankingPort, provider: string, now: Date): Promise<Write> {
+    const approved: UsBankingLink = { status: 'approved', holder: 'institution', sharesPlatformAccount: false };
+    if (cur?.status === 'approved') return async () => approved;
     if (!ip) throw new DomainError('VALIDATION_FAILED', 'The requester\'s IP address is needed to open the application form');
-    const existing = await this.refOf(institutionId, tx);
+    const existing = await this.refOf(institutionId);
     let entityRef = existing?.externalId;
     if (!entityRef) {
-      const entity = usEntity ?? (market === 'US' ? await this.applicationEntity(institutionId, tx) : undefined);
+      const entity = usEntity ?? (market === 'US' ? await this.applicationEntity(institutionId, this.d.db) : undefined);
       if (!entity) throw new DomainError('VALIDATION_FAILED', 'A US entity (legal name and EIN) is needed');
       entityRef = (await port.createEntity({ holder: 'institution', institutionId, legalName: entity.legalName, ein: entity.ein, idempotencyKey: key }).catch(asDomain)).entityRef;
       // Before the hosted form: the provider may hand back an entity another institution already holds (it matches by name).
-      await this.claimRef(tx, institutionId, provider, entityRef);
+      await this.holdEntity(institutionId, seq, provider, entityRef);
     }
     const form = await port.startApplication({ entityRef, applicantIp: ip }).catch(asDomain);
-    const fresh = !cur || cur.status === 'rejected';
-    if (fresh) await this.appendIfChanged(tx, institutionId, 'institution', 'pending', null, false, key, now);
-    return { status: fresh ? 'pending' : cur.status, holder: 'institution', sharesPlatformAccount: false, formUrl: form.formUrl };
+    return async (tx, read) => {
+      if (!existing) await this.claimRef(tx, institutionId, provider, entityRef);
+      if (read?.status === 'approved') return approved;
+      const fresh = !read || read.status === 'rejected';
+      if (fresh) await this.appendIfChanged(tx, institutionId, 'institution', 'pending', null, false, key, now);
+      return { status: fresh ? 'pending' : read.status, holder: 'institution', sharesPlatformAccount: false, formUrl: form.formUrl };
+    };
   }
 
   /** The status, polled from the provider while the application is open; the account, once approved. */
@@ -230,15 +293,25 @@ export class InstitutionUsBanking {
   }
 
   /**
-   * Maps the provider's id to this institution. If the id is already another institution's, the provider handed back an account that is not
-   * this institution's to use (it matches organizations by name): nothing is written and the request is refused.
+   * Holds the provider's entity for this institution while its link is under way. The first institution handed an id keeps it: an id held by
+   * or linked to another is that institution's (the provider matches organizations by name), and the request is refused.
    */
+  private async holdEntity(institutionId: string, seq: number, provider: string, externalId: string): Promise<void> {
+    const claim = `${provider}:${externalId}`;
+    await putMarker(this.d.db, { kind: ENTITY_CLAIM, subjectId: institutionId, seq, value: 'held', claim });
+    const linked = await this.linkedTo(this.d.db, provider, externalId);
+    if ((await findByClaim(this.d.db, ENTITY_CLAIM, claim)) !== institutionId || (linked && !isOurs(linked, institutionId))) throw otherInstitutions();
+  }
+
+  /** Maps the provider's id to this institution. If the id is already linked elsewhere, nothing is written and the request is refused. */
   private async claimRef(tx: SqlClient, institutionId: string, provider: string, externalId: string): Promise<void> {
     await linkRef(tx, { entityType: ENTITY_TYPE, entityId: institutionId, provider, externalId });
-    const owner = (await tx.query<{ entity_id: string; entity_type: string }>('select entity_id, entity_type from ops.external_ref where provider = $1 and external_id = $2', [provider, externalId])).rows[0];
-    if (!owner || owner.entity_type !== ENTITY_TYPE || owner.entity_id !== institutionId) {
-      throw new DomainError('IDEMPOTENCY_CONFLICT', 'That US entity is already banked by another institution');
-    }
+    const linked = await this.linkedTo(tx, provider, externalId);
+    if (!linked || !isOurs(linked, institutionId)) throw otherInstitutions();
+  }
+
+  private async linkedTo(client: SqlClient, provider: string, externalId: string): Promise<{ entity_id: string; entity_type: string } | undefined> {
+    return (await client.query<{ entity_id: string; entity_type: string }>('select entity_id, entity_type from ops.external_ref where provider = $1 and external_id = $2', [provider, externalId])).rows[0];
   }
 
   /** Appends a status row unless the latest already says it: a repeated event, a second poll, or a racing request adds nothing. */
@@ -257,6 +330,16 @@ export class InstitutionUsBanking {
     const a = r.rows[0];
     return a && EIN.test(a.registration_number) ? { legalName: a.legal_name, ein: normaliseEin(a.registration_number) } : undefined;
   }
+}
+
+/** The write of a link's result, in the second transaction; `read` is the status as that transaction reads it. */
+type Write = (tx: SqlClient, read: Latest | undefined) => Promise<UsBankingLink>;
+
+const isOurs = (ref: { entity_id: string; entity_type: string }, institutionId: string): boolean => ref.entity_type === ENTITY_TYPE && ref.entity_id === institutionId;
+const otherInstitutions = (): DomainError => new DomainError('IDEMPOTENCY_CONFLICT', 'That US entity is already banked by another institution');
+
+function sameHolder(cur: Latest | undefined, holder: UsBankingHolder): void {
+  if (cur && cur.holder !== holder) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This institution is linked the other way; changing it is an ops action');
 }
 
 const normaliseEin = (ein: string): string => {
@@ -290,7 +373,9 @@ export function usBankingHandlers(svc: InstitutionUsBanking, stepUp: StepUpServi
       const { institutionId, partyId } = await own(req, ['admin']);
       await requireStepUp(stepUp, req);
       assertNotRestricted(requirePrincipal(req), 'new_payee', req.now);
-      return created(await svc.link(institutionId, partyId, req.body, requireIdempotencyKey(req), clientIp(req), req.now));
+      // The row again, in the transaction that writes the link.
+      const still = (tx: SqlClient) => staffStill(staffOf, partyId, institutionId, ['admin'], () => new DomainError('NOT_FOUND', 'Institution not found'), tx);
+      return created(await svc.link(institutionId, partyId, req.body, requireIdempotencyKey(req), clientIp(req), req.now, still));
     }),
     getInstitutionUsBanking: route(async (req) => {
       await svc.requireFlag();

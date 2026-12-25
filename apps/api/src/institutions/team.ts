@@ -7,13 +7,14 @@
 //   (REQ-ADM-004, T-0924); that queue already lists grants by institution.
 // - Removing someone deactivates their staff row, which every institution handler checks per request, so their next
 //   call is refused; their org role leaves their token at the next sign-in. The last active admin cannot be removed
-//   or demoted. Every change is audited. Only admins act; other staff read the list.
+//   or demoted, and an admin whose account is closed is not active (T-2120): the count is read in the change's
+//   transaction, behind the institution's admin lock. Every change is audited. Only admins act; other staff read the list.
 // - A removal also ends the person's open grants here (T-1932). The staff row, a grant's decision and the audit line
 //   are one transaction, under the person's lock; the token role follows after the commit, and the same request sent
 //   again completes it.
-// - Lock order of a grant's approval: the person's lock, the grant's row, then the `org.staff` rows of its approvers
-//   and of the person, in ascending id (`approvals/standing.ts`), so two approvals that touch each other's people take
-//   turns; the audit chain's lock last.
+// - Lock order of a grant's approval: the institution's admin lock (T-2120; here, not from the admin console), the
+//   person's lock, the grant's row, then the `org.staff` rows of its approvers and of the person, in ascending id
+//   (`approvals/standing.ts`), so two approvals that touch each other's people take turns; the audit chain's lock last.
 import { createHash, randomBytes } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import type { NotifyPort } from '@zuz/ports';
@@ -25,7 +26,7 @@ import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, type StaffOf } from './staff-role.ts';
-import { approvedBy, followStaffRole, inTx, lockStaffPerson, refuseRemovedSince, removeStaffRow, STAFF_ROLES, writeOrgRole, type StaffRole } from '../admin/institutions.ts';
+import { approvedBy, followStaffRole, inTx, lockInstitutionAdmins, lockStaffPerson, otherActiveAdmins, refuseRemovedSince, removeStaffRow, STAFF_ROLES, writeOrgRole, type StaffRole } from '../admin/institutions.ts';
 import { approvalBody } from '../admin/handlers.ts';
 import { iso } from '../dates.ts';
 import { contactLanguage } from '../notify/language.ts';
@@ -240,8 +241,10 @@ export class InstitutionTeam {
     if (!target) throw notStaff();
     if (b['active'] === false) {
       // A repeat finds the row already inactive: it ends any grant still open (audited only then) and completes the token role.
-      if (target.active) await this.requireAnotherAdmin(institutionId, target);
       await this.d.db.transaction(async (tx) => {
+        await lockInstitutionAdmins(tx, institutionId);
+        await lockStaffPerson(tx, target.partyId);
+        await this.requireAnotherAdmin(institutionId, target.partyId, inTx(tx));
         const { row, ended } = await removeStaffRow(tx, this.d.approvals, institutionId, target.partyId, now);
         const by = { actorId: admin, actorRole: 'org_admin', subject: target.partyId, reason: 'Removed by an institution admin' };
         if (row) await this.d.audit.record({ ...by, action: 'institution.staff.remove', before: { institutionId, role: row.role, active: true }, after: { institutionId, role: row.role, active: false }, payload: { institutionId } }, now, inTx(tx));
@@ -260,12 +263,13 @@ export class InstitutionTeam {
       return { staff: target };
     }
     if (role === 'staff') {
-      await this.requireAnotherAdmin(institutionId, target);
       const staff = await this.d.db.transaction(async (tx) => {
+        await lockInstitutionAdmins(tx, institutionId);
         await lockStaffPerson(tx, target.partyId);
         const current = await this.member(institutionId, target.partyId, inTx(tx));
         if (!current?.active) throw removedMember();
         if (current.role === role) return current;
+        await this.requireAnotherAdmin(institutionId, target.partyId, inTx(tx));
         return this.apply(institutionId, target.partyId, role, { partyId: admin, role: 'org_admin' }, `Role changed from ${current.role}`, now, undefined, inTx(tx));
       });
       if (!(await followStaffRole(this.d.db, this.d.identity, target.partyId))) throw removedMember();
@@ -307,9 +311,12 @@ export class InstitutionTeam {
       }
     }
     const done = await this.d.db.transaction(async (tx) => {
+      await lockInstitutionAdmins(tx, institutionId);
       await lockStaffPerson(tx, p.partyId);
       const grant = await this.d.approvals.decide(grantId, { partyId: admin, role: 'org_admin' }, 'approve', now, { expectedKind: 'staff_grant', tx, check: refuseRemovedSince });
       if (grant.status !== 'approved') return { grant };
+      // A grant to another role takes an admin's seat: refused for the last one, and the decision rolls back with it.
+      if (p.role !== 'admin') await this.requireAnotherAdmin(institutionId, p.partyId, inTx(tx));
       return { grant, staff: await this.apply(institutionId, p.partyId, p.role, { partyId: admin, role: 'org_admin' }, p.reason, now, grantId, inTx(tx)) };
     });
     if (done.staff && !(await followStaffRole(this.d.db, this.d.identity, p.partyId))) throw removedMember();
@@ -348,11 +355,11 @@ export class InstitutionTeam {
     return (await this.member(institutionId, partyId, tx))!;
   }
 
-  /** The last active admin stays: someone must be able to approve and manage the team. */
-  private async requireAnotherAdmin(institutionId: string, target: TeamMember): Promise<void> {
-    if (target.role !== 'admin') return;
-    const r = await this.d.db.query<{ n: number }>(`select count(*)::int as n from org.staff where institution_id = $1 and active and role = 'admin' and party_id <> $2`, [institutionId, target.partyId]);
-    if (!r.rows[0]?.n) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The institution needs at least one admin');
+  /** The last active admin stays: someone must be able to approve and manage the team. Read in the change's transaction, behind `lockInstitutionAdmins`. */
+  private async requireAnotherAdmin(institutionId: string, partyId: string, tx: Database): Promise<void> {
+    const current = await this.member(institutionId, partyId, tx);
+    if (!current?.active || current.role !== 'admin') return;
+    if (!(await otherActiveAdmins(tx, institutionId, partyId))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The institution needs at least one admin');
   }
 
   /**

@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { KybSimulator } from '@zuz/ports';
 import { approvalSubject as ruleSubject, parseRule, PriceRules } from '../addons/price-rules.ts';
-import { removeStaffRow } from '../admin/institutions.ts';
+import { InstitutionAdmin, removeStaffRow } from '../admin/institutions.ts';
 import { StaffRepository } from '../admin/staff-repository.ts';
 import { TeamService } from '../admin/team.ts';
 import { AuditService } from '../audit/service.ts';
@@ -556,8 +556,27 @@ run('T-2124 the loss of a role and the last approval, on two real connections', 
     const [proposer1, proposer2, person1, person2] = [await admin(), await admin(), await admin(), await admin()];
     const propose = async (by: string, on: string) => (await staffTeam(app).change(inst, by, on, { role: 'finance' }, `t2124-${uuidv7()}`, NOW)).grant!.id;
     const [first, second] = [await propose(proposer1, person1), await propose(proposer2, person2)];
-    const [a, b] = await race<unknown, unknown>('insert into ops.approval_decision', 'org.staff', (db) => staffTeam(db).approve(inst, person2, first, NOW), (db) => staffTeam(db).approve(inst, person1, second, NOW));
+    // Team approvals of one institution take turns at its admin lock (T-2120), ahead of the role rows.
+    const [a, b] = await race<unknown, unknown>('insert into ops.approval_decision', 'pg_advisory_xact_lock', (db) => staffTeam(db).approve(inst, person2, first, NOW), (db) => staffTeam(db).approve(inst, person1, second, NOW));
     expect([a, b].map((o) => (o.status === 'fulfilled' ? o.status : o.reason))).toEqual(['fulfilled', 'fulfilled']);
+    expect([await status(first), await status(second)]).toEqual(['approved', 'awaiting_second_approval']);
+  }, 20_000);
+
+  it('two staff grants approved from the console, each proposed by the other\'s person: both take the role rows in ascending id, and both finish', async () => {
+    const inst = uuidv7();
+    await owner.query(`insert into org.institution (id, name, market) values ($1, 'T-2124 institution', 'IL')`, [inst]);
+    const [low, high] = [uuidv7(), uuidv7()].sort() as [string, string];
+    for (const partyId of [low, high]) await owner.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'admin')`, [partyId, inst]);
+    const identity = { findUser: async (partyId: string) => ({ partyId, phone: '+972500000000', status: 'active' as const, roles: [] }), setUserRoles: async () => {} } as never;
+    const console = (db: Database) => new InstitutionAdmin(db, identity, held(db), new AuditService(db));
+    const proposals = new InstitutionTeam({ db: app, identity, approvals: held(app), audit: new AuditService(app), notify: {} as never, webLinks: {} as never });
+    const propose = async (by: string, on: string) => (await proposals.change(inst, by, on, { role: 'finance' }, `t2124-${uuidv7()}`, NOW)).grant!.id;
+    // Each grant's person is the other's proposer: the first has its person at the lower id, the second at the higher.
+    const [first, second] = [await propose(high, low), await propose(low, high)];
+    const [one, two] = [await zuz('admin'), await zuz('admin')];
+    // The first is held after its first `org.staff` row lock, which in ascending id is its person's `for update`.
+    const [a, b] = await race('from org.staff where party_id', 'org.staff', (db) => console(db).approve(first, one, NOW), (db) => console(db).approve(second, two, NOW));
+    expect([a, b].map((o) => (o.status === 'fulfilled' ? o.value.grant!.status : o.reason))).toEqual(['approved', 'awaiting_second_approval']);
     expect([await status(first), await status(second)]).toEqual(['approved', 'awaiting_second_approval']);
   }, 20_000);
 
