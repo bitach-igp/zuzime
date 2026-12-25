@@ -174,11 +174,12 @@ export async function openPaidAfterExpiryCase(db: SqlClient, transfer: Transfer,
 /**
  * A payment on a load that failed (other than `PAGE_EXPIRED`, `MEMBER_CLOSED`), was cancelled or reversed (T-1473): one case, `load_paid_after_failure`, high, per
  * transfer, through `upsertPaymentCase` (a decided row reopens only on a payment id it has not stored). It posts nothing and moves nothing.
+ * `reason` is `journal_reversed` for a load still live that a reversed journal leaves only to fail (T-2159).
  */
-export async function openPaidAfterFailureCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, paymentIds: readonly string[], now: Date): Promise<void> {
+export async function openPaidAfterFailureCase(db: SqlClient, transfer: Transfer, loadId: string | undefined, vendorStatus: string, paymentIds: readonly string[], now: Date, reason?: 'journal_reversed'): Promise<void> {
   await upsertPaymentCase(db, {
     kind: LOAD_PAID_AFTER_FAILURE_CASE, dedupeKey: paidAfterFailureKey(transfer.id), severity: 'high', now, paymentIds,
-    payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: transfer.failureCode },
+    payload: { transferId: transfer.id, loadId, amount: { minor: transfer.amount.minor.toString(), currency: transfer.amount.currency }, memberPartyId: transfer.toPartyId, payerPartyId: transfer.fromPartyId, vendorStatus, failureCode: transfer.failureCode, ...(reason ? { reason } : {}) },
   });
 }
 

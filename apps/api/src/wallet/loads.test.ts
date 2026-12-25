@@ -2280,7 +2280,7 @@ describe.each([
   const MON = new Date('2026-11-09T09:00:00Z');
   const DUE = new Date('2026-11-12T09:00:00Z');
   const HOLD_UNTIL = '2026-11-12T09:00:00.000Z';
-  type Status = 'succeeded' | 'on_hold' | 'failed';
+  type Status = 'succeeded' | 'on_hold' | 'failed' | 'processing';
   type Stop = { after: (key: string) => string } | { before: 'settled' | 'pending_hold' | 'pending' | 'failed' };
   let seq = 0;
 
@@ -2359,6 +2359,8 @@ describe.each([
       const p = (await app.services.accounts.purses(party)).find((x) => x.currency === (into ?? 'USD'))!;
       return { available: p.available.minor, holds: p.holds.minor };
     };
+    /** The cases that tell finance of a payment on a load that only fails from here (T-2159). */
+    const told = async () => (await db.query<{ status: string; severity: string; payload: Record<string, unknown> }>(`select status, severity, payload from ops.case where kind = 'load_paid_after_failure' and dedupe_key = $1`, [`load-paid-after-failure:${(await row()).id}`])).rows;
     const expectEnd = async (end: 'settled' | 'failed', note: string) => {
       const t = await row();
       expect(t.state, note).toBe(end);
@@ -2375,7 +2377,7 @@ describe.each([
       }
       expect((await app.services.transfers.history(t.id)).filter((e) => e.to === end), note).toHaveLength(1);
     };
-    return { key, party, vendor, service, row, run, hook, sweep, release, posted, net, purse, expectEnd };
+    return { key, party, vendor, service, row, run, hook, sweep, release, posted, net, purse, told, expectEnd };
   };
   type Load = ReturnType<typeof start>;
   const USD_50 = { minor: '5000', currency: 'USD' };
@@ -2460,13 +2462,59 @@ describe.each([
         l.vendor.status = status;
         const t = await l.row();
         const again = t.state === 'pending_hold' ? l.service().release(t, DUE) : status === 'succeeded' ? l.hook(l.service(), status) : l.service().hold(t, HOLD_UNTIL, DUE);
-        await expect(again).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        // The release job is refused a held load; a submitted one answers as it stands, and finance is told (T-2159).
+        if (t.state === 'pending_hold') await expect(again).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        else {
+          await expect(again).resolves.toMatchObject({ state: point.state });
+          expect(await l.told()).toHaveLength(1);
+        }
         expect((await l.row()).state).toBe(point.state);
         expect(await l.posted()).toEqual(before);
       }
       await l.hook(l.service(), 'failed');
       await l.expectEnd('failed', 'after the other answers');
     });
+  });
+
+  const stoppedAt = (name: string) => () => at(FAILING.find((f) => f.name === name)!);
+  /** A release that began, then a failure that reversed its journals and stopped before the state. */
+  const stoppedPending = async () => {
+    const l = await at(POINTS.find((p) => p.name === 'before a release settles')!);
+    await ends(l.hook(l.service({ before: 'failed' }), 'failed'));
+    return l;
+  };
+
+  it.each([
+    ['the settle reversed, the row submitted', 'submitted', stoppedAt('before the failed state, the settle posted')],
+    ['the hold reversed, the row submitted', 'submitted', stoppedAt('before the failed state, the row submitted')],
+    ['the hold reversed, the row pending_hold', 'pending_hold', stoppedAt('before the failed state, the row pending_hold')],
+    ['the release reversed, the row pending', 'pending', stoppedPending],
+  ] as const)('a reversed load the vendor reads as paid is one case for finance from the first sweep, and no sweep fails on it (T-2159): %s', async (_name, state, reach) => {
+    const l = await reach();
+    expect((await l.row()).state).toBe(state);
+    const before = await l.posted();
+    l.vendor.status = 'processing';
+    await l.sweep(l.service()).catch(() => undefined);
+    expect(await l.told()).toEqual([]);
+    l.vendor.status = 'succeeded';
+    for (let pass = 1; pass <= 3; pass += 1) {
+      await expect(l.sweep(l.service()), `pass ${pass}`).resolves.toMatchObject({ state });
+      expect(await l.told(), `pass ${pass}`).toMatchObject([{ status: 'open', severity: 'high', payload: { reason: 'journal_reversed', vendorStatus: 'succeeded', memberPartyId: l.party } }]);
+    }
+    expect(await l.posted()).toEqual(before);
+    l.vendor.status = 'failed';
+    await l.sweep(l.service());
+    await l.expectEnd('failed', 'the next failure');
+  });
+
+  it('a load with nothing reversed opens no such case', async () => {
+    const l = start('ach');
+    await l.run(l.service());
+    await l.sweep(l.service());
+    l.vendor.status = 'succeeded';
+    await l.release(l.service());
+    expect(await l.told()).toEqual([]);
+    await l.expectEnd('settled', 'released');
   });
 
   it('a hold posted and still not recorded is held first, then released on its date', async () => {
@@ -2602,7 +2650,8 @@ describe.each([
       const svc = l.service(undefined, { creditWallet: credit });
       await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('funding_account', $1, 'simulator', $2)`, [l.party, `a:${l.party}`]);
       l.vendor.status = 'succeeded';
-      await expect(point.method === 'card' ? l.hook(svc, 'succeeded') : l.release(svc)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      if (point.method === 'card') await expect(l.hook(svc, 'succeeded')).resolves.toMatchObject({ state: point.state });
+      else await expect(l.release(svc)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
       expect(credit).not.toHaveBeenCalled();
     }
   });
@@ -2703,6 +2752,33 @@ describe.each([
       expect(credited).toBeGreaterThan(0);
     });
 
+    it('the case carries the stage the load had under its lock (T-2159): settled after the failure read it is after_release, the failure first is before_journal', async () => {
+      const c = await crediting(what);
+      const svc = c.l.service(undefined, c.vendor);
+      const transfers = svc.closedRefundDeps.transfers;
+      const real = transfers.get.bind(transfers);
+      let once = true;
+      transfers.get = async (...a: Parameters<typeof real>) => {
+        const read = await real(...a);
+        if (once) {
+          once = false;
+          await c.go();
+        }
+        return read;
+      };
+      await expect(svc.fail(await c.l.row(), 'RETURNED', DUE)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(once).toBe(false);
+      await c.l.expectEnd('settled', 'the settle');
+      expect(await c.returned()).toEqual(['after_release']);
+
+      const d = await crediting(what);
+      const lost: FundingCreditPort = { creditWallet: async (i, k) => { await d.vendor.creditWallet(i, k); throw new Error('process stopped'); } };
+      await expect(d.go(undefined, lost)).rejects.toThrow('process stopped');
+      await d.fail();
+      await d.l.expectEnd('failed', 'the failure');
+      expect(await d.returned()).toEqual(['before_journal']);
+    });
+
     it('a failure that runs while the vendor answers leaves one case, and the journal is refused', async () => {
       const c = await crediting(what);
       const slow: FundingCreditPort = { creditWallet: async (i, k) => { const r = await c.vendor.creditWallet(i, k); await c.fail(); return r; } };
@@ -2747,7 +2823,8 @@ describe.each([
       if (!turn.reached()) break;
       const row = await c.l.row();
       if (row.state === 'settled') continue;
-      expect(ran, `turn ${n}`).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
+      // A run that meets the reversal at its look answers the load as it stands; one that meets it later is refused. Neither settles it.
+      expect(ran!.status === 'fulfilled' ? ran!.value : ran!.reason, `turn ${n}`).toMatchObject(ran!.status === 'fulfilled' ? { state: 'submitted' } : { code: 'IDEMPOTENCY_CONFLICT' });
       expect(c.asked.length, `turn ${n}`).toBe(asked);
       await c.fail();
       await c.l.expectEnd('failed', `turn ${n}`);
