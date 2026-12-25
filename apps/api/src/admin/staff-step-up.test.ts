@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { Secret, uuidv7 } from '@zuz/domain';
 import { AuthSimulator, SimPasskeyDevice, fixedClock, type AdvanceableClock } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import { InMemoryIdentityRepository } from '../auth/repository.ts';
 import { createPiiCipher } from '../crypto/pii.ts';
@@ -178,5 +179,36 @@ describe('T-1509 (j) the step-up audit row names the staff id only', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.e).toContain(who.id);
     for (const secret of [who.device.credentialId, who.email, stepUpToken]) expect(rows[0]!.e).not.toContain(secret);
+  });
+});
+
+describe('TST-AUTH-006, TST-ADM-002 (T-2189) the step-up is written with its session check and its audit entry', () => {
+  it.each(['memory', 'postgres'] as const)('%s identity store: a failed write leaves no entry and the counter as it was, and the next try works', async (kind) => {
+    const who = await staff();
+    const store = kind === 'memory' ? identity : new PostgresIdentityRepository(db, pii);
+    const service = new StaffStepUpService({ repo, identity: store, port, audit: new AuditService(db), clock, limiter });
+    let restore: () => Promise<void>;
+    if (kind === 'memory') {
+      const put = identity.putStepUp;
+      identity.putStepUp = async () => Promise.reject(new Error('step-up store down'));
+      restore = async () => void (identity.putStepUp = put);
+    } else {
+      await db.query(`create function identity.t2189_down() returns trigger language plpgsql as $$ begin raise exception 'step-up store down'; end $$`);
+      await db.query(`create trigger t2189_down before insert on identity.step_up_token for each row execute function identity.t2189_down()`);
+      restore = async () => void (await db.query(`drop trigger t2189_down on identity.step_up_token`));
+    }
+    const counter = async () => Number((await db.query<{ counter: string }>(`select counter from identity.staff_passkey where staff_id = $1`, [who.id])).rows[0]!.counter);
+    const entries = async () => (await db.query(`select 1 from audit.entry where action = 'zuz_staff.step_up'`)).rows.length;
+    const key = await keyOf(who);
+    const before = await counter();
+    await expect(stepUp(who, key, service)).rejects.toThrow('step-up store down');
+    expect(await entries()).toBe(0);
+    expect(await counter()).toBe(before);
+    expect(await store.findStepUp(key)).toBeUndefined();
+    await restore();
+    const { stepUpToken } = await stepUp(who, key, service);
+    expect(await service.isFresh({ staffId: who.id, key }, stepUpToken, clock.now())).toBe(true);
+    expect(await entries()).toBe(1);
+    expect(await counter()).toBeGreaterThan(before);
   });
 });

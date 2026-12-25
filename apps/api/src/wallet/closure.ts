@@ -8,6 +8,9 @@
 // refund-follow.ts), takes it up from the step it stopped at, at the provider that holds its load and at no other. A
 // wallet that is short when the amount is to be set aside ends the refund `cancelled`, never sent; a later Close refunds the
 // load under the key with a number (`:2`, `:3`). A refund submitted before T-2011 has no set-aside and settles from the wallet.
+// A provider that cannot make a refund at all (UNSUPPORTED_METHOD, T-2132) ends nothing: the refund stays `submitted` with its amount aside, is marked
+// to be paid by hand with one case for finance, and it is never sent again. The closure reads `refunding` until the refund has ended. A refund the
+// provider has a reference for is not marked; a reference that another run kept after the mark is read as any other, and finance's case says so.
 // A load is refunded only while each of its journals is in force (T-2013), read at the create and at the submit under the lock of the load's row,
 // where a ledger correction of the load looks for the refund. A refund refused at the submit gets its set-aside back and ends `cancelled`.
 // No refund is begun and the account is not closed while a payout of the member has no final state (T-1925, REQ-PO-002): the bank may still
@@ -43,7 +46,7 @@ import type { Transfer, TransferConversion, TransferService } from '../transfers
 import { holdKey, settleKey } from '../transfers/journal-keys.ts';
 import { TERMINAL_STATES } from '../transfers/state-machine.ts';
 import { reopenableCase } from './load-cases.ts';
-import { closureRefundPrefix, loadOfRefund, refundKey } from './load-refunds.ts';
+import { BY_HAND_CASE, BY_HAND_MARKER, byHandCaseKey, closureRefundPrefix, loadOfRefund, paidByHand, refundKey } from './load-refunds.ts';
 import { openCase } from '../ops/cases.ts';
 import { OPEN_SETTLE_MS, openAttemptCreatedAt, PERDIEM_ACCOUNT_REF, PERDIEM_OPEN_UNCONFIRMED_CASE, perDiemOpenUnconfirmedKey, unresolvedOpenAttempts } from './member-accounts.ts';
 import { RAIL_CASE, railCaseKey as creditRailCaseKey, STUCK_CASE as CREDIT_STUCK_CASE, stuckCaseKey as creditStuckCaseKey } from './per-diem-credit.ts';
@@ -319,18 +322,56 @@ export class ClosureService {
     const t = await this.recordEnd(sent, now);
     if (t.state !== 'submitted') return t;
     const known = await refOf(this.d.db, 'refund', t.id, this.d.provider);
-    if (known) return this.applyRefund(t, await this.readRefund(known), now);
+    if (known) {
+      // A run that stopped after it kept the reference of a marked refund has not said so on the case yet.
+      if (await paidByHand(this.d.db, t.id)) await this.tellFinance(t);
+      return this.applyRefund(t, await this.readRefund(known), now);
+    }
+    if (await paidByHand(this.d.db, t.id)) return t;
     let answer: Refund;
     try {
       // The vendor refunds in the instrument's currency: for a converted load, that is the conversion's leg.
       answer = await this.d.port.refund({ loadId, amount: t.conversion?.received ?? t.amount }, t.idempotencyKey);
     } catch (e) {
       if (e instanceof FundingError && e.code === 'PROVIDER_UNAVAILABLE') throw unavailable();
+      // T-2132: only a refund whose amount is aside can wait for finance; one without (made before T-2011) ends as any refusal ends it.
+      if (e instanceof FundingError && e.code === 'UNSUPPORTED_METHOD' && (await this.journalsOf(t)).held) return this.leaveToFinance(t, now);
       if (e instanceof FundingError) return this.giveBack(t, e.code, e.message.slice(0, 200), now);
       throw e;
     }
     await linkRef(this.d.db, { entityType: 'refund', entityId: t.id, provider: this.d.provider, externalId: answer.refundId });
+    // A refund the provider failed pays nobody, so there is nothing to check before paying by hand.
+    if (answer.status !== 'failed') await this.tellFinance(t);
     return this.applyRefund(t, answer, now);
+  }
+
+  /**
+   * T-2132: under the refund's row, while it is `submitted` with its set-aside in force and no reference at any provider, the mark and finance's case,
+   * both or neither. A second run finds both and writes nothing. The case carries ids and amounts only.
+   */
+  private async leaveToFinance(t: Transfer, now: Date): Promise<Transfer> {
+    return this.orAsItStands(t, () =>
+      this.d.db.transaction(async (tx) => {
+        await this.stillAt(t, 'submitted', (j) => !j.returned && !j.settled)(tx);
+        // Read under the row: the provider told another run that it has this refund, so it is followed there and not paid by hand.
+        if ((await tx.query(`select 1 from ops.external_ref where entity_type = 'refund' and entity_id = $1`, [t.id])).rows.length > 0) return t;
+        await putMarker(tx, { kind: BY_HAND_MARKER, subjectId: t.id, value: loadOf(t) });
+        const payload = { transferId: t.id, loadTransferId: loadOf(t), partyId: t.fromPartyId, amount: toWire(t.amount), sourceAmount: toWire(t.conversion?.received ?? t.amount) };
+        await openCase(tx, { kind: BY_HAND_CASE, dedupeKey: byHandCaseKey(t.id), severity: 'high', payload, now });
+        return t;
+      }),
+    );
+  }
+
+  /**
+   * T-2132: the provider has a refund that may be marked, so finance's case, if there is one, says so before anything is paid by hand. Called after the
+   * reference is kept, and under the refund's row: a mark under way is waited for, and one that comes later reads the reference and is not made.
+   */
+  private async tellFinance(t: Transfer): Promise<void> {
+    await this.d.db.transaction(async (tx) => {
+      await tx.query('select 1 from ops.transfer where id = $1 for update', [t.id]);
+      await tx.query(`update ops.case set payload = payload || '{"providerHasRefund": true}'::jsonb where dedupe_key = $1`, [byHandCaseKey(t.id)]);
+    });
   }
 
   private async readRefund(refundId: string): Promise<Refund> {
@@ -455,7 +496,10 @@ export class ClosureService {
     });
   }
 
-  /** The set-aside from `pending` back to the wallet, posted while the refund is at `state` and its amount is neither paid nor returned. */
+  /**
+   * The set-aside from `pending` back to the wallet, posted while the refund is at `state`, its amount is neither paid nor returned, and it is not to
+   * be paid by hand (T-2132), so a refusal that arrives late gives nothing back.
+   */
   private async returnAside(t: Transfer, held: string, state: 'created' | 'submitted', metadata: Record<string, unknown>, now: Date): Promise<void> {
     const { minor, currency } = t.amount;
     const wallet = await this.d.accounts.memberAccount(t.fromPartyId!, 'wallet', currency);
@@ -473,7 +517,10 @@ export class ClosureService {
         ],
         metadata,
       },
-      this.stillAt(t, state, (j) => !j.settled && !j.returned),
+      async (tx) => {
+        await this.stillAt(t, state, (j) => !j.settled && !j.returned)(tx);
+        if (await paidByHand(tx, t.id)) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The refund is to be paid by hand');
+      },
     );
   }
 
@@ -616,7 +663,8 @@ export class ClosureService {
    *  - a refund of this closure (T-2011, T-2013), each step a transaction of its own: its create takes the row of the load it is of and inserts the
    *    refund; its set-aside takes the `wallet:{id}` advisory lock, the refund's `ops.transfer` row, then the balance rows; its settle and its
    *    return take the refund's row, then the balance rows; its submit takes the refund's row, then the load's; its cancel and its end the refund's
-   *    row alone. None takes the user row, and none is open while the vendor is asked. The worker's turn (`follow`, T-2014) takes these same
+   *    row alone; its mark to be paid by hand (T-2132) takes the refund's row, then writes its marker and `ops.case` rows, and the note on that case
+   *    that the provider has the refund takes the refund's row, then the case's. None takes the user row, and none is open while the vendor is asked. The worker's turn (`follow`, T-2014) takes these same
    *    steps, then this closing; the case of a refund that stays under way (refund-follow.ts) takes the refund's row, then writes its `ops.case` row.
    *  - a payout's reversal (`payouts/service.ts` `end`, T-1925): its guard takes the payer's `identity.user_account` `for share`, then the payout's
    *    `ops.transfer` row, then the balance rows, so it reads `closed` and posts nothing, or this closure waits for it. Nothing that holds a payout's

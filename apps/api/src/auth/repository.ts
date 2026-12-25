@@ -284,8 +284,11 @@ export interface IdentityRepository {
    */
   hitAuthRate(addressIndex: Uint8Array, windowStart: string, staleBefore: string, via?: SqlClient): Promise<number>;
 
-  /** One step-up token per session; a new one replaces the old. Rows expired before `now` are dropped. */
-  putStepUp(r: StepUpRecord, now: string): Promise<void>;
+  /**
+   * One step-up token per session; a new one replaces the old. Rows expired before `now` are dropped. With `via` (T-2189), Postgres writes on
+   * that client, so the row commits or rolls back with the caller's transaction. In memory `via` is accepted and not used.
+   */
+  putStepUp(r: StepUpRecord, now: string, via?: SqlClient): Promise<void>;
   findStepUp(sessionId: string): Promise<StepUpRecord | undefined>;
   deleteStepUp(sessionId: string): Promise<void>;
   /**
@@ -570,7 +573,7 @@ export class InMemoryIdentityRepository implements IdentityRepository {
     return hits;
   }
 
-  async putStepUp(r: StepUpRecord, now: string) {
+  async putStepUp(r: StepUpRecord, now: string, _via?: SqlClient) {
     for (const [k, v] of this.stepUps) if (v.expiresAt < now) this.del(this.stepUps, k);
     this.put(this.stepUps, r.sessionId, r);
   }

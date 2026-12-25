@@ -7,6 +7,8 @@
 // `maxReads` and opens one capped case; a failed case write sets `caseWriteFailed` and the run goes on.
 // T-1521 adds `refund_stuck` (vendor still pending after 10 days), `refund_unlinked` (submitted, no vendor ref past the grace) and one `run_errors` case for
 // refunds attempted and not compared. `report.errors` holds codes, never a vendor or driver message.
+// A refund that is to be paid by hand (T-2132) and has no Crowded reference is finance's: it is not listed and gets no case here. One that has a
+// reference is read and compared as any other.
 import type { Database } from '../db.ts';
 import type { FundingPort, Market, Refund } from '@zuz/ports';
 import { FundingError } from '@zuz/ports';
@@ -15,7 +17,7 @@ import { openCase } from '../ops/cases.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { CROWDED_PROVIDER } from '../webhooks/crowded.ts';
-import { refundCaseKey } from './load-refunds.ts';
+import { BY_HAND_MARKER, paidByHand, refundCaseKey } from './load-refunds.ts';
 import { RECON_ATTEMPTS, RECON_BOOK_GRACE_MS, RECON_ERROR_STOP, RECON_MAX_READS, RECON_OUTAGE_AFTER, RECON_READ_GAP_MS, RECON_RUN_BUDGET_MS, RECON_STOP_AT, RECON_WINDOW_MS } from './load-recon.ts';
 
 /** Longer than ACH return processing (a refund to a bank account is an ACH credit), as T-1473's `vendor_stuck`; its own constant so load timing never moves it. */
@@ -97,9 +99,10 @@ export class RefundRecon {
            from ops.transfer t left join ops.external_ref x on x.entity_type = 'refund' and x.entity_id = t.id and x.provider = $1
           where t.kind = 'refund' and t.market = $2
             and (t.state = 'submitted' or (x.external_id is not null and t.state in ('settled', 'failed') and t.updated_at >= $3))
+            and (x.external_id is not null or not exists (select 1 from ops.workflow_marker m where m.kind = $5 and m.subject_id = t.id))
           order by (t.state = 'submitted') desc, t.updated_at desc, t.id
           limit $4`,
-        [CROWDED_PROVIDER, market, new Date(now.getTime() - RECON_WINDOW_MS), maxReads + 1],
+        [CROWDED_PROVIDER, market, new Date(now.getTime() - RECON_WINDOW_MS), maxReads + 1, BY_HAND_MARKER],
       )
     ).rows;
     report.inWindow = rows.length;
@@ -110,6 +113,8 @@ export class RefundRecon {
 
     const open: Open = async (reason, transferId, payload, severity = 'high') => {
       try {
+        // Marked since the run listed it with no reference: finance has its case.
+        if (reason === 'refund_unlinked' && (await paidByHand(db, transferId))) return;
         const opened = await openCase(db, { kind: 'recon_break', dedupeKey: refundCaseKey(market, transferId, reason), severity, payload: { reason, transferId, provider: CROWDED_PROVIDER, day, ...payload }, now });
         if (opened) report.breaks[reason] = (report.breaks[reason] ?? 0) + 1;
       } catch {

@@ -245,3 +245,9 @@ GET /households/{id}/members/{partyId} the response property `cards/items/last4`
 GET /intents the response property `items/items/change/cardLast4` became optional for the status `200`
 GET /intents/{id} the response property `change/cardLast4` became optional for the status `200`
 POST /intents/{id}/decline the response property `change/cardLast4` became optional for the status `200`
+
+# T-2132 (REQ-WAL-005, REQ-ADM-005): a closure refund the funding provider cannot make opens an ops case, so OpsCaseKind gains `closure_refund_by_hand`. OpsCase is read only by the admin console, which names the kind.
+GET /admin/cases added the new `closure_refund_by_hand` enum value to the `items/items/kind` response property for the response status `200`
+GET /admin/cases/{id} added the new `closure_refund_by_hand` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/assign added the new `closure_refund_by_hand` enum value to the `kind` response property for the response status `200`
+POST /admin/cases/{id}/decisions added the new `closure_refund_by_hand` enum value to the `kind` response property for the response status `200`
