@@ -43,7 +43,9 @@ afterAll(async () => db.close());
 const USD_100 = { minor: '10000', currency: 'USD' };
 const call = (method: string, url: string, body: unknown, h: Record<string, string> = {}, now = NOW) => dispatch(app, { method, url, headers: { authorization: `Bearer ${access}`, ...h }, rawBody: JSON.stringify(body), now });
 const load = (body: Record<string, unknown>, key: string, now = NOW) => call('POST', '/v1/loads', { memberPartyId: member, amount: USD_100, method: 'apple_pay', paymentMethodId: 'pm_ok', purseCurrency: 'ILS', ...body }, { 'idempotency-key': key, 'x-step-up': stepUpToken }, now);
-const quote = (key: string, body: Record<string, unknown> = {}) => call('POST', '/v1/fx/quotes', { from: USD_100, to: 'ILS', memberPartyId: member, ...body }, { 'idempotency-key': key });
+const quote = (key: string, body: Record<string, unknown> = {}, now = NOW) => call('POST', '/v1/fx/quotes', { from: USD_100, to: 'ILS', memberPartyId: member, ...body }, { 'idempotency-key': key }, now);
+const later = (ms: number) => new Date(NOW.getTime() + ms);
+const spentKey = async (quoteId: string) => (await db.query<{ spent_key: string | null }>('select spent_key from ops.fx_quote where id = $1', [quoteId])).rows[0]!.spent_key;
 interface Quote { quoteId: string; markupBps: number; total: { minor: string; currency: string }; rateVersion: number }
 const quoted = async (key: string, body: Record<string, unknown> = {}) => (await quote(key, body)).body as Quote;
 const purse = async (party: string, currency: 'USD' | 'ILS') => (await app.services.accounts.purses(party)).find((p) => p.currency === currency)!.available.minor;
@@ -109,8 +111,7 @@ describe('the shown markup and total are the charged ones', () => {
     await app.services.rates.publishFromPort('USD/ILS', 3_750_000n, NOW);
     const first = await load({ quoteId: q.quoteId }, 'load-locked');
     expect(first.body).toMatchObject({ state: 'settled', credited: q.total, rateVersion: q.rateVersion });
-    const later = new Date(NOW.getTime() + 60_000);
-    expect((await load({ quoteId: q.quoteId }, 'load-locked', later)).body).toMatchObject({ id: (first.body as { id: string }).id, credited: q.total });
+    expect((await load({ quoteId: q.quoteId }, 'load-locked', later(60_000))).body).toMatchObject({ id: (first.body as { id: string }).id, credited: q.total });
     // A request under a key that names a load is not taken for another quote's.
     const other = await quoted('q-other-for-key');
     expect((await load({ quoteId: other.quoteId }, 'load-locked')).body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
@@ -118,21 +119,61 @@ describe('the shown markup and total are the charged ones', () => {
 
   it('an expired quote is refused and no transfer is made', async () => {
     const q = await quoted('q-expires');
-    const res = await load({ quoteId: q.quoteId }, 'load-expired', new Date(NOW.getTime() + 31_000));
+    const res = await load({ quoteId: q.quoteId }, 'load-expired', later(31_000));
     expect(res.body).toMatchObject({ code: 'QUOTE_EXPIRED' });
     expect(await byKey('load-expired')).toBeUndefined();
   });
 
+  it('a quote refused to a load makes no transfer afterwards, under that key or another', async () => {
+    const q = await quoted('q-void');
+    expect((await load({ quoteId: q.quoteId }, 'load-void', later(31_000))).body).toMatchObject({ code: 'QUOTE_EXPIRED' });
+    // A request of the same key that looked at its clock before the quote expired.
+    expect((await load({ quoteId: q.quoteId }, 'load-void')).body).toMatchObject({ code: 'QUOTE_EXPIRED' });
+    expect((await load({ quoteId: q.quoteId }, 'load-void-other')).body).toMatchObject({ code: 'QUOTE_EXPIRED' });
+    expect(await byKey('load-void')).toBeUndefined();
+    expect(await byKey('load-void-other')).toBeUndefined();
+  });
+
+  it('a replay of a quoted load without its quote is a conflict', async () => {
+    const q = await quoted('q-replay-bare');
+    expect((await load({ quoteId: q.quoteId }, 'load-replay-bare')).status).toBe(201);
+    expect((await load({}, 'load-replay-bare')).body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await load({}, 'load-bare-twice')).status).toBe(201);
+    expect((await load({}, 'load-bare-twice')).status).toBe(201);
+  });
+
+  it('a quote for more than the books can hold is refused as invalid', async () => {
+    // Over the largest stored amount as asked, and only once converted.
+    for (const minor of ['9223372036854775808', '9000000000000000000']) {
+      const res = await quote(`q-huge-${minor}`, { from: { minor, currency: 'USD' } });
+      expect(res.status, minor).toBe(422);
+      expect(res.body).toMatchObject({ code: 'VALIDATION_FAILED' });
+    }
+  });
+
+  it('a member gets 30 new quotes a minute, and a replay is not counted', async () => {
+    const at = later(60_000);
+    const statuses: number[] = [];
+    for (let i = 0; i < 30; i++) statuses.push((await quote(`q-rate-${i}`, {}, at)).status);
+    expect(new Set(statuses)).toEqual(new Set([201]));
+    const over = await quote('q-rate-over', {}, at);
+    expect(over.status).toBe(429);
+    expect(over.body).toMatchObject({ code: 'RATE_LIMITED', retryAfterSeconds: 60 });
+    expect((await quote('q-rate-0', {}, at)).status).toBe(201);
+    expect((await quote('q-rate-next-minute', {}, later(120_000))).status).toBe(201);
+  });
+
   it('a quote that does not match the load is refused and no transfer is made', async () => {
-    const q = await quoted('q-mismatch');
     const child = await kid('mismatch');
     const conversion = (await call('POST', '/v1/fx/quotes', { from: USD_100, to: 'ILS' }, { 'idempotency-key': 'q-conversion-kind' })).body as Quote;
     const theirs = await app.services.fx.quote(child, { from: USD_100, to: 'ILS', memberPartyId: child }, 'q-another-payer', NOW);
+    // A refusal spends the quote, so each mismatch gets its own.
+    const fresh = async (name: string) => (await quoted(`q-mismatch-${name}`)).quoteId;
     const cases: Record<string, Record<string, unknown>> = {
-      amount: { quoteId: q.quoteId, amount: { minor: '10001', currency: 'USD' } },
-      member: { quoteId: q.quoteId, memberPartyId: child },
-      samePurse: { quoteId: q.quoteId, purseCurrency: 'USD' },
-      from: { quoteId: q.quoteId, amount: { minor: '10000', currency: 'ILS' }, purseCurrency: 'USD' },
+      amount: { quoteId: await fresh('amount'), amount: { minor: '10001', currency: 'USD' } },
+      member: { quoteId: await fresh('member'), memberPartyId: child },
+      samePurse: { quoteId: await fresh('same-purse'), purseCurrency: 'USD' },
+      from: { quoteId: await fresh('from'), amount: { minor: '10000', currency: 'ILS' }, purseCurrency: 'USD' },
       conversionQuote: { quoteId: conversion.quoteId },
       unknown: { quoteId: 'cq_unknown' },
       anotherPayer: { quoteId: theirs.quoteId, memberPartyId: child },
@@ -142,6 +183,8 @@ describe('the shown markup and total are the charged ones', () => {
       expect((await load(body, `load-mismatch-${name}`)).body, name).toMatchObject({ code: 'QUOTE_EXPIRED' });
       expect(await byKey(`load-mismatch-${name}`), name).toBeUndefined();
     }
+    // Only the payer's own quote is spent by a refusal.
+    expect(await spentKey(theirs.quoteId)).toBeNull();
     expect((await load({ quoteId: 5 }, 'load-mismatch-type')).status).toBe(422);
   });
 
