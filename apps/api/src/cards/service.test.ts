@@ -495,3 +495,380 @@ describe('the recovery hold on a card (T-2122, REQ-AUTH-003, TST-CRD-004)', () =
     expect(await app.services.cards.updateControls(party, id, { dailyLimit: ils('999') }, `lower:${party}`, NOW, held)).toMatchObject({ controls: { dailyLimit: ils('999') } });
   });
 });
+
+describe('a change of a card takes what the processor holds (T-2157, TST-CRD-004, TST-CRD-005)', () => {
+  const ils = (minor: string) => ({ minor, currency: 'ILS' });
+  const flags = new StaticFlags(undefined, { 'card.virtual': true });
+  const sim = () => host.registry.resolve<CardIssuingPort>('card-issuing', 'IL') as CardIssuingSimulator;
+  const over = (port: CardIssuingPort) => new CardService(db, port, app.services.kyc, flags);
+  /** The processor with some of its calls replaced. */
+  const port = (calls: Partial<CardIssuingPort>) => new Proxy(sim(), { get: (t, name) => Reflect.get(calls, name) ?? Reflect.get(t, name) });
+  /** A gate that stays shut until `open`. */
+  const gate = () => {
+    let open: () => void = () => undefined;
+    const shut = new Promise<void>((r) => (open = r));
+    return { open: () => open(), shut };
+  };
+
+  async function member() {
+    const party = uuidv7(NOW);
+    await approveT2(party);
+    const id = (await app.services.cards.forParty(party))[0]!.id;
+    const processorCardId = (await db.query<{ processor_card_id: string }>(`select processor_card_id from cards.card where id = $1`, [id])).rows[0]!.processor_card_id;
+    await db.query(`insert into cards.card_token (token_id, card_id, wallet, device_id, status) values ($1, $2, 'apple', 'iphone-1', 'active')`, [`tok:${id}`, id]);
+    const stored = async () => (await db.query<{ status: string; controls: unknown; locked_by_funder: string[] }>(`select status, controls, locked_by_funder from cards.card where id = $1`, [id])).rows[0]!;
+    const token = async () => (await db.query<{ status: string }>(`select status from cards.card_token where card_id = $1`, [id])).rows[0]!.status;
+    const held = async () => {
+      const c = await sim().getCard(processorCardId);
+      return { status: c.status, controls: controlsToWire(c.controls) };
+    };
+    return { party, id, processorCardId, stored, token, held };
+  }
+  /** The member's card with a funder, who may change it too. */
+  async function funded() {
+    const m = await member();
+    const funder = uuidv7(NOW);
+    await app.services.plans.ensurePlan('club', 'Zuz');
+    await app.services.plans.createVersion({ planCode: 'club', price: { minor: 4_900n, currency: 'USD' }, termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') }).catch(() => undefined);
+    await app.services.memberships.create({ idempotencyKey: `m:${m.party}`, memberPartyId: m.party, funderPartyId: funder, funderEmail: 'f@example.com', planCode: 'club' }, NOW);
+    return { ...m, funder };
+  }
+
+  /** Another write of the row, which a change read before it must not overwrite. */
+  const touch = (id: string) => db.query(`update cards.card set updated_at = updated_at where id = $1`, [id]);
+  const later = (seconds: number) => new Date(NOW.getTime() + seconds * 1_000);
+  const down = () => new CardIssuingError('PROVIDER_UNAVAILABLE', 'down');
+  /** A processor that takes a change and whose answer is lost on the way. */
+  const lost = () =>
+    over(
+      port({
+        setStatus: async (id, status, key) => {
+          await sim().setStatus(id, status, key);
+          throw down();
+        },
+        updateControls: async (id, controls, key) => {
+          await sim().updateControls(id, controls, key);
+          throw down();
+        },
+      }),
+    );
+  /**
+   * A processor on which `steps[i]` runs before it takes the i-th change asked through it; `'down'` refuses that one and all after,
+   * and `after` runs once a step's change was taken.
+   */
+  const scripted = (steps: (undefined | 'down' | (() => Promise<unknown>))[], after: (() => Promise<unknown>)[] = []) => {
+    let n = 0;
+    const take = async <T>(ask: () => Promise<T>): Promise<T> => {
+      const i = n++;
+      const step = steps[i];
+      if (step === 'down' || steps.slice(0, i).includes('down')) throw down();
+      await step?.();
+      const answer = await ask();
+      await after[i]?.();
+      return answer;
+    };
+    return over(port({ setStatus: (id, status, key) => take(() => sim().setStatus(id, status, key)), updateControls: (id, controls, key) => take(() => sim().updateControls(id, controls, key)) }));
+  };
+  /** A processor that runs `other` once, before or after it takes this request's change. */
+  const meanwhile = (other: () => Promise<unknown>, when: 'before' | 'after' = 'after') => (when === 'before' ? scripted([other]) : scripted([], [other]));
+  const unavailable = { code: 'PROVIDER_UNAVAILABLE' };
+  const sendAgain = { code: 'VALIDATION_FAILED' };
+
+  it('a freeze repeated after an unfreeze answers the card as it is, and the row and its tokens agree with the processor', async () => {
+    const m = await member();
+    await app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {});
+    await app.services.cards.setStatus(m.party, m.id, 'active', `b:${m.id}`, later(1), {});
+    expect(await app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, later(2), {})).toMatchObject({ status: 'active' });
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['active', 'active', 'active']);
+  });
+
+  it('a limit repeated after a later one answers the card as it is, and the row agrees with the processor', async () => {
+    const m = await member();
+    await app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('500') }, `a:${m.id}`, NOW, {});
+    await app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('900') }, `b:${m.id}`, later(1), {});
+    expect(await app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('500') }, `a:${m.id}`, later(2), {})).toMatchObject({ controls: { dailyLimit: ils('900') } });
+    expect(await m.stored()).toMatchObject({ controls: { dailyLimit: ils('900') } });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('900'));
+  });
+
+  it('a funder change repeated after the funder released the key does not lock it again', async () => {
+    const m = await funded();
+    await app.services.cards.updateControls(m.funder, m.id, { atm: true }, `a:${m.id}`, NOW, {});
+    await app.services.cards.updateControls(m.funder, m.id, { release: ['atm'] }, `b:${m.id}`, later(1), {});
+    expect(await app.services.cards.updateControls(m.funder, m.id, { atm: true }, `a:${m.id}`, later(2), {})).toMatchObject({ lockedByFunder: [] });
+    expect((await m.stored()).locked_by_funder).toEqual([]);
+  });
+
+  it("the processor's change fails: nothing is written, and a repeat of the request makes the change", async () => {
+    const m = await member();
+    const before = await m.stored();
+    await expect(scripted(['down']).setStatus(m.party, m.id, 'frozen', `s:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    await expect(scripted(['down']).updateControls(m.party, m.id, { dailyLimit: ils('500') }, `c:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([await m.stored(), await m.token()]).toEqual([before, 'active']);
+    await app.services.cards.setStatus(m.party, m.id, 'frozen', `s:${m.id}`, later(1), {});
+    // The freeze is a later change: the limit is asked for again as a new request.
+    await expect(app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('500') }, `c:${m.id}`, later(2), {})).rejects.toMatchObject(sendAgain);
+    await app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('500') }, `d:${m.id}`, later(3), {});
+    expect(await m.stored()).toMatchObject({ status: 'frozen', controls: { dailyLimit: ils('500') } });
+    expect(await m.token()).toBe('suspended');
+  });
+
+  it('a freeze whose answer was lost, repeated after a freeze and an unfreeze, does not freeze again', async () => {
+    const m = await member();
+    await expect(lost().setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    await app.services.cards.setStatus(m.party, m.id, 'frozen', `b:${m.id}`, later(1), {});
+    await app.services.cards.setStatus(m.party, m.id, 'active', `c:${m.id}`, later(2), {});
+    await expect(app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, later(3), {})).rejects.toMatchObject(sendAgain);
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['active', 'active', 'active']);
+  });
+
+  it.each([
+    ['a lower limit', { dailyLimit: ils('900') }, { dailyLimit: ils('500') }, { controls: { dailyLimit: ils('500') }, locked_by_funder: ['dailyLimit'] }],
+    ['a released lock', { atm: true }, { release: ['atm'] }, { controls: { atm: true }, locked_by_funder: [] }],
+  ] as const)('a request that its repeat has already made writes nothing over %s', async (_name, first, after, stands) => {
+    const m = await funded();
+    // The first call is slow: the processor has its change, then the same key is made whole and a later change after it.
+    const cut = scripted([undefined, undefined, 'down'], [
+      async () => {
+        await app.services.cards.updateControls(m.funder, m.id, { ...first }, `a:${m.id}`, NOW, {});
+        await app.services.cards.updateControls(m.funder, m.id, { ...after, ...('release' in after ? { release: [...after.release] } : {}) } as never, `b:${m.id}`, later(1), {});
+      },
+    ]);
+    await cut.updateControls(m.funder, m.id, { ...first }, `a:${m.id}`, NOW, {});
+    expect(await m.stored()).toMatchObject(stands);
+    expect((await m.held()).controls).toEqual((await m.stored()).controls);
+  });
+
+  it('a repeat that is made between a later round looking for it and writing the row leaves the row as it stands', async () => {
+    const m = await funded();
+    let looks = 0;
+    const database: Database = {
+      query: async (sql, params) => {
+        const r = await db.query(sql, params);
+        // The second look for the key's own write: the one a second round makes.
+        if (sql.includes('ops.workflow_marker') && params?.[2] === 1 && ++looks === 2) {
+          await app.services.cards.updateControls(m.funder, m.id, { dailyLimit: ils('900') }, `a:${m.id}`, NOW, {});
+          await app.services.cards.updateControls(m.funder, m.id, { dailyLimit: ils('500') }, `b:${m.id}`, later(1), {});
+        }
+        return r as never;
+      },
+      transaction: (fn) => db.transaction(fn),
+    };
+    const slow = new CardService(database, port({ updateControls: async (id, controls, key) => {
+      const answer = await sim().updateControls(id, controls, key);
+      if (looks === 1) await touch(m.id);
+      return answer;
+    } }), app.services.kyc, flags);
+    await slow.updateControls(m.funder, m.id, { dailyLimit: ils('900') }, `a:${m.id}`, NOW, {});
+    expect(looks).toBeGreaterThanOrEqual(2);
+    expect(await m.stored()).toMatchObject({ controls: { dailyLimit: ils('500') } });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('500'));
+  });
+
+  it.each(['before', 'during'] as const)('a freeze whose answer was lost goes through when it is repeated, with a change of controls %s the repeat', async (when) => {
+    const m = await member();
+    await expect(lost().setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    const other = () => app.services.cards.updateControls(m.party, m.id, { atm: true }, `b:${m.id}`, later(1), {});
+    if (when === 'before') await other();
+    const service = when === 'before' ? app.services.cards : meanwhile(other);
+    expect(await service.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, later(2), {})).toMatchObject({ status: 'frozen' });
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it('a repeat of an unfinished request that a later change overtakes at the processor answers 422', async () => {
+    const m = await member();
+    await expect(lost().updateControls(m.party, m.id, { dailyLimit: ils('500') }, `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    const cut = meanwhile(() => app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('100') }, `b:${m.id}`, later(1), {}), 'before');
+    await expect(cut.updateControls(m.party, m.id, { dailyLimit: ils('500') }, `a:${m.id}`, later(2), {})).rejects.toMatchObject(sendAgain);
+    expect(await m.stored()).toMatchObject({ controls: { dailyLimit: ils('100') } });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('100'));
+  });
+
+  it("a funder's limit whose answer was lost, repeated after the member's change, is not answered as made", async () => {
+    const m = await funded();
+    await expect(lost().updateControls(m.funder, m.id, { dailyLimit: ils('100') }, `f:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    await app.services.cards.updateControls(m.party, m.id, { atm: true }, `a:${m.id}`, later(1), {});
+    await expect(app.services.cards.updateControls(m.funder, m.id, { dailyLimit: ils('100') }, `f:${m.id}`, later(2), {})).rejects.toMatchObject(sendAgain);
+    expect((await m.stored()).locked_by_funder).toEqual([]);
+    await app.services.cards.updateControls(m.funder, m.id, { dailyLimit: ils('100') }, `g:${m.id}`, later(3), {});
+    expect(await m.stored()).toMatchObject({ controls: { atm: true, dailyLimit: ils('100') }, locked_by_funder: ['dailyLimit'] });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('100'));
+  });
+
+  it("a request that did not finish, repeated after the funder's limit, neither removes it nor leaves the processor without it", async () => {
+    const m = await funded();
+    // The funder's whole change fits before the member's first send; the member's second send and the rest fail.
+    const cut = scripted([() => app.services.cards.updateControls(m.funder, m.id, { dailyLimit: ils('100') }, `f:${m.id}`, later(1), {}), 'down']);
+    await expect(cut.updateControls(m.party, m.id, { atm: true }, `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    await expect(app.services.cards.updateControls(m.party, m.id, { atm: true }, `a:${m.id}`, later(2), {})).rejects.toMatchObject(sendAgain);
+    expect(await m.stored()).toMatchObject({ controls: { atm: false, dailyLimit: ils('100') }, locked_by_funder: ['dailyLimit'] });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('100'));
+  });
+
+  it("a change whose answer is lost while the funder's limit is at the processor does not leave the processor without the limit", async () => {
+    const m = await funded();
+    const cut = meanwhile(() => expect(lost().updateControls(m.party, m.id, { atm: true }, `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable));
+    await cut.updateControls(m.funder, m.id, { dailyLimit: ils('100') }, `f:${m.id}`, NOW, {});
+    expect(await m.stored()).toMatchObject({ controls: { dailyLimit: ils('100') } });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('100'));
+  });
+
+  it.each(['before', 'after'] as const)('a whole change of another control %s the processor takes this one: both are kept', async (when) => {
+    const m = await member();
+    const cut = meanwhile(() => app.services.cards.updateControls(m.party, m.id, { online: false }, `b:${m.id}`, NOW, {}), when);
+    expect(await cut.updateControls(m.party, m.id, { atm: true }, `a:${m.id}`, NOW, {})).toMatchObject({ controls: { atm: true, online: false } });
+    expect(await m.stored()).toMatchObject({ controls: { atm: true, online: false } });
+    expect((await m.held()).controls).toMatchObject({ atm: true, online: false });
+  });
+
+  it('a key a client chose is not one the processor was given for another request', async () => {
+    const m = await member();
+    await app.services.cards.updateControls(m.party, m.id, { online: true }, `a:${m.id}:2`, NOW, {});
+    const cut = meanwhile(() => app.services.cards.updateControls(m.party, m.id, { online: false }, `b:${m.id}`, NOW, {}));
+    await cut.updateControls(m.party, m.id, { atm: true }, `a:${m.id}`, NOW, {});
+    expect(await m.stored()).toMatchObject({ controls: { atm: true, online: false } });
+    expect((await m.held()).controls).toMatchObject({ atm: true, online: false });
+  });
+
+  it('two changes of different controls at the processor at once keep both', async () => {
+    const m = await member();
+    // Both reach the processor before either is written; the second is written after the first has answered.
+    const firstAsked = gate();
+    const bothAsked = gate();
+    const firstDone = gate();
+    const one = over(
+      port({
+        updateControls: async (id, controls, key) => {
+          const answer = await sim().updateControls(id, controls, key);
+          firstAsked.open();
+          await bothAsked.shut;
+          return answer;
+        },
+      }),
+    );
+    const two = over(
+      port({
+        updateControls: async (id, controls, key) => {
+          await firstAsked.shut;
+          const answer = await sim().updateControls(id, controls, key);
+          bothAsked.open();
+          await firstDone.shut;
+          return answer;
+        },
+      }),
+    );
+    const a = one.updateControls(m.party, m.id, { atm: true }, `a:${m.id}`, NOW, {}).finally(firstDone.open);
+    const b = two.updateControls(m.party, m.id, { online: false }, `b:${m.id}`, NOW, {});
+    await Promise.all([a, b]);
+    expect(await m.stored()).toMatchObject({ controls: { atm: true, online: false } });
+    expect((await m.held()).controls).toMatchObject({ atm: true, online: false });
+  });
+
+  it('a freeze that a whole freeze and unfreeze overtake is asked again, and the row, the tokens and the processor agree', async () => {
+    const m = await member();
+    // The row still reads active then, so the other requests are a whole freeze and unfreeze.
+    const cut = meanwhile(async () => {
+      await app.services.cards.setStatus(m.party, m.id, 'frozen', `b:${m.id}`, NOW, {});
+      await app.services.cards.setStatus(m.party, m.id, 'active', `c:${m.id}`, NOW, {});
+    });
+    expect(await cut.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).toMatchObject({ status: 'frozen' });
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it("an unfreeze that the funder's freeze overtakes is not made over it", async () => {
+    const m = await funded();
+    await app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {});
+    const cut = meanwhile(() => app.services.cards.setStatus(m.funder, m.id, 'frozen', `f:${m.id}`, later(1), {}));
+    await expect(cut.setStatus(m.party, m.id, 'active', `b:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it('an unfreeze whose answer is lost leaves the processor frozen, as the row is', async () => {
+    const m = await member();
+    await app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {});
+    await expect(meanwhile(async () => Promise.reject(down())).setStatus(m.party, m.id, 'active', `b:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([(await m.stored()).status, (await m.held()).status]).toEqual(['frozen', 'frozen']);
+  });
+
+  it('a freeze whose answer is lost is not undone at the processor', async () => {
+    const m = await member();
+    await expect(meanwhile(async () => Promise.reject(down())).setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([(await m.stored()).status, (await m.held()).status]).toEqual(['active', 'frozen']);
+  });
+
+  it('after an unfreeze the processor took and the row did not, with the processor then unreachable, a new freeze asks it', async () => {
+    const m = await member();
+    await app.services.cards.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {});
+    const cut = scripted([undefined, 'down'], [() => touch(m.id)]);
+    await expect(cut.setStatus(m.party, m.id, 'active', `b:${m.id}`, NOW, {})).rejects.toMatchObject(unavailable);
+    expect([(await m.stored()).status, (await m.held()).status]).toEqual(['frozen', 'active']);
+    await app.services.cards.setStatus(m.party, m.id, 'frozen', `c:${m.id}`, later(1), {});
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it.each(['status', 'controls'] as const)('a row that changes under every one of three rounds answers PROVIDER_UNAVAILABLE and nothing is written (%s)', async (kind) => {
+    const m = await member();
+    const before = await m.stored();
+    let asks = 0;
+    const each = async () => {
+      asks++;
+      await touch(m.id);
+    };
+    const busy = scripted([], Array.from({ length: 20 }, () => each));
+    const change = kind === 'status' ? busy.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {}) : busy.updateControls(m.party, m.id, { atm: true }, `a:${m.id}`, NOW, {});
+    await expect(change).rejects.toMatchObject(unavailable);
+    // Three rounds, then three tries to put the row's own setting back.
+    expect(asks).toBe(6);
+    expect([await m.stored(), await m.token()]).toEqual([before, 'active']);
+    expect((await m.held()).controls).toEqual(before.controls);
+  });
+
+  it("a key the funder locks while the member's change is at the processor: the member is refused and the processor holds the funder's setting", async () => {
+    const m = await funded();
+    const cut = meanwhile(() => app.services.cards.updateControls(m.funder, m.id, { dailyLimit: ils('100') }, `f:${m.id}`, NOW, {}), 'before');
+    await expect(cut.updateControls(m.party, m.id, { dailyLimit: ils('900') }, `a:${m.id}`, NOW, {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await m.stored()).toMatchObject({ controls: { dailyLimit: ils('100') }, locked_by_funder: ['dailyLimit'] });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('100'));
+  });
+
+  it('a lower limit that lands while the processor is given the card back after a refusal is what the processor ends with', async () => {
+    const m = await funded();
+    const funder = (minor: string, key: string) => () => app.services.cards.updateControls(m.funder, m.id, { dailyLimit: ils(minor) }, `${key}:${m.id}`, NOW, {});
+    const cut = scripted([funder('500', 'f'), funder('100', 'g')]);
+    await expect(cut.updateControls(m.party, m.id, { dailyLimit: ils('900') }, `a:${m.id}`, NOW, {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await m.stored()).toMatchObject({ controls: { dailyLimit: ils('100') } });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('100'));
+  });
+
+  it('a refused request that could not give the processor the card back does so when it is repeated', async () => {
+    const m = await funded();
+    const cut = scripted([() => app.services.cards.updateControls(m.funder, m.id, { dailyLimit: ils('100') }, `f:${m.id}`, NOW, {}), 'down']);
+    await expect(cut.updateControls(m.party, m.id, { dailyLimit: ils('900') }, `a:${m.id}`, NOW, {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('900') }, `a:${m.id}`, NOW, {})).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('100'));
+  });
+
+  it('a limit that became a raise while the request was at the processor is judged by the recovery hold', async () => {
+    const m = await member();
+    const held = { restrictedUntil: new Date(NOW.getTime() + RECOVERY_HOLD_MS).toISOString() };
+    await app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('1000') }, `first:${m.id}`, NOW, {});
+    const cut = meanwhile(() => app.services.cards.updateControls(m.party, m.id, { dailyLimit: ils('100') }, `lower:${m.id}`, NOW, {}), 'before');
+    await expect(cut.updateControls(m.party, m.id, { dailyLimit: ils('900') }, `a:${m.id}`, NOW, held)).rejects.toMatchObject({ code: 'RECOVERY_HOLD' });
+    expect(await m.stored()).toMatchObject({ controls: { dailyLimit: ils('100') } });
+    expect((await m.held()).controls.dailyLimit).toEqual(ils('100'));
+  });
+
+  it("a key another card's change used changes this card too", async () => {
+    const [other, m] = [await member(), await member()];
+    await app.services.cards.setStatus(other.party, other.id, 'frozen', `shared:${other.id}`, NOW, {});
+    expect(await app.services.cards.setStatus(m.party, m.id, 'frozen', `shared:${other.id}`, NOW, {})).toMatchObject({ status: 'frozen' });
+    expect([(await m.stored()).status, (await m.held()).status, await m.token()]).toEqual(['frozen', 'frozen', 'suspended']);
+  });
+
+  it('a card closed while a freeze is at the processor is not written by it', async () => {
+    const m = await member();
+    const cut = meanwhile(() => db.query(`update cards.card set status = 'closed' where id = $1`, [m.id]));
+    await expect(cut.setStatus(m.party, m.id, 'frozen', `a:${m.id}`, NOW, {})).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect(await m.stored()).toMatchObject({ status: 'closed' });
+  });
+});
