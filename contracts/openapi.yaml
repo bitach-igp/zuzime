@@ -7386,8 +7386,8 @@ paths:
         and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT
         (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no
         per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). A request is audited before the provider binding is
-        asked, and its 200 answer after, both without the mobile. Error answers are not audited: an error from the binding leaves only
-        the request's entry, and a request refused before the binding is asked leaves none. A `reason` that contains a phone number
+        asked, and its 200 answer after, both without the mobile. The audit holds an entry for each request that reaches the
+        binding and one for each 200 answer. A `reason` that contains a phone number
         is refused. Staff token only, with the ops or admin role. Requires a staff step-up younger than 5 minutes.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/StepUp" }]

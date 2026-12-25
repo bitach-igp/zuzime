@@ -49,7 +49,7 @@ For `not_allowed`, look at the payout first. Once it reads settled or has a bank
 - `account_changed`: a payout account MUST NOT be recorded or approved again merely to release a payout; it is recorded and approved only as the institution's own account on its bank's ownership letter. A finance member of the institution rejects a payout that still waits for its second approver. For an approved one, escalate to the engineer on call and finance with the transfer's id, keep the money set aside and keep the case open.
 - `no_requester`: no check can hold again, and the payout does not go. Escalate to the engineer on call and finance with the transfer's id, keep the money set aside and keep the case open.
 
-For `account_closed`, nothing is credited, posted or edited by hand. Escalate to the engineer on call and finance with the transfer's id and the bank's answer, and keep the case open. The sweep does not take the payout up again. A payout the bank has is still read, and if the bank reports it paid it reads settled.
+For `account_closed`, nothing is credited, posted or edited by hand. Escalate to the engineer on call and finance with the transfer's id and, where the bank was asked, its answer, and keep the case open. The sweep does not take the payout up again. A payout the bank has is still read, and if the bank reports it paid it reads settled; resolve the case then.
 
 For every other reason the payout may be at the bank: the member's money MUST stay reserved until the bank's answer is recorded (T-1907).
 1. Open the case and note the transfer id, amount, provider and the payout's key (the transfer's Idempotency-Key). Set the case to being worked.
