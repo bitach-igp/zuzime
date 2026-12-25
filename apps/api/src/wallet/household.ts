@@ -11,6 +11,7 @@
 import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/domain';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { FunderInvites } from '../billing/funder-invites.ts';
+import { holdCounts } from '../cards/jit.ts';
 import type { Database } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler } from '../http.ts';
 import type { AccountService } from '../ledger/accounts.ts';
@@ -21,6 +22,12 @@ import { categoryOf, type SpendCategory } from './spend-category.ts';
 import { cardEnd, CHARGED, PAGE, type Transaction, type TransactionService } from './transactions.ts';
 
 export { categoryOf };
+
+/**
+ * What a card spend took, as the family views read it, beside `cardEnd`, `hold` its hold journal: a member's own row's amount, and of a
+ * corrected hold that was claimed late, what the claim took alone, the correction having given back the amount held (T-2170).
+ */
+const spent = (hold: string): string => `case when exists (select 1 from ledger.journal r where r.reverses_id = ${hold}.id) then s.late else ${CHARGED} end`;
 
 export interface HouseholdMember {
   partyId: string;
@@ -46,7 +53,7 @@ export interface MemberActivity {
   displayName: string;
   /** The latest page across both purses, newest first. */
   transactions: Transaction[];
-  /** Card spend authorised this calendar month (UTC), at the amount of the member's own rows (none for one released and never cleared), per category and currency. */
+  /** Card spend authorised this calendar month (UTC), at what it took (`spent`; none for one released and never cleared, or corrected and not claimed late), per category and currency. */
   spendByCategory: { category: SpendCategory; amount: ReturnType<typeof toWire> }[];
   cards: Pick<CardView, 'id' | 'type' | 'status' | 'last4' | 'lockedByFunder'>[];
 }
@@ -108,11 +115,11 @@ export class HouseholdService {
       .slice(0, PAGE);
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const spend = await this.d.db.query<{ mcc: string | null; currency: Currency; total: string }>(
-      `select j.metadata->>'mcc' as mcc, p.currency, sum(${CHARGED})::text as total
+      `select j.metadata->>'mcc' as mcc, p.currency, sum(${spent('j')})::text as total
          from ledger.journal j join ledger.posting p on p.journal_id = j.id join ledger.account a on a.id = p.account_id
          ${cardEnd('j', 'p.account_id')}
         where j.kind = 'auth_hold' and a.owner_party_id = $1 and a.type = 'wallet' and p.amount_minor > 0 and j.effective_at >= $2
-          and (s.cleared or not s.released)
+          and (s.cleared or not s.released) and ${holdCounts('j')}
         group by 1, 2`,
       [memberPartyId, monthStart],
     );
@@ -137,14 +144,14 @@ export class HouseholdService {
     if (!isUuidShape(householdId) || householdId.toLowerCase() !== callerPartyId.toLowerCase()) throw new DomainError('NOT_FOUND', 'Household not found');
   }
 
-  /** The latest card authorisation on the member's own purses that was not released and left uncleared, at what the purse gave (T-1891). */
+  /** The latest card authorisation on the member's own purses that counts (`holdCounts`) and was not released and left uncleared, at what it took (T-1891). */
   private async lastSpend(partyId: string): Promise<HouseholdMember['lastSpend']> {
     const r = await this.d.db.query<{ amount_minor: string; currency: Currency; effective_at: string | Date; metadata: { mcc?: string; country?: string } }>(
       // The holds are put in order first, so the ends are read only for the newest ones, up to the first that counts.
-      `select (${CHARGED})::text as amount_minor, p.currency, p.effective_at, p.metadata
-         from (select j.kind, j.idempotency_key, j.effective_at, j.created_at, j.metadata, p.account_id, p.currency, p.amount_minor
+      `select (${spent('p')})::text as amount_minor, p.currency, p.effective_at, p.metadata
+         from (select j.id, j.kind, j.idempotency_key, j.effective_at, j.created_at, j.metadata, p.account_id, p.currency, p.amount_minor
                  from ledger.journal j join ledger.posting p on p.journal_id = j.id join ledger.account a on a.id = p.account_id
-                where j.kind = 'auth_hold' and a.owner_party_id = $1 and a.type = 'wallet' and p.amount_minor > 0
+                where j.kind = 'auth_hold' and a.owner_party_id = $1 and a.type = 'wallet' and p.amount_minor > 0 and ${holdCounts('j')}
                 order by j.effective_at desc, j.created_at desc) p
          ${cardEnd('p', 'p.account_id')}
         where s.cleared or not s.released
