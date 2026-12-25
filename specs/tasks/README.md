@@ -1450,4 +1450,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2183](T-2183.md) | PLT | Four test suites say the same thing on every run (reviewer) | REQ-ADM-005, REQ-NOT-001 | BUILT 2026-12-25 (#1589). |
 | [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-25 (#1586). |
 | [T-2141](T-2141.md) | CRD | A new virtual card in place of a closed one waits out the 24-hour recovery hold (reviewer-money) | REQ-AUTH-003, REQ-CRD-001, REQ-CRD-004 | BUILT 2026-12-25 (#1594). |
-| [T-2205](T-2205.md) | OPS | The store declarations of the qualification features come before their flags (after T-2128, T-2129, T-2200; reviewer) | — | READY 2026-12-25 (build-ready). |
+| [T-2205](T-2205.md) | OPS | The store declarations of the qualification features come before their flags (after T-2128, T-2129, T-2200; reviewer) | — | BUILT 2026-12-25 (#1599). |
