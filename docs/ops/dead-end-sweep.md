@@ -103,8 +103,8 @@ Date: 2026-12-24. Every file in `apps/mobile/app/card/*.tsx` and `card.model.ts`
 | A card details view (REQ-CRD-002): the row returns with a component that opens the details token | `app/card/index.tsx` | new card needed |
 | With `card.pushProvisioning` on, the Zuz card's payload has no OS wallet sheet to take it, and `card.wallet.added` follows the server's answer (T-1679 and T-1680 cover the per-diem card) | `app/card/card.model.ts` | new card needed, before that flag is on |
 | The order form offers the US and Israel; a country the issuer does not mail to (REQ-CRD-010) is answered with the general error | `app/card/physical.tsx` | new card needed, before an issuer with fewer countries is used |
-| `/card/activate` opened by a link with no card id shows the field for the card picked by default, which can be a virtual one (`card.view.test.tsx`, T-1771) | `app/card/activate.tsx` | new card needed |
-| The lost screen of a virtual card with no physical card names a replacement order while `card.physical` is on; card home offers that order only beside an open card (`card.view.test.tsx`, T-1772) | `app/card/lost.tsx` | new card needed |
+| `/card/activate` shows its field only for a physical card that waits for activation. Opened with no card id, or with a virtual card's, it picks the one that waits; with none, it says there is nothing to activate (`card.view.test.tsx`, T-2209) | `app/card/activate.tsx` | fixed in T-2209 |
+| The lost screen names a replacement order only when it is offered after the report: a physical card's report leads on to the order, and after a virtual card's it takes a card still open (`card.view.test.tsx`, T-2209) | `app/card/lost.tsx` | fixed in T-2209 |
 
 ## Wallet and funding screens (T-1278)
 

@@ -186,8 +186,18 @@ const walletFor = (platform: DeviceInfo['platform'] | undefined): Wallet | undef
 /** The wallet button an active card gets, if any. */
 export const walletOffered = (s: CardState, card: Card): Wallet | undefined => (card.status === 'active' ? s.wallet : undefined);
 
-/** What the lost screen says will follow: an order is named only while physical cards are on and no other physical card is held. */
-export const lostBody = (s: CardState, card: Card): CopyKey => (s.physicalOn && !holdsPhysical(s.cards.filter((c) => c.id !== card.id)) ? 'card.lost.body' : 'card.lost.body.noReplacement');
+/**
+ * What the lost screen says will follow: an order is named only when it is offered after the report. A physical card's report
+ * leads on to the order itself; after any other card's, the order is card home's row, which needs a card still open.
+ */
+export const lostBody = (s: CardState, card: Card): CopyKey => {
+  const left = s.cards.filter((c) => c.id !== card.id);
+  const mode = card.type === 'physical' || left.some((c) => c.status !== 'closed') ? 'ready' : 'none';
+  return orderRowShown({ ...s, cards: left, mode }) ? 'card.lost.body' : 'card.lost.body.noReplacement';
+};
+
+/** The card the activation screen is about: the physical card picked, or else the one that waits to be activated. */
+export const activationCard = (cards: readonly Card[], picked: Card | undefined): Card | undefined => (picked?.type === 'physical' ? picked : cards.find((c) => c.type === 'physical' && c.status === 'inactive'));
 
 const NEW_CARD = 'new-card';
 
@@ -242,6 +252,8 @@ export const needsPasskey = (e: unknown): boolean => ['STEP_UP_REQUIRED', 'PASSK
 export interface CardModel {
   store: Store<CardState>;
   load(): Promise<void>;
+  /** Reads the cards again with what is shown left in place (T-2209). */
+  refresh(): Promise<void>;
   select(id: string): void;
   selected(): Card | undefined;
   goVerify(): void;
@@ -278,6 +290,16 @@ export function createCardModel(deps: CardDeps): CardModel {
   let screen = 0;
   /** The newest read of the cards: an older one that answers after it is dropped. */
   let reads = 0;
+  // An action holds `busy` from its press to its answer: the press ends the word that a new card is ready, and the answer
+  // outdates a read made in place that was asked for before it.
+  let busy = false;
+  let answered = 0;
+  store.subscribe(() => {
+    if (store.get().busy === busy) return;
+    busy = !busy;
+    if (busy) asks.seen(deps.me, NEW_CARD);
+    else answered += 1;
+  });
   // A change's answer may come without the shipment (T-1976: the processor could not be read after it): the one held stays.
   const merged = (card: Card, held: Card): Card => (card.shipping || !held.shipping ? card : { ...card, shipping: held.shipping });
   const replace = (card: Card) => store.set((s) => ({ ...s, cards: s.cards.some((c) => c.id === card.id) ? s.cards.map((c) => (c.id === card.id ? merged(card, c) : c)) : [card, ...s.cards], selectedId: card.id, mode: 'ready' }));
@@ -353,32 +375,41 @@ export function createCardModel(deps: CardDeps): CardModel {
   /** What to say after a conflict: an order is called open only when the cards were read and show none. */
   const conflict = (held: boolean | undefined): CopyKey => (held === undefined ? 'card.physical.unread' : held ? 'card.physical.exists' : 'card.physical.settling');
 
+  /** Reads the cards and the flags. `inPlace`: no skeleton, the card picked stays picked, and a failure changes nothing. */
+  const readCards = async (inPlace: boolean) => {
+    const asked = screen;
+    const read = ++reads;
+    const before = answered;
+    const outdated = () => asked !== screen || read !== reads || (inPlace && answered !== before);
+    if (!inPlace) store.patch({ mode: 'loading', error: undefined });
+    try {
+      const [{ items }, features] = await Promise.all([
+        deps.cards.listCards(),
+        Promise.resolve()
+          .then(deps.capabilities)
+          .then((c) => c.features)
+          .catch((): Readonly<Record<string, boolean>> => ({})),
+      ]);
+      if (outdated()) return;
+      const open = items.filter((c) => c.status !== 'closed');
+      // A physical card that is there ends any order still waiting.
+      if (holdsPhysical(items)) clearKey();
+      const earlier = unsettledOrder.get().key !== undefined && store.get().orderKey === undefined;
+      const { mode, selectedId } = store.get();
+      const picked = inPlace ? items.find((c) => c.id === selectedId)?.id : undefined;
+      store.patch({ ...(mode === 'error' ? { error: undefined } : {}), mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: picked ?? primaryCard(open)?.id, physicalOn: features['card.physical'] === true, virtualOn: features['card.virtual'] === true, agenticOn: features['card.agentic'] === true, wallet: features['card.pushProvisioning'] === true ? walletFor(deps.platform) : undefined, earlier });
+    } catch (e) {
+      if (outdated() || inPlace) return;
+      store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
+    }
+  };
+
   return {
     store,
     selected,
-    async load() {
-      const asked = screen;
-      const read = ++reads;
-      store.patch({ mode: 'loading', error: undefined });
-      try {
-        const [{ items }, features] = await Promise.all([
-          deps.cards.listCards(),
-          Promise.resolve()
-            .then(deps.capabilities)
-            .then((c) => c.features)
-            .catch((): Readonly<Record<string, boolean>> => ({})),
-        ]);
-        if (asked !== screen || read !== reads) return;
-        const open = items.filter((c) => c.status !== 'closed');
-        // A physical card that is there ends any order still waiting.
-        if (holdsPhysical(items)) clearKey();
-        const earlier = unsettledOrder.get().key !== undefined && store.get().orderKey === undefined;
-        store.patch({ mode: open.length ? 'ready' : 'none', cards: [...items], selectedId: primaryCard(open)?.id, physicalOn: features['card.physical'] === true, virtualOn: features['card.virtual'] === true, agenticOn: features['card.agentic'] === true, wallet: features['card.pushProvisioning'] === true ? walletFor(deps.platform) : undefined, earlier });
-      } catch (e) {
-        if (asked !== screen || read !== reads) return;
-        store.patch({ mode: 'error', error: errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' });
-      }
-    },
+    load: () => readCards(false),
+    // While the first read is out there is nothing to leave in place: this one takes its place.
+    refresh: () => readCards(store.get().mode !== 'loading'),
     select(id) {
       if (id === store.get().closed?.id) return;
       store.patch({ selectedId: id, closed: undefined, error: undefined, notice: undefined });
@@ -489,7 +520,7 @@ export function createCardModel(deps: CardDeps): CardModel {
         store.patch({ busy: false, closed: undefined, notice: 'card.new.done' });
       } catch (e) {
         if (asked !== screen) return;
-        if (errorIs(e, { status: 409 })) return showVirtual(asked, 'card.physical.settling');
+        if (errorIs(e, { status: 409 })) return showVirtual(asked, 'card.new.settling');
         if (!madeNothing(e)) return store.patch({ busy: false, error: 'card.new.unconfirmed' });
         if (errorIs(e, { code: 'CONSENT_REQUIRED' })) return store.patch({ busy: false, error: 'payout.error.consent' });
         if (errorIs(e, { code: 'FEATURE_OFF' })) store.patch({ virtualOn: false });
@@ -510,7 +541,7 @@ export function createCardModel(deps: CardDeps): CardModel {
       store.patch({ last4: v.replace(/\D/g, '').slice(0, 4), error: undefined });
     },
     async activate() {
-      const card = selected();
+      const card = activationCard(store.get().cards, selected());
       const last4 = store.get().last4;
       if (!card || last4.length !== 4) return store.patch({ error: 'card.activate.wrong' });
       store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
