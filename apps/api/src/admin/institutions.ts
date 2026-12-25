@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, uuidv7Time } from '@zuz/domain';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
+import { inGoodStanding } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { TokenService } from '../auth/tokens.ts';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
@@ -263,7 +264,7 @@ export class InstitutionAdmin {
     const institutionId = input.institutionId.toLowerCase();
     await this.requireInstitution(institutionId);
     const assignKeyHash = sha256(input.idempotencyKey);
-    if (!(role === 'staff' && (await this.assigned(this.db, assignKeyHash)))) await this.requireAssignable(institutionId, partyId);
+    if (!(role === 'staff' && (await this.assigned(this.db, assignKeyHash)))) await this.requireAssignable(institutionId, partyId, now);
 
     const done = await this.db.transaction(async (tx): Promise<{ row?: StaffRow; repeat?: boolean; grant?: ApprovalRequest }> => {
       await lockStaffPerson(tx, `key:${assignKeyHash}`);
@@ -308,7 +309,7 @@ export class InstitutionAdmin {
       }
     }
     // The member may have joined another institution since the proposal; refuse before deciding.
-    if (pre.status === 'awaiting_second_approval') await this.requireAssignable(p.institutionId, p.partyId);
+    if (pre.status === 'awaiting_second_approval') await this.requireAssignable(p.institutionId, p.partyId, now);
     const done = await this.db.transaction(async (tx) => {
       await lockStaffPerson(tx, p.partyId);
       const grant = await this.approvals.decide(grantId, actor, 'approve', now, { expectedKind: 'staff_grant', tx, check: refuseRemovedSince });
@@ -369,11 +370,11 @@ export class InstitutionAdmin {
     if (!(await this.get(id))) throw new DomainError('NOT_FOUND', 'Institution not found');
   }
 
-  /** A signed-up, active member who is not active staff of another institution. */
-  private async requireAssignable(institutionId: string, partyId: string): Promise<void> {
+  /** A signed-up member in good standing who is not active staff of another institution. */
+  private async requireAssignable(institutionId: string, partyId: string, now: Date): Promise<void> {
     const user = await this.identity.findUser(partyId);
     if (!user) throw new DomainError('NOT_FOUND', 'No member with that party id');
-    if (user.status !== 'active') throw new DomainError('IDEMPOTENCY_CONFLICT', `The member's account is ${user.status}`);
+    if (!(await inGoodStanding(this.identity, user, now))) throw new DomainError('IDEMPOTENCY_CONFLICT', `The member's account is ${user.status}`);
     const r = await this.db.query<{ institution_id: string }>('select institution_id from org.staff where party_id = $1 and active', [partyId]);
     const at = r.rows[0]?.institution_id;
     if (at && at !== institutionId) throw new DomainError('IDEMPOTENCY_CONFLICT', 'Already staff of another institution');

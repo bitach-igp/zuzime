@@ -29,7 +29,7 @@
 // takes the two in that order, so they cannot deadlock) and only under READ COMMITTED (the count reads after the lock is granted).
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { NotifyError, type NotifyPort } from '@zuz/ports';
-import { assertNotRestricted } from '../auth/recovery.ts';
+import { assertNotRestricted, inGoodStanding } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
@@ -98,7 +98,7 @@ interface Row {
 interface Deps {
   db: Database;
   pii: PiiCipher;
-  identity: Pick<IdentityRepository, 'findUser' | 'findUserByPhone'>;
+  identity: Pick<IdentityRepository, 'findUser' | 'findUserByPhone' | 'getRestriction'>;
   kyc: Pick<KycService, 'isApproved' | 'requireApproved'>;
   names: Pick<DisplayNameService, 'get'>;
   /** For the text to the invitee, who has no account and so no preferences to read: it goes at once. */
@@ -181,7 +181,7 @@ export class RecipientInviteService {
     }
     if (row.status === 'expired') throw new DomainError('IDEMPOTENCY_CONFLICT', 'This invite has expired');
     if (row.status === 'open') throw new DomainError('IDEMPOTENCY_CONFLICT', 'They have not joined yet');
-    const recipient = await this.recipientOf(row);
+    const recipient = await this.recipientOf(row, now);
     if (row.status === 'claimable') {
       if (!recipient.canReceive) throw new DomainError('NOT_FOUND', 'Recipient is not a member');
       const taken = row;
@@ -199,7 +199,7 @@ export class RecipientInviteService {
    */
   async onIdentityApproved(partyId: string, now: Date): Promise<number> {
     const user = await this.d.identity.findUser(partyId);
-    if (!user || user.status !== 'active' || !(await this.d.kyc.isApproved(partyId, 'T1'))) return 0;
+    if (!user || !(await inGoodStanding(this.d.identity, user, now)) || !(await this.d.kyc.isApproved(partyId, 'T1'))) return 0;
     const rows = await this.d.db.query<Row>(`select * from ops.recipient_invite where phone_index = $1 and status in ('open','claimable') and expires_at > $2 and sender_party_id <> $3 order by created_at, id`, [this.d.pii.index(user.phone, PHONE_COLUMN), now, partyId]);
     let moved = 0;
     // Best effort per invite: this runs inside the KYC webhook, which must acknowledge the invitee's own decision. A failure
@@ -266,7 +266,7 @@ export class RecipientInviteService {
     );
     for (const row of open.rows) {
       const user = await this.d.identity.findUserByPhone(this.d.pii.open(row.phone_sealed!, PHONE_COLUMN));
-      if (!user || user.status !== 'active' || user.partyId === senderPartyId || !(await this.d.kyc.isApproved(user.partyId, 'T1'))) {
+      if (!user || !(await inGoodStanding(this.d.identity, user, now)) || user.partyId === senderPartyId || !(await this.d.kyc.isApproved(user.partyId, 'T1'))) {
         await this.d.db.query(`update ops.recipient_invite set reconciled_at = $2 where id = $1 and status = 'open'`, [row.id, now]);
         continue;
       }
@@ -290,10 +290,10 @@ export class RecipientInviteService {
     return this.d.db.transaction((tx) => transition(tx, row, 'claimable', now, undefined, recipientPartyId));
   }
 
-  private async recipientOf(row: Row): Promise<RecipientInviteClaim['recipient']> {
+  private async recipientOf(row: Row, now: Date): Promise<RecipientInviteClaim['recipient']> {
     const partyId = row.recipient_party_id!;
     const [user, name, verified] = await Promise.all([this.d.identity.findUser(partyId), this.d.names.get(partyId), this.d.kyc.isApproved(partyId, 'T1')]);
-    return { partyId, ...(name.displayName ? { displayName: name.displayName } : {}), canReceive: !!user && user.status === 'active' && verified };
+    return { partyId, ...(name.displayName ? { displayName: name.displayName } : {}), canReceive: !!user && verified && (await inGoodStanding(this.d.identity, user, now)) };
   }
 
   /** The one text to the invitee. No sender name, note, category or amount: member text is not for an SMS. */

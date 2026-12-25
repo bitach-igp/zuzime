@@ -3,12 +3,15 @@
 // first name and last initial and the amount, nothing else. Once the visitor has joined and passed T1 and claims the link
 // in the app, it becomes an ordinary payment request addressed to them, and paying it is the ordinary send. No money moves
 // when a link is made or claimed. Every dead link (unknown, expired, used, cancelled, malformed) answers one identical 404.
+import { randomBytes } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
+import { sha256Url } from '../crypto/hash.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { runLoad } from '../wallet/loads.ts';
@@ -41,6 +44,12 @@ const CLOSER = mk('+15555551015');
 const RECOVERED = mk('+15555551016');
 const CORSR = mk('+15555551017');
 const GUARD = mk('+15555551018');
+const HELD_CLAIMER = mk('+15555551019');
+const HELD_REQ = mk('+15555551020');
+const PAYER4 = mk('+15555551021');
+const GONE_CLAIMER = mk('+15555551022');
+const NEW_CLAIMER = mk('+15555551023');
+const REQ5 = mk('+15555551024');
 
 const bearer = async (who: { id: string }) => (await app.services.tokens.issue({ partyId: who.id, deviceId: `phone-${who.id.slice(-6)}`, roles: ['member'] })).accessToken;
 const call = async (who: { id: string } | undefined, method: string, url: string, body?: unknown, a: App = app) =>
@@ -63,6 +72,20 @@ const count = async (sql: string) => Number((await db.query<{ n: string }>(sql))
 const moneyRows = async () => `${await count('select count(*) as n from ledger.journal')}/${await count('select count(*) as n from ops.transfer')}`;
 const GONE = { code: 'NOT_FOUND', status: 404 };
 
+/** The account as a recovery made now leaves it. */
+async function recovered(m: { id: string }) {
+  await app.services.identity.setRestriction(m.id, new Date(now.getTime() + RECOVERY_HOLD_MS).toISOString(), 'otp_recovery');
+  await app.services.identity.setUserStatus(m.id, 'restricted');
+}
+/** POST /requests/{id}/pay as `who`, with a step-up for that session. */
+async function payRequest(who: { id: string }, requestId: string, key: string) {
+  const access = await bearer(who);
+  const { sessionId } = await app.services.tokens.verifyAccess(access);
+  const stepUp = `su_${randomBytes(24).toString('base64url')}`;
+  await app.services.identity.putStepUp({ sessionId, tokenHash: sha256Url(stepUp), expiresAt: new Date(now.getTime() + 60_000).toISOString() }, now.toISOString());
+  return dispatch(app, { method: 'POST', url: `/v1/requests/${requestId}/pay`, headers: { authorization: `Bearer ${access}`, 'x-step-up': stepUp, 'idempotency-key': key }, rawBody: '', now });
+}
+
 async function member(m: { id: string; phone: string }, t1 = true) {
   await app.services.identity.createUser({ partyId: m.id, phone: m.phone, status: 'active', roles: ['member'], createdAt: T0.toISOString() });
   if (t1) await db.query(`insert into identity.kyc_session (session_id, party_id, tier, market, provider, status, started_at, expires_at, decided_at) values ($1, $2, 'T1', 'US', 'simulator', 'approved', $3, $3::timestamptz + interval '1 day', $3)`, [`kyc-${m.id}`, m.id, T0]);
@@ -77,7 +100,7 @@ beforeAll(async () => {
   app = createApp({ ...opts, flags: on, requestLinkWebOrigin: WEB });
   plain = createApp({ ...opts, identity: app.services.identity, flags: on });
   off = createApp({ ...opts, identity: app.services.identity, flags: new StaticFlags(undefined, { 'p2p.enabled': true, 'phase1.requestLink': false }) });
-  for (const m of [REQ, REQ2, REQ3, REQ4, RATE, HELD, NAMELESS, PAYER, PAYER2, PAYER3, LATE, CLOSER, RECOVERED, CORSR, GUARD]) await member(m);
+  for (const m of [REQ, REQ2, REQ3, REQ4, RATE, HELD, NAMELESS, PAYER, PAYER2, PAYER3, LATE, CLOSER, RECOVERED, CORSR, GUARD, HELD_CLAIMER, HELD_REQ, PAYER4, GONE_CLAIMER, NEW_CLAIMER, REQ5]) await member(m);
   await member(NOT_T1, false);
   await app.services.displayNames.set(REQ.id, { firstName: 'Dana', lastName: 'Example' }, T0);
   await app.services.displayNames.set(REQ2.id, { firstName: 'Avi', lastName: 'Levi' }, T0);
@@ -350,6 +373,48 @@ describe('T-1109 a request link for someone who has not joined', () => {
     // the link was not used up: if the account comes back it works again
     await app.services.identity.setUserStatus(RECOVERED.id, 'active');
     expect((await preview(b.token)).status).toBe(200);
+  });
+
+  it('T-2127 (TST-PAY-004): a member in the recovery hold claims a link and gets the request; paying it waits for the end of the hold', async () => {
+    const v = await made(REQ5, { amount: { minor: '2500', currency: 'ILS' } });
+    await recovered(HELD_CLAIMER);
+    const before = await moneyRows();
+    const r = await claim(HELD_CLAIMER, v.token);
+    expect(r.status).toBe(200);
+    const pr = r.body as { id: string };
+    expect(pr).toMatchObject({ requesterPartyId: REQ5.id, payerPartyId: HELD_CLAIMER.id, status: 'open' });
+    expect(await moneyRows()).toBe(before);
+    await runLoad(app.services.loads, { payerPartyId: HELD_CLAIMER.id, memberPartyId: HELD_CLAIMER.id, method: 'card', amount: money(10_000n, 'ILS'), paymentMethodId: 'pm_ok' }, `fund-${HELD_CLAIMER.id}`, now);
+    const funded = await moneyRows();
+    expect(await payRequest(HELD_CLAIMER, pr.id, 'pay-held-in-hold')).toMatchObject({ status: 403, body: { code: 'RECOVERY_HOLD' } });
+    expect(await moneyRows()).toBe(funded);
+    now = new Date(now.getTime() + RECOVERY_HOLD_MS + 1000);
+    const paid = await payRequest(HELD_CLAIMER, pr.id, 'pay-held-after-hold');
+    expect(paid).toMatchObject({ status: 200, body: { status: 'paid' } });
+    expect(await moneyRows()).not.toBe(funded);
+  });
+
+  it('T-2127 (TST-PAY-004): a closed or pending account is refused a claim and the link stays open', async () => {
+    const v = await made(REQ5);
+    for (const status of ['closed', 'pending'] as const) {
+      await app.services.identity.setUserStatus(GONE_CLAIMER.id, status);
+      await expect(app.services.requestLinks.claim(GONE_CLAIMER.id, { token: v.token }, now), status).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    }
+    expect((await claim(NEW_CLAIMER, v.token)).status).toBe(200);
+  });
+
+  it('T-2127 (TST-PAY-004): a requester\'s links are plain dead links during the recovery hold and work again from its end', async () => {
+    const v = await made(HELD_REQ);
+    await recovered(HELD_REQ);
+    const unknown = problem(await preview('E'.repeat(43)));
+    for (const r of [await preview(v.token), await claim(PAYER4, v.token)]) {
+      expect(r.status).toBe(404);
+      expect(problem(r)).toEqual(unknown);
+    }
+    now = new Date(now.getTime() + RECOVERY_HOLD_MS + 1000);
+    expect((await preview(v.token)).status).toBe(200);
+    const claimed = await claim(PAYER4, v.token);
+    expect(claimed).toMatchObject({ status: 200, body: { requesterPartyId: HELD_REQ.id, payerPartyId: PAYER4.id } });
   });
 
   it('the database refuses any change to a link that has left open: cancelled, expired and claimed never return to open or move on', async () => {
