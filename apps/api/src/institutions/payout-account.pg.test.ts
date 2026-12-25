@@ -1,10 +1,12 @@
 // T-2102 on real Postgres (REQ-INS-012): the approval of a payout account record and the recording of a newer one, on two connections as
 // `club_app`, take turns. PGlite is one connection and cannot overlap them. One side is parked inside its transaction until the other is seen
-// waiting for it (bounded, never slept for); then both run on. Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and
+// waiting for it (bounded, never slept for); then both run on. T-2125: the same way, the loss of the recorder's role against the approval. Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and
 // TEST_PG_URL_APP (`club_app`: the service under test) both name a migrated Postgres 16. Every party and key is random per run.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { uuidv7 } from '@zuz/domain';
 import { ApprovalService, type Approver } from '../approvals/service.ts';
+import { roleStanding } from '../approvals/standing.ts';
 import { AuditService } from '../audit/service.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
@@ -55,7 +57,15 @@ run('the approval of a payout account and a newer record take turns on real Post
   let owner: PgDatabase;
   let appDb: PgDatabase;
   const actor = (): Approver => ({ partyId: uuidv7(), role: 'compliance' });
-  const accounts = (db: Database) => new PayoutAccounts(db, new AuditService(db));
+  const accounts = (db: Database) => new PayoutAccounts(db, new AuditService(db), roleStanding);
+
+  /** An active compliance member with a real staff account: the recorder of a record. */
+  async function member(): Promise<Approver> {
+    const by = actor();
+    await owner.query(`insert into identity.staff_account (id, display_name, email_sealed, email_index, status, created_via, created_at, status_changed_at) values ($1, 'T-2125', $2, $2, 'active', 'invite', $3, $3)`, [by.partyId, randomBytes(32), NOW]);
+    await owner.query(`insert into identity.staff_role (id, staff_id, role, granted_at) values ($1, $2, 'compliance', $3)`, [uuidv7(), by.partyId, NOW]);
+    return by;
+  }
 
   beforeAll(async () => {
     owner = createPgDatabase(ownerUrl!, { max: 4 });
@@ -69,10 +79,11 @@ run('the approval of a payout account and a newer record take turns on real Post
     const inst = uuidv7();
     await owner.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [inst]);
     await new InstitutionKyb(owner, new ApprovalService(owner), new AuditService(owner)).recordCheck(inst, { kind: 'identifier', result: 'clear', provider: 'simulator', evidenceRef: 'sim-registry', detail: { identifier: '580123456', registeredName: 'Yeshivat Example' } }, undefined, NOW);
-    const record = (db: Database, iban: string) => accounts(db).record(inst, { iban, holderName: 'Yeshivat Example', evidenceRef: 'kyb-file/bank-letter.pdf' }, `t2102-${uuidv7()}`, actor(), NOW);
+    const by = await member();
+    const record = (db: Database, iban: string) => accounts(db).record(inst, { iban, holderName: 'Yeshivat Example', evidenceRef: 'kyb-file/bank-letter.pdf' }, `t2102-${uuidv7()}`, by, NOW);
     const first = await record(appDb, OWN);
     const approvals = async () => (await owner.query<{ account_id: string }>('select p.account_id from org.payout_account_approval p join org.payout_account a on a.id = p.account_id where a.institution_id = $1', [inst])).rows.map((r) => r.account_id);
-    return { inst, first, record, approvals };
+    return { inst, by, first, record, approvals };
   }
 
   it('a newer record that is being written is waited for, and the replaced record is not approved', async () => {
@@ -125,5 +136,46 @@ run('the approval of a payout account and a newer record take turns on real Post
     const next = await newer;
     expect(await approvals()).toEqual([first.id]);
     expect((await accounts(appDb).list(inst)).map((a) => [a.id, a.status])).toEqual([[next.id, 'pending'], [first.id, 'superseded']]);
+  });
+
+  const LOSSES = {
+    'the role is revoked': 'update identity.staff_role set revoked_at = $2 where staff_id = $1 and revoked_at is null',
+    'the account is suspended': `update identity.staff_account set status = 'suspended', status_changed_at = $2 where id = $1`,
+  };
+  const outcome = (p: Promise<{ status: string }>) => p.then((a) => a.status, (e: unknown) => (e as { extra?: { reason?: string } }).extra?.reason ?? String(e));
+
+  it.each(Object.entries(LOSSES))('while %s, the approval waits for it, then is refused (T-2125)', async (_, loss) => {
+    const { by, first, approvals } = await start();
+    const n = roundNames('t2125', 'lose', 'approve');
+    const gate = park(/^update identity\.staff_/);
+    const lost = side(appDb, n.lose, gate.after).query(loss, [by.partyId, NOW]);
+    await gate.entered;
+    const approve = outcome(accounts(side(appDb, n.approve)).approve(first.id, actor(), NOW));
+    try {
+      await waitForLockWait(owner, { like: '%join identity.staff_role%for share%', waiter: n.approve, holder: n.lose });
+    } finally {
+      gate.release();
+    }
+    await lost;
+    expect(await approve).toBe('recorder_not_in_compliance');
+    expect(await approvals()).toEqual([]);
+  });
+
+  it.each(Object.entries(LOSSES))('while an approval is being written, %s only after it is committed (T-2125)', async (_, loss) => {
+    const { by, first, approvals } = await start();
+    const n = roundNames('t2125', 'lose', 'approve');
+    // Held at the write, after the read: the lock on the role must still be this transaction's.
+    const gate = park(/^insert into org\.payout_account_approval/);
+    const approve = outcome(accounts(side(appDb, n.approve, gate.after)).approve(first.id, actor(), NOW));
+    await Promise.race([gate.entered, approve]);
+    const lost = side(appDb, n.lose).query(loss, [by.partyId, NOW]);
+    try {
+      await waitForLockWait(owner, { like: 'update identity.staff%', waiter: n.lose, holder: n.approve });
+    } finally {
+      gate.release();
+    }
+    expect(await approve).toBe('active');
+    await lost;
+    expect(await approvals()).toEqual([first.id]);
   });
 });
