@@ -80,8 +80,8 @@ async function quotedPrice(db: Database, input: LoadInput, purse: Currency, work
     [quoteId, input.payerPartyId, input.memberPartyId, input.amount.minor.toString(), input.amount.currency, purse, now, workflowId],
   )).rows[0];
   if (!q) {
-    // The payer's own quote only. It waits for a claim in progress, and then leaves that claim standing.
-    const voided = (await db.query('update ops.fx_quote set spent_key = $3, spent_at = $4 where id = $1 and party_id = $2 and spent_key is null', [quoteId, input.payerPartyId, REFUSED, now])).rowCount > 0;
+    // The payer's own load quote only, never a conversion's (T-2062). It waits for a claim in progress, and then leaves that claim standing.
+    const voided = (await db.query('update ops.fx_quote set spent_key = $3, spent_at = $4 where id = $1 and party_id = $2 and load_member_party_id is not null and spent_key is null', [quoteId, input.payerPartyId, REFUSED, now])).rowCount > 0;
     // Or spent before, but not under this key: a claim under it may still make something (T-2061).
     const spent = voided || (await db.query('select 1 from ops.fx_quote where id = $1 and party_id = $2 and spent_key <> $3', [quoteId, input.payerPartyId, workflowId])).rowCount > 0;
     throw unusableQuote(quoteId, spent);

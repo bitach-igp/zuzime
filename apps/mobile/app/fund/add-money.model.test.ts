@@ -34,7 +34,7 @@ class Problem extends Error {
 
 const quoteFor = (fromMinor: string, totalMinor: string, expiresInS = 30): FxQuote => ({ quoteId: 'q1', from: { minor: fromMinor, currency: 'USD' }, total: { minor: totalMinor, currency: 'ILS' }, markup: { minor: '278', currency: 'ILS' }, markupBps: 75, rate: '3.7000', rateVersion: 12, quotedAt: NOW.toISOString(), expiresAt: new Date(NOW.getTime() + expiresInS * 1000).toISOString() });
 
-function setup(opts: { ach?: boolean; wallet?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void; lists?: (readonly MyPerDiem[] | Error | Promise<unknown>)[]; refusals?: Refusals } = {}) {
+function setup(opts: { ach?: boolean; wallet?: boolean; members?: FundMember[]; opener?: Opener & { opened: string[] }; loads?: (Load | Error)[]; quotes?: (FxQuote | Error)[]; sheet?: 'completed' | 'cancelled' | 'none'; now?: () => Date; pending?: PendingLoadStore; partyId?: () => string | undefined; onPost?: () => unknown; onActive?: (listener: () => void) => () => void; lists?: (readonly MyPerDiem[] | Error | Promise<unknown>)[]; refusals?: Refusals; keysFrom?: number } = {}) {
   const loads: { input: Parameters<FundApi['createLoad']>[0]; key: string }[] = [];
   const quotes: unknown[] = [];
   const sheets: string[] = [];
@@ -43,7 +43,7 @@ function setup(opts: { ach?: boolean; wallet?: boolean; members?: FundMember[]; 
   const lists = [...(opts.lists ?? [])];
   const reads = { lists: 0 };
   const quoteQueue = [...(opts.quotes ?? [])];
-  let n = 0;
+  let n = opts.keysFrom ?? 0;
   const fund: FundApi = {
     members: async () => opts.members ?? [{ partyId: SELF, self: true }],
     async createLoad(input, key) {
@@ -2158,14 +2158,14 @@ describe('the load is charged at the quote the member saw (T-2062, TST-WAL-006)'
     expect(first.model.store.get().held).toBeDefined();
 
     const pending = launch();
-    const next = await screen(pending, { loads: [spent()], quotes: [named('q2')] });
+    const next = await screen(pending, { loads: [spent()], quotes: [named('q2')], keysFrom: 10 });
     expect(next.loads).toEqual([{ input: QUOTED, key: 'key-2' }]); // the repeat, and nothing else
     expect(pending.read(SELF)).toBeUndefined();
     expect(next.quotes).toEqual([{ from: AMOUNT, to: 'ILS', memberPartyId: SELF }]);
     expect(next.model.store.get()).toMatchObject({ held: undefined, receipt: undefined, amountText: '100', currency: 'USD', purse: 'ILS', memberPartyId: SELF, method: 'card', attemptKey: undefined, quote: { quoteId: 'q2' }, notice: { key: 'fund.quote.expired' } });
     await next.model.confirm();
     expect(next.loads.map((l) => l.input.quoteId)).toEqual(['q1', 'q2']);
-    expect(next.loads[1]!.key).not.toBe('key-2');
+    expect(next.loads[1]!.key).toBe('key-12');
   });
 
   it('a lost answer, then a check in the same run: let go on a spent quote, and the next confirm is under a new key', async () => {

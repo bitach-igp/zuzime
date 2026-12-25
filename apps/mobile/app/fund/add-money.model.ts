@@ -1,6 +1,6 @@
 // P07 add money, one-time (T-0524; REQ-WAL-002, REQ-WAL-003, REQ-WAL-006): who, how much, into which purse,
 // and how to pay. When the purse is not the amount's currency the screen shows the club-rate quote (what
-// lands, at which rate version) and asks again once it expires. Only a method that can complete is offered
+// lands, at which rate version) and asks again once it expires. The quote is for the member loaded, and the load is charged at it (T-2062). Only a method that can complete is offered
 // (T-1768): the sheet methods need a bound payment sheet. ACH appears only while `funding.ach` is
 // on, and says the money is held until a date. One Idempotency-Key per attempt, kept through the passkey
 // step-up and a retry after a network error, so a double tap or a flaky link is one load.
@@ -189,9 +189,12 @@ export function problemFor(e: unknown, method?: Method, named = false): Problem 
  * sent nothing. A repeat on the payment page: any refusal but a step-up, a timeout, a conflict or a rate limit, since no page was shown, so
  * nobody can have paid on one. A repeat of another method: only the refusals the server never gives for a load it has already made, since
  * its flag, membership and address checks run before it looks the key up.
+ * A repeat of any method also goes when its quote is refused as spent (T-2062): `quoted` says the request carried the quote the record holds,
+ * and `quoteSpent` that nothing exists or will be made under this key from it.
  */
-function lets(e: unknown, first: boolean, hosted: boolean): boolean {
+function lets(e: unknown, first: boolean, hosted: boolean, quoted = false): boolean {
   const p = problemOf(e);
+  if (quoted && errorIs(e, { code: 'QUOTE_EXPIRED' }) && p?.['quoteSpent'] === true) return true;
   if (p?.['detailsRequired'] === true || p?.['enrolmentRequired'] === true || p?.['field'] === 'consent' || errorIs(e, { code: 'LIMIT_EXCEEDED' })) return true;
   // Only in the words of the check a load already made never meets; the field alone is also a check that every request meets.
   if (p?.['field'] === 'enrolmentId' && p.detail === HOSTED_DETAILS.enrolment) return true;
@@ -329,7 +332,7 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     const ask = askFor(s, parsed.amount);
     store.patch({ busy: true, error: undefined });
     try {
-      const quote = await deps.fx.quote({ from: toWire(parsed.amount), to: s.purse }, deps.newKey());
+      const quote = await deps.fx.quote({ from: toWire(parsed.amount), to: s.purse, ...(s.memberPartyId ? { memberPartyId: s.memberPartyId } : {}) }, deps.newKey());
       if (seq !== quoteSeq) return false; // a newer request is under way, and the wait is its own
       // An answer for what is no longer on the screen is dropped.
       if (typedAsk(store.get()) !== ask) return store.patch({ busy: false }), false;
@@ -346,7 +349,10 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
     }
   };
 
-  const body = (s: AddMoneyState, amount: Money) => ({ memberPartyId: s.memberPartyId!, amount: toWire(amount), method: s.method!, purseCurrency: s.purse, ...(s.method === 'hosted' && s.consent ? { consent: true } : {}), ...(s.method === 'hosted' && s.enrolmentId ? { enrolmentId: s.enrolmentId } : {}) });
+  /** The quote to charge: only one whose answer names the member, since an older server prices no load by a quote. */
+  const quoteToSend = (s: AddMoneyState): string | undefined =>
+    crossCurrency(s) && s.quote?.memberPartyId?.toLowerCase() === s.memberPartyId?.toLowerCase() ? s.quote?.quoteId : undefined;
+  const body = (s: AddMoneyState, amount: Money) => ({ ...(quoteToSend(s) ? { quoteId: quoteToSend(s)! } : {}),  memberPartyId: s.memberPartyId!, amount: toWire(amount), method: s.method!, purseCurrency: s.purse, ...(s.method === 'hosted' && s.consent ? { consent: true } : {}), ...(s.method === 'hosted' && s.enrolmentId ? { enrolmentId: s.enrolmentId } : {}) });
 
   /** Opens the payment page of a hosted load; only an https url is ever used or kept. */
   const showPage = async (url: string, expiresAt: string | undefined, checking: boolean): Promise<void> => {
@@ -398,6 +404,14 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
   const release = () => {
     kept = undefined;
     store.patch({ held: undefined });
+  };
+  /** Puts a payment let go back on the form, which after a restart is empty, so that its new quote can be read. */
+  const refill = ({ memberPartyId, amount, purseCurrency, method }: PendingLoad['body']) => {
+    const s = store.get();
+    if (!s.members.some((m) => m.partyId === memberPartyId)) return;
+    const minor = BigInt(amount.minor);
+    const cents = String(minor % 100n).padStart(2, '0');
+    store.patch({ ...forMember(memberPartyId), memberPartyId, amountText: `${minor / 100n}${cents === '00' ? '' : `.${cents}`}`, currency: amount.currency, purse: purseCurrency, method: pickMethod(method, offeredMethods({ ...s, memberPartyId })) });
   };
   /** Takes up a recorded payment this screen did not make: it is shown, and its key is the attempt's. */
   const adopt = (record: PendingLoad) => {
@@ -467,6 +481,8 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
         if (record.partyId) pending.write(record.partyId, kept);
         store.patch({ held: heldFrom(record, store.get().held?.restored ?? false) });
       }
+      // A quote sent with a load that failed is spent.
+      if (load.state === 'failed' && record.body.quoteId !== undefined) store.patch({ quote: undefined, secondsLeft: 0 });
       await settle(load, fromWire(record.body.amount), method, checking, byMember);
     } catch (e) {
       const p = problemFor(e, method, record.body.enrolmentId !== undefined);
@@ -477,12 +493,16 @@ export function createAddMoneyModel(deps: AddMoneyDeps): AddMoneyModel {
       const answered = record.answered || (stored?.key === record.key && stored.answered);
       // After a restart a record with no answer may be one whose save failed, so a repeat then lets go only as a card payment does.
       const only = first && sent.get(record.key) === 1;
-      if (!answered && lets(e, only, method === 'hosted' && made.has(record.key))) {
+      // A screen left behind may repeat an older quote under a key whose record now holds a later one.
+      const quoted = record.body.quoteId !== undefined && (stored?.key !== record.key || stored.body.quoteId === record.body.quoteId);
+      if (!answered && lets(e, only, method === 'hosted' && made.has(record.key), quoted)) {
         // The key's only request left nothing behind, so the next one under it is a first again.
         if (only) sent.delete(record.key);
         pending.done(record.key);
+        const found = store.get().held?.restored;
         release();
         if (!first) store.patch({ attemptKey: undefined });
+        if (p === 'expired' && found) refill(record.body);
       } else store.patch({ held: heldFrom(record, store.get().held?.restored ?? false, true) });
       if (gated(e, record)) return;
       if (p === 'stepUp') return store.patch({ busy: false, needsStepUp: true });
