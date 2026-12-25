@@ -12,7 +12,7 @@
 //   GET /v1/balance_transactions             -> settled charges and refunds (created filter, starting_after, has_more)
 //   GET /v1/payment_intents?customer=...      -> a customer's PaymentIntents, newest first (limit, starting_after, has_more; created on each)
 //   GET /v1/refunds?payment_intent=...        -> a PaymentIntent's refunds, newest first (limit, starting_after, has_more)
-// Control hooks: failInvoice(), payInvoice(), settlePaymentIntent() return signed webhooks.
+// Control hooks: failInvoice(), payInvoice(), settlePaymentIntent() return signed webhooks; answerNext() answers one request with an error.
 import type { Clock } from '@zuz/ports';
 import { signStripePayload } from './signature.ts';
 
@@ -94,6 +94,7 @@ export class FakeStripe {
   private readonly clock: Clock;
   private readonly secretKey: string;
   private seq = 0;
+  private readonly answers: { method: string; reply: Reply }[] = [];
   /** Per-call failure injection: the next N requests get a 503. */
   outageRequests = 0;
 
@@ -162,6 +163,11 @@ export class FakeStripe {
     }
   }
 
+  /** Control hook: the next request with this method is answered with this error. Nothing is made, and nothing is kept under its key. */
+  answerNext(method: 'GET' | 'POST' | 'DELETE', status: number, type: string, code?: string): void {
+    this.answers.push({ method, reply: err(status, type, 'answered by the test', code) });
+  }
+
   /** Signs an arbitrary event body; `ageSeconds` back-dates the timestamp to test the tolerance window. */
   sign(rawBody: string, ageSeconds = 0): Record<string, string> {
     const t = Math.floor(this.clock.now().getTime() / 1000) - ageSeconds;
@@ -179,6 +185,8 @@ export class FakeStripe {
     const form = method === 'GET' ? decodeForm(url.searchParams.toString()) : decodeForm(body);
     const idempotencyKey = headers.get('idempotency-key') ?? undefined;
     this.calls.push({ method, path: url.pathname, idempotencyKey, form });
+    const queued = this.answers.findIndex((a) => a.method === method);
+    if (queued >= 0) return this.answers.splice(queued, 1)[0]!.reply;
     const fingerprint = `${method} ${url.pathname} ${body}`;
     if (idempotencyKey) {
       let prior = this.idem.get(idempotencyKey);

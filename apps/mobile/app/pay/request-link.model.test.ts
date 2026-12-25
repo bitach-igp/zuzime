@@ -471,6 +471,25 @@ describe('TST-PAY-004 gated refusals on request links (T-1754, REQ-AUTH-003)', (
     expect([f.shared, f.router.current(), f.gate.get().pending]).toEqual([[], '/pay/request-link', false]);
   });
 
+  it('a refusal of making a link that comes after the screen was left opens no other screen', async () => {
+    for (const code of ['CONSENT_REQUIRED', 'RECOVERY_HOLD'] as const) {
+      const f = fake({ createFails: gated(code) });
+      f.model.setAmount('5');
+      const out = f.model.create();
+      f.model.leave();
+      await out;
+      expect([f.router.current(), f.gate.get()], code).toEqual(['/pay/request-link', { pending: false }]);
+    }
+  });
+
+  it('a press after an earlier visit was left goes to the consent screen as before', async () => {
+    const f = fake({ createFails: gated('CONSENT_REQUIRED') });
+    f.model.leave();
+    f.model.setAmount('5');
+    await f.model.create();
+    expect(f.router.current()).toBe(consentAt('/pay/request-link'));
+  });
+
   it('a claim with a consent owed keeps the link, and claims it once after the consent', async () => {
     const opts: Parameters<typeof fake>[0] = { claimFails: gated('CONSENT_REQUIRED') };
     const f = fake(opts);

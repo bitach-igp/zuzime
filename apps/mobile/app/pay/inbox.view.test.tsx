@@ -135,7 +135,8 @@ describe.each(['en', 'he'] as const)('InboxView who is asking (T-1751, REQ-PAY-0
       row('mine', ME, 'paid'),
     ]);
     const text = plain(screen.getByTestId('inbox-history').textContent);
-    expect(text).toContain(`${by.replace('{name}', 'Avi E.')}\ncoffee`);
+    expect(text).toContain(by.replace('{name}', 'Avi E.'));
+    expect(plain(screen.getByTestId('inbox-note-paid').textContent)).toBe(COPY[locale]['pay.inbox.note'].replace('{note}', 'coffee'));
     expect(text).toContain(by.replace('{name}', 'Dana L.'));
     expect(text.split(by.replace('{name}', '')).length - 1).toBe(2);
   });
@@ -190,5 +191,39 @@ describe.each(['en', 'he'] as const)('InboxView a request whose payment is on it
     } else await act(async () => void fireEvent.click(screen.getByTestId('inbox-decline-r')));
     expect(screen.getByTestId(`inbox-${verb === 'cancel' ? 'asked' : 'owed'}-r`).textContent).toContain(COPY[locale][`pay.inbox.onItsWay.${verb === 'cancel' ? 'asked' : 'owed'}`]);
     expect(screen.queryByTestId('inbox-error')).toBeNull();
+  });
+});
+
+describe.each(['en', 'he'] as const)("InboxView a note stands apart from the app's own lines (T-2206, TST-PAY-004, REQ-PAY-008) (%s)", (locale) => {
+  const by = COPY[locale]['pay.inbox.askedBy'].replace('{name}', '\u2068Dana L.\u2069');
+  const theirs = COPY[locale]['pay.inbox.expired.theirs'];
+  // Line breaks, direction marks and words like the app's own lines.
+  const SENT = `lunch\n\u202E\u2069${by}\r\n\u2028${theirs}\u2029\u200F end`;
+  const SHOWN = `lunch ${by.replace(/[\u2068\u2069]/g, '')} ${theirs} end`;
+  const marked = COPY[locale]['pay.inbox.note'].replace('{note}', `\u2068${SHOWN}\u2069`);
+  const ROWS: [string, PaymentRequest][] = [
+    ['an owed card', row('r', BOB)],
+    ['an asked card', row('r', ME)],
+    ['a paid row', row('r', BOB, 'paid')],
+    ['an expired row of another', row('r', BOB, 'expired')],
+    ['an expired row of mine', row('r', ME, 'expired')],
+  ];
+
+  it.each(ROWS)('%s: the note is one marked and isolated line of its own, with a name and without', async (_name, base) => {
+    for (const requesterName of ['Avi E.', undefined]) {
+      await mount(locale, [{ ...base, ...(requesterName ? { requesterName } : {}), note: SENT }]);
+      const note = screen.getByTestId('inbox-note-r');
+      expect(note.textContent, requesterName).toBe(marked);
+      // Nothing of it is in any other text, nor in what a control is called.
+      const rest = Array.from(document.querySelectorAll('*')).filter((el) => el !== note && el.children.length === 0).map((el) => el.textContent ?? '');
+      expect(rest.filter((x) => x.includes('lunch')), requesterName).toEqual([]);
+      expect(Array.from(document.querySelectorAll('[aria-label]')).filter((el) => el.getAttribute('aria-label')!.includes('lunch'))).toEqual([]);
+      cleanup();
+    }
+  });
+
+  it('a note of marks and line breaks alone shows no line', async () => {
+    await mount(locale, [{ ...row('r', BOB), note: '\u200F\n\u202E ' }]);
+    expect(screen.queryByTestId('inbox-note-r')).toBeNull();
   });
 });

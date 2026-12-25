@@ -56,6 +56,7 @@ export function RequestLinkView({ model, notice }: { model: RequestLinkModel; no
   const s = useStore(model.store);
   const locale = useLocale();
   useEffect(() => void model.load(), [model]);
+  useEffect(() => () => model.leave(), [model]);
   // Until the first list read answers the screen cannot know whether request links are on: the title and a skeleton, no control (T-1394).
   if (!s.loaded) {
     return (
