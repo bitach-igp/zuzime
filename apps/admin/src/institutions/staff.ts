@@ -1,5 +1,6 @@
 // An institution's staff (T-1801, T-1817, REQ-ADM-004, REQ-AUTH-008): what the staff page and its route decide, apart from rendering. The API holds every
 // rule; the role and asker checks here only choose which forms to show. Lengths are counted as the API counts them: trimmed, in UTF-16 units.
+// T-2155: a ticked box sends `leavesNoAdmin`, without which the API keeps the institution's only active admin.
 import { isUuidShape } from '@zuz/domain';
 import type { AddStaffInput, AdminActor, AdminDataError, InstitutionStaffRole, InstitutionStaffRow, StaffGrantRow } from '../data/types.ts';
 
@@ -32,7 +33,11 @@ export interface AddStaffTyped {
   role?: string | undefined;
   reason?: string | undefined;
   key?: string | undefined;
+  /** The box "Leave this institution with no admin": `yes` when ticked. */
+  leavesNoAdmin?: string | undefined;
 }
+
+const ticked = (v: string | undefined): { leavesNoAdmin?: true } => (v === 'yes' ? { leavesNoAdmin: true } : {});
 
 const partyOf = (v: string | undefined): string | undefined => {
   const id = (v ?? '').trim().toLowerCase();
@@ -52,13 +57,13 @@ export function parseAddStaff(f: AddStaffTyped): { ok: true; input: AddStaffInpu
   if (!role) problems.push('role');
   if (!reason) problems.push('reason');
   if (!f.key) problems.push('key');
-  return partyId && role && reason && f.key ? { ok: true, input: { partyId, role, reason }, key: f.key } : { ok: false, problems };
+  return partyId && role && reason && f.key ? { ok: true, input: { partyId, role, reason, ...ticked(f.leavesNoAdmin) }, key: f.key } : { ok: false, problems };
 }
 
-export function parseRemoveStaff(f: { partyId?: string | undefined; reason?: string | undefined }): { ok: true; partyId: string; reason: string } | { ok: false; problems: StaffProblem[] } {
+export function parseRemoveStaff(f: { partyId?: string | undefined; reason?: string | undefined; leavesNoAdmin?: string | undefined }): { ok: true; partyId: string; reason: string; leavesNoAdmin?: true } | { ok: false; problems: StaffProblem[] } {
   const partyId = partyOf(f.partyId);
   const reason = reasonOf(f.reason);
-  if (partyId && reason) return { ok: true, partyId, reason };
+  if (partyId && reason) return { ok: true, partyId, reason, ...ticked(f.leavesNoAdmin) };
   return { ok: false, problems: [...(partyId ? [] : ['party' as const]), ...(reason ? [] : ['reason' as const])] };
 }
 
@@ -110,6 +115,8 @@ const ERROR_WORDS: Record<string, string> = {
   NOT_FOUND: 'The API knows no such member, staff entry or grant here. This press changed nothing.',
   INVALID: 'The API refused the entry: check the party id, the role and the reason.',
   RATE: 'Too many tries. Wait a little, then try again.',
+  LAST_ADMIN:
+    'This is the institution’s only active admin, so nothing changed. To go ahead, tick “Leave this institution with no admin” and press again (open the page again if there is no box). A grant already waiting cannot be approved this way: add the role again with the box ticked.',
   CONFLICT: 'The API refused the change. Look at the staff list and the open grants before trying again.',
   UNAVAILABLE: 'The API is unavailable. Try again.',
   STEP_UP_REQUIRED: 'Confirm with your passkey, then press the button again.',
@@ -120,7 +127,7 @@ export const staffErrorWords = (code: string | undefined): string | undefined =>
 /** The closed code an API refusal travels as. */
 export function staffRefusal(code: AdminDataError['code'], field: string | undefined): string {
   if (code !== 'CONFLICT') return code;
-  const reasons: Record<string, string> = { rate: 'RATE', decided: 'GRANT_DECIDED', expired: 'GRANT_EXPIRED', elsewhere: 'ELSEWHERE', account: 'ACCOUNT' };
+  const reasons: Record<string, string> = { last_admin: 'LAST_ADMIN', rate: 'RATE', decided: 'GRANT_DECIDED', expired: 'GRANT_EXPIRED', elsewhere: 'ELSEWHERE', account: 'ACCOUNT' };
   return (field && Object.hasOwn(reasons, field) ? reasons[field] : undefined) ?? 'CONFLICT';
 }
 export const STAFF_REFUSAL_STATUS: Record<AdminDataError['code'], number> = { NOT_FOUND: 404, CONFLICT: 409, FORBIDDEN: 403, GATES_INCOMPLETE: 422, SAME_APPROVER: 422, UNAVAILABLE: 503, INVALID: 422 };
@@ -128,14 +135,21 @@ export const STAFF_REFUSAL_STATUS: Record<AdminDataError['code'], number> = { NO
 const HTML_ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escapeHtml = (text: string): string => text.replace(/[&<>"']/g, (c) => HTML_ENTITIES[c]!);
 
+/** What the box beside a removal says (T-2155): what the removal ends, and what it leaves. */
+export const LEAVE_NO_ADMIN_REMOVE_WORDS =
+  'Leave this institution with no admin. Removing ends their access here, the institution sign-in no longer lets them in, and their open grants here end. Their sessions are not ended.';
+export const LEAVE_NO_ADMIN_ROLE_WORDS = 'Leave this institution with no admin: change the only admin’s role anyway.';
+
 /**
  * The add form given back to a plain post that did not add: the same attempt key and what was typed, in the answer's body and never
  * in an address. `back` is the staff page's path.
  */
-export function addStaffRetryPage(back: string, typed: AddStaffTyped, words: string): string {
+export function addStaffRetryPage(back: string, typed: AddStaffTyped, words: string, askNoAdmin = false): string {
   const v = (s: string | undefined) => escapeHtml(s ?? '');
   const options = STAFF_ROLES.map((r) => `<option value="${r}"${typed.role === r ? ' selected' : ''}>${r}</option>`).join('');
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Add staff</title></head><body><main><h1>Add staff</h1><p role="alert">${escapeHtml(words)}</p><form method="post" action="${v(back)}/actions"><input type="hidden" name="action" value="add"><input type="hidden" name="key" value="${v(typed.key)}"><p><label>Party id<br><input name="partyId" maxlength="36" required value="${v(typed.partyId)}"></label></p><p><label>Role<br><select name="role">${options}</select></label></p><p><label>Reason<br><input name="reason" dir="auto" maxlength="500" required value="${v(typed.reason)}"></label></p><p><button type="submit">Add staff</button></p></form><p><a href="${v(back)}">Back to staff</a></p></main></body></html>`;
+  const checked = typed.leavesNoAdmin === 'yes' ? ' checked' : '';
+  const box = askNoAdmin || checked ? `<p><label><input type="checkbox" name="leavesNoAdmin" value="yes"${checked}> ${escapeHtml(LEAVE_NO_ADMIN_ROLE_WORDS)}</label></p>` : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><title>Add staff</title></head><body><main><h1>Add staff</h1><p role="alert">${escapeHtml(words)}</p><form method="post" action="${v(back)}/actions"><input type="hidden" name="action" value="add"><input type="hidden" name="key" value="${v(typed.key)}"><p><label>Party id<br><input name="partyId" maxlength="36" required value="${v(typed.partyId)}"></label></p><p><label>Role<br><select name="role">${options}</select></label></p><p><label>Reason<br><input name="reason" dir="auto" maxlength="500" required value="${v(typed.reason)}"></label></p>${box}<p><button type="submit">Add staff</button></p></form><p><a href="${v(back)}">Back to staff</a></p></main></body></html>`;
 }
 
 /**
