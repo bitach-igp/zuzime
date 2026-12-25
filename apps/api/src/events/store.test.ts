@@ -89,6 +89,85 @@ describe.each<[string, () => WebhookStore]>([
     expect(order).toEqual(['msg_d whe_a', 'msg_d whe_b', 'msg_b whe_a', 'msg_b whe_b', 'msg_c whe_a', 'msg_c whe_b']);
   });
 
+  /** `n` messages for one endpoint of its own institution, one second apart from `from`, stored newest first. */
+  const queue = async (store: WebhookStore, name: string, n: number, from: number) => {
+    await store.addEndpoint({ ...endpoint(`whe_${name}`), institutionId: `org_${name}` });
+    for (let i = n; i >= 1; i -= 1) {
+      await store.addMessage({ ...message(`msg_${name}${String(i).padStart(2, '0')}`, new Date(now.getTime() - (from - i) * 1_000).toISOString()), institutionId: `org_${name}` });
+    }
+  };
+  const ids = async (store: WebhookStore, limit: number) => (await store.claimDue(limit, now, ladder)).map((c) => c.messageId.slice(4));
+
+  it('a fifth endpoint is in the first batch though four others have more than 5 older ones each (T-2167)', async () => {
+    const store = make();
+    for (const [i, name] of ['a', 'b', 'c', 'd'].entries()) await queue(store, name, 8, 500 - i * 50);
+    await queue(store, 'e', 1, 10);
+    const first = await ids(store, 20);
+    expect(first).toContain('e01');
+    // One of each endpoint, then the second of each, and so on.
+    expect(first.slice(0, 9)).toEqual(['a01', 'b01', 'c01', 'd01', 'e01', 'a02', 'b02', 'c02', 'd02']);
+    expect(['a', 'b', 'c', 'd'].map((name) => first.filter((id) => id.startsWith(name)).length)).toEqual([5, 5, 5, 4]);
+  });
+
+  it('takes 5 of one endpoint while others have due ones, then the oldest that remain (T-2167)', async () => {
+    const store = make();
+    await queue(store, 'a', 12, 100);
+    await queue(store, 'b', 2, 50);
+    expect(await ids(store, 10)).toEqual(['a01', 'b01', 'a02', 'b02', 'a03', 'a04', 'a05', 'a06', 'a07', 'a08']);
+    expect(await ids(store, 10)).toEqual(['a09', 'a10', 'a11', 'a12']);
+  });
+
+  it('after 5 of each, the places left go by age and no longer in turn (T-2167)', async () => {
+    const store = make();
+    await queue(store, 'a', 12, 100);
+    await queue(store, 'b', 8, 50);
+    expect(await ids(store, 14)).toEqual(['a01', 'b01', 'a02', 'b02', 'a03', 'b03', 'a04', 'b04', 'a05', 'b05', 'a06', 'a07', 'a08', 'a09']);
+  });
+
+  it('a batch smaller than the shares takes one of each endpoint in turn, the longest due first (T-2167)', async () => {
+    const store = make();
+    await queue(store, 'a', 7, 100);
+    await queue(store, 'b', 7, 50);
+    await queue(store, 'c', 1, 10);
+    expect(await ids(store, 7)).toEqual(['a01', 'b01', 'c01', 'a02', 'b02', 'a03', 'b03']);
+    expect(await ids(store, 7)).toEqual(['a04', 'b04', 'a05', 'b05', 'a06', 'b06', 'a07']);
+  });
+
+  it('one endpoint alone fills a batch, oldest first (T-2167)', async () => {
+    const store = make();
+    await queue(store, 'a', 9, 100);
+    expect(await ids(store, 8)).toEqual(['a01', 'a02', 'a03', 'a04', 'a05', 'a06', 'a07', 'a08']);
+  });
+
+  it('a claim tells when its message was made and how often in a row the delivery was handed back before it (T-2167)', async () => {
+    const store = make();
+    await store.addEndpoint(endpoint('whe_a'));
+    await store.addMessage(message('msg_a', '2026-11-01T09:00:00.000Z'));
+    let time = now.getTime();
+    const claim = async () => {
+      time += LEASE_MS + 24 * 3_600_000;
+      return (await store.claimDue(1, new Date(time), ladder))[0]!;
+    };
+    const handBack = async () => {
+      const c = await claim();
+      expect(await store.giveBack(c, new Date(time))).toBe(true);
+      return c.handedBack;
+    };
+    const first = await claim();
+    expect(first).toMatchObject({ handedBack: 0, messageCreatedAt: '2026-11-01T09:00:00.000Z' });
+    expect(await store.giveBack(first, new Date(time))).toBe(true);
+    expect(await handBack()).toBe(1);
+    // A replay is no claim: it does not end the row.
+    await store.recordReplay('replay-row', { attemptId: 'att_replay', messageId: 'msg_a', endpointId: 'whe_a', status: 'exhausted', at });
+    expect((await claim()).handedBack).toBe(2);
+    // That claim got no outcome, so the row ended with it.
+    expect(await handBack()).toBe(0);
+    const recorded = await claim();
+    expect(recorded.handedBack).toBe(1);
+    await store.recordDelivery(recorded, { attemptId: 'att_other', messageId: 'msg_a', endpointId: 'whe_a', status: 'failed', at, nextRetryAt: new Date(time).toISOString() });
+    expect((await claim()).handedBack).toBe(0);
+  });
+
   it('writes one outcome for a claim: a second one changes neither the list nor the delivery', async () => {
     const store = make();
     await store.addEndpoint(endpoint('whe_a'));
@@ -157,10 +236,10 @@ describe('a signing secret that cannot be read, on Postgres (T-1992)', () => {
       h.clock.advance(wait);
     }
     vi.spyOn(h.secrets, 'get').mockRejectedValueOnce(new Error('no answer'));
-    // Its give-up time passes too.
-    h.clock.advance(72 * 3_600_000);
+    h.clock.advance(30 * 3_600_000);
     expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
-    h.clock.advance(LEASE_MS);
+    // Its give-up time passes meanwhile.
+    h.clock.advance(10 * 3_600_000);
     expect(await h.run()).toEqual({ ...NOTHING, exhausted: 1 });
     expect(h.requests).toHaveLength(7);
     expect(await h.statuses()).toEqual([...RETRY_SCHEDULE_MS.map(() => 'failed'), 'exhausted']);
@@ -170,9 +249,9 @@ describe('a signing secret that cannot be read, on Postgres (T-1992)', () => {
 
   it('seven outages then an answer: one request, one success', async () => {
     const h = await outage();
-    for (let i = 0; i < 7; i += 1) {
+    for (const minutes of [1, 5, 30, 120, 120, 120, 120]) {
       expect(await h.run()).toEqual({ ...NOTHING, deferred: 1 });
-      h.clock.advance(LEASE_MS);
+      h.clock.advance(minutes * 60_000);
     }
     h.answer();
     expect(await h.run()).toEqual({ ...NOTHING, succeeded: 1 });
