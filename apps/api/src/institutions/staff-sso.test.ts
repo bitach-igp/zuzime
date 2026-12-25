@@ -431,6 +431,21 @@ describe('exchange', () => {
     expect((await ex(code, p.verifier)).status).toBe(401);
   });
 
+  it('an account closed while the exchange runs gets no session, and one refusal is counted with its reason (T-2189)', async () => {
+    const party = await staffer('vered', OHR, 'staff', 'idp-vered');
+    const sessions = async () => (await app.services.identity.listSessions(party)).length;
+    const before = await sessions();
+    const svc = mk({ tokens: { issue: async (i, confirm) => { await app.services.identity.setUserStatus(party, 'closed'); return app.services.tokens.issue(i, confirm); } } });
+    const p = pair();
+    const s = await svc.startSignIn(OHR, { deviceId: 'd', challenge: p.challenge }, NOW);
+    const out = await svc.callback({ code: idp('idp-vered'), state: s.body.state }, s.setCookie.split(';')[0], NOW);
+    const code = out.location.split('#code=')[1]!;
+    lines.length = 0;
+    await expect(svc.exchange({ code, verifier: p.verifier }, NOW)).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: 'Sign-in refused' });
+    expect(lines.map((l) => (JSON.parse(l) as { reason?: string }).reason)).toEqual(['exchange_stale']);
+    expect(await sessions()).toBe(before);
+  });
+
   it('the session carries the roles the account holds when it is written (T-1889)', async () => {
     const party = await staffer('tal', OHR, 'staff', 'idp-tal');
     const svc = mk({ tokens: { issue: async (i) => { await app.services.identity.setUserRoles(party, ['member', 'org_finance']); return app.services.tokens.issue(i); } } });

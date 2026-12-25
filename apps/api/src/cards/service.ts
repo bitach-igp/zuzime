@@ -5,7 +5,7 @@
 // expiry are never here. Card details reach the app only as the processor's short-lived token.
 // A member whose virtual card is closed replaces it (T-1777): one card per closed card, `card-replace:{closedCardId}`, with that
 // card's cardholder, controls and funder locks. The workflow id is the record of what replaced what; card limits count through it (jit.ts).
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
 import { CardIssuingError, type Card, type CardControls, type CardIssuingErrorCode, type CardIssuingPort, type CardShipTo, type CardStatus, type CardType } from '@zuz/ports';
 import { assertNotRestricted } from '../auth/recovery.ts';
@@ -14,7 +14,7 @@ import type { Database } from '../db.ts';
 import type { Principal } from '../http.ts';
 import type { KycService } from '../kyc/service.ts';
 import { provisionPendingAccounts } from '../ledger/accounts.ts';
-import { putMarker } from '../ops/workflow-marker.ts';
+import { getMarker, putMarker } from '../ops/workflow-marker.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
 import { applyPatch, isRaise, type Actor, type ControlsPatch } from './controls.ts';
 import { iso } from '../dates.ts';
@@ -32,6 +32,18 @@ export const replaceWorkflowId = (closedCardId: string): string => `${REPLACE_PR
 export const replacedCardId = (workflowId: string): string | undefined => (workflowId.startsWith(REPLACE_PREFIX) ? workflowId.slice(REPLACE_PREFIX.length) : undefined);
 /** The workflow marker a replacement request leaves on the closed card: its kind holds a hash of the request's key. */
 const replaceKeyMarker = (idempotencyKey: string): string => `card_replace_key:${createHash('sha256').update(idempotencyKey).digest('hex')}`;
+/** The markers a change leaves on its card, under a hash of its key: the card's stamp at the first ask (seq 0), and that it was written. */
+const changeKeyMarker = (change: 'status' | 'controls', idempotencyKey: string): string => `card_${change}_key:${createHash('sha256').update(idempotencyKey).digest('hex')}`;
+const CHANGE_WRITTEN = 1;
+/** One marker on a card for each write of its status, `seq` counting from 0. */
+const STATUS_WRITTEN = 'card_status_written';
+/** Thrown inside a change when its key has written the card meanwhile: it undoes the row write, and the request answers the card as it is. */
+const ALREADY_WRITTEN = new Error('This key has written the card');
+/** How many times a change asks the processor and tries to write the row. */
+const CHANGE_ROUNDS = 3;
+/** The processor's key for one send, which no client can choose: every send is applied, and its answer is what the processor then holds. */
+const sendKey = (): string => `card-change:${randomUUID()}`;
+const contended = (): DomainError => new DomainError('PROVIDER_UNAVAILABLE', 'The card is being changed by another request; try again');
 
 /** CardControls on the wire (contracts/openapi.yaml CardControls): money as strings, agent mode as an object. */
 export interface WireControls {
@@ -115,6 +127,11 @@ interface Row {
   issued_at: string | Date;
 }
 
+/** A row as read: `version` moves with every write of the row, `changed_at` with every change of the card. */
+type ReadRow = Row & { version: string; changed_at: string };
+const READ_ROW = `select *, xmin::text as version, updated_at::text as changed_at from cards.card where id = $1`;
+/** One round of a change over the row as read: what to ask the processor, and the write of its answer. Building it refuses the change. */
+type Step = (row: ReadRow) => { send: () => Promise<Card>; write: (tx: Pick<Database, 'query'>, answer: Card) => Promise<Row | undefined> };
 
 /**
  * Who asks for a change: an unfreeze, a raise or a replacement of a closed card is judged by their recovery hold. Every change names one.
@@ -287,8 +304,8 @@ export class CardService {
   // ---- controls and status (T-0404) ----------------------------------------------------------
 
   /** The member who owns the card, or the funder of that member's membership, under the statuses the funder read admits (REQ-CRD-005). */
-  async actorFor(partyId: string, cardId: string): Promise<{ card: Row; by: Actor } | undefined> {
-    const r = await this.db.query<Row>(`select * from cards.card where id = $1`, [cardId]);
+  async actorFor(partyId: string, cardId: string): Promise<{ card: ReadRow; by: Actor } | undefined> {
+    const r = await this.db.query<ReadRow>(READ_ROW, [cardId]);
     const card = r.rows[0];
     if (!card) return undefined;
     if (card.party_id === partyId) return { card, by: 'member' };
@@ -297,21 +314,26 @@ export class CardService {
   }
 
   /**
-   * Applies a patch for the member or the funder, tells the processor, records the result. Idempotent by key. A raise against the
-   * card as it stands is refused in the caller's recovery hold, the whole patch with it.
+   * Applies a patch for the member or the funder, tells the processor, and records it (T-2157). The patch is judged and applied
+   * over the row it is written to, so the keys it does not name are those of the card at the write. A raise against the card as
+   * it stands is refused in the caller's recovery hold, the whole patch with it.
    */
   async updateControls(partyId: string, cardId: string, patch: ControlsPatch, idempotencyKey: string, now: Date, caller: Caller): Promise<CardView> {
     const who = await this.actorFor(partyId, cardId);
     if (!who) throw new DomainError('NOT_FOUND', 'Card not found');
-    if (who.card.status === 'closed') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
-    const current = controlsFromWire(who.card.controls);
-    const applied = applyPatch(current, who.card.locked_by_funder, patch, who.by);
-    if (isRaise(current, applied.controls)) assertNotRestricted(caller, 'card_limit_raise', now);
-    const card = await this.provider(() => this.port.updateControls(who.card.processor_card_id, applied.controls, idempotencyKey));
-    const r = await this.db.query<Row>(`update cards.card set controls = $2, locked_by_funder = $3, updated_at = $4 where id = $1 and status <> 'closed' returning *`, [cardId, JSON.stringify(controlsToWire(card.controls)), applied.lockedByFunder, now]);
-    // Closed while the processor answered: a closed card keeps the controls its replacement carries over.
-    if (!r.rows[0]) throw new DomainError('VALIDATION_FAILED', 'Card is closed');
-    return this.view(r.rows[0]);
+    const kind = changeKeyMarker('controls', idempotencyKey);
+    if ((await getMarker(this.db, kind, cardId, CHANGE_WRITTEN)) !== undefined) return this.view(await this.read(cardId));
+    return this.change(who.card, kind, async (row) => row.changed_at, (row) => {
+      if (row.status === 'closed') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
+      const current = controlsFromWire(row.controls);
+      const applied = applyPatch(current, row.locked_by_funder, patch, who.by);
+      if (isRaise(current, applied.controls)) assertNotRestricted(caller, 'card_limit_raise', now);
+      return {
+        send: () => this.provider(() => this.port.updateControls(row.processor_card_id, applied.controls, sendKey())),
+        write: async (tx, answer) =>
+          (await tx.query<Row>(`update cards.card set controls = $2, locked_by_funder = $3, updated_at = $4 where id = $1 and xmin::text = $5 returning *`, [cardId, JSON.stringify(controlsToWire(answer.controls)), applied.lockedByFunder, now, row.version])).rows[0],
+      };
+    });
   }
 
   /**
@@ -319,22 +341,104 @@ export class CardService {
    * wallet token, which is suspended under the marker `card.frozen`; an unfreeze revives only the
    * tokens that marker suspended, never one the processor or the wallet suspended on its own.
    * An unfreeze is refused in the caller's recovery hold.
+   * A freeze always asks the processor, also on a row that reads frozen. An unfreeze is not asked again over a row that was
+   * written meanwhile: that write may be a freeze (T-2157).
    */
   async setStatus(partyId: string, cardId: string, status: 'frozen' | 'active', idempotencyKey: string, now: Date, caller: Caller): Promise<CardView> {
     const who = await this.actorFor(partyId, cardId);
     if (!who) throw new DomainError('NOT_FOUND', 'Card not found');
-    if (who.card.status === 'closed' || who.card.status === 'inactive') throw new DomainError('VALIDATION_FAILED', `A ${who.card.status} card cannot be ${status === 'frozen' ? 'frozen' : 'unfrozen'}`);
-    if (who.card.status === status) return this.view(who.card);
-    if (status === 'active') assertNotRestricted(caller, 'card_unfreeze', now);
-    const card = await this.provider(() => this.port.setStatus(who.card.processor_card_id, status, idempotencyKey));
-    return this.db.transaction(async (tx) => {
-      const r = await tx.query<Row>(`update cards.card set status = $2, updated_at = $3 where id = $1 and status <> 'closed' returning *`, [cardId, card.status, now]);
-      // Closed while the processor answered: a closed card never reopens.
-      if (!r.rows[0]) throw new DomainError('VALIDATION_FAILED', 'Card is closed');
-      if (status === 'frozen') await tx.query(`update cards.card_token set status = 'suspended', last_event_id = $2, updated_at = $3 where card_id = $1 and status = 'active'`, [cardId, FREEZE_MARKER, now]);
-      else await tx.query(`update cards.card_token set status = 'active', last_event_id = $2, updated_at = $3 where card_id = $1 and status = 'suspended' and last_event_id = $4`, [cardId, UNFREEZE_MARKER, now, FREEZE_MARKER]);
-      return this.view(r.rows[0], tx);
+    const kind = changeKeyMarker('status', idempotencyKey);
+    if ((await getMarker(this.db, kind, cardId, CHANGE_WRITTEN)) !== undefined) return this.view(await this.read(cardId));
+    const refuseEnded = (row: Row): void => {
+      if (row.status === 'closed' || row.status === 'inactive') throw new DomainError('VALIDATION_FAILED', `A ${row.status} card cannot be ${status === 'frozen' ? 'frozen' : 'unfrozen'}`);
+    };
+    refuseEnded(who.card);
+    if (status === 'active') {
+      if (who.card.status === status) return this.view(who.card);
+      assertNotRestricted(caller, 'card_unfreeze', now);
+    }
+    // What overtakes an unfinished repeat: for a freeze, which only restricts, a later write of the status; for an unfreeze, any change.
+    const stamp = async (row: ReadRow) => (status === 'frozen' ? String(await this.statusWrites(cardId)) : row.changed_at);
+    return this.change(who.card, kind, stamp, (row) => {
+      refuseEnded(row);
+      if (status === 'active' && row.version !== who.card.version) throw contended();
+      return {
+        send: () => this.provider(() => this.port.setStatus(row.processor_card_id, status, sendKey())),
+        write: async (tx, answer) => {
+          const r = await tx.query<Row>(`update cards.card set status = $2, updated_at = $3 where id = $1 and xmin::text = $4 returning *`, [cardId, answer.status, now, row.version]);
+          if (!r.rows[0]) return undefined;
+          await putMarker(tx, { kind: STATUS_WRITTEN, subjectId: cardId, seq: await this.statusWrites(cardId, tx), value: answer.status });
+          if (status === 'frozen') await tx.query(`update cards.card_token set status = 'suspended', last_event_id = $2, updated_at = $3 where card_id = $1 and status = 'active'`, [cardId, FREEZE_MARKER, now]);
+          else await tx.query(`update cards.card_token set status = 'active', last_event_id = $2, updated_at = $3 where card_id = $1 and status = 'suspended' and last_event_id = $4`, [cardId, UNFREEZE_MARKER, now, FREEZE_MARKER]);
+          return r.rows[0];
+        },
+      };
     });
+  }
+
+  /**
+   * Asks the processor and writes the row only as it was read, in one statement; else once more over the row as it is, and after
+   * three rounds PROVIDER_UNAVAILABLE with nothing written. A key writes the card once. A repeat of a key that did not finish is
+   * made only while the card's `stamp` is as it was when the processor was first asked under it. A request that asked and did not
+   * write puts the card's own setting back on the processor.
+   */
+  private async change(card: ReadRow, kind: string, stamp: (row: ReadRow) => Promise<string>, step: Step): Promise<CardView> {
+    const before = await getMarker(this.db, kind, card.id);
+    let asked = before !== undefined;
+    try {
+      for (let round = 1; round <= CHANGE_ROUNDS; round++) {
+        // A repeat of the key may have written the card since this request began.
+        if (round > 1 && (await getMarker(this.db, kind, card.id, CHANGE_WRITTEN)) !== undefined) throw ALREADY_WRITTEN;
+        const row = round === 1 ? card : await this.read(card.id);
+        const at = await stamp(row);
+        if (before !== undefined && before !== at) throw new DomainError('VALIDATION_FAILED', 'An earlier try of this request did not finish, and the card has changed since; send it again');
+        const { send, write } = step(row);
+        if (!asked) await putMarker(this.db, { kind, subjectId: card.id, value: at });
+        asked = true;
+        const answer = await send();
+        const view = await this.db.transaction(async (tx) => {
+          const written = await write(tx, answer);
+          if (!written) return undefined;
+          if (!(await putMarker(tx, { kind, subjectId: card.id, seq: CHANGE_WRITTEN, value: 'written' }))) throw ALREADY_WRITTEN;
+          return this.view(written, tx);
+        });
+        if (view) return view;
+      }
+      throw contended();
+    } catch (e) {
+      // The request's own answer stands, whether or not the processor can be reached now.
+      if (asked) await this.restore(card.id).catch(() => undefined);
+      if (e !== ALREADY_WRITTEN) throw e;
+      return this.view(await this.read(card.id));
+    }
+  }
+
+  private async statusWrites(cardId: string, db: Pick<Database, 'query'> = this.db): Promise<number> {
+    return (await db.query<{ n: number }>(`select count(*)::int as n from ops.workflow_marker where kind = $1 and subject_id = $2`, [STATUS_WRITTEN, cardId])).rows[0]!.n;
+  }
+
+  /**
+   * Puts the row's controls, and a freeze but never an unfreeze, on the processor. After each send it writes the row as read, as a
+   * change does, also when the send was not answered and may have been taken: a request that read the row before asks again.
+   */
+  private async restore(cardId: string): Promise<void> {
+    for (let round = 1; round <= CHANGE_ROUNDS; round++) {
+      const row = await this.read(cardId);
+      if (row.status === 'closed') return;
+      const sends = [
+        ...(row.status === 'frozen' ? [() => this.port.setStatus(row.processor_card_id, 'frozen', sendKey())] : []),
+        () => this.port.updateControls(row.processor_card_id, controlsFromWire(row.controls), sendKey()),
+      ];
+      // Past `provider`: a failure here is nobody's answer and is not logged as a refusal.
+      for (const send of sends) await send().catch(() => undefined);
+      const kept = await this.db.query(`update cards.card set updated_at = updated_at where id = $1 and xmin::text = $2 returning id`, [cardId, row.version]);
+      if (kept.rows.length) return;
+    }
+  }
+
+  private async read(cardId: string): Promise<ReadRow> {
+    // A card row is never deleted.
+    return (await this.db.query<ReadRow>(READ_ROW, [cardId])).rows[0]!;
   }
 
   private async view(r: Row, db: Pick<Database, 'query'> = this.db): Promise<CardView> {

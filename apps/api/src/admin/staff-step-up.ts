@@ -74,17 +74,18 @@ export class StaffStepUpService {
     }
     if (!result.verified) throw denied();
     const newCounter = result.newCounter;
+    const expiresAt = new Date(now.getTime() + STEP_UP_TTL_MS).toISOString();
+    const token = `su_${randomBytes(24).toString('base64url')}`;
     // Lock order as sign-in: the account row, then the passkey row.
     const ok = await this.repo.transaction(async (tx) => {
       // The key names a staff session of this account that is still not revoked (read after the account lock, as sessions come after accounts).
       if ((await tx.lockAccount(ctx.staffId)) !== 'active' || !(await tx.sessionLiveFor(ctx.key.slice('staff:'.length), ctx.staffId, now, STAFF_SESSION_IDLE_MS)) || !(await tx.bumpPasskeyCounter(stored.credentialId, newCounter, now))) return false;
       await this.audit.record({ actorId: ctx.staffId, actorRole: 'zuz_staff', action: 'zuz_staff.step_up', subject: ctx.staffId, reason: 'Step-up with a passkey' }, now, tx.db);
+      // The token is part of this transaction (T-2189), its last write: an end of the session waits for it, and if it fails nothing is kept.
+      await this.identity.putStepUp({ sessionId: ctx.key, tokenHash: sha256Url(token), expiresAt }, now.toISOString(), tx.db);
       return true;
     });
     if (!ok) throw denied();
-    const expiresAt = new Date(now.getTime() + STEP_UP_TTL_MS).toISOString();
-    const token = `su_${randomBytes(24).toString('base64url')}`;
-    await this.identity.putStepUp({ sessionId: ctx.key, tokenHash: sha256Url(token), expiresAt }, now.toISOString());
     return { stepUpToken: token, expiresAt };
   }
 

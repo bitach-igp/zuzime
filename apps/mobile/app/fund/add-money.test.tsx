@@ -794,3 +794,69 @@ describe('TST-WAL-002 no dead ends on Add money (T-1278)', () => {
     expect(screen.queryByTestId('fund-retry')).toBeNull();
   });
 });
+
+describe('TST-WAL-002 Add money says what is offered (T-2207)', () => {
+  const page: Load = { id: 'l1', amount: { minor: '10000', currency: 'USD' }, state: 'requires_action', action: { type: 'payment_page', url: 'https://pay.simulator.invalid/l1' } };
+  const BOTH: FundMember[] = [{ partyId: 'p1', self: true }, { partyId: 'p2', self: false, name: 'Dana' }];
+  const PAID = { en: 'If you have already paid, do not pay again on the payment page.', he: 'אם כבר שילמתם, אל תשלמו שוב בדף התשלום.' } as const;
+  const words = () => screen.getByTestId('screen-add-money').textContent!;
+
+  it.each(['en', 'he'] as const)('with no way to add money the screen says only that, with no line about a payment (%s)', async (locale) => {
+    const model = mount(page, { ach: true, sheet: false, members: BOTH, locale });
+    await screen.findByTestId('fund-amount');
+    expect(words()).toContain(COPY[locale]['fund.subtitle']);
+    await act(async () => model.setMember('p2'));
+    expect(screen.getByTestId('fund-unavailable')).toBeTruthy();
+    expect(words()).not.toContain(COPY[locale]['fund.subtitle']);
+    await act(async () => model.setMember('p1'));
+    expect(words()).toContain(COPY[locale]['fund.subtitle']);
+  });
+
+  it.each(['en', 'he'] as const)('a waiting hosted payment says beside Open again not to pay a second time, first shown and reopened (%s)', async (locale) => {
+    const pending = createPendingLoadStore();
+    const card = () => screen.getByTestId('fund-hosted-pending').textContent;
+    const model = mount(page, { ach: true, sheet: false, locale, pending });
+    await screen.findByTestId('fund-hosted-consent');
+    await act(async () => model.setAmount('100'));
+    await act(async () => model.setConsent(true));
+    await act(async () => model.confirm());
+    expect(screen.getByTestId('fund-hosted-reopen')).toBeTruthy();
+    expect(card()).toContain(PAID[locale]);
+    await act(async () => void fireEvent.click(screen.getByTestId('fund-hosted-reopen')));
+    expect(card()).toContain(PAID[locale]);
+    cleanup();
+    mount(page, { ach: true, sheet: false, locale, pending });
+    await screen.findByTestId('fund-hosted-pending');
+    expect(screen.getByTestId('fund-hosted-reopen')).toBeTruthy();
+    expect(card()).toContain(PAID[locale]);
+  });
+
+  it.each([
+    ['on', true],
+    ['off', false],
+  ])('the screen the app builds binds no payment sheet, so it offers the hosted way only (funding.ach %s)', async (_name, ach) => {
+    pendingLoad.bind(undefined);
+    const session = memorySession('device-1');
+    session.signIn({ accessToken: `h.${btoa(JSON.stringify({ sub: 'p1' }))}.s`, refreshToken: 'r', accessExpiresAt: '2026-11-01T10:00:00Z' });
+    const api = { fund: { members: async () => BOTH }, fx: {}, club: { getCapabilities: async () => ({ features: { 'funding.ach': ach } }) } } as unknown as Api;
+    render(
+      <ApiProvider value={api}>
+        <SessionProvider value={session}>
+          <OpenerProvider value={recordingOpener()}>
+            <RouterProvider value={memoryRouter('/fund/add-money')}>
+              <AddMoneyScreen />
+            </RouterProvider>
+          </OpenerProvider>
+        </SessionProvider>
+      </ApiProvider>,
+    );
+    await screen.findByTestId('fund-member-p2');
+    if (ach) expect(screen.getByTestId('fund-method-only').textContent).toBe(COPY.en['fund.method.hosted']);
+    else expect(screen.getByTestId('fund-unavailable')).toBeTruthy();
+    for (const m of ['card', 'apple_pay', 'google_pay', 'ach']) expect(screen.queryByTestId(`fund-method-${m}`), m).toBeNull();
+    await act(async () => void fireEvent.click(screen.getByTestId('fund-member-p2')));
+    expect(screen.getByTestId('fund-unavailable')).toBeTruthy();
+    expect(screen.queryByTestId('fund-method-only')).toBeNull();
+    expect(words()).not.toContain(COPY.en['fund.subtitle']);
+  });
+});

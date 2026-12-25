@@ -7,7 +7,7 @@
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { money, Secret, uuidv7 } from '@zuz/domain';
-import type { CardIssuingPort, CardIssuingSimulator, FundingPort, Refund } from '@zuz/ports';
+import { FundingError, type CardIssuingPort, type CardIssuingSimulator, type FundingPort, type Refund } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
 import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
@@ -297,6 +297,68 @@ run('TST-WAL-005: a refund of a closure takes only money that is there, on real 
     expect(await m.refund(`${l.key}:2`)).toEqual({ state: undefined, journals: [] });
     expect(asked(l.vendor)).toBe(1);
     expect(await m.purse()).toEqual([0n, 0n]);
+  });
+
+  // T-2132: two Closes are both waiting for the provider's answer; the first marks the refund while the second's answer arrives.
+  it.each(['UNSUPPORTED_METHOD', 'DECLINED', 'pending'] as const)('two Closes at once with a provider that cannot refund, the second answered %s while the first marks it: one refund, one mark, one case, the amount aside', async (second) => {
+    const m = await closing();
+    const l = await m.load(80_000n, 'pm_slowrefund');
+    const { funding } = host.simulators;
+    let asked2 = 0;
+    let secondAsked!: () => void;
+    let answer!: () => void;
+    const atProvider = new Promise<void>((r) => (secondAsked = r));
+    const answered = new Promise<void>((r) => (answer = r));
+    let firstAsked!: () => void;
+    const firstAtProvider = new Promise<void>((r) => (firstAsked = r));
+    let answerFirst!: () => void;
+    const firstAnswered = new Promise<void>((r) => (answerFirst = r));
+    const port: Partial<FundingPort> = {
+      refund: async (input, key) => {
+        asked2 += 1;
+        if (asked2 === 1) {
+          firstAsked();
+          await firstAnswered;
+          throw new FundingError('UNSUPPORTED_METHOD', 'no refunds here');
+        }
+        secondAsked();
+        await answered;
+        if (second === 'pending') return funding.refund(input, key);
+        throw new FundingError(second, 'no');
+      },
+      getRefund: (id) => funding.getRefund(id),
+    };
+    const names = roundNames('t2132', 'first', 'second');
+    const marked = park('after', (sql, params) => /insert into ops\.workflow_marker/.test(sql) && params?.[0] === 'closure_refund_by_hand');
+    const a = m.close(side(appDb, names.first, marked), port);
+    let b: Promise<ClosureView> | undefined;
+    try {
+      await firstAtProvider;
+      b = m.close(side(appDb, names.second), port);
+      await atProvider;
+      answerFirst();
+      await reached(marked, a, 'the first wrote its mark');
+      answer();
+      await waitForLockWait(owner, { like: '%from ops.transfer where id = $1 for update%', waiter: names.second, holder: names.first });
+    } finally {
+      answerFirst();
+      answer();
+      marked.release();
+      await Promise.allSettled([a, b]);
+    }
+    for (const v of [await a, await b!]) expect(v).toMatchObject({ state: 'refunding', refunds: [{ state: 'pending' }] });
+    expect(await m.close(appDb, port)).toMatchObject({ state: 'refunding' });
+    expect(asked2).toBe(2);
+    expect(await m.refund(l.key)).toEqual({ state: 'submitted', journals: ['hold'] });
+    expect(await m.refund(`${l.key}:2`)).toEqual({ state: undefined, journals: [] });
+    const counts = await owner.query<{ flagged: string | null; marks: number; cases: number }>(
+      `select (select (payload->>'providerHasRefund') from ops.case where kind = 'closure_refund_by_hand' and payload->>'partyId' = $2) as flagged, (select count(*)::int from ops.workflow_marker w join ops.transfer t on t.id = w.subject_id where w.kind = 'closure_refund_by_hand' and t.idempotency_key = $1) as marks,
+              (select count(*)::int from ops.case where kind = 'closure_refund_by_hand' and payload->>'partyId' = $2) as cases`,
+      [l.key, m.party],
+    );
+    expect(counts.rows[0]).toEqual({ flagged: second === 'pending' ? 'true' : null, marks: 1, cases: 1 });
+    expect(await m.purse()).toEqual([0n, 80_000n]);
+    expect(await m.status()).toBe('active');
   });
 
   it('three Closes and a read at once, none parked, all answer, and each load is refunded once', async () => {
