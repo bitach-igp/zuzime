@@ -13,6 +13,7 @@ import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import type { FunderInvite } from './funder-invites.ts';
 import { signedUp } from '../test-accounts.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 // T-0736: the billing flags default off, so these suites turn on the ones they exercise.
 const BILLING_ON = { 'billing.stripe': true, 'billing.applePay': true, 'billing.googlePay': true };
@@ -35,7 +36,7 @@ const sms = (to: string) => sim.simulators.notify.sent.filter((n) => n.to === to
 beforeAll(async () => {
   db = await createTestDatabase();
   sim = new SimulatorHost();
-  app = createApp({ db, registry: sim.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, BILLING_ON) });
+  app = approvalsAsGiven(createApp({ db, registry: sim.registry, market: 'US', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, BILLING_ON) }));
   for (const who of ['ben', 'tal', 'unverified', 'nocard']) {
     const partyId = uuidv7(NOW);
     people[who] = { partyId, token: (await app.services.tokens.issue({ partyId: await signedUp(app.services.identity, partyId), deviceId: 'phone', roles: ['member'] })).accessToken };

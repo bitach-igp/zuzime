@@ -4,6 +4,7 @@
 // the pool. Lifecycle lines go to stdout as JSON and carry no request data, member data or config
 // values (constitution art. 9, AGENTS.md).
 import { ApprovalService } from './approvals/service.ts';
+import { roleStanding } from './approvals/standing.ts';
 import { AuditService } from './audit/service.ts';
 import { assertProdSimulatorsSafe, FlagService } from './flags/service.ts';
 import type http from 'node:http';
@@ -59,7 +60,7 @@ export async function main(env: Record<string, string | undefined>): Promise<Run
     // T-1118: the adapter's `orgs` and the app's `orgIdp` come from one record and must agree, or this throws before anything listens.
     const sso = wireOrgSso(config, overridesFromConfig(config, db, (message) => logger('warning', { message })));
     // T-1195: `fx.secondProvider` is read once, here, before the registry exists; turning it on or off takes effect at the next boot.
-    const bootFlags = new FlagService(db, new ApprovalService(db), new AuditService(db));
+    const bootFlags = new FlagService(db, new ApprovalService(db, roleStanding), new AuditService(db));
     const fxSecondProvider = sso.overrides.fxProviders !== undefined && (await bootFlags.isOn('fx.secondProvider')); // no list: the flag changes nothing, so no new query at boot
     const { registry, providers, staffAuthPort } = createRegistry(config.PROVIDER_MODE_DEFAULT, undefined, { ...sso.overrides, fxSecondProvider }, stdoutMetrics);
     // T-1506: the staff passkey is its own guard, checked first so a simulated staff binding names its own key.

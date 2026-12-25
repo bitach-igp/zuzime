@@ -20,6 +20,7 @@ import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
 import { ApprovalService, type ApprovalRequest, type Approver } from '../approvals/service.ts';
+import { roleStanding } from '../approvals/standing.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, route, type Handler } from '../http.ts';
@@ -72,7 +73,7 @@ export class LegalAdmin {
     const hash = draftHash(draft);
     return this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-      const approvals = new ApprovalService(txDb);
+      const approvals = new ApprovalService(txDb, roleStanding);
       await tx.query(`select pg_advisory_xact_lock(hashtextextended('legal-propose:' || $1::text, 0))`, [hash]);
       const open = await tx.query<{ id: string }>(
         `select id from ops.approval_request where kind = 'legal_publish' and status = any($1::text[]) and expires_at > $2 and payload->>'draftHash' = $3 order by created_at desc limit 1`,
@@ -114,7 +115,7 @@ export class LegalAdmin {
     }
     return this.db.transaction(async (tx) => {
       const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
-      const approval = await new ApprovalService(txDb).decide(requestId, by, 'approve', now, { expectedKind: 'legal_publish' });
+      const approval = await new ApprovalService(txDb, roleStanding).decide(requestId, by, 'approve', now, { expectedKind: 'legal_publish' });
       if (approval.status !== 'approved') return toProposal(approval);
       const draft = toDraft(approval.payload);
       // Lock order: the approval row (decide), the document, the audit chain. A refusal below rolls the decision back too.
