@@ -1194,6 +1194,73 @@ export interface AdminData {
   rejectClosureRefundResolution(input: ClosureRefundDecisionInput & { proposalId: string; reason: string }, by: AdminActor, now: Date): Promise<ClosureRefundResolutionRow>;
 }
 
+/** A payout held as unconfirmed (T-2165): the bank did not give its outcome, and finance ends it by hand (T-2163, T-2164). */
+export type PayoutEndOutcome = 'paid' | 'not_paid';
+export type HeldPayoutState = 'cooling_off' | 'awaiting_second_approval' | 'submitted' | 'processing' | 'settled' | 'failed' | 'reversed' | 'rejected' | 'cancelled';
+/** A proposal that waits for its second finance member. A paid one carries the bank's payment reference and the day. */
+export interface PayoutEndProposal {
+  id: string;
+  outcome: PayoutEndOutcome;
+  reference?: string | undefined;
+  paidOn?: string | undefined;
+  /** The proposer's staff id: what an actor's `subject` is. */
+  requestedBy: string;
+  expiresAt: string;
+}
+export interface HeldPayout {
+  id: string;
+  /** The market whose API holds the payout: what a write names. */
+  market: Market;
+  payerKind: 'member' | 'institution';
+  amount: Money;
+  ibanLast4?: string | undefined;
+  state: HeldPayoutState;
+  createdAt: string;
+  heldAt: string;
+  /** The key the payout was sent under: what the bank is asked by. */
+  payoutKey: string;
+  bankReference?: string | undefined;
+  proposal?: PayoutEndProposal | undefined;
+}
+/** One market's held payouts, oldest first; `unread` when its API did not answer, which says nothing about what it holds. */
+export interface HeldPayoutMarket {
+  market: Market;
+  items: HeldPayout[];
+  nextCursor?: string | undefined;
+  unread?: boolean | undefined;
+}
+export interface PayoutEndDecisionInput {
+  payoutId: string;
+  market: Market;
+  /** The form's attempt key: the Idempotency-Key. */
+  key: string;
+}
+export type PayoutEndProposalInput = PayoutEndDecisionInput & ({ outcome: 'not_paid' } | { outcome: 'paid'; reference: string; paidOn: string });
+export interface PayoutEndRow {
+  id: string;
+  status: LedgerCorrectionStatus;
+  outcome: PayoutEndOutcome;
+  payoutState: HeldPayoutState;
+}
+/** A decision write with no clear answer: it may or may not have been recorded, and the payout may or may not have ended. */
+export class PayoutEndOutcomeUnknownError extends AdminDataError {
+  constructor(message: string) {
+    super('UNAVAILABLE', message);
+  }
+}
+/**
+ * Reads are for admin, finance and ops; writes for finance. A refused write is told apart by `field`: FORBIDDEN `own` or `session`; CONFLICT
+ * `open`, `key_used`, `not_waiting`, `not_held`, `going_back`, `closed`, `not_returnable`, `decided` or `rate`; INVALID
+ * `reference_account`, `reference_shape`, `paid_on_range`, `paid_on_format`, `reason_account` or `reason_length`.
+ */
+export interface AdminData {
+  /** Every configured market's first page, or with `market` that one, from `cursor` on. */
+  listHeldPayouts(query: { market?: Market | undefined; cursor?: string | undefined }, by: AdminActor): Promise<{ markets: HeldPayoutMarket[] }>;
+  proposePayoutEnd(input: PayoutEndProposalInput, by: AdminActor, now: Date): Promise<PayoutEndRow>;
+  approvePayoutEnd(input: PayoutEndDecisionInput & { proposalId: string }, by: AdminActor, now: Date): Promise<PayoutEndRow>;
+  rejectPayoutEnd(input: PayoutEndDecisionInput & { proposalId: string; reason: string }, by: AdminActor, now: Date): Promise<PayoutEndRow>;
+}
+
 /**
  * Reads are for support, ops and finance; writes for finance. A refused write is told apart by `field`: FORBIDDEN `own` or `session`;
  * CONFLICT `open`, `vendor_id_used`, `iccid_used`, `not_unknown`, `key_used`, `decided` or `rate`.
