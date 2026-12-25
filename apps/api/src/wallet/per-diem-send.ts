@@ -21,6 +21,7 @@ import type { P2pLimitService } from '../p2p/limits.ts';
 import { parse, parseContext, RECIPIENT_CONTEXT_FLAG, SEND_WIZARD_FLAG, usageKey, type SendInput, type SendWizardOrganization } from '../p2p/send.ts';
 import type { TransferService } from '../transfers/service.ts';
 import { PER_DIEM_FLAG } from './member-accounts.ts';
+import { namesUnlessClosed } from './member-closed.ts';
 import { MOVE_FLAG, refuseUnsentMove, runPerDiemMove } from './per-diem-move.ts';
 import type { PerDiemEnrolment, PerDiemRecipients, SenderEnrolment } from './per-diem-recipient.ts';
 import { endHeldSend, finishSend, readSend, type SendStandingState } from './per-diem-send-outcome.ts';
@@ -327,8 +328,8 @@ export class PerDiemSendService {
     };
   }
 
-  /** A name that cannot be read must not turn the answer about a payment into an error. */
+  /** A closed recipient is not named (T-2058), and a name that cannot be read must not turn the answer about a payment into an error. */
   private async namesOf(partyIds: readonly string[]): ReturnType<DisplayNameService['getMany']> {
-    return this.d.displayNames.getMany(partyIds).catch(() => new Map());
+    return namesUnlessClosed(this.d.db, this.d.displayNames, [...new Set(partyIds)]);
   }
 }
