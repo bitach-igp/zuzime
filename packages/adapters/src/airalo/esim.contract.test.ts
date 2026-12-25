@@ -300,3 +300,97 @@ describe('AiraloEsimAdapter repeated order keys (REQ-ESIM-001)', () => {
     expect(orders()).toBe(2);
   });
 });
+
+describe('AiraloEsimAdapter repeated top-up keys (REQ-ESIM-001, T-2173)', () => {
+  const PACKAGE = 'israel-15days-3gb';
+  const TOPUPS = '/v2/orders/topups';
+
+  /** The fake Airalo with one eSIM bought; each request to `path` takes the next answer after the fake has received it, then the fake's own. */
+  async function scripted(path: string | RegExp, ...answers: (() => Response)[]) {
+    const clock = fixedClock() as AdvanceableClock;
+    const fake = new FakeAiralo({ clientId, clientSecret, clock });
+    const sent: { init: RequestInit | undefined }[] = [];
+    const fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const real = await fake.fetch(input, init);
+      const url = String(input);
+      if (url.endsWith(TOPUPS)) sent.push({ init });
+      if (typeof path === 'string' ? !url.endsWith(path) : !path.test(url)) return real;
+      const answer = answers.shift();
+      return answer ? answer() : real;
+    }) as typeof globalThis.fetch;
+    const port = new AiraloEsimAdapter({ clientId, clientSecret, fetch, clock });
+    const { iccid } = await port.order('israel-7days-1gb', 'k-bought');
+    const topUps = () => fake.calls.filter((c) => c.path === TOPUPS).length;
+    const total = async () => (await port.getUsage(iccid)).totalMb;
+    return { clock, fake, sent, port, iccid, topUps, total };
+  }
+
+  const lost = (): Response => {
+    throw new TypeError('fetch failed');
+  };
+  const unknown = { code: 'PROVIDER_UNAVAILABLE', outcome: 'unknown' };
+
+  it.each([
+    ['a lost answer', lost],
+    ['a 500', json(500)],
+    ['an unlisted status', json(409)],
+    ['a redirect', json(302)],
+    ['an unreadable body', () => new Response(VENDOR_TEXT, { status: 200 })],
+  ])('after %s, the same key sends the top-up no more', async (_name, answer) => {
+    const t = await scripted(TOPUPS, answer);
+    await expect(t.port.topUp(t.iccid, PACKAGE, 't')).rejects.toMatchObject(unknown);
+    await expect(t.port.topUp(t.iccid, PACKAGE, 't')).rejects.toMatchObject(unknown);
+    expect(t.topUps()).toBe(1);
+    expect(await t.total()).toBe(1024 + 3072);
+  });
+
+  it('a top-up accepted whose usage read is lost is not sent again', async () => {
+    const t = await scripted(/\/usage$/, lost);
+    await expect(t.port.topUp(t.iccid, PACKAGE, 't')).rejects.toMatchObject(unknown);
+    await expect(t.port.topUp(t.iccid, PACKAGE, 't')).rejects.toMatchObject(unknown);
+    expect(t.topUps()).toBe(1);
+    expect(await t.total()).toBe(1024 + 3072);
+  });
+
+  it('the top-up request follows no redirect, so its status is the answer to it', async () => {
+    const t = await scripted(TOPUPS);
+    await t.port.topUp(t.iccid, PACKAGE, 't');
+    expect(t.sent.map((s) => s.init?.redirect)).toEqual(['manual']);
+  });
+
+  it.each([400, 401, 403, 404, 422, 429])('after a %i, which bought nothing, the same key sends again, and a success then replays', async (status) => {
+    const t = await scripted(TOPUPS, json(status));
+    await expect(t.port.topUp(t.iccid, PACKAGE, 't')).rejects.toBeInstanceOf(EsimError);
+    const done = await t.port.topUp(t.iccid, PACKAGE, 't');
+    expect(await t.port.topUp(t.iccid, PACKAGE, 't')).toEqual(done);
+    expect(t.topUps()).toBe(2);
+  });
+
+  it('after a token failure the same key sends the top-up', async () => {
+    const t = await scripted(TOPUPS);
+    t.clock.advance(3600 * 1000);
+    t.fake.outageRequests = 1;
+    await expect(t.port.topUp(t.iccid, PACKAGE, 't')).rejects.toBeInstanceOf(EsimError);
+    expect(t.topUps()).toBe(0);
+    await t.port.topUp(t.iccid, PACKAGE, 't');
+    expect(t.topUps()).toBe(1);
+  });
+
+  it('concurrent calls with one key send one top-up and share its answer', async () => {
+    const t = await scripted(TOPUPS, lost);
+    const results = await Promise.allSettled([t.port.topUp(t.iccid, PACKAGE, 't'), t.port.topUp(t.iccid, PACKAGE, 't')]);
+    const reasons = results.map((r) => (r.status === 'rejected' ? (r.reason as unknown) : undefined));
+    expect(reasons[0]).toMatchObject(unknown);
+    expect(reasons[1]).toBe(reasons[0]);
+    expect(t.topUps()).toBe(1);
+  });
+
+  it('a remembered top-up key holds back no other key, and no order under the same key', async () => {
+    const t = await scripted(TOPUPS, lost);
+    await expect(t.port.topUp(t.iccid, PACKAGE, 't')).rejects.toMatchObject(unknown);
+    await t.port.topUp(t.iccid, PACKAGE, 'other');
+    await t.port.order('israel-7days-1gb', 't');
+    expect(t.topUps()).toBe(2);
+    expect(t.fake.purchases).toBe(2);
+  });
+});
