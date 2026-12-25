@@ -16,7 +16,7 @@ import type { Database } from '../db.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb } from '../test-institution.ts';
 import { KybGate } from './kyb-gate.ts';
-import { InstitutionKyb, KYB_SWEEP_ACTOR } from './kyb.ts';
+import { InstitutionKyb, KYB_SWEEP_ACTOR, lockCredit } from './kyb.ts';
 
 let db: TestDatabase;
 let kyb: InstitutionKyb;
@@ -59,6 +59,18 @@ beforeAll(async () => {
   kyb = new InstitutionKyb(db, new ApprovalService(db), audit);
 }, 60_000);
 afterAll(async () => db.close());
+
+describe('the institution credit lock (T-2176, TST-INS-008)', () => {
+  it('is one lock whatever the letter case of the id', async () => {
+    const id = uuidv7();
+    const held = await db.transaction(async (tx) => {
+      await lockCredit(tx, id.toUpperCase());
+      await lockCredit(tx, id);
+      return (await tx.query<{ n: number }>(`select count(*)::int as n from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()`)).rows[0]!.n;
+    });
+    expect(held).toBe(1);
+  });
+});
 
 describe('institution KYB (T-0619, TST-INS-011)', () => {
   it('a new institution is needs_more_info, and its record lists everything an approval lacks', async () => {

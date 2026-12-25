@@ -2,7 +2,9 @@
 // `creditPerDiem` and `recordPayment`, for a student the latest attempt does not list) gets its row and ONE `allowance_late_leg` case. A function
 // only; the worker job that calls it is T-1294. It makes NO bank call and never changes a run's status or sends an event.
 //
-// It reads the oldest `limit` transfers of kind `allowance` with the per-diem note (`pda1:`), older than `ALLOWANCE_ATTEMPT_STALE_MS`, with no
+// `sweepOrphanLedgerLegs` (T-2176) is the ledger rail's: an open transfer with no row, under a run that is not `running`, ends by its own journals.
+//
+// `sweepOrphanLegs` reads the oldest `limit` transfers of kind `allowance` with the per-diem note (`pda1:`), older than `ALLOWANCE_ATTEMPT_STALE_MS`, with no
 // payment row under their key. Each is handled in ONE transaction under the run lock `recordRun` takes (`allowance-run:{workflowId}`); the leg
 // lock is never taken (nothing here calls the bank or creates a transfer), so the two locks are never held together. Under the lock the row is
 // checked again, and the status is DERIVED from the transfer as it is now: `settled` is `paid`, `failed` is `failed` with its code, anything
@@ -14,7 +16,8 @@
 import type { Database } from '../../db.ts';
 import { openCase } from '../../ops/cases.ts';
 import { reopenableCase } from '../../wallet/load-cases.ts';
-import { ALLOWANCE_ATTEMPT_STALE_MS, LATE_LEG_CASE, lateLegKey, lockRun, PER_DIEM_NOTE, RAIL_KIND, STARTED_KIND } from './activities.ts';
+import { ALLOWANCE_ATTEMPT_STALE_MS, endByJournal, LATE_LEG_CASE, lateLegKey, lockRun, PER_DIEM_NOTE, RAIL_KIND, RUN_STOPPED_END, STARTED_KIND } from './activities.ts';
+import { TERMINAL_STATES } from '../../transfers/state-machine.ts';
 
 export interface OrphanLegDeps {
   db: Database;
@@ -140,5 +143,58 @@ async function handle(db: Database, row: OrphanRow, now: Date): Promise<'recorde
     const attempt = latest.rows[0]?.seq ?? undefined;
     await openCase(tx, { kind: LATE_LEG_CASE, dedupeKey: lateLegKey(wf, attempt), severity: 'high', payload: { workflowId: wf, attempt: attempt ?? null, transferKey: key, status }, now });
     return 'recorded';
+  });
+}
+
+/**
+ * Open ledger transfers of kind `allowance`, older than an attempt may take, with no payment row, under a run that ended. Oldest first. Each is one
+ * transaction under the run lock: it is `settled` when its journal is posted, else `failed`, gets its row and the run's late-leg case. A `running`
+ * run is `closeStoppedLedgerRuns`'s. No journal is posted, and the run and its event stay.
+ */
+export async function sweepOrphanLedgerLegs(deps: OrphanLegDeps, now: Date, limit = 50): Promise<{ recorded: number }> {
+  const out = { recorded: 0 };
+  const rows = await deps.db.query<{ id: string; workflow_id: string }>(
+    `select t.id, r.workflow_id
+       from ops.transfer t
+       -- The key is the workflow id, a colon and the member's 36 characters.
+       join org.allowance_run r on r.workflow_id = left(t.idempotency_key, -37)
+      where t.kind = 'allowance' and (t.note is null or t.note not like $1) and not (t.state = any($2::text[])) and t.created_at < $3
+        and r.status <> 'running'
+        and not exists (select 1 from ops.workflow_marker rail where rail.kind = $4 and rail.subject_id = r.schedule_id and rail.seq = (r.run_date - date '1970-01-01') and rail.value = 'per_diem')
+        and not exists (select 1 from org.allowance_payment ap where ap.transfer_key = t.idempotency_key)
+      order by t.created_at, t.idempotency_key
+      limit $5`,
+    [`${PER_DIEM_NOTE}%`, [...TERMINAL_STATES], new Date(now.getTime() - ALLOWANCE_ATTEMPT_STALE_MS), RAIL_KIND, limit],
+  );
+  let fault: unknown;
+  for (const row of rows.rows) {
+    try {
+      if (await endOrphanLedgerLeg(deps.db, row.id, row.workflow_id, now)) out.recorded += 1;
+    } catch (e) {
+      fault ??= e;
+    }
+  }
+  if (fault !== undefined) throw fault;
+  return out;
+}
+
+async function endOrphanLedgerLeg(db: Database, id: string, wf: string, now: Date): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    await lockRun(tx, wf);
+    // Read again under the lock: a new start of this run, or a stop of its schedule, may have come first.
+    const run = (await tx.query<{ status: string; schedule_id: string; run_date: string }>('select status, schedule_id, run_date::text as run_date from org.allowance_run where workflow_id = $1', [wf])).rows[0]!;
+    if (run.status === 'running') return false;
+    const leg = await tx.query<{ id: string; idempotency_key: string; to_party_id: string; state: string }>(
+      `select id, idempotency_key, to_party_id, state from ops.transfer where id = $1 and not (state = any($2::text[])) for update`,
+      [id, [...TERMINAL_STATES]],
+    );
+    const t = leg.rows[0];
+    if (!t) return false;
+    const status = await endByJournal(tx, t, RUN_STOPPED_END, now);
+    if (!status) return false;
+    const latest = await tx.query<{ seq: number | null }>('select max(seq) as seq from ops.workflow_marker where kind = $1 and subject_id = $2', [STARTED_KIND(run.run_date.slice(0, 10)), run.schedule_id]);
+    const attempt = latest.rows[0]?.seq ?? undefined;
+    await openCase(tx, { kind: LATE_LEG_CASE, dedupeKey: lateLegKey(wf, attempt), severity: 'high', payload: { workflowId: wf, attempt: attempt ?? null, transferKey: t.idempotency_key, status }, now });
+    return true;
   });
 }

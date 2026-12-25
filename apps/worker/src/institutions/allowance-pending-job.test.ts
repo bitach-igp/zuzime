@@ -122,8 +122,8 @@ async function market(o: { bound?: boolean }) {
   return { on, bank, app, job, jobs, built, payments, homeOf, school, student, leg, row, balance, PROVIDER, flags };
 }
 
-/** The reads of the allowance pass: the job's fee pass (T-2104) reads this market's stopped fee transfers whatever the flag and the binding say. */
-const allowanceReads = (calls: readonly (readonly unknown[])[]) => calls.filter(([sql]) => !String(sql).includes("kind = 'fee'"));
+/** The reads of the per-diem passes: the pending rows, and the legs with no row. The ledger passes (T-2176) and the fee pass (T-2104) read whatever the flag and the binding say. */
+const perDiemReads = (calls: readonly (readonly unknown[])[]) => calls.filter(([sql]) => /ap\.status = 'pending'|t\.note like/.test(String(sql)));
 
 describe('the allowance-pending job in the table (T-1294)', () => {
   it('is a `market` job on the module\'s own 5-minute cycle', async () => {
@@ -132,7 +132,7 @@ describe('the allowance-pending job in the table (T-1294)', () => {
     expect(m.job).toMatchObject({ name: 'allowance-pending', scope: 'market', everyMs: ALLOWANCE_PENDING_CYCLE_MS });
   });
 
-  it('with `wallet.perDiem` off it resolves no binding, reads no row and makes no vendor call, however often it runs', async () => {
+  it('with `wallet.perDiem` off it resolves no binding, reads no per-diem row and makes no vendor call, however often it runs', async () => {
     const m = await market({});
     const sc = await m.school();
     const st = await m.student(sc);
@@ -146,18 +146,18 @@ describe('the allowance-pending job in the table (T-1294)', () => {
     for (let i = 0; i < 3; i++) await expect(m.job!.run()).resolves.toEqual(ZERO);
     expect(resolved).not.toHaveBeenCalled();
     expect(bound).not.toHaveBeenCalled();
-    expect(allowanceReads(queries.mock.calls)).toEqual([]);
+    expect(perDiemReads(queries.mock.calls)).toEqual([]);
     expect(m.bank.calls).toBe(calls);
     expect((await m.row(sc.wf, st.party))?.status).toBe('pending');
     vi.restoreAllMocks();
   });
 
-  it('with the flag on and no per-diem binding it returns zeros, does not throw, and touches nothing', async () => {
+  it('with the flag on and no per-diem binding it returns zeros, does not throw, and reads no per-diem row', async () => {
     const m = await market({ bound: false });
     expect(m.built.registry.bindingFor('member-account', 'IL')).toBeUndefined();
     const queries = vi.spyOn(db, 'query');
     await expect(m.job!.run()).resolves.toEqual(ZERO);
-    expect(allowanceReads(queries.mock.calls)).toEqual([]);
+    expect(perDiemReads(queries.mock.calls)).toEqual([]);
     vi.restoreAllMocks();
   });
 });
@@ -199,6 +199,58 @@ describe('with the flag on and the simulator bound (T-1294)', () => {
     await m.leg(st, new Date(NOW.getTime() - ALLOWANCE_ATTEMPT_STALE_MS + 1));
     await expect(m.job!.run()).resolves.toEqual(ZERO);
     expect(await m.row(sc.wf, st.party)).toBeUndefined();
+  });
+});
+
+describe('the ledger rail (T-2176, TST-INS-003, TST-LED-001)', () => {
+  /** A ledger run of one student, and one ledger leg left open under a run that ended: neither has a journal. */
+  async function stoppedRuns(m: Awaited<ReturnType<typeof market>>) {
+    // A ledger run needs no banking: an institution, its schedule and the run row.
+    const made = async (status: 'running' | 'failed') => {
+      const [institutionId, scheduleId] = [uuidv7(NOW), uuidv7()];
+      await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institutionId]);
+      await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Weekly', 2500, 'USD', 'weekly', '[]', $3)`, [scheduleId, institutionId, uuidv7()]);
+      const wf = workflowId(scheduleId, '2026-12-11');
+      await db.query(`insert into org.allowance_run (workflow_id, schedule_id, run_date, status, member_count, total_minor, currency, started_at) values ($1, $2, '2026-12-11', $3, 1, 2500, 'USD', $4)`, [wf, scheduleId, status, AGO(5 * HOUR)]);
+      const party = uuidv7(NOW);
+      const key = transferKey(wf, party);
+      await m.app.services.transfers.create({ idempotencyKey: key, kind: 'allowance', toPartyId: party, amount: usd(2_500n) }, AGO(2 * HOUR));
+      return { wf, key };
+    };
+    const [running, ended] = [await made('running'), await made('failed')];
+    return async () => ({
+      run: (await db.query<{ status: string }>('select status from org.allowance_run where workflow_id = $1', [running.wf])).rows[0]!.status,
+      legs: [(await m.app.services.transfers.byKey(running.key))!.state, (await m.app.services.transfers.byKey(ended.key))!.state],
+    });
+  }
+  const DONE = { run: 'failed', legs: ['failed', 'failed'] };
+
+  it.each([
+    ['the flag off', { bound: true }, false],
+    ['no binding', { bound: false }, true],
+    ['the flag on and bound', { bound: true }, true],
+  ])('with %s one run ends and records what stopped attempts left, with no vendor call', async (_what, o, perDiem) => {
+    const m = await market(o);
+    const read = await stoppedRuns(m);
+    m.on.perDiem = perDiem;
+    const calls = m.bank.calls;
+    await expect(m.job!.run()).resolves.toEqual({ ...ZERO, recorded: 1, notSent: 1, closed: 1 });
+    expect(await read()).toEqual(DONE);
+    expect(m.bank.calls).toBe(calls);
+    await expect(m.job!.run()).resolves.toEqual(ZERO);
+  });
+
+  it.each([
+    ['the orphan sweep', 'left(t.idempotency_key', 'running'],
+    ['the run pass', "r.status = 'running' and r.started_at", 'recorded'],
+  ] as const)('a throw in %s still lets the other ledger pass run, and is rethrown', async (_what, part, other) => {
+    const m = await market({});
+    const read = await stoppedRuns(m);
+    const orig = db.query.bind(db);
+    vi.spyOn(db, 'query').mockImplementation(((sql: string, params?: unknown[]) => (sql.includes(part) ? Promise.reject(new Error('boom ledger')) : orig(sql, params))) as typeof db.query);
+    await expect(m.job!.run()).rejects.toThrow('boom ledger');
+    vi.restoreAllMocks();
+    expect(await read()).toEqual(other === 'running' ? { run: 'failed', legs: ['failed', 'created'] } : { run: 'running', legs: ['created', 'failed'] });
   });
 });
 

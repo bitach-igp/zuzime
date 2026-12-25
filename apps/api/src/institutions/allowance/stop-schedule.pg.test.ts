@@ -4,6 +4,8 @@
 // connection and cannot overlap them. The same with none parked.
 // T-2112 (REQ-INS-029): the stop beside the start of a per-diem payment, and two writers of one run row and of one payment row.
 // T-2118 (REQ-INS-029): the resume pass ending a `created` leg beside the submit of that leg.
+// T-2176 (REQ-INS-003): the worker taking a stopped ledger run beside the stop, a payment and a new start of that run. Its clock is years before every
+// other file's, so its passes read only the rows of this block.
 // Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and TEST_PG_URL_APP (`club_app`: the code under test) both name a migrated
 // Postgres 16. Every party and key is random per run.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -28,9 +30,10 @@ import { allowanceRunHandlers } from '../allowance-runs.ts';
 import { InstitutionCredit } from '../credit.ts';
 import { KybGate } from '../kyb-gate.ts';
 import { InstitutionKyb } from '../kyb.ts';
-import { PostgresAllowanceActivities } from './activities.ts';
-import { resumePendingAllowances } from './resume.ts';
-import { preview, transferKey, type Preview } from './workflow.ts';
+import { ALLOWANCE_ATTEMPT_STALE_MS, PostgresAllowanceActivities } from './activities.ts';
+import { sweepOrphanLedgerLegs } from './orphan-legs.ts';
+import { closeStoppedLedgerRuns, resumePendingAllowances } from './resume.ts';
+import { AttemptSuperseded, preview, transferKey, type Preview } from './workflow.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
@@ -47,6 +50,12 @@ const PAYMENT_INSERT = /insert into org\.allowance_payment/;
 /** A transfer's row lock: an event's own, and the stop's over the schedule's open transfers. */
 const EVENT_LOCK = /from ops\.transfer where id = \$1 for update/;
 const OPEN_LOCK = /from ops\.transfer where kind = 'allowance' .* order by id for update/;
+/** The run lock: a start's, a ledger payment's and the worker's. */
+const RUN_LOCK = /hashtextextended\('allowance-run:'/;
+/** A ledger payment's read of the institution's money, inside its posting transaction and before its journal. */
+const POSTING = /a\.type = 'institution_master'/;
+const LONG_AGO = new Date('2001-01-01T00:00:00Z');
+const STALE = new Date(LONG_AGO.getTime() + ALLOWANCE_ATTEMPT_STALE_MS);
 
 /** Parks once, right after the first statement that matches was answered, until `release`. */
 function park(match: RegExp) {
@@ -97,11 +106,11 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
     await appDb?.close();
   });
 
-  const servicesOn = (db: Database) => {
+  const servicesOn = (db: Database, clock: Date = NOW) => {
     const [ledger, approvals, audit] = [new PostgresLedger(db), new ApprovalService(db), new AuditService(db)];
     const accounts = new AccountService(db, ledger);
     const credit = new InstitutionCredit(db, approvals, audit, new KybGate(new InstitutionKyb(db, approvals, audit)));
-    return { ledger, accounts, audit, credit, activities: new PostgresAllowanceActivities(db, ledger, accounts, approvals, new TransferService(db), credit, () => NOW) };
+    return { ledger, accounts, audit, credit, activities: new PostgresAllowanceActivities(db, ledger, accounts, approvals, new TransferService(db), credit, () => clock) };
   };
 
   /** An institution holding enough, a schedule of one student and its run as previewed. */
@@ -132,7 +141,7 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
       await s.activities.startRun(p);
       await s.activities.recordRun(p, 'failed', { failures: 1 });
     };
-    return { stop, start, pay, state, closedOver, scheduleId, student, key, p, activities: (db: Database) => servicesOn(db).activities };
+    return { stop, start, pay, state, closedOver, institutionId, scheduleId, student, key, p, activities: (db: Database) => servicesOn(db).activities };
   }
 
   const refusal = (e: unknown): string => (e as { reason?: string }).reason ?? (e as Error).message;
@@ -337,5 +346,162 @@ run('the stop of an allowance schedule on real Postgres', { timeout: 60_000 }, (
       await twoWriters(write(order[0]), PAYMENT_INSERT, write(order[1]), '%insert into org.allowance_payment%');
       expect((await owner.query('select status from org.allowance_payment where workflow_id = $1', [x.p.workflowId])).rows).toEqual([{ status: 'paid' }]);
     }
+  });
+
+  /** A started ledger run whose attempt is older than an attempt may take, seen from `STALE`. */
+  async function stoppedRun() {
+    const x = await seeded();
+    const at = (db: Database, clock: Date) => servicesOn(db, clock).activities;
+    const attempt = await at(owner, LONG_AGO).startRun(x.p);
+    // First in the pass's queue (a later call takes an earlier place), so the park holds this run's lock whatever an earlier round left.
+    await owner.query(`update org.allowance_run set started_at = timestamptz '1900-01-01' - (clock_timestamp() - timestamptz '1900-01-01') where workflow_id = $1`, [x.p.workflowId]);
+    const take = (db: Database) => closeStoppedLedgerRuns({ db }, STALE).then((r) => (r.closed.includes(x.p.workflowId) ? 'taken' : 'left'), refusal);
+    const payment = (db: Database, by = attempt) => at(db, LONG_AGO).payMember(x.p.workflowId, x.key, x.student, AMOUNT, by).then((v) => v.status as string, refusal);
+    /** The student's transfer as an attempt that ended before its journal left it. */
+    const submitted = async () => {
+      const transfers = new TransferService(owner);
+      const t = await transfers.create({ idempotencyKey: x.key, kind: 'allowance', toPartyId: x.student, amount: AMOUNT }, LONG_AGO);
+      await transfers.apply(t.id, 'submit', LONG_AGO);
+    };
+    const restart = (db: Database) => at(db, STALE).startRun(x.p).then((n) => `started ${n}`, refusal);
+    const row = async () => (await owner.query<{ status: string }>('select status from org.allowance_payment where workflow_id = $1', [x.p.workflowId])).rows.map((r) => r.status);
+    return { ...x, take, payment, submitted, restart, row };
+  }
+  const WAITS_FOR_RUN = '%pg_advisory_xact_lock%allowance-run:%';
+
+  it('a stop while the worker takes the run answers 409; after it the run has ended and the stop goes through', async () => {
+    const x = await stoppedRun();
+    await x.submitted();
+    const names = roundNames('t2176', 'worker');
+    const at = park(RUN_LOCK);
+    const taking = x.take(side(appDb, names.worker, at));
+    try {
+      await at.entered;
+      expect(await x.stop(appDb)).toBe('409 run_in_progress');
+    } finally {
+      at.release();
+    }
+    expect(await taking).toBe('taken');
+    expect(await x.stop(appDb)).toBe('stopped');
+    expect([await x.state(), await x.row()]).toEqual([{ active: false, run: 'failed', journals: 0, transfer: 'failed', audits: 1 }, ['failed']]);
+  });
+
+  it.each(['stop', 'sweep'] as const)('a stop against the orphan sweep on one open transfer, the %s first: it ends failed once, with one row', async (first) => {
+    const x = await stoppedRun();
+    await x.submitted();
+    await x.activities(owner).recordRun(x.p, 'failed', { failures: 1 });
+    // The pass's own count covers every run of this block's years, so this transfer is judged by who ended it.
+    const sweep = (db: Database) => sweepOrphanLedgerLegs({ db }, new Date(STALE.getTime() + 1)).then(() => 'swept', refusal);
+    const answers =
+      first === 'stop' ? await inTurn(x.stop, OPEN_LOCK, sweep, '%from ops.transfer where id = % for update%') : await inTurn(sweep, /from ops\.transfer where id = \$1 and not .* for update/, x.stop, '%from ops.transfer%order by id for update%');
+    expect(answers).toEqual(first === 'stop' ? ['stopped', 'swept'] : ['swept', 'stopped']);
+    expect([await x.state(), await x.row()]).toEqual([{ active: false, run: 'failed', journals: 0, transfer: 'failed', audits: 1 }, ['failed']]);
+    expect((await owner.query('select failure_code from ops.transfer where idempotency_key = $1', [x.key])).rows).toEqual([{ failure_code: first === 'stop' ? 'SCHEDULE_STOPPED' : 'RUN_STOPPED' }]);
+  });
+
+  it('a payment that has the run lock makes the worker wait: it is posted, and the run closes with it paid', async () => {
+    const x = await stoppedRun();
+    expect(await inTurn(x.payment, RUN_LOCK, x.take, WAITS_FOR_RUN)).toEqual(['paid', 'taken']);
+    expect([await x.state(), await x.row()]).toEqual([{ active: true, run: 'completed', journals: 1, transfer: 'settled', audits: 0 }, ['paid']]);
+  });
+
+  it('a worker that has the run lock makes the payment wait: nothing is posted for the attempt it took', async () => {
+    const x = await stoppedRun();
+    expect(await inTurn(x.take, RUN_LOCK, x.payment, WAITS_FOR_RUN)).toEqual(['taken', 'attempt_superseded']);
+    expect(await x.state()).toEqual({ active: true, run: 'failed', journals: 0, transfer: 'failed', audits: 0 });
+  });
+
+  it('a new start that has the run lock makes the worker wait: the run it works on is not taken', async () => {
+    const x = await stoppedRun();
+    await x.submitted();
+    expect(await inTurn(x.restart, RUN_LOCK, x.take, WAITS_FOR_RUN)).toEqual(['started 1', 'left']);
+    expect(await x.state()).toEqual({ active: true, run: 'running', journals: 0, transfer: 'submitted', audits: 0 });
+    // Ended, so no later pass of this file reads it.
+    await x.activities(owner).recordRun(x.p, 'failed', { failures: 1 });
+    await owner.query(`update ops.transfer set created_at = now() where idempotency_key = $1`, [x.key]);
+  });
+
+  /** `base`, held once right after a transaction that refused a superseded attempt has rolled back: its locks are gone, what it does next has not run. */
+  const heldAfterRefusal = (base: Database) => {
+    const at = park(/^superseded$/);
+    const db: Database = {
+      query: base.query,
+      transaction: (fn) =>
+        base.transaction(fn).catch(async (e: unknown) => {
+          if (e instanceof AttemptSuperseded) await at.after('superseded');
+          throw e;
+        }),
+    };
+    return { db, ...at };
+  };
+
+  it('a take, a new start, then both attempts on one key: the new one posts while the old one is refused, and the transfer is settled', async () => {
+    const x = await stoppedRun();
+    expect(await x.take(appDb)).toBe('taken');
+    expect(await x.restart(appDb)).toBe('started 1');
+    const names = roundNames('t2176', 'old', 'new');
+    const refused = heldAfterRefusal(side(appDb, names.old));
+    const older = x.payment(refused.db);
+    const at = park(POSTING);
+    let newer: Promise<string> | undefined;
+    try {
+      await refused.entered;
+      newer = x.payment(side(appDb, names.new, at), 1);
+      await at.entered;
+      refused.release();
+      // The old attempt waits for the new one's run lock, or has ended.
+      await Promise.race([older, waitForLockWait(owner, { like: WAITS_FOR_RUN, waiter: names.old, holder: names.new }).catch(() => undefined)]);
+    } finally {
+      refused.release();
+      at.release();
+      await Promise.allSettled([older, newer]);
+    }
+    expect([await older, await newer!]).toEqual(['attempt_superseded', 'paid']);
+    expect(await x.state()).toMatchObject({ journals: 1, transfer: 'settled' });
+    await x.activities(owner).recordRun(x.p, 'failed', { failures: 1 });
+  });
+
+  it('an old attempt refused after a new start leaves the transfer to that start, which pays it', async () => {
+    const x = await stoppedRun();
+    expect(await x.take(appDb)).toBe('taken');
+    expect(await x.restart(appDb)).toBe('started 1');
+    expect(await x.payment(appDb)).toBe('attempt_superseded');
+    expect(await x.state()).toMatchObject({ journals: 0, transfer: 'submitted' });
+    expect(await x.payment(appDb, 1)).toBe('paid');
+    expect(await x.state()).toMatchObject({ journals: 1, transfer: 'settled' });
+    await x.activities(owner).recordRun(x.p, 'failed', { failures: 1 });
+  });
+
+  it("while a payment posts it holds its transfer's row: an end of the transfer waits, then finds the journal", async () => {
+    const x = await stoppedRun();
+    const names = roundNames('t2176', 'pay', 'end');
+    const at = park(POSTING);
+    const paying = x.payment(side(appDb, names.pay, at));
+    let ending: Promise<string> | undefined;
+    try {
+      await at.entered;
+      const transfers = new TransferService(side(appDb, names.end));
+      const t = (await transfers.byKey(x.key))!;
+      const posted = async (tx: SqlClient) => {
+        if ((await tx.query('select 1 from ledger.journal where idempotency_key = $1', [`${x.key}:settle`])).rowCount > 0) throw new Error('posted');
+      };
+      ending = transfers.apply(t.id, 'fail', LONG_AGO, { failureCode: 'RUN_STOPPED', guard: posted }).then(() => 'ended', refusal);
+      await waitForLockWait(owner, { like: '%from ops.transfer where id = % for update%', waiter: names.end, holder: names.pay });
+    } finally {
+      at.release();
+      await Promise.allSettled([paying, ending]);
+    }
+    expect([await paying, await ending!]).toEqual(['paid', 'posted']);
+    expect(await x.state()).toMatchObject({ journals: 1, transfer: 'settled' });
+    await x.activities(owner).recordRun(x.p, 'completed');
+  });
+
+  it('the end of a refused attempt holds the run lock: a new start waits for it, and finds the transfer ended', async () => {
+    const x = await stoppedRun();
+    expect(await x.take(appDb)).toBe('taken');
+    expect(await inTurn(x.payment, /s\.seq > \$3::int/, x.restart, WAITS_FOR_RUN)).toEqual(['attempt_superseded', 'started 1']);
+    expect(await x.payment(appDb, 1)).toBe('run_stopped');
+    expect(await x.state()).toMatchObject({ journals: 0, transfer: 'failed' });
+    await x.activities(owner).recordRun(x.p, 'failed', { failures: 1 });
   });
 });

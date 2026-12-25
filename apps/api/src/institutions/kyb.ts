@@ -102,9 +102,9 @@ const SCREENING: readonly CheckKind[] = ['sanctions', 'pep'];
 
 /**
  * The institution's credit lock, held to the end of the transaction: a KYB decision, a run's start and a change of the credit limit
- * (credit.ts) take turns. It lives here because credit.ts builds on this file.
+ * (credit.ts) take turns. It lives here because credit.ts builds on this file. One lock whatever the letter case of the id.
  */
-export const lockCredit = (tx: SqlClient, institutionId: string) => tx.query(`select pg_advisory_xact_lock(hashtextextended('institution-credit:' || $1, 0))`, [institutionId]);
+export const lockCredit = (tx: SqlClient, institutionId: string) => tx.query(`select pg_advisory_xact_lock(hashtextextended('institution-credit:' || $1, 0))`, [institutionId.toLowerCase()]);
 
 export class InstitutionKyb {
   private readonly db: Database;
