@@ -12,7 +12,7 @@ import * as webBrowser from 'expo-web-browser';
 import { AppState, I18nManager, Platform, Settings } from 'react-native';
 import { Passkey } from 'react-native-passkey';
 import contactPicker from '../modules/contact-picker/index.ts';
-import { createBrowserSignIn } from './browser-sign-in.ts';
+import { phoneBrowserSignIn } from './browser-sign-in.ts';
 import { ScannerSheet } from './components/ScannerSheet.tsx';
 import { deviceLanguage } from './device-language.ts';
 import type { NativeBindings } from './native-bindings.ts';
@@ -33,7 +33,7 @@ export function nativeBindings(): NativeBindings | undefined {
   const contacts = nativeContactPicker(contactPicker, os === 'android' ? AppState : undefined);
   const device = nativeDevice({ device: deviceFacts, clipboard, camera: scanner, contacts }, os);
   const push = nativePush({ notifications, constants, store: secureInstallIdStore(secureStore) }, os);
-  const browserSignIn = createBrowserSignIn(webBrowser, crypto);
+  const browserSignIn = phoneBrowserSignIn(Platform, webBrowser, crypto);
   const language = deviceLanguage(os, { I18nManager, Settings });
-  return { secureStore, passkey, device, push, scanSheet, browserSignIn, ...(language ? { language } : {}) };
+  return { secureStore, passkey, device, push, scanSheet, ...(browserSignIn ? { browserSignIn } : {}), ...(language ? { language } : {}) };
 }
