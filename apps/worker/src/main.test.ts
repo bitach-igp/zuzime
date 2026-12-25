@@ -9,6 +9,7 @@ import type { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import { SOCIAL_FLOW_TOKEN_COLUMN } from '@zuz/api/auth/social-links';
 import { createPiiCipher } from '@zuz/api/crypto/pii';
+import { loadNoticeCopy, templatesFor } from '@zuz/api/notify/copy';
 import { OPT_OUT_COLUMN } from '@zuz/api/p2p/opt-out';
 import { createPgDatabase } from '@zuz/api/pg';
 import { dispatch } from '@zuz/api/server';
@@ -389,12 +390,14 @@ describe('simulators in production (T-0043)', () => {
 describe('delivery events wiring (T-1426)', () => {
   const SES_ARN = 'arn:aws:sns:il-central-1:123456789012:zuz-ses-events';
   const EUM_ARN = 'arn:aws:sns:il-central-1:123456789012:zuz-eum-sms-events';
+  // A bound provider's map names every template the copy has for its channel (T-2174).
+  const mapOf = (channel: 'email' | 'sms', value: unknown) => JSON.stringify(Object.fromEntries(templatesFor(loadNoticeCopy(), channel).map((name) => [name, value])));
   const awsEnv = (extra: Record<string, string> = {}) => ({
     ...env,
     PROVIDER_NOTIFY_EMAIL: 'ses', SES_REGION: 'il-central-1', SES_FROM: 'Zuz <club@zuz.example>', SES_CONFIGURATION_SET: 'zuz-email',
-    SES_TEMPLATES: '{"auth.otp":{"en":{"subject":"Code","html":"<p>{{code}}</p>"},"he":{"subject":"קוד","html":"<p>{{code}}</p>"}}}',
+    SES_TEMPLATES: mapOf('email', { en: { subject: 's', html: 'h' }, he: { subject: 's', html: 'h' } }),
     PROVIDER_NOTIFY_SMS: 'eum-sms', EUM_REGION: 'us-east-1', EUM_ORIGINATION_IDENTITY: 'pool-0123456789abcdef', EUM_CONFIGURATION_SET: 'zuz-sms',
-    EUM_SMS_TEMPLATES: '{"auth.otp":{"en":"Code {{code}}","he":"קוד {{code}}"}}',
+    EUM_SMS_TEMPLATES: mapOf('sms', { en: 't', he: 't' }),
     ...extra,
   });
   const bootApp = async (e: Record<string, string>) => {
