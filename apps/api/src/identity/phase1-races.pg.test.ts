@@ -108,7 +108,7 @@ run('T-1204 phase 1 race probes on real Postgres (two connections as club_app)',
     return (await Promise.allSettled([a, s])) as [PromiseSettledResult<A>, PromiseSettledResult<B>];
   };
   const count = async (sql: string, params: unknown[]): Promise<number> => (await admin.query<{ n: number }>(`select count(*)::int as n from ${sql}`, params)).rows[0]!.n;
-  const active = { findUser: async (partyId: string) => ({ partyId, phone: '', status: 'active' as const, roles: ['member'], createdAt: NOW.toISOString() }) };
+  const active = { findUser: async (partyId: string) => ({ partyId, phone: '', status: 'active' as const, roles: ['member'], createdAt: NOW.toISOString() }), getRestriction: async () => undefined };
   const qualification = (db: Database): QualificationService => new QualificationService({ db, pii, flags, audit: new AuditService(db), profiles: new RecipientProfileService({ db, pii, flags }), bases: ['idf_id'] });
   const pendingMember = async (): Promise<string> => {
     const party = uuidv7();

@@ -16,7 +16,7 @@ export interface NativeBindings {
   language?: string;
   /** The platform passkey API (T-1252): AuthenticationServices on iOS, Credential Manager on Android. */
   passkey: NativePasskeyModule;
-  /** The phone's device facts, location once, clipboard (T-1254), the code scanner (T-1922) and the picker of one contact number (T-1923). */
+  /** The phone's device facts, clipboard (T-1254), the code scanner (T-1922) and the picker of one contact number (T-1923). */
   device: Device;
   /** The phone's push token (T-1255): permission, the Expo token and its change event; the app registers it after sign-in. */
   push: PushSource;
