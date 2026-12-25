@@ -31,9 +31,6 @@ export interface PendingLoadStore {
   signOuts(): number;
   /** Removes the record only while it is the one under this key, so a late answer leaves a later record alone. */
   done(key: string): void;
-  /** Notes that a request is about to be made under this key; `posts` says how many have been since the record was last removed. */
-  posting(key: string): void;
-  posts(key: string): number;
 }
 
 const isText = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
@@ -70,7 +67,6 @@ export function createPendingLoadStore(): PendingLoadStore {
   let report: (error: Error) => void = () => undefined;
   /** Authoritative for the life of the app once set: a store that fails leaves the payment working from here. */
   let memory: string | undefined;
-  const posted = new Map<string, number>();
   const fail = (step: keyof typeof FAILED) => report(new Error(FAILED[step]));
   const raw = (): string => {
     if (memory !== undefined) return memory;
@@ -94,7 +90,6 @@ export function createPendingLoadStore(): PendingLoadStore {
   };
   let signOuts = 0;
   const remove = () => {
-    posted.clear();
     if (!put(NONE)) void secure?.deleteItemAsync(PENDING_LOAD_KEY).catch(() => fail('delete'));
   };
   return {
@@ -102,7 +97,6 @@ export function createPendingLoadStore(): PendingLoadStore {
       secure = next;
       report = onError;
       memory = undefined;
-      posted.clear();
     },
     read(partyId) {
       const held = raw();
@@ -123,11 +117,8 @@ export function createPendingLoadStore(): PendingLoadStore {
     },
     signOuts: () => signOuts,
     done(key) {
-      posted.delete(key);
       if (parse(raw())?.key === key) remove();
     },
-    posting: (key) => void posted.set(key, (posted.get(key) ?? 0) + 1),
-    posts: (key) => posted.get(key) ?? 0,
   };
 }
 
