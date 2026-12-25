@@ -1,5 +1,6 @@
 // M31 "Write to us" (T-1859, REQ-MKT-001): the member's help cases and a form for a new one. The list reads with the flag off too.
 import { useEffect, useMemo } from 'react';
+import { AppState } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
 import { subjectOf, useApi } from '../../src/api.ts';
 import { Banner, Button, Card, ListRow, Screen, Skeleton, TextField, Txt, type IconName, type TileTint } from '../../src/components/index.ts';
@@ -47,8 +48,14 @@ export function CasesView({ model }: { model: CasesModel }) {
   const router = useRouter();
   const support = useSupport();
   useEffect(() => {
+    const front = (state: string | null | undefined) => state !== 'background' && state !== 'inactive';
+    model.setForeground(front(AppState.currentState));
     model.start();
-    return () => model.stop();
+    const sub = AppState.addEventListener('change', (state) => model.setForeground(front(state)));
+    return () => {
+      sub.remove();
+      model.stop();
+    };
   }, [model]);
   const length = messageLength(s.text);
   return (

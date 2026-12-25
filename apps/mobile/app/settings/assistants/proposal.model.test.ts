@@ -152,9 +152,9 @@ const cardChange = (change?: Partial<Change>): MemberIntent => {
   return change ? { ...rest, change: { action: 'set_daily_limit', cardLast4: '0001', dailyLimit: usd('20000'), lockedByFunder: false, ...change } } : rest;
 };
 /** A card change with one field of `change` left out. */
-const without = (p: MemberIntent, field: 'dailyLimit'): MemberIntent => {
+const without = (p: MemberIntent, field: 'dailyLimit' | 'cardLast4'): MemberIntent => {
   const { [field]: _left, ...change } = p.change!;
-  return { ...p, change };
+  return { ...p, change: change as Change };
 };
 const unfreeze = (): MemberIntent => without(cardChange({ action: 'unfreeze' }), 'dailyLimit');
 const words = (w: { key: Parameters<typeof t>[0]; vars: Record<string, string> } | undefined, locale: 'en' | 'he') => (w ? t(w.key, locale, w.vars) : undefined);
@@ -929,5 +929,23 @@ describe('a proposal whose send ended (T-2107, TST-AGT-006)', () => {
   it('the line is in both languages', () => {
     expect(t('proposal.sendEnded', 'en')).toBe('This proposal can no longer be sent. You can ask your assistant for a new one.');
     expect(t('proposal.sendEnded', 'he')).toBe('אי אפשר יותר לשלוח את ההצעה הזו. אפשר לבקש מהעוזר הצעה חדשה.');
+  });
+});
+
+// A proposal's answer says nothing of the card's status: what it holds is what can be shown.
+describe('TST-CRD-009 a card proposal and its digits (T-2138)', () => {
+  it('with no digits in the answer, the card is your new card, in both languages', () => {
+    const open = without(unfreeze(), 'cardLast4');
+    const limit = without(cardChange({}), 'cardLast4');
+    expect(words(sentence(open, 'en'), 'en')).toBe('Unfreeze your new card');
+    expect(words(sentence(limit, 'en'), 'en')).toBe('Set the daily limit on your new card to $200.00');
+    expect(words(sentence(open, 'he'), 'he')).toBe('ביטול ההקפאה של הכרטיס החדש שלכם');
+    expect(words(sentence(limit, 'he'), 'he')).toContain('בכרטיס החדש שלכם');
+    expect(words(sentence(limit, 'he'), 'he')).toContain('200.00');
+  });
+
+  it('with digits in the answer, they are said', () => {
+    expect(words(sentence(cardChange({ action: 'unfreeze', cardLast4: '4242' }), 'en'), 'en')).toBe('Unfreeze your card ending 4242');
+    expect(words(sentence(cardChange({ cardLast4: '4242' }), 'en'), 'en')).toBe('Set the daily limit on your card ending 4242 to $200.00');
   });
 });
