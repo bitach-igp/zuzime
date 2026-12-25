@@ -73,6 +73,132 @@ describe('TST-PAY-008: the name others see', () => {
   });
 });
 
+// T-2168: what a name may be. Look-alike letters are written as escapes so a reader can tell them apart.
+describe('TST-PAY-008: a display name is a plain person\'s name (T-2168)', () => {
+  it.each([
+    ['one letter', 'A'],
+    ['two words', 'Ava Rose'],
+    ['three words', 'Dana Ben David'],
+    ['a hyphen and an apostrophe', "D'Arcy-Lee"],
+    ['a geresh', 'צ׳רלי'],
+    ['points on a Hebrew name', 'שָׂרָה'],
+    ['an accent', 'Zoé'],
+    ['an accent typed apart from its letter', 'Zoe\u0301'],
+    ['two marks on a letter', 'Aq\u0301\u0323'],
+    ['three marks on a Hebrew letter', '\u05D9\u05B4\u05E9\u05BC\u05B8\u05C2\u05E9\u05DB\u05B8\u05E8'], // Issachar, pointed
+    ['a name that starts like the club\'s', 'Zuzana'],
+    ['a name that starts like the club\'s, with a mark', 'Zuz\u0301ana'],
+    ['an apostrophe before an s that does not end the word', "Zuz'sana"],
+    ['a name that ends like a reserved word', 'Steam'],
+    ['a name that starts like a reserved word', 'Teamo'],
+    ['two words, one of which starts like the club\'s', 'Zu Zana'],
+    ['a Hebrew name that holds the club\'s letters', 'מזוזה'],
+    ['a Hebrew nickname with a geresh', '\u05D6\u05F3\u05D5\u05D6\u05F3\u05D5'], // Zhuzhu
+    ['a Hebrew nickname with an apostrophe', '\u05D6\'\u05D5\u05D6\'\u05D5'],
+    ['a Hebrew nickname with a curly apostrophe', '\u05D6\u2019\u05D5\u05D6\u2019\u05D5'],
+  ])('takes %s', (_what, firstName) => {
+    expect(parseName({ firstName, lastName: 'Example' })).toEqual({ firstName: firstName.normalize('NFC'), lastInitial: 'E' });
+  });
+
+  it('takes a name whose first word and last initial only look like a reserved word together', () => {
+    expect(parseName({ firstName: 'Téa', lastName: 'Moreno' })).toEqual({ firstName: 'Téa', lastInitial: 'M' });
+  });
+
+  it.each([
+    ['\u05D6\u05DF', '\u05D6\u05D4\u05D1\u05D9'], // Zan Zahavi
+    ['\u05D1\u05DF \u05D6\u05DF', '\u05D6\u05D4\u05D1\u05D9'],
+  ])('takes %s with a last name whose initial follows the final nun', (firstName, lastName) => {
+    expect(parseName({ firstName, lastName })).toEqual({ firstName, lastInitial: '\u05D6' });
+  });
+
+  it.each([
+    ['a blank-looking letter', '\u3164'],
+    ['two blank-looking letters', '\u115F\u1160'],
+    ['the halfwidth blank letter', '\uFFA0'],
+    ['a blank letter inside a name', 'Av\u3164i'],
+    ['a mark that draws nothing', 'Av\u034Fi'],
+    ['three marks on a letter', 'Aq\u0301\u0323\u0302'],
+    ['four marks on a Hebrew letter', '\u05E9\u05BC\u05C1\u05B8\u05BD'],
+    ['a mark on no letter', 'Avi -\u0301'],
+    ['four words', 'Ava Rose Lee Kim'],
+  ])('refuses %s', (_what, firstName) => {
+    expect(() => parseName({ firstName })).toThrow(expect.objectContaining({ code: 'VALIDATION_FAILED', extra: { field: 'firstName' } }));
+  });
+
+  it('refuses a blank-looking letter or too many marks in a last name', () => {
+    for (const lastName of ['\u3164', 'q\u0301\u0323\u0302']) expect(() => parseName({ firstName: 'Avi', lastName })).toThrow(expect.objectContaining({ code: 'VALIDATION_FAILED', extra: { field: 'lastName' } }));
+  });
+
+  it.each([
+    ['the club\'s name', 'Zuz'],
+    ['the club\'s name in capitals', 'ZUZ'],
+    ['spelled apart', 'z u z'],
+    ['with hyphens', 'Z-u-Z'],
+    ['with dots', 'Z.u.Z'],
+    ['with a mark', 'Zúz'],
+    ['in Hebrew', 'זוז'],
+    ['in Hebrew with points', 'זוּז'],
+    ['in Hebrew with a final nun for a vav', 'ז\u05DFז'],
+    ['inside a longer name', 'The Zuz'],
+    ['with apostrophes inside', "Z'u\u2019z"],
+    ['with a possessive', "Zuz's"],
+    ['with a curly possessive', 'Zuz\u2019s'],
+    ['team with a possessive', "Team's"],
+    ['support with a possessive in capitals', "SUPPORT'S"],
+    ['with a possessive in a Cyrillic letter', "Zuz'\u0455"],
+    ['in Hebrew with a geresh inside', '\u05D6\u05F3\u05D5\u05D6'],
+    ['in Hebrew spelled apart with a final nun', '\u05D6 \u05DF \u05D6'],
+    ['in Hebrew with a final nun and a geresh inside', '\u05D6\u05DF\u05F3\u05D6'],
+    ['team in Hebrew split after a final nun', '\u05E6\u05D5\u05DF \u05EA'],
+    ['with a Greek upsilon', 'Z\u03C5z'],
+    ['with Greek capital zetas', '\u0396U\u0396'],
+    ['in fullwidth letters', '\uFF3A\uFF55\uFF5A'],
+    ['in mathematical letters', '\u{1D419}\u{1D42E}\u{1D433}'],
+    ['joined to a reserved word', 'ZuzTeam'],
+    ['support', 'Support'],
+    ['support with Cyrillic letters', 'Su\u0440\u0440\u043Ert'],
+    ['team', 'Team'],
+    ['team in small capitals', '\u1D1B\u1D07\u1D00\u1D0D'],
+    ['security', 'Security'],
+    ['security with Cyrillic letters', '\u0405\u0435\u0441urity'],
+    ['support in Hebrew', 'תמיכה'],
+    ['team in Hebrew', 'צוות'],
+    ['team in Hebrew with a double vav', 'צ\u05F0ת'],
+    ['security in Hebrew', 'אבטחה'],
+    ['the club\'s team in Hebrew', 'צוות זוז'],
+    ['the club\'s support in Hebrew', 'התמיכה של זוז'],
+    ['team with its Hebrew article', 'הצוות'],
+  ])('refuses %s, saying only to choose another', (_what, firstName) => {
+    expect(() => parseName({ firstName })).toThrow(expect.objectContaining({ code: 'VALIDATION_FAILED', message: 'choose another name', extra: { field: 'firstName' } }));
+  });
+
+  it('refuses the club\'s name spelled with the last initial', () => {
+    expect(() => parseName({ firstName: 'Zu', lastName: 'Zed' })).toThrow('choose another name');
+    // A final nun that does not end a longer word still reads as a vav beside the initial.
+    for (const firstName of ['\u05D6 \u05DF', '\u05D6\u05DF\u05D6\u05D6\u05D5']) expect(() => parseName({ firstName, lastName: '\u05D6' })).toThrow('choose another name');
+  });
+
+  it('answers a refused name 422 over HTTP and stores nothing', async () => {
+    const before = (await call('noa', 'GET')).body;
+    const r = await call('noa', 'PATCH', { firstName: 'Zuz', lastName: 'Support' });
+    expect(r.body).toMatchObject({ status: 422, code: 'VALIDATION_FAILED', field: 'firstName' });
+    expect((await call('noa', 'GET')).body).toEqual(before);
+  });
+
+  it('reads a stored name that breaks the rule as no name set', async () => {
+    const s = app.services;
+    const stored: [string, string | undefined][] = [['Zuz', 'S'], ['\u3164', undefined], ['Ava Rose Lee Kim', undefined], ['Zu', 'Z'], ['Avi', '\u3164'], ['Aq\u0301\u0323\u0302', undefined]];
+    const ids: string[] = [];
+    for (const [first, initial] of stored) {
+      const id = await signedUp(s.identity, uuidv7(NOW));
+      await db.query('insert into identity.member_display_name (party_id, first_name, last_initial, updated_at) values ($1, $2, $3, $4)', [id, s.pii.seal(first, 'identity.member_display_name.first_name'), initial ? s.pii.seal(initial, 'identity.member_display_name.last_initial') : null, NOW]);
+      ids.push(id);
+    }
+    for (const id of ids) expect(await s.displayNames.get(id)).toEqual({});
+    expect([...(await s.displayNames.getMany(ids)).values()]).toEqual(ids.map(() => ({})));
+  });
+});
+
 // T-0776: a funder's membership list reads the names of the members they pay for in one query, and answers
 // byte for byte what it answered when it read them one by one. Expectations are written out, not computed by
 // the code under test (the old code's own `get` is the oracle for `getMany`).
