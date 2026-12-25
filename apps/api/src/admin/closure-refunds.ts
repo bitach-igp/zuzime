@@ -67,7 +67,7 @@ const inTransaction = (tx: SqlClient): Database => ({ query: tx.query, transacti
  * Whether the text has what could be an account number: an Israeli IBAN by its shape, right or mistyped; any IBAN with a right check number
  * that ends where a written group does, whatever parts its groups; or a card number.
  */
-function readsAsAccount(text: string): boolean {
+export function readsAsAccount(text: string): boolean {
   const groups = text.toUpperCase().split(/[^\p{L}\p{N}]+/u);
   const compact = groups.join('');
   if (/IL\d{21}/.test(compact) || maskCards(text) !== text) return true;
@@ -82,7 +82,7 @@ function readsAsAccount(text: string): boolean {
   });
 }
 
-const isDay = (v: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString().startsWith(v);
+export const isDay = (v: string): boolean => /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v)) && new Date(v).toISOString().startsWith(v);
 
 /** The request body as a proposal, checked for shape. */
 function parseProposal(body: unknown): Proposal {
