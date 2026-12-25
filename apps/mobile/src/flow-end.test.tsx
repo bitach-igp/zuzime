@@ -99,7 +99,7 @@ function app(api: Api, opts: { start?: string; locale?: Locale; scan?: string; c
   const router: Router = { push: (h) => move(() => memory.push(h)), replace: (h) => move(() => memory.replace(h)), back: () => move(() => memory.back()), finish: (h) => move(() => memory.finish(h)) };
   const session = memorySession('device-1');
   session.signIn({ accessToken: `x.${btoa(JSON.stringify({ sub: opts.me ?? ME }))}.y`, refreshToken: 'rt', accessExpiresAt: '2030-01-01T00:00:00Z' });
-  const device = fakeDevice({}, undefined, opts.scan ? { scan: { status: 'granted', payload: opts.scan } } : {});
+  const device = fakeDevice({}, opts.scan ? { scan: { status: 'granted', payload: opts.scan } } : {});
   const opener = { openURL: async () => undefined, openSettings: async () => undefined };
   const pages: Record<string, () => ReactElement> = { '/pay': PayHomeScreen, '/pay/recipient': RecipientScreen, '/pay/amount': AmountScreen, '/pay/confirm': ConfirmScreen, '/pay/request': RequestScreen, '/pay/split': SplitScreen };
   // T-1933: the screens need the per-diem service. A member with no per-diem: nothing of it shows, and no send is held up.

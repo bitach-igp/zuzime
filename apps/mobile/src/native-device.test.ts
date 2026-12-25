@@ -1,12 +1,12 @@
-// T-1254 (TST-ESIM-001): the phone's device facts, location and clipboard behind the `Device` seam. The three native modules are fakes
-// that record what they are asked; nothing here loads expo-device, expo-location or expo-clipboard.
+// T-1254 (TST-ESIM-001): the phone's device facts and clipboard behind the `Device` seam. The two native modules are fakes
+// that record what they are asked; nothing here loads expo-device or expo-clipboard.
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { supportsOneTapInstall } from './device.ts';
+import { describe, expect, it } from 'vitest';
+import { fakeDevice, supportsOneTapInstall } from './device.ts';
 import { nativeBindings } from './native-bindings.ts';
-import { nativeClipboard, nativeDevice, nativeDeviceInfo, nativeLocation, type ClipboardModule, type DeviceFactsModule, type LocationModule } from './native-device.ts';
+import { nativeClipboard, nativeDevice, nativeDeviceInfo, type ClipboardModule, type DeviceFactsModule } from './native-device.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const read = (rel: string) => readFileSync(path.resolve(here, rel), 'utf8');
@@ -70,96 +70,6 @@ describe('nativeDeviceInfo (TST-ESIM-001 a)', () => {
   });
 });
 
-type Perm = { status: 'granted' | 'denied' | 'undetermined' };
-function fakeLocation(opts: { permission?: Perm | Error; services?: boolean | Error; fix?: unknown; hang?: boolean } = {}) {
-  const calls: string[] = [];
-  const fix = opts.fix === undefined ? { coords: { latitude: 31.77, longitude: 35.21, accuracy: 12 } } : opts.fix;
-  const module = {
-    Accuracy: { High: 4 },
-    requestForegroundPermissionsAsync: async () => {
-      calls.push('permission');
-      if (opts.permission instanceof Error) throw opts.permission;
-      return opts.permission ?? { status: 'granted' };
-    },
-    hasServicesEnabledAsync: async () => {
-      calls.push('services');
-      if (opts.services instanceof Error) throw opts.services;
-      return opts.services ?? true;
-    },
-    getCurrentPositionAsync: (o: unknown) => {
-      calls.push(`fix:${JSON.stringify(o)}`);
-      if (opts.hang) return new Promise(() => undefined);
-      return fix instanceof Error ? Promise.reject(fix) : Promise.resolve(fix);
-    },
-    // Present on the real module and never to be called.
-    requestBackgroundPermissionsAsync: async () => void calls.push('BACKGROUND'),
-    startLocationUpdatesAsync: async () => void calls.push('UPDATES'),
-    watchPositionAsync: async () => void calls.push('WATCH'),
-    getLastKnownPositionAsync: async () => void calls.push('LAST_KNOWN'),
-  };
-  return { module: module as unknown as LocationModule, calls };
-}
-
-const FIX_CALL = 'fix:{"accuracy":4}';
-
-describe('location.requestOnce (TST-ESIM-001 b)', () => {
-  afterEach(() => vi.useRealTimers());
-
-  it('permission granted gives one fix with its accuracy', async () => {
-    const { module, calls } = fakeLocation();
-    expect(await nativeLocation(module).requestOnce()).toEqual({ status: 'granted', position: { lat: 31.77, lng: 35.21, accuracyM: 12 } });
-    expect(calls).toEqual(['permission', 'services', FIX_CALL]);
-  });
-
-  it('denied, or never answered, is `denied` and no fix is asked for', async () => {
-    for (const status of ['denied', 'undetermined'] as const) {
-      const { module, calls } = fakeLocation({ permission: { status } });
-      expect(await nativeLocation(module).requestOnce()).toEqual({ status: 'denied' });
-      expect(calls).toEqual(['permission']);
-    }
-  });
-
-  it('services off is `unavailable` without asking for a fix', async () => {
-    const { module, calls } = fakeLocation({ services: false });
-    expect(await nativeLocation(module).requestOnce()).toEqual({ status: 'unavailable' });
-    expect(calls).not.toContain(FIX_CALL);
-  });
-
-  it('a module error, no fix, or a fix without an accuracy is `unavailable`, never a throw', async () => {
-    const cases = [{ permission: new Error('boom') }, { services: new Error('boom') }, { fix: new Error('E_LOCATION_UNAVAILABLE') }, { fix: null }, { fix: { coords: { latitude: 1, longitude: 2, accuracy: null } } }];
-    for (const opts of cases) expect(await nativeLocation(fakeLocation(opts).module).requestOnce()).toEqual({ status: 'unavailable' });
-  });
-
-  it('a fix that never comes is `unavailable` after 15 s', async () => {
-    vi.useFakeTimers();
-    const pending = nativeLocation(fakeLocation({ hang: true }).module).requestOnce();
-    let settled = false;
-    void pending.then(() => (settled = true));
-    await vi.advanceTimersByTimeAsync(14_999);
-    expect(settled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(await pending).toEqual({ status: 'unavailable' });
-  });
-
-  it('caches nothing: two calls ask the module twice', async () => {
-    const f = fakeLocation();
-    const location = nativeLocation(f.module);
-    await location.requestOnce();
-    await location.requestOnce();
-    expect(f.calls.filter((c) => c === 'permission')).toHaveLength(2);
-    expect(f.calls.filter((c) => c === FIX_CALL)).toHaveLength(2);
-  });
-
-  it('never asks for background permission, updates, a watch or a stale fix', async () => {
-    for (const opts of [{}, { permission: { status: 'denied' as const } }, { services: false }, { fix: new Error('x') }]) {
-      const f = fakeLocation(opts);
-      await nativeLocation(f.module).requestOnce();
-      for (const never of ['BACKGROUND', 'UPDATES', 'WATCH', 'LAST_KNOWN']) expect(f.calls).not.toContain(never);
-    }
-    expect(read('./native-device.ts')).not.toMatch(/Background|watchPosition|LastKnown|startLocationUpdates/);
-  });
-});
-
 describe('clipboard.copy (TST-ESIM-001 c)', () => {
   it('writes the text and nothing else', async () => {
     const calls: unknown[][] = [];
@@ -177,12 +87,19 @@ describe('clipboard.copy (TST-ESIM-001 c)', () => {
 describe('nativeDevice (TST-ESIM-001 d)', () => {
   const camera = { scanOnce: async () => ({ status: 'cancelled' as const }) };
   const contacts = { pickOne: async () => ({ status: 'cancelled' as const }) };
-  const device = nativeDevice({ device: fakeFacts(), location: fakeLocation().module, clipboard: { setStringAsync: async () => true } as unknown as ClipboardModule, camera, contacts }, 'android');
+  const device = nativeDevice({ device: fakeFacts(), clipboard: { setStringAsync: async () => true } as unknown as ClipboardModule, camera, contacts }, 'android');
 
-  it('is the Device seam: info, location and clipboard', () => {
+  it('is the Device seam: info, clipboard, camera and contacts, and nothing else (T-2200)', () => {
+    expect(Object.keys(device).sort()).toEqual(['camera', 'clipboard', 'contacts', 'info']);
     expect(device.info.platform).toBe('android');
-    expect(typeof device.location.requestOnce).toBe('function');
     expect(typeof device.clipboard.copy).toBe('function');
+  });
+
+  it('the test double has the same members, the camera and contacts only when a test gives an answer (T-2200)', async () => {
+    expect(Object.keys(fakeDevice()).sort()).toEqual(['clipboard', 'copied', 'info']);
+    const full = fakeDevice({}, { scan: { status: 'cancelled' }, contact: { status: 'denied' } });
+    expect(Object.keys(full).sort()).toEqual(['camera', 'clipboard', 'contacts', 'copied', 'info']);
+    expect([await full.camera?.scanOnce(), await full.contacts?.pickOne()]).toEqual([{ status: 'cancelled' }, { status: 'denied' }]);
   });
 
   it('has the camera (T-1922) and the contact picker (T-1923) it is given', () => {
@@ -235,9 +152,9 @@ describe('only the bindings file imports the contact picker module (T-1923)', ()
 });
 
 describe('the import rule', () => {
-  const MODULES = ['expo-device', 'expo-location', 'expo-clipboard'];
+  const MODULES = ['expo-device', 'expo-clipboard'];
 
-  it('native-device.ts imports only types from the three modules; only native-bindings.native.ts imports the code', () => {
+  it('native-device.ts imports only types from the two modules; only native-bindings.native.ts imports the code', () => {
     const own = read('./native-device.ts');
     for (const m of MODULES) {
       const lines = own.split('\n').filter((l) => l.includes(`from '${m}'`));
@@ -246,6 +163,6 @@ describe('the import rule', () => {
     }
     const native = read('./native-bindings.native.ts');
     for (const m of MODULES) expect(native).toMatch(new RegExp(`import \\* as \\w+ from '${m}'`));
-    for (const f of ['native-bindings.ts', 'device.ts', 'web-device.ts', 'native-passkeys.ts', '../app/_layout.tsx']) expect(read(f)).not.toMatch(/from 'expo-(device|location|clipboard)'/);
+    for (const f of ['native-bindings.ts', 'device.ts', 'web-device.ts', 'native-passkeys.ts', '../app/_layout.tsx']) expect(read(f)).not.toMatch(/from 'expo-(device|clipboard)'/);
   });
 });
