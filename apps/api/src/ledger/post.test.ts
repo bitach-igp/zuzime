@@ -345,3 +345,86 @@ describe('PostgresLedger last step of the posting transaction (T-2113)', () => {
     expect((await ledger.reverse(j.id, 'last-throw-1:reverse')).reversesId).toBe(j.id);
   });
 });
+
+describe('PostgresLedger.reverse() while the wallets hold the amount (T-2150)', () => {
+  const count = async (table: 'journal' | 'posting') => Number((await db.query<{ n: string }>(`select count(*)::text as n from ledger.${table}`)).rows[0]!.n);
+  let n = 0;
+  const account = async (type: 'wallet' | 'partner_settlement') => {
+    const id = uuidv7();
+    await db.query(`insert into ledger.account (id, owner_party_id, type, currency, normal_side) values ($1, $2, $3, 'USD', $4)`, [id, type === 'wallet' ? uuidv7() : null, type, type === 'wallet' ? 'C' : 'D']);
+    return id;
+  };
+  const move = (from: string, to: string, amount: bigint) => ledger.post({ idempotencyKey: `held-${++n}`, kind: 'adjustment', postings: [{ accountId: from, currency: 'USD', amountMinor: amount }, { accountId: to, currency: 'USD', amountMinor: -amount }] });
+  /** A wallet that was given 500 by the journal to reverse. */
+  async function given() {
+    const [partner, mine] = [await account('partner_settlement'), await account('wallet')];
+    const j = await move(partner, mine, 500n);
+    return { partner, mine, id: j.id };
+  }
+
+  it('refuses one minor unit short with what is available, writes nothing, and posts at exactly the amount', async () => {
+    const f = await given();
+    await move(f.mine, f.partner, 1n);
+    const before = [await count('journal'), await count('posting'), await ledger.balance(f.mine, 'USD'), await ledger.balance(f.partner, 'USD')];
+    let calls = 0;
+    await expect(ledger.reverse(f.id, `${f.id}:r`, { walletsMustHold: true, last: async () => { calls++; } })).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS', message: 'The wallet no longer holds the amount', extra: { available: '499', currency: 'USD' } });
+    expect([await count('journal'), await count('posting'), await ledger.balance(f.mine, 'USD'), await ledger.balance(f.partner, 'USD')]).toEqual(before);
+    expect(calls).toBe(0);
+    await move(f.partner, f.mine, 1n);
+    const r = await ledger.reverse(f.id, `${f.id}:r`, { walletsMustHold: true });
+    expect(r.reversesId).toBe(f.id);
+    expect(r.postings.reduce((s, x) => s + x.amountMinor, 0n)).toBe(0n);
+    expect(await ledger.balance(f.mine, 'USD')).toBe(0n);
+  });
+
+  it('a repeat under the same key answers the first journal, whatever the wallet holds now', async () => {
+    const f = await given();
+    const first = await ledger.reverse(f.id, `${f.id}:r`, { walletsMustHold: true });
+    await move(f.mine, f.partner, 5n);
+    expect((await ledger.reverse(f.id, `${f.id}:r`, { walletsMustHold: true })).id).toBe(first.id);
+  });
+
+  it('two reversals of one key at once run the guard once and answer one journal', async () => {
+    const f = await given();
+    let calls = 0;
+    const once = () => ledger.reverse(f.id, `${f.id}:r`, { walletsMustHold: true, guard: async () => { calls++; } });
+    const [a, b] = await Promise.all([once(), once()]);
+    expect(b.id).toBe(a.id);
+    expect(calls).toBe(1);
+  });
+
+  it('without the check the reversal posts as before', async () => {
+    const f = await given();
+    await move(f.mine, f.partner, 500n);
+    await ledger.reverse(f.id, `${f.id}:r`);
+    expect(await ledger.balance(f.mine, 'USD')).toBe(500n);
+  });
+
+  it('club accounts are not checked', async () => {
+    const [a, b] = [await account('partner_settlement'), await account('partner_settlement')];
+    const j = await move(a, b, 80n);
+    await move(b, a, 80n);
+    const r = await ledger.reverse(j.id, `${j.id}:r`, { walletsMustHold: true });
+    expect(r.reversesId).toBe(j.id);
+    expect(await ledger.balance(a, 'USD')).toBe(-80n);
+  });
+
+  it('inside a transaction of the caller a refusal undoes only the reversal, and a success commits with it', async () => {
+    const f = await given();
+    await move(f.mine, f.partner, 1n);
+    const mark = (tx: SqlClient, key: string) => tx.query(`insert into ledger.journal (id, idempotency_key, kind, effective_at) values ($1, $2, 'mark', now())`, [uuidv7(), key]);
+    const marks = async (key: string) => (await db.query('select 1 from ledger.journal where idempotency_key = $1', [key])).rows.length;
+    await db.transaction(async (tx) => {
+      await mark(tx, `${f.id}:mark`);
+      await expect(ledger.reverse(f.id, `${f.id}:r`, { walletsMustHold: true, within: tx })).rejects.toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
+    });
+    expect([await marks(`${f.id}:mark`), await marks(`${f.id}:r`)]).toEqual([1, 0]);
+    await move(f.partner, f.mine, 1n);
+    const failure = new Error('the caller fails after the reversal');
+    await expect(db.transaction(async (tx) => {
+      await ledger.reverse(f.id, `${f.id}:r`, { walletsMustHold: true, within: tx });
+      throw failure;
+    })).rejects.toBe(failure);
+    expect([await marks(`${f.id}:r`), await ledger.balance(f.mine, 'USD')]).toEqual([0, -500n]);
+  });
+});

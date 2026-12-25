@@ -68,6 +68,7 @@ const side = (base: Database, name: string, after?: (sql: string, params?: reado
 });
 const FOR_UPDATE = /from ops\.transfer where id = \$1 for update/;
 const ON_ROW = '%from ops.transfer where id = $1 for update%';
+const ON_WALLET = '%pg_advisory_xact_lock(hashtextextended($1, 0))%';
 const stopped = new Error('the process stopped');
 
 run('TST-LED-001: a correction and a refund of the load take turns on real Postgres (T-2013)', { timeout: TEST_MS }, () => {
@@ -132,7 +133,7 @@ run('TST-LED-001: a correction and a refund of the load take turns on real Postg
   const refusedWith = (words: string) => ({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', message: expect.stringContaining(words) as unknown } });
 
   /** `first` holds the row of the load after its lock, the `nth` it takes; `second` is seen waiting for it; then both run on. */
-  async function turns<A, B>(loadId: string, first: (db: Database) => Promise<A>, second: (db: Database) => Promise<B>, nth = 1): Promise<[PromiseSettledResult<A>, PromiseSettledResult<B>]> {
+  async function turns<A, B>(loadId: string, first: (db: Database) => Promise<A>, second: (db: Database) => Promise<B>, nth = 1, like = ON_ROW): Promise<[PromiseSettledResult<A>, PromiseSettledResult<B>]> {
     const names = roundNames('t2013', 'first', 'second');
     let taken = 0;
     const p = park((sql, params) => FOR_UPDATE.test(sql) && params?.[0] === loadId && (taken += 1) === nth);
@@ -143,7 +144,7 @@ run('TST-LED-001: a correction and a refund of the load take turns on real Postg
       await Promise.race([p.entered, one.then(() => { throw new Error('answered before it had the row of the load'); })]);
       two = second(side(appDb, names.second));
       two.catch(() => undefined);
-      await waitForLockWait(owner, { like: ON_ROW, waiter: names.second, holder: names.first });
+      await waitForLockWait(owner, { like, waiter: names.second, holder: names.first });
     } finally {
       p.release();
       await Promise.allSettled([one, two]);
@@ -178,7 +179,8 @@ run('TST-LED-001: a correction and a refund of the load take turns on real Postg
     const l = await m.load(80_000n);
     const correct = await approved(l);
     await seed.services.transfers.create({ idempotencyKey: l.refund, kind: 'refund', fromPartyId: m.party, amount: money(80_000n, 'ILS') }, NOW);
-    const [closed, correction] = first === 'submit' ? await turns(l.id, m.close, correct) : (await turns(l.id, correct, m.close)).reverse();
+    // A correction that takes from the wallet holds its lock (T-2150), so the closure behind it waits there, before it reaches the row.
+    const [closed, correction] = first === 'submit' ? await turns(l.id, m.close, correct) : (await turns(l.id, correct, m.close, 1, ON_WALLET)).reverse();
     expect(closed).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
     expect(correction).toMatchObject(refusedWith('A refund of this load'));
     expect(await ending(l)).toEqual(REFUNDED);

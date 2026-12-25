@@ -15,6 +15,9 @@
 // The journals of a load (T-2013) are not corrected while a refund of that load is under way or once it was made (wallet/load-refunds.ts). The
 // load's row is the turn: a correction holds it and only reads the refund, never waiting for the refund's row; the create of a closure's refund
 // takes the load's row, and its submit the refund's row, then the load's. Each looks there at what the other committed.
+// A correction that takes from a member's wallet is posted only while the wallet holds the amount (T-2150). The second approval and the
+// reversal are one transaction: when the wallet is short the approval is not recorded either, so the request stays open. Its row is locked
+// first, then the `wallet:{id}` locks of the wallets taken from, then the locks above in their order.
 // Finance lists every correction with its state (T-1808).
 import { DomainError, isUuidShape, type Currency } from '@zuz/domain';
 import { requireStaff } from '../admin/staff-token.ts';
@@ -250,9 +253,27 @@ export class LedgerCorrections {
       await this.execute(req, by, now);
       return this.view(req);
     }
-    const after = await this.approvals.decide(approvalId, by, 'approve', now, { expectedKind: 'ledger_correction' });
-    if (after.status === 'approved') await this.execute(after, by, now);
-    return this.view(after);
+    return this.view(await this.decideAndExecute(approvalId, by, now));
+  }
+
+  /**
+   * One approval, and the reversal when it completes the set, in one transaction (T-2150). A wallet that does not hold the amount rolls
+   * both back. Every other refusal is thrown after the commit, so what it follows stands: the approval, which a repeat finishes, or the
+   * written expiry of the request.
+   */
+  private async decideAndExecute(approvalId: string, by: Approver, now: Date): Promise<ApprovalRequest> {
+    const out = await this.db.transaction(async (tx) => {
+      try {
+        const after = await this.approvals.decide(approvalId, by, 'approve', now, { expectedKind: 'ledger_correction', tx });
+        if (after.status === 'approved') await this.execute(after, by, now, tx);
+        return { after };
+      } catch (error) {
+        if (error instanceof DomainError && error.code === 'INSUFFICIENT_FUNDS') throw error;
+        return { error };
+      }
+    });
+    if ('error' in out) throw out.error;
+    return out.after;
   }
 
   /** Rejecting (the proposer withdrawing, or another finance user refusing) ends the request and executes nothing. */
@@ -292,16 +313,20 @@ export class LedgerCorrections {
     return req;
   }
 
-  /** Posts the reversal exactly once: the key is the approval's, so a replay finds its own journal. Only the execution that writes it writes the audit entry. */
-  private async execute(req: ApprovalRequest, by: Approver, now: Date): Promise<void> {
+  /**
+   * Posts the reversal exactly once: the key is the approval's, so a replay finds its own journal. Only the execution that writes it writes
+   * the audit entry. With `within`, the caller's transaction, everything is read and written there.
+   */
+  private async execute(req: ApprovalRequest, by: Approver, now: Date, within?: SqlClient): Promise<void> {
+    const db = within ?? this.db;
     const { journalId, reason } = req.payload as { journalId: string; reason: string };
     const key = reverseKey(req.id);
-    const existing = await this.db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key]);
+    const existing = await db.query<{ id: string }>('select id from ledger.journal where idempotency_key = $1', [key]);
     if (existing.rowCount && existing.rowCount > 0) return;
     // The rules are read and the reversal posted in one transaction, under the locks of the rules. A refusal posts nothing and leaves the
     // request approved with no reversal. A second execution that waited for a lock finds the first reversal, or is refused by a rule that reads
     // what the first one posted: either way there is one reversal.
-    const rules = (await rulesFor(this.db, journalId)) ?? [];
+    const rules = (await rulesFor(db, journalId)) ?? [];
     const guard = async (tx: SqlClient): Promise<void> => {
       for (const rule of rules) await rule.lock(tx);
       for (const rule of rules) await rule.require(tx);
@@ -309,7 +334,7 @@ export class LedgerCorrections {
     const entry = async (tx: SqlClient, reversalJournalId: string): Promise<void> => {
       await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'ledger_correction.execute', subject: `journal:${journalId}`, reason, before: { journalId, reversed: false }, after: { journalId, reversed: true, reversalJournalId }, payload: { approvalId: req.id, journalId, reversalJournalId, requestedBy: req.requestedBy } }, now, inTx(tx));
     };
-    await this.ledger.reverse(journalId, key, { effectiveAt: now, guard, last: entry });
+    await this.ledger.reverse(journalId, key, { effectiveAt: now, guard, last: entry, walletsMustHold: true, ...(within ? { within } : {}) });
   }
 
   private async view(req: ApprovalRequest): Promise<LedgerCorrection> {
