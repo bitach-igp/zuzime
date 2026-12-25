@@ -1543,12 +1543,26 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web') {
       closeSendKey: (key: string) => heard(server.api.closeSendKey(key)),
     };
     const sends = createPerDiemSends({ api, openSends: createOpenSends(d.store), session, locks: lock });
-    return { sends, session, close: handle.close, dead, owed, pay, screen: 1, open: true, confirmed: new Set<string>() };
+    /** Owed from before a restart, by members whose record this run has not read yet; `seen`: their payments at the restart. */
+    const unread = new Map<string, { base: number; key: string; seen: number }>();
+    return { sends, session, close: handle.close, dead, owed, unread, pay, screen: 1, open: true, confirmed: new Set<string>() };
   };
   type Tab = ReturnType<typeof load>;
   // A phone has one screen stack: every step of either tab is its own.
   const tabs: Tab[] = on === 'phone' ? [load()] : [load(), load()];
   const who = (t: Tab) => (t.session.accessToken() === jwt(OTHER) ? OTHER : MEMBER);
+  /** A run can know of an earlier run's send only from the signed-in member's record, once the store gives it. */
+  const read = (t: Tab) => {
+    // As the layout does at the start of a run and at a sign-in.
+    t.sends.refresh();
+    if (d.fault.read) return;
+    for (const [paid, was] of t.unread) {
+      if (!paid.startsWith(who(t))) continue;
+      t.unread.delete(paid);
+      // What was paid while the record could not be read is not this tab's to have known.
+      if (d.items.get(`zuz.openSend.${who(t)}`) === was.key) t.owed.set(paid, { key: was.key, base: was.base + server.count(paid) - was.seen });
+    }
+  };
   const all = (t: Tab, member: string) => [...t.owed.keys()].filter((p) => p.startsWith(member)).forEach((p) => t.owed.delete(p));
   /** The member reads an outcome or a list on this tab's screen. */
   const learn = (t: Tab, member: string, o: SendOutcome) => {
@@ -1645,15 +1659,17 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web') {
       t!.dead.is = true;
       t!.close();
       const next = load();
-      // A new run reads its record at once, as the layout does, and can show only what that leads to. With the store down, nothing.
-      next.sends.refresh();
-      if (!d.fault.read) for (const [paid, was] of t!.owed) if (d.items.get(`zuz.openSend.${paid.split(':')[0]}`) === was.key && server.recorded.has(was.key)) next.owed.set(paid, was);
+      // A new run can show only what its record leads to. With the store down, or for a member who is not signed in, nothing yet.
+      for (const [paid, was] of t!.unread) next.unread.set(paid, was);
+      for (const [paid, was] of t!.owed) if (server.recorded.has(was.key)) next.unread.set(paid, { ...was, seen: server.count(paid) });
       tabs[at] = next;
+      read(next);
     }
     if (s.do === 'sign') {
       t!.session.signOut();
       t!.sends.dropIntents();
       t!.session.signIn(tokens(s.other ? OTHER : MEMBER));
+      read(t!);
     }
     if (s.do === 'fault') d.fault[s.fault] = s.on;
     await flush();
@@ -1688,6 +1704,9 @@ const endedElsewhere = (state: Unpaid): Step[] => [
   { do: 'stop', tab: 1, how: 'answer', dismiss: true },
   { do: 'purse', tab: 1, intent: 1, late: false },
 ];
+const SIGN_OTHER: Step = { do: 'sign', tab: 0, other: true };
+/** Another member's send gets no answer, and the app starts again with the first member signed in. */
+const ANOTHERS: Step[] = [SIGN_OTHER, { do: 'send', tab: 0, intent: 0, how: 'answer lost', dismiss: false }, { do: 'restart', tab: 0 }];
 const FIXED: readonly (readonly [string, readonly Step[]])[] = [
   ['a key another tab stopped and could not write off: the first tab is not told plainly that nothing was sent (T-1974)', [...UNWRITTEN, ASK]],
   ['nor once the store takes writes again, when nothing on the record says another tab was there (T-1974)', [...UNWRITTEN, { do: 'fault', fault: 'write', on: false }, ASK]],
@@ -1725,6 +1744,9 @@ const FIXED: readonly (readonly [string, readonly Step[]])[] = [
       { do: 'deliver', how: 'refuse' },
     ],
   ],
+  ['after a restart, a send of a member who was not signed in holds their purse once their record is read (T-2063)', [...ANOTHERS, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }]],
+  ['once read at a sign-in, it holds the purse though the store then fails (T-2063)', [...ANOTHERS, SIGN_OTHER, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }]],
+  ['and with that record never read by this run, the store does not keep them from the purse (T-2063)', [...ANOTHERS, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }]],
 ];
 
 type Edit = { kind: 'insert' | 'replace' | 'remove'; at: number; step: Step };
