@@ -7,15 +7,18 @@ import { applyRate, type FundingAccountPort, type FundingMethod } from '@zuz/por
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
 import type { RateService } from '../fx/rates.ts';
+import type { Database, SqlClient } from '../db.ts';
 import type { AccountService } from '../ledger/accounts.ts';
 import type { Transfer, TransferConversion } from '../transfers/service.ts';
 import type { FundingDetails } from './load-accounts.ts';
+import { assertMayLoad } from './load-permission.ts';
 import type { HostedPayer } from './load-payer.ts';
 import { markupOf } from './load-model.ts';
 import { ACH_FLAG, LOAD_METHODS, PURSE_CURRENCIES, type LoadInput } from './load-workflow.ts';
 
 /** The part of `LoadService`'s dependencies the pricing step reads. */
 export interface PricingDeps {
+  db: Database;
   rates?: Pick<RateService, 'rateFor'> | undefined;
   markups?: { markupFor(partyId: string): Promise<bigint> } | undefined;
 }
@@ -39,8 +42,9 @@ export interface ParseDeps {
  * like every conversion (ADR-007, ADR-014 decision 2). At the mid rate a load through the other purse would
  * be a free conversion that undercuts the convert screen.
  */
-export async function price(d: PricingDeps, input: LoadInput, now: Date): Promise<TransferConversion | undefined> {
+export async function price(d: PricingDeps, input: LoadInput, now: Date, workflowId: string): Promise<TransferConversion | undefined> {
   const purse = input.purse ?? input.amount.currency;
+  if (input.quoteId !== undefined) return quotedPrice(d.db, input, purse, workflowId, now);
   if (purse === input.amount.currency) return undefined;
   if (!d.rates || !d.markups) throw new DomainError('PROVIDER_UNAVAILABLE', 'Loads into another currency are not available right now');
   const rate = await d.rates.rateFor(input.amount.currency, purse, now);
@@ -49,6 +53,35 @@ export async function price(d: PricingDeps, input: LoadInput, now: Date): Promis
   const received = sub(gross, applyBps(gross, markupBps));
   if (received.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'The amount is too small to convert');
   return { received, rateId: rate.rateId, rateVersion: rate.version, rateScaled: rate.rateScaled, markupBps };
+}
+
+const unusableQuote = (quoteId: string): DomainError => new DomainError('QUOTE_EXPIRED', 'This quote is no longer available; get a fresh one', { quoteId });
+
+/**
+ * The price of the load quote the payer accepted (T-2059): theirs, for this member, amount and purse, live, and not charged by another load.
+ * `claimQuote` spends it with the transfer's insert.
+ */
+async function quotedPrice(db: Database, input: LoadInput, purse: Currency, workflowId: string, now: Date): Promise<TransferConversion> {
+  const quoteId = input.quoteId!;
+  const q = (await db.query<{ total_minor: string; to_currency: Currency; rate_id: string; rate_version: number; rate_scaled: string; markup_bps: string }>(
+    `select total_minor::text, to_currency, rate_id, rate_version, rate_scaled::text, markup_bps::text from ops.fx_quote
+      where id = $1 and party_id = $2 and load_member_party_id = $3 and from_minor = $4 and from_currency = $5 and to_currency = $6
+        and expires_at >= $7 and (spent_key is null or spent_key = $8)`,
+    [quoteId, input.payerPartyId, input.memberPartyId, input.amount.minor.toString(), input.amount.currency, purse, now, workflowId],
+  )).rows[0];
+  if (!q) throw unusableQuote(quoteId);
+  return { received: money(BigInt(q.total_minor), q.to_currency), rateId: q.rate_id, rateVersion: q.rate_version, rateScaled: BigInt(q.rate_scaled), markupBps: BigInt(q.markup_bps) };
+}
+
+/** Spends the quote under the load's key, in the transaction that inserts its transfer: of two loads at once, one gets it and the other makes nothing. */
+export const claimQuote = (quoteId: string, workflowId: string, now: Date) => async (tx: SqlClient): Promise<void> => {
+  const r = await tx.query(`update ops.fx_quote set spent_key = $2, spent_at = coalesce(spent_at, $3) where id = $1 and (spent_key is null or spent_key = $2)`, [quoteId, workflowId, now]);
+  if (r.rowCount === 0) throw unusableQuote(quoteId);
+};
+
+/** Whether this load's key is the one that spent the quote: a replay that names another quote names another load. */
+export async function quoteSpentBy(db: Database, quoteId: string, workflowId: string): Promise<boolean> {
+  return (await db.query('select 1 from ops.fx_quote where id = $1 and spent_key = $2', [quoteId, workflowId])).rowCount > 0;
 }
 
 /**
@@ -88,7 +121,7 @@ export function destination(d: LegsDeps, transfer: Transfer, into: 'wallet' | 'p
 }
 
 export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): Promise<LoadInput> {
-  const b = (body ?? {}) as { memberPartyId?: unknown; amount?: unknown; method?: unknown; paymentMethodId?: unknown; purseCurrency?: unknown; consent?: unknown; enrolmentId?: unknown };
+  const b = (body ?? {}) as { memberPartyId?: unknown; amount?: unknown; method?: unknown; paymentMethodId?: unknown; purseCurrency?: unknown; consent?: unknown; enrolmentId?: unknown; quoteId?: unknown };
   if (typeof b.memberPartyId !== 'string' || !b.memberPartyId) throw new DomainError('VALIDATION_FAILED', 'memberPartyId is required');
   if (b.method === 'ach' && !(await d.flags.isOn(ACH_FLAG))) throw new DomainError('FEATURE_OFF', 'Bank loads are not enabled');
   // `hosted` is accepted only here, behind funding.ach (B2) and the account gate; consent is T-1430; the payer's IP is read from the connection by the route.
@@ -113,10 +146,8 @@ export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): 
   if (amount.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'Amount must be positive');
   if (b.paymentMethodId !== undefined && typeof b.paymentMethodId !== 'string') throw new DomainError('VALIDATION_FAILED', 'paymentMethodId must be a string');
   if (b.purseCurrency !== undefined && !PURSE_CURRENCIES.includes(b.purseCurrency as Currency)) throw new DomainError('VALIDATION_FAILED', `purseCurrency must be one of ${PURSE_CURRENCIES.join(', ')}`);
-  if (b.memberPartyId !== payerPartyId) {
-    const m = await d.memberships.forMember(b.memberPartyId);
-    if (!m || m.funderPartyId !== payerPartyId || m.status !== 'active') throw new DomainError('FORBIDDEN', 'You can load your own purse or one you fund');
-  }
+  if (b.quoteId !== undefined && (typeof b.quoteId !== 'string' || !b.quoteId)) throw new DomainError('VALIDATION_FAILED', 'quoteId must be a string', { field: 'quoteId' });
+  await assertMayLoad(d.memberships, payerPartyId, b.memberPartyId);
   return {
     payerPartyId,
     memberPartyId: b.memberPartyId,
@@ -124,6 +155,7 @@ export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): 
     amount,
     ...(typeof b.paymentMethodId === 'string' ? { paymentMethodId: b.paymentMethodId } : {}),
     ...(b.purseCurrency !== undefined ? { purse: b.purseCurrency as Currency } : {}),
+    ...(typeof b.quoteId === 'string' ? { quoteId: b.quoteId } : {}),
     // In lower case, as the database writes an id: the pin is compared as text.
     ...(typeof b.enrolmentId === 'string' ? { enrolmentId: b.enrolmentId.toLowerCase() } : {}),
   };
