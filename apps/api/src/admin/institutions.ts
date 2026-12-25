@@ -8,6 +8,8 @@
 // the row. A grant change, an approval, a proposal and a removal of one person each take that person's
 // lock first, then the approval rows, then the staff row (then the audit chain); the token role lives
 // outside SQL and follows the row after the commit.
+// T-2120: an account closure, and a team change that removes or demotes an admin, take the institution's
+// admin lock before the person's, and count the other admins behind it.
 import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, uuidv7Time } from '@zuz/domain';
 import type { ApprovalRequest, ApprovalService, Approver } from '../approvals/service.ts';
@@ -79,6 +81,19 @@ const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex
 /** One lock per person (or per assignment key), held to the end of the transaction. It is taken before any row. */
 export async function lockStaffPerson(tx: SqlClient, id: string): Promise<void> {
   await tx.query(`select pg_advisory_xact_lock(hashtextextended('institution-staff:' || $1::text, 0))`, [id.toLowerCase()]);
+}
+
+/** One lock per institution for who its admins are (T-2120), held to the end of the transaction. It is taken before the person's lock. */
+export const lockInstitutionAdmins = (tx: SqlClient, institutionId: string): Promise<void> => lockStaffPerson(tx, `admins:${institutionId}`);
+
+/** The institution's active admins besides `partyId`. An active admin is an active `org.staff` row with role `admin` whose account is not `closed`. */
+export async function otherActiveAdmins(db: Pick<SqlClient, 'query'>, institutionId: string, partyId: string): Promise<number> {
+  const r = await db.query<{ n: number }>(
+    `select count(*)::int as n from org.staff s where s.institution_id = $1 and s.active and s.role = 'admin' and s.party_id <> $2
+        and not exists (select 1 from identity.user_account u where u.party_id = s.party_id and u.status = 'closed')`,
+    [institutionId, partyId],
+  );
+  return r.rows[0]!.n;
 }
 
 /**
