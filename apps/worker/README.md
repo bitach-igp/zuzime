@@ -58,7 +58,7 @@ their own flag checks.
 | `esim-usage` | `esim/usage` | 1 h |
 | `sso-marker-purge` | `institutions/sso-marker-purge` (expired SSO markers, 70 min after writing, T-1125; help message markers, 12 months after writing, T-2131) | 15 min |
 | `founding-alert` | `staff/founding-alert` (mails `STAFF_ALERT_EMAIL` once per founding invite, then sets `announced_at`; unset means mark and log only; T-1503) | 1 min |
-| `closure-mend` | `wallet/closure-mend-job` (the closure steps with no marker: the audit row, the Apple revoke, the erasure; backfills pre-T-1346 closures first; T-1350) | 15 min |
+| `closure-mend` | `wallet/closure-mend-job` (the closure steps with no marker: the audit row, the Apple revoke, the erasure; backfills pre-T-1346 closures first; T-1350). It also tries again the Apple revocations that got no answer and takes the link flows left with a token, flag on or off (`apps/api` `auth/social`, T-2169) | 15 min |
 | `directory-drift` | `institutions/directory-drift`, dark behind `auth.orgSso` (T-0791) | 10 min |
 
 Nightly jobs (T-0023) run once per Israel calendar day at their wall-clock time. Each ticks every minute;

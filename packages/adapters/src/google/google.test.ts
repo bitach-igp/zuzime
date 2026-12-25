@@ -136,7 +136,7 @@ describe('GoogleFederatedIdPAdapter', () => {
 
   it('does not claim a revocation it cannot confirm', async () => {
     const flaky = new GoogleFederatedIdPAdapter({ ...GOOGLE_TEST_CLIENT, clock, fetch: async () => new Response('nope', { status: 403 }) });
-    await expect(flaky.revoke('google', 'rt', 'k')).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(flaky.revoke('google', 'rt', 'k')).rejects.toMatchObject({ code: 'INVALID_CODE' });
   });
 
   it('declines a token endpoint response without an id_token (fail secure)', async () => {
