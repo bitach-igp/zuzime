@@ -119,7 +119,8 @@ describe('systemPathFor: the allowlist (a)', () => {
 
 describe('the return address of a browser sign-in (T-1919, TST-AUTH-004)', () => {
   const CODE = 'a'.repeat(43);
-  const RETURNS = ['zuz://auth/social', `zuz://auth/social?code=${CODE}`, 'zuz://auth/social?error=cancelled', `zuz://auth/social?code=${CODE}#x`];
+  // The same five forms on the `zuz` scheme and on the link host (T-2128): neither, a code, an error, a fragment.
+  const RETURNS = ['zuz://auth/social', 'https://zuzime.com/auth/social'].flatMap((a) => [a, `${a}?code=${CODE}`, `${a}?error=cancelled`, `${a}?code=${CODE}#x`, `${a}#code=${CODE}`]);
 
   it('the link rule answers nothing for it, so an open app stays where it is', () => {
     for (const url of RETURNS) {
@@ -133,7 +134,16 @@ describe('the return address of a browser sign-in (T-1919, TST-AUTH-004)', () =>
   });
 
   it('an address beside it is an unknown link like any other, and goes home', () => {
-    for (const url of ['zuz://auth', 'zuz://auth/', 'zuz://auth/social/', 'zuz://auth/social/x', 'zuz://auth/socialx', 'zuz://social/auth', 'zuz://user@auth/social', 'zuz://auth:80/social', 'https://auth/social', 'https://zuzime.com/auth/social', `zuz://auth/social?code=${'a'.repeat(2100)}`]) {
+    for (const url of ['zuz://auth', 'zuz://auth/', 'zuz://auth/social/', 'zuz://auth/social/x', 'zuz://auth/socialx', 'zuz://social/auth', 'zuz://user@auth/social', 'zuz://auth:80/social', 'https://auth/social', `zuz://auth/social?code=${'a'.repeat(2100)}`]) {
+      expect(systemPathFor(url, opts), url).toBe('/');
+      expect(redirectSystemPath({ path: url, initial: false }), url).toBe('/');
+    }
+  });
+
+  it('an https address beside the claimed one, or on another host, goes home (T-2128)', () => {
+    const beside = ['https://zuzime.com/auth', 'https://zuzime.com/auth/', 'https://zuzime.com/auth/social/', 'https://zuzime.com/auth/social/x', 'https://zuzime.com/auth/socialx', 'https://zuzime.com/Auth/social'];
+    const elsewhere = ['https://evil.example/auth/social', 'https://zuzime.com.evil.example/auth/social', 'https://staging.zuzime.com/auth/social', 'http://zuzime.com/auth/social', 'https://user@zuzime.com/auth/social', 'https://zuzime.com:8443/auth/social'];
+    for (const url of [...beside, ...elsewhere].flatMap((a) => [a, `${a}?code=${CODE}`]).concat(`https://zuzime.com/auth/social?code=${'a'.repeat(2100)}`)) {
       expect(systemPathFor(url, opts), url).toBe('/');
       expect(redirectSystemPath({ path: url, initial: false }), url).toBe('/');
     }
@@ -198,6 +208,7 @@ describe('console (e)', () => {
       `zuz://invite?token=${TOKEN}`, `https://zuzime.com/join?token=${TOKEN}`, 'zuz://connect/abc', `https://zuzime.com/r#${TOKEN}`,
       `zuz://r#${TOKEN}`, 'zuz://wallet/send?to=x', 'https://evil.example/x', '', 'not a url', `zuz://invite?token=${'a'.repeat(2100)}`,
       'https://user:pw@zuzime.com/invite?token=x', 'https://zuzime.com/connect/%E0%A4%A', `zuz://auth/social?code=${TOKEN}`,
+      `https://zuzime.com/auth/social?code=${TOKEN}`,
     ];
     for (const u of urls) {
       systemPathFor(u, opts);
@@ -218,6 +229,7 @@ describe('APP_LINK_PATHS (T-1270)', () => {
       { kind: 'exact', path: '/join' },
       { kind: 'exact', path: '/link' },
       { kind: 'prefix', path: '/connect/' },
+      { kind: 'exact', path: '/auth/social' },
     ]);
     expect(Object.isFrozen(APP_LINK_PATHS)).toBe(true);
     for (const entry of APP_LINK_PATHS) expect(Object.isFrozen(entry)).toBe(true);
@@ -231,6 +243,7 @@ describe('APP_LINK_PATHS (T-1270)', () => {
     expect(at('/join?token=t')).toBe('/join?token=t');
     expect(at('/link?token=t')).toBe('/link?token=t');
     expect(at('/connect/x')).toBe('/connect/x');
+    expect(at('/auth/social')).toBe('');
   });
 
   it('sends near misses to home', () => {

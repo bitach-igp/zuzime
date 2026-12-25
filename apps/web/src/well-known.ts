@@ -21,6 +21,7 @@ export function renderAppleAppSiteAssociation(ids: AppIds): unknown {
             { '/': '/join' },
             { '/': '/link' },
             { '/': '/connect/*' },
+            { '/': '/auth/social' },
           ],
         },
       ],

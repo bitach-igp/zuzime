@@ -11,6 +11,7 @@ no cookies, no analytics, no third-party scripts, no web fonts. (The parent port
 | `/` | Landing, English and Hebrew, links to support and the legal index |
 | `/support` | `mailto:` link; the address is the constant `SUPPORT_EMAIL` in `src/site-config.ts` |
 | `/delete-account` | How to close the account in the app (the store listing links it); the support contact; no statement about data (the slot in `src/copy.ts`) |
+| `/auth/social` | The https return address of a browser sign-in (T-2128), for a phone where the app did not take the link: says to go back to the app and try again. No script of its own beyond `/lang.js`, `no-referrer`, `noindex`, nothing from the address is shown |
 | `/legal` | Index of the documents published in this build |
 | `/legal/<docKey>` | One page per published kind: `terms` and `privacy` always; `cardholder`, `esim`, `insurance`, `p2p`, `funder` only when published (T-1697) |
 | `/.well-known/apple-app-site-association`, `/.well-known/assetlinks.json` | Rendered from `src/app-ids.ts` |
@@ -64,7 +65,7 @@ The product origin, the origin of `marketingUrl` in `apps/mobile/store/listing.j
   takes effect, run `deploy-web` for each environment. A scheduled run was not added: the workflow needs the `prod` reviewers' approval, so
   a cron would only queue approval requests. Dates are shown in Israel time (Asia/Jerusalem).
 - The set of pages is frozen at build time too: a legal kind published after the last web deploy has no page, and no entry in the legal index, until the next `deploy-web` run.
-- The apple-app-site-association `applinks` claims exactly the app's deep-link paths (`/r`, `/r/*`, `/invite`, `/join`, `/connect/*`; T-1270), the same as the Android filter; every other path opens in the browser.
+- The apple-app-site-association `applinks` claims exactly the app's deep-link paths (`/r`, `/r/*`, `/invite`, `/join`, `/link`, `/connect/*`, `/auth/social`; T-1270, T-2128), the same as the Android filter; every other path opens in the browser.
 
 - `module.web`'s CSP is `script-src 'self'`; Next's small inline bootstrap scripts are blocked by it. The pages are complete static HTML and
   need no hydration, so nothing visible depends on them. Do not add interactive components without changing the CSP.

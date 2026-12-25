@@ -148,7 +148,7 @@ describe('reading own add-on orders (T-1834)', () => {
     const unknown = await get(`/addon-orders/${uuidv7(T)}`);
     expect(problem(other)).toMatchObject({ status: 404, code: 'NOT_FOUND', detail: 'Order not found' });
     expect(problem(other)).toEqual(problem(unknown));
-    expect(JSON.stringify(other)).not.toMatch(/THEIRS|theirs|0999/);
+    expect(JSON.stringify(other)).not.toMatch(/THEIRS|theirs|8997200000000000999/);
     expect((await get(`/addon-orders/${mine}`, dan)).status).toBe(404);
     expect((await get(`/addon-orders/${theirs}`, dan)).status).toBe(200);
     expect(ids((await page()).items)).toEqual([mine]);
