@@ -139,7 +139,7 @@ test('(g) the runbook lists every path of APP_LINK_PATHS, and only those, where 
   const doc = read(MOBILE);
   const places = { 'section 0 row': aasaRow(doc), 'section 1 row': androidRow(doc), 'section 2 paragraph': pathsParagraph(doc) };
   for (const [where, text] of Object.entries(places)) {
-    const named = namedPaths(text).filter((p) => p === '/r' || /^\/(r|invite|join|link|connect)(\/|$)/.test(p));
+    const named = namedPaths(text).filter((p) => p === '/r' || /^\/(r|invite|join|link|connect|auth\/social)(\/|$)/.test(p));
     assert.deepEqual([...new Set(named)].sort(), [...claimed].sort(), where);
   }
 });

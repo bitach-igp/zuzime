@@ -12,9 +12,14 @@ import { dispatch } from '../server.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { holdKey } from './jit.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
+import type { Database, QueryResult, SqlClient } from '../db.ts';
+import { endAgentPurchasesFor } from '../intents/purchase-end.ts';
+import { IntentService } from '../intents/service.ts';
+import { PG_WAIT_MS, roundNames, tagTransaction } from '../test-pg-wait.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
 const jitUrl = process.env['TEST_PG_JIT_URL'];
+const appUrl = process.env['TEST_PG_URL_APP'];
 const run = ownerUrl && jitUrl ? describe : describe.skip;
 const NOW = new Date('2026-11-01T09:00:00Z');
 
@@ -106,4 +111,94 @@ run('club_jit on real Postgres', () => {
   ])('is refused with 42501: %s', async (sql) => {
     await expect(jit.query(sql, sql.includes('$1') ? [uuidv7()] : [])).rejects.toMatchObject({ code: '42501' });
   });
+});
+
+// T-2126 (TST-CRD-008): taking an approval for an authorisation (`club_jit`) and a recovery (`club_app`) take turns on the intent's row.
+(ownerUrl && jitUrl && appUrl ? describe : describe.skip)('taking an approval and a recovery on two connections (T-2126)', () => {
+  let owner: PgDatabase;
+  let jit: PgDatabase;
+  let member: PgDatabase;
+  const parties: string[] = [];
+
+  beforeAll(() => {
+    owner = createPgDatabase(ownerUrl!);
+    jit = createPgDatabase(jitUrl!);
+    member = createPgDatabase(appUrl!);
+  });
+  afterAll(async () => {
+    await owner.query(`update agent.pending_intent set status = 'expired' where party_id = any($1::uuid[])`, [parties]);
+    await Promise.all([owner.close(), jit.close(), member.close()]);
+  });
+
+  async function approved(): Promise<{ id: string; partyId: string }> {
+    const id = uuidv7();
+    const partyId = uuidv7();
+    parties.push(partyId);
+    await owner.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at, decided_at, decided_by) values ($1, $2, $3, 'limit_change', '{"action":"agent_purchase"}', 'approved', $4, $5, $3)`, [id, uuidv7(), partyId, new Date(NOW.getTime() + 3_600_000), NOW]);
+    return { id, partyId };
+  }
+  const row = async (id: string) => (await owner.query<{ status: string; used: string | null }>(`select status, payload->>'consumedAuthId' as used from agent.pending_intent where id = $1`, [id])).rows[0];
+  const intents = (db: Database) => new IntentService(db, undefined as never, undefined as never, undefined as never, new StaticFlags());
+
+  /** A database whose statements run in transactions that carry `name` and, when `hold`, stay open until released. */
+  const side = (base: PgDatabase, name: string, hold = false) => {
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>((r) => (enter = r));
+    const gate = new Promise<void>((r) => (release = r));
+    const transaction = <T,>(fn: (tx: SqlClient) => Promise<T>) =>
+      base.transaction(async (raw) => {
+        await tagTransaction(raw, name);
+        const out = await fn({ query: <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => raw.query<R>(t, p) });
+        if (hold) {
+          enter();
+          await gate;
+        }
+        return out;
+      });
+    const db: Database = { query: (t, p) => transaction((tx) => tx.query(t, p)), transaction };
+    return { db, entered, release };
+  };
+  /** Whether the `waiter` side comes to wait on a lock the `holder` side has. */
+  const waits = async (waiter: string, holder: string): Promise<boolean> => {
+    for (const until = Date.now() + PG_WAIT_MS; Date.now() < until; await new Promise((r) => setTimeout(r, 25))) {
+      const r = await owner.query(`select 1 from pg_stat_activity w join pg_stat_activity h on h.pid = any(pg_blocking_pids(w.pid)) where w.application_name = $1 and h.application_name = $2 and w.wait_event_type = 'Lock'`, [waiter, holder]);
+      if (r.rows.length > 0) return true;
+    }
+    return false;
+  };
+  const recover = (db: Database, partyId: string) => db.transaction((tx) => endAgentPurchasesFor(tx, partyId, NOW));
+
+  it('the recovery first: the use waits for it and takes nothing', async () => {
+    const i = await approved();
+    const names = roundNames('t2126', 'recovery', 'use');
+    const first = side(member, names.recovery, true);
+    const recovering = recover(first.db, i.partyId);
+    await first.entered;
+    const using = intents(side(jit, names.use).db).consumeAgentPurchase(i.id, 'auth-1');
+    const waited = await waits(names.use, names.recovery);
+    first.release();
+    await recovering;
+    expect(await using).toBe(false);
+    expect(waited).toBe(true);
+    expect(await row(i.id)).toEqual({ status: 'expired', used: null });
+  }, 20_000);
+
+  it('the use first: the recovery waits for it and the used approval stays, for that authorisation alone', async () => {
+    const i = await approved();
+    const names = roundNames('t2126', 'use', 'recovery');
+    const first = side(jit, names.use, true);
+    const using = intents(first.db).consumeAgentPurchase(i.id, 'auth-1');
+    await first.entered;
+    const recovering = recover(side(member, names.recovery).db, i.partyId);
+    const waited = await waits(names.recovery, names.use);
+    first.release();
+    expect(await using).toBe(true);
+    await recovering;
+    expect(waited).toBe(true);
+    await intents(jit).releaseAgentPurchase(i.id, 'auth-1');
+    expect(await row(i.id)).toEqual({ status: 'approved', used: 'auth-1' });
+    expect(await intents(jit).consumeAgentPurchase(i.id, 'auth-2')).toBe(false);
+    expect(await intents(jit).consumeAgentPurchase(i.id, 'auth-1')).toBe(true);
+  }, 20_000);
 });

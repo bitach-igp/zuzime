@@ -1398,6 +1398,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2057](T-2057.md) | UX | The account screen keeps a held send and its cancel when the report cannot be read (after T-1739; reviewer-money) | REQ-WAL-008, REQ-PAY-003 | phase 1 · CODED 2026-12-25 (#1555); the review is owed. Was: SLICED 2026-12-24. |
 | [T-2058](T-2058.md) | WAL | A per-diem send's view and list do not name a recipient whose account is closed (after T-1737; reviewer-money) | REQ-WAL-008, REQ-PAY-001 | phase 1 · CODED 2026-12-25 (#1556); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2059](T-2059.md) | WAL | A quote for adding money is the price the load charges (after T-0519; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1563); the review is owed. Was: SLICED 2026-12-25. |
+| [T-2060](T-2060.md) | WAL | A refused load quote stays refused (after T-2059; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1572); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |
 | [T-2103](T-2103.md) | INS | A purse payment of a fee is decided under the fee's lock, and one that is refused ends its transfer (after T-2012; reviewer-money) | REQ-INS-006, REQ-INS-023, REQ-LED-001 | phase 1 · BUILT 2026-12-24 (#1533). |
 | [T-2105](T-2105.md) | INS | Each US fee has a provider collection of its own, so two fees of one payer have two payment pages (after T-2002; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1532). |
@@ -1427,5 +1428,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2122](T-2122.md) | CRD | Unfreezing a card and raising its limits wait out the 24-hour recovery hold: the API (reviewer-money) | REQ-AUTH-003, REQ-CRD-004, REQ-CRD-005 | BUILT 2026-12-25 (#1565). |
 | [T-2136](T-2136.md) | CMP | Transaction monitoring covers add-on orders (reviewer-money) | REQ-CMP-001, REQ-MKT-001 | BUILT 2026-12-25 (#1564). |
 | [T-2156](T-2156.md) | FX | A conversion whose fee rounds to zero settles, and one with nothing to pay or receive is not quoted (reviewer-money) | REQ-FX-001, REQ-LED-001 | BUILT 2026-12-25 (#1574). |
+| [T-2126](T-2126.md) | AGT | Account recovery ends open card-purchase proposals and approvals that were not used (reviewer-money) | REQ-AUTH-003, REQ-CRD-008 | BUILT 2026-12-25 (#1573). |
+| [T-2128](T-2128.md) | AUTH | The site and the app claim one https address for the return of a browser sign-in (reviewer-money) | REQ-AUTH-004 | BUILT 2026-12-25 (#1570). |
 | [T-2214](T-2214.md) | UX | Help cases wait for a sign-in only while the app is in front (reviewer) | — | BUILT 2026-12-25 (#1569). |
 | [T-2138](T-2138.md) | CRD | The app shows an inactive physical card without its digits (reviewer) | REQ-CRD-009 | BUILT 2026-12-25 (#1571). |
