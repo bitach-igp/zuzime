@@ -1423,4 +1423,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2127](T-2127.md) | P2P | A member in the recovery hold can claim a request link, and an account reads as active when the hold is over (reviewer-money) | REQ-AUTH-003, REQ-PAY-004 | BUILT 2026-12-25 (#1558). |
 | [T-2122](T-2122.md) | CRD | Unfreezing a card and raising its limits wait out the 24-hour recovery hold: the API (reviewer-money) | REQ-AUTH-003, REQ-CRD-004, REQ-CRD-005 | BUILT 2026-12-25 (#1565). |
 | [T-2136](T-2136.md) | CMP | Transaction monitoring covers add-on orders (reviewer-money) | REQ-CMP-001, REQ-MKT-001 | BUILT 2026-12-25 (#1564). |
-| [T-2214](T-2214.md) | UX | Help cases wait for a sign-in only while the app is in front (reviewer) | — | READY 2026-12-25 (build-ready). |
+| [T-2214](T-2214.md) | UX | Help cases wait for a sign-in only while the app is in front (reviewer) | — | BUILT 2026-12-25 (#1569). |
