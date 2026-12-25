@@ -1,6 +1,7 @@
 // M03 sign in / sign up. One screen, four states: passkey prompt (default), recovery phone,
 // sign-up phone, OTP verify, then passkey enrolment. Tab 2: "Locked out, OTP expired" edge states.
 import { useCallback, useEffect, useMemo } from 'react';
+import { BackHandler, Platform } from 'react-native';
 import { useApi } from '../../src/api.ts';
 import { useBrowserSignIn } from '../../src/browser-sign-in.ts';
 import { useDevice } from '../../src/device.ts';
@@ -28,9 +29,11 @@ interface LeftForEmergency {
 /** In memory only, and taken once. */
 const leftForEmergency = new WeakMap<Session, LeftForEmergency>();
 
-/** The member is neither there nor back: nothing waits for them, and a sign-in still out leads on by itself. */
+/** The member is neither there nor back: nothing waits for them, and a sign-in still out, or one held for Continue, leads on by itself. */
 export function forgetLeftForEmergency(session: Session): void {
+  const left = leftForEmergency.get(session);
   leftForEmergency.delete(session);
+  left?.model.leave();
 }
 
 export function useSignInModel(): SignInModel {
@@ -50,20 +53,29 @@ export function useSignInModel(): SignInModel {
   const finishing = useFinishingSignIn();
   const model = useMemo(() => {
     const left = leftForEmergency.get(session);
-    if (left && left.generation === session.generation()) return left.model;
+    // After a sign-in or sign-out since, it is brought back only for the words about a hold, which still wait for Continue (T-2202).
+    if (left && (left.generation === session.generation() || (left.model.store.get().recoveryHold && session.accessToken() !== undefined))) return left.model;
     const replace = (to: Href): void => {
       const away = leftForEmergency.get(session);
       if (away?.model === made) away.owed = to;
       else router.replace(to);
     };
-    const made: SignInModel = createSignInModel({ finishing, api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router: { ...router, replace }, now, locale, referralCode, referralFlag, social: api.social, ...(browser ? { browser } : {}), ...(deviceName ? { deviceName } : {}) });
+    const made: SignInModel = createSignInModel({ finishing, api: api.auth, legal: api.legal, profile: api.recipientProfile, gate, authenticator, session, router: { ...router, replace }, now, locale, referralCode, referralFlag, social: api.social, endSession: (refreshToken) => api.session.signOut(refreshToken, new AbortController().signal), ...(browser ? { browser } : {}), ...(deviceName ? { deviceName } : {}) });
     return made;
   }, [finishing, api, gate, authenticator, session, router, now, locale, referralCode, referralFlag, browser, deviceName]);
   useEffect(() => {
     const owed = leftForEmergency.get(session)?.owed;
-    forgetLeftForEmergency(session);
+    // Back on the screen: the model is still looked at, so nothing is told to it.
+    leftForEmergency.delete(session);
     if (owed !== undefined && session.accessToken() !== undefined) router.replace(owed);
   }, [session]);
+  // Gone for anywhere but the emergency screen, there is no Continue to press (T-2202).
+  useEffect(
+    () => () => {
+      if (leftForEmergency.get(session)?.model !== model) model.leave();
+    },
+    [session, model],
+  );
   return model;
 }
 
@@ -87,6 +99,30 @@ export function SignInView({ model, onEmergency }: { model: SignInModel; /** Abs
   const err = s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="signin-error" /> : null;
   // In every step, and never held back by one that is busy.
   const emergency = onEmergency ? <Button label={t('help.emergency', locale)} variant="tertiary" accessibilityHint={t('help.emergency.sub', locale)} onPress={onEmergency} testID="signin-emergency" /> : null;
+  // The words about a hold stay until Continue (T-2202), and the phone's back does not skip them. A browser has no such button.
+  const holding = s.mode === 'done' && s.recoveryHold;
+  useEffect(() => {
+    if (!holding || Platform.OS === 'web') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => sub.remove();
+  }, [holding]);
+
+  if (holding) {
+    return (
+      <Screen
+        title={t('signin.title', locale)}
+        testID="screen-signin"
+        footer={
+          <>
+            <Button label={t('common.continue', locale)} onPress={model.continueAfterHold} loading={s.busy} testID="hold-continue" />
+            {emergency}
+          </>
+        }
+      >
+        <Banner tone="warning" body={t('verify.recoveryHold', locale)} testID="recovery-hold" />
+      </Screen>
+    );
+  }
 
   if (s.mode === 'passkey' || s.mode === 'done') {
     return (
@@ -108,7 +144,6 @@ export function SignInView({ model, onEmergency }: { model: SignInModel; /** Abs
         }
       >
         {err}
-        {s.mode === 'done' && s.recoveryHold ? <Banner tone="warning" body={t('verify.recoveryHold', locale)} testID="recovery-hold" /> : null}
         <Button label={t('signin.switch.toSignup', locale)} variant="tertiary" onPress={model.startSignUp} testID="signin-to-signup" />
       </Screen>
     );

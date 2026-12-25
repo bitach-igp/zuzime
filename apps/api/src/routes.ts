@@ -300,6 +300,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'GET', path: '/admin/alerts', operationId: 'listAdminAlerts' },
   { method: 'POST', path: '/admin/alerts/{id}/decisions', operationId: 'decideAdminAlert' },
   { method: 'GET', path: '/admin/assistant-clients', operationId: 'listAdminAssistantClients' },
+  { method: 'GET', path: '/admin/assistant-clients/grants', operationId: 'listAdminAssistantClientGrants' },
   { method: 'POST', path: '/admin/assistant-clients/block', operationId: 'blockAdminAssistantClient' },
   { method: 'POST', path: '/admin/assistant-clients/unblock', operationId: 'unblockAdminAssistantClient' },
   { method: 'POST', path: '/admin/mobile-releases', operationId: 'releaseAdminMobile' },
