@@ -4103,7 +4103,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Close the account, refunding what remains to where it came from
-         * @description REQ-WAL-005. Every purse is emptied by refunds against the member's loads before the account closes; holds or an overdrawn purse block it. An open per-diem account, or per-diem money in flight, blocks it with PER_DIEM_OPEN until staff close the account at the bank (REQ-WAL-010). Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Idempotent.
+         * @description REQ-WAL-005. Every purse is emptied by refunds against the member's loads before the account closes; holds or an overdrawn purse block it. An open per-diem account, or per-diem money in flight, blocks it with PER_DIEM_OPEN until staff close the account at the bank (REQ-WAL-010). The only active admin of an institution is blocked with LAST_INSTITUTION_ADMIN until another admin is named (REQ-INS-020). Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Idempotent.
          */
         readonly post: operations["closeAccount"];
         readonly delete?: never;
@@ -6549,7 +6549,7 @@ export interface components {
                 readonly holds: components["schemas"]["Money"];
             }[];
             /** @enum {string} */
-            readonly blockedReason?: "HOLDS_OUTSTANDING" | "OVERDRAWN" | "NO_REFUND_SOURCE" | "REFUND_FAILED" | "PER_DIEM_OPEN";
+            readonly blockedReason?: "HOLDS_OUTSTANDING" | "OVERDRAWN" | "NO_REFUND_SOURCE" | "REFUND_FAILED" | "PER_DIEM_OPEN" | "LAST_INSTITUTION_ADMIN";
             /** Format: date-time */
             readonly closedAt?: string;
             readonly refunds: readonly {

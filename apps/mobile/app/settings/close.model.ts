@@ -35,6 +35,7 @@ export const BLOCKED_COPY: Record<NonNullable<Closure['blockedReason']>, CopyKey
   NO_REFUND_SOURCE: 'close.blocked.NO_REFUND_SOURCE',
   REFUND_FAILED: 'close.blocked.REFUND_FAILED',
   PER_DIEM_OPEN: 'close.blocked.PER_DIEM_OPEN',
+  LAST_INSTITUTION_ADMIN: 'close.blocked.LAST_INSTITUTION_ADMIN',
 };
 
 export const blockedCopy = (reason: NonNullable<Closure['blockedReason']>): CopyKey => BLOCKED_COPY[reason];

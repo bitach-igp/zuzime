@@ -25,7 +25,6 @@ import { createApp, type App } from '../app.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { loadApiConfig } from '../config.ts';
-import type { SqlClient } from '../db.ts';
 import { createRegistry, crowdedWebhookSecrets, overridesFromConfig } from '../registry.ts';
 import { createServer as createApiServer, dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
@@ -134,28 +133,8 @@ const env = {
 };
 
 beforeAll(async () => {
-  const raw = await createTestDatabase();
-  // PGlite has one connection, held by an open transaction: a Postgres key ledger querying the base instance from inside
-  // link()'s transaction would wait on it forever. So every query through this wrapper goes to the transaction that is
-  // currently open, if any: the adapter's PostgresVendorKeyLedger (T-0659) then joins the caller's transaction instead of
-  // deadlocking, and real transactions (lock table and all) still run. Production Postgres has a pool and needs none of this.
-  let currentTx: SqlClient | undefined;
-  const query: SqlClient['query'] = (text, params) => (currentTx ?? raw).query(text, params);
-  db = {
-    query,
-    transaction: (fn) =>
-      raw.transaction(async (tx) => {
-        const prev = currentTx;
-        currentTx = tx;
-        try {
-          return await fn(tx);
-        } finally {
-          currentTx = prev;
-        }
-      }),
-    asRole: raw.asRole,
-    close: raw.close,
-  };
+  // Used as it is, on its one connection: the adapter's key ledger writes while a link has no transaction open.
+  db = await createTestDatabase();
   fake = new FakeCrowded({ token: TOKEN, pageSize: 2, now: () => NOW }); // a provider page of two, so every list crosses page boundaries
   crowded = new CrowdedHttpSimulator({ backend: fake, token: TOKEN });
   panel = createPanel(new SimulatorHost(), { crowded });
