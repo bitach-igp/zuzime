@@ -77,7 +77,7 @@ run('replacing a closed virtual card on real Postgres', () => {
 
     sim.meet();
     const later = new Date(NOW.getTime() + 60_000);
-    const replace = (side: PgDatabase, key: string) => new CardService(side, sim, s.kyc, flags).replaceVirtual(member, key, later);
+    const replace = (side: PgDatabase, key: string) => new CardService(side, sim, s.kyc, flags).replaceVirtual(member, key, later, {});
     const [a, b] = await Promise.all([replace(sides[0]!, 'pg-replace-a'), replace(sides[1]!, second)]);
     const rows = (await owner.query<{ id: string; workflow_id: string; status: string }>(`select id, workflow_id, status from cards.card where party_id = $1 order by issued_at`, [member])).rows;
     expect(rows).toEqual([

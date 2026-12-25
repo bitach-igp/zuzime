@@ -43,7 +43,7 @@ export function LostCardView({ model }: { model: CardModel }) {
   return (
     <Screen title={t(replaced ? 'card.title' : 'card.lost.title', locale)} {...(card ? { subtitle: `${t(`card.type.${card.type}`, locale)} · ${cardName(card, locale)}` } : {})} testID="screen-card-lost" {...(footer ? { footer } : {})}>
       {s.needsStepUp ? <Banner tone="info" body={t('card.stepUp', locale)} testID="lost-stepup" /> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} {...(s.mode === 'error' && !card ? { action: { label: t('common.retry', locale), onPress: () => void model.load() } } : {})} /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} {...(s.mode === 'error' && !card ? { action: { label: t('common.retry', locale), onPress: () => void model.load() } } : {})} /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} testID="lost-done" /> : null}
       {card?.type === 'virtual' && card.status === 'closed' ? <NewCardOffer model={model} /> : null}
       {none ? <EmptyState title={t('card.none.title', locale)} body={t('card.none.body', locale)} /> : null}

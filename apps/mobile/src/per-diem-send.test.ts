@@ -1623,6 +1623,8 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?:
     const at = 'tab' in s ? s.tab % tabs.length : 0;
     const t = 'tab' in s ? tabs[at]! : undefined;
     const before = server.waiting.length;
+    // A press reads the signed-in member's record before it does anything.
+    if (s.do === 'send' || s.do === 'retry' || s.do === 'stop' || s.do === 'clear' || s.do === 'purse') known(t!);
     if (s.do === 'send') press(t!, () => t!.sends.send(intent(AMOUNTS[s.intent]!), [...t!.confirmed]));
     if (s.do === 'retry') press(t!, () => t!.sends.retry());
     if (s.do === 'stop') press(t!, () => t!.sends.checkAndStop());
@@ -1675,8 +1677,6 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?:
       read(t!);
     }
     if (s.do === 'fault') d.fault[s.fault] = s.on;
-    // A store that answers again: the next press reads the record itself, so nothing is read for it here.
-    if (s.do === 'fault' && s.fault === 'read' && !s.on) tabs.forEach(known);
     await flush();
     expect(broken).toEqual([]);
   }
@@ -1753,6 +1753,10 @@ const FIXED: readonly (readonly [string, readonly Step[]])[] = [
   ['after a restart, a send of a member who was not signed in holds their purse once their record is read (T-2063)', [...ANOTHERS, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }]],
   ['once read at a sign-in, it holds the purse though the store then fails (T-2063)', [...ANOTHERS, SIGN_OTHER, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }]],
   ['and a store that answers again holds it at the purse, with no sign-in in between (T-2063)', [...ANOTHERS, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'fault', fault: 'read', on: false }, { do: 'purse', tab: 0, intent: 0, late: false }]],
+  [
+    'a store that answered and failed again with nothing pressed between has told this run nothing (T-2066)',
+    [...ANOTHERS, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'fault', fault: 'read', on: false }, { do: 'fault', fault: 'read', on: true }, { do: 'purse', tab: 0, intent: 0, late: false }],
+  ],
 ];
 
 type Edit = { kind: 'insert' | 'replace' | 'remove'; at: number; step: Step };

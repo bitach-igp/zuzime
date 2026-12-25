@@ -355,8 +355,8 @@ describe('replacing a closed virtual card (T-1777, TST-CRD-001)', () => {
       await m.close();
       const issue = vi.spyOn(sim(), 'issueCard');
       let inner: PromiseSettledResult<{ id: string }> | undefined;
-      const { database, state } = cutting(k, async () => ([inner] = await Promise.allSettled([app.services.cards.replaceVirtual(m.party, second, later(60))])));
-      const [outer] = await Promise.allSettled([over(database).replaceVirtual(m.party, 'cut-key-a', later(60))]);
+      const { database, state } = cutting(k, async () => ([inner] = await Promise.allSettled([app.services.cards.replaceVirtual(m.party, second, later(60), {})])));
+      const [outer] = await Promise.allSettled([over(database).replaceVirtual(m.party, 'cut-key-a', later(60), {})]);
       const made = new Set((await Promise.all(issue.mock.results.map((r) => r.value as Promise<{ cardId: string }>))).map((c) => c.cardId));
       issue.mockRestore();
       if (!state.ran) break;
@@ -393,13 +393,13 @@ describe('replacing a closed virtual card (T-1777, TST-CRD-001)', () => {
             },
     });
     const service = over(db, port);
-    await expect(service.replaceVirtual(m.party, 'lost-key-1', later(60))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(service.replaceVirtual(m.party, 'lost-key-1', later(60), {})).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
     expect(await rows(m.party)).toHaveLength(1);
     lose = false;
-    const card = await service.replaceVirtual(m.party, 'lost-key-2', later(70));
+    const card = await service.replaceVirtual(m.party, 'lost-key-2', later(70), {});
     expect(new Set(made).size).toBe(1);
-    expect((await service.replaceVirtual(m.party, 'lost-key-1', later(80))).id).toBe(card.id);
-    expect((await service.replaceVirtual(m.party, 'lost-key-2', later(80))).id).toBe(card.id);
+    expect((await service.replaceVirtual(m.party, 'lost-key-1', later(80), {})).id).toBe(card.id);
+    expect((await service.replaceVirtual(m.party, 'lost-key-2', later(80), {})).id).toBe(card.id);
     expect(await rows(m.party)).toHaveLength(2);
   });
 
@@ -412,23 +412,23 @@ describe('replacing a closed virtual card (T-1777, TST-CRD-001)', () => {
       [other, m.card.id, later(10)],
     );
     await m.close(m.card.id, later(40));
-    await app.services.cards.replaceVirtual(m.party, 'newest-key-1', later(60));
+    await app.services.cards.replaceVirtual(m.party, 'newest-key-1', later(60), {});
     expect((await rows(m.party)).map((r) => r.workflow_id)).toContain(`card-replace:${m.card.id}`);
   });
 
   it('a card already replaced is not replaced again, whatever the clock said when each was closed', async () => {
     const m = await member();
     await m.close(m.card.id, later(40));
-    const second = await app.services.cards.replaceVirtual(m.party, 'clock-key-1', later(41));
+    const second = await app.services.cards.replaceVirtual(m.party, 'clock-key-1', later(41), {});
     await m.close(second.id, later(39));
-    const third = await app.services.cards.replaceVirtual(m.party, 'clock-key-2', later(42));
+    const third = await app.services.cards.replaceVirtual(m.party, 'clock-key-2', later(42), {});
     expect((await rows(m.party)).map((r) => [r.id, r.workflow_id])).toContainEqual([third.id, `card-replace:${second.id}`]);
   });
 
   it('a T2 approval running beside a replacement answers the first card and makes no other', async () => {
     const m = await member();
     await m.close();
-    const [first, card] = await Promise.all([app.services.cards.issueVirtual(m.party, later(60)), app.services.cards.replaceVirtual(m.party, 'beside-key-1', later(60))]);
+    const [first, card] = await Promise.all([app.services.cards.issueVirtual(m.party, later(60)), app.services.cards.replaceVirtual(m.party, 'beside-key-1', later(60), {})]);
     expect(first).toMatchObject({ id: m.card.id, status: 'closed' });
     expect((await app.services.cards.issueVirtual(m.party, later(70))).id).toBe(m.card.id);
     expect((await rows(m.party)).filter((r) => r.status !== 'closed').map((r) => r.id)).toEqual([card.id]);
@@ -456,7 +456,7 @@ describe('replacing a closed virtual card (T-1777, TST-CRD-001)', () => {
       });
       await expect(change(over(db, port), m.party, m.card.id), name).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
       expect(await app.services.cards.getCard(m.party, m.card.id), name).toMatchObject({ status: 'closed', controls: m.card.controls, tokens: [{ status: 'deleted' }] });
-      expect(await app.services.cards.replaceVirtual(m.party, `after-${name}-1`, later(60)), name).toMatchObject({ status: 'active', controls: m.card.controls });
+      expect(await app.services.cards.replaceVirtual(m.party, `after-${name}-1`, later(60), {}), name).toMatchObject({ status: 'active', controls: m.card.controls });
       expect((await rows(m.party)).filter((r) => r.status !== 'closed'), name).toHaveLength(1);
     }
   });
