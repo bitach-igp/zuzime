@@ -110,6 +110,8 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
       >
         {bought}
         {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} /> : null}
+        {s.priceNow ? <Banner tone="warning" body={t('esim.price.changed', locale, { price: format(s.priceNow, intlLocale(locale)) })} testID="esim-price-now" /> : null}
+        {s.order?.receipt?.changed ? <ChargeChanged charged={s.order.receipt.charged} /> : null}
         <Card>
           <ListRow title={t(c.creditApplied ? 'checkout.fullPrice' : 'checkout.price', locale)} trailing={format(c.plan.price, intlLocale(locale))} />
           <ListRow title={t('checkout.total', locale)} trailing={format(c.total, intlLocale(locale))} last />
@@ -123,7 +125,7 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
   return (
     <Screen title={t('esim.title', locale)} subtitle={t('esim.subtitle', locale)} testID="screen-esim-plans">
       {bought}
-      {s.hasEsims || held.orders.length ? (
+      {s.hasEsims !== false || held.orders.length ? (
         <Card>
           <ListRow title={t('esim.mine.title', locale)} icon={{ name: 'smartphone', tint: 'green' }} onPress={model.openMine} testID="esim-mine" last />
         </Card>
