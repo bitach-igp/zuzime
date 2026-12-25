@@ -48,7 +48,7 @@ import { spentFlows } from '../src/spent-flows.ts';
 import { unansweredAsks } from '../src/unanswered-asks.ts';
 import type { IntentSeenStore } from './intent.model.ts';
 import { withPush, type PushRegistrar } from '../src/push.ts';
-import { createSessionRefresher, sdkRefresh } from '../src/session-refresh.ts';
+import { API_TIMEOUT_MS, createSessionRefresher, sdkRefresh } from '../src/session-refresh.ts';
 import { installId, memorySession, SessionProvider, type Session } from '../src/session.ts';
 import { createSignOut, SignOutProvider } from '../src/sign-out.ts';
 import { ThemeOverrideProvider, useTheme } from '../src/theme.ts';
@@ -661,13 +661,20 @@ export function createRootDeps(config: MobileConfig, platform: Platform = {}): R
   };
   const client: ReturnType<typeof createClient> = createClient({
     baseUrl: config.apiUrl,
-    getAccessToken: refresher ? async () => (await refresher.accessToken()) ?? session.otpSession() : () => session.accessToken() ?? session.otpSession(),
+    timeoutMs: API_TIMEOUT_MS,
+    // The one-time-code token goes only with a request made with no member signed in: a member's own request never takes it.
+    getAccessToken: refresher
+      ? async () => {
+          const asMember = session.accessToken() !== undefined;
+          return (await refresher.accessToken()) ?? (asMember ? undefined : session.otpSession());
+        }
+      : () => session.accessToken() ?? session.otpSession(),
     getStepUpToken: () => stepUp(),
     ...(platform.fetch ? { fetch: platform.fetch } : {}),
   });
   // A client that sends the given access token, and the step-up token taken for it, and no other.
   const clientFor = (accessToken: string, stepUpToken?: string) =>
-    createClient({ baseUrl: config.apiUrl, getAccessToken: () => accessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}), ...(platform.fetch ? { fetch: platform.fetch } : {}) });
+    createClient({ baseUrl: config.apiUrl, timeoutMs: API_TIMEOUT_MS, getAccessToken: () => accessToken, ...(stepUpToken ? { getStepUpToken: () => stepUpToken } : {}), ...(platform.fetch ? { fetch: platform.fetch } : {}) });
   // A per-diem send takes its step-up before it pins the token (T-1738), and a step-up that never answers must not hold the send for ever.
   const api = sdkApi(client, session, { clientFor, stepUp: () => stepUp(SEND_CALL_TIMEOUT_MS), ...(refresher ? { renew: () => refresher.accessToken() } : {}), ...(simulatorCard ? { paymentMethods: simulatorCard } : {}) });
   const consent = createConsentGate();

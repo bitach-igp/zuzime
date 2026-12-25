@@ -2,10 +2,12 @@
 // personas, the member app's web build, the simulator panel and the console. Each asserts that the amounts
 // on the member's screen and in Customer 360 equal the worked example in docs/bank-review/money-flows.md, in
 // minor units, so a recording cannot pass while showing a wrong number. REC-02 runs last: it moves the
-// shared clock days ahead, past what the console's own staff sign-in (signed at real time) accepts.
+// shared clock days ahead, past what the console's own staff sign-in (signed at real time) accepts. REC-01 to
+// REC-03 show Add money as the web app offers it, on the banking partner's payment page; the local stack does not
+// serve that page, so the money itself goes in by API (`showPaymentPage`, `memberLoad`), and a caption says so.
 import { expect, test } from '@playwright/test';
 import { PERSONAS } from '../personas.ts';
-import { answerWho, backToHome, cardSpend, reopenMember, customerByApi, homeAvailable, minorOf, openRecording, panel, partyByPhone, signInMember, usd } from './flows.ts';
+import { answerWho, backToHome, cardSpend, reopenMember, customerByApi, homeAvailable, memberLoad, minorOf, money, openRecording, panel, partyByPhone, showPaymentPage, signInMember, usd } from './flows.ts';
 
 const phone = (key: string) => PERSONAS.find((p) => p.key === key)!.phone;
 
@@ -19,21 +21,20 @@ test('REC-01 load by card', async ({ browser }) => {
   const before = await rec.console360(dana, 'before');
   expect(await homeAvailable(rec, 'USD')).toBe(before.USD.available);
 
-  await rec.caption('P07 Add money: $100.00 by card into the dollar purse. The funding provider (simulator, fixture pm_ok) confirms, and only then does the money land.');
+  await rec.caption('P07 Add money: $100.00 into the dollar purse. The web app pays on our banking partner\'s payment page, and Dana agrees to that before Add opens.');
   await rec.member.getByTestId('home-quick-add').click();
   await rec.member.getByTestId('fund-amount').fill('100');
   await rec.member.getByTestId('fund-purse-USD').click();
-  await rec.member.getByTestId('fund-method-card').click();
-  await rec.member.getByTestId('fund-confirm').click();
-  await rec.member.getByTestId('fund-receipt').waitFor({ timeout: 60_000 });
+  await showPaymentPage(rec);
+  await rec.caption('The local stack does not serve the payment page, so this $100.00 goes in by card through the API. API: POST /loads with Dana\'s passkey; the funding provider (simulator, fixture pm_ok) confirms, and only then does the money land.');
+  const load = await memberLoad('dana', { memberPartyId: dana, minor: 10_000n, currency: 'USD', method: 'card', idempotencyKey: 'rec01-load' });
   // Worked example (§1): $100.00 is 10,000 cents, paid and credited.
-  const credited = (await rec.member.getByTestId('fund-receipt-credited').innerText());
-  await rec.caption(`Receipt: ${credited}. Journal kind load: Dr partner_settlement USD 10,000, Cr member wallet USD 10,000.`);
-  expect(credited).toContain('$100.00');
+  // A load into the amount's own currency names no `credited`: the amount is what lands.
+  const landed = load.credited ?? load.amount;
+  expect([load.state, landed.minor, landed.currency]).toEqual(['settled', '10000', 'USD']);
+  await rec.caption('Settled: $100.00 credited. Journal kind load: Dr partner_settlement USD 10,000, Cr member wallet USD 10,000.');
 
-  await rec.member.getByTestId('fund-again').waitFor();
-  await rec.page.frameLocator('#member').locator('body').evaluate(() => history.back());
-  await rec.member.getByTestId('home-purse-USD').waitFor();
+  await backToHome(rec);
   await expect.poll(() => homeAvailable(rec, 'USD')).toBe(before.USD.available + 10_000n);
   const after = await rec.console360(dana, 'after');
   expect(after.USD.available - before.USD.available).toBe(10_000n);
@@ -54,11 +55,10 @@ test('REC-03 load into the other purse at the club rate', async ({ browser }) =>
   const rec = await openRecording(browser, { id: 'REC-03', name: 'load-other-purse', title: 'Load into the other purse at the club rate (money-flows §3)', persona: 'noa' });
   const noa = await partyByPhone(phone('noa'));
   // What the API priced, as the member app received it: the quote, then the load.
-  const seen: { quote?: { total: { minor: string }; markup: { minor: string }; markupBps: number; rate: string; rateVersion?: number }; load?: { credited?: { minor: string; currency: string }; rateVersion?: number } } = {};
+  const seen: { quote?: { quoteId: string; total: { minor: string }; markup: { minor: string }; markupBps: number; rate: string; rateVersion?: number } } = {};
   rec.page.on('response', async (r) => {
     if (r.request().method() !== 'POST') return;
     if (r.url().endsWith('/fx/quotes') && r.ok()) seen.quote = await r.json();
-    if (r.url().endsWith('/loads') && r.ok()) seen.load = await r.json();
   });
   await rec.caption('Noa, an Israeli member, signs in. She pays $100.00 by card and wants it in her shekel purse.');
   await signInMember(rec);
@@ -69,7 +69,6 @@ test('REC-03 load into the other purse at the club rate', async ({ browser }) =>
   await rec.member.getByTestId('fund-amount').fill('100');
   await rec.member.getByTestId('fund-currency-USD').click();
   await rec.member.getByTestId('fund-purse-ILS').click();
-  await rec.member.getByTestId('fund-method-card').click();
   const quoteCard = rec.member.getByTestId('fund-quote-card');
   if (!(await quoteCard.isVisible())) await rec.member.getByTestId('fund-quote').click();
   await quoteCard.waitFor({ timeout: 30_000 });
@@ -84,12 +83,12 @@ test('REC-03 load into the other purse at the club rate', async ({ browser }) =>
   expect(credited + markup >= lo && credited + markup <= hi).toBe(true);
   await rec.caption(`Club rate ${q.rate} (version ${q.rateVersion ?? '—'}): $100.00 is ₪${((credited + markup) / 100n).toString()}.${((credited + markup) % 100n).toString().padStart(2, '0')} gross; the plan's ${q.markupBps} basis points keep ${markup} agorot; ${credited} agorot land.`);
 
-  await rec.member.getByTestId('fund-confirm').click();
-  await rec.member.getByTestId('fund-receipt').waitFor({ timeout: 60_000 });
-  const receipt = minorOf(await rec.member.getByTestId('fund-receipt-credited').innerText());
-  expect(receipt).toBe(credited);
-  expect(BigInt(seen.load!.credited!.minor)).toBe(credited);
-  await rec.caption(`Receipt: ${await rec.member.getByTestId('fund-receipt-credited').innerText()}, priced once when the load began. Journal kind load: Dr partner_settlement USD 10,000; fx_position both sides; Cr wallet ILS ${credited}; Cr fee_income ILS ${markup}.`);
+  await showPaymentPage(rec);
+  await rec.caption('The local stack does not serve the payment page, so the load goes in by card through the API, at the quote on Noa\'s screen. API: POST /loads with that quoteId and her passkey.');
+  const load = await memberLoad('noa', { memberPartyId: noa, minor: 10_000n, currency: 'USD', method: 'card', purseCurrency: 'ILS', quoteId: q.quoteId, idempotencyKey: 'rec03-load' });
+  expect([load.state, load.credited?.currency, load.rateVersion]).toEqual(['settled', 'ILS', q.rateVersion]);
+  expect(BigInt(load.credited!.minor)).toBe(credited);
+  await rec.caption(`Settled: ${money(credited, 'ILS')} credited, priced once when the load began. Journal kind load: Dr partner_settlement USD 10,000; fx_position both sides; Cr wallet ILS ${credited}; Cr fee_income ILS ${markup}.`);
 
   await backToHome(rec);
   await expect.poll(() => homeAvailable(rec, 'ILS')).toBe(before.ILS.available + credited);
@@ -182,12 +181,11 @@ test('REC-02 ACH load with bank hold and release', async ({ browser }) => {
   await rec.member.getByTestId('fund-amount').fill('100');
   await rec.member.getByTestId('fund-currency-USD').click();
   await rec.member.getByTestId('fund-purse-USD').click();
-  await rec.member.getByTestId('fund-method-ach').click();
-  await rec.member.getByTestId('fund-ach-notice').waitFor();
-  await rec.member.getByTestId('fund-confirm').click();
-  await rec.member.getByTestId('fund-receipt-hold').waitFor({ timeout: 60_000 });
-  const hold = await rec.member.getByTestId('fund-receipt-hold').innerText();
-  await rec.caption(`The bank holds it: "${hold}". Journal kind load_hold: Dr partner_settlement 10,000 cents, Cr Dana's pending 10,000 cents.`);
+  await showPaymentPage(rec);
+  await rec.caption('The local stack does not serve the payment page, so this $100.00 goes in by ACH through the API. API: POST /loads with Dana\'s passkey.');
+  const load = await memberLoad('dana', { memberPartyId: dana, minor: 10_000n, currency: 'USD', method: 'ach', idempotencyKey: 'rec02-load' });
+  expect(load.state).toBe('on_hold');
+  await rec.caption(`The bank holds it until ${load.holdUntil!.slice(0, 10)}. Journal kind load_hold: Dr partner_settlement 10,000 cents, Cr Dana's pending 10,000 cents.`);
   const held = await rec.console360(dana, 'on hold');
   expect(held.USD.holds - before.USD.holds).toBe(10_000n);
   expect(held.USD.available).toBe(before.USD.available);

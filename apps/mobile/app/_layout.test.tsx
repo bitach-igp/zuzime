@@ -3622,3 +3622,78 @@ describe('a tapped notice opens its screen (T-1855)', () => {
     expect(p.arrivals.size).toBe(0);
   });
 });
+
+describe('the built app gives every request a time limit and its own member (T-2201, TST-PAY-005, TST-AUTH-007)', () => {
+  const tokens = { accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2099-01-01T00:00:00Z' };
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+  afterEach(() => void vi.useRealTimers());
+
+  it.each(['the client the screens share', 'a client pinned to one token'])('%s waits 30 seconds for an answer', async (which) => {
+    const { createRootDeps } = await layoutFor('preview');
+    const sent: string[] = [];
+    const fetch = ((url: URL) => (sent.push(new URL(url).pathname), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+    const deps = createRootDeps(config, { fetch });
+    deps.session.signIn(tokens);
+    vi.useFakeTimers();
+    let outcome: unknown = 'waiting';
+    const call = which === 'the client the screens share' ? deps.api.preferences.get() : deps.api.session.signOut('rt', new AbortController().signal);
+    void Promise.resolve(call).then(() => (outcome = 'answered'), (e: unknown) => (outcome = e));
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect([sent.length, outcome]).toEqual([1, 'waiting']);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(outcome).toMatchObject({ name: 'TimeoutError' });
+  });
+
+  it('the passkey sheet can stay open longer than the limit, and the request then goes out', async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    const sent: [string, string | null][] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      sent.push([path, new Headers(init?.headers).get('x-step-up')]);
+      if (path !== '/auth/step-up') return new Response(null, { status: 204 });
+      return json(String(init?.body).includes('response') ? { stepUpToken: 'su_1' } : { options: { challenge: 'c1', rpId: 'staging.zuzime.com' } });
+    }) as typeof globalThis.fetch;
+    const { passkey, credential } = fakePasskey();
+    const sheet: NativeBindings['passkey'] = { ...passkey, get: () => new Promise((r) => void setTimeout(() => r(credential as never), 120_000)) };
+    const deps = createRootDeps(config, { native: { ...fakeNativeStore(), passkey: sheet }, fetch });
+    deps.session.signIn(tokens);
+    vi.useFakeTimers();
+    let outcome: unknown = 'waiting';
+    void deps.api.passkeysAndDevices.removeDevice('d1').then(() => (outcome = 'done'), (e: unknown) => (outcome = e));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(outcome).toBe('done');
+    expect(sent).toEqual([
+      ['/auth/step-up', null],
+      ['/auth/step-up', null],
+      ['/me/devices/d1', 'su_1'],
+    ]);
+  });
+
+  it("a member's request waiting on a refresh does not take the one-time-code token of a later sign-in", async () => {
+    const { createRootDeps } = await layoutFor('preview');
+    let release: () => void = () => undefined;
+    const slow = new Promise<void>((r) => (release = r));
+    const sent: [string, string | null][] = [];
+    const fetch = (async (url: URL, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      sent.push([path, new Headers(init?.headers).get('authorization')]);
+      if (path.endsWith('/refresh')) await slow;
+      return json(path.endsWith('/refresh') ? { accessToken: 'at2', refreshToken: 'rt2', accessExpiresAt: '2099-01-01T00:00:00Z' } : {});
+    }) as typeof globalThis.fetch;
+    const deps = createRootDeps(config, { native: { ...fakeNativeStore(), passkey: fakePasskey().passkey }, fetch });
+    deps.session.signIn({ ...tokens, accessExpiresAt: '2020-01-01T00:00:00Z' });
+    const call = deps.api.preferences.get();
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    deps.session.signOut();
+    deps.session.setOtpSession('otp-next-person');
+    release();
+    await call;
+    expect(sent).toEqual([
+      ['/auth/token/refresh', 'Bearer rt'],
+      ['/me/preferences', null],
+    ]);
+    // A request made with no member signed in carries it as before.
+    await deps.api.preferences.get();
+    expect(sent.at(-1)).toEqual(['/me/preferences', 'Bearer otp-next-person']);
+  });
+});

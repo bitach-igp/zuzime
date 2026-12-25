@@ -69,6 +69,12 @@ export interface ClientOptions {
   newIdempotencyKey?: () => string;
   /** Trace id propagated as `traceparent` (NFR-007). */
   traceparent?: () => string | undefined;
+  /**
+   * The longest a call waits for the answer and the reading of its body (T-2201). It counts from the send, so the access token and
+   * the step-up token (a passkey sheet) are not on the clock. A call that runs out throws an error that is not an `ApiError`: no
+   * answer, so the outcome of a write is not known and its key is kept. Absent: no limit.
+   */
+  timeoutMs?: number;
 }
 
 /**
@@ -246,17 +252,20 @@ export function createClient(options: ClientOptions) {
       if (!options.getStepUpToken) throw new Error(`${String(method)} ${path} needs a step-up token (REQ-AUTH-006)`);
       headers['x-step-up'] = await options.getStepUpToken();
     }
-    const init: RequestInit = { method: String(method).toUpperCase(), headers, ...(opts.signal ? { signal: opts.signal } : {}) };
+    const init: RequestInit = { method: String(method).toUpperCase(), headers };
     if (opts.body !== undefined) {
       headers['content-type'] = 'application/json';
       init.body = JSON.stringify(opts.body);
     }
 
-    const res = await doFetch(url, init);
-    if (res.status === 204) return undefined as Result<P, M>;
-    const text = await res.text();
-    if (res.ok) return (text ? JSON.parse(text) : undefined) as Result<P, M>;
-    throw new ApiError(res.status, parseProblem(res.status, text));
+    const send = async (signal: AbortSignal | undefined): Promise<Result<P, M>> => {
+      const res = await doFetch(url, signal ? { ...init, signal } : init);
+      if (res.status === 204) return undefined as Result<P, M>;
+      const text = await res.text();
+      if (res.ok) return (text ? JSON.parse(text) : undefined) as Result<P, M>;
+      throw new ApiError(res.status, parseProblem(res.status, text));
+    };
+    return options.timeoutMs === undefined ? send(opts.signal) : limited(options.timeoutMs, opts.signal, send);
   }
 
   return {
@@ -269,6 +278,31 @@ export function createClient(options: ClientOptions) {
 }
 
 export type Client = ReturnType<typeof createClient>;
+
+/**
+ * Runs one send until it settles, `ms` pass or the caller's signal aborts, whichever comes first. The wait itself ends at the limit,
+ * so a `fetch` or a body that does not heed the abort ends the call too. The timer and the listener go with the call, however it ends.
+ */
+async function limited<T>(ms: number, caller: AbortSignal | undefined, send: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  // Not `AbortSignal.any` or `AbortSignal.timeout`: the phone's runtime has neither.
+  const abort = new AbortController();
+  const forward = () => abort.abort(caller?.reason);
+  if (caller?.aborted) forward();
+  else caller?.addEventListener('abort', forward);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(Object.assign(new Error('The API did not answer in time'), { name: 'TimeoutError' }));
+      abort.abort();
+    }, ms);
+  });
+  try {
+    return await Promise.race([send(abort.signal), limit]);
+  } finally {
+    clearTimeout(timer);
+    caller?.removeEventListener('abort', forward);
+  }
+}
 
 function interpolate(path: string, params: Record<string, string>): string {
   return path.replace(/\{(\w+)\}/g, (_, k: string) => {
