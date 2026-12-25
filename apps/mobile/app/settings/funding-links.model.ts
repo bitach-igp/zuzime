@@ -107,33 +107,3 @@ export function createFundingLinksModel(deps: FundingLinksDeps): FundingLinksMod
     },
   };
 }
-
-export interface FundingLinksEntryState {
-  /** True only once `wallet.funderLink` is read as on; any failure leaves the row absent. */
-  visible: boolean;
-}
-
-export interface FundingLinksEntryModel {
-  store: Store<FundingLinksEntryState>;
-  load(): Promise<void>;
-  open(): void;
-}
-
-/** The Settings row: present only while the capabilities report the flag on. */
-export function createFundingLinksEntryModel(deps: { capabilities: () => Promise<{ features: Readonly<Record<string, boolean>> }>; router: Router }): FundingLinksEntryModel {
-  const store = createStore<FundingLinksEntryState>({ visible: false });
-  return {
-    store,
-    async load() {
-      try {
-        const caps = await deps.capabilities();
-        store.patch({ visible: caps.features[FUNDER_LINK_FLAG] === true });
-      } catch {
-        store.patch({ visible: false });
-      }
-    },
-    open() {
-      if (store.get().visible) deps.router.push(FUNDING_LINKS_HREF);
-    },
-  };
-}
