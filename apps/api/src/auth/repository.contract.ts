@@ -471,6 +471,18 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[same]']);
     });
 
+    it("dropPushToken clears the party's own row only, whatever it holds, and writes nothing for an unknown device", async () => {
+      const repo = await make();
+      const [a, b] = [randomUUID(), randomUUID()];
+      const row = (partyId: string) => ({ partyId, deviceId: 'shared', firstSeenAt: at(0), lastSeenAt: at(0), pushToken: 'ExponentPushToken[same]' });
+      await repo.upsertDevice(row(a));
+      await repo.upsertDevice(row(b));
+      await repo.dropPushToken(a, 'shared');
+      await repo.dropPushToken(a, 'nope');
+      expect((await repo.listDevices(a)).map((d) => d.pushToken)).toEqual([undefined]);
+      expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[same]']);
+    });
+
     // T-2151: ending a session and clearing the push token of a device nothing is signed in on, as one step.
     describe('endSession (TST-AUTH-007, TST-NOT-001)', () => {
       const family = (partyId: string, deviceId: string, expiresAt = at(60 * 24 * 30)): SessionFamily => ({ sessionId: randomUUID(), partyId, deviceId, roles: ['member'], currentRefreshHash: randomUUID(), rotatedHashes: [], createdAt: at(0), refreshExpiresAt: expiresAt });
@@ -550,7 +562,7 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       it('is one transaction: when the token cannot be cleared the session stays live', async () => {
         const w = await world();
         const a = await w.open(w.d1);
-        const failing = Object.assign(Object.create(w.repo) as IdentityRepository, { clearPushTokenIf: async () => Promise.reject(new Error('store down')) });
+        const failing = Object.assign(Object.create(w.repo) as IdentityRepository, { dropPushToken: async () => Promise.reject(new Error('store down')) });
         await expect(failing.endSession(a, 'expired', at(5))).rejects.toThrow('store down');
         expect(await w.state(a)).toEqual([undefined, undefined]);
         expect(await w.tokens()).toEqual(held(w.d1, w.d2));

@@ -251,6 +251,11 @@ export interface IdentityRepository {
    * and write nothing. It never touches another party's row on the same device id (unlike `setPushToken`, which moves a token between parties).
    */
   clearPushTokenIf(partyId: string, deviceId: string, token: string): Promise<boolean>;
+  /**
+   * Clears the push token of the party's own device row without opening it (T-2151), so ending a session never depends on a stored value
+   * being readable. For a caller that holds the account row `for update`, which a registration shares: nothing newer can be overwritten.
+   */
+  dropPushToken(partyId: string, deviceId: string): Promise<void>;
 
   createSession(s: SessionFamily): Promise<void>;
   findSession(sessionId: string): Promise<SessionFamily | undefined>;
@@ -369,8 +374,7 @@ export async function endSessionLocked(tx: IdentityRepository, sessionId: string
   await tx.revokeSession(sessionId, reason, at);
   const live = (s: SessionFamily) => !s.revokedAt && Date.parse(s.refreshExpiresAt) > Date.parse(at);
   if ((await tx.listSessions(partyId)).some((s) => s.deviceId === deviceId && live(s))) return;
-  const pushToken = (await tx.listDevices(partyId)).find((d) => d.deviceId === deviceId)?.pushToken;
-  if (pushToken) await tx.clearPushTokenIf(partyId, deviceId, pushToken);
+  await tx.dropPushToken(partyId, deviceId);
 }
 
 export class InMemoryIdentityRepository implements IdentityRepository {
@@ -536,6 +540,11 @@ export class InMemoryIdentityRepository implements IdentityRepository {
     if (!own || own.pushToken !== token) return false;
     this.put(this.devices, `${partyId}|${deviceId}`, { partyId: own.partyId, deviceId: own.deviceId, firstSeenAt: own.firstSeenAt, lastSeenAt: own.lastSeenAt });
     return true;
+  }
+
+  async dropPushToken(partyId: string, deviceId: string) {
+    const own = this.devices.get(`${partyId}|${deviceId}`);
+    if (own?.pushToken) this.put(this.devices, `${partyId}|${deviceId}`, { partyId: own.partyId, deviceId: own.deviceId, firstSeenAt: own.firstSeenAt, lastSeenAt: own.lastSeenAt });
   }
 
   async createSession(s: SessionFamily) {

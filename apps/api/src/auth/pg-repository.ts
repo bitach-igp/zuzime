@@ -232,6 +232,10 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   // ---- sessions (REQ-AUTH-007) ----
 
+  async dropPushToken(partyId: string, deviceId: string): Promise<void> {
+    await this.db.query(`update identity.device set push_token_sealed = null where party_id = $1 and device_id = $2 and push_token_sealed is not null`, [partyId, deviceId]);
+  }
+
   async createSession(s: SessionFamily): Promise<void> {
     await this.db.transaction(async (tx) => {
       await tx.query(
