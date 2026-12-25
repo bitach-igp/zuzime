@@ -1482,3 +1482,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2159](T-2159.md) | WAL | A load whose journal was reversed is told to finance once, and each failure keeps its own stage (after T-2158; reviewer-money) | REQ-WAL-002, REQ-LED-001, REQ-LED-004 | BUILT 2026-12-25 (#1627). |
 | [T-2169](T-2169.md) | AUTH | A sign-in with Apple is revoked to its end, and each request to a sign-in provider has a time limit (reviewer-money) | REQ-AUTH-004, REQ-AUTH-005 | BUILT 2026-12-25 (#1626). |
 | [T-2155](T-2155.md) | INS | Zuz staff leave an institution without an active admin only when the request says so (after T-2120; reviewer-money) | REQ-INS-020, REQ-ADM-001 | BUILT 2026-12-25 (#1625). |
+| [T-2185](T-2185.md) | PLT | The firewall log holds no query string or cookie, and the load balancer logs are kept 30 days (infra; reviewer-money) | REQ-AUTH-008, REQ-AUTH-004 | READY 2026-12-25 (build-ready). |
