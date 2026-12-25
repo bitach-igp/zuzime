@@ -30,6 +30,8 @@ export interface LoadInput {
   paymentMethodId?: string;
   /** The purse credited; the amount's currency when absent. */
   purse?: Currency;
+  /** The load quote the payer accepted (T-2059): the load is charged at it. */
+  quoteId?: string;
   /** An institution's ACH pull (T-0617): payer and payee are the institution, and it lands in its own account. */
   kind?: 'deposit';
   /**

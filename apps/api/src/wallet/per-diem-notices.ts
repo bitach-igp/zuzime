@@ -15,21 +15,24 @@
 // no phone is marked and skipped; an opt-out or a channel refusal ('suppressed') and a delivery reported `failed` (a bounced or unsubscribed
 // recipient: permanent, adapters cache it per key) are answers, so they are marked (a failed one is still counted as failed). A quiet-hours
 // deferral (of the SMS: a push is sent at any hour, T-1910) is NOT marked: NotifyService holds deferred messages in memory and nothing flushes them, so a later sweep (the 48h lookback
-// covers quiet hours) sends the row. A thrown notify error leaves the row unmarked for the next run. Errors never carry a ref or phone: a failed
+// covers quiet hours) sends the row. A thrown notify error leaves the row unmarked for a later run. Errors never carry a ref or phone: a failed
 // listing or send is counted, never kept.
+//
+// T-2152, the wait (both sources). A send that throws got no answer: it writes one `perdiem_notice_try` marker (subject: the entry id, or for the bank listing
+// `noticeSubjectId(h)`; seq: the try's number), and the next try of that notice waits (`../notify/retry-wait.ts`: 5 minutes, 15, 60, then every 4 hours), under
+// the same notify keys, while the lookback lasts; no count of tries ends it (the last try can be up to 4 hours before the lookback ends). A row that waits is not read into a page,
+// and the report counts it in `waiting`. A quiet-hours deferral is not a try. The waits, not a cap, bound the markers of a row.
 //
 // T-1447, behind `notify.projectionNotices` (off): the same sweep reads the rows of `ledger.projection_entry` of the per-diem accounts instead of
 // calling `MemberAccountPort.transactions` (a second reader of rows the projection already holds); off, the path above is unchanged. The projection
 // needs no port: the sweep makes no vendor call. One notice per entry, claimed by sha256("projection-entry:{entryId}"), so a row listed again (the
 // same entry) is told once.
 // WHICH rows: the card's "high-water mark" is the set of CLAIMS, not a position. Every entry of the account posted inside the lookback (48 h) that holds
-// neither its own claim nor the bank path's claim for the same bank row is read, oldest-failures-last, at most `entryPage` (500) per account per run. A
+// neither its own claim nor the bank path's claim for the same bank row, and does not wait (T-2152), is read, fewest tries first, at most `entryPage` (500) per account per run. A
 // position by `recorded_at` is not safe: ProjectionService records the CALLER's `now` (a backfill walks up to 12 windows with the one `now` of its run, a
 // retried hint or nightly repair brings its own), not the commit time, so a row can commit behind rows already told, and a mark past it would never tell
 // that member. The lookback on `posted_at` has no upper bound (a bank time ahead of ours must not hide a row).
-// A row whose send THROWS gets one `perdiem_notice_try` marker per attempt (subject: the entry id, seq: the attempt, capped at TRIES_RECORDED) and is read
-// after the rows with fewer attempts, so a poison row, or any number of them, cannot starve the rows behind it in the page; it is retried every run until the
-// lookback ends and is never given up early (a channel outage must not drop notices). A quiet-hours deferral is not an attempt.
+// A row that has tries is read after the rows with fewer, so a poison row, or any number of them, cannot starve the rows behind it in the page.
 // Both paths dedupe: a row the bank path already told holds the bank path's claim and is not read here, and a projection notice writes the bank path's claim
 // FIRST and its own claim second, so a crash between the two leaves the bank claim (the row then counts as told for both sources: a miss would need the
 // reverse order, where a flag turned off would send it again); a crash before either is the replay the notify key absorbs as far as it does on the bank path. The projection
@@ -52,7 +55,7 @@
 // receipt record stays the first push's, so its owed SMS also goes if that receipt fails). A push 'suppressed' as opted out is an answer for every channel: marked, no SMS; a push 'suppressed' as
 // channel_not_allowed (the member's money allow-list has no push) goes on to the SMS, which meets the same gate, so a list with no SMS either ends suppressed there and the
 // row is marked; neither case is counted failed. A push whose send THROWS keeps T-1224's behaviour for a thrown send: counted failed, row unmarked,
-// retried next run; it does not fall back. The push carries what the SMS carries (template, amount, locale, category money) and nothing more.
+// retried after its wait (T-2152); it does not fall back. The push carries what the SMS carries (template, amount, locale, category money) and nothing more.
 //
 // T-1846, the language. A notice is in its member's language, read by one bounded query per page (of accounts, or of receipts that hold none), when the first of
 // its members needs it, and English when that read fails or is late. The receipt record stores it, so the SMS owed for a failed push is in the language of
@@ -110,6 +113,7 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import { noticeAmount } from '../notify/amount.ts';
 import { asLanguage, memberLanguagesWithin } from '../notify/language.ts';
+import { lastTry, recordTry, stillWaits, waitingSql } from '../notify/retry-wait.ts';
 import { findByClaim, getMarkers, putMarker } from '../ops/workflow-marker.ts';
 import { PROJECTION_ACCOUNT_REF, PROJECTION_ENTRY_REF } from '../ledger/projection.ts';
 import { PER_DIEM_FLAG, PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
@@ -124,7 +128,7 @@ export const PUSH_DEVICE_MAX_AGE_DAYS = 90;
 const DAY_MS = 86_400_000;
 export const PROJECTION_NOTICES_FLAG = 'notify.projectionNotices';
 export const TRY_MARKER_KIND = 'perdiem_notice_try';
-/** The attempts recorded per row: more would only grow the table; a row past it keeps its place at the back. */
+/** The attempts recorded per `sent` receipt: more would only grow the table. */
 export const TRIES_RECORDED = 20;
 export const ENTRY_PAGE = 500;
 /** T-1647: the receipt record of an accepted (`queued`) push, and the markers of reading it back. */
@@ -171,8 +175,10 @@ export interface PerDiemNoticeSweep {
   unavailableCodes: Record<string, number>;
   /** Rows whose SMS is held back by quiet hours this run, left unmarked for a later sweep. */
   deferred: number;
-  /** Rows left unmarked for the next run because the notice could not be sent. */
+  /** Rows left unmarked for a later run because the notice could not be sent. */
   failed: number;
+  /** Rows left alone this run because their last send got no answer and its wait is not over (T-2152). Absent when none. */
+  waiting?: number;
   /** Push tokens cleared from their device row this run because the push was answered `INVALID_RECIPIENT` (T-1646). */
   tokensCleared: number;
   /** Push receipts given up this run because they were still unresolved at RECEIPT_MAX_AGE_MS (T-1647). */
@@ -220,6 +226,9 @@ export const projectionEntriesSql = (entryPage: number): string =>
                 encode(sha256(convert_to('projection-entry:' || e.id::text, 'UTF8')), 'hex'),
                 encode(sha256(convert_to($3::text || ':' || substr(x.external_id, strpos(x.external_id, '|') + 1), 'UTF8')), 'hex')))
           order by malformed, tries, e.posted_at, e.id limit ${entryPage}`;
+
+/** The ids of one account's entries whose notice waits (T-2152): $1 the account id, $2 the start of the lookback, $3 the try-marker kind, $4 the run's time. */
+const WAITING_ENTRIES_SQL = `select e.id from ledger.projection_entry e where e.account_id = $1 and e.posted_at >= $2 and ${waitingSql('e.id', '$3', '$4')}`;
 
 /** How to reach a member: the phone, and the push token (with its device row) of the most recently seen device that has one and was seen within the age limit. */
 interface Reach {
@@ -321,8 +330,14 @@ export class PerDiemNotices {
     for (const row of rows) {
       const h = noticeHash(this.d.provider, row.transactionRef);
       if ((await findByClaim(this.d.db, NOTICE_MARKER_KIND, h)) !== undefined) continue;
+      const last = await lastTry(this.d.db, TRY_MARKER_KIND, noticeSubjectId(h));
+      if (last && stillWaits(last.tries, last.at, now)) {
+        out.waiting = (out.waiting ?? 0) + 1;
+        continue;
+      }
       reach ??= await this.reachOf(partyId, now);
       const told = await this.tell(out, partyId, reach, row.kind, row.amount, h, await languageOf(partyId));
+      if (told === 'threw') await recordTry(this.d.db, TRY_MARKER_KIND, noticeSubjectId(h), last?.tries ?? 0, enrolmentId, now);
       if (typeof told === 'string') continue;
       const won = await putMarker(this.d.db, { kind: NOTICE_MARKER_KIND, subjectId: noticeSubjectId(h), value: enrolmentId, claim: h });
       if (won && told.delivered) out.sent += 1;
@@ -589,13 +604,17 @@ export class PerDiemNotices {
   }
 
   private async projectedAccount(accountId: string, enrolmentId: string, partyId: string, from: Date, now: Date, out: PerDiemNoticeSweep, languageOf: LanguageOf): Promise<void> {
-    // The claims are computed in SQL (sha256 is built in) so that an entry already claimed, by either source, never takes a place in the page.
+    // The claims are computed in SQL (sha256 is built in) so that an entry already claimed, by either source, never takes a place in the page. An entry that
+    // waits (T-2152) takes none either: the read is that much longer than the page, and the waiting ones are left out of it.
+    const waits = new Set((await this.d.db.query<{ id: string }>(WAITING_ENTRIES_SQL, [accountId, from, TRY_MARKER_KIND, now])).rows.map((r) => r.id));
+    if (waits.size > 0) out.waiting = (out.waiting ?? 0) + waits.size;
+    const size = this.d.entryPage ?? ENTRY_PAGE;
     const rows = (
       await this.d.db.query<{ id: string; direction: 'credit' | 'debit'; amount_minor: string | bigint; currency: Currency; external_id: string; malformed: boolean; tries: string | number }>(
-        projectionEntriesSql(this.d.entryPage ?? ENTRY_PAGE),
+        projectionEntriesSql(size + waits.size),
         [accountId, PROJECTION_ENTRY_REF, this.d.provider, from, TRY_MARKER_KIND, NOTICE_MARKER_KIND],
       )
-    ).rows;
+    ).rows.filter((r) => !waits.has(r.id)).slice(0, size);
     out.scanned += rows.length;
 
     let reach: Reach | undefined; // not looked up yet
@@ -610,8 +629,7 @@ export class PerDiemNotices {
       reach ??= await this.reachOf(partyId, now);
       const told = await this.tell(out, partyId, reach, row.direction, money(BigInt(row.amount_minor), row.currency), h, await languageOf(partyId));
       if (told === 'threw') {
-        const tries = Number(row.tries);
-        if (tries < TRIES_RECORDED) await putMarker(this.d.db, { kind: TRY_MARKER_KIND, subjectId: row.id, seq: tries, value: enrolmentId });
+        await recordTry(this.d.db, TRY_MARKER_KIND, row.id, Number(row.tries), enrolmentId, now);
         continue;
       }
       if (told === 'deferred') continue;

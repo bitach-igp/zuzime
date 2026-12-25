@@ -198,7 +198,8 @@ run('TST-WAL-005, TST-LED-001: the sweep of refunds takes turns on real Postgres
     const { m, l } = await stopped();
     const correct = await approved(l);
     const due = sweep(10 * MINUTE);
-    const [swept, correction] = first === 'submit' ? await turns(rowOf(l.id), 1, due, correct, ON_ROW) : ((await turns(rowOf(l.id), 1, correct, due, ON_ROW)).reverse() as [PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]);
+    // A correction that takes from the wallet holds its lock (T-2150), so the sweep behind it waits there, before it reaches the row.
+    const [swept, correction] = first === 'submit' ? await turns(rowOf(l.id), 1, due, correct, ON_ROW) : ((await turns(rowOf(l.id), 1, correct, due, ON_WALLET)).reverse() as [PromiseSettledResult<unknown>, PromiseSettledResult<unknown>]);
     clean(swept);
     expect(correction).toMatchObject(refusedByRefund);
     expect(await ending(l)).toEqual(REFUNDED);

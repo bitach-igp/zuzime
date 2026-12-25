@@ -2863,7 +2863,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Lock a USD/ILS quote for 30 seconds
-         * @description REQ-FX-001/002. Idempotent.
+         * @description REQ-FX-001/002, REQ-WAL-006. Idempotent. Without memberPartyId the caller's purse must cover the amount. FORBIDDEN for a member the caller may not load.
          */
         readonly post: operations["createFxQuote"];
         readonly delete?: never;
@@ -6915,6 +6915,11 @@ export interface components {
         };
         readonly FxQuoteRequest: {
             readonly from: components["schemas"]["Money"];
+            /**
+             * Format: uuid
+             * @description For adding money: the member whose purse the load credits. The quote takes their markup, under the permission check of POST /loads, needs no balance, is charged by POST /loads and is refused by POST /fx/conversions
+             */
+            readonly memberPartyId?: string;
             /** @enum {string} */
             readonly to: "USD" | "ILS";
         };
@@ -7547,6 +7552,8 @@ export interface components {
              * @enum {string}
              */
             readonly purseCurrency?: "USD" | "ILS";
+            /** @description The accepted quote for this member, amount and purse: the load is charged at it. QUOTE_EXPIRED when it expired, does not match or is already charged; no transfer is made */
+            readonly quoteId?: string;
         };
         readonly Localised: {
             readonly en: string;
