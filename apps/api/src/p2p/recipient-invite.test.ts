@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { money, uuidv7 } from '@zuz/domain';
 import { NotifyError, type NotifySimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
+import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
@@ -43,6 +44,7 @@ const S6 = mk('+15555550211');
 const S7 = mk('+15555550212');
 const HELD = mk('+15555550213');
 const EXISTING = mk('+972501119999');
+const S8 = mk('+15555550214');
 
 const sim = () => host.simulators.notify as NotifySimulator;
 const bearer = async (who: { id: string }) => (await app.services.tokens.issue({ partyId: who.id, deviceId: `phone-${who.id.slice(-6)}`, roles: ['member'] })).accessToken;
@@ -79,7 +81,7 @@ beforeAll(async () => {
   const opts = { db, registry: host.registry, market: 'IL' as const, signingKey, issuer: 'https://api.zuz.example', clock: () => now };
   app = createApp({ ...opts, flags: new StaticFlags(undefined, { 'p2p.enabled': true, 'wallet.enabled': true, 'phase1.recipientInvite': true }) });
   off = createApp({ ...opts, identity: app.services.identity, flags: new StaticFlags(undefined, { 'p2p.enabled': true, 'phase1.recipientInvite': false }) });
-  for (const m of [SENDER, OTHER, RATE, S2, S2B, S3, CAT, S4, S5, S6, S7, HELD, EXISTING]) await member(m);
+  for (const m of [SENDER, OTHER, RATE, S2, S2B, S3, CAT, S4, S5, S6, S7, S8, HELD, EXISTING]) await member(m);
   await member(NOT_T1, false);
   await app.services.displayNames.set(EXISTING.id, { firstName: 'Dana', lastName: 'Example' }, T0);
 }, 60_000);
@@ -487,6 +489,63 @@ describe('T-1104 review round 1', () => {
     await app.services.identity.setRestriction(HELD.id, new Date(now.getTime() + 24 * 3_600_000).toISOString(), 'otp_recovery');
     const refused = [await invite(HELD, { phone: '+972501110064' }), await list0(HELD), await claim(HELD, uuidv7(T0))];
     for (const r of refused) expect(r).toMatchObject({ status: 403, body: { code: 'RECOVERY_HOLD' } });
+  });
+});
+
+describe('T-2127: an invitee whose account was recovered (REQ-AUTH-003, TST-AUTH-003)', () => {
+  /** The account as a recovery made now leaves it. */
+  const recovered = async (m: { id: string }) => {
+    await app.services.identity.setRestriction(m.id, new Date(now.getTime() + RECOVERY_HOLD_MS).toISOString(), 'otp_recovery');
+    await app.services.identity.setUserStatus(m.id, 'restricted');
+  };
+  const afterHold = () => (now = new Date(now.getTime() + RECOVERY_HOLD_MS + 1000));
+  const invited = async (phone: string) => (await invite(S8, { phone })).body as RecipientInviteView;
+  const statusOf = async (id: string) => (await list(S8)).find((i) => i.id === id)!.status;
+
+  it('is not found to have joined at a KYC approval during the hold, is from its end, and is not once closed', async () => {
+    const who = mk('+972501110201');
+    const shut = mk('+972501110202');
+    const a = await invited(who.phone);
+    const b = await invited(shut.phone);
+    await member(who);
+    await member(shut);
+    await recovered(who);
+    await app.services.identity.setUserStatus(shut.id, 'closed');
+    expect(await app.services.recipientInvites.onIdentityApproved(who.id, now)).toBe(0);
+    afterHold();
+    expect(await app.services.recipientInvites.onIdentityApproved(shut.id, now)).toBe(0);
+    expect(await app.services.recipientInvites.onIdentityApproved(who.id, now)).toBe(1);
+    expect(await count(`select count(*) as n from ops.recipient_invite where id = '${a.id}' and status = 'claimable'`)).toBe(1);
+    expect(await count(`select count(*) as n from ops.recipient_invite where id = '${b.id}' and status = 'open'`)).toBe(1);
+  });
+
+  it('is not found by the sender\'s list during the hold, and is from its end; a closed account never is', async () => {
+    const who = mk('+972501110203');
+    const shut = mk('+972501110204');
+    await member(who);
+    await member(shut);
+    await recovered(who);
+    await app.services.identity.setUserStatus(shut.id, 'closed');
+    const a = await invited(who.phone);
+    const b = await invited(shut.phone);
+    expect(await statusOf(a.id)).toBe('open');
+    expect((await claim(S8, a.id)).status).toBe(409);
+    afterHold();
+    expect(await statusOf(a.id)).toBe('claimable');
+    expect(await statusOf(b.id)).toBe('open');
+  });
+
+  it('cannot receive through a claimable invite during the hold, can from its end, and cannot once closed', async () => {
+    const who = mk('+972501110205');
+    await member(who);
+    const a = await invited(who.phone);
+    expect(await statusOf(a.id)).toBe('claimable');
+    await recovered(who);
+    expect(await claim(S8, a.id)).toMatchObject({ status: 404, body: { code: 'NOT_FOUND' } });
+    afterHold();
+    expect(await claim(S8, a.id)).toMatchObject({ status: 200, body: { recipient: { partyId: who.id, canReceive: true } } });
+    await app.services.identity.setUserStatus(who.id, 'closed');
+    expect(await claim(S8, a.id)).toMatchObject({ status: 200, body: { recipient: { partyId: who.id, canReceive: false } } });
   });
 });
 
