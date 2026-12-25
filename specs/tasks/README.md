@@ -1421,4 +1421,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2152](T-2152.md) | NOT | An unanswered money notice is asked again after growing waits (reviewer-money) | REQ-NOT-001, REQ-WAL-002 | BUILT 2026-12-25 (#1561). |
 | [T-2200](T-2200.md) | APP | The member app asks for no location (reviewer) | — | BUILT 2026-12-25 (#1560). |
 | [T-2127](T-2127.md) | P2P | A member in the recovery hold can claim a request link, and an account reads as active when the hold is over (reviewer-money) | REQ-AUTH-003, REQ-PAY-004 | BUILT 2026-12-25 (#1558). |
-| [T-2131](T-2131.md) | MKT | The markers of help messages are kept for 12 months (reviewer-money) | REQ-MKT-001 | READY 2026-12-25 (build-ready). |
+| [T-2131](T-2131.md) | MKT | The markers of help messages are kept for 12 months (reviewer-money) | REQ-MKT-001 | BUILT 2026-12-25 (#1566). |
