@@ -240,7 +240,7 @@ const LISTED: readonly Row[] = [
   ['apps/api/src/cards/settlement.ts', 'post', 'endKey(c.authId)', '~pending wallet fx_position', 'claim'],
   ['apps/api/src/cards/settlement.ts', 'post', 'lateKey(c.authId)', '~wallet fx_position', 'claim'],
   ['apps/api/src/cards/settlement.ts', 'post', 'endKey(auth_id)', '~pending fx_position fee_income', 'setAside'],
-  ['apps/api/src/fx/service.ts', 'post', 'settleKey(key)', 'pending fx_position', 'setAside'],
+  ['apps/api/src/fx/service.ts', 'post', 'settleKey(key)', '~pending fx_position', 'setAside'],
   ['apps/api/src/institutions/deposits.ts', 'post', '`deposit:${r.id}:settle`', 'partner_settlement', 'system'],
   ['apps/api/src/p2p/holds.ts', 'post', 'releaseKey(workflowId)', 'pending', 'setAside'],
   ['apps/api/src/p2p/send.ts', 'post', 'releaseKey(workflowId)', '~pending fx_position', 'setAside'],

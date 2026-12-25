@@ -1430,11 +1430,13 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2122](T-2122.md) | CRD | Unfreezing a card and raising its limits wait out the 24-hour recovery hold: the API (reviewer-money) | REQ-AUTH-003, REQ-CRD-004, REQ-CRD-005 | BUILT 2026-12-25 (#1565). |
 | [T-2136](T-2136.md) | CMP | Transaction monitoring covers add-on orders (reviewer-money) | REQ-CMP-001, REQ-MKT-001 | BUILT 2026-12-25 (#1564). |
 | [T-2120](T-2120.md) | WAL | The last active admin of an institution hands over before closing their account (reviewer-money) | REQ-WAL-005, REQ-INS-020 | BUILT 2026-12-25 (#1578). |
+| [T-2156](T-2156.md) | FX | A conversion whose fee rounds to zero settles, and one with nothing to pay or receive is not quoted (reviewer-money) | REQ-FX-001, REQ-LED-001 | BUILT 2026-12-25 (#1574). |
 | [T-2167](T-2167.md) | NOT | One institution's webhook deliveries never hold up another's, and a secret that cannot be read is tried at growing waits (reviewer-money) | REQ-NOT-002 | BUILT 2026-12-25 (#1575). |
 | [T-2126](T-2126.md) | AGT | Account recovery ends open card-purchase proposals and approvals that were not used (reviewer-money) | REQ-AUTH-003, REQ-CRD-008 | BUILT 2026-12-25 (#1573). |
 | [T-2128](T-2128.md) | AUTH | The site and the app claim one https address for the return of a browser sign-in (reviewer-money) | REQ-AUTH-004 | BUILT 2026-12-25 (#1570). |
 | [T-2214](T-2214.md) | UX | Help cases wait for a sign-in only while the app is in front (reviewer) | — | BUILT 2026-12-25 (#1569). |
 | [T-2138](T-2138.md) | CRD | The app shows an inactive physical card without its digits (reviewer) | REQ-CRD-009 | BUILT 2026-12-25 (#1571). |
+| [T-2160](T-2160.md) | BIL | The billing events of one membership are applied in the order they came (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | BUILT 2026-12-25 (#1585). |
 | [T-2153](T-2153.md) | OPS | Each worker job says in its log line and metrics what it counted, and a failed notice raises a metric (reviewer) | REQ-NOT-001, REQ-NOT-002, REQ-ADM-005 | BUILT 2026-12-25 (#1584). |
 | [T-2129](T-2129.md) | AUTH | A sign-in with Apple or Google comes back to the app through a verified https link (after T-2128; reviewer-money) | REQ-AUTH-004 | BUILT 2026-12-25 (#1583). |
 | [T-2125](T-2125.md) | INS | An institution's payout account is approved only while the person who recorded it is still in compliance (after T-2124; reviewer-money) | REQ-INS-012 | BUILT 2026-12-25 (#1580). |

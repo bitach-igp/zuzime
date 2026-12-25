@@ -3,10 +3,12 @@
 // replay or a second cycle changes nothing more. It runs only with `billing.stripe` on and a real billing binding.
 // Outcomes: applied (or an unmapped event type) is marked processed; an unknown subscription (NOT_FOUND) is processed with the
 // error kept, since a retry could never succeed; any other error leaves the event pending for the next cycle and the lag gauge.
+// Order (T-2160): a subscription's events are applied in the provider's order, then as received; while one is still to be applied,
+// the later ones of that subscription wait. Other subscriptions go on.
 import { DomainError, fromWire } from '@zuz/domain';
 import type { BillingEvent } from '@zuz/ports';
 import type { StoredBillingEvent, StoredBillingPayload } from '@zuz/api/billing/billing-events';
-import type { InboundEvent, InboundEventStore } from '@zuz/api/webhooks/store';
+import { UNKNOWN_SUBSCRIPTION_WAIT_MS, type InboundEvent, type InboundEventStore } from '@zuz/api/webhooks/store';
 
 export const BILLING_EVENTS_CYCLE_MS = 30_000;
 export const BILLING_EVENTS_PROVIDER = 'stripe';
@@ -16,7 +18,7 @@ export const BILLING_EVENTS_PROVIDER = 'stripe';
  * to its membership when the request is finished (T-2025), which may be up to 23 hours after the request, so every such event waits at
  * least 24 hours. Within the grace the event stays pending with the error recorded; after it, NOT_FOUND is permanent and it is skipped.
  */
-export const NOT_FOUND_GRACE_MS = 24 * 60 * 60_000;
+export const NOT_FOUND_GRACE_MS = UNKNOWN_SUBSCRIPTION_WAIT_MS;
 
 export interface BillingEventsReport {
   ranAt: string;
@@ -26,7 +28,9 @@ export interface BillingEventsReport {
   applied: number;
   skipped: number;
   failed: { eventId: string; error: string }[];
-  /** Age of the oldest still-pending event after the run, in ms. */
+  /** Events still pending after the run whose subscription no membership is linked to. */
+  unknown: number;
+  /** Age of the oldest still-pending event after the run, in ms; one of an unknown subscription counts only after its grace. */
   lagMs: number;
 }
 
@@ -65,13 +69,18 @@ export class BillingEventsJob {
 
   async run(): Promise<BillingEventsReport> {
     const now = this.clock();
-    const idle = { ranAt: now.toISOString(), active: false, attempted: 0, applied: 0, skipped: 0, failed: [], lagMs: 0 };
+    const idle = { ranAt: now.toISOString(), active: false, attempted: 0, applied: 0, skipped: 0, failed: [], unknown: 0, lagMs: 0 };
     if (!(await this.enabled())) return idle;
-    const pending = await this.store.pending(this.batch, BILLING_EVENTS_PROVIDER);
+    const pending = await this.store.pendingBilling(this.batch);
+    /** Subscriptions with an event still to be applied: their later events wait. */
+    const held = new Set<string>();
+    let attempted = 0;
     let applied = 0;
     let skipped = 0;
     const failed: BillingEventsReport['failed'] = [];
     for (const e of pending) {
+      if (e.subscriptionId !== undefined && held.has(e.subscriptionId)) continue;
+      attempted += 1;
       try {
         const payload = e.payload as StoredBillingPayload;
         if ('unmapped' in payload) {
@@ -90,11 +99,12 @@ export class BillingEventsJob {
         const error = (err as Error).message.slice(0, 500);
         await this.store.markProcessed(e.provider, e.eventId, now, error);
         failed.push({ eventId: e.eventId, error });
+        if (e.subscriptionId !== undefined) held.add(e.subscriptionId);
       }
     }
-    const left = await this.store.pending(1, BILLING_EVENTS_PROVIDER);
-    const lagMs = left[0] ? now.getTime() - new Date(left[0].receivedAt).getTime() : 0;
-    return { ranAt: now.toISOString(), active: true, attempted: pending.length, applied, skipped, failed, lagMs };
+    const unknown = await this.store.waitingForMembership();
+    const lagMs = await this.store.lagMs(now, BILLING_EVENTS_PROVIDER);
+    return { ranAt: now.toISOString(), active: true, attempted, applied, skipped, failed, unknown, lagMs };
   }
 
   private async apply(row: InboundEvent, stored: StoredBillingEvent, now: Date): Promise<void> {

@@ -67,6 +67,8 @@ export function billingContract(name: string, make: () => BillingPort, opts: Bil
       const e2 = await port.parseWebhook(hook.headers, hook.rawBody);
       expect(e1.type).toBe('invoice.payment_failed');
       expect(e2).toEqual(e1);
+      // The invoice and the provider's time, which order a subscription's events (T-2160).
+      expect(e1).toMatchObject({ invoiceId: expect.any(String), occurredAt: expect.any(String) });
       expect((await port.get(s.subscriptionId)).status).toBe('past_due');
       await expect(port.parseWebhook({ 'x-sim-signature': 'forged', 'stripe-signature': 'forged' }, hook.rawBody)).rejects.toMatchObject({ code: 'BAD_SIGNATURE' });
     });

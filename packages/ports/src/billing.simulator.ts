@@ -16,6 +16,9 @@ export class BillingSimulator implements BillingPort {
   private readonly ids = new Sequence('cus');
   private readonly subIds = new Sequence('sub');
   private readonly evIds = new Sequence('evt');
+  private readonly invoiceIds = new Sequence('in');
+  /** The unpaid invoice of each subscription: its failures name it until a payment closes it. */
+  private readonly openInvoices = new Map<string, string>();
 
   readonly clock: Clock;
   constructor(clock: Clock = fixedClock()) {
@@ -77,16 +80,18 @@ export class BillingSimulator implements BillingPort {
 
   async parseWebhook(headers: Record<string, string>, rawBody: string): Promise<BillingEvent> {
     if (headers['x-sim-signature'] !== 'sim') throw new BillingError('BAD_SIGNATURE', 'Webhook signature invalid');
-    const b = JSON.parse(rawBody) as { eventId: string; type: BillingEvent['type']; subscriptionId: string; amount?: { minor: string; currency: string }; attempt?: number };
+    const b = JSON.parse(rawBody) as { eventId: string; type: BillingEvent['type']; subscriptionId: string; amount?: { minor: string; currency: string }; attempt?: number; invoiceId?: string; occurredAt?: string };
     const prior = this.events.get(b.eventId);
     if (prior) return prior;
     const s = this.must(b.subscriptionId);
     let event: BillingEvent;
-    if (b.type === 'invoice.paid') event = { eventId: b.eventId, type: 'invoice.paid', subscriptionId: s.subscriptionId, amount: b.amount ? fromWire(b.amount) : s.price };
+    const when = b.occurredAt ? { occurredAt: b.occurredAt } : {};
+    const invoice = { ...(b.invoiceId ? { invoiceId: b.invoiceId } : {}), ...when };
+    if (b.type === 'invoice.paid') event = { eventId: b.eventId, type: 'invoice.paid', subscriptionId: s.subscriptionId, amount: b.amount ? fromWire(b.amount) : s.price, ...invoice };
     else if (b.type === 'invoice.payment_failed') {
       this.subs.set(s.subscriptionId, { ...s, status: 'past_due' });
-      event = { eventId: b.eventId, type: 'invoice.payment_failed', subscriptionId: s.subscriptionId, attempt: b.attempt ?? 1 };
-    } else event = { eventId: b.eventId, type: 'subscription.updated', subscription: { ...this.must(s.subscriptionId) } };
+      event = { eventId: b.eventId, type: 'invoice.payment_failed', subscriptionId: s.subscriptionId, attempt: b.attempt ?? 1, ...invoice };
+    } else event = { eventId: b.eventId, type: 'subscription.updated', subscription: { ...this.must(s.subscriptionId) }, ...when };
     this.events.set(b.eventId, event);
     return event;
   }
@@ -94,9 +99,12 @@ export class BillingSimulator implements BillingPort {
   /** Control-panel hook: emit a signed webhook for a failed or paid invoice. */
   webhookFor(subscriptionId: string, type: 'invoice.paid' | 'invoice.payment_failed', attempt = 1): { headers: Record<string, string>; rawBody: string } {
     const s = this.must(subscriptionId);
+    const invoiceId = this.openInvoices.get(subscriptionId) ?? this.invoiceIds.next();
+    if (type === 'invoice.paid') this.openInvoices.delete(subscriptionId);
+    else this.openInvoices.set(subscriptionId, invoiceId);
     return {
       headers: { 'x-sim-signature': 'sim' },
-      rawBody: JSON.stringify({ eventId: this.evIds.next(), type, subscriptionId, amount: toWire(s.price), attempt }),
+      rawBody: JSON.stringify({ eventId: this.evIds.next(), type, subscriptionId, amount: toWire(s.price), attempt, invoiceId, occurredAt: this.clock.now().toISOString() }),
     };
   }
 
