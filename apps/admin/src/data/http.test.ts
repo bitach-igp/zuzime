@@ -1541,8 +1541,8 @@ describe('the ledger corrections (T-1810)', () => {
     answer = async () => Response.json({ ...row, status: 'rejected' });
     expect((await data.rejectLedgerCorrection(ID, 'No', WHO, NOW)).status).toBe('rejected');
     expect(calls).toEqual([
-      { method: 'GET', path: '/admin/ledger-corrections?status=approved&cursor=c0', body: undefined, idem: null, stepUp: null, timed: false },
-      { method: 'GET', path: '/admin/ledger-corrections', body: undefined, idem: null, stepUp: null, timed: false },
+      { method: 'GET', path: '/admin/ledger-corrections?status=approved&cursor=c0', body: undefined, idem: null, stepUp: null, timed: true },
+      { method: 'GET', path: '/admin/ledger-corrections', body: undefined, idem: null, stepUp: null, timed: true },
       { method: 'POST', path: '/admin/ledger-corrections', body: { journalId: JOURNAL, reason: 'Loaded twice' }, idem: 'form-key-1', stepUp: 'su', timed: true },
       { method: 'POST', path: `/admin/ledger-corrections/${ID}/approve`, body: undefined, idem: null, stepUp: 'su', timed: true },
       { method: 'POST', path: `/admin/ledger-corrections/${ID}/reject`, body: { reason: 'No' }, idem: null, stepUp: 'su', timed: true },
@@ -2092,6 +2092,57 @@ describe('the add-on order calls (T-1841)', () => {
       answer = a;
       await expect(data.listAddonOrders({}, undefined, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
       await expect(data.getAddonOrder(ID, WHO)).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    }
+  });
+});
+
+/** A `fetch` that never answers; `sent` resolves when a request reaches it. */
+function silentApi() {
+  let reached: () => void = () => undefined;
+  const sent = new Promise<void>((r) => (reached = r));
+  const fetch = (() => (reached(), new Promise<Response>(() => undefined))) as typeof globalThis.fetch;
+  return { fetch, sent };
+}
+/** What the call has come to once 20 seconds have passed since its request was sent, and not a millisecond before. */
+async function at20s(call: Promise<unknown>, sent: Promise<void>): Promise<unknown> {
+  let outcome: unknown = 'waiting';
+  void call.then((v) => (outcome = { answered: v }), (e: unknown) => (outcome = e));
+  await sent;
+  await vi.advanceTimersByTimeAsync(19_999);
+  expect(outcome).toBe('waiting');
+  await vi.advanceTimersByTimeAsync(1);
+  return outcome;
+}
+// Only the timers are faked: signing a token and reading a module take real turns of the event loop.
+const fakeTimers = () => void vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+describe('an API that does not answer (T-2201, TST-PAY-005, TST-AUTH-007)', () => {
+  const make = async (fetch: typeof globalThis.fetch) => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const signer = await staffSigner(await exportJWK(privateKey), 'admin-1');
+    return httpAdminData({ apis: { IL: 'https://api-il.zuz.example/v1' }, signer, actor: async () => ({ subject: 'zvi', roles: ['admin'] }), stepUpToken: async () => 'su', fetch });
+  };
+  const WHO = { subject: 'zvi', roles: ['admin'] };
+
+  it("a page's read ends in 20 seconds", async () => {
+    const api = silentApi();
+    const data = await make(api.fetch);
+    fakeTimers();
+    try {
+      expect(await at20s(data.listFlags(), api.sent)).toMatchObject({ name: 'TimeoutError' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a write with no limit of its own ends in 20 seconds too, and its outcome is unknown', async () => {
+    const api = silentApi();
+    const data = await make(api.fetch);
+    fakeTimers();
+    try {
+      expect(await at20s(data.approvePayoutAccount(NOA, WHO, new Date()), api.sent)).toBeInstanceOf(PayoutOutcomeUnknownError);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
