@@ -1,8 +1,9 @@
 // T-2020 (REQ-PO-002, REQ-LED-001): a payout the bank has is read by the worker until it ends. A final answer goes the way of a status message, so each
 // payout ends once and its money moves once, whatever arrives and in whatever order; no other answer ends a payout, and one that stays open goes to a
 // person once. A process here stops right after one of its writes. The rail is a stub.
+import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { money, toWire, uuidv7 } from '@zuz/domain';
+import { money, Secret, toWire, uuidv7 } from '@zuz/domain';
 import { PayoutError, type NotifySimulator, type Payout as VendorPayout, type PayoutPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { createApp, type App } from '../app.ts';
@@ -15,6 +16,8 @@ import { PostgresLedger } from '../ledger/post.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { TransferService } from '../transfers/service.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import { followPayouts } from './follow.ts';
 import { COOL_OFF_MS, FAILED_TEMPLATE, PayoutService, runPayout, type PayoutInput } from './service.ts';
 
@@ -189,7 +192,9 @@ async function expectOpen(p: Payout, note = ''): Promise<void> {
 beforeAll(async () => {
   db = await createTestDatabase();
   host = new SimulatorHost();
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
+  // Members in `identity.user_account`, where a payout's reversal reads their status.
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  app = createApp({ pii, identity: new PostgresIdentityRepository(db, pii), db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags });
 }, 60_000);
 afterAll(async () => db.close());
 beforeEach(async () => {
@@ -348,6 +353,33 @@ describe('the worker follows a payout the bank has (T-2020, TST-PO-002)', () => 
       expect([await state(p), await p.ends(), await p.disagreements()], `during ${during}`).toEqual([kept, 1, [reason]]);
       expect(await p.balances(), `during ${during}`).toEqual({ wallet: kept === 'failed' ? FUNDS : FUNDS - SMALL });
     }
+  });
+
+  it.each([SMALL, COOLS])('failed by a read on a closed account (%s): nothing goes back, it stays open and held for staff with one case and no notice, and a later paid answer settles it', async (minor) => {
+    const p = await (await start(minor)).send();
+    // Closure waits for an open payout (T-1925): this is an account that is closed all the same.
+    await db.query(`update identity.user_account set status = 'closed' where party_id = $1`, [p.party]);
+    const journals = await p.journals();
+    const balances = await p.balances();
+    p.say('failed', 'ACCOUNT_CLOSED');
+    advance(10 * MIN);
+    expect(await follow()).toEqual({ read: 1, ended: 0, cases: 0, errors: [] });
+    const kept = async (note: string) => {
+      await expectOpen(p, note);
+      expect([await p.journals(), await p.balances()], note).toEqual([journals, balances]);
+      expect((await p.cases()).map((c) => c['reason']), note).toEqual(['account_closed']);
+      expect([await service().payouts.isHeld(await p.live()), await p.told()], note).toEqual([true, []]);
+    };
+    await kept('the first read');
+    // The sweep leaves it; it is still read, and a second failure answer changes nothing.
+    advance(HOUR);
+    expect(await p.resume()).toBeUndefined();
+    expect(await follow()).toEqual({ read: 1, ended: 0, cases: 0, errors: [] });
+    await kept('the second read');
+    p.say('settled');
+    advance(HOUR);
+    expect(await follow()).toEqual({ read: 1, ended: 1, cases: 0, errors: [] });
+    expect([await state(p), await p.ends(), await p.journals(), await p.balances()]).toEqual(['settled', 1, journals, balances]);
   });
 
   it('a kept final message is applied when the provider still says processing, and one of another amount is not', async () => {
