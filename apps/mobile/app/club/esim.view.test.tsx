@@ -1614,3 +1614,108 @@ describe('My eSIMs from the plans, and usage by order (T-1837, REQ-ESIM-001, REQ
     for (const key of ['usage.low.body', 'usage.expiring.body', 'usage.expired.body'] as const) expect(COPY[locale][key], key).toMatch(said);
   });
 });
+
+describe('TST-ESIM-002 the plan screen says what is known of an order (T-2208, REQ-ESIM-001, REQ-ESIM-002)', () => {
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  type Answer = 'lost' | { state: AddonOrder['state']; price: string };
+  function rig(locale: Locale, ...answers: Answer[]) {
+    let at = 0;
+    let keys = 0;
+    let listed = '1500';
+    const sent: string[] = [];
+    const club = {
+      listCatalogue: async () => ({ items: [{ ...plan, price: usd(listed) }] }),
+      getCapabilities: async () => ({ features: {}, entitlements: {} }),
+      createAddonOrder: async (_: { sku: string }, key: string) => {
+        sent.push(key);
+        const a = answers.shift()!;
+        if (a === 'lost') throw new TypeError('Network request failed');
+        return { id: 'o1', sku: plan.sku, state: a.state, price: usd(a.price), creditApplied: usd('0'), ...(a.state === 'fulfilled' ? { fulfilment: { iccid: '899', installUrl: 'LPA:1$a$b' } } : {}) };
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim');
+    const open = async () => {
+      cleanup();
+      router.replace('/club/esim');
+      const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}` });
+      render(
+        <LocaleProvider value={locale}>
+          <RouterProvider value={router}>
+            <EsimPlansView model={model} />
+          </RouterProvider>
+        </LocaleProvider>,
+      );
+      await act(async () => undefined);
+      await act(async () => void fireEvent.click(screen.getByTestId(`plan-${plan.sku}`)));
+    };
+    const press = () => act(async () => void fireEvent.click(screen.getByTestId('esim-buy')));
+    return { open, press, router, sent, read: () => void (at += READ_MS), reprice: (minor: string) => void (listed = minor) };
+  }
+  const text = () => document.body.textContent ?? '';
+  const sum = (locale: Locale) => format(fromWire(usd('2000')), intlLocale(locale));
+
+  it.each(['en', 'he'] as const)('nothing charged: the plan stays, says so, and a next press sends the same key (%s)', async (locale) => {
+    const r = rig(locale, { state: 'created', price: '1500' }, { state: 'created', price: '1500' });
+    await r.open();
+    await r.press();
+    await r.press();
+    expect(r.sent).toEqual(['key-1', 'key-1']);
+    expect(r.router.current()).toBe('/club/esim');
+    expect(screen.getByTestId('screen-esim-checkout')).toBeTruthy();
+    expect(text()).toContain(t('esim.notConfirmed', locale));
+    expect(text()).not.toContain(t('esim.late.bought', locale));
+    expect(screen.queryByTestId('esim-price-now')).toBeNull();
+  });
+
+  it('the words say the order is not confirmed and nothing was charged', () => {
+    expect(COPY.en['esim.notConfirmed']).toMatch(/not confirmed.*Nothing was charged/);
+    expect(COPY.he['esim.notConfirmed']).toMatch(/[א-ת]/);
+  });
+
+  it.each(['en', 'he'] as const)('a charge at another price is said on the plan, before the install screen (%s)', async (locale) => {
+    const r = rig(locale, { state: 'fulfilled', price: '2000' }, { state: 'fulfilled', price: '2000' });
+    await r.open();
+    await r.press();
+    expect(r.router.current()).toBe('/club/esim');
+    expect(screen.getByTestId('esim-charge-changed').textContent).toBe(t('esim.receipt.changed', locale, { price: sum(locale) }));
+    r.read();
+    await r.press();
+    expect([r.sent, r.router.current()]).toEqual([['key-1', 'key-1'], '/club/esim/install?order=o1']);
+  });
+
+  it.each(['en', 'he'] as const)('on a second press too, against the price first seen (%s)', async (locale) => {
+    const r = rig(locale, 'lost', { state: 'fulfilled', price: '2000' });
+    await r.open();
+    await r.press();
+    r.reprice('2000');
+    await r.open();
+    await r.press();
+    expect(r.router.current()).toBe('/club/esim');
+    expect(screen.getByTestId('esim-charge-changed').textContent).toBe(t('esim.receipt.changed', locale, { price: sum(locale) }));
+  });
+
+  it.each(['en', 'he'] as const)('an order not charged yet at another price says it (%s)', async (locale) => {
+    const r = rig(locale, { state: 'created', price: '2000' });
+    await r.open();
+    await r.press();
+    expect(screen.getByTestId('esim-price-now').textContent).toBe(t('esim.price.changed', locale, { price: sum(locale) }));
+    expect(text()).toContain(t('esim.notConfirmed', locale));
+  });
+
+  it.each([
+    ['failed', async () => Promise.reject(new Error('down')), true],
+    ['empty', async () => ({ items: [] }), false],
+    ['full', async () => ({ items: [{ kind: 'esim', state: 'fulfilled' }] }), true],
+  ] as const)('the link to My eSIMs after a read that is %s', async (_name, listAddonOrders, linked) => {
+    const club = { listCatalogue: async () => ({ items: [plan] }), getCapabilities: async () => ({ features: {}, entitlements: {} }), listAddonOrders } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim');
+    const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(0), newKey: () => 'key-1' });
+    render(
+      <RouterProvider value={router}>
+        <EsimPlansView model={model} />
+      </RouterProvider>,
+    );
+    await act(async () => undefined);
+    expect(screen.queryByTestId('esim-mine') !== null).toBe(linked);
+  });
+});

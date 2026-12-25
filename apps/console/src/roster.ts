@@ -67,7 +67,7 @@ export const attemptFor = (last: Attempt | undefined, cohortId: string, ids: Rea
   return last && last.change === change ? last : { change, key: newKey() };
 };
 
-export const errorKey = (code: string): CopyKey => (code === 'NOT_FOUND' ? 'roster.place.notOurs' : code === 'VALIDATION_FAILED' ? 'roster.place.invalid' : code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic');
+export const errorKey = (code: string): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'NOT_FOUND' ? 'roster.place.notOurs' : code === 'VALIDATION_FAILED' ? 'roster.place.invalid' : code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic');
 
 /** The tone of a status or card pill (T-0676). The word always shows too; colour is never the only signal. */
 export type Tone = 'ok' | 'warn' | 'bad' | 'neutral';

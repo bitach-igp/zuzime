@@ -13,7 +13,7 @@ export function ExportButtons({ month, locale }: { month: string; locale: Locale
     setMessage(undefined);
     const r = await exportMonth(month, format);
     setBusy(false);
-    if (!r.ok) return setMessage({ ok: false, text: t(r.code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic', locale) });
+    if (!r.ok) return setMessage({ ok: false, text: t(r.code === 'UNAUTHENTICATED' ? 'error.signedOut' : r.code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic', locale) });
     const bytes = decodeExport(r.value);
     const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: r.value.contentType }));
     const a = document.createElement('a');

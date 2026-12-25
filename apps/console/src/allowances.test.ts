@@ -318,11 +318,11 @@ describe('stop (T-1812, REQ-INS-003)', () => {
     expect([state.push.mock.calls, state.refresh.mock.calls]).toEqual([[], []]);
   });
 
-  it('an ended session sends nothing and is a refusal', async () => {
+  it('an ended session sends nothing and says the sign-in ended (T-2210)', async () => {
     state.access = null;
     show();
     await stop();
-    expect(said()).toBe(COPY.en['allowances.stop.refused']);
+    expect(said()).toBe(COPY.en['error.signedOut']);
     expect(seen).toEqual([]);
   });
 

@@ -88,6 +88,24 @@ describe('M25 hub (T-0713, T-1268)', () => {
     expect(router.current()).toBe('/club/orders');
   });
 
+  it('only the newest read of the orders decides the link', async () => {
+    for (const [older, newer] of [
+      [[{ id: 'o1' }], []],
+      [[], [{ id: 'o1' }]],
+    ]) {
+      const answers: ((page: never) => void)[] = [];
+      const club = { ...clubWith({ features: {}, entitlements: {} }), listAddonOrders: () => new Promise((resolve) => answers.push(resolve)) } as ClubApi;
+      const m = createHubModel({ club, router: memoryRouter('/club') });
+      const first = m.load();
+      const second = m.load();
+      answers[1]!({ items: newer! } as never);
+      await second;
+      answers[0]!({ items: older! } as never);
+      await first;
+      expect(m.store.get().hasOrders).toBe(newer!.length > 0);
+    }
+  });
+
   it('the hub shows without waiting for the orders', async () => {
     const club = { ...clubWith(caps), listAddonOrders: () => new Promise<never>(() => undefined) } as ClubApi;
     const m = createHubModel({ club, router: memoryRouter('/club') });

@@ -64,4 +64,4 @@ export async function submitPull(d: PullDeps, amountText: string, last: Attempt 
 }
 
 /** A refusal as a plain sentence. */
-export const errorKey = (code: string): CopyKey => (code === 'FEATURE_OFF' ? 'deposits.off' : code === 'FORBIDDEN' || code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic');
+export const errorKey = (code: string): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'FEATURE_OFF' ? 'deposits.off' : code === 'FORBIDDEN' || code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic');

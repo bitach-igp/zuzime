@@ -552,8 +552,8 @@ describe('TST-ESIM-001 the price after credit is the server\'s (T-1835, REQ-ESIM
     await model.loadPlans();
     model.select('p');
     await model.buy();
-    expect(model.store.get().order).toMatchObject({ state: 'created' });
-    expect(model.store.get().order?.receipt).toBeUndefined();
+    expect(model.store.get().order).toBeUndefined();
+    expect(model.store.get().error).toBe('esim.notConfirmed');
   });
 });
 
@@ -914,5 +914,143 @@ describe('TST-ESIM-001 the install screen follows the order (T-1836, REQ-ESIM-00
     expect(r.model.store.get()).toMatchObject({ lookup: 'unknown', order: undefined });
     r.model.seePlans();
     expect(r.router.history).toEqual(['/club', '/club/esim']);
+  });
+});
+
+describe('TST-ESIM-002 what an order answer means for the plan at checkout (T-2208, REQ-ESIM-002)', () => {
+  const usd = (minor: string) => ({ minor, currency: 'USD' as const });
+  type Answer = 'lost' | { state: AddonOrder['state']; price: string };
+  function rig(...answers: Answer[]) {
+    let at = 0;
+    let keys = 0;
+    let listed = '1500';
+    const sent: string[] = [];
+    let before = () => {};
+    const club = {
+      listCatalogue: async () => ({ items: [{ sku: 'p', kind: 'esim', title: 'Israel 5 GB / 30 days', price: usd(listed) }] }),
+      getCapabilities: async () => ({ features: {}, entitlements: {} }),
+      createAddonOrder: async (_: { sku: string }, key: string) => {
+        sent.push(key);
+        before();
+        const a = answers.shift()!;
+        if (a === 'lost') throw new TypeError('Network request failed');
+        return { id: 'o1', sku: 'p', state: a.state, price: usd(a.price), creditApplied: usd('0'), ...(a.state === 'fulfilled' ? { fulfilment: { iccid: '899', installUrl: INSTALL } } : {}) };
+      },
+    } as unknown as ClubApi;
+    const router = memoryRouter('/club/esim');
+    const checkout = async () => {
+      const model = createEsimModel({ club, device: fakeDevice(), opener: recordingOpener(), router, now: () => new Date(at), newKey: () => `key-${++keys}` });
+      model.attach();
+      await model.loadPlans();
+      model.select('p');
+      return model;
+    };
+    return { checkout, router, sent, read: () => void (at += READ_MS), reprice: (minor: string) => void (listed = minor), onSend: (f: () => void) => void (before = f) };
+  }
+  const INSTALL_AT = '/club/esim/install?order=o1';
+  beforeEach(() => forgetEsimPurchase());
+
+  it('an answer with nothing charged and no eSIM keeps the member on the plan, and a next press sends the same key', async () => {
+    const r = rig({ state: 'created', price: '1500' }, { state: 'created', price: '1500' });
+    const model = await r.checkout();
+    for (const presses of [1, 2]) {
+      await model.buy();
+      expect(r.sent).toEqual(Array(presses).fill('key-1'));
+      expect(model.store.get()).toMatchObject({ checkout: { plan: { sku: 'p' } }, busy: false, error: 'esim.notConfirmed', order: undefined, install: undefined, priceNow: undefined });
+      expect(r.router.history).toEqual(['/club/esim']);
+      expect(heldPurchases.get().orders).toEqual([]);
+      expect(model.openLine()).toBeUndefined();
+    }
+  });
+
+  it('answered after the screen was left, it is told as not confirmed, and the press after that sends the same key', async () => {
+    const r = rig({ state: 'created', price: '1500' }, { state: 'fulfilled', price: '1500' });
+    const first = await r.checkout();
+    r.onSend(() => first.close());
+    await first.buy();
+    r.onSend(() => {});
+    expect(heldPurchases.get().orders).toEqual([]);
+    const next = await r.checkout();
+    expect(next.lateWords()).toMatchObject([{ sku: 'p', word: 'esim.notConfirmed' }]);
+    await next.buy();
+    expect([next.store.get().error, next.store.get().priceNow, r.sent]).toEqual(['esim.notConfirmed', undefined, ['key-1']]);
+    r.read();
+    await next.buy();
+    expect([r.sent, r.router.current()]).toEqual([['key-1', 'key-1'], INSTALL_AT]);
+  });
+
+  it('a charge at another price is told on the plan first; a next press, once read, goes on with the same key', async () => {
+    const r = rig({ state: 'fulfilled', price: '2000' }, { state: 'fulfilled', price: '2000' });
+    const model = await r.checkout();
+    await model.buy();
+    expect(model.store.get().order?.receipt).toMatchObject({ charged: { minor: 2000n }, changed: true });
+    expect(r.router.history).toEqual(['/club/esim']);
+    // A fast second tap is not a read one.
+    await model.buy();
+    expect(r.sent).toHaveLength(1);
+    r.read();
+    await model.buy();
+    expect([r.sent, r.router.current()]).toEqual([['key-1', 'key-1'], INSTALL_AT]);
+  });
+
+  it('the price first seen stays with the open order: a second press answered at another price says so', async () => {
+    const r = rig('lost', { state: 'fulfilled', price: '2000' });
+    await (await r.checkout()).buy();
+    r.reprice('2000');
+    const next = await r.checkout();
+    expect(next.store.get().checkout?.total.minor).toBe(2000n);
+    await next.buy();
+    expect(r.sent).toEqual(['key-1', 'key-1']);
+    expect(next.store.get().order?.receipt).toMatchObject({ charged: { minor: 2000n }, changed: true });
+    expect(r.router.history).toEqual(['/club/esim']);
+    expect(heldPurchases.get().orders.map((h) => h.shown?.minor)).toEqual([1500n]);
+  });
+
+  it('a second press answered at the price first seen goes on, whatever the list says by then', async () => {
+    const r = rig('lost', { state: 'fulfilled', price: '1500' });
+    await (await r.checkout()).buy();
+    r.reprice('2000');
+    const next = await r.checkout();
+    await next.buy();
+    expect(next.store.get().order?.receipt).toMatchObject({ changed: false });
+    expect(r.router.current()).toBe(INSTALL_AT);
+  });
+
+  it('an order not yet charged at another price says the price before the press that would pay it', async () => {
+    const r = rig('lost', { state: 'created', price: '1500' }, { state: 'fulfilled', price: '1500' });
+    await (await r.checkout()).buy();
+    r.reprice('2000');
+    // The order kept the price first seen: nothing to say of it.
+    const next = await r.checkout();
+    await next.buy();
+    expect(next.store.get()).toMatchObject({ error: 'esim.notConfirmed', priceNow: undefined });
+
+    const other = rig({ state: 'created', price: '2000' }, { state: 'fulfilled', price: '2000' });
+    forgetEsimPurchase();
+    unansweredAsks.clear();
+    const model = await other.checkout();
+    await model.buy();
+    expect(model.store.get()).toMatchObject({ error: 'esim.notConfirmed', priceNow: { minor: 2000n, currency: 'USD' } });
+    await model.buy();
+    expect(other.sent).toHaveLength(1);
+    other.read();
+    await model.buy();
+    // Told already, so it goes on; the receipt still says the difference.
+    expect([other.sent, other.router.current()]).toEqual([['key-1', 'key-1'], INSTALL_AT]);
+    expect(model.store.get()).toMatchObject({ priceNow: undefined, order: { receipt: { changed: true } } });
+  });
+
+  it('a late answer not yet charged at another price: the next screen says the price with the words', async () => {
+    const r = rig({ state: 'created', price: '2000' });
+    const first = await r.checkout();
+    r.onSend(() => first.close());
+    await first.buy();
+    const next = await r.checkout();
+    await next.buy();
+    expect(next.store.get()).toMatchObject({ error: 'esim.notConfirmed', priceNow: { minor: 2000n } });
+    expect(r.sent).toHaveLength(1);
+    // Choosing a plan anew starts clean.
+    next.select('p');
+    expect(next.store.get().priceNow).toBeUndefined();
   });
 });

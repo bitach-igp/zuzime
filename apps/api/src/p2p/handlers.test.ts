@@ -3,7 +3,8 @@
 // list, 404 FEATURE_OFF unless `phase1.sendWizard` and `phase1.recipientContext` are both on; /me/capabilities reports `phase1.sendWizard` and no
 // other `phase1.*` key newly.
 import fs from 'node:fs';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { uuidv7 } from '@zuz/domain';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
@@ -11,6 +12,7 @@ import { StaticFlags } from '../billing/capabilities.ts';
 import { createApp, type App } from '../app.ts';
 import { ROUTES } from '../routes.ts';
 import { dispatch } from '../server.ts';
+import { signedUp } from '../test-accounts.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { QUALIFICATION_BASES } from './qualification-basis.ts';
 import { RECIPIENT_CONTEXT_FLAG, SEND_WIZARD_FLAG } from './send.ts';
@@ -125,6 +127,33 @@ describe('GET /p2p/organizations', () => {
     } finally {
       orgs.push(...kept);
     }
+  });
+});
+
+describe('TST-PAY-008: the inbox when names cannot be read (T-2168)', () => {
+  it('answers the requests without a name, and one log line says so with no person\'s id', async () => {
+    const s = app.services;
+    const me = (await s.tokens.verifyAccess(access)).partyId;
+    const asker = await signedUp(s.identity, uuidv7(NOW));
+    await s.displayNames.set(asker, { firstName: 'Avi' }, NOW);
+    const req = await s.requests.create(asker, { payerPartyId: me, amount: { minor: '5000', currency: 'ILS' } }, 'names-unread-1', NOW);
+
+    const read = vi.spyOn(s.displayNames, 'getMany').mockRejectedValue(new Error(`no row for ${asker}`));
+    const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((k) => vi.spyOn(console, k).mockImplementation(() => undefined));
+    let answer: Awaited<ReturnType<typeof get>>;
+    let lines: unknown[][];
+    try {
+      answer = await get('/v1/requests');
+      lines = logs.flatMap((l) => l.mock.calls);
+    } finally {
+      logs.forEach((l) => l.mockRestore());
+      read.mockRestore();
+    }
+    expect(answer.status).toBe(200);
+    expect(answer.body).toEqual({ items: [req] });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toHaveLength(1);
+    expect(JSON.parse(String(lines[0]![0]))).toEqual({ level: 'warn', event: 'request_names_unread', error: 'Error' });
   });
 });
 

@@ -28,7 +28,7 @@ export function EsimUsageView({ model, orderId }: { model: EsimModel; orderId: s
   const footer = order ? (
     <>
       <Button label={t('usage.buyAnother', locale)} onPress={model.buyAnother} testID="usage-buy-another" />
-      <Button label={t('esim.late.install', locale)} variant="secondary" onPress={() => model.openOrder(order.id)} testID="usage-install" />
+      {state === 'charged' || state === 'fulfilling' || state === 'fulfilled' ? <Button label={t('esim.late.install', locale)} variant="secondary" onPress={() => model.openOrder(order.id)} testID="usage-install" /> : null}
     </>
   ) : s.status === 'error' ? (
     <Button label={t('common.back', locale)} variant="secondary" onPress={() => finish(router, '/club')} testID="usage-back" />

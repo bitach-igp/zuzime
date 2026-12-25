@@ -110,6 +110,26 @@ describe('My eSIMs (T-1837)', () => {
     expect(r.router.current()).toBe('/club/esim');
   });
 
+  it('a next page that answers after a reload is dropped', async () => {
+    for (const late of ['answer', 'failure'] as const) {
+      const held: { resolve: (p: AddonOrderPage) => void; reject: (e: Error) => void }[] = [];
+      const club = { listAddonOrders: () => new Promise<AddonOrderPage>((resolve, reject) => held.push({ resolve, reject })) } as unknown as ClubApi;
+      const model = createMineModel({ club, router: memoryRouter('/club'), now: () => new Date(0) });
+      const first = model.load();
+      held[0]!.resolve({ items: [order('o2', 'fulfilled')], nextCursor: 'b' });
+      await first;
+      const more = model.more();
+      const again = model.load();
+      held[2]!.resolve({ items: [order('o3', 'fulfilled')], nextCursor: 'c' });
+      await again;
+      if (late === 'answer') held[1]!.resolve({ items: [order('o1', 'fulfilled')] });
+      else held[1]!.reject(new Error('down'));
+      await more;
+      expect(model.store.get().rows.map((x) => x.id), late).toEqual(['o3']);
+      expect(model.store.get(), late).toMatchObject({ status: 'ready', next: 'c', loadingMore: false, error: undefined });
+    }
+  });
+
   it('only the newest load is shown', async () => {
     const answers: ((p: AddonOrderPage) => void)[] = [];
     const club = { listAddonOrders: () => new Promise((resolve) => answers.push(resolve)) } as unknown as ClubApi;

@@ -137,3 +137,13 @@ describe('order history while reading (T-1838)', () => {
     expect(screen.getByTestId('skeleton')).toBeTruthy();
   });
 });
+
+describe.each(['en', 'he'] as const)('TST-MKT-001 an order not paid in %s (T-2208)', (locale) => {
+  it('reads as not paid; on its way is only for a paid one', async () => {
+    await open(async () => ({ items: [order('o2', 'created', { charged: usd('0') }), order('o1', 'charged')] }), locale);
+    expect(text('order-o2')).toContain(t('orders.state.notPaid', locale));
+    expect(text('order-o2')).not.toContain(t('orders.state.onItsWay', locale));
+    expect(spoken('order-o2')).toContain(t('orders.state.notPaid', locale));
+    expect(text('order-o1')).toContain(t('orders.state.onItsWay', locale));
+  });
+});
