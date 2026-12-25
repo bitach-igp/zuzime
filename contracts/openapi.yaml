@@ -1919,7 +1919,7 @@ paths:
         `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same
         key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote;
         409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used
-        under another key), and the refusal spends the payer's own unused quote. The answer carries `quoteSpent: true` when this server has
+        under another key), and the refusal spends the payer's own unused load quote (one asked for a load). The answer carries `quoteSpent: true` when this server has
         spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as
         asked or once converted. A replay names
         the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
@@ -7385,9 +7385,10 @@ paths:
         be released. `released: false` means nothing was held for the one named and nothing changed; a repeat of a release answers so,
         and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT
         (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no
-        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). Each request and its answer are audited without the
-        mobile, and a `reason` that contains a phone number is refused. Staff token only, with the ops or admin role. Requires a staff
-        step-up younger than 5 minutes.
+        per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). A request is audited before the provider binding is
+        asked, and its 200 answer after, both without the mobile. Error answers are not audited: an error from the binding leaves only
+        the request's entry, and a request refused before the binding is asked leaves none. A `reason` that contains a phone number
+        is refused. Staff token only, with the ops or admin role. Requires a staff step-up younger than 5 minutes.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/StepUp" }]
       requestBody:
