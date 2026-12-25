@@ -407,7 +407,7 @@ const en = {
   'card.controls.noLimit': 'No limit',
   'card.controls.agent.off': 'Off',
   'card.controls.agent.with_approval': 'With approval',
-  'card.controls.agent.under_amount': 'Under {amount}',
+  'card.controls.agent.under_amount': 'Up to {amount}',
   'card.locked.hint': 'Set by your funder. Ask them to change it.',
   'card.locked.refused': 'Your funder set this control; only they can change it.',
   'card.controls.saved': 'Saved',
@@ -429,7 +429,7 @@ const en = {
   'card.physical.unavailable': 'Physical cards are not available right now.',
   'card.physical.unconfirmed': 'We could not confirm your order yet. Press Order card to send the same order again. The address stays as you sent it until we know.',
   'card.physical.earlier': 'An earlier order was not confirmed. If it went through, the card goes to the address you gave then.',
-  'card.physical.settling': 'An earlier order is still being settled. Try again in a little while.',
+  'card.physical.settling': 'An earlier card order is still being settled. Order again with the same address to complete it.',
   'card.physical.unread': 'We could not read your cards. Try again.',
   'card.physical.closed': 'That card is closed. You can order a new one.',
   'card.lost.body.noReplacement': 'We will close this card immediately and remove it from every wallet.',
@@ -440,6 +440,8 @@ const en = {
   'card.activate.action': 'Activate',
   'card.activate.wrong': 'Those digits do not match this card. Check the card and try again.',
   'card.activate.done': 'Your card is active.',
+  'card.activate.none.title': 'Nothing to activate',
+  'card.activate.none.body': 'No card is waiting to be activated.',
   'card.lost.title': 'Lost or stolen card',
   'card.lost.body': 'We will close this card immediately, remove it from every wallet, and you can order a replacement.',
   'card.lost.reason.lost': 'I lost it',
@@ -454,6 +456,7 @@ const en = {
   'card.new.body': 'You can get a new virtual card now. It keeps the limits and controls of the one that was closed.',
   'card.new.done': 'Your new virtual card is ready.',
   'card.new.exists': 'You already have a virtual card.',
+  'card.new.settling': 'An earlier order is still being settled. Try again in a little while.',
   'card.new.unconfirmed': 'We could not confirm your new card yet. Press Get a new card to try again. You will get one card, not two.',
   'pay.title': 'Pay',
   'pay.home.balance': 'Available',
@@ -2126,7 +2129,8 @@ const he: Record<CopyKey, string> = {
   'card.controls.noLimit': 'ללא מגבלה',
   'card.controls.agent.off': 'כבוי',
   'card.controls.agent.with_approval': 'באישור',
-  'card.controls.agent.under_amount': 'מתחת ל־{amount}',
+  // DRAFT, unreviewed (T-2209): joins the open Hebrew copy review.
+  'card.controls.agent.under_amount': 'עד {amount}',
   'card.locked.hint': 'נקבע על ידי המממן. בקשו ממנו לשנות.',
   'card.locked.refused': 'המממן קבע את ההגדרה הזו; רק הוא יכול לשנות אותה.',
   'card.controls.saved': 'נשמר',
@@ -2150,7 +2154,8 @@ const he: Record<CopyKey, string> = {
   'card.physical.unconfirmed': 'עדיין לא קיבלנו תשובה על ההזמנה. לחצו על ״הזמנת כרטיס״ כדי לשלוח את אותה הזמנה שוב. הכתובת נשארת כפי ששלחתם עד שנדע.',
   // DRAFT, unreviewed (T-1772): joins the open Hebrew copy review.
   'card.physical.earlier': 'לא קיבלנו תשובה על הזמנה קודמת. אם היא עברה, הכרטיס יישלח לכתובת שמסרתם אז.',
-  'card.physical.settling': 'הזמנה קודמת עדיין בטיפול. נסו שוב בעוד זמן קצר.',
+  // DRAFT, unreviewed (T-2209): joins the open Hebrew copy review.
+  'card.physical.settling': 'הזמנת כרטיס קודמת עדיין בטיפול. הזמינו שוב עם אותה כתובת כדי להשלים אותה.',
   'card.physical.unread': 'לא הצלחנו לקרוא את הכרטיסים שלכם. נסו שוב.',
   'card.physical.closed': 'הכרטיס הזה סגור. אפשר להזמין כרטיס חדש.',
   'card.lost.body.noReplacement': 'נסגור את הכרטיס מיד ונסיר אותו מכל הארנקים.',
@@ -2161,6 +2166,10 @@ const he: Record<CopyKey, string> = {
   'card.activate.action': 'הפעלה',
   'card.activate.wrong': 'הספרות לא תואמות לכרטיס הזה. בדקו ונסו שוב.',
   'card.activate.done': 'הכרטיס פעיל.',
+  // DRAFT, unreviewed (T-2209): joins the open Hebrew copy review.
+  'card.activate.none.title': 'אין מה להפעיל',
+  // DRAFT, unreviewed (T-2209): joins the open Hebrew copy review.
+  'card.activate.none.body': 'אין כרטיס שממתין להפעלה.',
   'card.lost.title': 'כרטיס אבוד או גנוב',
   'card.lost.body': 'נסגור את הכרטיס מיד, נסיר אותו מכל הארנקים, ותוכלו להזמין חלופה.',
   'card.lost.reason.lost': 'איבדתי אותו',
@@ -2180,6 +2189,8 @@ const he: Record<CopyKey, string> = {
   'card.new.done': 'הכרטיס הווירטואלי החדש שלכם מוכן.',
   // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
   'card.new.exists': 'כבר יש לכם כרטיס וירטואלי.',
+  // DRAFT, unreviewed (T-2209): joins the open Hebrew copy review.
+  'card.new.settling': 'הזמנה קודמת עדיין בטיפול. נסו שוב בעוד זמן קצר.',
   // DRAFT, unreviewed (T-1778): joins the open Hebrew copy review.
   'card.new.unconfirmed': 'עדיין לא קיבלנו תשובה על הכרטיס החדש. לחצו על ״קבלת כרטיס חדש״ כדי לנסות שוב. תקבלו כרטיס אחד, לא שניים.',
   'pay.title': 'תשלום',

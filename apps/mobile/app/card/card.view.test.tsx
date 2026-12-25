@@ -30,10 +30,11 @@ afterEach(() => {
   cleanup();
   phone.os = 'web';
   phone.listeners.length = 0;
+  phone.states.length = 0;
 });
 
 // The phone's own back, which react-native-web does not have. The platform is the web's until a test says otherwise.
-const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[] }));
+const phone = vi.hoisted(() => ({ os: 'web', listeners: [] as (() => boolean | null | undefined)[], states: [] as ((state: string) => void)[] }));
 vi.mock('react-native', async (orig) => {
   const real = await orig<typeof ReactNative>();
   return {
@@ -42,6 +43,13 @@ vi.mock('react-native', async (orig) => {
       ...real.Platform,
       get OS() {
         return phone.os;
+      },
+    },
+    AppState: {
+      currentState: 'active',
+      addEventListener: (_: string, l: (state: string) => void) => {
+        phone.states.push(l);
+        return { remove: () => void phone.states.splice(phone.states.indexOf(l), 1) };
       },
     },
     BackHandler: {
@@ -101,6 +109,14 @@ function mount(Screen: ComponentType, params: Record<string, string> = {}, listC
   return { router, view, activated, statuses, end };
 }
 const settle = () => act(async () => undefined);
+/** The app leaves the front and comes back to it. */
+const toFront = () =>
+  act(async () => {
+    for (const l of [...phone.states]) {
+      l('background');
+      l('active');
+    }
+  });
 const press = (name: string | RegExp) => act(async () => void fireEvent.click(screen.getByRole('button', { name })));
 const shown = () => document.body.textContent ?? '';
 
@@ -152,12 +168,12 @@ describe('card home rows (T-1771)', () => {
     expect(row.outerHTML).not.toContain(path);
   });
 
-  it.each(ROWS)('$path with no id, an unknown id or a badly formed id shows the default card', async ({ path, Target }) => {
+  it.each(ROWS)('$path with no id, an unknown id or a badly formed id shows the default card, activation the card that waits', async ({ path, Target }) => {
     for (const params of [{}, { card: 'card-unknown' }, { card: '../?x=%' }] as Record<string, string>[]) {
       const opened = mount(Target, params);
       await settle();
       if (params['card']) expect(shown()).not.toContain(params['card']);
-      await expectCard(path, virtual.id, opened.activated);
+      await expectCard(path, path === '/card/activate' ? physical.id : virtual.id, opened.activated);
       cleanup();
     }
   });
@@ -362,16 +378,6 @@ describe('first physical card (T-1772, TST-CRD-009)', () => {
     await settle();
     expect(shown()).toContain(t('card.physical.ordered', 'en'));
     expect(row()).toBeNull();
-  });
-
-  it.each([
-    [true, 'card.lost.body', 'card.lost.body.noReplacement'],
-    [false, 'card.lost.body.noReplacement', 'card.lost.body'],
-  ] as const)('with the flag %s the lost screen says %s', async (flag, said, unsaid) => {
-    mount(LostCardScreen, {}, virtualOnly, { flag });
-    await settle();
-    expect(shown()).toContain(t(said, 'en'));
-    expect(shown()).not.toContain(t(unsaid, 'en'));
   });
 
   it('after a conflict with cards that cannot be read the screen offers to try again', async () => {
@@ -861,9 +867,9 @@ describe('TST-CRD-001 get a new card (T-1778)', () => {
   });
 
   it.each([
-    ['a conflict with no new card in the list', async () => Promise.reject(refusal(409, 'IDEMPOTENCY_CONFLICT')), 'card.physical.settling'],
+    ['a conflict with no new card in the list', async () => Promise.reject(refusal(409, 'IDEMPOTENCY_CONFLICT')), 'card.new.settling'],
     ['a card closed since', async () => ({ ...fresh, status: 'closed' as const }), 'card.physical.closed'],
-  ] as [string, () => Promise<Card>, 'card.physical.settling' | 'card.physical.closed'][])('the lost screen of a closed card stays on that card after %s, and never turns to the physical one', async (_name, answer, word) => {
+  ] as [string, () => Promise<Card>, 'card.new.settling' | 'card.physical.closed'][])('the lost screen of a closed card stays on that card after %s, and never turns to the physical one', async (_name, answer, word) => {
     const it = server([{ ...physical, status: 'active' }, closedCard], answer);
     mount(LostCardScreen, { card: virtual.id }, it.list, it.opts);
     await settle();
@@ -1197,5 +1203,210 @@ describe.each(['en', 'he'] as const)('TST-CRD-009 an inactive card on the screen
     mount(CardHomeScreen, {}, listCards, { locale });
     await settle();
     expect(shown()).toContain(t('card.ending', locale, { last4: '4242' }));
+  });
+});
+
+describe('TST-CRD-001 the card screens read again on return (T-2209)', () => {
+  const open: Card = { ...physical, status: 'active' };
+  /** A card list the test changes, and can hold back: `answer` lets the held read go with what was there when it was asked. */
+  function listed(...first: Card[]) {
+    const server = { held: first, reads: 0, hold: false, fail: false, answer: async () => undefined as void };
+    const list: CardsApi['listCards'] = async () => {
+      server.reads += 1;
+      if (server.fail) throw new Error('down');
+      const items = server.held;
+      if (!server.hold) return { items };
+      return new Promise((resolve) => (server.answer = () => act(async () => resolve({ items }))));
+    };
+    return { server, list };
+  }
+  const closedBanner = () => screen.queryByTestId('card-banner-closed');
+
+  it('a card closed elsewhere is shown closed after a return', async () => {
+    const { server, list } = listed(virtual, open);
+    const first = mount(CardHomeScreen, {}, list);
+    await settle();
+    expect(closedBanner()).toBeNull();
+    first.view.unmount();
+    server.held = [virtual, { ...open, status: 'closed' }];
+    mount(CardHomeScreen, {}, list);
+    await settle();
+    expect(shown()).toContain(t('card.status.closed', 'en'));
+    expect(screen.queryByTestId('card-freeze')).toBeTruthy();
+  });
+
+  it('a card closed elsewhere is shown closed once the app comes to the front, and what is shown stays until then', async () => {
+    const { server, list } = listed(virtual, open);
+    mount(CardHomeScreen, {}, list);
+    await settle();
+    server.held = [virtual, { ...open, status: 'closed' }];
+    server.hold = true;
+    await toFront();
+    expect(server.reads).toBe(2);
+    expect(screen.queryByTestId('skeleton')).toBeNull();
+    expect(screen.getByTestId('card-freeze')).toBeTruthy();
+    expect(closedBanner()).toBeNull();
+    await server.answer();
+    expect(closedBanner()).toBeTruthy();
+    expect(screen.queryByTestId('card-freeze')).toBeNull();
+  });
+
+  it('a read at the front that fails leaves what is shown', async () => {
+    const { server, list } = listed(virtual, open);
+    mount(CardHomeScreen, {}, list);
+    await settle();
+    server.fail = true;
+    await toFront();
+    expect(screen.getByTestId('card-freeze')).toBeTruthy();
+    expect(shown()).not.toContain(t('common.error.generic', 'en'));
+  });
+
+  it('a freeze made while a read is out stands', async () => {
+    const { server, list } = listed(virtual, open);
+    mount(CardHomeScreen, {}, list);
+    await settle();
+    server.hold = true;
+    await toFront();
+    await press(t('card.freeze', 'en'));
+    await server.answer();
+    expect(screen.getByTestId('card-banner-frozen')).toBeTruthy();
+    expect(screen.getByTestId('card-unfreeze')).toBeTruthy();
+  });
+
+  it('a screen that was left reads nothing at the front', async () => {
+    const { server, list } = listed(virtual, open);
+    const home = mount(CardHomeScreen, {}, list);
+    await settle();
+    home.view.unmount();
+    await toFront();
+    expect(server.reads).toBe(1);
+  });
+
+  it('the line that a new card is ready ends with a freeze, with what is shown left in place', async () => {
+    const closed: Card = { ...virtual, status: 'closed' };
+    const fresh: Card = { ...virtual, id: 'card-fresh', last4: '3333' };
+    const { server, list } = listed(closed);
+    let answer!: () => void;
+    const replaceVirtual: CardsApi['replaceVirtual'] = () =>
+      new Promise((resolve) => {
+        answer = () => {
+          server.held = [fresh, closed];
+          resolve(fresh);
+        };
+      });
+    const asked = mount(CardHomeScreen, {}, list, { virtualFlag: true, replaceVirtual });
+    await settle();
+    await act(async () => void fireEvent.click(screen.getByTestId('card-new')));
+    asked.view.unmount();
+    mount(CardHomeScreen, {}, list, { virtualFlag: true, replaceVirtual });
+    await settle();
+    await act(async () => answer());
+    expect(shown()).toContain(t('card.new.done', 'en'));
+    const reads = server.reads;
+    await press(t('card.freeze', 'en'));
+    expect(screen.getByTestId('card-banner-frozen')).toBeTruthy();
+    expect(shown()).not.toContain(t('card.new.done', 'en'));
+    expect(screen.queryByTestId('skeleton')).toBeNull();
+    expect(server.reads).toBe(reads);
+  });
+
+  it.each([
+    ['lost', LostCardScreen],
+    ['activation', ActivateCardScreen],
+  ] as [string, ComponentType][])('Try again on the %s screen reads once more', async (_name, Target) => {
+    const { server, list } = listed(virtual, physical);
+    server.fail = true;
+    mount(Target, {}, list);
+    await settle();
+    expect(server.reads).toBe(1);
+    server.fail = false;
+    await press(t('common.retry', 'en'));
+    expect(server.reads).toBe(2);
+    expect(screen.queryByRole('button', { name: t('common.retry', 'en') })).toBeNull();
+  });
+});
+
+describe.each(['en', 'he'] as const)('TST-CRD-009 which card the activation screen is for, %s (T-2209)', (locale) => {
+  const open: Card = { ...physical, status: 'active' };
+  const nothing = () => shown().includes(t('card.activate.none.title', locale));
+  const field = () => screen.queryByTestId('activate-last4');
+
+  it.each([
+    ['no card named', {}],
+    ['a virtual card named', { card: virtual.id }],
+    ['the card that waits named', { card: physical.id }],
+  ] as [string, Record<string, string>][])('with %s the field is for the physical card that waits', async (_name, params) => {
+    const opened = mount(ActivateCardScreen, params, undefined, { locale });
+    await settle();
+    expect(shown()).toContain(t('card.activate.body', locale));
+    await act(async () => void fireEvent.change(screen.getByTestId('activate-last4'), { target: { value: '2222' } }));
+    await act(async () => void fireEvent.click(screen.getByTestId('activate-submit')));
+    expect(opened.activated).toEqual([physical.id]);
+  });
+
+  it.each([
+    ['no card named, beside an active physical card', {}, [virtual, open]],
+    ['a virtual card named, beside an active physical card', { card: virtual.id }, [virtual, open]],
+    ['an active physical card named', { card: physical.id }, [virtual, open]],
+    ['no card named and only a virtual card', {}, [virtual]],
+    ['a virtual card named and no other', { card: virtual.id }, [virtual]],
+    ['only a closed virtual card', {}, [{ ...virtual, status: 'closed' }]],
+    ['no card named and every card closed', {}, [{ ...virtual, status: 'closed' }, { ...physical, status: 'closed' }]],
+  ] as [string, Record<string, string>, Card[]][])('with %s it says there is nothing to activate, with no field', async (_name, params, items) => {
+    mount(ActivateCardScreen, params, async () => ({ items }), { locale });
+    await settle();
+    expect(nothing()).toBe(true);
+    expect(field()).toBeNull();
+    expect(screen.queryByTestId('activate-submit')).toBeNull();
+    expect(screen.queryAllByRole('button')).toHaveLength(1);
+  });
+
+  it('a closed physical card named says it is closed', async () => {
+    mount(ActivateCardScreen, { card: physical.id }, async () => ({ items: [virtual, { ...physical, status: 'closed' }] }), { locale });
+    await settle();
+    expect(shown()).toContain(t('card.banner.closed', locale));
+    expect(nothing()).toBe(false);
+    expect(field()).toBeNull();
+  });
+
+  it('after an activation the screen says the card is active, not that there was nothing to activate', async () => {
+    let held = physical;
+    mount(ActivateCardScreen, {}, async () => ({ items: [virtual, held] }), { locale, activate: async () => (held = { ...physical, status: 'active' }) });
+    await settle();
+    await act(async () => void fireEvent.change(screen.getByTestId('activate-last4'), { target: { value: '2222' } }));
+    await act(async () => void fireEvent.click(screen.getByTestId('activate-submit')));
+    expect(shown()).toContain(t('card.activate.done', locale));
+    expect(nothing()).toBe(false);
+  });
+});
+
+describe.each(['en', 'he'] as const)('TST-CRD-002 the words of the card screens, %s (T-2209)', (locale) => {
+  const open: Card = { ...physical, status: 'active' };
+
+  it.each([
+    ['a physical card, orders on', true, [virtual, open], open.id, true],
+    ['the only card, a physical one, whose report leads on to the order', true, [open], open.id, true],
+    ['a physical card, orders off', false, [virtual, open], open.id, false],
+    ['a virtual card beside a physical one', true, [virtual, open], virtual.id, false],
+    ['the only card, a virtual one', true, [virtual], virtual.id, false],
+    ['a virtual card with only a closed physical one beside it', true, [virtual, { ...physical, status: 'closed' }], virtual.id, false],
+  ] as [string, boolean, Card[], string, boolean][])('the lost screen of %s words the replacement by what is offered after the report', async (_name, flag, items, card, named) => {
+    mount(LostCardScreen, { card }, async () => ({ items }), { flag, locale });
+    await settle();
+    expect(shown().includes(t('card.lost.body', locale))).toBe(named);
+    expect(shown().includes(t('card.lost.body.noReplacement', locale))).toBe(!named);
+  });
+
+  it('an earlier order still being settled says that ordering again with the same address completes it', async () => {
+    mount(PhysicalCardScreen, {}, async () => ({ items: [virtual] }), {
+      locale,
+      orderPhysical: async () => {
+        throw Object.assign(new Error('conflict'), { code: 'IDEMPOTENCY_CONFLICT', status: 409 });
+      },
+    });
+    await settle();
+    for (const [f, v] of [['name', 'Noa'], ['line1', 'Herzl 12'], ['city', 'Jerusalem'], ['postalCode', '9100000']] as const) await act(async () => void fireEvent.change(screen.getByTestId(`physical-${f}`), { target: { value: v } }));
+    await act(async () => void fireEvent.click(screen.getByTestId('physical-order')));
+    expect(shown()).toContain(locale === 'en' ? 'An earlier card order is still being settled. Order again with the same address to complete it.' : 'הזמנת כרטיס קודמת עדיין בטיפול. הזמינו שוב עם אותה כתובת כדי להשלים אותה.');
   });
 });
