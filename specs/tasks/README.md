@@ -1453,5 +1453,5 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2172](T-2172.md) | AGT | Ending an assistant's access ends its open proposals in the same step (reviewer-money) | REQ-AGT-001, REQ-AGT-006, REQ-ADM-005 | BUILT 2026-12-25 (#1598). |
 | [T-2174](T-2174.md) | NOT | A process starts only when its message provider has every template that process can send (reviewer-money) | REQ-NOT-001, REQ-AUTH-008 | BUILT 2026-12-25 (#1597). |
 | [T-2141](T-2141.md) | CRD | A new virtual card in place of a closed one waits out the 24-hour recovery hold (reviewer-money) | REQ-AUTH-003, REQ-CRD-001, REQ-CRD-004 | BUILT 2026-12-25 (#1594). |
-| [T-2189](T-2189.md) | AUTH | A staff step-up is written with its session check and its audit entry (reviewer-money) | REQ-AUTH-006, REQ-ADM-002, REQ-AUTH-008 | READY 2026-12-25 (build-ready). |
+| [T-2189](T-2189.md) | AUTH | A staff step-up is written with its session check and its audit entry (reviewer-money) | REQ-AUTH-006, REQ-ADM-002, REQ-AUTH-008 | BUILT 2026-12-25 (#1602). |
 | [T-2205](T-2205.md) | OPS | The store declarations of the qualification features come before their flags (after T-2128, T-2129, T-2200; reviewer) | — | BUILT 2026-12-25 (#1599). |
