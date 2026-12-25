@@ -729,91 +729,15 @@ export class ClosureService {
    * A block writes NOTHING inside the transaction: it records what it found, commits, and only then, holding no lock, writes the case. If the
    * process dies in between, the member's next try blocks again and writes it. The end of the sessions and of a staff membership, the audit row, the end of the assistants' grants, the Apple revoke and the erasure also follow the commit.
    *
-   * Lock order (every path takes its locks left to right):
-   *  - a team change that removes or demotes an admin (`institutions/team.ts`, T-2120): the institution's admin lock, the person's
-   *    `institution-staff:` advisory lock, the grant rows, the staff row, and the audit chain last. It takes no user row. An approval also
-   *    locks the `org.staff` rows of its approvers and of the person, after the grant's row (`approvals/standing.ts`, T-2124).
-   *  - account recovery (`auth/recovery.ts`): its `identity.otp_session` row, then `identity.user_account` `for update`, then that member's
-   *    session and passkey rows, Apple and Google link, token and flow rows, the new `identity.social_revocation` row of each revoke (T-2169), the
-   *    member's `agent.grant` rows (T-1991), the member's card-purchase rows of `agent.pending_intent` in id order (T-2126: the user row
-   *    first, then the intents in id order), the new passkey row, and the member's device rows (T-2008). An approval and a card
-   *    authorisation take one intent row alone and no user row, so they take turns with it.
-   *  - a member's sign-out (`auth/tokens.ts`, T-1742): `identity.user_account` `for update`, then the device's session rows, then its device row.
-   *  - the assistants' token endpoint (`oauth/token.ts`): the `agent.authorization_request` or `agent.refresh_token` row, then the `agent.grant` row.
-   *    It takes no user row, and a recovery takes no request or token row, so the two cannot cross. A member's own revoke takes one grant row alone.
-   *  - linking Apple or Google (`auth/social-link-handlers.ts`, T-1918): `identity.user_account` `for share`, the `identity.session` row `for
-   *    share`, then the link and token rows and the new `ops.auth_event` row. Its removal is the same with the account row `for update`. The
-   *    session refresh takes the account row and then the session row too, and what ends a session alone takes no other row, so no two cross.
-   *    The one-time code is taken in a statement of its own before, and the provider is asked before or after, never inside.
-   *    A link start clears stale flows on its own: the flow rows (`skip locked`), then the `identity.social_revocation` rows of their revokes, nothing else.
-   *  - removing a passkey (`auth/member-passkeys.ts`, T-1744): `identity.user_account` `for update`, the member's passkey rows, then the session
-   *    rows, the step-up rows of the member's other sessions, the one device row, the new `ops.auth_event` row (T-2008), and the audit chain last.
-   *  - signing one device out (`auth/member-devices.ts`, T-1745): `identity.user_account` `for update`, the session rows of the device, its
-   *    device row, and the audit chain last.
-   *  - an unlink of a staff member (`admin/institutions.ts` `unlinkStaffSso`, T-1816, T-2110), two transactions: the party's link key (an
-   *    advisory lock), its `org.staff_idp_link` row, then the audit chain; then the party's link key again, `identity.user_account` `for update`,
-   *    a link row written since, the member's session rows, and the audit chain last. A sign-in through the link only reads that row, behind the
-   *    user row it shares.
-   *  - a staff link completion (`institutions/staff-sso.ts`, T-1131, T-2110): the subject's and the party's link keys in key order,
-   *    `identity.user_account` `for share`, the `identity.session` row `for share`, then the invite's acceptance, the staff and link rows and the
-   *    audit chain. It refuses a live link of the account or of the subject first, so it waits on no other link's row while it holds the chain.
-   *  - a directory removal (`institutions/staff-deprovision.ts`, T-2110): the subject's link key in a transaction of its own, holding nothing
-   *    else; then its `org.staff_idp_link` row, the `institution-staff:` advisory lock, the staff and open grant rows and the audit chain; then,
-   *    after that commit, `identity.user_account` `for update` and the member's session rows.
-   *  - a session issue, a session refresh, adding a device (`auth/tokens.ts`, `auth/passkeys.ts`) and an assistant approval
-   *    (`oauth/consent.ts`): `identity.user_account` `for share` first, then the session, passkey and device rows, or the `agent.grant` row and
-   *    then the authorization request (the approval also reads the session and the recovery hold). None of them takes the user row again in a stronger mode.
-   *  - a step-up (`auth/step-up.ts`, T-2009): `identity.user_account` `for share`, the one passkey row, the session's own step-up row, and last the
-   *    expired step-up rows of any session (`skip locked`, so it waits for none).
-   *  - a push token set or cleared by its device (`auth/push-token.ts`, T-2009): `identity.user_account` `for share`, the member's device row, then
-   *    the rows other members have for the same device id.
-   *  - `decide` (ops queue): the `ops.case` row, then `org.member` `for update`.
-   *  - a risk tier change (`p2p/risk-tier-change.ts`): `identity.user_account` `for update`, then the proposal's `ops.approval_request` row, then,
-   *    for an approval, the `member-send-limit:` advisory lock of both send rails, and the audit chain last. It takes no balance row, and nothing
-   *    that holds one of the later three takes the user row, so it takes turns with this closure, a recovery and a send.
-   *  - `MemberAccountService.open`: `org.member` `for update`, then `identity.user_account` `for share`.
-   *  - the per-diem leg claim: the advisory lock on the leg key, then `identity.user_account` `for share`.
-   *  - this closure: the institution's admin lock (a member with an admin seat only), then the member's `institution-staff:` advisory lock
-   *    (T-2120), then `identity.user_account` `for update`, then the member's admin row of `org.staff` `for share`, then the member's `ops.account_balance` rows `for share` in account-id order, and
-   *    nothing after them (T-1345) but one write: the member's `account_closed` marker (T-1346), a key only this path writes, serialised by the
-   *    user lock (T-1335's exception rule). The audit chain lock is never taken inside this transaction. It waits for nothing else, makes no port call and writes no case while holding them.
-   *  - this closure after its commit (T-2121), two transactions of their own: the sessions, `identity.user_account` `for update` then the
-   *    member's session rows; then the staff membership, the party's link key, its live `org.staff_idp_link` row, the `institution-staff:`
-   *    advisory lock, the open grant rows, the staff row and the audit chain last (the order of a directory removal). No user row is held there.
-   *  - a staff grant, its approval and an accepted invite (`admin/institutions.ts`, `institutions/team.ts`, T-2121): the `institution-staff:`
-   *    lock, then a plain read of the account's status. A link completion accepts behind the account row it shares, and takes no such lock.
-   *  - a ledger posting (`post`, `postNoOverdraft`, `reverse`): the advisory `wallet:{id}` locks of debited wallets (no-overdraft only), then a
-   *    guard's row lock if any (an `ops.transfer` row), then the `ops.account_balance` rows in account-id order. The ledger core NEVER takes
-   *    `identity.user_account` (a source guard in closure-balance-race.test.ts fails on it). A caller's guard may take it, but only `for share`
-   *    and before the balance rows: T-1351 adds exactly that to the load credit journals (`load`, `load_hold`, `load_release`; load-closed.ts).
-   *  - a refund of this closure (T-2011, T-2013), each step a transaction of its own: its create takes the row of the load it is of and inserts the
-   *    refund; its set-aside takes the `wallet:{id}` advisory lock, the refund's `ops.transfer` row, then the balance rows; its settle and its
-   *    return take the refund's row, then the balance rows; its submit takes the refund's row, then the load's; its cancel and its end the refund's
-   *    row alone; its mark to be paid by hand (T-2132) takes the refund's row, then writes its marker and `ops.case` rows, and the note on that case
-   *    that the provider has the refund takes the refund's row, then the case's. Its end by finance (T-2133, admin/closure-refunds.ts) is one
-   *    transaction: the refund's row, the approval request's row (and its approvers' staff rows), the case's row, the balance rows, then the audit
-   *    chain. None takes the user row, and none is open while the vendor is asked. The worker's turn (`follow`, T-2014) takes these same
-   *    steps, then this closing; the case of a refund that stays under way (refund-follow.ts) takes the refund's row, then writes its `ops.case` row.
-   *  - a payout's reversal (`payouts/service.ts` `end`, T-1925): its guard takes the payer's `identity.user_account` `for share`, then the payout's
-   *    `ops.transfer` row, then the balance rows, so it reads `closed` and posts nothing, or this closure waits for it. Nothing that holds a payout's
-   *    row takes the user row.
-   *  - a ledger correction (`approvals/ledger-correction.ts`, T-1998) is such a posting: the `ops.transfer` row of the transfer its first journal
-   *    belongs to, then the `card-hold:` advisory lock when that journal is a card hold's, then the balance rows. It takes no user row, and nothing
-   *    that holds a card hold's lock waits for a transfer row. Ahead of these it takes the `wallet:{id}` locks of the wallets it takes from, and
-   *    the second approval holds its `ops.approval_request` row before all of them (T-2150). Of a load it reads the refund too (T-2013), with no lock on it: whoever holds a
-   *    load's row never waits for the row of a refund, so the submit of a refund, here and in load-closed.ts, may wait for the load's.
+   * Lock order of this closure, left to right. The shared list of paths that take these or other locks: docs/ops/lock-order.md.
+   *  - the institution's admin lock (a member with an admin seat only), then the member's `institution-staff:` advisory lock (T-2120), then
+   *    `identity.user_account` `for update`, then the member's admin row of `org.staff` `for share`, then the member's `ops.account_balance` rows
+   *    `for share` in account-id order, and nothing after them (T-1345) but one write: the member's `account_closed` marker (T-1346), a key only
+   *    this path writes, serialised by the user lock (T-1335's exception rule). The audit chain lock is never taken inside this transaction. It
+   *    waits for nothing else, makes no port call and writes no case while holding them.
    *  - a load credit journal takes the member's `identity.user_account` `for share` (its guard), THEN the `ops.account_balance` rows in account-id
-   *    order; this closure takes the user row `for update`, THEN the balance rows `for share` in account-id order. Both take the user row first, so
-   *    they cannot cross. The debit side (`partner_settlement`) is a system account no closure locks. The three then lock
-   *    the load's `ops.transfer` row (T-1460, T-1996), still before the balance rows; the reversals of `fail` lock it too, and no user row.
-   * So of the rows the user row is taken first by the closure and by nobody after a balance row, and both sides take balance rows in account-id order, so
-   * two of them cannot cross. A load credit journal may wait for its load's `ops.transfer` row while holding the user row `for share`; there is
-   * still no cycle, because nothing that holds a load row waits on the user row, and a reversal takes the balance rows in the closure's order. The three journals
-   * take the user row before the load row, never after it; the guard transactions that lock a load row (`failGuard`, `returnGuard`, `liveGuard`,
-   * `refundGuard`) take no user row: `liveGuard` and `returnGuard` write only system-account balance rows (suspense, partner_settlement), which no
-   * closure locks, and `failGuard` and `refundGuard` write none. Otherwise no
-   * path waits for a lock while holding a balance row it is not about to release. Those are row locks. The two advisory locks of this closure
-   * come before every row and use the `institution-staff:` prefix, so the T-1204 P8 table does not change.
+   *    order; this closure takes the user row `for update`, THEN the balance rows `for share` in account-id order. Both take the user row first,
+   *    so they cannot cross. The debit side (`partner_settlement`) is a system account no closure locks.
    *
    * Step 1c (T-1925): then the member's payouts are read on `tx`, with no lock. One with no final state leaves the account open. An ending reverses
    * the payout's journals before it records the state, so one that reads ended here has its money in the purses already, which step 1b saw.
