@@ -46,7 +46,7 @@ export function CardControlsView({ model }: { model: CardModel }) {
   const rows = controlRows(card, locale).filter((r) => r.key !== 'agentPurchases' || s.agenticOn);
   return (
     <Screen writing={s.busy} title={t('card.controls.title', locale)} subtitle={`${t(`card.type.${card.type}`, locale)} · ${cardName(card, locale)}`} testID="screen-card-controls">
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} testID="controls-error" /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} testID="controls-error" /> : null}
       {s.notice ? <Banner tone="success" body={t(s.notice, locale)} /> : null}
       <Card>
         {rows

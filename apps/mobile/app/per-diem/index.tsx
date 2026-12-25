@@ -29,10 +29,11 @@ export function usePerDiemModel(): PerDiemModel {
   const now = useNow();
   const viewer = useViewer();
   const enrolment = useParams()['enrolment'];
+  const locale = useLocale();
   // T-1538: the entry row reads the flag from the capabilities and, with it off, whether a live authorization can still be withdrawn.
   const fee = useMemo(() => ({ feeAuthorization: api.feeAuthorization, flagOn: async () => (await api.club.getCapabilities()).features['billing.monthlyFee'] === true }), [api]);
   const send = useMemo(() => ({ api: api.perDiem, p2pOn: async () => (await api.club.getCapabilities()).features['p2p.enabled'] === true }), [api]);
-  return useMemo(() => createPerDiemModel({ perDiem: api.perDiem, viewer, router, now, newKey: uuidv7, enrolmentId: enrolment, fee, send }), [api, viewer, router, now, enrolment, fee, send]);
+  return useMemo(() => createPerDiemModel({ perDiem: api.perDiem, viewer, router, now, newKey: uuidv7, enrolmentId: enrolment, fee, send, locale }), [api, viewer, router, now, enrolment, fee, send, locale]);
 }
 
 export default function PerDiemScreen() {
@@ -102,7 +103,7 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
   if (s.mode === 'unavailable' || s.mode === 'error') {
     return (
       <Screen writing={writing} {...head} testID="screen-per-diem-unavailable" footer={<Button label={t('common.retry', locale)} onPress={() => void model.retry()} testID="per-diem-retry" />}>
-        <Banner tone={s.mode === 'error' ? 'danger' : 'warning'} body={t(s.mode === 'error' && s.error ? s.error : 'perDiem.unavailable', locale)} testID="per-diem-unavailable" />
+        <Banner tone={s.mode === 'error' ? 'danger' : 'warning'} body={t(s.mode === 'error' && s.error ? s.error : 'perDiem.unavailable', locale, s.errorVars)} testID="per-diem-unavailable" />
         {sends}
       </Screen>
     );
@@ -162,7 +163,7 @@ export function PerDiemView({ model, viewer = 'member', enrolmentId }: { model: 
         </Card>
       ) : null}
       {s.truncated ? <Txt tone="secondary">{t('perDiem.truncated', locale)}</Txt> : null}
-      {s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
+      {s.error ? <Banner tone="danger" body={t(s.error, locale, s.errorVars)} /> : null}
       {funder ? null : (
         <>
           <Txt variant="headline">{t('perDiem.card.title', locale)}</Txt>
