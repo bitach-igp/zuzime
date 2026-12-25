@@ -802,3 +802,72 @@ describe('the sender reads their own sends (T-1924)', () => {
     expect((await service.list(a.party, a.enrolment)).map((s) => s.recipientName)).toEqual(Array(50).fill(undefined));
   });
 });
+
+describe('a recipient whose account is closed is not named (T-2058)', () => {
+  /** The account row of a party, as closure leaves it. Erasure is a later, separate step, so the display name is still set. */
+  const closeAccount = (party: string) =>
+    db.query(`insert into identity.user_account (party_id, phone_index, phone_sealed, status, created_at) values ($1, $2, $3, 'closed', $4)`, [party, randomBytes(32), randomBytes(8), NOW]);
+  const other = async () => person((await raw.query<{ i: string }>('select institution_id as i from org.member where id = $1', [a.enrolment])).rows[0]!.i);
+  /** Every name read from here on. */
+  const nameReads = () => {
+    const asked: (readonly string[])[] = [];
+    const getMany = deps.displayNames.getMany;
+    deps.displayNames = { getMany: (p) => (asked.push(p), getMany(p)) };
+    return asked;
+  };
+
+  it('TST-WAL-008: the list, one send, the replay, the key and its closing keep the send and leave the name out; an open recipient is named', async () => {
+    const c = await other();
+    names.set(b.party, 'Dov L.');
+    names.set(c.party, 'Avi K.');
+    const key = newKey();
+    const sent = await send(2_500n, key, { note: 'lunch' });
+    const second = await send(100n, newKey(), { toPartyId: c.party }, new Date(NOW.getTime() + 1_000));
+    await closeAccount(b.party);
+    const { recipientName, ...rest } = sent;
+    expect(recipientName).toBe('Dov L.');
+    const asked = nameReads();
+    const listed = await service.list(a.party, a.enrolment);
+    expect(listed).toStrictEqual([{ ...second, recipientName: 'Avi K.' }, rest]);
+    expect(asked).toEqual([[c.party]]);
+    asked.length = 0;
+    expect(await service.get(a.party, a.enrolment, sent.id)).toStrictEqual(rest);
+    expect(await service.replay(a.party, a.enrolment, body(2_500n, { note: 'lunch' }), key)).toStrictEqual(rest);
+    expect(await service.keyState(a.party, key)).toStrictEqual(rest);
+    expect(await service.close(a.party, key)).toStrictEqual(rest);
+    expect(asked.flat()).toEqual([]);
+  });
+
+  it('TST-WAL-008: a cancelled held send to a closed recipient has no name', async () => {
+    names.set(b.party, 'Dov L.');
+    const held = await send(20_000n);
+    expect(held).toMatchObject({ state: 'held', recipientName: 'Dov L.' });
+    await closeAccount(b.party);
+    const cancelled = await service.cancel(a.party, held.id, new Date(NOW.getTime() + 1_000));
+    expect(cancelled).toMatchObject({ id: held.id, toPartyId: b.party, state: 'cancelled' });
+    expect(cancelled).not.toHaveProperty('recipientName');
+  });
+
+  it('TST-WAL-008: a list reads the statuses once and the names once', async () => {
+    names.set(b.party, 'Dov L.');
+    await send(100n);
+    await send(200n, newKey(), {}, new Date(NOW.getTime() + 1_000));
+    const asked = nameReads();
+    let statuses = 0;
+    deps.db = { ...db, query: (text, params) => ((statuses += text.includes("status::text = 'closed'") ? 1 : 0), db.query(text, params)) } as Database;
+    expect((await service.list(a.party, a.enrolment)).map((s) => s.recipientName)).toEqual(['Dov L.', 'Dov L.']);
+    expect([statuses, asked.length]).toEqual([1, 1]);
+  });
+
+  it('TST-PAY-001: statuses that cannot be read leave the send answered without a name, and no name is read', async () => {
+    names.set(b.party, 'Dov L.');
+    const sent = await send();
+    const asked = nameReads();
+    failQuery = { match: "status::text = 'closed'", error: new Error('down') };
+    const got = await service.get(a.party, a.enrolment, sent.id);
+    expect(got).toMatchObject({ id: sent.id, state: 'settled' });
+    expect(got).not.toHaveProperty('recipientName');
+    expect((await service.list(a.party, a.enrolment))[0]).not.toHaveProperty('recipientName');
+    expect(asked).toEqual([]);
+  });
+});
