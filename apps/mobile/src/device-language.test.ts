@@ -9,10 +9,10 @@ import { parseMobileConfig } from './config.ts';
 import { appLocale, deviceLanguage, type LanguageModules } from './device-language.ts';
 import type { NativeBindings } from './native-bindings.ts';
 
-const phone = vi.hoisted(() => ({ os: 'android', locale: undefined as string | undefined, languages: undefined as string[] | undefined }));
+const phone = vi.hoisted(() => ({ os: 'android', version: undefined as string | number | undefined, locale: undefined as string | undefined, languages: undefined as string[] | undefined }));
 vi.mock('react-native', async (original) => ({
   ...(await original<Record<string, unknown>>()),
-  Platform: { get OS() { return phone.os; }, select: (by: Record<string, unknown>) => by['default'] },
+  Platform: { get OS() { return phone.os; }, get Version() { return phone.version; }, select: (by: Record<string, unknown>) => by['default'] },
   I18nManager: { getConstants: () => ({ isRTL: false, localeIdentifier: phone.locale }) },
   Settings: { get: (key: string) => (key === 'AppleLanguages' ? phone.languages : undefined) },
 }));
@@ -87,8 +87,13 @@ describe('the phone build (TST-APP-1931)', () => {
     expect(Object.keys(nativeBindings()!.device).sort()).toEqual(['camera', 'clipboard', 'contacts', 'info']);
   });
 
-  it('has the sign-in browser (T-1919)', async () => {
+  it('has the sign-in browser only on a phone that can take the https return (T-1919, T-2129)', async () => {
     const { nativeBindings } = await import('./native-bindings.native.ts');
+    Object.assign(phone, { os: 'ios', version: '17.3' });
+    expect(nativeBindings()).not.toHaveProperty('browserSignIn');
+    Object.assign(phone, { os: 'ios', version: '17.4' });
+    expect(nativeBindings()?.browserSignIn?.run).toBeTypeOf('function');
+    Object.assign(phone, { os: 'android', version: 36 });
     expect(nativeBindings()?.browserSignIn?.run).toBeTypeOf('function');
   });
 
