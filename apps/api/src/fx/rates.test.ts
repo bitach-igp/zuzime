@@ -427,3 +427,124 @@ describe('a proposal is written whole (T-1990)', () => {
     expect(await left()).toEqual({ rates: before.rates + 1, requests: before.requests + 1, decisions: before.decisions + 1 });
   });
 });
+
+describe('TST-ADM-003, TST-FX-003: every open proposal is listed, and its proposer can withdraw it (T-2178)', () => {
+  const T0 = at(40 * 86_400_000);
+  const later = (ms: number) => new Date(T0.getTime() + ms);
+  const WEEK = 7 * 86_400_000;
+  let port = 3_700_000n;
+
+  const signIn = async (when: Date) => {
+    now = when;
+    finA = await staffToken('auth0|finance-a', ['finance']);
+    finB = await staffToken('auth0|finance-b', ['finance']);
+  };
+  const propose = async (reason: string) => {
+    const r = await call('POST', '/v1/admin/fx/rates', finA, { mid: formatRate(port), reason });
+    expect(r.status).toBe(201);
+    return (r.body as { id: string }).id;
+  };
+  const listed = async () => ((await call('GET', '/v1/admin/fx/rates', finA)).body as { items: { id: string; version: number; status: string }[] }).items;
+  const withdraw = (id: string, token: string, reason = 'Typed wrong') => call('POST', `/v1/admin/fx/rates/${id}/reject`, token, { reason });
+  const approve = (id: string, token: string) => call('POST', `/v1/admin/fx/rates/${id}/approve`, token);
+  const state = async (id: string) => {
+    const rate = (await rates.get(id))!;
+    const req = (await app.services.approvals.get(rate.approvalId!))!;
+    return {
+      rate: rate.status,
+      request: req.status,
+      decisions: (await db.query<{ decision: string }>('select decision from ops.approval_decision where request_id = $1 order by decision', [req.id])).rows.map((d) => d.decision),
+      withdrawals: (await db.query(`select 1 from audit.entry where action = 'fx_rate.withdraw' and payload->>'rateId' = $1`, [id])).rows.length,
+    };
+  };
+
+  beforeAll(async () => {
+    const active = await rates.publishFromPort('USD/ILS', port, T0);
+    port = active!.midScaled;
+  });
+
+  it('an open proposal stays on the list behind any number of newer versions; an expired or a decided one is not among the open', async () => {
+    await signIn(later(-WEEK - 60_000));
+    const expired = await propose('Left to run out');
+    await signIn(T0);
+    const open = await propose('Still waiting');
+    const decided = await propose('Decided, still inside its time');
+    expect((await withdraw(decided, finB)).status).toBe(200);
+    for (let i = 1; i <= 60; i++) await rates.publishFromPort('USD/ILS', port, later(i * 1000));
+    await signIn(later(120_000));
+    const items = await listed();
+    expect(items[0]).toMatchObject({ id: open, status: 'proposed' });
+    expect(items).toHaveLength(51);
+    expect(items.map((x) => x.id)).not.toContain(expired);
+    expect(items.map((x) => x.id)).not.toContain(decided);
+    const newest = items.slice(1).map((x) => x.version);
+    expect(newest).toEqual(Array.from({ length: 50 }, (_, i) => newest[0]! - i));
+    expect(newest[0]).toBe((await rates.history('USD/ILS', 1))[0]!.version);
+
+    // Every open one comes first, newest first, and one that is also among the newest 50 is listed once.
+    const second = await propose('A second one');
+    const both = await listed();
+    expect(both.slice(0, 2).map((x) => x.id)).toEqual([second, open]);
+    expect(both.filter((x) => x.id === second)).toHaveLength(1);
+    expect(both).toHaveLength(51);
+
+    // A request is open until its time, and not at it.
+    const expiresAt = Date.parse((await app.services.approvals.get((await rates.get(open))!.approvalId!))!.expiresAt);
+    expect((await rates.listing('USD/ILS', new Date(expiresAt - 1))).map((x) => x.id)).toContain(open);
+    expect((await rates.listing('USD/ILS', new Date(expiresAt))).map((x) => x.id)).not.toContain(open);
+  });
+
+  it('the proposer withdraws it with the reject operation: it ends rejected, no second person is asked, the audit entry says so, and a repeat changes nothing', async () => {
+    await signIn(later(3_600_000));
+    const id = await propose('To be withdrawn');
+    const current = (await rates.current('USD/ILS', now))?.version;
+    const r = await withdraw(id, finA);
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ id, status: 'rejected', approval: { status: 'rejected', approvals: 1 } });
+    expect(await state(id)).toEqual({ rate: 'rejected', request: 'rejected', decisions: ['approve'], withdrawals: 1 });
+    const staffId = staffOf(db, 'auth0|finance-a').staffId;
+    const audit = await db.query(`select actor_id, actor_role, subject, reason, payload from audit.entry where action = 'fx_rate.withdraw' and payload->>'rateId' = $1`, [id]);
+    expect(audit.rows).toEqual([{ actor_id: staffId, actor_role: 'finance', subject: 'USD/ILS', reason: 'Typed wrong', payload: { approvalId: (await rates.get(id))!.approvalId, rateId: id, withdrawnBy: 'proposer' } }]);
+    expect((await rates.current('USD/ILS', now))?.version).toBe(current);
+    expect((await listed()).find((x) => x.id === id)).toMatchObject({ status: 'rejected' });
+    expect((await withdraw(id, finA)).body).toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await approve(id, finB)).body).toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(id)).toEqual({ rate: 'rejected', request: 'rejected', decisions: ['approve'], withdrawals: 1 });
+  });
+
+  it('a reject by another person is a rejection: it writes their decision and no withdrawal', async () => {
+    await signIn(later(3_700_000));
+    const id = await propose('To be refused');
+    expect((await withdraw(id, finB, 'Not the fixing')).body).toMatchObject({ id, status: 'rejected', approval: { status: 'rejected' } });
+    expect(await state(id)).toEqual({ rate: 'rejected', request: 'rejected', decisions: ['approve', 'reject'], withdrawals: 0 });
+  });
+
+  it('a withdrawal needs the finance role, as a proposal does', async () => {
+    await signIn(later(3_800_000));
+    const id = await propose('Role');
+    const by = { partyId: staffOf(db, 'auth0|finance-a').staffId, role: 'admin' };
+    await expect(rates.reject(id, by, 'No', now)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await state(id)).toEqual({ rate: 'proposed', request: 'awaiting_second_approval', decisions: ['approve'], withdrawals: 0 });
+  });
+
+  it('an approved proposal cannot be withdrawn, and neither can an expired one', async () => {
+    await signIn(later(3_900_000));
+    const approved = await propose('Approved first');
+    expect((await approve(approved, finB)).status).toBe(200);
+    expect((await withdraw(approved, finA)).body).toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(approved)).toEqual({ rate: 'active', request: 'approved', decisions: ['approve', 'approve'], withdrawals: 0 });
+    const old = await propose('Runs out');
+    await signIn(later(3_900_000 + WEEK));
+    expect((await withdraw(old, finA)).body).toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await state(old)).toEqual({ rate: 'proposed', request: 'expired', decisions: ['approve'], withdrawals: 0 });
+  });
+
+  it('a withdrawal and an approval at once have one result', async () => {
+    await signIn(later(2 * WEEK));
+    const id = await propose('Both at once');
+    const out = await Promise.all([withdraw(id, finA), approve(id, finB)]);
+    expect(out.map((r) => r.status).sort()).toEqual([200, 409]);
+    const after = await state(id);
+    expect(after).toEqual(out[0]!.status === 200 ? { rate: 'rejected', request: 'rejected', decisions: ['approve'], withdrawals: 1 } : { rate: 'active', request: 'approved', decisions: ['approve', 'approve'], withdrawals: 0 });
+  });
+});

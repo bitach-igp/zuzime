@@ -1,6 +1,6 @@
 // A15 Club FX rates (T-1804, REQ-ADM-003, REQ-FX-003): what the rates screen decides, apart from rendering. A rate is a decimal
 // string from the form to the wire; comparisons use an integer scaled by one million (bigint), so no rate passes through floating
-// point. The proposer of a rate is never offered Approve.
+// point. The proposer of a rate is never offered Approve, and reads "Withdraw" where others read "Reject" (T-2178).
 import type { AdminActor, FxRateRow } from '../data/types.ts';
 
 export const REASON_MAX = 500;
@@ -18,7 +18,7 @@ export type RateProblem = 'mid' | 'reason' | 'reject_reason';
 const PROBLEM_WORDS: Record<RateProblem, string> = {
   mid: 'Enter the rate as shekels for one dollar, above zero, with at most six decimal places, like 3.7125. Nothing was sent.',
   reason: 'Say why, up to 500 characters: the second approver and the audit log read it. Nothing was sent.',
-  reject_reason: 'Say why you reject it, up to 500 characters. Nothing was sent.',
+  reject_reason: 'Say why you reject or withdraw it, up to 500 characters. Nothing was sent.',
 };
 export const rateProblemWords = (p: string): string | undefined => (Object.hasOwn(PROBLEM_WORDS, p) ? PROBLEM_WORDS[p as RateProblem] : undefined);
 
@@ -63,6 +63,8 @@ export const isFinance = (actor: AdminActor): boolean => actor.roles.includes('f
 /** Approve is for a different finance member, on a rate still proposed. */
 export const canApprove = (r: FxRateRow, actor: AdminActor): boolean => r.status === 'proposed' && r.proposedBy !== actor.subject && isFinance(actor);
 export const canReject = (r: FxRateRow, actor: AdminActor): boolean => r.status === 'proposed' && isFinance(actor);
+/** What ending a proposal is called: its proposer withdraws it, another finance member rejects it. One operation does both. */
+export const rejectWord = (r: FxRateRow, actor: AdminActor): 'Withdraw' | 'Reject' => (r.proposedBy === actor.subject ? 'Withdraw' : 'Reject');
 
 export const DONE_WORDS: Record<string, string> = {
   proposed: 'Proposed. A different finance member approves it before it is used.',
@@ -77,7 +79,7 @@ export function errorWords(code: string | undefined): string | undefined {
     case undefined:
       return undefined;
     case 'SAME_APPROVER':
-      return 'You proposed this rate or already decided it: a different finance member approves or rejects it. Nothing was changed.';
+      return 'You proposed this rate or already decided it: a different finance member approves it. Nothing was changed.';
     case 'CONFLICT':
       return 'The API refused: this rate is already decided, its approval expired, or it is yours to leave to another finance member. Nothing was changed.';
     case 'FORBIDDEN':

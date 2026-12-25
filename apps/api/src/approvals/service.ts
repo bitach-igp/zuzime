@@ -2,6 +2,7 @@
 // admin console. A request names how many distinct approvers it needs; a person decides once;
 // the requester cannot be an approver of their own money request; over-threshold amounts and
 // money flags always need two. An approval counts only while its approver holds the role it was given in (T-2124, `standing.ts`).
+// A requester takes a request back only through `withdraw` (T-2178).
 import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zuz/domain';
 import type { Database, SqlClient } from '../db.ts';
 import type { Standing } from './standing.ts';
@@ -140,16 +141,7 @@ export class ApprovalService {
   async decide(requestId: string, by: Approver, decision: 'approve' | 'reject', now: Date, opts: DecideOptions): Promise<ApprovalRequest> {
     const kinds: readonly ApprovalKind[] = typeof opts.expectedKind === 'string' ? [opts.expectedKind] : opts.expectedKind;
     const reason = opts.reason;
-    const run = async (tx: SqlClient): Promise<ApprovalRequest | 'expired'> => {
-      const row = await tx.query<Row>('select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = $2) as approvals from ops.approval_request r where r.id = $1 for update', [requestId, 'approve']);
-      const r = row.rows[0];
-      if (!r || !kinds.includes(r.kind)) throw new DomainError('NOT_FOUND', 'Approval request not found');
-      if ((r.status === 'pending' || r.status === 'awaiting_second_approval') && new Date(r.expires_at).getTime() <= now.getTime()) {
-        await tx.query(`update ops.approval_request set status = 'expired', decided_at = $2 where id = $1 and status in ('pending','awaiting_second_approval')`, [requestId, now]);
-        return 'expired';
-      }
-      if (r.status === 'approved' || r.status === 'rejected') throw new DomainError('IDEMPOTENCY_CONFLICT', `Request already ${r.status}`);
-      if (r.status === 'expired') throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
+    return this.onOpenRequest(requestId, kinds, now, opts.tx, async (tx, r) => {
       // Distinct approvers are guaranteed by unique (request_id, decided_by): one person decides once.
       if ((r.kind === 'flag_flip' || r.kind === 'provider_binding') && by.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only admins approve flag and binding changes');
       // Zuz admins, or (T-0643) an admin of the grant's own institution; the team service checks which institution.
@@ -196,9 +188,38 @@ export class ApprovalService {
       }
       const after = await tx.query<Row>('select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = $2) as approvals from ops.approval_request r where r.id = $1', [requestId, 'approve']);
       return toRequest(after.rows[0]!);
+    });
+  }
+
+  /**
+   * The person who made a request takes it back: it ends `rejected`. It writes no decision (a person has one per request, and the
+   * requester's may be their approval), so the caller audits it. Only the requester, only while the request is open, and only when asked
+   * for by this name: `decide` never does it. With `opts.tx` it runs on the caller's transaction, as `decide` does.
+   */
+  async withdraw(requestId: string, by: Approver, now: Date, opts: { expectedKind: ApprovalKind; tx?: SqlClient }): Promise<ApprovalRequest> {
+    return this.onOpenRequest(requestId, [opts.expectedKind], now, opts.tx, async (tx, r) => {
+      if (r.requested_by !== by.partyId) throw new DomainError('FORBIDDEN', 'Only the person who made a request can withdraw it');
+      await tx.query(`update ops.approval_request set status = 'rejected', decided_at = $2 where id = $1`, [requestId, now]);
+      return toRequest({ ...r, status: 'rejected' });
+    });
+  }
+
+  /** Locks the request's row, refuses one of another kind, past its time or already decided, and runs `work` on the same transaction. */
+  private async onOpenRequest(requestId: string, kinds: readonly ApprovalKind[], now: Date, callerTx: SqlClient | undefined, work: (tx: SqlClient, r: Row) => Promise<ApprovalRequest>): Promise<ApprovalRequest> {
+    const run = async (tx: SqlClient): Promise<ApprovalRequest | 'expired'> => {
+      const row = await tx.query<Row>('select r.*, (select count(*)::int from ops.approval_decision d where d.request_id = r.id and d.decision = $2) as approvals from ops.approval_request r where r.id = $1 for update', [requestId, 'approve']);
+      const r = row.rows[0];
+      if (!r || !kinds.includes(r.kind)) throw new DomainError('NOT_FOUND', 'Approval request not found');
+      if ((r.status === 'pending' || r.status === 'awaiting_second_approval') && new Date(r.expires_at).getTime() <= now.getTime()) {
+        await this.expire(requestId, now, tx);
+        return 'expired';
+      }
+      if (r.status === 'approved' || r.status === 'rejected') throw new DomainError('IDEMPOTENCY_CONFLICT', `Request already ${r.status}`);
+      if (r.status === 'expired') throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
+      return work(tx, r);
     };
     // An expiry is written, then refused: on our own transaction it commits before the refusal; on the caller's it is the caller's to commit.
-    const out = opts.tx ? await run(opts.tx) : await this.db.transaction(run);
+    const out = callerTx ? await run(callerTx) : await this.db.transaction(run);
     if (out === 'expired') throw new DomainError('IDEMPOTENCY_CONFLICT', 'Request expired');
     return out;
   }
