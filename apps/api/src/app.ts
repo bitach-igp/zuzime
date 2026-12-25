@@ -87,7 +87,7 @@ import { StudentDetail, studentHandlers } from './institutions/student.ts';
 import { statementHandlers } from './institutions/statement.ts';
 import { InstitutionTeam, teamHandlers } from './institutions/team.ts';
 import { StaffIdpLinks } from './institutions/staff-idp-link.ts';
-import { StaffSso, staffSsoHandlers } from './institutions/staff-sso.ts';
+import { SSO_RATE_WINDOW_MS, SSO_STARTS_PER_WINDOW, StaffSso, staffSsoHandlers } from './institutions/staff-sso.ts';
 import { DEPROVISION_PROVIDER, StaffDeprovisioner, directoryInstitutions, directoryResolver } from './institutions/staff-deprovision.ts';
 import { InstitutionUsBanking, usBankingHandlers } from './institutions/us-banking.ts';
 import { UsCollections, usCollectionsHandlers } from './institutions/us-collections.ts';
@@ -683,7 +683,7 @@ export function createApp(o: AppOptions): App {
     ...studentHandlers(new StudentDetail(o.db, new RosterList(o.db)), staffOf),
     ...statementHandlers(o.db, s.accounts, staffOf),
     ...teamHandlers(s.team, s.stepUp, staffOf),
-    ...staffSsoHandlers(s.staffSso, s.stepUp),
+    ...staffSsoHandlers(s.staffSso, s.stepUp, new CeremonyRateLimiter({ repo: s.identity, index: (v, c) => s.pii.index(v, c), limitPerMinute: SSO_STARTS_PER_WINDOW, windowMs: SSO_RATE_WINDOW_MS })),
     ...webhookHandlers({ svc: s.outbound, flags: s.flags, audit: s.audit, staffOf }),
     ...usBankingHandlers(s.usBanking, s.stepUp, staffOf),
     ...usFundingHandlers(s.usFunding, s.stepUp, staffOf),

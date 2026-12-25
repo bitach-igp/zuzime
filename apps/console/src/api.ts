@@ -26,7 +26,7 @@ export interface SignInApi {
 }
 
 /** `fetch` that sends the browser's address as the only `x-forwarded-for` entry (T-0069, T-1231); without one, `fetch` as given. */
-function forwardingFetch(base: typeof fetch | undefined, clientIp: string | undefined): typeof fetch | undefined {
+export function forwardingFetch(base: typeof fetch | undefined, clientIp: string | undefined): typeof fetch | undefined {
   if (!clientIp) return base;
   const inner = base ?? fetch;
   return (input, init) => inner(input, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined), 'x-forwarded-for': clientIp } });

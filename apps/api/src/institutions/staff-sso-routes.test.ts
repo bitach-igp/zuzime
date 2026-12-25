@@ -2,18 +2,28 @@
 // responses and headers, and answer 404 FEATURE_OFF with nothing stored until the behaviour card (T-0792) replaces the default
 // handler. The contract is read STRUCTURALLY (by indentation, per operation), not by substring, so a deleted `security: []`, a
 // renamed header or a dropped response code fails a named test. (No YAML library is a dependency of this package.)
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { Secret } from '@zuz/domain';
 import { OrgIdPSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import { createApp, type App } from '../app.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import { match, ROUTES } from '../routes.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { signedUp } from '../test-accounts.ts';
 import { signUpPhone } from '../test-social.ts';
+import { StaffIdpLinks } from './staff-idp-link.ts';
 
+/** The identity store on Postgres, where the per-address counts are a table. */
+const onPostgres = (on: TestDatabase) => {
+  const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+  return { pii, identity: new PostgresIdentityRepository(on, pii) };
+};
 let db: TestDatabase;
 let app: App;
 const INSTITUTION = '0192a7b2-0000-7000-8000-00000000a001';
@@ -84,7 +94,7 @@ const hasParam = (op: Op, needle: string) => op.parameters.some((p) => p.include
 
 beforeAll(async () => {
   db = await createTestDatabase();
-  app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example' });
+  app = createApp({ db, ...onPostgres(db), registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example' });
 }, 60_000);
 afterAll(async () => db.close());
 
@@ -96,7 +106,12 @@ describe('staff SSO contract (T-1120)', () => {
     expect(op.codes).toEqual(['200', 'default']);
     expect(op.headers['200']).toEqual(['Set-Cookie']);
     expect(operationHeaders['post /institutions/{id}/sso/start']).toBeUndefined();
-    expect(op.text).toContain('NO application-level counter');
+    const text = op.text.replace(/\s+/g, ' ');
+    expect(text).toContain('counted by source address only, never by institution');
+    expect(text).toContain('20 starts in 5 minutes');
+    expect(text).toContain('60 calls of `completeStaffSso` and `exchangeStaffSso` together');
+    expect(text).toContain('429 RATE_LIMITED with `retryAfterSeconds`');
+    expect(text).toContain('rate rule per source address on the ALB or WAF');
     expect(op.text).toContain('no money');
     // purpose and inviteToken moved to the link operation: the sign-in body is the device and the PKCE challenge only.
     expect(requiredOf(schema('StaffSsoStartRequest')).sort()).toEqual(['challenge', 'deviceId']);
@@ -184,7 +199,7 @@ describe('staff SSO contract (T-1120)', () => {
 });
 
 describe('staff SSO routes while no behaviour is built (T-1120)', () => {
-  const stored = async () => (await db.query('select 1 from ops.workflow_marker')).rowCount + (await db.query('select 1 from org.staff_idp_link')).rowCount;
+  const stored = async () => (await db.query('select 1 from ops.workflow_marker')).rowCount + (await db.query('select 1 from org.staff_idp_link')).rowCount + (await db.query('select 1 from identity.auth_rate_bucket')).rowCount;
   const off = (res: Awaited<ReturnType<typeof dispatch>>) => {
     expect(res.status).toBe(404);
     expect(res.body).toMatchObject({ code: 'FEATURE_OFF' });
@@ -193,11 +208,13 @@ describe('staff SSO routes while no behaviour is built (T-1120)', () => {
   };
 
   it('each of the three public operations answers 404 FEATURE_OFF signed out, with no cookie, no redirect and nothing stored', async () => {
-    off(await dispatch(app, { method: 'POST', url: `/v1/institutions/${INSTITUTION}/sso/start`, headers: {}, rawBody: JSON.stringify({ deviceId: 'web-1' }) }));
-    off(await dispatch(app, { method: 'GET', url: '/v1/sso/callback?code=ok%3Aidp-1%3Aa%40b.c&state=abc', headers: {}, rawBody: '' }));
+    // With a public address: a flag that is off counts nothing either.
+    const headers = { 'x-forwarded-for': '203.0.113.7' };
+    off(await dispatch(app, { method: 'POST', url: `/v1/institutions/${INSTITUTION}/sso/start`, headers, rawBody: JSON.stringify({ deviceId: 'web-1' }) }));
+    off(await dispatch(app, { method: 'GET', url: '/v1/sso/callback?code=ok%3Aidp-1%3Aa%40b.c&state=abc', headers, rawBody: '' }));
     off(await dispatch(app, { method: 'GET', url: '/v1/sso/callback?error=access_denied&error_description=nope', headers: {}, rawBody: '' }));
     off(await dispatch(app, { method: 'GET', url: '/v1/sso/callback', headers: {}, rawBody: '' }));
-    off(await dispatch(app, { method: 'POST', url: '/v1/sso/exchange', headers: {}, rawBody: JSON.stringify({ code: 'x'.repeat(43), verifier: 'v'.repeat(43) }) }));
+    off(await dispatch(app, { method: 'POST', url: '/v1/sso/exchange', headers, rawBody: JSON.stringify({ code: 'x'.repeat(43), verifier: 'v'.repeat(43) }) }));
     expect(await stored()).toBe(0);
   });
 
@@ -252,5 +269,136 @@ describe('a link start during the recovery hold (TST-AUTH-008, T-2110)', () => {
     expect(signIn.status).toBe(200);
     await held.services.identity.setRestriction(m.partyId, now.toISOString(), 'otp_recovery');
     expect((await link()).status).toBe(200);
+  }, 60_000);
+});
+
+describe('the institution sign-in routes count by source address (TST-AUTH-008, T-2154)', () => {
+  const OTHER = '0192a7b2-0000-7000-8000-00000000a002';
+  const ADDRESS = '203.0.113.7';
+  const ELSEWHERE = '198.51.100.9';
+  // The start of the current five-minute window, so that a test says where in the window it stands (sign-up needs today's date).
+  const T0 = Math.floor(Date.now() / 300_000) * 300_000;
+  const verifier = 'v'.repeat(43);
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  let own: TestDatabase;
+  let on: App;
+  let now = T0;
+  const asked = { start: 0, callback: 0 };
+
+  beforeAll(async () => {
+    own = await createTestDatabase();
+    const host = new SimulatorHost();
+    const idp = new OrgIdPSimulator(host.clock, [INSTITUTION, OTHER]);
+    const startSso = idp.startSso.bind(idp);
+    const handleCallback = idp.handleCallback.bind(idp);
+    idp.startSso = (...args) => ((asked.start += 1), startSso(...args));
+    idp.handleCallback = (...args) => ((asked.callback += 1), handleCallback(...args));
+    host.simulators['org-idp'] = idp;
+    on = createApp({ db: own, ...onPostgres(own), registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => new Date(now), flags: { isOn: async (k) => k === 'auth.orgSso', keys: () => ['auth.orgSso'] }, orgIdp: { orgs: { [INSTITUTION]: { scimBearer: 'scim' }, [OTHER]: { scimBearer: 'scim-2' } }, consoleUrl: 'https://console.zuz.example/sso', callbackUrl: 'https://api.zuz.example/v1/sso/callback', callbackFloorMs: 0 } });
+    await own.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL'), ($2, 'Beit Ner', 'IL')`, [INSTITUTION, OTHER]);
+  }, 60_000);
+  afterAll(async () => own.close());
+  beforeEach(async () => {
+    now = T0;
+    await own.query('delete from identity.auth_rate_bucket');
+  });
+
+  const from = (address: string | undefined): Record<string, string> => (address === undefined ? {} : { 'x-forwarded-for': address });
+  const start = (address: string | undefined, institution = INSTITUTION) => dispatch(on, { method: 'POST', url: `/v1/institutions/${institution}/sso/start`, headers: from(address), rawBody: JSON.stringify({ deviceId: 'web-rate', challenge }), now: new Date(now) });
+  const callback = (address: string | undefined, query: Record<string, string> = {}, cookie?: string) => dispatch(on, { method: 'GET', url: `/v1/sso/callback?${new URLSearchParams(query)}`, headers: { ...from(address), ...(cookie ? { cookie } : {}) }, rawBody: '', now: new Date(now) });
+  const exchange = (address: string | undefined, code = 'c'.repeat(43), v = verifier) => dispatch(on, { method: 'POST', url: '/v1/sso/exchange', headers: from(address), rawBody: JSON.stringify({ code, verifier: v }), now: new Date(now) });
+  const times = async (n: number, call: (i: number) => Promise<{ status: number }>) => {
+    const seen: number[] = [];
+    for (let i = 0; i < n; i++) seen.push((await call(i)).status);
+    return [...new Set(seen)];
+  };
+  const markers = async (kind: string) => (await own.query<{ n: number }>('select count(*)::int as n from ops.workflow_marker where kind = $1', [kind])).rows[0]!.n;
+  const buckets = async () => (await own.query<{ address_index: Uint8Array; hits: number }>('select address_index, hits from identity.auth_rate_bucket')).rows;
+  const tooMany = (res: Awaited<ReturnType<typeof dispatch>>, retryAfterSeconds: number) => {
+    expect(res.status).toBe(429);
+    expect(res.body).toMatchObject({ code: 'RATE_LIMITED', retryAfterSeconds });
+    expect(res.headers?.['set-cookie']).toBeUndefined();
+    expect(res.headers?.['location']).toBeUndefined();
+  };
+
+  it('the 21st start from one address answers 429, writes no state and asks the directory nothing; another address is answered', async () => {
+    const before = { markers: await markers('sso_state'), asked: asked.start };
+    expect(await times(20, () => start(ADDRESS))).toEqual([200]);
+    tooMany(await start(ADDRESS), 300);
+    expect(await markers('sso_state')).toBe(before.markers + 20);
+    expect(asked.start).toBe(before.asked + 20);
+    expect((await start(ELSEWHERE)).status).toBe(200);
+  });
+
+  it('two institutions share the one count of an address', async () => {
+    expect(await times(20, (i) => start(ADDRESS, i % 2 ? OTHER : INSTITUTION))).toEqual([200]);
+    tooMany(await start(ADDRESS, INSTITUTION), 300);
+    tooMany(await start(ADDRESS, OTHER), 300);
+  });
+
+  it('an IPv6 client is counted by its /64', async () => {
+    expect(await times(20, (i) => start(`2001:db8:5:6::${i + 1}`))).toEqual([200]);
+    tooMany(await start('2001:db8:5:6:aaaa::9'), 300);
+    expect((await start('2001:db8:5:7::1')).status).toBe(200);
+  });
+
+  it('the callback and the exchange share a count of their own, apart from the starts: the 61st call answers 429 before anything is taken', async () => {
+    const m = await signUpPhone(on, '+972501260002', 'web-rate');
+    await own.query("insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', true)", [m.partyId, INSTITUTION]);
+    await new StaffIdpLinks({ db: own, audit: on.services.audit }).link(INSTITUTION, 'idp-rate', m.partyId, { actorId: '00000000-0000-7000-8000-000000000000', actorRole: 'system' }, new Date(now));
+    const begun = async () => {
+      const res = await start(ELSEWHERE);
+      return { query: { code: 'ok:idp-rate:rate@example.com', state: (res.body as { state: string }).state }, cookie: res.headers!['set-cookie']!.split(';')[0]! };
+    };
+    const codeOf = (res: Awaited<ReturnType<typeof dispatch>>) => /#code=(.+)$/.exec(res.headers!['location']!)![1]!;
+    // A code to redeem and a state to complete, both made before the address has used its count.
+    const first = await begun();
+    const code = codeOf(await callback('192.0.2.1', first.query, first.cookie));
+    const second = await begun();
+
+    expect(await times(20, () => start(ADDRESS))).toEqual([200]);
+    expect(await times(30, () => callback(ADDRESS))).toEqual([302]);
+    expect(await times(30, () => exchange(ADDRESS))).toEqual([401]);
+    const before = { used: await markers('sso_state_used'), attempts: await markers('sso_code_attempt'), redeemed: await markers('sso_code_used'), asked: asked.callback };
+    tooMany(await callback(ADDRESS, second.query, second.cookie), 300);
+    tooMany(await exchange(ADDRESS, code, 'w'.repeat(43)), 300);
+    tooMany(await exchange(ADDRESS, code), 300);
+    expect({ used: await markers('sso_state_used'), attempts: await markers('sso_code_attempt'), redeemed: await markers('sso_code_used'), asked: asked.callback }).toEqual(before);
+    // What was refused is still there for an address with room.
+    expect((await exchange(ELSEWHERE, code)).status).toBe(200);
+    expect(codeOf(await callback(ELSEWHERE, second.query, second.cookie))).toHaveLength(43);
+  }, 60_000);
+
+  it('a bucket opens again when its five minutes are over', async () => {
+    expect(await times(20, () => start(ADDRESS))).toEqual([200]);
+    expect(await times(60, () => exchange(ADDRESS))).toEqual([401]);
+    now = T0 + 299_000;
+    tooMany(await start(ADDRESS), 1);
+    tooMany(await exchange(ADDRESS), 1);
+    now = T0 + 300_000;
+    expect((await start(ADDRESS)).status).toBe(200);
+    expect((await exchange(ADDRESS)).status).toBe(401);
+  }, 60_000);
+
+  it('the count holds for its whole window while the other per-address limits sweep the table they share', async () => {
+    expect(await times(20, () => start(ADDRESS))).toEqual([200]);
+    for (const minute of [1, 2, 3, 4]) {
+      now = T0 + minute * 60_000;
+      const other = await dispatch(on, { method: 'POST', url: '/v1/auth/passkeys/authenticate', headers: from('192.0.2.50'), rawBody: JSON.stringify({ deviceId: `web-sweep-${minute}` }), now: new Date(now) });
+      expect(other.status).toBe(200);
+      tooMany(await start(ADDRESS), 300 - minute * 60);
+    }
+  });
+
+  it('the address is stored only as its keyed index, and a request with no public address is not counted', async () => {
+    expect(await times(21, () => start(undefined))).toEqual([200]);
+    expect(await times(61, () => exchange('10.0.3.4'))).toEqual([401]);
+    expect(await times(61, () => callback(undefined))).toEqual([302]);
+    expect(await buckets()).toEqual([]);
+    await start(ADDRESS);
+    await exchange(ADDRESS);
+    const stored = (await buckets()).map((r) => Buffer.from(r.address_index).toString('hex')).sort();
+    const keyed = ['sso_start', 'sso_return'].map((b) => Buffer.from(on.services.pii.index(ADDRESS, `identity.auth_rate_bucket.${b}`)).toString('hex')).sort();
+    expect(stored).toEqual(keyed);
   }, 60_000);
 });
