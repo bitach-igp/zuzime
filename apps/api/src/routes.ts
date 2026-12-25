@@ -302,6 +302,7 @@ export const ROUTES: readonly Route[] = [
   { method: 'GET', path: '/admin/assistant-clients', operationId: 'listAdminAssistantClients' },
   { method: 'POST', path: '/admin/assistant-clients/block', operationId: 'blockAdminAssistantClient' },
   { method: 'POST', path: '/admin/assistant-clients/unblock', operationId: 'unblockAdminAssistantClient' },
+  { method: 'POST', path: '/admin/mobile-releases', operationId: 'releaseAdminMobile' },
   { method: 'POST', path: '/admin/audit/verify', operationId: 'verifyAdminAudit' },
   { method: 'GET', path: '/admin/fx/rates', operationId: 'listAdminFxRates' },
   { method: 'POST', path: '/admin/fx/rates', operationId: 'proposeAdminFxRate' },
