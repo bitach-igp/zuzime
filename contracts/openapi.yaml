@@ -6318,7 +6318,8 @@ paths:
         REQ-ADM-004. Admin staff only; audited. The staff role applies at once. The finance and admin roles
         open a staff_grant approval with the proposer as the first approver, and apply when a different
         admin approves it through approveAdminStaffGrant. A role reaches the member's token at their next
-        sign-in. A member can be staff of one institution at a time.
+        sign-in. A member can be staff of one institution at a time. A lower role for the institution's only
+        active admin is refused with 409 `last_admin` unless the request says `leavesNoAdmin`.
       security: [{ staff: [] }]
       parameters:
         - { $ref: "#/components/parameters/StepUp" }
@@ -6335,6 +6336,11 @@ paths:
                 partyId: { type: string, format: uuid }
                 role: { type: string, enum: [staff, finance, admin] }
                 reason: { type: string, minLength: 1, maxLength: 500 }
+                leavesNoAdmin:
+                  type: boolean
+                  description: >-
+                    Go ahead although this role leaves the institution with no active admin. A finance grant keeps it for its
+                    approval. It changes nothing when another active admin is left.
       responses:
         "201":
           description: The staff member when the role applied, or the grant waiting for a second admin
@@ -6342,13 +6348,17 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/StaffAssignment" }
         "401": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/StaffChangeRefused" }
         default: { $ref: "#/components/responses/Problem" }
   /admin/institutions/{id}/staff/{partyId}/remove:
     post:
       operationId: removeAdminInstitutionStaff
       tags: [admin]
       summary: Remove a member from an institution's staff
-      description: REQ-ADM-004. Admin staff only; audited. Their institution actions stop at once; the role leaves their token at the next sign-in.
+      description: >-
+        REQ-ADM-004. Admin staff only; audited. Their institution actions stop at once; the role leaves their token at the next
+        sign-in. The removal of the institution's only active admin is refused with 409 `last_admin` unless the request says
+        `leavesNoAdmin`.
       security: [{ staff: [] }]
       parameters:
         - { $ref: "#/components/parameters/StepUp" }
@@ -6366,6 +6376,9 @@ paths:
               required: [reason]
               properties:
                 reason: { type: string, minLength: 1, maxLength: 500 }
+                leavesNoAdmin:
+                  type: boolean
+                  description: Go ahead although the institution is left with no active admin. It changes nothing when another active admin is left.
       responses:
         "200":
           description: The staff member, now inactive
@@ -6373,6 +6386,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/InstitutionStaffMember" }
         "401": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/StaffChangeRefused" }
         default: { $ref: "#/components/responses/Problem" }
   /admin/institutions/{id}/staff/{partyId}/sso-unlink:
     post:
@@ -6415,7 +6429,10 @@ paths:
       operationId: approveAdminStaffGrant
       tags: [admin]
       summary: Second approval of an institution finance or admin role
-      description: REQ-ADM-004. Must come from a different admin than the proposer; the role applies then and is audited. Staff token only.
+      description: >-
+        REQ-ADM-004. Must come from a different admin than the proposer; the role applies then and is audited. Staff token only.
+        A lower role that would leave the institution with no active admin is refused with 409 `last_admin`, and no decision is
+        recorded, unless the grant was proposed with `leavesNoAdmin`.
       security: [{ staff: [] }]
       parameters: [{ $ref: "#/components/parameters/Id" }, { $ref: "#/components/parameters/StepUp" }]
       responses:
@@ -6425,6 +6442,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/StaffAssignment" }
         "401": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/StaffChangeRefused" }
         default: { $ref: "#/components/responses/Problem" }
   /admin/institutions/{id}/credit-limits:
     get:
@@ -7616,6 +7634,18 @@ components:
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
+    StaffChangeRefused:
+      description: >-
+        IDEMPOTENCY_CONFLICT. `reason` `last_admin`: the change would leave the institution with no active admin and nothing said
+        so; nothing changed. Other 409s carry no `reason`.
+      content:
+        application/problem+json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Problem"
+              - type: object
+                properties:
+                  reason: { type: string, enum: [last_admin] }
     AllowanceStopRefused:
       description: IDEMPOTENCY_CONFLICT with `reason` `run_in_progress` while a run of the schedule is paying.
       content:

@@ -1327,7 +1327,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Make a signed-up member one of the institution's staff
-         * @description REQ-ADM-004. Admin staff only; audited. The staff role applies at once. The finance and admin roles open a staff_grant approval with the proposer as the first approver, and apply when a different admin approves it through approveAdminStaffGrant. A role reaches the member's token at their next sign-in. A member can be staff of one institution at a time.
+         * @description REQ-ADM-004. Admin staff only; audited. The staff role applies at once. The finance and admin roles open a staff_grant approval with the proposer as the first approver, and apply when a different admin approves it through approveAdminStaffGrant. A role reaches the member's token at their next sign-in. A member can be staff of one institution at a time. A lower role for the institution's only active admin is refused with 409 `last_admin` unless the request says `leavesNoAdmin`.
          */
         readonly post: operations["assignAdminInstitutionStaff"];
         readonly delete?: never;
@@ -1347,7 +1347,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Remove a member from an institution's staff
-         * @description REQ-ADM-004. Admin staff only; audited. Their institution actions stop at once; the role leaves their token at the next sign-in.
+         * @description REQ-ADM-004. Admin staff only; audited. Their institution actions stop at once; the role leaves their token at the next sign-in. The removal of the institution's only active admin is refused with 409 `last_admin` unless the request says `leavesNoAdmin`.
          */
         readonly post: operations["removeAdminInstitutionStaff"];
         readonly delete?: never;
@@ -1923,7 +1923,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Second approval of an institution finance or admin role
-         * @description REQ-ADM-004. Must come from a different admin than the proposer; the role applies then and is audited. Staff token only.
+         * @description REQ-ADM-004. Must come from a different admin than the proposer; the role applies then and is audited. Staff token only. A lower role that would leave the institution with no active admin is refused with 409 `last_admin`, and no decision is recorded, unless the grant was proposed with `leavesNoAdmin`.
          */
         readonly post: operations["approveAdminStaffGrant"];
         readonly delete?: never;
@@ -9235,6 +9235,18 @@ export interface components {
                 readonly "application/problem+json": components["schemas"]["Problem"];
             };
         };
+        /** @description IDEMPOTENCY_CONFLICT. `reason` `last_admin`: the change would leave the institution with no active admin and nothing said so; nothing changed. Other 409s carry no `reason`. */
+        readonly StaffChangeRefused: {
+            headers: {
+                readonly [name: string]: unknown;
+            };
+            content: {
+                readonly "application/problem+json": components["schemas"]["Problem"] & {
+                    /** @enum {string} */
+                    readonly reason?: "last_admin";
+                };
+            };
+        };
         /** @description IDEMPOTENCY_CONFLICT. `reason` says why this person cannot accept the invite: `expired`, `accepted` (by someone else, or by this person before they were removed) or `other_institution` (they are staff of another one). A 409 of an accept may carry no `reason` when the person's membership changed while it was under way. */
         readonly StaffInviteRefused: {
             headers: {
@@ -11499,6 +11511,8 @@ export interface operations {
         readonly requestBody: {
             readonly content: {
                 readonly "application/json": {
+                    /** @description Go ahead although this role leaves the institution with no active admin. A finance grant keeps it for its approval. It changes nothing when another active admin is left. */
+                    readonly leavesNoAdmin?: boolean;
                     /** Format: uuid */
                     readonly partyId: string;
                     readonly reason: string;
@@ -11518,6 +11532,7 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly 409: components["responses"]["StaffChangeRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -11537,6 +11552,8 @@ export interface operations {
         readonly requestBody: {
             readonly content: {
                 readonly "application/json": {
+                    /** @description Go ahead although the institution is left with no active admin. It changes nothing when another active admin is left. */
+                    readonly leavesNoAdmin?: boolean;
                     readonly reason: string;
                 };
             };
@@ -11552,6 +11569,7 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly 409: components["responses"]["StaffChangeRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };
@@ -12532,6 +12550,7 @@ export interface operations {
                 };
             };
             readonly 401: components["responses"]["Problem"];
+            readonly 409: components["responses"]["StaffChangeRefused"];
             readonly default: components["responses"]["Problem"];
         };
     };

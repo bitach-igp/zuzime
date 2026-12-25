@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { getAdminData } from '../../../../src/data/index.ts';
-import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, STAFF_ROLES, staffDoneWords, staffErrorWords, staffProblem, staffProblemWords } from '../../../../src/institutions/staff.ts';
+import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, LEAVE_NO_ADMIN_REMOVE_WORDS, LEAVE_NO_ADMIN_ROLE_WORDS, STAFF_ROLES, staffDoneWords, staffErrorWords, staffProblem, staffProblemWords } from '../../../../src/institutions/staff.ts';
 import { currentActor } from '../../../../src/ui/actor.ts';
 
 export default async function InstitutionStaffPage({ params, searchParams }: { params: Promise<{ id: string }>; searchParams: Promise<Record<string, string | string[] | undefined>> }) {
@@ -22,6 +22,8 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
   const manages = canManageStaff(actor);
   const now = new Date();
   const onlyAdmin = inst.staff.find((s) => isOnlyActiveAdmin(s, inst.staff));
+  // The API also leaves out an admin whose account is closed, so after its refusal every active admin's form has the box.
+  const refusedLast = one('error') === 'LAST_ADMIN';
   const who = (partyId: string) => inst.staff.find((s) => s.partyId === partyId)?.phoneMasked ?? partyId;
   return (
     <>
@@ -73,7 +75,13 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
             <dd>{g.expiresAt.slice(0, 16).replace('T', ' ')} UTC</dd>
           </dl>
           {inst.staff.some((s) => s.partyId === g.partyId && s.active) ? null : <p className="tag amber">This person is not active staff now: approving makes them active staff with this role.</p>}
-          {g.partyId === onlyAdmin?.partyId && g.role !== 'admin' ? <p className="tag amber">This is the only active admin: approving replaces that role and leaves the institution with no admin.</p> : null}
+          {g.partyId === onlyAdmin?.partyId && g.role !== 'admin' ? (
+            <p className="tag amber">
+              {g.leavesNoAdmin
+                ? 'This is the only active admin: approving replaces that role and leaves the institution with no admin.'
+                : 'This is the only active admin, and this grant did not ask to leave the institution with no admin: approving is refused. To go ahead, add the role again below and tick the box.'}
+            </p>
+          ) : null}
           {canApprove(g, actor, now) ? (
             <form method="post" action={action} aria-label="Approve this grant">
               <input type="hidden" name="action" value="approve" />
@@ -90,7 +98,7 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
 
       <h2>Staff · {inst.activeStaff} active</h2>
       {manages ? (
-        <p className="muted">Removing ends their access to this institution at once: their next action for it is refused. They stay signed in to Zuz as a member. Removing does not close an open grant for them.</p>
+        <p className="muted">Removing ends their access to this institution at once: their next action for it is refused, the institution sign-in no longer lets them in, and their open grants here end. Their sessions are not ended: they stay signed in to Zuz as a member.</p>
       ) : null}
       {inst.staff.some((s) => canEndSsoLink(s, actor)) ? (
         <p className="muted">End the link ends the institution sign-in link, and every session of that person ends, on every device. They can still sign in with their passkey while they are staff.</p>
@@ -135,6 +143,11 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
                       <input type="hidden" name="partyId" value={s.partyId} />
                       {isOnlyActiveAdmin(s, inst.staff) ? <span className="tag amber">The institution’s only active admin: removing leaves it with none.</span> : null}{' '}
                       <input name="reason" dir="auto" maxLength={500} required placeholder="Reason" aria-label="Reason to remove" /> <button type="submit">Remove</button>
+                      {isOnlyActiveAdmin(s, inst.staff) || (refusedLast && s.role === 'admin') ? (
+                        <label>
+                          <input type="checkbox" name="leavesNoAdmin" value="yes" /> {LEAVE_NO_ADMIN_REMOVE_WORDS}
+                        </label>
+                      ) : null}
                     </form>
                   ) : (
                     '—'
@@ -180,6 +193,11 @@ export default async function InstitutionStaffPage({ params, searchParams }: { p
               <input name="reason" dir="auto" maxLength={500} required />
             </label>
           </div>
+          {onlyAdmin || refusedLast ? (
+            <label>
+              <input type="checkbox" name="leavesNoAdmin" value="yes" /> {LEAVE_NO_ADMIN_ROLE_WORDS}
+            </label>
+          ) : null}
           <button type="submit" className="primary">
             Add staff
           </button>

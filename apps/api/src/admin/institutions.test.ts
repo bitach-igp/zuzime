@@ -709,3 +709,156 @@ describe('TST-INS-020: a grant or an accepted invite of an account that closed w
     expect((await db.query('select 1 from org.staff_invite_acceptance where party_id = $1', [party])).rows).toEqual([]);
   });
 });
+
+describe('TST-INS-020, TST-ADM-001: Zuz staff leave an institution without an active admin only when the request says so (T-2155)', () => {
+  const REFUSED = { status: 409, body: { code: 'IDEMPOTENCY_CONFLICT', reason: 'last_admin' } };
+  let a: string;
+  let b: string;
+  let n = 0;
+
+  beforeAll(async () => {
+    a = await staffToken('admin-a');
+    b = await staffToken('admin-b');
+  });
+
+  async function institution(): Promise<string> {
+    const id = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, $2, 'IL')`, [id, `Last Admin Yeshiva ${n++}`]);
+    return id;
+  }
+  async function member(inst: string, role: 'staff' | 'finance' | 'admin' = 'admin', active = true): Promise<string> {
+    const partyId = uuidv7(NOW);
+    await app.services.identity.createUser({ partyId, phone: `+97250115${1000 + n++}`, status: 'active', roles: ['member', ...(active ? [`org_${role}`] : [])], createdAt: NOW.toISOString() });
+    await db.query('insert into org.staff (party_id, institution_id, role, active) values ($1, $2, $3, $4)', [partyId, inst, role, active]);
+    return partyId;
+  }
+  const remove = (inst: string, party: string, extra: Record<string, unknown> = {}) => call('POST', `/v1/admin/institutions/${inst}/staff/${party}/remove`, { body: { reason: 'Left', ...extra }, token: a });
+  const assign = (inst: string, party: string, role: string, extra: Record<string, unknown> = {}, key = `la-key-${n++}`) => call('POST', `/v1/admin/institutions/${inst}/staff`, { body: { partyId: party, role, reason: 'Office', ...extra }, token: a, key });
+  const approve = (gid: string) => call('POST', `/v1/admin/staff-grants/${gid}/approve`, { token: b });
+  const grantId = (r: { body?: unknown }) => (r.body as { grant: { id: string } }).grant.id;
+  const row = async (party: string) => (await db.query<{ role: string; active: boolean }>('select role, active from org.staff where party_id = $1', [party])).rows[0];
+  const grantsOf = async (party: string) => (await db.query<{ status: string }>(`select status from ops.approval_request where payload->>'partyId' = $1 order by status`, [party])).rows.map((r) => r.status);
+  const decisions = async (gid: string) => (await db.query('select 1 from ops.approval_decision where request_id = $1', [gid])).rows.length;
+  /** The payloads of the removal and grant lines about a person, oldest first. */
+  const lines = async (party: string) =>
+    (await db.query<{ action: string; payload: { leavesNoAdmin?: boolean } }>(`select action, payload from audit.entry where subject = $1 and action in ('institution.staff.remove', 'institution.staff.grant') order by seq`, [party])).rows;
+  const saysNone = async (party: string) => (await lines(party)).map((l) => [l.action.split('.').at(-1), l.payload.leavesNoAdmin]);
+
+  it('refuses the removal of the only admin, and changes nothing', async () => {
+    const inst = await institution();
+    const only = await member(inst);
+    // A grant of theirs that is open: it stays open.
+    await assign(inst, only, 'admin');
+    expect(await remove(inst, only)).toMatchObject(REFUSED);
+    for (const notTrue of [false, 'true', 1]) expect(await remove(inst, only, { leavesNoAdmin: notTrue }), String(notTrue)).toMatchObject(REFUSED);
+    expect([await row(only), await grantsOf(only), await roles(only), await lines(only)]).toEqual([{ role: 'admin', active: true }, ['awaiting_second_approval'], ['member', 'org_admin'], []]);
+  });
+
+  it('removes the only admin when the request says so, and the audit line says the institution has no admin', async () => {
+    const inst = await institution();
+    const only = await member(inst);
+    expect(await remove(inst, only, { leavesNoAdmin: true })).toMatchObject({ status: 200, body: { partyId: only, active: false } });
+    expect([await roles(only), await saysNone(only)]).toEqual([['member'], [['remove', true]]]);
+    // Sent again without the field: they are no admin now, so nothing is asked.
+    expect((await remove(inst, only)).status).toBe(200);
+  });
+
+  it('refuses a lower role for the only admin, at once for staff and as a proposal for finance', async () => {
+    const inst = await institution();
+    const only = await member(inst);
+    for (const role of ['staff', 'finance']) expect(await assign(inst, only, role), role).toMatchObject(REFUSED);
+    expect([await row(only), await grantsOf(only), await roles(only), await lines(only)]).toEqual([{ role: 'admin', active: true }, [], ['member', 'org_admin'], []]);
+    // The same role asks nothing, of the proposal or of its approval.
+    expect((await approve(grantId(await assign(inst, only, 'admin')))).status).toBe(200);
+  });
+
+  it('gives the only admin the staff role when the request says so, and a repeat of that request answers the same', async () => {
+    const inst = await institution();
+    const only = await member(inst);
+    const first = await assign(inst, only, 'staff', { leavesNoAdmin: true }, 'la-staff-said');
+    expect(first).toMatchObject({ status: 201, body: { staff: { role: 'staff', active: true } } });
+    expect([await roles(only), await saysNone(only)]).toEqual([['member', 'org_staff'], [['grant', true]]]);
+    expect(await assign(inst, only, 'staff', {}, 'la-staff-said')).toMatchObject({ status: 201, body: first.body });
+  });
+
+  it('a repeat of an earlier staff key writes nothing and is not asked, also once the person is the only admin', async () => {
+    const inst = await institution();
+    const party = await member(inst, 'finance');
+    const first = await assign(inst, party, 'staff', {}, 'la-staff-before');
+    await db.query(`update org.staff set role = 'admin' where party_id = $1`, [party]);
+    expect(await assign(inst, party, 'staff', {}, 'la-staff-before')).toMatchObject({ status: 201, body: first.body });
+    expect(await row(party)).toEqual({ role: 'admin', active: true });
+  });
+
+  it('applies a finance role asked with the field, and the audit line of the approval says the institution has no admin', async () => {
+    const inst = await institution();
+    const only = await member(inst);
+    const gid = grantId(await assign(inst, only, 'finance', { leavesNoAdmin: true }));
+    expect(await approve(gid)).toMatchObject({ status: 200, body: { staff: { role: 'finance', active: true } } });
+    expect([await roles(only), await saysNone(only)]).toEqual([['member', 'org_finance'], [['grant', true]]]);
+  });
+
+  it('refuses the approval of a grant that did not say so, once its person is the only admin; the decision is not recorded', async () => {
+    const inst = await institution();
+    const [kept, leaving] = [await member(inst), await member(inst)];
+    const gid = grantId(await assign(inst, kept, 'finance'));
+    expect((await remove(inst, leaving)).status).toBe(200);
+    expect(await approve(gid)).toMatchObject(REFUSED);
+    expect([await row(kept), await grantsOf(kept), await decisions(gid), await roles(kept)]).toEqual([{ role: 'admin', active: true }, ['awaiting_second_approval'], 1, ['member', 'org_admin']]);
+    // Asked again with the field, the new grant applies.
+    expect(await approve(grantId(await assign(inst, kept, 'finance', { leavesNoAdmin: true })))).toMatchObject({ status: 200, body: { staff: { role: 'finance' } } });
+  });
+
+  it('refuses a Zuz approval of a role the institution console proposed, when it would leave no admin', async () => {
+    const inst = await institution();
+    const [proposer, target] = [await member(inst), await member(inst)];
+    const team = new InstitutionTeam({ db, identity: app.services.identity, approvals: app.services.approvals, audit: app.services.audit, notify: undefined as never, webLinks: undefined as never });
+    const gid = (await team.change(inst, proposer, target, { role: 'finance' }, 'la-team-1', NOW)).grant!.id;
+    expect((await remove(inst, proposer)).status).toBe(200);
+    // The removed proposer's approval no longer counts, so two Zuz admins decide: the second approval would apply the role.
+    expect(await approve(gid)).toMatchObject({ status: 200, body: { grant: { status: 'awaiting_second_approval' } } });
+    expect(await call('POST', `/v1/admin/staff-grants/${gid}/approve`, { token: await staffToken('admin-c') })).toMatchObject(REFUSED);
+    expect(await row(target)).toEqual({ role: 'admin', active: true });
+  });
+
+  it('asks nothing while another active admin is left, and the field then changes nothing', async () => {
+    for (const extra of [{}, { leavesNoAdmin: true }]) {
+      const inst = await institution();
+      const [one, two, three] = [await member(inst), await member(inst), await member(inst)];
+      expect((await remove(inst, one, extra)).status).toBe(200);
+      expect((await assign(inst, two, 'staff', extra)).status).toBe(201);
+      expect([await saysNone(one), await saysNone(two), await row(three)]).toEqual([[['remove', undefined]], [['grant', undefined]], { role: 'admin', active: true }]);
+    }
+    const inst = await institution();
+    const [one] = [await member(inst), await member(inst)];
+    expect((await approve(grantId(await assign(inst, one, 'finance')))).status).toBe(200);
+    expect(await saysNone(one)).toEqual([['grant', undefined]]);
+  });
+
+  it('asks nothing about a person who is not an admin, also in an institution with none', async () => {
+    const inst = await institution();
+    const [clerk, bursar] = [await member(inst, 'staff'), await member(inst, 'finance')];
+    expect((await assign(inst, bursar, 'staff')).status).toBe(201);
+    expect((await remove(inst, clerk)).status).toBe(200);
+    expect([await saysNone(clerk), await saysNone(bursar)]).toEqual([[['remove', undefined]], [['grant', undefined]]]);
+  });
+
+  it('counts no admin who is inactive, whose account is closed, or who is another institution’s', async () => {
+    const inactive = await institution();
+    const closed = await institution();
+    const alone = await institution();
+    await member(inactive, 'admin', false);
+    // The count reads the account's row, so the closed one is a stored account.
+    const gone = await member(closed);
+    const stored = new PostgresIdentityRepository(db, pii);
+    await stored.createUser({ partyId: gone, phone: '+972501159999', status: 'active', roles: [], createdAt: NOW.toISOString() });
+    await stored.setUserStatus(gone, 'closed');
+    await member(await institution());
+    for (const inst of [inactive, closed, alone]) {
+      const only = await member(inst);
+      expect(await remove(inst, only)).toMatchObject(REFUSED);
+      expect(await assign(inst, only, 'staff')).toMatchObject(REFUSED);
+      expect(await row(only)).toEqual({ role: 'admin', active: true });
+    }
+  });
+});
