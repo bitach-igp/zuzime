@@ -739,3 +739,201 @@ run('T-1914 social flow rows and the end of a link on real Postgres', () => {
     expect(left.rows).toEqual([{ entity_type: 'member', provider: 'acme' }, { entity_type: 'transfer', provider: 'apple' }]);
   });
 }, 30_000);
+
+// T-2151: ending a session clears the push token of a device nothing is signed in on, and registrations on one device take turns.
+run('T-2151 session ends and push tokens on real Postgres (TST-AUTH-007, TST-AUTH-008, TST-NOT-001)', () => {
+  let app: PgDatabase;
+  let admin: PgDatabase;
+  beforeAll(() => void ((app = createPgDatabase(appUrl!, { max: 6 })), (admin = createPgDatabase(url!, { max: 2 }))));
+  afterAll(async () => {
+    await app.close();
+    await admin.close();
+  });
+
+  /** The pool, each transaction tagged `name`; `after` runs behind every statement inside it (the barrier). */
+  const side = (name: string, after?: (sql: string) => Promise<void>): Database => ({
+    query: (t, p) => app.query(t, p),
+    transaction: <T,>(fn: (tx: SqlClient) => Promise<T>): Promise<T> =>
+      app.transaction(async (raw) => {
+        await tagTransaction(raw, name);
+        return fn({
+          query: async <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => {
+            const r = await raw.query<R>(t, p);
+            await after?.(t);
+            return r;
+          },
+        });
+      }),
+  });
+
+  const holdAfter = (marker: string) => {
+    const entered = deferred();
+    const gate = deferred();
+    let armed = false;
+    return {
+      entered: entered.p,
+      release: gate.release,
+      arm: () => void (armed = true),
+      // The first statement that matches stops; a later one of the same side passes.
+      after: async (sql: string): Promise<void> => (armed && sql.includes(marker) ? ((armed = false), entered.release(), gate.p) : undefined),
+    };
+  };
+
+  const USER_LOCK = 'identity.user_account%for update';
+  const USER_SHARE = 'identity.user_account%for share';
+  const ROTATED = 'update identity.session set current_refresh_hash';
+  const REVOKED = 'update identity.session set revoked_at';
+  const CLOSED = "update identity.user_account set status = 'closed'";
+  const OWN_TOKEN_SET = 'update identity.device set push_token_sealed = $3';
+  const refused = { status: 'rejected', reason: { code: 'UNAUTHENTICATED' } };
+  const done = { status: 'fulfilled' };
+  const PUSH = 'ExponentPushToken[zuz]';
+
+  /** A member signed in on a device of their own that holds a push token; side `holder` stops behind `marker`. */
+  async function world(marker: string) {
+    const barrier = holdAfter(marker);
+    const clock = fixedClock();
+    const key = await generateSigningKey();
+    const names = roundNames('t2151', 'holder', 'waiter');
+    const instance = (db: Database) => {
+      const repo = new PostgresIdentityRepository(db, pii);
+      return { db, repo, tokens: new TokenService(repo, key, { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example', clock }) };
+    };
+    const holder = instance(side(names.holder, barrier.after));
+    const waiter = instance(side(names.waiter));
+    const plain = instance(app);
+    const [partyId, deviceId, at] = [randomUUID(), `install-${randomUUID()}`, clock.now().toISOString()];
+    await plain.repo.createUser({ partyId, phone: `+97250${randomInt(1_000_000, 9_999_999)}`, status: 'active', roles: ['member'], createdAt: at });
+    await plain.repo.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at, pushToken: PUSH });
+    const first = await plain.tokens.issue({ partyId, deviceId });
+    const closing = (db: Database) => {
+      const host = new SimulatorHost(clock as AdvanceableClock);
+      freshSimulatorIds([host]);
+      const svc = createApp({ db, registry: host.registry, market: 'US', signingKey: key, issuer: 'https://api.zuz.example', clock: () => clock.now(), flags: new StaticFlags(undefined, {}), pii, identity: new PostgresIdentityRepository(db, pii) }).services.closure;
+      return () => svc.close(partyId, clock.now());
+    };
+    const live = async () => (await plain.repo.listSessions(partyId)).filter((x) => !x.revokedAt).length;
+    const push = async () => (await plain.repo.listDevices(partyId))[0]?.pushToken;
+
+    /** Starts `x` on the holding side, waits until it is behind the marker, starts `y` and waits until it queues behind it in `like`; then both run out. */
+    async function race(x: () => Promise<unknown>, y: () => Promise<unknown>, like: string) {
+      barrier.arm();
+      const a = x();
+      a.catch(() => undefined);
+      let b: Promise<unknown> | undefined;
+      try {
+        await Promise.race([barrier.entered, a]);
+        b = y();
+        b.catch(() => undefined);
+        await waitForLockWait(admin, { like: `%${like}%`, waiter: names.waiter, holder: names.holder, event: 'transactionid' });
+      } finally {
+        barrier.release();
+      }
+      return Promise.allSettled([a, b!]);
+    }
+
+    return { holder, waiter, plain, partyId, deviceId, first, closing, live, push, race, clock };
+  }
+
+  it('two refreshes with one current token at once: one pair, one 401, and the live session keeps the push token', async () => {
+    const w = await world(ROTATED);
+    const out = await w.race(() => w.holder.tokens.refresh(w.first.refreshToken, w.deviceId), () => w.waiter.tokens.refresh(w.first.refreshToken, w.deviceId), ROTATED);
+    expect(out).toMatchObject([done, refused]);
+    expect([await w.live(), await w.push()]).toEqual([1, PUSH]);
+  });
+
+  it('two refreshes with one used token at once: the second waits on the account row, both answer 401 and the token is cleared', async () => {
+    const w = await world(REVOKED);
+    await w.plain.tokens.refresh(w.first.refreshToken, w.deviceId);
+    const out = await w.race(() => w.holder.tokens.refresh(w.first.refreshToken, w.deviceId), () => w.waiter.tokens.refresh(w.first.refreshToken, w.deviceId), USER_LOCK);
+    expect(out).toMatchObject([refused, refused]);
+    expect([await w.live(), await w.push()]).toEqual([0, undefined]);
+  });
+
+  it('two refreshes of a closed account\'s live session at once: each gives its share up before the end, with no deadlock', async () => {
+    const w = await world('for share');
+    await w.plain.repo.setUserStatus(w.partyId, 'closed');
+    const out = await w.race(() => w.holder.tokens.refresh(w.first.refreshToken, w.deviceId), () => w.waiter.tokens.refresh(w.first.refreshToken, w.deviceId), USER_LOCK);
+    expect(out).toMatchObject([refused, refused]);
+    expect([await w.live(), await w.push()]).toEqual([0, undefined]);
+  });
+
+  for (const used of [false, true]) {
+    const token = used ? 'used' : 'current';
+    it(`a closure first, then a refresh with a ${token} token: it waits for the closure and answers 401; no token is left`, async () => {
+      const w = await world(CLOSED);
+      if (used) await w.plain.tokens.refresh(w.first.refreshToken, w.deviceId);
+      const out = await w.race(w.closing(w.holder.db), () => w.waiter.tokens.refresh(w.first.refreshToken, w.deviceId), used ? USER_LOCK : USER_SHARE);
+      expect(out).toMatchObject([{ status: 'fulfilled', value: { state: 'closed' } }, refused]);
+      expect([await w.live(), await w.push()]).toEqual([0, undefined]);
+    });
+
+    it(`a refresh with a ${token} token first, then a closure: the closure waits for it; no token is left`, async () => {
+      const w = await world(used ? REVOKED : ROTATED);
+      if (used) await w.plain.tokens.refresh(w.first.refreshToken, w.deviceId);
+      const out = await w.race(() => w.holder.tokens.refresh(w.first.refreshToken, w.deviceId), w.closing(w.waiter.db), USER_LOCK);
+      expect(out).toMatchObject([used ? refused : done, { status: 'fulfilled', value: { state: 'closed' } }]);
+      expect([await w.live(), await w.push()]).toEqual([0, undefined]);
+    });
+  }
+
+  /** Two members with a row on one install id, the lower party id's inserted last, so the order of the rows and of the ids differ. */
+  async function shared(holding: boolean) {
+    const deviceId = `install-${randomUUID()}`;
+    const [low, high] = [randomUUID(), randomUUID()].sort() as [string, string];
+    const repo = new PostgresIdentityRepository(app, pii);
+    const at = new Date().toISOString();
+    for (const partyId of [high, low]) await repo.upsertDevice({ partyId, deviceId, firstSeenAt: at, lastSeenAt: at, ...(holding ? { pushToken: PUSH } : {}) });
+    const tokenOf = async (partyId: string) => (await repo.listDevices(partyId)).find((d) => d.deviceId === deviceId)?.pushToken;
+    return { deviceId, low, high, repo, tokenOf };
+  }
+
+  const ORDERS = [['lower', true], ['higher', true], ['lower', false], ['higher', false]] as const;
+  it.each(ORDERS)('two members setting one device\'s token at once, the %s party id first, rows holding a token %s: both get an answer and the second holds it', async (which, holding) => {
+    const s = await shared(holding);
+    const [a, b] = which === 'lower' ? [s.low, s.high] : [s.high, s.low];
+    const names = roundNames('t2151', 'holder', 'waiter');
+    const barrier = holdAfter(OWN_TOKEN_SET);
+    barrier.arm();
+    const first = new PostgresIdentityRepository(side(names.holder, barrier.after), pii).setPushToken(a, s.deviceId, 'ExponentPushToken[first]');
+    first.catch(() => undefined);
+    let second: Promise<boolean> | undefined;
+    try {
+      await Promise.race([barrier.entered, first]);
+      second = new PostgresIdentityRepository(side(names.waiter), pii).setPushToken(b, s.deviceId, 'ExponentPushToken[second]');
+      second.catch(() => undefined);
+      await waitForLockWait(admin, { like: '%identity.device%', waiter: names.waiter, holder: names.holder, event: 'transactionid' });
+    } finally {
+      barrier.release();
+    }
+    expect(await Promise.allSettled([first, second!])).toMatchObject([{ status: 'fulfilled', value: true }, { status: 'fulfilled', value: true }]);
+    expect([await s.tokenOf(a), await s.tokenOf(b)]).toEqual([undefined, 'ExponentPushToken[second]']);
+  });
+
+  it('a registration waits for the lowest party\'s row of the device before it writes its own', async () => {
+    const s = await shared(false);
+    const names = roundNames('t2151', 'holder', 'waiter');
+    const [entered, gate] = [deferred(), deferred()];
+    const row = (sql: SqlClient, partyId: string, how: string) => sql.query(`select 1 from identity.device where party_id = $1 and device_id = $2 ${how}`, [partyId, s.deviceId]);
+    const held = side(names.holder).transaction(async (tx) => {
+      await row(tx, s.low, 'for update');
+      entered.release();
+      await gate.p;
+    });
+    held.catch(() => undefined);
+    let set: Promise<boolean> | undefined;
+    try {
+      await Promise.race([entered.p, held]);
+      set = new PostgresIdentityRepository(side(names.waiter), pii).setPushToken(s.high, s.deviceId, 'ExponentPushToken[high]');
+      set.catch(() => undefined);
+      await waitForLockWait(admin, { like: '%identity.device%', waiter: names.waiter, holder: names.holder, event: 'transactionid' });
+      // Its own row is still free: nothing is locked or written ahead of the lowest party's row.
+      expect((await app.transaction((tx) => row(tx, s.high, 'for update skip locked'))).rows).toHaveLength(1);
+    } finally {
+      gate.release();
+    }
+    await held;
+    expect(await set).toBe(true);
+    expect(await s.tokenOf(s.high)).toBe('ExponentPushToken[high]');
+  });
+}, 30_000);

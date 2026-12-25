@@ -9,7 +9,7 @@ import { sha256Url } from '../crypto/hash.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
-import { judgePasskeyRemoval, passkeyStored, SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
+import { endSessionLocked, judgePasskeyRemoval, passkeyStored, SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
 import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, FlowToken, IdentityRepository, OtpRecord, OtpSession, PasskeyRemoval, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
 
 /** Column names double as the cipher's context, so a sealed value only opens where it was written. */
@@ -206,9 +206,11 @@ export class PostgresIdentityRepository implements IdentityRepository {
   }
 
   async setPushToken(partyId: string, deviceId: string, token: string | null): Promise<boolean> {
-    // One transaction (a savepoint when nested): the caller's row first, then every other party's row on the same install id.
+    // One transaction (a savepoint when nested): the caller's row is written first, then every other party's row on the same install id.
     // Sealed values carry a random IV, so equal tokens cannot be matched in SQL; the device id is the key.
     return this.db.transaction(async (tx) => {
+      // Before any write, every row of the install id is locked in party order (T-2151): two members registering on it at once take turns.
+      await tx.query(`select party_id from identity.device where device_id = $1 order by party_id for update`, [deviceId]);
       const r = await tx.query(`update identity.device set push_token_sealed = $3 where party_id = $1 and device_id = $2`, [partyId, deviceId, token === null ? null : this.pii.seal(token, COL.devicePushToken)]);
       if (r.rowCount === 0) return false;
       await tx.query(`update identity.device set push_token_sealed = null where device_id = $1 and party_id <> $2 and push_token_sealed is not null`, [deviceId, partyId]);
@@ -269,6 +271,14 @@ export class PostgresIdentityRepository implements IdentityRepository {
 
   async revokeSession(sessionId: string, reason: string, at: string): Promise<void> {
     await this.db.query(`update identity.session set revoked_at = $3, revoked_reason = $2 where session_id = $1 and revoked_at is null`, [sessionId, reason, at]);
+  }
+
+  async endSession(sessionId: string, reason: string, at: string): Promise<void> {
+    await this.withTransaction(async (repo, sql) => {
+      // The account row first, by party id: an erased account has no phone to lock it by.
+      await sql!.query(`select 1 from identity.user_account where party_id = (select party_id from identity.session where session_id = $1) for update`, [sessionId]);
+      await endSessionLocked(repo, sessionId, reason, at);
+    });
   }
 
   async listSessions(partyId: string): Promise<readonly SessionFamily[]> {
