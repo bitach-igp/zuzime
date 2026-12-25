@@ -3,9 +3,11 @@
 // inside the locked decision (`ApprovalService.decide`'s `check`, T-1502). Suspension is the one single-person brake. No HTTP here (T-1488).
 //
 // Lock order, every path: request rows first (`decide` locks the request, `suspend` and the sweep lock theirs), then the floor advisory lock
-// (approve only, inside `check`), then invite rows, then account rows (ascending id), then roles, passkeys and sessions, and the audit
-// chain's lock last (`AuditService.record`). Propose takes no request row: its account rows come first. The floor lock is its own key (it never waits on the
-// founding lock, which enrolments take first), so no cycle can form with T-1508's order: founding lock, invite row, account row.
+// (approve and propose), then invite rows, then account rows (ascending id), then roles, passkeys and sessions, and the audit chain's lock
+// last (`AuditService.record`). An approval holds its approvers' rows (`approvals/standing.ts`, which takes the floor lock ahead of them)
+// while it locks the subject's, so approve and propose both take the floor lock before any account row and take turns. Propose takes no
+// request row: the floor lock is its first. That lock is its own key (it never waits on the founding lock, which enrolments take first), so
+// no cycle can form with T-1508's order: founding lock, invite row, account row.
 // One refusal body per oracle: a non-admin gets `REFUSED` whatever the request or the subject is; an unknown, removed or malformed staff id
 // is one `UNKNOWN`; an open change, a live address and a state that does not fit are one `CONFLICT`.
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
@@ -107,6 +109,7 @@ export class TeamService {
     } else if (!isUuidShape(change.staffId)) throw unknown();
     try {
       return await this.repo.transaction(async (tx) => {
+        await tx.db.query(STAFF_FLOOR_LOCK); // ahead of the account rows (the lock order above)
         const changeId = uuidv7(now);
         let staffId: string;
         if (change.kind === 'invite') {

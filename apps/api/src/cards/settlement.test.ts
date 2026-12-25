@@ -20,6 +20,7 @@ import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { provisionAuthorisationSystemAccounts } from '../ledger/accounts.ts';
 import { holdKey } from './jit.ts';
 import { CardSettlementService, endKey, HOLD_RELEASE_MS, lateKey } from './settlement.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -74,7 +75,7 @@ beforeAll(async () => {
   db = await createTestDatabase();
   const host = new SimulatorHost();
   sim = host.registry.resolve<CardIssuingPort>('card-issuing', 'IL') as CardIssuingSimulator;
-  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'card.virtual': true }) });
+  app = approvalsAsGiven(createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'card.virtual': true }) }));
   noa = await member('noa');
   ari = await member('ari');
   await load(noa.wallet.ILS, 'ILS', 50_000n, 'load:noa');

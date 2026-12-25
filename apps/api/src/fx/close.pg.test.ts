@@ -15,6 +15,7 @@ import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
 import { reserveKey, settleKey, unreserveKey } from './service.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 const url = process.env['TEST_PG_URL'];
 const appUrl = process.env['TEST_PG_URL_APP'];
@@ -66,7 +67,7 @@ run('T-1965 close against convert on real Postgres (two connections as club_app)
         }),
     };
     s.db = db;
-    s.app = createApp({ db, registry: host.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true }) });
+    s.app = approvalsAsGiven(createApp({ db, registry: host.registry, market: 'IL', signingKey, issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'fx.enabled': true }) }));
     return s;
   };
   /** Holds the side inside the first transaction that runs a statement containing `marker`, after that statement. */

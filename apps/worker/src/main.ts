@@ -4,6 +4,7 @@
 // every job on the scheduler. SIGTERM schedules nothing more, lets running jobs finish (up to DRAIN_MS)
 // and closes the pools. Lines go to stdout as JSON with no member data, payloads or config values.
 import { ApprovalService } from '@zuz/api/approvals/service';
+import { roleStanding } from '@zuz/api/approvals/standing';
 import { AuditService } from '@zuz/api/audit/service';
 import { assertProdSimulatorsSafe, FlagService } from '@zuz/api/flags/service';
 import { createApp } from '@zuz/api/app';
@@ -64,7 +65,7 @@ export async function main(env: Record<string, string | undefined>, opts: Worker
     // T-1118: the same record as the API's, built by the same function, checked for agreement before anything runs.
     const sso = wireOrgSso(config, overridesFromConfig(config, db, (message) => emit('warning', { message })));
     // T-1195: `fx.secondProvider` is read once, here, before the registry exists; turning it on or off takes effect at the next boot.
-    const bootFlags = new FlagService(db, new ApprovalService(db), new AuditService(db));
+    const bootFlags = new FlagService(db, new ApprovalService(db, roleStanding), new AuditService(db));
     const fxSecondProvider = sso.overrides.fxProviders !== undefined && (await bootFlags.isOn('fx.secondProvider')); // no list: the flag changes nothing, so no new query at boot
     const { registry, providers } = createRegistry(config.PROVIDER_MODE_DEFAULT, undefined, { ...sso.overrides, fxSecondProvider }, stdoutMetrics);
     const clock = opts.clock ?? (() => new Date());

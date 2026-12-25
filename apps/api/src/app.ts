@@ -174,6 +174,7 @@ import { RosterService, importRosterHandler } from './institutions/roster.ts';
 import { LedgerCorrections, ledgerCorrectionHandlers } from './approvals/ledger-correction.ts';
 import { LedgerReads, ledgerReadHandlers } from './ledger/read.ts';
 import { ApprovalService } from './approvals/service.ts';
+import { roleStanding } from './approvals/standing.ts';
 import { AuditService } from './audit/service.ts';
 import { simulatorFlagViolations } from './config.ts';
 import { webLinks as webLinksOf, type WebOrigins } from './web-links.ts';
@@ -330,7 +331,7 @@ function buildServices(o: AppOptions) {
   const entitlements = new EntitlementService(o.db, plans);
   const memberships = new MembershipService(o.db, plans, billingPort);
   const transfers = new TransferService(o.db, o.market);
-  const approvals = new ApprovalService(o.db);
+  const approvals = new ApprovalService(o.db, roleStanding);
   const audit = new AuditService(o.db);
   const flags: FeatureFlags = o.flags ?? new FlagService(o.db, approvals, audit, simulatorFlipGuard(o));
   const referral = new ReferralService({ db: o.db, identity, flags });

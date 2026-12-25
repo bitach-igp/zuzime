@@ -351,6 +351,7 @@ describe('the routes that ask for an institution role', () => {
    */
   const BY_PARTY: Record<string, number> = {
     'app.ts': 1, // `staffOf` itself
+    'approvals/standing.ts': 2, // whether an approver still holds the role, and the lock on a grant's person, on the decision's transaction
     'admin/institutions.ts': 7, // the console's admins about the person they manage, the shared removal, and the token role that follows the row
     'institutions/application.ts': 1, // whether an applicant already has an institution
     'institutions/team.ts': 4, // invites, and the person a team change is about

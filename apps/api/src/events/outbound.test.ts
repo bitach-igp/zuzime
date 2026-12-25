@@ -20,6 +20,7 @@ import { PostgresPreferenceStore } from '../notify/preferences.ts';
 import { MemoryWebhookSecrets } from '@zuz/adapters';
 import { createRegistry, systemClock } from '../registry.ts';
 import { signedUp } from '../test-accounts.ts';
+import { approvalsAsGiven } from '../test-approvals.ts';
 
 let db: TestDatabase;
 let clock: AdvanceableClock;
@@ -670,7 +671,7 @@ describe('publish while webhooks.outbound is off (T-1825, REQ-NOT-002)', () => {
     });
     const base = { db: fdb, registry, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW };
     app = createApp({ ...base, signingKey: await generateSigningKey(), flags });
-    stored = createApp({ ...base, signingKey: await generateSigningKey() }); // the stored flags, as a process has them
+    stored = approvalsAsGiven(createApp({ ...base, signingKey: await generateSigningKey() })); // the stored flags, as a process has them
     await fdb.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Ohr', 'IL')`, [inst]);
     await app.services.outbound.createEndpoint({ institutionId: inst, url: 'https://hooks.ohr.example/zuz', eventTypes: ['collection.paid'], createdBy: staff }, NOW);
   }, 60_000);
@@ -909,7 +910,7 @@ describe('admin deliveries (T-1828, REQ-NOT-002)', () => {
     const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
     const base = { db: adb, market: 'IL' as const, issuer: 'https://api.zuz.example', clock: () => NOW, staffJwks: [jwk] };
     const key = await generateSigningKey();
-    on = createApp({ ...base, registry: host.registry, signingKey: key, flags: ON });
+    on = approvalsAsGiven(createApp({ ...base, registry: host.registry, signingKey: key, flags: ON }));
     off = createApp({ ...base, registry: new SimulatorHost().registry, signingKey: await generateSigningKey(), flags: new StaticFlags() });
     const tokenFor = async (role: string) => (await staffFor(adb, `deliveries-${role}`, [role as 'admin'], { key: pair.privateKey, now: NOW })).token(NOW);
     admin = await tokenFor('admin');
