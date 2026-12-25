@@ -48,7 +48,8 @@ export interface CardView {
   id: string;
   type: CardType;
   status: CardStatus;
-  last4: string;
+  /** Absent while the card is inactive: see `shownLast4`. */
+  last4?: string;
   controls: WireControls;
   lockedByFunder: string[];
   tokens: { wallet: 'apple' | 'google'; status: 'active' | 'suspended' | 'deleted'; deviceId: string }[];
@@ -58,7 +59,7 @@ export interface CardView {
 export interface FunderCardView {
   id: string;
   status: CardStatus;
-  last4: string;
+  last4?: string;
   controls: Pick<WireControls, 'online' | 'atm' | 'allowedCountries' | 'blockedMccs'>;
   lockedByFunder: string[];
 }
@@ -124,10 +125,13 @@ export type Caller = Pick<Principal, 'restrictedUntil'>;
 /** The membership states under which a funder reads and changes a member's card. */
 const FUNDING = `('active', 'past_due', 'paused')`;
 
+/** The last four digits as an answer to a member, a funder or an assistant carries them: none until the card is activated (REQ-CRD-009). */
+export const shownLast4 = (status: CardStatus, last4: string | undefined): { last4?: string } => (status === 'inactive' || last4 === undefined ? {} : { last4 });
+
 /** What a funder is told of a card (T-1973, T-1976). Built field by field, so a new card field is never passed on by itself. */
 export function funderCardView(c: Pick<CardView, 'id' | 'status' | 'last4' | 'controls' | 'lockedByFunder'>): FunderCardView {
   const { online, atm, allowedCountries, blockedMccs } = c.controls;
-  return { id: c.id, status: c.status, last4: c.last4, controls: { online, atm, blockedMccs, ...(allowedCountries ? { allowedCountries } : {}) }, lockedByFunder: c.lockedByFunder };
+  return { id: c.id, status: c.status, ...shownLast4(c.status, c.last4), controls: { online, atm, blockedMccs, ...(allowedCountries ? { allowedCountries } : {}) }, lockedByFunder: c.lockedByFunder };
 }
 
 /** The answer to a change the issuer refuses, in our own words: its message is not passed on, and only its error code is logged (T-2116). */
@@ -333,7 +337,7 @@ export class CardService {
 
   private async view(r: Row, db: Pick<Database, 'query'> = this.db): Promise<CardView> {
     const tokens = await db.query<{ wallet: 'apple' | 'google'; status: 'active' | 'suspended' | 'deleted'; device_id: string }>(`select wallet, status, device_id from cards.card_token where card_id = $1 order by token_id`, [r.id]);
-    return { id: r.id, type: r.type, status: r.status, last4: r.last4, controls: r.controls, lockedByFunder: r.locked_by_funder, tokens: tokens.rows.map((t) => ({ wallet: t.wallet, status: t.status, deviceId: t.device_id })) };
+    return { id: r.id, type: r.type, status: r.status, ...shownLast4(r.status, r.last4), controls: r.controls, lockedByFunder: r.locked_by_funder, tokens: tokens.rows.map((t) => ({ wallet: t.wallet, status: t.status, deviceId: t.device_id })) };
   }
 
   private async provider<T>(fn: () => Promise<T>): Promise<T> {

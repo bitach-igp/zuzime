@@ -30,7 +30,9 @@ const IL = { name: 'Noa Example', line1: 'Herzl 12', city: 'Jerusalem', postalCo
 const US = { name: 'Dana Example', line1: '1 Main St', city: 'Brooklyn', region: 'NY', postalCode: '11201', country: 'US' };
 const call = (method: string, url: string, body?: unknown, h: Record<string, string> = {}) => dispatch(app, { method, url, headers: { authorization: `Bearer ${access}`, ...h }, rawBody: body === undefined ? '' : JSON.stringify(body), now: NOW });
 const order = (shipTo: unknown, key = 'physical-order-1') => call('POST', '/v1/cards/physical', { shipTo }, { 'idempotency-key': key });
-type CardBody = { id: string; type: string; status: string; last4: string; shipping?: { trackingUrl?: string; activatedAt?: string; pinSet: boolean } };
+type CardBody = { id: string; type: string; status: string; last4?: string; shipping?: { trackingUrl?: string; activatedAt?: string; pinSet: boolean } };
+/** The digits printed on the card in the member's hand: what our row holds, whatever the API answers. */
+const printed = async (id: string): Promise<string> => (await db.query<{ last4: string }>(`select last4 from cards.card where id = $1`, [id])).rows[0]!.last4;
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -66,8 +68,10 @@ describe('ordering (TST-CRD-009)', () => {
     expect(card).toMatchObject({ type: 'physical', status: 'inactive', shipping: { pinSet: false } });
     expect(card.shipping?.trackingUrl).toMatch(/^https:\/\/track\.sim\.zuz\.example\//);
     expect(card.shipping?.activatedAt).toBeUndefined();
-    expect(Object.keys(card).sort()).toEqual(['controls', 'id', 'last4', 'lockedByFunder', 'shipping', 'status', 'tokens', 'type']);
-    expect((await order(IL)).body).toMatchObject({ id: card.id });
+    expect(Object.keys(card).sort()).toEqual(['controls', 'id', 'lockedByFunder', 'shipping', 'status', 'tokens', 'type']);
+    const repeat = (await order(IL)).body as CardBody;
+    expect(repeat).toMatchObject({ id: card.id });
+    expect(repeat).not.toHaveProperty('last4');
     expect((await order(US, 'physical-order-2')).status).toBe(409);
     // The order has landed: the same key answers it even when the processor cannot say where the shipment is (T-1976).
     const down = vi.spyOn(CardIssuingSimulator.prototype, 'getCard').mockRejectedValue(new CardIssuingError('PROVIDER_UNAVAILABLE', 'down'));
@@ -75,6 +79,7 @@ describe('ordering (TST-CRD-009)', () => {
     down.mockRestore();
     expect(again).toMatchObject({ status: 201, body: { id: card.id, type: 'physical' } });
     expect(again.body).not.toHaveProperty('shipping');
+    expect(again.body).not.toHaveProperty('last4');
     // The address is forwarded, never stored.
     const dump = JSON.stringify((await db.query(`select * from cards.card`)).rows);
     expect(dump).not.toContain('Herzl');
@@ -101,18 +106,37 @@ describe('ordering (TST-CRD-009)', () => {
 describe('activation and PIN (TST-CRD-009)', () => {
   it('needs a fresh step-up and the right last four digits; then the card is active and the PIN recorded as set, never the PIN', async () => {
     const card = ((await call('GET', '/v1/cards')).body as { items: CardBody[] }).items.find((c) => c.type === 'physical')!;
+    const digits = await printed(card.id);
+    const wrongDigits = digits === '7391' ? '7392' : '7391';
+    // Neither the list nor the card's own read holds them while it is inactive; the virtual card has its digits.
+    expect(card).not.toHaveProperty('last4');
+    expect((await call('GET', `/v1/cards/${card.id}`)).body).not.toHaveProperty('last4');
+    expect((await call('GET', `/v1/cards/${virtualCardId}`)).body).toMatchObject({ last4: await printed(virtualCardId) });
     const url = `/v1/cards/${card.id}/activate`;
-    expect((await call('POST', url, { last4: card.last4 }, { 'idempotency-key': 'activate-1' })).status).toBe(401);
-    expect((await call('POST', url, { last4: card.last4 }, { 'x-step-up': stepUpToken })).status).toBe(422);
+    const lines: string[] = [];
+    for (const k of ['log', 'info', 'warn', 'error', 'debug'] as const) vi.spyOn(console, k).mockImplementation((...a: unknown[]) => void lines.push(a.map((x) => (typeof x === 'string' ? x : inspect(x))).join(' ')));
+    expect((await call('POST', url, { last4: digits }, { 'idempotency-key': 'activate-1' })).status).toBe(401);
+    expect((await call('POST', url, { last4: digits }, { 'x-step-up': stepUpToken })).status).toBe(422);
     expect((await call('POST', url, { last4: '12' }, { 'idempotency-key': 'activate-2', 'x-step-up': stepUpToken })).status).toBe(422);
-    const wrong = await call('POST', url, { last4: card.last4 === '0001' ? '0002' : '0001' }, { 'idempotency-key': 'activate-3', 'x-step-up': stepUpToken });
-    expect(wrong.status).toBe(422);
-    expect((await call('GET', `/v1/cards/${card.id}`)).body).toMatchObject({ status: 'inactive' });
-    const right = await call('POST', url, { last4: card.last4 }, { 'idempotency-key': 'activate-4', 'x-step-up': stepUpToken });
+    const wrong = await call('POST', url, { last4: wrongDigits }, { 'idempotency-key': 'activate-3', 'x-step-up': stepUpToken });
+    vi.restoreAllMocks();
+    expect(wrong).toMatchObject({ status: 422, body: { code: 'VALIDATION_FAILED', detail: 'The card processor refused this request' } });
+    // Ids are random and may hold any four digits: they are set aside before the search.
+    const said = JSON.stringify(wrong.body).replaceAll(card.id, '');
+    expect(said).not.toContain(digits);
+    expect(said).not.toContain(wrongDigits);
+    expect(lines.map((l) => JSON.parse(l) as unknown)).toEqual([{ level: 'warn', event: 'card_issuer_refused', code: 'VALIDATION_FAILED' }]);
+    const still = (await call('GET', `/v1/cards/${card.id}`)).body;
+    expect(still).toMatchObject({ status: 'inactive' });
+    expect(still).not.toHaveProperty('last4');
+    const right = await call('POST', url, { last4: digits }, { 'idempotency-key': 'activate-4', 'x-step-up': stepUpToken });
     expect(right.status).toBe(200);
-    expect(right.body).toMatchObject({ status: 'active', shipping: { pinSet: true, activatedAt: NOW.toISOString() } });
+    expect(right.body).toMatchObject({ status: 'active', last4: digits, shipping: { pinSet: true, activatedAt: NOW.toISOString() } });
+    // The same key again answers the active card with its digits.
+    expect(await call('POST', url, { last4: digits }, { 'idempotency-key': 'activate-4', 'x-step-up': stepUpToken })).toMatchObject({ status: 200, body: { status: 'active', last4: digits } });
     const view = (await call('GET', `/v1/cards/${card.id}`)).body as CardBody;
-    expect(view).toMatchObject({ status: 'active', shipping: { pinSet: true, activatedAt: NOW.toISOString() } });
+    expect(view).toMatchObject({ status: 'active', last4: digits, shipping: { pinSet: true, activatedAt: NOW.toISOString() } });
+    expect(((await call('GET', '/v1/cards')).body as { items: CardBody[] }).items.find((c) => c.id === card.id)).toMatchObject({ last4: digits });
     expect(JSON.stringify(view)).not.toMatch(/"pin"|pinCode|\d{13,19}/);
     // Activating again is a no-op; a virtual card cannot be activated.
     expect((await call('POST', url, { last4: '0000' }, { 'idempotency-key': 'activate-5', 'x-step-up': stepUpToken })).status).toBe(200);
@@ -164,12 +188,14 @@ describe('an activation answered late (TST-CRD-009)', () => {
   const stored = async (id: string) => (await db.query<{ status: string }>(`select status from cards.card where id = $1`, [id])).rows[0]!.status;
 
   /** A new physical card on its way, the only open one. */
-  const onItsWay = async (): Promise<CardBody> => {
+  const onItsWay = async (): Promise<CardBody & { last4: string }> => {
     const n = ++cards;
     await db.query(`update cards.card set status = 'closed' where party_id = $1 and type = 'physical'`, [member]);
     const ordered = await order(IL, `late-order-${n}`);
     expect(ordered).toMatchObject({ status: 201, body: { status: 'inactive' } });
-    return ordered.body as CardBody;
+    expect(ordered.body).not.toHaveProperty('last4');
+    const body = ordered.body as CardBody;
+    return { ...body, last4: await printed(body.id) };
   };
 
   /** Runs `meanwhile` inside the issuer's answer to the next activation: after the issuer has activated, before the service hears of it. */
@@ -221,19 +247,21 @@ describe('a change the issuer already holds (TST-CRD-009)', () => {
   const activate = (c: CardBody, key: string, last4 = c.last4) => asMember(`/v1/cards/${c.id}/activate`, { last4 }, key);
   const status = (id: string, body: unknown, key: string) => asMember(`/v1/cards/${id}/status`, body, key);
   const close = (id: string, key: string) => status(id, { status: 'closed', reason: 'lost' }, key);
-  const other = (last4: string) => (last4 === '0001' ? '0002' : '0001');
+  const other = (last4: string | undefined) => (last4 === '0001' ? '0002' : '0001');
   const outage = () => new CardIssuingError('PROVIDER_UNAVAILABLE', 'answer lost');
   const stored = async (id: string) => (await db.query<{ status: string; updated_at: Date }>(`select status, updated_at from cards.card where id = $1`, [id])).rows[0]!;
   const tokens = async (id: string) => (await db.query<{ status: string; last_event_id: string | null }>(`select status, last_event_id from cards.card_token where card_id = $1`, [id])).rows;
   const addToken = (id: string) => db.query(`insert into cards.card_token (token_id, card_id, wallet, device_id, status) values ($1, $2, 'apple', 'iphone-1', 'active')`, [`held:${id}`, id]);
 
   /** A new physical card on its way, the only open one. */
-  const onItsWay = async (): Promise<CardBody> => {
+  const onItsWay = async (): Promise<CardBody & { last4: string }> => {
     const n = ++cards;
     await db.query(`update cards.card set status = 'closed' where party_id = $1 and type = 'physical'`, [member]);
     const ordered = await order(IL, `held-order-${n}`);
     expect(ordered).toMatchObject({ status: 201, body: { status: 'inactive' } });
-    return ordered.body as CardBody;
+    expect(ordered.body).not.toHaveProperty('last4');
+    const body = ordered.body as CardBody;
+    return { ...body, last4: await printed(body.id) };
   };
 
   /** The issuer makes the next change of this kind, and its answer is lost. */
@@ -462,7 +490,8 @@ describe('the address reaches the issuer (T-1779)', () => {
     expect(placed.status).toBe(201);
     expect(sim.lastShipTo()).toStrictEqual(WITH_ALL);
     // The search does find what is stored.
-    expect(await rowsHolding((placed.body as CardBody).last4)).toBeGreaterThan(0);
+    const held = (await db3.query<{ last4: string }>(`select last4 from cards.card where id = $1`, [(placed.body as CardBody).id])).rows[0]!.last4;
+    expect(await rowsHolding(held)).toBeGreaterThan(0);
     for (const needle of PRIVATE) expect(JSON.stringify(placed.body)).not.toContain(needle);
     await expectNowhere();
   });
