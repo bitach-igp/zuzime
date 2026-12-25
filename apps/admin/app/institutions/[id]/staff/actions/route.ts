@@ -24,8 +24,8 @@ const inPlace = (request: Request, status: number, code: string, words: string, 
 
 async function addStaff(request: Request, id: string, form: (name: string) => string | undefined, data: AdminData, by: AdminActor): Promise<Response> {
   const back = pageOf(id);
-  const typed = { partyId: form('partyId'), role: form('role'), reason: form('reason'), key: form('key') };
-  const stay = (status: number, code: string, words: string): Response => inPlace(request, status, code, words, () => addStaffRetryPage(back, typed, words));
+  const typed = { partyId: form('partyId'), role: form('role'), reason: form('reason'), key: form('key'), leavesNoAdmin: form('leavesNoAdmin') };
+  const stay = (status: number, code: string, words: string, askNoAdmin?: boolean): Response => inPlace(request, status, code, words, () => addStaffRetryPage(back, typed, words, askNoAdmin));
   const parsed = parseAddStaff(typed);
   if (!parsed.ok) return stay(422, 'VALIDATION_FAILED', parsed.problems.map(staffProblemWords).join(' '));
   try {
@@ -39,7 +39,7 @@ async function addStaff(request: Request, id: string, form: (name: string) => st
   } catch (e) {
     if (!(e instanceof AdminDataError)) throw e;
     if (e instanceof StaffOutcomeUnknownError) return stay(503, 'OUTCOME_UNKNOWN', ADD_UNKNOWN_WORDS);
-    return stay(e.field === 'rate' ? 429 : STAFF_REFUSAL_STATUS[e.code], e.code, staffErrorWords(staffRefusal(e.code, e.field))!);
+    return stay(e.field === 'rate' ? 429 : STAFF_REFUSAL_STATUS[e.code], e.code, staffErrorWords(staffRefusal(e.code, e.field))!, e.field === 'last_admin');
   }
 }
 
@@ -72,9 +72,9 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
   if (action === 'unlink') return endSsoLink(request, id, form, data, by);
   try {
     if (action === 'remove') {
-      const parsed = parseRemoveStaff({ partyId: form('partyId'), reason: form('reason') });
+      const parsed = parseRemoveStaff({ partyId: form('partyId'), reason: form('reason'), leavesNoAdmin: form('leavesNoAdmin') });
       if (!parsed.ok) return to(`${back}?problem=${parsed.problems.join(',')}`);
-      await data.removeInstitutionStaff(id, parsed.partyId, parsed.reason, by, new Date());
+      await data.removeInstitutionStaff(id, parsed.partyId, parsed.reason, by, new Date(), parsed.leavesNoAdmin);
       return to(`${back}?done=removed`);
     }
     const grantId = form('grantId') ?? '';

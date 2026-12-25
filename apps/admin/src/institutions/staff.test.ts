@@ -1,11 +1,15 @@
 // T-1801 (REQ-ADM-004): an institution's staff are added and removed in the console, and a finance or admin role applies when a
 // second admin approves it. The page's role checks follow the API's answers; a write with no clear answer is never told as failed.
+// T-2155 (REQ-INS-020): an institution is left without an active admin only when the box that sends `leavesNoAdmin` is ticked.
 import { renderToStaticMarkup } from 'react-dom/server';
+import { exportJWK, generateKeyPair } from 'jose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Types from '../data/types.ts';
 import type { AdminData, StaffGrantRow } from '../data/types.ts';
 import { STEP_UP_PROMPT_HEADER } from '../ui/step-up-copy.ts';
-import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, parseAddStaff, parseRemoveStaff, staffDoneWords, staffErrorWords, staffProblemWords } from './staff.ts';
+import { staffSigner } from '../auth/staff-token.ts';
+import { httpAdminData } from '../data/http.ts';
+import { askedBy, canApprove, canEndSsoLink, canManageStaff, isOnlyActiveAdmin, parseAddStaff, parseRemoveStaff, staffDoneWords, staffErrorWords, staffProblemWords, staffRefusal } from './staff.ts';
 
 const NOW = new Date('2026-11-10T09:00:00Z');
 const ADA = { subject: '01932e5a-0000-7000-8000-00000000ada1', roles: ['admin'] };
@@ -216,7 +220,7 @@ describe('the staff page and its actions (T-1801)', () => {
     // A grant of the same role changes nothing for them.
     await send({ ...add, role: 'admin', key: 'attempt-key-0005' });
     expect(await page()).not.toContain('approving replaces that role');
-    await send({ ...add, key: 'attempt-key-0003' });
+    await send({ ...add, key: 'attempt-key-0003', leavesNoAdmin: 'yes' });
     html = await page();
     expect(html).toContain(`This is the only active admin: approving replaces that role and ${words}.`);
     // With a second active admin neither is said.
@@ -314,6 +318,94 @@ describe('the staff page and its actions (T-1801)', () => {
     expect(await page({ problem: 'reason' })).toContain(staffProblemWords('reason'));
   });
 
+  /** NOA becomes the institution's only active admin, approved by BEN, who stays the actor. */
+  const onlyAdminNoa = async () => {
+    await send({ ...add, role: 'admin', key: 'attempt-key-only' });
+    actor = BEN;
+    await send({ action: 'approve', grantId: (await read()).pendingGrants[0]!.id });
+  };
+  const BOX = 'name="leavesNoAdmin" value="yes"';
+  const boxes = (html: string) => html.split(BOX).length - 1;
+  const removeNoa = { action: 'remove', partyId: NOA, reason: 'Left the office' };
+
+  it('TST-INS-020, TST-ADM-001: offers the box on the only admin only, saying what a removal ends, and refuses in words without it (T-2155)', async () => {
+    await send({ ...add, partyId: OTHER, role: 'staff', key: 'attempt-key-other' });
+    expect(boxes(await page())).toBe(0);
+    await onlyAdminNoa();
+    let html = await page();
+    // One on their row and one on the add form.
+    expect(boxes(html)).toBe(2);
+    expect(html).toContain('Leave this institution with no admin. Removing ends their access here, the institution sign-in no longer lets them in, and their open grants here end. Their sessions are not ended.');
+    expect(html).toContain('their next action for it is refused, the institution sign-in no longer lets them in, and their open grants here end');
+    expect(html).not.toContain('does not close an open grant');
+
+    expect(to(await send(removeNoa))).toBe(`${back}?error=LAST_ADMIN`);
+    expect((await read()).staff.find((s) => s.partyId === NOA)).toMatchObject({ active: true, role: 'admin' });
+    html = await page({ error: 'LAST_ADMIN' });
+    expect(html).toContain('only active admin, so nothing changed');
+    expect(html).toContain('tick “Leave this institution with no admin”');
+    expect(boxes(html)).toBe(2);
+
+    expect(to(await send({ ...removeNoa, leavesNoAdmin: 'yes' }))).toBe(`${back}?done=removed`);
+    expect((await read()).staff.find((s) => s.partyId === NOA)).toMatchObject({ active: false });
+  });
+
+  it('TST-INS-020: a lower role for the only admin is refused in place with the box, and goes through with it (T-2155)', async () => {
+    await onlyAdminNoa();
+    for (const role of ['staff', 'finance']) {
+      const lower = { ...add, role, key: `attempt-key-${role}` };
+      const res = await send(lower);
+      expect(res.status, role).toBe(409);
+      const html = await res.text();
+      expect(html).toContain('only active admin, so nothing changed');
+      expect(html).toContain(BOX);
+      expect((await send(lower, true)).status).toBe(409);
+    }
+    expect([(await read()).staff[0]!.role, (await read()).pendingGrants]).toEqual(['admin', []]);
+    expect(to(await send({ ...add, role: 'finance', key: 'attempt-key-finance', leavesNoAdmin: 'yes' }))).toBe(`${back}?done=grant_opened`);
+    actor = ADA;
+    expect(to(await send({ action: 'approve', grantId: (await read()).pendingGrants[0]!.id }))).toBe(`${back}?done=approved`);
+    expect((await read()).staff[0]).toMatchObject({ role: 'finance', active: true });
+  });
+
+  it('TST-INS-020: gives the only admin the staff role at once with the box (T-2155)', async () => {
+    await onlyAdminNoa();
+    expect(to(await send({ ...add, role: 'staff', leavesNoAdmin: 'yes' }))).toBe(`${back}?done=added`);
+    expect((await read()).staff[0]).toMatchObject({ role: 'staff', active: true });
+  });
+
+  it('TST-INS-020: says that a waiting lower grant which did not ask is refused once its person is the only admin (T-2155)', async () => {
+    await onlyAdminNoa();
+    await send({ ...add, partyId: OTHER, role: 'admin', key: 'attempt-key-second' });
+    actor = ADA;
+    await send({ action: 'approve', grantId: (await read()).pendingGrants[0]!.id });
+    await send({ ...add, key: 'attempt-key-lower' });
+    expect(to(await send({ action: 'remove', partyId: OTHER, reason: 'Left' }))).toBe(`${back}?done=removed`);
+    actor = BEN;
+    const html = await page();
+    expect(html).toContain('did not ask to leave the institution with no admin: approving is refused');
+    expect(html).not.toContain('approving replaces that role');
+    expect(to(await send({ action: 'approve', grantId: (await read()).pendingGrants[0]!.id }))).toBe(`${back}?error=LAST_ADMIN`);
+    expect((await read()).staff.find((s) => s.partyId === NOA)).toMatchObject({ role: 'admin' });
+  });
+
+  it('after a refusal, offers the box on every active admin, so one the console counts and the API does not can still be asked (T-2155)', async () => {
+    await onlyAdminNoa();
+    await send({ ...add, partyId: OTHER, role: 'admin', key: 'attempt-key-second' });
+    actor = ADA;
+    await send({ action: 'approve', grantId: (await read()).pendingGrants[0]!.id });
+    expect(boxes(await page())).toBe(0);
+    expect(boxes(await page({ error: 'LAST_ADMIN' }))).toBe(3);
+  });
+
+  it('keeps the tick in the add form given back after no clear answer (T-2155)', async () => {
+    data.assignInstitutionStaff = async () => {
+      throw new errors.StaffOutcomeUnknownError('timeout');
+    };
+    expect(await (await send(add)).text()).not.toContain(BOX);
+    expect(await (await send({ ...add, leavesNoAdmin: 'yes' })).text()).toContain(`${BOX} checked`);
+  });
+
   const unlink = { action: 'unlink', partyId: NOA, reason: 'Left the identity provider' };
   const marker = 'institution sign-in linked';
 
@@ -403,5 +495,50 @@ describe('the staff page and its actions (T-1801)', () => {
     const prompted = await send(unlink, true);
     expect(prompted.status).toBe(503);
     expect(await prompted.json()).toMatchObject({ code: 'OUTCOME_UNKNOWN' });
+  });
+});
+
+describe('TST-INS-020: the request that leaves no admin, over HTTP (T-2155)', () => {
+  const WHO = { subject: ADA.subject, roles: ['admin'] };
+  const member = { partyId: NOA, institutionId: YESHIVA, role: 'admin', active: false, createdAt: '2026-11-01T09:00:00Z' };
+  const wire = (payload: object) => ({ id: grant().id, kind: 'staff_grant', subject: 's', status: 'awaiting_second_approval', approvals: 1, requestedBy: ADA.subject, expiresAt: '2026-11-17T09:00:00Z', payload: { institutionId: YESHIVA, partyId: NOA, role: 'finance', reason: 'r', ...payload } });
+
+  async function api(answer: () => Response) {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+    const bodies: unknown[] = [];
+    const data = httpAdminData({
+      apis: { IL: 'https://api-il.zuz.example/v1' },
+      signer: await staffSigner(await exportJWK(privateKey), 'admin-1'),
+      actor: async () => WHO,
+      stepUpToken: async () => 'su',
+      fetch: async (_url, init) => {
+        bodies.push(init?.body ? JSON.parse(String(init.body)) : undefined);
+        return answer();
+      },
+    });
+    return { data, bodies };
+  }
+
+  it('sends the field with a removal and an assignment only when asked, and reads it back from a grant', async () => {
+    const removal = await api(() => Response.json(member));
+    await removal.data.removeInstitutionStaff(YESHIVA, NOA, 'Left', WHO, NOW, true);
+    await removal.data.removeInstitutionStaff(YESHIVA, NOA, 'Left', WHO, NOW);
+    expect(removal.bodies).toEqual([{ reason: 'Left', leavesNoAdmin: true }, { reason: 'Left' }]);
+
+    let payload: object = { leavesNoAdmin: true };
+    const adding = await api(() => Response.json({ grant: wire(payload) }, { status: 201 }));
+    const input = { partyId: NOA, role: 'finance' as const, reason: 'r' };
+    expect((await adding.data.assignInstitutionStaff(YESHIVA, { ...input, leavesNoAdmin: true }, 'attempt-key-0001', WHO, NOW)).grant).toMatchObject({ leavesNoAdmin: true });
+    payload = {};
+    expect((await adding.data.assignInstitutionStaff(YESHIVA, input, 'attempt-key-0002', WHO, NOW)).grant).not.toHaveProperty('leavesNoAdmin');
+    expect(adding.bodies).toEqual([{ ...input, leavesNoAdmin: true }, input]);
+  });
+
+  it('reads the refusal by its reason, and words it', async () => {
+    const problem = { type: 'about:blank', title: 'Conflict', status: 409, code: 'IDEMPOTENCY_CONFLICT', detail: 'x', reason: 'last_admin' };
+    const { data } = await api(() => Response.json(problem, { status: 409, headers: { 'content-type': 'application/problem+json' } }));
+    await expect(data.removeInstitutionStaff(YESHIVA, NOA, 'Left', WHO, NOW)).rejects.toMatchObject({ code: 'CONFLICT', field: 'last_admin' });
+    expect(staffRefusal('CONFLICT', 'last_admin')).toBe('LAST_ADMIN');
+    expect(staffErrorWords('LAST_ADMIN')).toContain('nothing changed');
   });
 });
