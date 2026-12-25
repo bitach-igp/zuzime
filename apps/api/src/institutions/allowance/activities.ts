@@ -16,7 +16,7 @@ import type { PostgresLedger } from '../../ledger/post.ts';
 import { getMarker, putMarker } from '../../ops/workflow-marker.ts';
 import { enqueue } from '../../transfers/outbox.ts';
 import { TransferService, type CreateTransferInput, type Transfer } from '../../transfers/service.ts';
-import { TERMINAL_STATES, type TransferEvent } from '../../transfers/state-machine.ts';
+import { TERMINAL_STATES, type TransferEvent, type TransferState } from '../../transfers/state-machine.ts';
 import { openCase } from '../../ops/cases.ts';
 import { MEMBER_CLOSED } from '../../wallet/member-closed.ts';
 import { creditPerDiem } from '../../wallet/per-diem-credit.ts';
@@ -48,6 +48,9 @@ export const STORED_NOTE = /^pda1:([^:]+):h=[0-9a-f]{16}$/;
 /** The failure code of a transfer ended because its schedule was stopped (T-2112). */
 export const SCHEDULE_STOPPED = 'SCHEDULE_STOPPED';
 const STOPPED_END = { failureCode: SCHEDULE_STOPPED, reason: 'schedule stopped' };
+/** The failure code of a ledger payment ended unsent because its run stopped part way (T-2176). */
+export const RUN_STOPPED = 'RUN_STOPPED';
+export const RUN_STOPPED_END = { failureCode: RUN_STOPPED, reason: 'run stopped' };
 export const CLOSED_END = { failureCode: MEMBER_CLOSED, reason: 'member closed' };
 
 /** The per-diem dependencies; without them (every ledger-only caller) a run is always on the ledger rail. */
@@ -93,16 +96,26 @@ export async function endOpenPayments(tx: SqlClient, scheduleId: string, now: Da
   );
   // Decided on the rows as locked: a submit that was first is seen here as `submitted`.
   if (open.rows.some((t) => t.state !== 'created' && t.note?.startsWith(PER_DIEM_NOTE))) throw new DomainError('IDEMPOTENCY_CONFLICT', 'A run of this schedule is in progress', { reason: 'run_in_progress' });
-  const transfers = new TransferService(inTx(tx));
-  for (const t of open.rows) {
-    const journalId = await journalOf(tx, t.idempotency_key);
-    if (journalId) await transfers.apply(t.id, 'settle', now, { journalId, reason: STOPPED_END.reason });
-    else await transfers.apply(t.id, 'fail', now, STOPPED_END);
-    const key = t.idempotency_key;
-    const row = [key.slice(0, key.lastIndexOf(':')), t.to_party_id, key, journalId ? 'paid' : 'failed', journalId ? null : 'schedule_stopped', journalId ?? null, now];
-    await tx.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, journal_id, updated_at) values ($1, $2, $3, $4, 0, $5, $6, $7) on conflict do nothing`, row);
-    await tx.query(`update org.allowance_payment set status = $4, error = $5, journal_id = coalesce($6, journal_id), updated_at = $7 where workflow_id = $1 and member_party_id = $2 and transfer_key = $3 and status <> $4 and status <> 'paid'`, row);
+  for (const t of open.rows) await endByJournal(tx, t, STOPPED_END, now);
+}
+/**
+ * Ends one ledger transfer by its own journals, in `tx` and under the row's lock (the caller's), and writes its payment row (T-2112, T-2176): an open
+ * one is `settled` with its journal when `{key}:settle` is posted, else `failed` as `end` says. No journal is posted. A `paid` row, and what an earlier
+ * refusal wrote on a `failed` one, stay. Answers the status it wrote, or `undefined` when the row already stood.
+ */
+export async function endByJournal(tx: SqlClient, t: { id: string; idempotency_key: string; to_party_id: string; state: string; failure_code?: string | null }, end: { failureCode: string; reason: string }, now: Date): Promise<'paid' | 'failed' | undefined> {
+  const key = t.idempotency_key;
+  const journalId = await journalOf(tx, key);
+  if (!TERMINAL_STATES.has(t.state as TransferState)) {
+    const transfers = new TransferService(inTx(tx));
+    if (journalId) await transfers.apply(t.id, 'settle', now, { journalId, reason: end.reason });
+    else await transfers.apply(t.id, 'fail', now, end);
   }
+  const status = journalId ? 'paid' : 'failed';
+  const row = [key.slice(0, key.lastIndexOf(':')), t.to_party_id, key, status, journalId ? null : (t.failure_code ?? end.failureCode).toLowerCase(), journalId ?? null, now];
+  const inserted = await tx.query(`insert into org.allowance_payment (workflow_id, member_party_id, transfer_key, status, attempts, error, journal_id, updated_at) values ($1, $2, $3, $4, 0, $5, $6, $7) on conflict do nothing`, row);
+  const updated = await tx.query(`update org.allowance_payment set status = $4, error = $5, journal_id = coalesce($6, journal_id), updated_at = $7 where workflow_id = $1 and member_party_id = $2 and transfer_key = $3 and status <> $4 and status <> 'paid'`, row);
+  return inserted.rowCount + updated.rowCount > 0 ? status : undefined;
 }
 /**
  * A per-diem leg still `created` ends `failed` as `end` says, under its row lock: its submit precedes the bank call, so the bank was never asked
@@ -389,15 +402,26 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
           metadata: { institutionId, workflowId: wf },
         },
         async (tx) => {
+          // The worker ends a stopped run under this lock (T-2176): what it ended is never posted, and the attempts it took start nothing.
+          await lockRun(tx, wf);
+          const taken = await tx.query(
+            `select 1 from org.allowance_run r join ops.workflow_marker e on e.kind = $2 || r.run_date::text and e.subject_id = r.schedule_id and e.seq >= $3::int where r.workflow_id = $1`,
+            [wf, ENDED_KIND(''), attempt ?? null],
+          );
+          if (taken.rowCount > 0) throw new AttemptSuperseded(attempt!);
           // A schedule stops only while none of its runs is `running`, so this ends an attempt that another attempt's end closed the run over
           // (T-1811). The share lock is held to the commit: the stop waits for this payment, or this payment sees the stop.
           if (!(await shareSchedule(tx, wf))) throw new PaymentRejected('schedule_stopped');
+          // The transfer's row is held to the commit, so an end of it waits and finds the journal. After the schedule's row, in the stop's order.
+          const held = await tx.query<{ state: TransferState }>('select state from ops.transfer where id = $1 for share', [t.id]);
+          if (TERMINAL_STATES.has(held.rows[0]!.state)) throw new PaymentRejected('run_stopped');
           const h = await this.credit.headroom(institutionId, amount.currency, wf, tx);
           if (amount.minor > h.balance.minor + h.limit.minor) throw new DomainError('INSUFFICIENT_FUNDS', 'Not enough in the institution account (with its credit) for this payment');
         },
       )
       .catch(async (e: unknown) => {
         if (e instanceof PaymentRejected) await this.failStopped(t.id, key, now);
+        if (e instanceof AttemptSuperseded) await this.endSuperseded(wf, t.id, key, e.attempt, now);
         throw e;
       });
     await this.advance(t.id, 'settle', now, { journalId: j.id });
@@ -414,14 +438,32 @@ export class PostgresAllowanceActivities implements AllowanceActivities {
     });
   }
 
-  /** One event of a payment's transfer. A stop of the schedule may have ended the row first (T-2112): then the row as it now is. */
+  /**
+   * Ends the transfer of a superseded attempt (T-2176), under the run lock, taken before the row's: only while no later attempt has started, since a
+   * later one pays the same key and the transfer is its to send. An ended or posted one stays.
+   */
+  private async endSuperseded(wf: string, id: string, key: string, attempt: number, now: Date): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      await lockRun(tx, wf);
+      const later = await tx.query(
+        `select 1 from org.allowance_run r join ops.workflow_marker s on s.kind = $2 || r.run_date::text and s.subject_id = r.schedule_id and s.seq > $3::int where r.workflow_id = $1`,
+        [wf, STARTED_KIND(''), attempt],
+      );
+      if (later.rowCount > 0) return;
+      const cur = await tx.query<{ state: TransferState }>('select state from ops.transfer where id = $1 for update', [id]);
+      if (TERMINAL_STATES.has(cur.rows[0]!.state) || (await journalOf(tx, key)) !== undefined) return;
+      await new TransferService(inTx(tx)).apply(id, 'fail', now, RUN_STOPPED_END);
+    });
+  }
+
+  /** One event of a payment's transfer. A stop of the schedule or of the run may have ended the row first (T-2112, T-2176): then the row as it now is. */
   private async advance(id: string, event: TransferEvent, now: Date, extra: Parameters<TransferService['apply']>[3]): Promise<Transfer> {
     try {
       return await this.transfers.apply(id, event, now, extra);
     } catch (e) {
       const cur = e instanceof DomainError && e.code === 'IDEMPOTENCY_CONFLICT' ? await this.transfers.get(id) : undefined;
       // A settle accepts only a settled row: a posted payment is never read off a failed one.
-      if (cur?.state === 'settled' || (event !== 'settle' && cur?.failureCode === SCHEDULE_STOPPED)) return cur;
+      if (cur?.state === 'settled' || (event !== 'settle' && (cur?.failureCode === SCHEDULE_STOPPED || cur?.failureCode === RUN_STOPPED))) return cur;
       throw e;
     }
   }

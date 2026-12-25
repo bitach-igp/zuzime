@@ -23,9 +23,9 @@ import { InstitutionCredit } from '../credit.ts';
 import { KybGate } from '../kyb-gate.ts';
 import { InstitutionKyb } from '../kyb.ts';
 import { InstitutionUsBanking } from '../us-banking.ts';
-import { PostgresAllowanceActivities } from './activities.ts';
-import { RESUME_BLOCKED_CASE, resumeBlockedKey, resumePendingAllowances, type ResumeDeps } from './resume.ts';
-import { preview, run, transferKey, workflowId, type Preview } from './workflow.ts';
+import { ALLOWANCE_ATTEMPT_STALE_MS, PostgresAllowanceActivities, RUN_STOPPED } from './activities.ts';
+import { closeStoppedLedgerRuns, RESUME_BLOCKED_CASE, resumeBlockedKey, resumePendingAllowances, type ResumeDeps } from './resume.ts';
+import { AttemptSuperseded, PaymentRejected, preview, run, transferKey, workflowId, type Preview } from './workflow.ts';
 
 const NOW = new Date('2026-12-08T08:00:00Z');
 const PROVIDER = 'simulator';
@@ -54,6 +54,11 @@ let transfers: TransferService;
 let sim: SpySim;
 let deps: ResumeDeps;
 let n = 0;
+/** The same activities with no per-diem options: every run of theirs is on the ledger rail. `ledgerClock` is theirs alone. */
+let ledger: PostgresLedger;
+let accounts: AccountService;
+let ledgerActs: PostgresAllowanceActivities;
+let ledgerClock = NOW;
 
 beforeAll(async () => {
   db = await createTestDatabase();
@@ -65,14 +70,15 @@ beforeAll(async () => {
   const platform = await bank.createEntity({ holder: 'platform', institutionId: uuidv7(NOW), legalName: 'holder_platform_subaccounts Israel Global Pay, LLC', ein: '98-7654321', idempotencyKey: 'platform-setup-0001' });
   bank.decide(platform.entityRef);
   banking = new InstitutionUsBanking({ db, flags: new StaticFlags(undefined, { 'institutions.usBanking': true }), audit, kyb, registry: host.registry, platformEntityRef: () => platform.entityRef });
-  const ledger = new PostgresLedger(db);
-  const accounts = new AccountService(db, ledger);
+  ledger = new PostgresLedger(db);
+  accounts = new AccountService(db, ledger);
   transfers = new TransferService(db);
   sim = new SpySim();
   const flags = { isOn: async (k: string) => k === 'wallet.perDiem', keys: () => ['wallet.perDiem'] } as unknown as StaticFlags;
   const homeOf = perDiemHome({ banking, kyb, provider: PROVIDER });
   acts = new PostgresAllowanceActivities(db, ledger, accounts, approvals, transfers, new InstitutionCredit(db, approvals, audit, kyb), () => NOW, { flags, port: sim, provider: PROVIDER, kyb, homeOf });
   deps = { db, flags, transfers, port: sim, provider: PROVIDER, homeOf, payments: acts };
+  ledgerActs = new PostgresAllowanceActivities(db, ledger, accounts, approvals, transfers, new InstitutionCredit(db, approvals, audit, kyb), () => ledgerClock);
 }, 60_000);
 afterAll(async () => db.close());
 // A pass reads every pending row in the database, so a test starts with none left over from another one.
@@ -685,5 +691,252 @@ describe('a `created` leg that can no longer start is ended by the pass (T-2118,
     await close(b.party);
     expect(await pass()).toMatchObject({ failed: 1, closed: [s.wf] });
     expect(await events(s)).toMatchObject([{ attempt: 0, status: 'failed', paid: '1', failures: '1' }]);
+  });
+});
+
+describe('a ledger run that stopped part way is brought to its end (T-2176, TST-INS-003, TST-INS-008, TST-LED-001)', () => {
+  const LATER = new Date(NOW.getTime() + ALLOWANCE_ATTEMPT_STALE_MS);
+  const ILS = money(20_000n, 'ILS');
+  const take = (at = LATER, limit = 50, d: { db: TestDatabase } = { db }) => closeStoppedLedgerRuns(d, at, limit);
+  beforeEach(() => {
+    ledgerClock = NOW;
+  });
+
+  /** A started ledger run of `count` students, paid from the institution's credit line. */
+  async function started(count = 3) {
+    n += 1;
+    const [institutionId, scheduleId] = [uuidv7(), uuidv7()];
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Yeshivat Example', 'IL')`, [institutionId]);
+    await decideKyb(db, institutionId);
+    await db.query(`insert into ops.institution_credit_limit (id, institution_id, currency, limit_minor, approval_id, set_at) values ($1, $2, 'ILS', 10000000, $3, $4)`, [uuidv7(), institutionId, uuidv7(), NOW]);
+    const parties: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const party = uuidv7();
+      parties.push(party);
+      await accounts.provisionMember(party);
+      await db.query(`insert into org.member (id, institution_id, member_name, member_party_id, status) values ($1, $2, 'Noa Example', $3, 'active')`, [uuidv7(), institutionId, party]);
+    }
+    await db.query(`insert into org.allowance_schedule (id, institution_id, name, amount_minor, currency, cadence, member_filter, created_by) values ($1, $2, 'Weekly', 20000, 'ILS', 'weekly', '[]', $3)`, [scheduleId, institutionId, uuidv7()]);
+    const p = await preview(ledgerActs, scheduleId, DATE);
+    const attempt = await ledgerActs.startRun(p);
+    const members = p.members.map((m) => m.memberPartyId);
+    const key = (i: number) => transferKey(p.workflowId, members[i]!);
+    const send = (i: number, by = attempt) => ledgerActs.payMember(p.workflowId, key(i), members[i]!, ILS, by);
+    return { institutionId, scheduleId, p, wf: p.workflowId, attempt, members, key, send };
+  }
+  type Started = Awaited<ReturnType<typeof started>>;
+  /** Paid and recorded. */
+  async function paidFully(x: Started, i: number) {
+    await x.send(i);
+    await ledgerActs.recordPayment(x.wf, x.members[i]!, x.key(i), 'paid', 1, (await transfers.byKey(x.key(i)))!.journalId, undefined, x.attempt);
+  }
+  /** The transfer as an attempt that ended before its journal left it. */
+  async function opened(x: Started, i: number, submit = true) {
+    const t = await transfers.create({ idempotencyKey: x.key(i), kind: 'allowance', toPartyId: x.members[i]!, amount: ILS }, NOW);
+    if (submit) await transfers.apply(t.id, 'submit', NOW);
+    return t;
+  }
+  /** The transfer as an attempt that ended after its journal and before the settle left it. */
+  async function posted(x: Started, i: number) {
+    const t = await opened(x, i);
+    const [master, wallet] = [await accounts.institutionAccount(x.institutionId, 'ILS'), await accounts.memberAccount(x.members[i]!, 'wallet', 'ILS')];
+    return ledger.post({ idempotencyKey: `${x.key(i)}:settle`, kind: 'allowance', transferId: t.id, effectiveAt: NOW, postings: [{ accountId: master, currency: 'ILS', amountMinor: ILS.minor }, { accountId: wallet, currency: 'ILS', amountMinor: -ILS.minor }] });
+  }
+  const runOf = async (x: Started) => (await db.query<{ status: string; failures: number }>('select status, failures from org.allowance_run where workflow_id = $1', [x.wf])).rows[0]!;
+  const rowsOf = async (x: Started) =>
+    (await db.query<{ member_party_id: string; status: string; error: string | null; journal_id: string | null }>('select member_party_id, status, error, journal_id from org.allowance_payment where workflow_id = $1', [x.wf])).rows
+      .map((r) => [x.members.indexOf(r.member_party_id), r.status, r.error] as const)
+      .sort((a, b) => a[0] - b[0]);
+  const legs = async (x: Started) => Promise.all(x.members.map(async (_m, i) => (await transfers.byKey(x.key(i)))?.state));
+  /** What the ledger moved to the run's students. */
+  const moved = async (x: Started) =>
+    BigInt((await db.query<{ total: string }>(`select coalesce(sum(p.amount_minor), 0)::text as total from ledger.posting p join ledger.journal j on j.id = p.journal_id where starts_with(j.idempotency_key, $1) and p.amount_minor > 0`, [`${x.wf}:`])).rows[0]!.total);
+  const sent = async (x: Started) => (await db.query<{ payload: Record<string, unknown> }>(`select payload from ops.outbox where type = 'allowance.run.completed' and payload->>'workflowId' = $1`, [x.wf])).rows.map((r) => r.payload);
+  const snapshot = async (x: Started) =>
+    [
+      (await db.query('select member_party_id, status, error, updated_at from org.allowance_payment where workflow_id = $1 order by member_party_id', [x.wf])).rows,
+      (await db.query(`select (select count(*) from ops.transfer_event)::int as events, (select count(*) from ops.outbox)::int as outbox, (select count(*) from ledger.journal)::int as journals`)).rows,
+      (await db.query('select status, failures, completed_at from org.allowance_run where workflow_id = $1', [x.wf])).rows,
+    ] as const;
+  const counted = (x: Started, status: string, paid: number, failures: number) => [{ institutionId: x.institutionId, workflowId: x.wf, status, paid: String(paid), failures: String(failures), total: { minor: String(ILS.minor * BigInt(paid)), currency: 'ILS' } }];
+
+  it('stopped before the first payment: the run closes failed with every student counted, nothing moves, ONE event', async () => {
+    const x = await started();
+    expect(await take()).toEqual({ paid: 0, notSent: 0, closed: [x.wf] });
+    expect(await runOf(x)).toEqual({ status: 'failed', failures: 3 });
+    expect(await rowsOf(x)).toEqual([]);
+    expect(await moved(x)).toBe(0n);
+    expect(await sent(x)).toEqual(counted(x, 'failed', 0, 3));
+  });
+
+  it('stopped between two payments: what has a journal is recorded paid, what has none ends unsent, the rest is counted; a second pass changes nothing', async () => {
+    const x = await started(5);
+    await paidFully(x, 0);
+    await posted(x, 1);
+    await opened(x, 2);
+    await opened(x, 3, false);
+    expect(await take()).toEqual({ paid: 1, notSent: 2, closed: [x.wf] });
+    expect(await rowsOf(x)).toEqual([[0, 'paid', null], [1, 'paid', null], [2, 'failed', 'run_stopped'], [3, 'failed', 'run_stopped']]);
+    expect(await legs(x)).toEqual(['settled', 'settled', 'failed', 'failed', undefined]);
+    expect((await transfers.byKey(x.key(2)))!.failureCode).toBe(RUN_STOPPED);
+    expect(await runOf(x)).toEqual({ status: 'failed', failures: 3 });
+    expect(await moved(x)).toBe(2n * ILS.minor);
+    expect(await sent(x)).toEqual(counted(x, 'failed', 2, 3));
+    const after = await snapshot(x);
+    expect(await take()).toEqual({ paid: 0, notSent: 0, closed: [] });
+    expect(await snapshot(x)).toEqual(after);
+  });
+
+  it('stopped after the last payment and before the close: the run closes completed, and the ledger holds the paid count', async () => {
+    const x = await started();
+    await paidFully(x, 0);
+    await x.send(1);
+    await posted(x, 2);
+    expect(await take()).toEqual({ paid: 2, notSent: 0, closed: [x.wf] });
+    expect(await runOf(x)).toEqual({ status: 'completed', failures: 0 });
+    expect(await legs(x)).toEqual(['settled', 'settled', 'settled']);
+    const rows = await db.query('select 1 from org.allowance_payment p join ledger.journal j on j.id = p.journal_id and j.idempotency_key = p.transfer_key || $2 where p.workflow_id = $1', [x.wf, ':settle']);
+    expect(rows.rowCount).toBe(3);
+    expect(await moved(x)).toBe(3n * ILS.minor);
+    expect(await sent(x)).toEqual(counted(x, 'completed', 3, 0));
+  });
+
+  it('a run younger than an attempt may take is left; a new attempt resets the age', async () => {
+    const x = await started(1);
+    await opened(x, 0);
+    expect(await take(new Date(LATER.getTime() - 1))).toEqual({ paid: 0, notSent: 0, closed: [] });
+    expect(await legs(x)).toEqual(['submitted']);
+    ledgerClock = LATER;
+    expect(await ledgerActs.startRun(x.p)).toBe(1);
+    expect(await take()).toEqual({ paid: 0, notSent: 0, closed: [] });
+    expect(await runOf(x)).toMatchObject({ status: 'running' });
+    expect(await take(new Date(LATER.getTime() + ALLOWANCE_ATTEMPT_STALE_MS))).toMatchObject({ closed: [x.wf] });
+  });
+
+  it('a run with no attempt marker is aged by its own start', async () => {
+    const x = await started(1);
+    const wf = workflowId(x.scheduleId, '2026-12-17');
+    await db.query(`insert into org.allowance_run (workflow_id, schedule_id, run_date, status, member_count, total_minor, currency, started_at) values ($1, $2, '2026-12-17', 'running', 1, 20000, 'ILS', $3)`, [wf, x.scheduleId, NOW]);
+    expect((await take(new Date(LATER.getTime() - 1))).closed).not.toContain(wf);
+    expect((await take()).closed).toContain(wf);
+  });
+
+  it('the attempt the pass took starts no payment after it, and an earlier attempt neither: that one leaves its transfer to the later start', async () => {
+    const x = await started(2);
+    ledgerClock = LATER;
+    const second = await ledgerActs.startRun(x.p);
+    await take(new Date(LATER.getTime() + ALLOWANCE_ATTEMPT_STALE_MS));
+    for (const [i, by] of [[0, second], [1, x.attempt]] as const) await expect(x.send(i, by)).rejects.toBeInstanceOf(AttemptSuperseded);
+    expect(await legs(x)).toEqual(['failed', 'submitted']);
+    expect(await moved(x)).toBe(0n);
+    expect(await runOf(x)).toEqual({ status: 'failed', failures: 2 });
+  });
+
+  it('a transfer posted after its attempt was refused is never failed by that attempt', async () => {
+    const x = await started(1);
+    await take();
+    // The journal arrives between the refused posting and what the attempt does about it.
+    const racing = Object.assign(Object.create(db) as TestDatabase, {
+      transaction: <T,>(fn: Parameters<TestDatabase['transaction']>[0]) =>
+        (db.transaction(fn) as Promise<T>).catch(async (e: unknown) => {
+          if (e instanceof AttemptSuperseded) {
+            const t = (await transfers.byKey(x.key(0)))!;
+            const [master, wallet] = [await accounts.institutionAccount(x.institutionId, 'ILS'), await accounts.memberAccount(x.members[0]!, 'wallet', 'ILS')];
+            await ledger.post({ idempotencyKey: `${x.key(0)}:settle`, kind: 'allowance', transferId: t.id, effectiveAt: NOW, postings: [{ accountId: master, currency: 'ILS', amountMinor: ILS.minor }, { accountId: wallet, currency: 'ILS', amountMinor: -ILS.minor }] });
+          }
+          throw e;
+        }),
+    });
+    const acting = new PostgresAllowanceActivities(racing, new PostgresLedger(racing), accounts, new ApprovalService(db), transfers, new InstitutionCredit(db, new ApprovalService(db), new AuditService(db), new KybGate(new InstitutionKyb(db, new ApprovalService(db), new AuditService(db)))), () => NOW);
+    await expect(acting.payMember(x.wf, x.key(0), x.members[0]!, ILS, x.attempt)).rejects.toBeInstanceOf(AttemptSuperseded);
+    expect(await legs(x)).toEqual(['submitted']);
+    expect(await moved(x)).toBe(ILS.minor);
+  });
+
+  it('a later start of the same date: an ended payment stays ended with nothing posted, a student with none is paid once', async () => {
+    const x = await started(2);
+    await opened(x, 0);
+    await take();
+    ledgerClock = LATER;
+    const second = await ledgerActs.startRun(x.p);
+    await expect(x.send(0, second)).rejects.toBeInstanceOf(PaymentRejected);
+    expect(await x.send(1, second)).toMatchObject({ status: 'paid' });
+    expect(await legs(x)).toEqual(['failed', 'settled']);
+    expect(await moved(x)).toBe(ILS.minor);
+    // That start stopped too: it is closed again, and the run keeps its one event.
+    await take(new Date(LATER.getTime() + ALLOWANCE_ATTEMPT_STALE_MS));
+    expect(await runOf(x)).toMatchObject({ status: 'failed' });
+    expect(await sent(x)).toHaveLength(1);
+  });
+
+  it('a transfer the pass ends between its create and its submit is not sent: the attempt ends superseded', async () => {
+    const x = await started(1);
+    const racing = Object.create(transfers) as TransferService;
+    racing.apply = async (id, event, at, extra) => {
+      if (event === 'submit') await take();
+      return transfers.apply(id, event, at, extra);
+    };
+    const acting = new PostgresAllowanceActivities(db, ledger, accounts, new ApprovalService(db), racing, new InstitutionCredit(db, new ApprovalService(db), new AuditService(db), new KybGate(new InstitutionKyb(db, new ApprovalService(db), new AuditService(db)))), () => NOW);
+    await expect(acting.payMember(x.wf, x.key(0), x.members[0]!, ILS, x.attempt)).rejects.toBeInstanceOf(AttemptSuperseded);
+    expect(await legs(x)).toEqual(['failed']);
+    expect(await moved(x)).toBe(0n);
+  });
+
+  it('a row beyond the last start\'s member count is counted: an ended payment of a student it did not list keeps the run failed', async () => {
+    const x = await started(2);
+    await opened(x, 1);
+    await db.query(`update org.member set status = 'removed' where institution_id = $1 and member_party_id = $2`, [x.institutionId, x.members[1]!]);
+    ledgerClock = LATER;
+    const again = await preview(ledgerActs, x.scheduleId, DATE);
+    expect(again.memberCount).toBe(1);
+    const second = await ledgerActs.startRun(again);
+    await x.send(0, second);
+    await take(new Date(LATER.getTime() + ALLOWANCE_ATTEMPT_STALE_MS));
+    expect(await runOf(x)).toEqual({ status: 'failed', failures: 1 });
+    expect(await sent(x)).toMatchObject([{ paid: '1', failures: '1' }]);
+  });
+
+  it('a run another pass closed between the read and the lock is left as it is', async () => {
+    const x = await started(1);
+    const racing = Object.assign(Object.create(db) as TestDatabase, {
+      transaction: async <T,>(fn: Parameters<TestDatabase['transaction']>[0]) => {
+        await db.query(`update org.allowance_run set status = 'completed' where workflow_id = $1`, [x.wf]);
+        return db.transaction(fn) as Promise<T>;
+      },
+    });
+    expect((await take(LATER, 50, { db: racing })).closed).toEqual([]);
+    expect(await runOf(x)).toEqual({ status: 'completed', failures: 0 });
+    expect(await sent(x)).toEqual([]);
+  });
+
+  it('a per-diem run is not taken by this pass, and a per-diem leg is never ended by it', async () => {
+    const s = await school();
+    const a = await student(s);
+    await begin(s);
+    expect((await take()).closed).not.toContain(s.wf);
+    expect(await runRow(s)).toMatchObject({ status: 'running' });
+    const x = await started(1);
+    await transfers.create({ idempotencyKey: x.key(0), kind: 'allowance', toPartyId: x.members[0]!, amount: ILS, note: creditNote(a.enrolment, s.home) }, NOW);
+    expect(await take()).toMatchObject({ notSent: 0, closed: [x.wf] });
+    expect(await legs(x)).toEqual(['created']);
+  });
+
+  it('oldest first within the limit, and a run that fails to close never stops the others: the error is raised after the pass', async () => {
+    const [one, two] = [await started(1), await started(1)];
+    await db.query('update org.allowance_run set started_at = $2 where workflow_id = $1', [two.wf, new Date(NOW.getTime() - 1)]);
+    expect((await take(LATER, 1)).closed).toEqual([two.wf]);
+    const three = await started(1);
+    let first = true;
+    const flaky = Object.assign(Object.create(db) as TestDatabase, {
+      transaction: async <T,>(fn: Parameters<TestDatabase['transaction']>[0]) => {
+        if (first) {
+          first = false;
+          throw new Error('connection reset');
+        }
+        return db.transaction(fn) as Promise<T>;
+      },
+    });
+    await expect(take(LATER, 50, { db: flaky })).rejects.toThrow('connection reset');
+    expect([(await runOf(one)).status, (await runOf(three)).status].sort()).toEqual(['failed', 'running']);
   });
 });
