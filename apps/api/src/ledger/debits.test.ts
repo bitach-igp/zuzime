@@ -246,6 +246,9 @@ const LISTED: readonly Row[] = [
   ['apps/api/src/p2p/send.ts', 'post', 'releaseKey(workflowId)', '~pending fx_position', 'setAside'],
   ['apps/api/src/wallet/closure.ts', 'post', 'refundSettleKey(t.idempotencyKey)', '~pending wallet fx_position', 'paidRefund'],
   ['apps/api/src/wallet/closure.ts', 'post', '`${holdKey(t.idempotencyKey)}:reversal`', 'pending', 'setAside'],
+  // A refund finance ended by hand (T-2133): paid out of its set-aside, or the set-aside given back.
+  ['apps/api/src/wallet/closure.ts', 'post', 'refundSettleKey(refund.idempotencyKey)', '~pending fx_position', 'setAside'],
+  ['apps/api/src/wallet/closure.ts', 'post', '`${holdKey(refund.idempotencyKey)}:reversal`', 'pending', 'setAside'],
   ['apps/api/src/wallet/load-closed.ts', 'post', 'closedKey(workflowId)', 'partner_settlement', 'system'],
   ['apps/api/src/wallet/load-closed.ts', 'post', 'settleKey(refundTransfer.idempotencyKey)', '~suspense', 'system'],
   ['apps/api/src/wallet/loads.ts', 'post', 'settleKey(workflowId)', '~partner_settlement fx_position', 'system'],

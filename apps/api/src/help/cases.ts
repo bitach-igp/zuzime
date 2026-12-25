@@ -121,7 +121,7 @@ function findCard(run: string): { from: number; to: number; last4: string } | un
 }
 
 /** A card number is cut to its last 4, and every digit written after it is hidden: an expiry or a security code follows a card. */
-function maskCards(text: string): string {
+export function maskCards(text: string): string {
   for (const run of text.matchAll(DIGIT_RUN)) {
     const card = findCard(run[0]);
     if (card) return `${text.slice(0, run.index + card.from)}****${card.last4}${text.slice(run.index + card.to).replace(/\p{Nd}/gu, '*')}`;
