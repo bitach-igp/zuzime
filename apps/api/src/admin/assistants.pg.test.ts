@@ -3,17 +3,23 @@
 // the other is seen waiting for it (bounded, never slept for); then both run on. PGlite is one connection and cannot overlap them.
 // Runs only when TEST_PG_URL (owner: seeds, the wait, the reads) and TEST_PG_URL_APP (`club_app`: the services under test) both name a
 // migrated Postgres 16. Every party, client and key is random per run.
+// T-2172 (TST-AGT-006, TST-ADM-005): an approval and a block take turns: money moves and the proposal reads approved, or neither; an
+// audit write that fails rolls the whole end back.
 import { randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SignJWT, generateKeyPair, type CryptoKey } from 'jose';
-import { uuidv7 } from '@zuz/domain';
+import { money, uuidv7 } from '@zuz/domain';
 import { AuditService } from '../audit/service.ts';
+import { StaticFlags } from '../billing/capabilities.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
+import { IntentService, intentKey } from '../intents/service.ts';
 import { McpTokenValidator, type AuthResult } from '../mcp/auth.ts';
 import { CimdRegistry } from '../mcp/cimd.ts';
 import { endGrantsFor, revokeGrant } from '../oauth/grants.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
+import { makeRequest } from '../test-http.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
+import { TransferService } from '../transfers/service.ts';
 import { AssistantClientAdmin, type AssistantClient } from './assistants.ts';
 
 const ownerUrl = process.env['TEST_PG_URL'];
@@ -179,5 +185,67 @@ run('a block, a revocation, a closure and an assistant call take turns on real P
     expect(first).toMatchObject({ status: 'fulfilled', value: { status: 'blocked' } });
     expect(second).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
     expect([await entriesOf(one), await entriesOf(two)]).toEqual([['agent.client.block'], []]);
+  });
+
+  /** A connected member with a pending send of that grant, and no transfer under its key yet. */
+  async function proposed() {
+    const c = await connected();
+    const intentId = uuidv7();
+    await owner.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, 'p2p', $4, 'pending', $5)`, [intentId, c.grantId, c.partyId, JSON.stringify({ toPartyId: uuidv7(), amount: { minor: '100', currency: 'ILS' } }), new Date(NOW.getTime() + 3_600_000)]);
+    const state = async () => ({
+      grant: (await owner.query<{ status: string }>('select status from agent.grant where id = $1', [c.grantId])).rows[0]!.status,
+      proposal: (await owner.query<{ status: string }>('select status from agent.pending_intent where id = $1', [intentId])).rows[0]!.status,
+      transfers: (await owner.query('select 1 from ops.transfer where idempotency_key = $1', [intentKey(intentId)])).rows.length,
+    });
+    return { ...c, intentId, state };
+  }
+  type Proposed = Awaited<ReturnType<typeof proposed>>;
+  /** The member's approval, its send being the transfer under the intent's key. */
+  const approve = (c: Proposed) => (db: Database) => {
+    const transfers = new TransferService(db);
+    const send = async () => void (await transfers.create({ idempotencyKey: intentKey(c.intentId), kind: 'p2p', fromPartyId: c.partyId, toPartyId: uuidv7(), amount: money(100n, 'ILS') }, NOW));
+    return new IntentService(db, transfers, { isFresh: async () => true } as never, { p2p: { send } } as never, new StaticFlags(undefined, { 'p2p.enabled': true }))
+      .approve(makeRequest({ method: 'POST', path: '/intents/x/approve', headers: { 'X-Step-Up': 't' }, principal: { partyId: c.partyId, sessionId: 's' } as never, now: NOW }), c.intentId, 'k')
+      .then(
+        (r) => r.intent.status as string,
+        (e: { code: string }) => e.code,
+      );
+  };
+  const block = (c: Proposed) => (db: Database) => admin(db).block(c.clientId, 'Reported', staff, newKey(), NOW);
+
+  it('a block first: the approval waits for it, is refused and moves no money', async () => {
+    const c = await proposed();
+    const [blocked, approved] = await turns(block(c), approve(c), /^update agent\.pending_intent/, '%insert into ops.transfer%');
+    expect(blocked).toMatchObject({ status: 'fulfilled', value: { status: 'blocked' } });
+    expect(approved).toEqual({ status: 'fulfilled', value: 'IDEMPOTENCY_CONFLICT' });
+    expect(await c.state()).toEqual({ grant: 'revoked', proposal: 'rejected', transfers: 0 });
+  });
+
+  it('an approval first: the block waits for its transfer and leaves it to be finished as approved', async () => {
+    const c = await proposed();
+    const [approved, blocked] = await turns(approve(c), block(c), /insert into ops\.transfer \(/, '%order by id for update%');
+    expect(approved).toEqual({ status: 'fulfilled', value: 'approved' });
+    expect(blocked).toMatchObject({ status: 'fulfilled', value: { status: 'blocked', activeGrants: 0 } });
+    expect(await c.state()).toEqual({ grant: 'revoked', proposal: 'approved', transfers: 1 });
+  });
+
+  it.each(['a block', 'a revocation'])('an audit write that fails rolls %s back: the grant stays active and the proposal pending', async (how) => {
+    const c = await proposed();
+    const refusing: Database = {
+      query: (t, p) => appDb.query(t, p),
+      transaction: (fn) =>
+        appDb.transaction((tx) =>
+          fn({
+            query: async <R,>(t: string, p?: readonly unknown[]): Promise<QueryResult<R>> => {
+              if (/insert into audit\.entry/.test(t)) throw new Error('injected');
+              return tx.query<R>(t, p);
+            },
+          }),
+        ),
+    };
+    const ending = how === 'a block' ? block(c)(refusing) : revokeGrant(refusing, new AuditService(refusing), { grantId: c.grantId, partyId: c.partyId, by: staff, reason: 'Asked' }, NOW);
+    await expect(ending).rejects.toThrow('injected');
+    expect(await c.state()).toEqual({ grant: 'active', proposal: 'pending', transfers: 0 });
+    expect((await owner.query<{ status: string }>('select status from agent.client where client_id = $1', [c.clientId])).rows[0]!.status).toBe('active');
   });
 });

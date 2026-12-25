@@ -1402,6 +1402,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2061](T-2061.md) | WAL | A load says when its quote is spent, and a load quote names its member (after T-2060; reviewer-money) | REQ-WAL-006, REQ-FX-002 | phase 1 · CODED 2026-12-25 (#1576); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2062](T-2062.md) | WAL | The app adds money at the quote the member saw (after T-2061; reviewer-money) | REQ-WAL-006, REQ-FX-002, REQ-WAL-002 | phase 1 · CODED 2026-12-25 (#1582); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2064](T-2064.md) | PAY | Contract and runbook text matches the code, and a closed account's read is tested (after T-2062; reviewer-money) | REQ-PO-002, REQ-WAL-006, REQ-INS-022 | phase 1 · CODED 2026-12-25 (#1591); the review is owed. Was: SLICED 2026-12-25. |
+| [T-2065](T-2065.md) | UX | The account screen keeps the sends and a held one's cancel when the list of accounts cannot be read (after T-2057; reviewer-money) | REQ-WAL-008, REQ-PAY-003 | phase 1 · CODED 2026-12-25 (#1592); the review is owed. Was: SLICED 2026-12-25. |
 | [T-2102](T-2102.md) | PO | An institution's payout goes to the payout account that is verified when it is sent (after T-2026; reviewer-money) | REQ-INS-012, REQ-PO-002 | phase 1 · BUILT 2026-12-24 (#1519). |
 | [T-2103](T-2103.md) | INS | A purse payment of a fee is decided under the fee's lock, and one that is refused ends its transfer (after T-2012; reviewer-money) | REQ-INS-006, REQ-INS-023, REQ-LED-001 | phase 1 · BUILT 2026-12-24 (#1533). |
 | [T-2105](T-2105.md) | INS | Each US fee has a provider collection of its own, so two fees of one payer have two payment pages (after T-2002; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1532). |
@@ -1450,4 +1451,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2183](T-2183.md) | PLT | Four test suites say the same thing on every run (reviewer) | REQ-ADM-005, REQ-NOT-001 | BUILT 2026-12-25 (#1589). |
 | [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-25 (#1586). |
 | [T-2132](T-2132.md) | WAL | A closing member's refund that the provider cannot make goes to finance as a case (reviewer-money) | REQ-WAL-005, REQ-ADM-005 | BUILT 2026-12-25 (#1596). |
+| [T-2172](T-2172.md) | AGT | Ending an assistant's access ends its open proposals in the same step (reviewer-money) | REQ-AGT-001, REQ-AGT-006, REQ-ADM-005 | BUILT 2026-12-25 (#1598). |
+| [T-2174](T-2174.md) | NOT | A process starts only when its message provider has every template that process can send (reviewer-money) | REQ-NOT-001, REQ-AUTH-008 | BUILT 2026-12-25 (#1597). |
 | [T-2141](T-2141.md) | CRD | A new virtual card in place of a closed one waits out the 24-hour recovery hold (reviewer-money) | REQ-AUTH-003, REQ-CRD-001, REQ-CRD-004 | BUILT 2026-12-25 (#1594). |
+| [T-2205](T-2205.md) | OPS | The store declarations of the qualification features come before their flags (after T-2128, T-2129, T-2200; reviewer) | — | BUILT 2026-12-25 (#1599). |

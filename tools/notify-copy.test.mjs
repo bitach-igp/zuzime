@@ -92,8 +92,8 @@ test('a map over 8192 bytes exits 1', () => {
   assert.equal(run(['--target', 'eum-sms'], sms('x'.repeat(8192)), NO_MAILS).code, 1);
   // The push map has no limit of its own in the configuration.
   assert.equal(run(['--target', 'expo'], sms('x'.repeat(8192)), NO_MAILS).code, 0);
-  // The number is the configuration's own.
-  const load = (json) => loadApiConfig({ ...env, ...BINDINGS.ses.env, STAFF_ALERT_EMAIL: undefined, SES_TEMPLATES: json });
+  // The number is the configuration's own. The channel stays on the simulator, where the map is read but no template name is asked for.
+  const load = (json) => loadApiConfig({ ...env, ...BINDINGS.ses.env, PROVIDER_NOTIFY_EMAIL: 'sim', STAFF_ALERT_EMAIL: undefined, SES_TEMPLATES: json });
   const json = (bytes) => JSON.stringify({ 'a.b': sized(bytes).templates['a.b'].email });
   assert.doesNotThrow(() => load(json(8192)));
   assert.throws(() => load(json(8193)), /8193 bytes, over the 8192/);
