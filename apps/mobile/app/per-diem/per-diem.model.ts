@@ -9,9 +9,10 @@
 // with a held one's cancel. A failed list of sends is that section's own; a funder's screen never asks for it.
 import { fromWire, type Money } from '@zuz/domain';
 import { definiteRefusal, errorIs, problemOf, type FeeAuthorizationApi, type FundedPerDiem, type MyPerDiem, type PerDiemApi, type PerDiemCard, type PerDiemFunderView, type PerDiemReport, type PerDiemSend, type PerDiemSendApi } from '../../src/api.ts';
-import type { CopyKey } from '../../src/i18n.ts';
+import type { CopyKey, Locale } from '../../src/i18n.ts';
 import { createStore, type Store } from '../../src/model.ts';
 import { href, type Router } from '../../src/navigation.ts';
+import { holdProblem } from '../../src/refusals.ts';
 
 export type PerDiemMode = 'loading' | 'ready' | 'unavailable' | 'off' | 'missing' | 'error';
 export type PerDiemCardStatus = PerDiemCard['status'] | 'none';
@@ -79,6 +80,8 @@ export interface PerDiemState {
   funderError?: CopyKey | undefined;
   notice?: CopyKey | undefined;
   error?: CopyKey | undefined;
+  /** The values of `error`'s sentence, where it has any: the end of a recovery hold. */
+  errorVars?: Record<string, string> | undefined;
   /** T-1739: `p2p.enabled` as the capabilities answered; no answer is off. */
   p2p?: boolean | undefined;
   sends?: PerDiemSendList | undefined;
@@ -97,6 +100,8 @@ export interface PerDiemDeps {
   newKey: () => string;
   enrolmentId: string | undefined;
   homeHref?: string;
+  /** The language the end of a recovery hold is written in; the app always gives it. */
+  locale?: Locale;
   /** T-1538: what the fee authorization entry row needs (member mode only): whether `billing.monthlyFee` is on, and the read that tells a live authorization. */
   fee?: { feeAuthorization: FeeAuthorizationApi; flagOn: () => Promise<boolean> };
   /** T-1739: the sends of this account and whether one may be started (member mode only). */
@@ -383,7 +388,7 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
     const intent = `${id}:${status}`;
     if (last !== intent) pending.clear();
     last = intent;
-    store.patch({ busy: true, error: undefined, notice: undefined });
+    store.patch({ busy: true, error: undefined, errorVars: undefined, notice: undefined });
     try {
       const card = await deps.perDiem.setCardStatus(id, status, keyFor(intent));
       cardSeq++;
@@ -392,6 +397,12 @@ export function createPerDiemModel(deps: PerDiemDeps): PerDiemModel {
       store.patch({ card: card.status, cardError: undefined, busy: false, needsStepUp: false, notice });
     } catch (e) {
       if (errorIs(e, { code: 'STEP_UP_REQUIRED' }) || isCeremonyRefused(e)) return store.patch({ busy: false, needsStepUp: true });
+      // T-2123: an unfreeze waits out a recovery hold. The refusal is definite: a later try is a new request.
+      const hold = holdProblem(e, deps.locale ?? 'en');
+      if (hold) {
+        pending.delete(intent);
+        return store.patch({ busy: false, needsStepUp: false, error: hold.key, errorVars: hold.vars });
+      }
       // A definite refusal is final for that intent: its key is spent, a retry is a new request.
       if (errorIs(e, { code: 'NOT_FOUND' }) || errorIs(e, { code: 'VALIDATION_FAILED' }) || isOff(e)) pending.delete(intent);
       if (isOff(e)) return store.patch({ mode: 'off', busy: false, ...noAmounts });
