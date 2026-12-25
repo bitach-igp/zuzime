@@ -2834,7 +2834,7 @@ describe('a finished flow has one way out: Done and the header back are the same
     }],
     ['card activated', [HOME, '/card', '/card/activate'], 'flow-done', '/card', async () => {
       const { ActivateCardView } = await import('./card/activate.tsx');
-      const model = await still({ mode: 'ready', busy: false, last4: '', notice: 'card.activate.done' }, { selected: () => undefined });
+      const model = await still({ mode: 'ready', cards: [], busy: false, last4: '', notice: 'card.activate.done' }, { selected: () => undefined });
       return () => <ActivateCardView model={model} />;
     }],
     ['card reported', [HOME, '/card', '/card/lost'], 'flow-done', '/card', async () => {
@@ -2960,7 +2960,7 @@ const HELD: [route: string, at: string, screen: Held][] = [
   ['fund/auto-reload', '/fund/auto-reload', { view: view(() => import('./fund/auto-reload.tsx'), 'AutoReloadView'), ready: { mode: 'ready', purse: 'USD', accounts: [], thresholdText: '', targetText: '', method: 'card', savedMethods: [], enabled: false, busy: false }, writes: { 'saving the rule': { busy: true } } }],
   ['convert/index', '/convert', { view: view(() => import('./convert/index.tsx'), 'ConvertView'), ready: { mode: 'ready', from: 'USD', amountText: '1', accounts: [], busy: false }, writes: { 'a conversion': { busy: true, converting: true } }, reads: { 'a quote': { busy: true } } }],
   ['payout/new', '/payout/new', { view: view(() => import('./payout/new.tsx'), 'NewPayoutView'), ready: { mode: 'ready', form: { holderName: '', iban: '', amountText: '', reference: '' }, errors: {}, busy: false, review: { holderName: 'n', iban: 'i', reference: 'r', amount: money(100n) } }, extra: () => ({ warnings: () => [] }), writes: { 'a payout': { busy: true } } }],
-  ['card/activate', '/card/activate', { view: view(() => import('./card/activate.tsx'), 'ActivateCardView'), ready: { mode: 'ready', cards: [card], last4: '0003', busy: false }, extra: () => cardModel, writes: { 'an activation': { busy: true } } }],
+  ['card/activate', '/card/activate', { view: view(() => import('./card/activate.tsx'), 'ActivateCardView'), ready: { mode: 'ready', cards: [{ ...card, type: 'physical', status: 'inactive' }], last4: '0003', busy: false }, extra: () => cardModel, writes: { 'an activation': { busy: true } } }],
   ['card/controls', '/card/controls', { view: view(() => import('./card/controls.tsx'), 'CardControlsView'), ready: { mode: 'ready', cards: [card], busy: false }, extra: () => cardModel, writes: { 'a control': { busy: true } } }],
   ['card/lost', '/card/lost', { view: view(() => import('./card/lost.tsx'), 'LostCardView'), ready: { mode: 'ready', cards: [card], busy: false }, extra: () => cardModel, writes: { 'a report or a freeze': { busy: true } } }],
   ['card/physical', '/card/physical', {

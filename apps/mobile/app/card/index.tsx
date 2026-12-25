@@ -4,6 +4,7 @@ import { useContext, useEffect, useMemo } from 'react';
 import { Platform, StyleSheet, View } from 'react-native';
 import { uuidv7 } from '@zuz/domain';
 import { useApi } from '../../src/api.ts';
+import { onAppActive } from '../../src/app-active.ts';
 import { Badge, Banner, Button, Card, EmptyState, ListRow, Screen, SectionTitle, Skeleton, Txt } from '../../src/components/index.ts';
 import { CONSENT_HREF, ConsentGateContext } from '../../src/consent.ts';
 import { useDevice } from '../../src/device.ts';
@@ -61,7 +62,10 @@ export function CardHomeView({ model }: { model: CardModel }) {
   // The same for a new card (T-1778).
   useStore(model.asks);
   const landed = model.newCardLanded();
-  useEffect(() => void model.load(), [model, late, landed]);
+  // Opening the screen, also on the way back from another one, reads the cards; so does an answer that arrived meanwhile.
+  useEffect(() => void model.load(), [model, late]);
+  useEffect(() => void (landed && model.load()), [model, landed]);
+  useEffect(() => onAppActive(() => void model.refresh()), [model]);
   useEffect(
     () => () => {
       if (lateReport.get().answer) lateReport.set({});
