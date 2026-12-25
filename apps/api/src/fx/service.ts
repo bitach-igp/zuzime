@@ -24,6 +24,7 @@
 import { add, applyBps, DomainError, fromWire, isUuidShape, money, sub, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
 import { applyRate, FxError, RATE_SCALE, type FxConversion, type FxPort, type FxQuote } from '@zuz/ports';
 import { AuditService } from '../audit/service.ts';
+import type { CeremonyRateLimiter } from '../auth/rate-limit.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { MembershipService } from '../billing/memberships.ts';
 import { DEFAULT_FX_MARKUP_BPS, type PlanService } from '../billing/plans.ts';
@@ -35,6 +36,7 @@ import type { PostgresLedger } from '../ledger/post.ts';
 import type { Transfer, TransferService } from '../transfers/service.ts';
 import { settleKey } from '../transfers/journal-keys.ts';
 import { assertMayLoad, CANNOT_LOAD } from '../wallet/load-permission.ts';
+import { MAX_MINOR, tooLarge } from '../wallet/load-pricing.ts';
 import { anyClosed } from '../wallet/member-closed.ts';
 import { closedKeySubject } from '../wallet/per-diem-send-store.ts';
 import type { RateService } from './rates.ts';
@@ -42,6 +44,9 @@ import type { RateService } from './rates.ts';
 export const FX_FLAG = 'fx.enabled';
 export const FX_JOURNAL_KIND = 'fx';
 export const QUOTE_TTL_MS = 30_000;
+/** New quotes a minute for each caller (T-2060), and the bucket they are counted in. */
+export const QUOTES_PER_MINUTE = 30;
+const QUOTE_BUCKET = 'fx.quote_rate_bucket';
 /** Why a hedged conversion is unresolved: the vendor gave no definite answer; nothing to price a settlement from; or the replay itself threw (a fill may exist). */
 const SUMMARY: Record<UnclearReason, (transferId: string, provider: string) => string> = {
   vendor_unanswered: (id, provider) => `Conversion ${id} asked of ${provider} and unanswered; the reserve is held until a definite vendor answer`,
@@ -158,6 +163,8 @@ interface Deps {
   memberships: MembershipService;
   plans: PlanService;
   flags: FeatureFlags;
+  /** Counts new quotes by caller (T-2060); absent, they are not counted. */
+  rate?: Pick<CeremonyRateLimiter, 'checkKey'>;
 }
 
 /** 3_710_000n → "3.710000". */
@@ -245,6 +252,7 @@ export class FxService {
     const prior = await this.quoteByKey(partyId, key);
     if (prior) return view(sameUse(prior, loadFor));
     const { from, to } = parse(body);
+    await this.d.rate?.checkKey(partyId, QUOTE_BUCKET, now, 'Too many quotes in a minute; try again shortly', undefined, QUOTES_PER_MINUTE);
     if (loadFor === undefined) {
       const purse = (await this.d.accounts.purses(partyId)).find((p) => p.currency === from.currency)!;
       if (purse.available.minor < from.minor) throw notEnough({ available: purse.available.minor.toString(), currency: from.currency });
@@ -253,6 +261,7 @@ export class FxService {
     // The club rate, or PROVIDER_UNAVAILABLE when none is valid now (REQ-FX-004): nothing is guessed.
     const rate = await this.d.rates.rateFor(from.currency, to, now);
     const gross = money(applyRate(from.minor, rate.rateScaled), to);
+    if (gross.minor > MAX_MINOR) throw tooLarge();
     const markup = applyBps(gross, markupBps);
     const quote: FxQuote = { quoteId: `cq_${uuidv7(now)}`, from, to, rateScaled: rate.rateScaled, markupBps, total: sub(gross, markup), markup, expiresAt: new Date(now.getTime() + QUOTE_TTL_MS).toISOString() };
     await this.d.db.query(
@@ -1155,6 +1164,7 @@ function parse(body: unknown): { from: Money; to: Currency } {
     throw new DomainError('VALIDATION_FAILED', 'from must be { minor, currency } in USD or ILS');
   }
   if (from.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'Amount must be positive');
+  if (from.minor > MAX_MINOR) throw tooLarge();
   if (b.to !== 'USD' && b.to !== 'ILS') throw new DomainError('VALIDATION_FAILED', 'to must be USD or ILS');
   if (b.to === from.currency) throw new DomainError('VALIDATION_FAILED', 'Pick a different currency to convert to');
   return { from, to: b.to };
