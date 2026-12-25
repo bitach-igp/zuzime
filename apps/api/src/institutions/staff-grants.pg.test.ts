@@ -1,15 +1,26 @@
 // T-1932 on real Postgres (REQ-INS-020, REQ-ADM-004): an approval, or a proposal, and a removal of the same person run one after the
 // other, in both orders, from both consoles: whichever comes second sees what the first wrote. PGlite is one connection and cannot show it.
+// T-2121: a closure against the second approval of a grant, against an accepted invite and against a self-serve application, in both
+// orders: no closed account keeps an active staff row.
 // Runs only when TEST_PG_URL (owner) and TEST_PG_URL_APP (club_app) name a migrated Postgres 16 (CI's postgres job); elsewhere it is skipped.
+import { createHash, randomBytes } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createMetrics, uuidv7 } from '@zuz/domain';
+import { createMetrics, Secret, uuidv7 } from '@zuz/domain';
 import { InstitutionAdmin } from '../admin/institutions.ts';
 import { ApprovalService } from '../approvals/service.ts';
 import { AuditService } from '../audit/service.ts';
+import { PostgresIdentityRepository } from '../auth/pg-repository.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
+import { generateSigningKey, TokenService } from '../auth/tokens.ts';
+import { createPiiCipher } from '../crypto/pii.ts';
 import type { Database, QueryResult, SqlClient } from '../db.ts';
+import { AccountService } from '../ledger/accounts.ts';
+import { PostgresLedger } from '../ledger/post.ts';
 import { createPgDatabase, type PgDatabase } from '../pg.ts';
 import { roundNames, tagTransaction, waitForLockWait } from '../test-pg-wait.ts';
+import { TransferService } from '../transfers/service.ts';
+import { ClosureService } from '../wallet/closure.ts';
+import { InstitutionApplications } from './application.ts';
 import { StaffDeprovisioner } from './staff-deprovision.ts';
 import { StaffIdpLinks } from './staff-idp-link.ts';
 import { InstitutionTeam } from './team.ts';
@@ -36,7 +47,7 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
   } as unknown as IdentityRepository;
 
   /** The pool; each transaction carries `name`, and the first one to run a statement containing `marker` waits there until released. */
-  const side = (name: string, marker?: string) => {
+  const side = (name: string, marker?: string, who: IdentityRepository = identity) => {
     let release!: () => void;
     let entered!: () => void;
     const gate = new Promise<void>((r) => (release = r));
@@ -62,11 +73,11 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
     };
     const approvals = new ApprovalService(db);
     const audit = new AuditService(db);
-    const team = new InstitutionTeam({ db, identity, approvals, audit, notify: undefined as never, webLinks: undefined as never });
+    const team = new InstitutionTeam({ db, identity: who, approvals, audit, notify: undefined as never, webLinks: undefined as never });
     // Only `remove` is called: the webhook's own parts are never reached.
     const unused = undefined as never;
-    const directory = new StaffDeprovisioner({ db, audit, links: new StaffIdpLinks({ db, audit }), team, tokens: { revokeAll: async () => 0 }, sessions: identity, metrics: createMetrics({ write: () => undefined }), flags: unused, port: unused, mode: unused, directories: unused, notify: unused, now: () => NOW });
-    return { held, release, team, directory, console: new InstitutionAdmin(db, identity, approvals, audit) };
+    const directory = new StaffDeprovisioner({ db, audit, links: new StaffIdpLinks({ db, audit }), team, tokens: { revokeAll: async () => 0 }, sessions: who, metrics: createMetrics({ write: () => undefined }), flags: unused, port: unused, mode: unused, directories: unused, notify: unused, now: () => NOW });
+    return { db, held, release, team, directory, console: new InstitutionAdmin(db, who, approvals, audit) };
   };
   type Side = ReturnType<typeof side>;
 
@@ -220,5 +231,188 @@ run('a removal and a grant of one person on real Postgres (T-1932)', () => {
     expect(a.status).toBe('fulfilled');
     expect(b).toMatchObject({ status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT' } });
     expect((await admin.query('select 1 from org.staff where party_id = $1', [two])).rows).toHaveLength(0);
+  });
+
+  describe('a closure and a grant of the closing person (T-2121)', () => {
+    const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+    let signing: Awaited<ReturnType<typeof generateSigningKey>>;
+    let phones = 0;
+    const real = (db: Database = app) => new PostgresIdentityRepository(db, pii);
+    const sha = (x: string) => createHash('sha256').update(x).digest('hex');
+
+    beforeAll(async () => {
+      signing = await generateSigningKey();
+    });
+
+    /** A real account with no money; with `staff`, also finance's `staff` row at this institution. */
+    const account = async (staff: boolean): Promise<string> => {
+      const partyId = uuidv7();
+      phones += 1;
+      await real(admin).createUser({ partyId, phone: `+97250131${String(1000 + phones)}`, status: 'active', roles: staff ? ['member', 'org_staff'] : ['member'], createdAt: NOW.toISOString() });
+      if (staff) await admin.query(`insert into org.staff (party_id, institution_id, role, active) values ($1, $2, 'staff', true)`, [partyId, INST]);
+      return partyId;
+    };
+    /** The closure service over one side's database, with nothing to refund: no provider is reached. */
+    const closing = (s: Side) => {
+      const identity_ = real(s.db);
+      return new ClosureService({
+        db: s.db,
+        port: undefined as never,
+        ledger: new PostgresLedger(s.db),
+        accounts: new AccountService(s.db, new PostgresLedger(s.db)),
+        transfers: new TransferService(s.db),
+        identity: identity_,
+        audit: new AuditService(s.db),
+        provider: 'simulator',
+        revoker: { revokeForClosure: async () => undefined } as never,
+        tokens: new TokenService(identity_, signing, { issuer: 'https://api.zuz.example', audience: 'https://api.zuz.example' }),
+        approvals: new ApprovalService(s.db),
+      });
+    };
+    const ended = async (party: string) => ({
+      active: (await admin.query('select 1 from org.staff where party_id = $1 and active', [party])).rows.length,
+      open: (await admin.query(`select 1 from ops.approval_request where payload->>'partyId' = $1 and status in ('pending','awaiting_second_approval')`, [party])).rows.length,
+      roles: (await real().findUser(party))!.roles,
+      status: (await real().findUser(party))!.status,
+    });
+    const NOTHING_LEFT = { active: 0, open: 0, roles: ['member'], status: 'closed' };
+    const REFUSED = { status: 'rejected', reason: { code: 'IDEMPOTENCY_CONFLICT', message: "The member's account is closed" } };
+    const CLOSED = { status: 'fulfilled', value: { state: 'closed' } };
+    const names = () => roundNames('t2121', 'first', 'second');
+
+    for (const [which, c] of Object.entries(consoles)) {
+      it(`${which}: the closure first, then the second approval: it waits and is refused`, async () => {
+        const party = await account(true);
+        const gid = await c.propose(side('t2121-setup', undefined, real()), party);
+        const n = names();
+        const first = side(n.first, "set status = 'closed'", real());
+        const second = side(n.second, undefined, real());
+        const [closed, approved] = await race(n, first, () => closing(first).close(party, NOW), () => c.approve(second, party, gid));
+        expect(closed).toMatchObject(CLOSED);
+        expect(approved).toMatchObject(REFUSED);
+        expect(await ended(party)).toEqual(NOTHING_LEFT);
+      });
+
+      it(`${which}: the second approval first, then the closure: it waits and ends the row the approval wrote`, async () => {
+        const party = await account(true);
+        const gid = await c.propose(side('t2121-setup', undefined, real()), party);
+        const n = names();
+        const first = side(n.first, 'insert into org.staff (', real());
+        const second = side(n.second, undefined, real());
+        const [approved, closed] = await race(n, first, () => c.approve(first, party, gid), () => closing(second).close(party, NOW));
+        expect(closed).toMatchObject(CLOSED);
+        // The approval committed before the closure; its answer is the grant, or the refusal if the row ended before its role was written.
+        if (approved.status === 'rejected') expect(approved.reason).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        expect(await ended(party)).toEqual(NOTHING_LEFT);
+      });
+    }
+
+    const invite = async (): Promise<string> => {
+      const token = `t2121-${uuidv7()}`;
+      await admin.query(`insert into org.staff_invite (id, institution_id, idempotency_key, role, channel, recipient_hash, token_hash, invited_by, sent_at, expires_at) values ($1, $2, $3, 'finance', 'email', $4, $5, $6, $7, $8)`, [uuidv7(), INST, `key-${token}`, sha(`to-${token}`), sha(token), BY, NOW, new Date(NOW.getTime() + 86_400_000)]);
+      return token;
+    };
+
+    it('the closure first, then the accepted invite: it waits and is refused, with no acceptance and no staff row', async () => {
+      const party = await account(false);
+      const token = await invite();
+      const n = names();
+      const first = side(n.first, "set status = 'closed'", real());
+      const second = side(n.second, undefined, real());
+      const [closed, accepted] = await race(n, first, () => closing(first).close(party, NOW), () => second.team.accept(token, party, NOW));
+      expect(closed).toMatchObject(CLOSED);
+      expect(accepted).toMatchObject(REFUSED);
+      expect((await admin.query('select 1 from org.staff where party_id = $1', [party])).rows).toHaveLength(0);
+      expect((await admin.query('select 1 from org.staff_invite_acceptance where party_id = $1', [party])).rows).toHaveLength(0);
+      expect(await ended(party)).toEqual(NOTHING_LEFT);
+    });
+
+    it('the accepted invite first, then the closure: it waits and ends the row the invite made', async () => {
+      const party = await account(false);
+      const token = await invite();
+      const n = names();
+      const first = side(n.first, 'insert into org.staff (', real());
+      const second = side(n.second, undefined, real());
+      const [accepted, closed] = await race(n, first, () => first.team.accept(token, party, NOW), () => closing(second).close(party, NOW));
+      expect(closed).toMatchObject(CLOSED);
+      if (accepted.status === 'rejected') expect(accepted.reason).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await ended(party)).toEqual(NOTHING_LEFT);
+    });
+
+    const OHR = { legalName: 'Yeshivat Ohr T-2121', market: 'IL', registrationNumber: '580123456', address: { line1: '12 HaRav Kook', city: 'Jerusalem', postalCode: '9422712' } };
+    /** The self-serve applications over one side's database. */
+    const applications = (s: Side, who: Pick<IdentityRepository, 'findUser' | 'setUserRoles'> = real(s.db)) =>
+      new InstitutionApplications({ db: s.db, identity: who, flags: { isOn: async () => true } as never, audit: new AuditService(s.db), kyb: undefined as never });
+    const written = async (party: string) =>
+      Promise.all(['select 1 from org.staff where party_id = $1', 'select 1 from org.institution_application where applicant_party_id = $1', 'select 1 from org.institution_onboarding where created_by = $1'].map(async (q) => (await admin.query(q, [party])).rows.length));
+
+    it('the closure first, then a self-serve application: it waits and is refused, and writes nothing', async () => {
+      const party = await account(false);
+      const n = names();
+      const first = side(n.first, "set status = 'closed'", real());
+      const second = side(n.second, undefined, real());
+      const [closed, applied] = await race(n, first, () => closing(first).close(party, NOW), () => applications(second).create(party, OHR, `t2121-apply-${party}`, NOW));
+      expect(closed).toMatchObject(CLOSED);
+      expect(applied).toMatchObject(REFUSED);
+      expect(await written(party)).toEqual([0, 0, 0]);
+      expect(await ended(party)).toEqual(NOTHING_LEFT);
+    });
+
+    it('a self-serve application first, then the closure: it waits, and the new only admin stays open', async () => {
+      const party = await account(false);
+      const n = names();
+      const first = side(n.first, 'insert into org.staff (', real());
+      const second = side(n.second, undefined, real());
+      const [applied, closed] = await race(n, first, () => applications(first).create(party, OHR, `t2121-apply-${party}`, NOW), () => closing(second).close(party, NOW));
+      expect(applied.status).toBe('fulfilled');
+      expect(closed).toMatchObject({ status: 'fulfilled', value: { state: 'open' } });
+      // The next Close reads the row and answers as for any only admin.
+      expect(await closing(side('t2121-again', undefined, real())).close(party, NOW)).toMatchObject({ state: 'blocked', blockedReason: 'LAST_INSTITUTION_ADMIN' });
+      expect(await ended(party)).toEqual({ active: 1, open: 0, roles: ['member', 'org_admin'], status: 'active' });
+    });
+
+    it("an application's role follows the row: one ended after the commit leaves no institution role", async () => {
+      const party = await account(false);
+      const repo = real();
+      let ending = true;
+      // The row ends between the read of it and the role write.
+      const who = {
+        findUser: async (p: string) => {
+          const user = await repo.findUser(p);
+          if (ending) {
+            ending = false;
+            await admin.query('update org.staff set active = false where party_id = $1', [p]);
+          }
+          return user;
+        },
+        setUserRoles: (p: string, r: Parameters<IdentityRepository['setUserRoles']>[1]) => repo.setUserRoles(p, r),
+      };
+      await applications(side('t2121-follow'), who).create(party, OHR, `t2121-apply-${party}`, NOW);
+      expect((await repo.findUser(party))!.roles).toEqual(['member']);
+    });
+
+    it("a directory removal that holds the link's row, then the closure: the closure waits for it and both finish", async () => {
+      const party = await account(true);
+      const subject = `idp-t2121-${party}`;
+      await new StaffIdpLinks({ db: admin, audit: new AuditService(admin) }).link(INST, subject, party, { actorId: BY, actorRole: 'system' }, NOW);
+      const n = names();
+      const first = side(n.first, 'linked_at from org.staff_idp_link', real());
+      const second = side(n.second, undefined, real());
+      const removing = first.directory.remove(INST, subject, `evt-t2121-${party}`, NOW, { reason: 'Directory event' });
+      removing.catch(() => undefined);
+      let closer: Promise<unknown> | undefined;
+      try {
+        await Promise.race([first.held, removing]);
+        closer = closing(second).close(party, NOW);
+        closer.catch(() => undefined);
+        await waitForLockWait(admin, { like: '%update org.staff_idp_link%', waiter: n.second, holder: n.first });
+      } finally {
+        first.release();
+      }
+      const [removed, closed] = await Promise.allSettled([removing, closer!] as const);
+      expect(removed).toMatchObject({ status: 'fulfilled', value: true });
+      expect(closed).toMatchObject(CLOSED);
+      expect(await ended(party)).toEqual(NOTHING_LEFT);
+    });
   });
 });

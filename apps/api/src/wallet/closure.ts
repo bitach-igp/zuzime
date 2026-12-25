@@ -15,7 +15,8 @@
 // The only active admin of an institution names another admin before closing (T-2120, REQ-INS-020): `blocked` LAST_INSTITUTION_ADMIN, read
 // before anything else and again inside the closing transaction. It writes no case and changes nothing.
 // The account closes the moment the last purse reads zero (REQ-WAL-005): sessions no longer sign in, auto-reload is off, and the audit
-// chain carries the closure. Money that has no load behind it (received by transfer) cannot be refunded
+// chain carries the closure. After that commit every session of the member ends, and then a staff membership (T-2121, REQ-INS-020).
+// Money that has no load behind it (received by transfer) cannot be refunded
 // here and waits on a payout (T-0510): the closure reports it as blocked rather than guessing.
 // A load that converted into the other purse (T-0517) refunds to its source in the instrument currency at
 // the load's own club rate (T-0521, ADR-014 decision 12), so neither side gains from a rate move between
@@ -26,8 +27,10 @@ import { DomainError, money, toWire, type Currency, type Money, type Posting } f
 import { FundingError, isMemberAccountPort, MemberAccountError, RATE_SCALE, type FundingPort, type Refund } from '@zuz/ports';
 import { lockInstitutionAdmins, lockStaffPerson, otherActiveAdmins } from '../admin/institutions.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
+import type { TokenService } from '../auth/tokens.ts';
 import type { SocialTokenRevoker } from '../auth/social.ts';
 import { inForce } from '../approvals/ledger-correction.ts';
+import type { ApprovalService } from '../approvals/service.ts';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -37,7 +40,7 @@ import type { PostgresLedger } from '../ledger/post.ts';
 import { PER_DIEM_NOTE, STORED_NOTE } from '../institutions/allowance/activities.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
 import { getMarker, putMarker } from '../ops/workflow-marker.ts';
-import { CLOSED_MARKER, endGrantsOnce, eraseOnce, recordClosedOnce, revokeOnce } from './closure-audit.ts';
+import { CLOSED_MARKER, endGrantsOnce, endSessionsOnce, endStaffOnce, eraseOnce, recordClosedOnce, revokeOnce } from './closure-audit.ts';
 import { endGrantsFor } from '../oauth/grants.ts';
 import type { Transfer, TransferConversion, TransferService } from '../transfers/service.ts';
 import { holdKey, settleKey } from '../transfers/journal-keys.ts';
@@ -188,6 +191,9 @@ interface Deps {
   transfers: TransferService;
   identity: IdentityRepository;
   audit: AuditService;
+  /** End the closed member's sessions and staff membership (T-2121). */
+  tokens: Pick<TokenService, 'revokeAll'>;
+  approvals: ApprovalService;
   provider: string;
   /** Revokes the member's Apple token once the account is closed (T-0692). */
   revoker: SocialTokenRevoker;
@@ -559,7 +565,7 @@ export class ClosureService {
    *  3. Under the lock, `unresolvedPerDiemMoney(tx, ...)`. True blocks with `money_in_flight`.
    *  4. Otherwise the `account_closed` marker (T-1346), then `status = 'closed'` on `tx`.
    * A block writes NOTHING inside the transaction: it records what it found, commits, and only then, holding no lock, writes the case. If the
-   * process dies in between, the member's next try blocks again and writes it. The audit row, the end of the assistants' grants, the Apple revoke and the erasure also follow the commit.
+   * process dies in between, the member's next try blocks again and writes it. The end of the sessions and of a staff membership, the audit row, the end of the assistants' grants, the Apple revoke and the erasure also follow the commit.
    *
    * Lock order (every path takes its locks left to right):
    *  - a team change that removes or demotes an admin (`institutions/team.ts`, T-2120): the institution's admin lock, the person's
@@ -609,6 +615,11 @@ export class ClosureService {
    *    (T-2120), then `identity.user_account` `for update`, then the member's admin row of `org.staff` `for share`, then the member's `ops.account_balance` rows `for share` in account-id order, and
    *    nothing after them (T-1345) but one write: the member's `account_closed` marker (T-1346), a key only this path writes, serialised by the
    *    user lock (T-1335's exception rule). The audit chain lock is never taken inside this transaction. It waits for nothing else, makes no port call and writes no case while holding them.
+   *  - this closure after its commit (T-2121), two transactions of their own: the sessions, `identity.user_account` `for update` then the
+   *    member's session rows; then the staff membership, the party's link key, its live `org.staff_idp_link` row, the `institution-staff:`
+   *    advisory lock, the open grant rows, the staff row and the audit chain last (the order of a directory removal). No user row is held there.
+   *  - a staff grant, its approval and an accepted invite (`admin/institutions.ts`, `institutions/team.ts`, T-2121): the `institution-staff:`
+   *    lock, then a plain read of the account's status. A link completion accepts behind the account row it shares, and takes no such lock.
    *  - a ledger posting (`post`, `postNoOverdraft`, `reverse`): the advisory `wallet:{id}` locks of debited wallets (no-overdraft only), then a
    *    guard's row lock if any (an `ops.transfer` row), then the `ops.account_balance` rows in account-id order. The ledger core NEVER takes
    *    `identity.user_account` (a source guard in closure-balance-race.test.ts fails on it). A caller's guard may take it, but only `for share`
@@ -849,8 +860,13 @@ export class ClosureService {
     return first ? { why: first.why, enrolmentIds: [...new Set(blocking.map((b) => b.enrolmentId))] } : undefined;
   }
 
-  /** T-1346: the four steps a closure owes after its commit, each once (its own marker), in order: the audit row, the grants (T-1865), the revoke, the erasure. */
+  /**
+   * T-1346: the steps a closure owes after its commit, each once (its own marker), in order: the sessions and then the staff membership (T-2121),
+   * the audit row, the grants (T-1865), the revoke, the erasure.
+   */
   private async afterClosed(partyId: string, refunds: readonly string[], recovered: boolean, now: Date, byWorker = false): Promise<void> {
+    await endSessionsOnce(this.d, partyId, now);
+    await endStaffOnce(this.d, partyId, now);
     await recordClosedOnce(this.d.db, this.d.audit, { partyId, refunds, recovered, byWorker }, now);
     await endGrantsOnce(this.d.db, partyId, now);
     await revokeOnce(this.d.revoker, this.d.db, partyId, now);
@@ -858,7 +874,7 @@ export class ClosureService {
   }
 
   /**
-   * A closed member (another call closed it, or a retry): with an `account_closed` marker the four steps run on their markers. Without one the
+   * A closed member (another call closed it, or a retry): with an `account_closed` marker the steps run on their markers. Without one the
    * closure predates T-1346 and may already have its audit row, which `recordClosedOnce` cannot see (T-1350's backfill marks those): only the
    * idempotent grants end, revoke and erasure run, and no audit row or marker is written.
    */

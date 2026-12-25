@@ -16,7 +16,7 @@ import { linkRef } from '../ops/external-ref.ts';
 import { getMarker } from '../ops/workflow-marker.ts';
 import { dispatch } from '../server.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
-import { CLOSED_AUDIT_MARKER, CLOSED_ERASE_MARKER, CLOSED_GRANTS_MARKER, CLOSED_MARKER, CLOSED_REVOKE_MARKER, recordClosedOnce } from './closure-audit.ts';
+import { CLOSED_AUDIT_MARKER, CLOSED_ERASE_MARKER, CLOSED_GRANTS_MARKER, CLOSED_MARKER, CLOSED_REVOKE_MARKER, CLOSED_SESSIONS_MARKER, CLOSED_STAFF_MARKER, recordClosedOnce } from './closure-audit.ts';
 import { runLoad } from './loads.ts';
 import { PERDIEM_ACCOUNT_REF } from './member-accounts.ts';
 import { Bank, Recorder } from './test-closure-recorder.ts';
@@ -24,7 +24,7 @@ import { Bank, Recorder } from './test-closure-recorder.ts';
 const NOW = new Date('2026-12-09T09:00:00Z');
 const PROVIDER = 'simulator';
 const HOME = 'h:chap1';
-const KINDS = [CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER, CLOSED_REVOKE_MARKER, CLOSED_ERASE_MARKER] as const;
+const KINDS = [CLOSED_MARKER, CLOSED_SESSIONS_MARKER, CLOSED_STAFF_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER, CLOSED_REVOKE_MARKER, CLOSED_ERASE_MARKER] as const;
 
 let db: TestDatabase;
 let host: SimulatorHost;
@@ -98,7 +98,7 @@ afterEach(() => {
 });
 
 describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => {
-  it('a normal closure (erasure on) writes one account.closed row and the five markers; a second close() on the service writes nothing more', async () => {
+  it('a normal closure (erasure on) writes one account.closed row and the seven markers; a second close() on the service writes nothing more', async () => {
     const m = await member();
     const revoke = vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure');
     expect((await closeReq(app, m)).body).toMatchObject({ state: 'closed' });
@@ -111,10 +111,10 @@ describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => 
     expect(await app.services.audit.verify()).toMatchObject({ ok: true });
   });
 
-  it('with the erasure flag off: four markers and no account_closed_erased; once the flag is on, close() erases and writes it', async () => {
+  it('with the erasure flag off: six markers and no account_closed_erased; once the flag is on, close() erases and writes it', async () => {
     const m = await member(appOff);
     expect((await closeReq(appOff, m)).body).toMatchObject({ state: 'closed' });
-    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER, CLOSED_REVOKE_MARKER]);
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_SESSIONS_MARKER, CLOSED_STAFF_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER, CLOSED_REVOKE_MARKER]);
     await app.services.closure.close(m.partyId, NOW);
     expect(await markers(m.partyId)).toEqual([...KINDS]);
     expect(await rows(m.partyId)).toBe(1);
@@ -134,7 +134,7 @@ describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => 
     });
     expect((await closeReq(app, m)).status).toBeGreaterThanOrEqual(500);
     expect(await status(m.partyId)).toBe('closed');
-    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER]);
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_SESSIONS_MARKER, CLOSED_STAFF_MARKER]);
     expect(await rows(m.partyId)).toBe(0);
     expect(revoke).toHaveBeenCalledTimes(0);
     await app.services.closure.close(m.partyId, NOW);
@@ -148,7 +148,7 @@ describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => 
     const m = await member();
     vi.spyOn(SocialTokenRevoker.prototype, 'revokeForClosure').mockRejectedValueOnce(new Error('connection lost'));
     expect((await closeReq(app, m)).status).toBeGreaterThanOrEqual(500);
-    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER]);
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_SESSIONS_MARKER, CLOSED_STAFF_MARKER, CLOSED_AUDIT_MARKER, CLOSED_GRANTS_MARKER]);
     await app.services.closure.close(m.partyId, NOW);
     expect(await markers(m.partyId)).toEqual([...KINDS]);
     expect(await rows(m.partyId)).toBe(1);
@@ -167,7 +167,7 @@ describe('TST-WAL-005, TST-ADM-001: every closure step is recorded once', () => 
       return original(text, params);
     }) as typeof db.query);
     expect((await closeReq(app, m)).status).toBeGreaterThanOrEqual(500);
-    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_AUDIT_MARKER]);
+    expect(await markers(m.partyId)).toEqual([CLOSED_MARKER, CLOSED_SESSIONS_MARKER, CLOSED_STAFF_MARKER, CLOSED_AUDIT_MARKER]);
     expect(revoke).toHaveBeenCalledTimes(0);
     await app.services.closure.close(m.partyId, NOW);
     expect(await markers(m.partyId)).toEqual([...KINDS]);

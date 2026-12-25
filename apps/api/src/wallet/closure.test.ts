@@ -25,6 +25,7 @@ import { SocialTokenRevoker } from '../auth/social.ts';
 import { mendClosures } from './closure-mend.ts';
 import { LedgerCorrections } from '../approvals/ledger-correction.ts';
 import { approvalsAsGiven } from '../test-approvals.ts';
+import { StaffIdpLinks } from '../institutions/staff-idp-link.ts';
 
 let db: TestDatabase;
 let app: App;
@@ -101,8 +102,8 @@ describe('TST-WAL-005', () => {
     expect((await db.query<{ n: number }>(`select count(*)::int as n from audit.entry where action = 'account.closed' and subject = $1`, [m.partyId])).rows[0]).toEqual({ n: 1 });
 
     // Idempotent: the same call, and a read, report closed without a second refund.
-    expect((await close(m)).body).toMatchObject({ state: 'closed', refunds: [{ state: 'settled' }] });
-    expect((await status(m)).body).toMatchObject({ state: 'closed' });
+    expect(await app.services.closure.close(m.partyId, NOW)).toMatchObject({ state: 'closed', refunds: [{ state: 'settled' }] });
+    expect(await app.services.closure.status(m.partyId, NOW)).toMatchObject({ state: 'closed' });
     expect(await journals(refundSettleKey(key))).toBe(1);
     // The closed account no longer signs in: the passkey ceremony is refused at verification.
     const a1 = await app.services.passkeys.authenticate({ deviceId: 'iphone-1' });
@@ -1032,7 +1033,7 @@ describe('T-0692: closing revokes the Apple token', () => {
     expect(revokeCalls().slice(before)).toEqual([{ provider: 'apple', refreshToken: TOKEN }]);
     expect(await tokenRows(m.partyId)).toBe(0);
     expect(await cases(m.partyId)).toEqual([]);
-    expect((await close(m)).body).toMatchObject({ state: 'closed' });
+    expect(await app.services.closure.close(m.partyId, NOW)).toMatchObject({ state: 'closed' });
     expect(spy).toHaveBeenCalledTimes(1);
     spy.mockRestore();
   });
@@ -1063,7 +1064,7 @@ describe('T-0692: closing revokes the Apple token', () => {
     expect(rows).toEqual([{ kind: 'apple_revoke_failed', severity: 'high', payload: { partyId: m.partyId, provider: 'apple', failure: 'PROVIDER_UNAVAILABLE' } }]);
     expect(JSON.stringify(rows)).not.toContain(TOKEN);
     // A second close finds no token and opens no second case.
-    await close(m);
+    await app.services.closure.close(m.partyId, NOW);
     expect(spy).toHaveBeenCalledTimes(1);
     expect(await cases(m.partyId)).toHaveLength(1);
     for (const l of logs) {
@@ -1164,7 +1165,7 @@ describe('closure ends the links (T-1917, TST-AUTH-013)', () => {
     stop.mockRestore();
     expect(await app.services.identity.listSocialLinks(m.partyId)).toEqual(['apple', 'google']);
     const revoker = new SocialTokenRevoker({ db, links: app.services.socialLinks, port: () => idp() });
-    await mendClosures({ db, audit: app.services.audit, revoker }, new Date(NOW.getTime() + 6 * 60_000), 500);
+    await mendClosures({ db, audit: app.services.audit, identity: app.services.identity, tokens: app.services.tokens, approvals: app.services.approvals, revoker }, new Date(NOW.getTime() + 6 * 60_000), 500);
     expect(await app.services.identity.listSocialLinks(m.partyId)).toEqual([]);
   });
 
@@ -1714,5 +1715,59 @@ describe('TST-WAL-005: the last active admin of an institution hands over before
     expect(seated).toBe(true);
     expect(await accountStatus(m)).toBe('active');
     expect((await close(m, 'moved-seat-2')).body).toMatchObject({ state: 'closed' });
+  });
+});
+
+describe('TST-WAL-005, TST-INS-020: closing ends the sessions and the staff membership (T-2121)', () => {
+  afterEach(() => void vi.restoreAllMocks());
+
+  const institution = async (): Promise<string> => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into org.institution (id, name, market) values ($1, 'Example School', 'US')`, [id]);
+    return id;
+  };
+  const get = (token: string, url: string) => dispatch(app, { method: 'GET', url, headers: { authorization: `Bearer ${token}` }, rawBody: '', now: NOW });
+  const staffAudit = async (partyId: string) => (await db.query<{ action: string; actor_id: string; reason: string }>(`select action, actor_id, reason from audit.entry where subject = $1 and action like 'institution.staff.%' order by seq`, [partyId])).rows;
+  const sessions = async (partyId: string) => (await app.services.identity.listSessions(partyId)).map((s) => s.revokedReason ?? 'live');
+  const marked = async (partyId: string) => (await db.query<{ kind: string }>(`select kind from ops.workflow_marker where subject_id = $1 and kind in ('account_closed_sessions', 'account_closed_staff') order by kind`, [partyId])).rows.map((r) => r.kind);
+  const roles = async (partyId: string) => (await app.services.identity.findUser(partyId))!.roles;
+
+  it('a finance member closes: the staff row ends with one audit entry, the open grant and the sign-in link end, and the app and console tokens stop', async () => {
+    const m = await register('+12125550801');
+    const inst = await institution();
+    await db.query(`insert into org.staff (party_id, institution_id, role) values ($1, $2, 'finance')`, [m.partyId, inst]);
+    await app.services.identity.setUserRoles(m.partyId, ['member', 'org_finance']);
+    const consoleToken = (await app.services.tokens.issue({ partyId: m.partyId, deviceId: 'web-1', roles: ['member', 'org_finance'] })).accessToken;
+    const grant = await app.services.approvals.request({ kind: 'staff_grant', subject: `staff:${inst}:${m.partyId}:admin:t2121`, scope: `institution:${inst}`, requestedBy: { partyId: uuidv7(NOW), role: 'org_admin' }, payload: { institutionId: inst, partyId: m.partyId, role: 'admin', reason: 'r' } }, NOW);
+    await new StaffIdpLinks({ db, audit: app.services.audit }).link(inst, `idp-${m.partyId}`, m.partyId, { actorId: m.partyId, actorRole: 'org_finance' }, NOW);
+    expect((await get(consoleToken, '/v1/me/institution')).status).toBe(200);
+
+    expect(await close(m, 'staff-finance-1')).toMatchObject({ status: 200, body: { state: 'closed', refunds: [] } });
+
+    expect((await db.query('select role, active from org.staff where party_id = $1', [m.partyId])).rows).toEqual([{ role: 'finance', active: false }]);
+    expect((await staffAudit(m.partyId)).filter((a) => a.action === 'institution.staff.remove')).toEqual([{ action: 'institution.staff.remove', actor_id: m.partyId, reason: 'account closed' }]);
+    expect((await app.services.approvals.get(grant.id))!.status).toBe('expired');
+    expect((await db.query('select 1 from org.staff_idp_link where party_id = $1 and unlinked_at is null', [m.partyId])).rows).toHaveLength(0);
+    expect((await staffAudit(m.partyId)).filter((a) => a.action === 'institution.staff.idp_unlink')).toEqual([{ action: 'institution.staff.idp_unlink', actor_id: m.partyId, reason: 'account closed' }]);
+    expect(await roles(m.partyId)).toEqual(['member']);
+    expect(new Set(await sessions(m.partyId))).toEqual(new Set(['account_closed']));
+    for (const token of [m.access, consoleToken]) await expect(app.services.tokens.verifyAccess(token)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect((await get(consoleToken, '/v1/me/institution')).status).toBe(401);
+    expect((await status(m)).status).toBe(401);
+    expect(await marked(m.partyId)).toEqual(['account_closed_sessions', 'account_closed_staff']);
+    expect(await app.services.audit.verify()).toMatchObject({ ok: true });
+
+    // Closing again through the service writes nothing more.
+    await app.services.closure.close(m.partyId, NOW);
+    expect((await staffAudit(m.partyId)).filter((a) => a.action === 'institution.staff.remove')).toHaveLength(1);
+  });
+
+  it('a plain member closes: the sessions end, both steps are marked and no staff entry is written', async () => {
+    const m = await register('+12125550802');
+    expect((await close(m, 'plain-closure-1')).body).toMatchObject({ state: 'closed' });
+    expect(new Set(await sessions(m.partyId))).toEqual(new Set(['account_closed']));
+    await expect(app.services.tokens.verifyAccess(m.access)).rejects.toMatchObject({ code: 'UNAUTHENTICATED' });
+    expect(await staffAudit(m.partyId)).toEqual([]);
+    expect(await marked(m.partyId)).toEqual(['account_closed_sessions', 'account_closed_staff']);
   });
 });
