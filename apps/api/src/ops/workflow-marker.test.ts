@@ -348,7 +348,7 @@ describe('ops.workflow_marker SSO purge guard (T-1125)', () => {
   });
 });
 
-// T-2131 (ledger/0069), TST-MKT-001: the markers of help messages may be deleted by club_app once 12 months old by the database clock.
+// T-2131 (ledger/0070), TST-MKT-001: the markers of help messages may be deleted by club_app once 12 months old by the database clock.
 describe('ops.workflow_marker help message purge guard (T-2131)', () => {
   let db: TestDatabase;
   beforeAll(async () => {

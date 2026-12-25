@@ -5,7 +5,7 @@
 // a used marker always outlives its code: a purged state or code is unknown, never redeemable again. Idempotent; a repeat finds nothing
 // left. Not gated by `auth.orgSso`: rows written while it was on are still purged after it is turned off. The scheduler emits the usual
 // T-0053 series (`job.age_s`, `job.failure`); the count of rows removed is the run's result.
-// The same run then removes the markers of help messages (T-2131, REQ-MKT-001) more than 12 months old (`purgeHelpMarkers`, ledger/0069), in
+// The same run then removes the markers of help messages (T-2131, REQ-MKT-001) more than 12 months old (`purgeHelpMarkers`, ledger/0070), in
 // batches bounded the same way and counted apart as `helpPurged`. Not gated by `concierge.partner`.
 import type { Database } from '@zuz/api/db';
 import { purgeHelpMarkers, purgeSsoMarkers } from '@zuz/api/ops/workflow-marker';

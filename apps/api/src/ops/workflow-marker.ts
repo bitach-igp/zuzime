@@ -81,7 +81,7 @@ export async function purgeSsoMarkers(db: SqlClient, now: Date, limit: number): 
   return r.rowCount;
 }
 
-/** The markers of one help message (T-1857): written when its key is accepted, and again once the partner has it. The table's delete trigger (ledger/0069) holds the same list. */
+/** The markers of one help message (T-1857): written when its key is accepted, and again once the partner has it. The table's delete trigger (ledger/0070) holds the same list. */
 export const HELP_MARKER_KINDS = ['help_message', 'help_message_sent'] as const;
 /** How long they are kept (T-2131). The trigger enforces the same against the database clock. */
 export const HELP_MARKER_RETENTION_MONTHS = 12;
