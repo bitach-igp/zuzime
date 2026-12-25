@@ -37,6 +37,10 @@ export interface ParseDeps {
   hostedPayer?: HostedPayer | undefined;
 }
 
+/** The largest amount a `bigint` column holds (T-2060). */
+export const MAX_MINOR = 9_223_372_036_854_775_807n;
+export const tooLarge = (): DomainError => new DomainError('VALIDATION_FAILED', 'The amount is too large');
+
 /**
  * The conversion a load into another purse settles at: the club rate, less the purse owner's plan markup,
  * like every conversion (ADR-007, ADR-014 decision 2). At the mid rate a load through the other purse would
@@ -50,6 +54,7 @@ export async function price(d: PricingDeps, input: LoadInput, now: Date, workflo
   const rate = await d.rates.rateFor(input.amount.currency, purse, now);
   const markupBps = await d.markups.markupFor(input.memberPartyId);
   const gross = money(applyRate(input.amount.minor, rate.rateScaled), purse);
+  if (gross.minor > MAX_MINOR) throw tooLarge();
   const received = sub(gross, applyBps(gross, markupBps));
   if (received.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'The amount is too small to convert');
   return { received, rateId: rate.rateId, rateVersion: rate.version, rateScaled: rate.rateScaled, markupBps };
@@ -57,9 +62,13 @@ export async function price(d: PricingDeps, input: LoadInput, now: Date, workflo
 
 const unusableQuote = (quoteId: string): DomainError => new DomainError('QUOTE_EXPIRED', 'This quote is no longer available; get a fresh one', { quoteId });
 
+/** `spent_key` of a quote refused to a load: shorter than any Idempotency-Key, so it names none. */
+const REFUSED = 'refused';
+
 /**
  * The price of the load quote the payer accepted (T-2059): theirs, for this member, amount and purse, live, and not charged by another load.
- * `claimQuote` spends it with the transfer's insert.
+ * `claimQuote` spends it with the transfer's insert. A refusal spends it too (T-2060): another request under this key, which looked while the
+ * quote still stood, must not charge it after the payer was told it is gone.
  */
 async function quotedPrice(db: Database, input: LoadInput, purse: Currency, workflowId: string, now: Date): Promise<TransferConversion> {
   const quoteId = input.quoteId!;
@@ -69,7 +78,11 @@ async function quotedPrice(db: Database, input: LoadInput, purse: Currency, work
         and expires_at >= $7 and (spent_key is null or spent_key = $8)`,
     [quoteId, input.payerPartyId, input.memberPartyId, input.amount.minor.toString(), input.amount.currency, purse, now, workflowId],
   )).rows[0];
-  if (!q) throw unusableQuote(quoteId);
+  if (!q) {
+    // The payer's own quote only. It waits for a claim in progress, and then leaves that claim standing.
+    await db.query('update ops.fx_quote set spent_key = $3, spent_at = $4 where id = $1 and party_id = $2 and spent_key is null', [quoteId, input.payerPartyId, REFUSED, now]);
+    throw unusableQuote(quoteId);
+  }
   return { received: money(BigInt(q.total_minor), q.to_currency), rateId: q.rate_id, rateVersion: q.rate_version, rateScaled: BigInt(q.rate_scaled), markupBps: BigInt(q.markup_bps) };
 }
 
@@ -82,6 +95,11 @@ export const claimQuote = (quoteId: string, workflowId: string, now: Date) => as
 /** Whether this load's key is the one that spent the quote: a replay that names another quote names another load. */
 export async function quoteSpentBy(db: Database, quoteId: string, workflowId: string): Promise<boolean> {
   return (await db.query('select 1 from ops.fx_quote where id = $1 and spent_key = $2', [quoteId, workflowId])).rowCount > 0;
+}
+
+/** Whether this load's key spent a load quote of the payer's: a repeat that names none names another load (T-2060). */
+export async function loadedByQuote(db: Database, payerPartyId: string, workflowId: string): Promise<boolean> {
+  return (await db.query('select 1 from ops.fx_quote where party_id = $1 and spent_key = $2 and load_member_party_id is not null', [payerPartyId, workflowId])).rowCount > 0;
 }
 
 /**
@@ -144,6 +162,7 @@ export async function parse(d: ParseDeps, payerPartyId: string, body: unknown): 
     throw new DomainError('VALIDATION_FAILED', 'amount must be { minor, currency } in USD or ILS');
   }
   if (amount.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'Amount must be positive');
+  if (amount.minor > MAX_MINOR) throw tooLarge();
   if (b.paymentMethodId !== undefined && typeof b.paymentMethodId !== 'string') throw new DomainError('VALIDATION_FAILED', 'paymentMethodId must be a string');
   if (b.purseCurrency !== undefined && !PURSE_CURRENCIES.includes(b.purseCurrency as Currency)) throw new DomainError('VALIDATION_FAILED', `purseCurrency must be one of ${PURSE_CURRENCIES.join(', ')}`);
   if (b.quoteId !== undefined && (typeof b.quoteId !== 'string' || !b.quoteId)) throw new DomainError('VALIDATION_FAILED', 'quoteId must be a string', { field: 'quoteId' });
