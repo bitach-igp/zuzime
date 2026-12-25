@@ -709,6 +709,7 @@ const en = {
   'pay.inbox.asked': 'You asked',
   'pay.inbox.asks': '{name} asks for {amount}',
   'pay.inbox.askedBy': 'Asked by {name}',
+  'pay.inbox.note': 'Note: {note}',
   'pay.inbox.empty.title': 'No requests',
   'pay.inbox.empty.body': 'Requests you send or receive show up here for 14 days.',
   'pay.inbox.pay': 'Pay {amount}',
@@ -2457,6 +2458,8 @@ const he: Record<CopyKey, string> = {
   'pay.inbox.asks': 'בקשה מאת {name}: {amount}',
   // DRAFT, unreviewed (T-1751): joins the open Hebrew copy review.
   'pay.inbox.askedBy': 'לבקשת {name}',
+  // DRAFT, unreviewed (T-2206): joins the open Hebrew copy review.
+  'pay.inbox.note': 'הערה: {note}',
   'pay.inbox.empty.title': 'אין בקשות',
   'pay.inbox.empty.body': 'בקשות שאתם שולחים או מקבלים מופיעות כאן במשך 14 ימים.',
   'pay.inbox.pay': 'תשלום {amount}',
