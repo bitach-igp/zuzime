@@ -6,8 +6,9 @@
 // number is refused. The port's own error text is never passed on.
 //
 // The audit entry of the request is committed before the port is asked, so a release is on record even if the call stops after it;
-// `mobile.released` follows only when the port released something. A repeat releases nothing and answers `released: false`, so the
-// operation takes no Idempotency-Key.
+// `mobile.released` follows when the port released something, `mobile.release_nothing_held` when it answered that it held nothing. A
+// repeat answers `released: false`, so the operation takes no Idempotency-Key. A request with neither after it has no recorded outcome
+// (the port failed, or the audit of the release did): a later `release_nothing_held` says so, as the earlier call may have released.
 import { DomainError, isUuidShape } from '@zuz/domain';
 import { FundingAccountError, MemberAccountError, type FundingAccountPort, type MemberAccountPort, type ReleaseMobileResult } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
@@ -18,8 +19,14 @@ import { requireStaff } from './staff-token.ts';
 const ROLES = ['ops', 'admin'] as const;
 const FIELDS = ['partyId', 'enrolmentId', 'mobile', 'reason'];
 const MOBILE = /^\+[1-9]\d{7,14}$/;
-/** Nine or more digits, however they are spaced or punctuated. A date (eight) passes. */
-const PHONE_LIKE = /\d(?:[\s().\-/]*\d){8,}/;
+/** Nine or more digits, however they are spaced or punctuated, dashes and invisible direction marks included. A date (eight) passes. */
+const PHONE_LIKE = /\d(?:[\s().\-/\p{Pd}\p{Cf}\u2212]*\d){8,}/u;
+/**
+ * A real date (year 20xx) followed by a time of day, which would otherwise count as ten digits. Only a whole one is taken out: digits
+ * that run into it, before or after, leave it in place, so the reason is refused.
+ */
+const DATE_TIME =
+  /(?<!\d[\s().\-/]*)(?:20\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])|(?:0?[1-9]|[12]\d|3[01])([./])(?:0?[1-9]|1[0-2])\1(?:20)?\d\d)(?:T|,? )(?:2[0-3]|[01]?\d):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?Z?(?![\s().\-/]*\d)/g;
 const MAX_REASON = 500;
 
 export interface MobileReleaseDeps {
@@ -41,6 +48,14 @@ interface Input {
 }
 
 const invalid = (message: string): DomainError => new DomainError('VALIDATION_FAILED', message);
+/** The value of a decimal digit of any script: each script's ten are one run of code points, zero first. */
+function digitValue(digit: string): string {
+  const code = digit.codePointAt(0)!;
+  let zero = code;
+  while (/\p{Nd}/u.test(String.fromCodePoint(zero - 1))) zero--;
+  return String((code - zero) % 10);
+}
+
 const off = (): DomainError => new DomainError('FEATURE_OFF', 'Releasing a mobile is not available');
 
 /** Messages here are fixed: none repeats a value or a field name from the request. */
@@ -55,10 +70,12 @@ function parse(body: unknown): Input {
   if (typeof mobile !== 'string' || !MOBILE.test(mobile)) throw invalid('mobile must be E.164');
   const reason = typeof b['reason'] === 'string' ? b['reason'].trim() : '';
   if (!reason || reason.length > MAX_REASON) throw invalid(`reason must be 1 to ${MAX_REASON} characters`);
-  // NFKC folds full-width digits. The last seven digits also catch the national form and a number quoted in part.
-  const plain = reason.normalize('NFKC');
-  if (PHONE_LIKE.test(plain) || plain.replace(/\D/g, '').includes(mobile.slice(-7))) throw invalid('reason must not contain a phone number');
-  return { target: partyId === undefined ? 'enrolment' : 'party', id, mobile, reason };
+  // NFKC folds full-width digits, then every script's digits are read as ASCII. The last seven digits also catch the national form and a
+  // number quoted in part.
+  const plain = reason.normalize('NFKC').replace(/\p{Nd}/gu, digitValue);
+  if (PHONE_LIKE.test(plain.replace(DATE_TIME, ';')) || plain.replace(/\D/g, '').includes(mobile.slice(-7))) throw invalid('reason must not contain a phone number');
+  // Lower-case: the per-diem adapter keys a claim on the id as given, and the audit is read by subject.
+  return { target: partyId === undefined ? 'enrolment' : 'party', id: id.toLowerCase(), mobile, reason };
 }
 
 const releases = <P extends { releaseMobile?: unknown }>(port: unknown): port is P & Required<Pick<P, 'releaseMobile'>> =>
@@ -71,7 +88,7 @@ function mapPortError(e: unknown): unknown {
     case 'DUPLICATE_MOBILE':
       return new DomainError('IDEMPOTENCY_CONFLICT', 'The mobile is still in use at the provider and was not released');
     case 'PROVIDER_UNAVAILABLE':
-      return new DomainError('PROVIDER_UNAVAILABLE', 'The provider could not be asked. Nothing was released; try again later.');
+      return new DomainError('PROVIDER_UNAVAILABLE', 'The release could not be confirmed, so its outcome is unknown. Try again later.');
     case 'VALIDATION_FAILED':
       return invalid('The provider binding did not accept the request');
     default:
@@ -104,6 +121,7 @@ export function mobileReleaseHandlers(d: MobileReleaseDeps): Record<string, Hand
       const release = await prepare(input);
       const actorRole = ROLES.find((r) => p.roles.includes(r))!;
       const entry = { actorId: p.partyId, actorRole, subject: input.id, reason: input.reason, payload: { target: input.target } };
+      const before = (await d.db.query<{ action: string }>(`select action from audit.entry where subject = $1 and action like 'mobile.%' order by seq desc limit 1`, [input.id])).rows[0];
       await d.audit.record({ ...entry, action: 'mobile.release_requested' }, req.now);
       let result: ReleaseMobileResult;
       try {
@@ -111,7 +129,8 @@ export function mobileReleaseHandlers(d: MobileReleaseDeps): Record<string, Hand
       } catch (e) {
         throw mapPortError(e);
       }
-      if (result.released) await d.audit.record({ ...entry, action: 'mobile.released' }, req.now);
+      const unrecorded = !result.released && before?.action === 'mobile.release_requested';
+      await d.audit.record({ ...entry, action: result.released ? 'mobile.released' : 'mobile.release_nothing_held', payload: { ...entry.payload, ...(unrecorded ? { earlierOutcomeUnrecorded: true } : {}) } }, req.now);
       return ok({ released: result.released });
     }),
   };

@@ -158,7 +158,7 @@ describe('POST /admin/mobile-releases (T-2052)', () => {
     answer = async () => ({ released: false });
     const r = await post({ partyId, mobile: MOBILE, reason: 'refused open' });
     expect([r.status, r.body]).toEqual([200, { released: false }]);
-    expect((await audit(partyId)).map((e) => e.action)).toEqual(['mobile.release_requested']);
+    expect((await audit(partyId)).map((e) => [e.action, e.payload])).toEqual([['mobile.release_requested', { target: 'party' }], ['mobile.release_nothing_held', { target: 'party' }]]);
   });
 
   it('A5 each refusal has its status and fixed text; nothing of the port\'s words leaves the API', async () => {
@@ -179,6 +179,8 @@ describe('POST /admin/mobile-releases (T-2052)', () => {
       expect(answerOf(r), error.message).toEqual([status, problem]);
       expect(JSON.stringify(r.body)).not.toContain(DIGITS);
       if (status === 409) details.add((r.body as { detail: string }).detail);
+      // A release write may have committed before the error: the answer does not say that nothing was released.
+      if (status === 503) expect((r.body as { detail: string }).detail).toBe('The release could not be confirmed, so its outcome is unknown. Try again later.');
     }
     expect([...details]).toEqual(['The mobile is still in use at the provider and was not released']);
     expect([...(await audit(partyId)), ...(await audit(enrolmentId))].map((e) => e.action)).not.toContain('mobile.released');
@@ -208,6 +210,47 @@ describe('POST /admin/mobile-releases (T-2052)', () => {
     }
     expect(asked).toEqual([]);
     expect(await wholeAudit()).toBe(before);
+  });
+
+  it('A12 digits of any script count, and a date with a time is not read as a phone number', async () => {
+    const good = { partyId: uuidv7(NOW), mobile: MOBILE };
+    const refused = ['٠٥٤٩٩٩٨٨٨٨', '۰۵۴۹۹۹۸۸۸۸', '०५४९९९८८८८', '١٢٣٤٥٦٧', '054\u2013999\u20138888', '054\u200f999\u200f8888', '054 999 2026-12-14 09:30', '2026-12-14 09:30 054 999 8888', '2026-12-14 09:30-054999', '99-99-2026 09:30', '2026-12-14 0549998888'];
+    for (const n of refused) expect(answerOf(await post({ ...good, reason: `member gave ${n}` })), n).toEqual([422, 'VALIDATION_FAILED']);
+    expect(asked).toEqual([]);
+    const allowed = ['2026-12-14 09:30', '2026-12-14T09:30:15.123Z', '2026-12-14 09:30+02:00', '14/12/2026 9:30', '14.12.2026, 09:30', '2026-12-14 09:30 and 2026-12-15 10:00', '٢٠٢٦-١٢-١٤ ٠٩:٣٠'];
+    for (const when of allowed) expect((await post({ ...good, reason: `refused on ${when}` })).status, when).toBe(200);
+  });
+
+  it('A13 an id in capitals is the same subject: the port and the audit get it lower-cased', async () => {
+    const partyId = uuidv7(NOW);
+    const enrolmentId = await enrolment(INST);
+    for (const body of [{ partyId: partyId.toUpperCase() }, { enrolmentId: enrolmentId.toUpperCase() }]) expect((await post({ ...body, mobile: MOBILE, reason: 'x' })).status).toBe(200);
+    expect(asked.map((a) => a.input)).toMatchObject([{ partyId }, { subjectId: enrolmentId }]);
+    for (const id of [partyId, enrolmentId]) expect((await audit(id)).map((e) => e.action)).toEqual(['mobile.release_requested', 'mobile.released']);
+  });
+
+  it('A14 a release whose record was lost is not followed by a record that reads as nothing released', async () => {
+    const partyId = uuidv7(NOW);
+    const body = { partyId, mobile: MOBILE, reason: 'x' };
+    const record = AuditService.prototype.record;
+    const lost = vi.spyOn(AuditService.prototype, 'record').mockImplementation(async function (this: AuditService, input, now, to) {
+      if (input.action === 'mobile.released') throw new Error('audit down');
+      return record.call(this, input, now, to);
+    });
+    try {
+      expect((await post(body)).status).toBe(500);
+    } finally {
+      lost.mockRestore();
+    }
+    answer = async () => ({ released: false });
+    for (let i = 0; i < 2; i += 1) expect((await post(body)).body).toEqual({ released: false });
+    expect((await audit(partyId)).map((e) => [e.action, e.payload['earlierOutcomeUnrecorded']])).toEqual([
+      ['mobile.release_requested', undefined],
+      ['mobile.release_requested', undefined],
+      ['mobile.release_nothing_held', true],
+      ['mobile.release_requested', undefined],
+      ['mobile.release_nothing_held', undefined],
+    ]);
   });
 
   it('A7 a binding with no release, and no per-diem binding, answer FEATURE_OFF and record nothing', async () => {
@@ -271,9 +314,17 @@ describe('over the per-diem adapter (T-2051)', () => {
     await openWith('+14155550199', 'open-key-0002');
 
     const release = mobileReleaseHandlers({ db, audit: new AuditService(db), partyPort: undefined, enrolmentPort: port, homeOf: async () => `h:${chapter}` })['releaseAdminMobile']!;
-    const call = (mobile: string) => release(makeRequest({ method: 'POST', path: '/admin/mobile-releases', principal: { kind: 'staff', partyId: uuidv7(NOW), subject: uuidv7(NOW), roles: ['ops'], sessionId: 'staff:s', deviceId: 'admin-console' }, body: { enrolmentId, mobile, reason: 'x' }, now: NOW }));
+    const call = (mobile: string, id = enrolmentId) => release(makeRequest({ method: 'POST', path: '/admin/mobile-releases', principal: { kind: 'staff', partyId: uuidv7(NOW), subject: uuidv7(NOW), roles: ['ops'], sessionId: 'staff:s', deviceId: 'admin-console' }, body: { enrolmentId: id, mobile, reason: 'x' }, now: NOW }));
     expect(answerOf(await call('+14155550199'))).toEqual([409, 'IDEMPOTENCY_CONFLICT']);
     expect((await call('+14155550123')).body).toEqual({ released: true });
     expect((await call('+14155550123')).body).toEqual({ released: false });
+
+    // The adapter MACs the subject id as given: an id typed in capitals still reaches the claim of the enrolment.
+    refuse = true;
+    const other = await enrolment(INST);
+    await expect(port.openAccount({ subjectId: other, homeRef: `h:${chapter}`, owner: { ...owner, mobile: '+14155550111' } }, 'open-key-0003')).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+    expect((await call('+14155550111', other.toUpperCase())).body).toEqual({ released: true });
+    const subjects = await db.query<{ action: string }>('select action from audit.entry where subject = $1 order by seq', [other]);
+    expect(subjects.rows.map((x) => x.action)).toEqual(['mobile.release_requested', 'mobile.released']);
   });
 });
