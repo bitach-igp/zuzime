@@ -584,7 +584,11 @@ describe('the emergency screen opens with no session (T-2137, TST-UX-001)', () =
       rerender(s.view(router, signInAt));
       await flush();
     };
-    return { s, router, rerender, finish, back };
+    const goOn = async () => {
+      await act(async () => void fireEvent.click(screen.getByTestId('hold-continue')));
+      await flush();
+    };
+    return { s, router, rerender, finish, back, goOn };
   }
   const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
 
@@ -602,7 +606,53 @@ describe('the emergency screen opens with no session (T-2137, TST-UX-001)', () =
     expect(t.router.current()).toBe(EMERGENCY);
     expect(screen.getByTestId('emergency-call')).toBeTruthy();
     await t.back();
+    // The answer holds the account: its words are there, and Continue leads on.
+    expect(t.router.current()).toBe(SIGN_IN);
+    expect(screen.getByTestId('recovery-hold')).toBeTruthy();
+    await t.goOn();
     expect(t.router.current()).toBe(next);
+  });
+
+  it.each([
+    ['the consent owed', [{}], null, `/(auth)/consent?returnTo=${encodeURIComponent('/(auth)/profile?returnTo=%2F')}`],
+    ['home', [], null, '/'],
+  ])('the guard does not move the member on before Continue, which leads to %s (T-2202)', async (_name, pending, profile, next) => {
+    const asked = { 'legal.mine': async () => ({ pending }), ...(profile ? { 'recipientProfile.get': async () => profile } : {}) };
+    const s = await app({ 'auth.authenticatePasskey': async (input: { response?: unknown }) => (input.response ? { tokens: { ...pair, restrictedUntil: '2030-01-01T00:00:00Z' } } : { options: {} }), 'preferences.get': async () => ({ theme: 'system' }), ...asked });
+    s.deps.authenticator = { get: async () => ({}), create: async () => ({}) } as never;
+    const router = memoryRouter(SIGN_IN);
+    const { rerender } = render(s.view(router, signInAt));
+    await flush();
+    await act(async () => void fireEvent.click(screen.getByTestId('signin-passkey')));
+    await flush();
+    rerender(s.view(router, signInAt));
+    await flush();
+    expect(s.deps.session.accessToken()).toBeDefined();
+    expect(router.history).toEqual([SIGN_IN]);
+    expect(screen.getByTestId('recovery-hold')).toBeTruthy();
+    expect(s.asked).not.toContain('legal.mine');
+    await act(async () => void fireEvent.click(screen.getByTestId('hold-continue')));
+    await flush();
+    expect(router.current()).toBe(next);
+  });
+
+  it.each([
+    ['the hold screen', false],
+    ['the emergency screen, opened from the hold screen', true],
+  ])('a link that leads away from %s does not hold back the consent owed (T-2202)', async (_name, viaEmergency) => {
+    const t = await leftWhileSigningIn({ 'legal.mine': async () => ({ pending: [{}] }) });
+    await t.finish();
+    await t.back();
+    if (viaEmergency) {
+      fireEvent.click(screen.getByTestId('signin-emergency'));
+      t.rerender(t.s.view(t.router, AT));
+      await flush();
+    }
+    expect(t.s.asked).not.toContain('legal.mine');
+    t.router.push('/connect/x');
+    t.rerender(t.s.view(t.router, ['connect', '[id]'], { params: { id: 'x' } }));
+    await flush();
+    expect(t.router.current()).toContain('/(auth)/consent');
   });
 
   it.each([
@@ -639,6 +689,7 @@ describe('the emergency screen opens with no session (T-2137, TST-UX-001)', () =
     expect(t.s.asked).not.toContain('requestLinks.claim');
     expect(t.router.current()).toBe(EMERGENCY);
     await t.back();
+    await t.goOn();
     t.rerender(t.s.view(t.router, ['(tabs)', 'home']));
     await flush();
     expect(t.s.asked).toContain('requestLinks.claim');
