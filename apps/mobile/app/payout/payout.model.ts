@@ -321,7 +321,7 @@ export interface PayoutDetailState {
   asking: boolean;
   busy: boolean;
   problem?: CopyKey | undefined;
-  /** The read after a cancel failed, so what is shown may be behind. */
+  /** The read after a cancel failed, so what is shown may be behind: nothing offers to cancel it (T-2206). */
   stale: boolean;
 }
 
@@ -342,7 +342,8 @@ export function createPayoutDetailModel(deps: { payouts: Pick<PayoutsApi, 'get' 
       store.patch({ payout, problem: payout.state === 'cancelled' ? undefined : said, stale: false, busy: false });
     } catch (e) {
       const mode = gone(e);
-      store.patch(mode ? { mode, payout: undefined, busy: false } : { problem, stale: true, busy: false });
+      // What is shown is from before: no question about cancelling stays open over it (T-2206).
+      store.patch(mode ? { mode, payout: undefined, busy: false } : { problem, stale: true, asking: false, busy: false });
     }
   };
 
@@ -362,13 +363,13 @@ export function createPayoutDetailModel(deps: { payouts: Pick<PayoutsApi, 'get' 
     },
     ask() {
       const s = store.get();
-      if (!s.busy && s.payout?.cancellable) store.patch({ asking: true });
+      if (!s.busy && !s.stale && s.payout?.cancellable) store.patch({ asking: true });
     },
     keep: () => store.patch({ asking: false }),
     async cancel() {
       const s = store.get();
       // `asking` is only ever set by `ask`, which needs `cancellable`.
-      if (s.busy || s.mode !== 'ready' || !s.asking || !s.payout) return;
+      if (s.busy || s.mode !== 'ready' || s.stale || !s.asking || !s.payout) return;
       key ??= deps.newKey();
       store.patch({ asking: false, busy: true, problem: undefined });
       try {
