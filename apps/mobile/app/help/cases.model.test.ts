@@ -317,6 +317,107 @@ describe('one case', () => {
   });
 });
 
+describe('the list and the app state (T-2214)', () => {
+  it('no timer runs in the background while the session is awaited, and the front reads once', async () => {
+    account = undefined;
+    const { help, model } = await started();
+    model.setForeground(false);
+    expect(vi.getTimerCount()).toBe(0);
+    model.setForeground(true);
+    expect(vi.getTimerCount()).toBe(1);
+    model.setForeground(false);
+    account = 'member-1';
+    await vi.advanceTimersByTimeAsync(3 * SESSION_WAIT_MS);
+    expect(help.list).not.toHaveBeenCalled();
+    model.setForeground(true);
+    await flush();
+    expect(help.list).toHaveBeenCalledTimes(1);
+    expect(model.store.get()).toMatchObject({ status: 'ready', items: [kase()] });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a list opened while the app is away sets no timer and reads once it is in front', async () => {
+    account = undefined;
+    const help = fakeHelp();
+    const model = createCasesModel(deps(help));
+    model.setForeground(false);
+    model.start();
+    await flush();
+    expect(vi.getTimerCount()).toBe(0);
+    account = 'member-1';
+    await vi.advanceTimersByTimeAsync(SESSION_WAIT_MS);
+    expect(help.list).not.toHaveBeenCalled();
+    model.setForeground(true);
+    await flush();
+    expect(help.list).toHaveBeenCalledTimes(1);
+  });
+
+  it('the background during a read keeps its answer, and the front does not read a loaded list again', async () => {
+    const slow = deferred<{ items: HelpCase[] }>();
+    const help = fakeHelp({ list: vi.fn(() => slow.promise) });
+    const { model } = await started(help);
+    model.setForeground(false);
+    model.setForeground(true);
+    model.setForeground(false);
+    slow.resolve({ items: [kase()] });
+    await flush();
+    expect(model.store.get()).toMatchObject({ status: 'ready', items: [kase()] });
+    expect(vi.getTimerCount()).toBe(0);
+    model.setForeground(true);
+    await flush();
+    expect(help.list).toHaveBeenCalledTimes(1);
+  });
+
+  it('a read asked for while the app is away is made in front', async () => {
+    const lateOpen = deferred<HelpCase>();
+    const help = fakeHelp({ open: vi.fn(() => lateOpen.promise) });
+    const { model } = await started(help);
+    model.openForm();
+    model.setText('hello');
+    const sending = model.send();
+    model.setForeground(false);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+    await sending;
+    expect(help.list).toHaveBeenCalledTimes(1);
+    model.setForeground(true);
+    await flush();
+    expect(help.list).toHaveBeenCalledTimes(2);
+  });
+
+  it('a list left while the app is away reads nothing in front', async () => {
+    account = undefined;
+    const waiting = await started();
+    waiting.model.setForeground(false);
+    waiting.model.stop();
+    account = 'member-1';
+    const help = fakeHelp();
+    const away = createCasesModel(deps(help));
+    away.setForeground(false);
+    away.start();
+    away.stop();
+    waiting.model.setForeground(true);
+    away.setForeground(true);
+    await vi.advanceTimersByTimeAsync(SESSION_WAIT_MS);
+    expect(waiting.help.list).not.toHaveBeenCalled();
+    expect(help.list).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('more rows are asked for only while the member who opened the list is signed in', async () => {
+    for (const next of ['member-2', undefined]) {
+      account = 'member-1';
+      const help = fakeHelp();
+      help.list.mockResolvedValueOnce({ items: [kase()], nextCursor: ID });
+      const { model } = await started(help);
+      account = next;
+      await model.more();
+      expect(help.list, String(next)).toHaveBeenCalledTimes(1);
+      expect(model.store.get(), String(next)).toMatchObject({ items: [], loadingMore: false });
+      expect(model.store.get().nextCursor).toBeUndefined();
+    }
+  });
+});
+
 describe('words', () => {
   it('each API error has its words', async () => {
     const startCases = [
