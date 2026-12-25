@@ -318,9 +318,11 @@ const noStepUp = (e: unknown): boolean => e instanceof PasskeyCancelled || e ins
  */
 type PayAttempt = { key: string; unanswered: boolean };
 const payAttempts = new WeakMap<PayApi, Map<string, PayAttempt>>();
-function attemptsOf(api: PayApi): Map<string, PayAttempt> {
-  const found = payAttempts.get(api) ?? new Map<string, PayAttempt>();
-  payAttempts.set(api, found);
+/** T-2206: a held send's cancel has one key until the server answers it, for every sheet that shows the send. */
+const holdCancels = new WeakMap<PayApi, Map<string, string>>();
+function keptFor<T>(all: WeakMap<PayApi, Map<string, T>>, api: PayApi): Map<string, T> {
+  const found = all.get(api) ?? new Map<string, T>();
+  all.set(api, found);
   return found;
 }
 
@@ -491,6 +493,15 @@ export function askLine(r: Pick<PaymentRequest, 'requesterName' | 'amount'>, loc
 export function askedByLine(r: Pick<PaymentRequest, 'requesterName'>, locale: Locale): string | undefined {
   const name = askerOf(r);
   return name ? t('pay.inbox.askedBy', locale, { name: isolate(name) }) : undefined;
+}
+
+/**
+ * M18 (T-2206): the other member's note as one marked line of its own, without direction controls and in its own run; undefined when
+ * nothing of it shows.
+ */
+export function noteLine(r: Pick<PaymentRequest, 'note'>, locale: Locale): string | undefined {
+  const note = (r.note ?? '').replace(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g, '').replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  return note ? t('pay.inbox.note', locale, { note: isolate(note) }) : undefined;
 }
 
 export const formatMoney = (m: Money | MoneyWire, locale: Locale): string => format('minor' in m && typeof m.minor === 'string' ? fromWire(m as MoneyWire) : (m as Money), intlLocale(locale));
@@ -754,9 +765,19 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   const asks = deps.asks ?? unansweredAsks;
   const names = deps.names ?? sharedNames;
   const refusals = createRefusals({ gate: deps.gate, router: deps.router, locale });
-  /** T-1754: the next step of a refusal that has one, for the member who pressed. False: the caller's own words go on. */
-  const gated = (e: unknown, returnTo: () => Href): boolean => {
-    const next = stillMe() ? refusals.handle(e, returnTo()) : undefined;
+  /** T-2206: how many times a screen that shows this model was left. */
+  let departures = 0;
+  /** Taken at a press: false once the screen it was made on has been left. */
+  const onScreen = (): (() => boolean) => {
+    const at = departures;
+    return () => at === departures;
+  };
+  /**
+   * T-1754: the next step of a refusal that has one, for the member who pressed. False: the caller's own words go on. T-2206: with
+   * the screen left (`stayed`), no other screen is opened.
+   */
+  const gated = (e: unknown, returnTo: () => Href, stayed: () => boolean): boolean => {
+    const next = !stillMe() ? undefined : stayed() ? refusals.handle(e, returnTo()) : holdProblem(e, locale);
     if (next === undefined) return false;
     store.patch({ busy: false, error: next === 'routed' ? undefined : next });
     return true;
@@ -1089,10 +1110,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
   };
 
   /** T-1754: a per-diem answer that says a consent is owed goes to the consent screen: from the sheet that sent, or from pay home. */
-  const consentOwed = (problem: ApiProblem, how: Press): boolean => stillMe() && refusals.handle(new ApiError(problem.status, problem), how === 'send' ? href('/pay/confirm', flowParams()) : '/pay') === 'routed';
+  const consentOwed = (problem: ApiProblem, how: Press, stayed: () => boolean): boolean => stayed() && stillMe() && refusals.handle(new ApiError(problem.status, problem), how === 'send' ? href('/pay/confirm', flowParams()) : '/pay') === 'routed';
 
   /** `flow` and `amount`: the pass a press of send marked, and what it sends; the other presses have neither. */
-  const heard = (o: SendOutcome, how: Press, sends: PerDiemSends, flow?: string, amount?: MoneyWire) => {
+  const heard = (o: SendOutcome, how: Press, sends: PerDiemSends, stayed: () => boolean, flow?: string, amount?: MoneyWire) => {
     if (o.kind === 'sent' || o.kind === 'nothing_sent' || o.kind === 'one_settled' || o.kind === 'look') {
       // Noted before anything is redrawn. A check that leaves a key open does not say which payment it settled.
       const out = passesOf(sends, deps.me);
@@ -1116,7 +1137,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         free();
         if (!settled(o, how, sends)) return store.patch({ busy: false });
         store.patch({ busy: false, diemOver: false, diemOut: false, diemMine: o });
-        if (o.problem && consentOwed(o.problem, how)) {
+        if (o.problem && consentOwed(o.problem, how, stayed)) {
           // Nothing was sent and the consent screen is the next step. Advice to look at the activity first stays for the member.
           const lock = sends.store.get();
           const kept = lock.state === 'signed_out' ? undefined : lock.kept;
@@ -1136,7 +1157,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       }
       case 'no_answer':
       case 'refused': {
-        const words = o.kind === 'refused' && !consentOwed(o.problem, how) ? { diemSaid: diemProblem(o.problem, locale) } : {};
+        const words = o.kind === 'refused' && !consentOwed(o.problem, how, stayed) ? { diemSaid: diemProblem(o.problem, locale) } : {};
         if (how !== 'send' || flow === undefined) return store.patch({ busy: false, ...words });
         const out = passesOf(sends, deps.me);
         out.flows.add(flow);
@@ -1169,8 +1190,9 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     if (!deps.perDiem) return;
     const { sends } = deps.perDiem;
     store.patch({ busy: true, error: undefined, notice: undefined, diemSaid: undefined, diemOthers: undefined });
+    const stayed = onScreen();
     try {
-      heard(await call(sends), how, sends, flow, amount);
+      heard(await call(sends), how, sends, stayed, flow, amount);
     } catch (e) {
       fail(e);
     }
@@ -1274,7 +1296,10 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const off = sends.store.subscribe(copy);
       sends.refresh();
       copy();
-      return off;
+      return () => {
+        departures++;
+        off();
+      };
     },
     async loadPerDiems() {
       if (!deps.perDiem) return;
@@ -1406,6 +1431,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     leave() {
       lookup++;
       visit++;
+      departures++;
     },
     setAmount(v) {
       amountFromCode = false;
@@ -1592,6 +1618,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       store.patch({ busy: true, error: undefined, notice: undefined });
       // The number is what was invited: a Continue on it meanwhile changes nothing of the answer.
       const still = () => stillMe() && store.get().recipient.trim().replace(/[\s()-]/g, '') === phone;
+      const stayed = onScreen();
       try {
         await deps.inviteRecipient({ phone });
         // The number on the screen is another by now: nothing is said of the old one beside it.
@@ -1601,7 +1628,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       } catch (e) {
         if (!still()) return store.patch({ busy: false });
         // The number stays out of the address: the way back is to the step.
-        if (gated(e, () => '/pay/recipient')) return;
+        if (gated(e, () => '/pay/recipient', stayed)) return;
         if (errorIs(e, { code: 'RATE_LIMITED' })) return store.patch({ busy: false, error: { key: 'pay.invite.tooMany' } });
         const off = errorIs(e, { code: 'FEATURE_OFF' });
         store.patch({ busy: false, ...(off ? { canInvite: false } : {}), error: { key: off || errorIs(e, { code: 'PROVIDER_UNAVAILABLE' }) || errorIs(e, { status: 503 }) ? 'common.error.unavailable' : 'common.error.generic' } });
@@ -1644,6 +1671,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       nameAsk++;
       previewAsk++;
       sheetNo++;
+      departures++;
       previewAsked = false;
       dropRepeat();
       store.patch({ confirmKey: undefined, needsStepUp: false, error: undefined, preview: undefined, previewing: false });
@@ -1698,6 +1726,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       // A closed sheet, or another member by now, is asked nothing.
       const askAgain = () => void (retired && sheet === sheetNo && stillMe() && askPreview(true));
       const flow = leaving();
+      const stayed = onScreen();
       try {
         forget();
         const t = await guarded(() => deps.pay.send(body, key));
@@ -1726,7 +1755,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (!released) unansweredSends.add(key);
         if (released && noStepUp(e)) return store.patch({ busy: false, error: { key: 'pay.send.notSent' } });
         // T-1754: after the pass is released, so the sheet at the way back can send under it.
-        if (gated(e, () => href('/pay/confirm', flowParams()))) return;
+        if (gated(e, () => href('/pay/confirm', flowParams()), stayed)) return;
         // A refusal about the context names its field (never the text): this is the member's to fill, not a generic failure.
         const field = errorIs(e, { code: 'VALIDATION_FAILED' }) ? problemOf(e)?.['field'] : undefined;
         if (typeof field === 'string' && field.startsWith('recipientContext')) {
@@ -1750,11 +1779,17 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
       const t = store.get().result;
       if (!t || t.state !== 'pending_hold' || store.get().holdOver === t.id) return;
       store.patch({ busy: true, error: undefined });
+      const keys = keptFor(holdCancels, deps.pay);
+      const key = keys.get(t.id) ?? deps.newKey();
+      keys.set(t.id, key);
       try {
-        const c = await deps.pay.cancelTransfer(t.id, deps.newKey());
+        const c = await deps.pay.cancelTransfer(t.id, key);
+        keys.delete(t.id);
         store.patch({ busy: false, result: c, notice: { key: 'pay.hold.cancelled' } });
         await this.load().catch(() => undefined);
       } catch (e) {
+        // An answer ends the key; with none, the next try is the same cancel.
+        if (definiteRefusal(e)) keys.delete(t.id);
         // Refused: the transfer is not held any more. This answer does not say how it ended.
         if (errorIs(e, { status: 409 })) return store.patch({ busy: false, holdOver: t.id, notice: undefined, error: { key: 'pay.hold.over' } });
         fail(e);
@@ -1851,6 +1886,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
     async payRequest(id) {
       const key = `pay-request-${id}`;
       if (deps.recent && store.get().busy) return;
+      const stayed = onScreen();
       if (deps.recent && !unansweredSends.has(key)) {
         const r = store.get().requests.find((x) => x.id === id);
         // Without the request there is nothing to check it against.
@@ -1859,7 +1895,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
         if (!(await maySend({ key, to: r.requesterPartyId, amount: r.amount, name: askerOf(r), left: () => here !== visit, press: () => model.payRequest(id) }))) return;
       }
       store.patch({ busy: true, error: undefined, notice: undefined });
-      const attempts = attemptsOf(deps.pay);
+      const attempts = keptFor(payAttempts, deps.pay);
       const slot = `${deps.me} ${id}`;
       const attempt = attempts.get(slot) ?? { key: deps.newKey(), unanswered: false };
       attempts.set(slot, attempt);
@@ -1877,7 +1913,7 @@ export function createPayModel(deps: PayDeps, initial: Partial<Pick<PayState, 'r
           unansweredSends.add(key);
           attempt.unanswered = true;
         } else if (!attempt.unanswered) attempts.delete(slot);
-        if (gated(e, () => '/pay/inbox')) return;
+        if (gated(e, () => '/pay/inbox', stayed)) return;
         if (errorIs(e, { status: 409 })) return afterConflict(id, e, { key: 'pay.send.conflict' });
         fail(e);
       }
