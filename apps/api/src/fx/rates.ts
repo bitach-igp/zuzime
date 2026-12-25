@@ -2,7 +2,7 @@
 // internal conversion prices against, versioned so a quote and a journal can name the version they
 // used. A port-sourced rate is published by the worker with a 15-minute validity window; a manual rate
 // is proposed by finance, needs a second, distinct finance approver through the approvals service, and
-// is valid until superseded. Activation writes an audit entry. Rates are fixed-point integers scaled
+// is valid until superseded. Activation writes an audit entry, and so does a proposer's withdrawal (T-2178). Rates are fixed-point integers scaled
 // by 1e6 (RATE_SCALE); the inverse pair is derived from the same row, so USD/ILS and ILS/USD never
 // disagree. Money never flows through a float here.
 import { DomainError, uuidv7, type Currency } from '@zuz/domain';
@@ -92,6 +92,9 @@ const toRate = (r: Row): ClubRate => ({
  */
 const lockPair = (tx: SqlClient, pair: RatePair) => tx.query('select 1 from ops.fx_rate where pair = $1 order by version limit 1 for no key update', [pair]);
 
+/** The caller's transaction as a `Database`, so an audit entry commits or rolls back with it. */
+const onTransaction = (tx: SqlClient): Database => ({ query: tx.query, transaction: async (fn) => fn(tx) });
+
 /** "3.7" | "3.7000" | "3.700000" → 3_700_000n. Up to six decimals, positive, no exponent. */
 export function parseRate(text: string): bigint {
   const m = /^(\d{1,6})(?:\.(\d{1,6}))?$/.exec(text.trim());
@@ -157,6 +160,23 @@ export class RateService {
   /** Every version of the pair, newest first. */
   async history(pair: RatePair, limit = 50): Promise<ClubRate[]> {
     const r = await this.db.query<Row>('select * from ops.fx_rate where pair = $1 order by version desc limit $2', [pair, limit]);
+    return r.rows.map(toRate);
+  }
+
+  /**
+   * The admin list: every open proposal of the pair, then its newest versions, each once and each part newest first. Open: still
+   * proposed, and its request inside its time.
+   */
+  async listing(pair: RatePair, now: Date, limit = 50): Promise<ClubRate[]> {
+    const r = await this.db.query<Row>(
+      `with open_proposal as (
+         select f.id from ops.fx_rate f join ops.approval_request a on a.id = f.approval_id where f.pair = $1 and f.status = 'proposed' and a.expires_at > $2
+       )
+       select * from ops.fx_rate
+        where id in (select id from open_proposal union (select id from ops.fx_rate where pair = $1 order by version desc limit $3))
+        order by (id in (select id from open_proposal)) desc, version desc`,
+      [pair, now, limit],
+    );
     return r.rows.map(toRate);
   }
 
@@ -240,13 +260,24 @@ export class RateService {
     });
   }
 
-  /** Finance withdraws a proposal, or the second approver refuses it: the decision and the rate's state are one transaction. */
+  /**
+   * The proposer withdraws a proposal, or another finance person refuses it: the request's end, the rate's state and, for a
+   * withdrawal, its audit entry are one transaction. Lock order: the request's row, the rate row, the audit chain.
+   */
   async reject(rateId: string, by: Approver, reason: string, now: Date): Promise<{ rate: ClubRate; approval: ApprovalRequest }> {
     const { rate, req } = await this.proposal(rateId, now);
+    const own = req.requestedBy === by.partyId;
+    if (own && by.role !== 'finance') throw new DomainError('FORBIDDEN', 'Only finance withdraws a rate proposal');
     return this.db.transaction(async (tx) => {
-      const approval = await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'fx_rate', reason, tx });
+      const approval = own
+        ? await this.approvals.withdraw(req.id, by, now, { expectedKind: 'fx_rate', tx })
+        : await this.approvals.decide(req.id, by, 'reject', now, { expectedKind: 'fx_rate', reason, tx });
       const done = await tx.query(`update ops.fx_rate set status = 'rejected' where id = $1 and status = 'proposed'`, [rateId]);
       if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This rate is no longer proposed');
+      if (own) {
+        const proposed = { version: rate.version, mid: formatRate(rate.midScaled) };
+        await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_rate.withdraw', subject: rate.pair, reason, before: { ...proposed, status: 'proposed' }, after: { ...proposed, status: 'rejected' }, payload: { approvalId: req.id, rateId, withdrawnBy: 'proposer' } }, now, onTransaction(tx));
+      }
       return { rate: { ...rate, status: 'rejected' as const }, approval };
     });
   }
@@ -270,7 +301,6 @@ export class RateService {
   }
 
   private async activate(tx: SqlClient, rate: ClubRate, approvalId: string, by: Approver, reason: string, now: Date): Promise<ClubRate> {
-    const txDb: Database = { query: tx.query, transaction: async (fn) => fn(tx) };
     await lockPair(tx, rate.pair);
     const previous = await tx.query<Row>(`select * from ops.fx_rate where pair = $1 and status = 'active' for update`, [rate.pair]);
     const before = previous.rows[0] ? { version: previous.rows[0].version, mid: formatRate(BigInt(previous.rows[0].mid_scaled)), source: previous.rows[0].source } : null;
@@ -279,7 +309,7 @@ export class RateService {
     const until = new Date(now.getTime() + MANUAL_RATE_MAX_MS);
     const done = await tx.query(`update ops.fx_rate set status = 'active', valid_from = $2, valid_until = $3, activated_at = $2 where id = $1 and status = 'proposed'`, [rate.id, now, until]);
     if (!done.rowCount) throw new DomainError('IDEMPOTENCY_CONFLICT', 'This rate is no longer proposed');
-    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_rate.activate', subject: rate.pair, reason, before, after: { version: rate.version, mid: formatRate(rate.midScaled), source: 'manual' }, payload: { approvalId, rateId: rate.id } }, now, txDb);
+    await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'fx_rate.activate', subject: rate.pair, reason, before, after: { version: rate.version, mid: formatRate(rate.midScaled), source: 'manual' }, payload: { approvalId, rateId: rate.id } }, now, onTransaction(tx));
     return { ...rate, status: 'active', validFrom: now.toISOString(), validUntil: until.toISOString() };
   }
 

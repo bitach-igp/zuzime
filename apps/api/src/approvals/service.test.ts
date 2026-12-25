@@ -533,3 +533,50 @@ describe('an approval counts only while its approver holds the role it was given
     }
   });
 });
+
+// T-2178 (REQ-ADM-002, TST-ADM-002): the person who made a request takes it back only by asking for that by name.
+describe('ApprovalService.withdraw (T-2178)', () => {
+  const me = { partyId: uuidv7(), role: 'finance' };
+  const other = { partyId: uuidv7(), role: 'finance' };
+  const admin = { partyId: me.partyId, role: 'admin' };
+  const decisions = async (id: string) => (await db.query<{ decision: string }>('select decision from ops.approval_decision where request_id = $1', [id])).rows.map((d) => d.decision);
+  const proposed = async (subject: string) => {
+    const r = await approvals.request({ kind: 'fx_rate', subject, scope: 'platform', requestedBy: me }, now);
+    return approvals.decide(r.id, me, 'approve', now, { expectedKind: 'fx_rate' });
+  };
+
+  it('ends the requester\'s own open request as rejected and writes no second decision; a repeat and a later approval are refused', async () => {
+    const r = await proposed('t2178:mine');
+    expect(await approvals.withdraw(r.id, me, now, { expectedKind: 'fx_rate' })).toMatchObject({ id: r.id, status: 'rejected', approvals: 1 });
+    expect((await approvals.get(r.id))!.status).toBe('rejected');
+    expect(await decisions(r.id)).toEqual(['approve']);
+    expect((await db.query<{ at: Date }>('select decided_at as at from ops.approval_request where id = $1', [r.id])).rows[0]!.at).toEqual(now);
+    await expect(approvals.withdraw(r.id, me, now, { expectedKind: 'fx_rate' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    await expect(approvals.decide(r.id, other, 'approve', now, { expectedKind: 'fx_rate' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+  });
+
+  it('is for the requester only, on the kind asked for, while the request is open and in time', async () => {
+    const r = await proposed('t2178:guards');
+    await expect(approvals.withdraw(r.id, other, now, { expectedKind: 'fx_rate' })).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await expect(approvals.withdraw(r.id, me, now, { expectedKind: 'price_rule' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    await expect(approvals.withdraw(uuidv7(), me, now, { expectedKind: 'fx_rate' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect((await approvals.get(r.id))!.status).toBe('awaiting_second_approval');
+    const late = new Date(r.expiresAt);
+    await expect(approvals.withdraw(r.id, me, late, { expectedKind: 'fx_rate' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await approvals.get(r.id))!.status).toBe('expired');
+    const done = await proposed('t2178:approved');
+    await approvals.decide(done.id, other, 'approve', now, { expectedKind: 'fx_rate' });
+    await expect(approvals.withdraw(done.id, me, now, { expectedKind: 'fx_rate' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await approvals.get(done.id))!.status).toBe('approved');
+  });
+
+  it('the same person\'s "reject" of a request, of another kind or this one, stays a conflict and the request stays open', async () => {
+    const flag = await approvals.request({ kind: 'flag_flip', subject: 't2178:flag', scope: 'platform', requestedBy: admin }, now);
+    await approvals.decide(flag.id, admin, 'approve', now, { expectedKind: 'flag_flip' });
+    for (const [r, by, kind] of [[flag, admin, 'flag_flip'], [await proposed('t2178:decide'), me, 'fx_rate']] as const) {
+      await expect(approvals.decide(r.id, by, 'reject', now, { expectedKind: kind, reason: 'mine' })).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect((await approvals.get(r.id))!.status).toBe('awaiting_second_approval');
+      expect(await decisions(r.id)).toEqual(['approve']);
+    }
+  });
+});

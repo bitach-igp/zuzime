@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { staffSigner } from '../auth/staff-token.ts';
 import type * as Types from '../data/types.ts';
 import type { AdminData, FxRateRow, FxRates } from '../data/types.ts';
-import { canApprove, canReject, differenceWords, errorWords, midDifferenceBps, parseProposeForm, rateProblemWords, scaledMid } from './view.ts';
+import { canApprove, canReject, differenceWords, errorWords, midDifferenceBps, parseProposeForm, rateProblemWords, rejectWord, scaledMid } from './view.ts';
 
 const ID = '01932e5a-0000-7000-8000-00000000f501';
 const row = (over: Partial<FxRateRow> = {}): FxRateRow => ({ id: ID, pair: 'USD/ILS', version: 2, mid: '3.712345', source: 'manual', status: 'proposed', proposedBy: 'dana', reason: 'Fixing', createdAt: '2026-11-10T09:00:00Z', ...over });
@@ -72,6 +72,11 @@ describe('who decides', () => {
     expect(canReject(row({ status: 'active' }), zvi)).toBe(false);
   });
 
+  it('calls it "Withdraw" for the proposer and "Reject" for anyone else (T-2178)', () => {
+    expect(rejectWord(row({ proposedBy: 'zvi' }), zvi)).toBe('Withdraw');
+    expect(rejectWord(row(), zvi)).toBe('Reject');
+  });
+
   it('puts every refusal in words', () => {
     expect(errorWords(undefined)).toBeUndefined();
     for (const code of ['SAME_APPROVER', 'CONFLICT', 'FORBIDDEN', 'NOT_FOUND', 'INVALID', 'UNAVAILABLE', 'STEP_UP_REQUIRED']) expect(errorWords(code), code).toMatch(/Nothing was changed/);
@@ -120,9 +125,9 @@ describe('the rates page', () => {
     expect(html).toContain('Propose a manual rate');
   });
 
-  it('says the list holds the newest 50, and that an older proposal may not be listed', async () => {
+  it('says every open proposal is listed, ahead of the newest 50', async () => {
     answers({ items: [] });
-    expect(await render()).toContain('The newest 50 rates are listed; an older proposal may not be among them.');
+    expect(await render()).toContain('Every open proposal is listed first, then the newest 50 rates.');
   });
 
   it('shows the validity dates of the rate in force, and a reason with markup as text', async () => {
@@ -207,11 +212,19 @@ describe('the rates page', () => {
     expect(html).toContain('Only Zuz finance');
   });
 
-  it('offers the proposer no Approve', async () => {
+  it('offers the proposer no Approve, and "Withdraw" where others read "Reject"', async () => {
     answers({ items: [row({ proposedBy: 'zvi' })] });
     const html = await render();
     expect(html).not.toContain('value="approve"');
     expect(html).toContain('value="reject"');
+    expect(html).toContain('<button type="submit">Withdraw</button>');
+    expect(html).toContain('aria-label="Reason to withdraw 3.712345"');
+    expect(html).not.toContain('>Reject<');
+    answers({ items: [row()] });
+    const theirs = await render();
+    expect(theirs).toContain('<button type="submit">Reject</button>');
+    expect(theirs).toContain('aria-label="Reason to reject 3.712345"');
+    expect(theirs).not.toContain('>Withdraw<');
   });
 
   it('shows a refusal in words and no list or form when the rates cannot be read', async () => {
@@ -287,12 +300,23 @@ describe('the local store follows the two-person rule', () => {
     const p = await store.proposeFxRate({ mid: '3.71', reason: 'r' }, dana, now);
     expect(p).toMatchObject({ mid: '3.710000', status: 'proposed', proposedBy: 'dana' });
     await expect(store.approveFxRate(p.id, dana, now)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
-    await expect(store.rejectFxRate(p.id, 'no', dana, now)).rejects.toMatchObject({ code: 'SAME_APPROVER' });
     expect(await store.approveFxRate(p.id, zvi, now)).toMatchObject({ status: 'active' });
     expect((await store.listFxRates()).current).toMatchObject({ id: p.id });
     expect((await store.listFxRates()).items.filter((r) => r.status === 'active')).toHaveLength(1);
     await expect(store.approveFxRate(p.id, zvi, now)).rejects.toMatchObject({ code: 'CONFLICT' });
     const q = await store.proposeFxRate({ mid: '3.8', reason: 'r' }, dana, now);
     expect(await store.rejectFxRate(q.id, 'Typo', zvi, now)).toMatchObject({ status: 'rejected' });
+    expect((await store.auditLog())[0]).toMatchObject({ actor: 'zvi', action: 'fx_rate.reject' });
+  });
+
+  it('lets the proposer withdraw their own open proposal, as the API does (T-2178)', async () => {
+    const now = new Date();
+    const dana = { subject: 'dana', roles: ['finance'] };
+    const p = await data.proposeFxRate({ mid: '3.71', reason: 'r' }, dana, now);
+    await expect(data.rejectFxRate(p.id, 'Typo', { subject: 'dana', roles: ['admin'] }, now)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    expect(await data.rejectFxRate(p.id, 'Typo', dana, now)).toMatchObject({ status: 'rejected' });
+    expect((await data.auditLog())[0]).toMatchObject({ actor: 'dana', action: 'fx_rate.withdraw', detail: 'Typo' });
+    await expect(data.rejectFxRate(p.id, 'Typo', dana, now)).rejects.toMatchObject({ code: 'CONFLICT' });
+    await expect(data.approveFxRate(p.id, zvi, now)).rejects.toMatchObject({ code: 'CONFLICT' });
   });
 });
