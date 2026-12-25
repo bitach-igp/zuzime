@@ -4,6 +4,7 @@
 // timestamps the export carries. The summary is member text: stored and returned, never interpreted.
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
 import type { AuditService } from '../audit/service.ts';
+import type { IdentityRepository } from '../auth/repository.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { iso } from '../dates.ts';
 
@@ -90,12 +91,15 @@ const toComplaint = (r: Row): Complaint => ({
 export class ComplaintService {
   private readonly db: Database;
   private readonly audit: AuditService;
+  private readonly identity: Pick<IdentityRepository, 'findUser'>;
   constructor(
     db: Database,
     audit: AuditService,
+    identity: Pick<IdentityRepository, 'findUser'>,
   ) {
     this.db = db;
     this.audit = audit;
+    this.identity = identity;
   }
 
   /** Every complaint, open ones first by age, then closed ones newest first. This is also the export. */
@@ -110,7 +114,8 @@ export class ComplaintService {
   }
 
   async open(input: OpenComplaintInput, by: StaffActor, now: Date): Promise<Complaint> {
-    if (!isUuidShape(input.partyId)) throw new DomainError('VALIDATION_FAILED', 'partyId must be a uuid');
+    if (!isUuidShape(input.partyId)) throw new DomainError('VALIDATION_FAILED', 'partyId must be a uuid', { field: 'partyId' });
+    const partyId = input.partyId.toLowerCase();
     if (!COMPLAINT_CHANNELS.includes(input.channel)) throw new DomainError('VALIDATION_FAILED', `channel must be one of ${COMPLAINT_CHANNELS.join(', ')}`);
     const category = input.category.trim();
     const summary = input.summary.trim();
@@ -118,15 +123,17 @@ export class ComplaintService {
     if (!summary || summary.length > MAX_SUMMARY) throw new DomainError('VALIDATION_FAILED', `summary must be 1 to ${MAX_SUMMARY} characters`);
     const openedAt = input.openedAt ?? now;
     if (openedAt.getTime() > now.getTime()) throw new DomainError('VALIDATION_FAILED', 'openedAt cannot be in the future');
+    // T-2182: a person we know has an account, in whatever state: closed and erased people may still complain.
+    if (!(await this.identity.findUser(partyId))) throw new DomainError('VALIDATION_FAILED', 'partyId is not a person we know', { field: 'partyId' });
     const id = uuidv7(now);
     return this.db.transaction(async (tx) => {
       const r = await tx.query<Row>(
         `insert into ops.complaint (id, party_id, channel, category, summary, status, opened_at, logged_by, escalated_to_bank, created_at, updated_at)
          values ($1, $2, $3, $4, $5, 'open', $6, $7, $8, $9, $9) returning *`,
-        [id, input.partyId.toLowerCase(), input.channel, category, summary, openedAt, by.subject, input.escalatedToBank ?? false, now],
+        [id, partyId, input.channel, category, summary, openedAt, by.subject, input.escalatedToBank ?? false, now],
       );
       // Audit is person-scoped (the Customer 360 tail reads subject = party id); the member's text stays out of the chain.
-      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'complaint.opened', subject: input.partyId.toLowerCase(), reason: `${input.channel} complaint logged by ${by.subject}`, payload: { complaintId: id, channel: input.channel, category } }, now, inTx(tx));
+      await this.audit.record({ actorId: by.partyId, actorRole: by.role, action: 'complaint.opened', subject: partyId, reason: `${input.channel} complaint logged by ${by.subject}`, payload: { complaintId: id, channel: input.channel, category } }, now, inTx(tx));
       return toComplaint(r.rows[0]!);
     });
   }
