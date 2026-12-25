@@ -455,3 +455,51 @@ describe('T-2162: the case of a membership request that got no answer', () => {
   });
 });
 
+
+// T-2213: what a hint tells a person to read in the payload is what the writers in the API put there.
+describe('T-2213: the hints and the payloads their writers send', () => {
+  const api = (path: string) => readFileSync(new URL(`../../../api/src/${path}`, import.meta.url), 'utf8');
+  const of = (kind: OpsCase['kind'], payload: Record<string, unknown> = {}) => hintOf(suspense({ kind, payload }));
+
+  it('a payout message to check: every reason the API writes, the ids it sends, and what to do with "failed" for a paid payout', () => {
+    const union = /keepForStaff\(reason: ([^,]+),/.exec(api('payouts/service.ts'))![1]!;
+    const reasons = [...union.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]!);
+    expect(reasons).toContain('failed_after_settled');
+    const hint = of('payout_webhook_unmatched');
+    for (const reason of reasons) expect(hint).toContain(`${reason}:`);
+    for (const field of ['transferId', 'payoutId', 'eventId']) expect(hint).toContain(field);
+    expect(hint).toContain('failed_after_settled: it says failed for a payout already paid');
+    expect(hint).toContain('The payout stays paid and nothing is returned by itself');
+    expect(hint).toContain('ask the bank whether the money reached the payee or came back');
+    expect(hint).toContain('if it came back, agree the correction with finance and keep the case open until it is made');
+    expect(hint).toContain('Resolving moves no money');
+  });
+
+  it('a payout with an unknown outcome: the bank is asked by the reference in the payload when there is one, else by the key', () => {
+    expect(api('payouts/service.ts')).toContain('...(reference ? { reference } : {})');
+    expect(of('payout_outcome_unknown')).toContain("ask the bank by the reference in the payload when there is one, and else by the payout's key");
+    expect(of('payout_outcome_unknown')).toContain('transferId');
+  });
+
+  it('a payout ended by hand that the bank answers otherwise: the case is escalated and kept open, whatever the payout reads', () => {
+    expect(api('payouts/service.ts')).toContain('byHand: { outcome: hand.outcome, approvalId: hand.id }');
+    const hint = of('payout_outcome_unknown');
+    expect(hint).toContain('With byHand in the payload, the payout was ended by hand and the bank now answers otherwise');
+    expect(hint).toContain("do not close the case on the payout's status; escalate to finance and the engineer and keep it open");
+    expect(hint).toContain('Otherwise keep the case open until the payout reads settled, failed or cancelled');
+  });
+
+  it('a subscription with no membership: the hint of each writer names the ids that writer sends', () => {
+    const writers = [...api('billing/memberships.ts').matchAll(/kind: ORPHAN_SUBSCRIPTION_CASE,.*?payload: \{([^}]*)\}/g)].map((m) => m[1]!.split(',').map((p) => p.split(':')[0]!.trim()));
+    expect(writers.map((keys) => keys.filter((k) => k.endsWith('Id')))).toEqual([
+      ['membershipId', 'memberPartyId', 'funderPartyId'],
+      ['memberPartyId', 'subscriptionId'],
+    ]);
+    const [unconfirmed, ended] = writers;
+    const unconfirmedHint = of('membership_orphan_subscription', { reason: 'REQUEST_UNCONFIRMED' });
+    for (const id of unconfirmed!.filter((k) => k.endsWith('Id'))) expect(unconfirmedHint).toContain(id);
+    const endedHint = of('membership_orphan_subscription', { reason: 'PROVIDER_UNAVAILABLE' });
+    for (const id of ended!.filter((k) => k.endsWith('Id'))) expect(endedHint).toContain(id);
+    expect(endedHint).toContain('(subscriptionId); the payload also names the member (memberPartyId)');
+  });
+});
