@@ -41,7 +41,8 @@ export function memberAccountHandlers(d: MemberAccountHandlerDeps): Record<'open
       if (!staff || staff.institutionId !== institutionId || (staff.role !== 'finance' && staff.role !== 'admin')) throw new DomainError('NOT_FOUND', 'Institution not found');
       const key = requireIdempotencyKey(req);
       await requireStepUp(d.stepUp, req);
-      const memberId = req.params['memberId'] ?? '';
+      // Lower-case: a per-diem adapter keys its mobile claim on the id as given, and staff release by the lower-case one (T-2052).
+      const memberId = (req.params['memberId'] ?? '').toLowerCase();
       const onRoster = isUuidShape(memberId) && (await d.db.query('select 1 from org.member where id = $1 and institution_id = $2', [memberId, institutionId])).rowCount;
       if (!onRoster) throw new DomainError('NOT_FOUND', 'Member not found');
 

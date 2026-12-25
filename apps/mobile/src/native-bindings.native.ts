@@ -6,7 +6,6 @@ import * as clipboard from 'expo-clipboard';
 import constants from 'expo-constants';
 import * as crypto from 'expo-crypto';
 import * as deviceFacts from 'expo-device';
-import * as location from 'expo-location';
 import * as notifications from 'expo-notifications';
 import * as secureStore from 'expo-secure-store';
 import * as webBrowser from 'expo-web-browser';
@@ -32,7 +31,7 @@ export function nativeBindings(): NativeBindings | undefined {
   const scanner = createScanner(Camera, AppState);
   const scanSheet = () => createElement(ScannerSheet, { scanner, CameraView });
   const contacts = nativeContactPicker(contactPicker, os === 'android' ? AppState : undefined);
-  const device = nativeDevice({ device: deviceFacts, location, clipboard, camera: scanner, contacts }, os);
+  const device = nativeDevice({ device: deviceFacts, clipboard, camera: scanner, contacts }, os);
   const push = nativePush({ notifications, constants, store: secureInstallIdStore(secureStore) }, os);
   const browserSignIn = createBrowserSignIn(webBrowser, crypto);
   const language = deviceLanguage(os, { I18nManager, Settings });

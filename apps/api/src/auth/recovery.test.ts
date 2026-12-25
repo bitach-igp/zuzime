@@ -20,7 +20,7 @@ import { PostgresIdentityRepository } from './pg-repository.ts';
 import { InMemoryIdentityRepository } from './repository.ts';
 import { OtpService } from './otp.ts';
 import { PasskeyService } from './passkeys.ts';
-import { RecoveryService, assertNotRestricted, RECOVERY_HOLD_MS } from './recovery.ts';
+import { RecoveryService, assertNotRestricted, inGoodStanding, RECOVERY_HOLD_MS } from './recovery.ts';
 import { SocialTokenRevoker } from './social.ts';
 import { TokenService, generateSigningKey } from './tokens.ts';
 
@@ -107,6 +107,44 @@ describe('RecoveryService (REQ-AUTH-003)', () => {
     const { otpId } = await s.otp.start({ phone: '+972509999999', locale: 'en' });
     const v = await s.otp.verify({ otpId, code: SIM_OTP_CODE, purpose: 'recovery' });
     await expect(s.recovery.recover({ otpSessionToken: v.otpSessionToken!, deviceId: 'd', deviceName: 'd' })).rejects.toMatchObject({ code: 'UNAUTHENTICATED', message: expect.not.stringMatching(/not found|unknown phone/i) });
+  });
+});
+
+describe('an account\'s standing after a recovery (T-2127, TST-AUTH-003)', () => {
+  const NOW = new Date('2026-11-10T09:00:00Z');
+  const from = (ms: number) => new Date(NOW.getTime() + ms);
+
+  it('an active account is in good standing; a pending or closed one is not, whatever hold is on record', async () => {
+    const repo = new InMemoryIdentityRepository();
+    const partyId = randomUUID();
+    expect(await inGoodStanding(repo, { partyId, status: 'active' }, NOW)).toBe(true);
+    await repo.setRestriction(partyId, from(-1000).toISOString(), 'otp_recovery');
+    expect(await inGoodStanding(repo, { partyId, status: 'pending' }, NOW)).toBe(false);
+    expect(await inGoodStanding(repo, { partyId, status: 'closed' }, NOW)).toBe(false);
+  });
+
+  it('a restricted account is not in good standing during its hold, and is from the end of it', async () => {
+    const repo = new InMemoryIdentityRepository();
+    const user = { partyId: randomUUID(), status: 'restricted' as const };
+    await repo.setRestriction(user.partyId, from(RECOVERY_HOLD_MS).toISOString(), 'otp_recovery');
+    expect(await inGoodStanding(repo, user, NOW)).toBe(false);
+    expect(await inGoodStanding(repo, user, from(RECOVERY_HOLD_MS - 1))).toBe(false);
+    expect(await inGoodStanding(repo, user, from(RECOVERY_HOLD_MS))).toBe(true);
+    expect(await inGoodStanding(repo, user, from(RECOVERY_HOLD_MS + 1000))).toBe(true);
+  });
+
+  it('a restricted account with no hold on record is not in good standing', async () => {
+    const repo = new InMemoryIdentityRepository();
+    expect(await inGoodStanding(repo, { partyId: randomUUID(), status: 'restricted' }, NOW)).toBe(false);
+  });
+
+  it('the account a recovery leaves is in good standing once its hold is over', async () => {
+    const s = await setup();
+    await recover(s);
+    const user = (await s.repo.findUser(s.partyId))!;
+    expect(await inGoodStanding(s.repo, user, s.clock.now())).toBe(false);
+    s.clock.advance(RECOVERY_HOLD_MS);
+    expect(await inGoodStanding(s.repo, user, s.clock.now())).toBe(true);
   });
 });
 
