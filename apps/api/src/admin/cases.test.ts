@@ -3,9 +3,10 @@
 // but cannot act; a decided case takes nothing more; a suspense credit can only be dismissed here, because it is
 // resolved by recording it against an institution (T-0631). A decision that names the version the person read is taken
 // only while the case still has it (T-2001).
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import { money, uuidv7 } from '@zuz/domain';
+import { BillingError, type BillingPort } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
 import { ADDON_FULFILMENT_UNKNOWN_CASE, ADDON_REFUND_CLOSED_CASE } from '../addons/orders.ts';
 import { staffFor, staffOf } from '../test-staff.ts';
@@ -23,6 +24,7 @@ import { OpsCases, type OpsCase } from './cases.ts';
 let db: TestDatabase;
 let app: App;
 let privateKey: CryptoKey;
+const host = new SimulatorHost();
 const NOW = new Date('2026-11-10T09:00:00Z');
 const ADMIN = { sub: 'ops-admin-a', roles: ['ops'] };
 const FINANCE = { sub: 'finance-b', roles: ['finance'] };
@@ -40,7 +42,7 @@ beforeAll(async () => {
   const pair = await generateKeyPair('ES256');
   privateKey = pair.privateKey;
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'admin-1', alg: 'ES256', use: 'sig' };
-  app = createApp({ db, registry: new SimulatorHost().registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW });
+  app = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', staffJwks: [jwk], clock: () => NOW });
   const open = (id: string, kind: string, payload: Record<string, unknown>, minutesAgo: number) =>
     db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, $2, $3, 'high', 'open', $4, $5)`, [id, kind, `t0930:${id}`, payload, new Date(NOW.getTime() - minutesAgo * 60_000)]);
   await open(ids.breakA, 'balance_break', { accountId: uuidv7(NOW), reason: 'cache_differs' }, 30);
@@ -316,3 +318,75 @@ describe('T-2132: a closure refund to be paid by hand (TST-ADM-005)', () => {
   });
 });
 
+describe('T-2162: the case of a membership request that got no answer (TST-ADM-005)', () => {
+  const HOUR = 3_600_000;
+  const billing = () => host.registry.resolve<BillingPort>('billing', 'IL');
+  beforeAll(async () => {
+    await app.services.plans.ensurePlan('t2162-club', 'Club');
+    await app.services.plans.createVersion({ planCode: 't2162-club', price: money(19_000n, 'ILS'), termMonths: 10, entitlements: {}, effectiveFrom: new Date('2026-01-01T00:00:00Z') });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  /** A request the provider never answered, past its time, so its case is open. */
+  async function stale() {
+    const [member, funder, key] = [uuidv7(NOW), uuidv7(NOW), `t2162-${uuidv7(NOW)}`];
+    const make = (now: Date) => app.services.memberships.create({ idempotencyKey: key, memberPartyId: member, funderPartyId: funder, funderEmail: 'f@example.com', planCode: 't2162-club' }, now);
+    vi.spyOn(billing(), 'createSubscription').mockRejectedValueOnce(new BillingError('PROVIDER_UNAVAILABLE', 'no answer'));
+    await expect(make(new Date(NOW.getTime() - 24 * HOUR))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    await expect(make(NOW)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    const row = async () => (await db.query<{ id: string; status: string }>('select id, status from billing.membership where member_party_id = $1', [member])).rows[0]!;
+    const caseId = (await db.query<{ id: string }>('select id from ops.case where dedupe_key = $1', [`membership-unfinished:${(await row()).id}`])).rows[0]!.id;
+    return { caseId, row };
+  }
+  const decide = (who: { sub: string; roles: string[] }, id: string, decision: 'resolved' | 'dismissed') => call(who, 'POST', `/admin/cases/${id}/decisions`, { decision, note: 'Checked at the provider' });
+  const statusOf = async (id: string) => ((await call(SUPPORT, 'GET', `/admin/cases/${id}`)).body as OpsCase).status;
+
+  it('only finance or an admin resolves it: ops, support, compliance and admin alone answer 403, with nothing read or written', async () => {
+    const t = await stale();
+    const read = vi.spyOn(billing(), 'subscriptionsByKey');
+    for (const who of [ADMIN, SUPPORT, { sub: 'compliance-1', roles: ['compliance'] }, { sub: 'admin-only', roles: ['admin'] }, { sub: 'ops-compliance', roles: ['ops', 'compliance'] }]) {
+      const r = await decide(who, t.caseId, 'resolved');
+      expect([r.status, (r.body as { code?: string }).code], who.sub).toEqual([403, 'FORBIDDEN']);
+    }
+    expect(read).not.toHaveBeenCalled();
+    expect(await t.row()).toMatchObject({ status: 'incomplete' });
+    expect(await statusOf(t.caseId)).toBe('open');
+    expect((await db.query('select 1 from audit.entry where subject = $1', [t.caseId])).rows).toHaveLength(0);
+  });
+
+  it.each([
+    [FINANCE, 'finance'],
+    [{ sub: 'ops-admin-both', roles: ['ops', 'admin'] }, 'admin'],
+    [{ sub: 'ops-finance-both', roles: ['ops', 'finance'] }, 'finance'],
+  ])('%o resolves it through the API: the request ends and the audit entry names the role that allowed it', async (who, role) => {
+    const t = await stale();
+    expect((await decide(who, t.caseId, 'resolved')).status).toBe(200);
+    expect(await t.row()).toMatchObject({ status: 'cancelled' });
+    expect((await db.query('select actor_role from audit.entry where subject = $1', [t.caseId])).rows).toEqual([{ actor_role: role }]);
+  });
+
+  it('a provider that does not answer is 503 with the case still open', async () => {
+    const t = await stale();
+    vi.spyOn(billing(), 'subscriptionsByKey').mockRejectedValueOnce(new BillingError('PROVIDER_UNAVAILABLE', 'timeout'));
+    const r = await decide(FINANCE, t.caseId, 'resolved');
+    expect(r.status).toBe(503);
+    expect(r.body).toMatchObject({ code: 'PROVIDER_UNAVAILABLE', detail: expect.stringContaining('the case stays open') });
+    expect(await statusOf(t.caseId)).toBe('open');
+  });
+
+  it('ops dismiss it as any case, and nothing changes at the membership', async () => {
+    const t = await stale();
+    const read = vi.spyOn(billing(), 'subscriptionsByKey');
+    expect((await decide(ADMIN, t.caseId, 'dismissed')).status).toBe(200);
+    expect(read).not.toHaveBeenCalled();
+    expect(await t.row()).toMatchObject({ status: 'incomplete' });
+  });
+
+  it('the case of a subscription that was not ended is resolved by ops as before, and the provider is not read', async () => {
+    const id = uuidv7(NOW);
+    await db.query(`insert into ops.case (id, kind, dedupe_key, severity, status, payload, opened_at) values ($1, 'membership_orphan_subscription', $2, 'high', 'open', $3, $4)`, [id, `membership-orphan:${id}`, { memberPartyId: uuidv7(NOW), subscriptionId: 'sub_1', reason: 'PROVIDER_UNAVAILABLE' }, NOW]);
+    const read = vi.spyOn(billing(), 'subscriptionsByKey');
+    expect((await decide(ADMIN, id, 'resolved')).status).toBe(200);
+    expect(read).not.toHaveBeenCalled();
+  });
+});

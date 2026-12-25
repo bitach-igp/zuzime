@@ -9,8 +9,8 @@ import { sha256Url } from '../crypto/hash.ts';
 import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { entityOf, linkRef, refOf } from '../ops/external-ref.ts';
-import { endSessionLocked, judgePasskeyRemoval, passkeyStored, SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
-import type { Ceremony, CeremonyKind, Device, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, FlowToken, IdentityRepository, OtpRecord, OtpSession, PasskeyRemoval, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
+import { endSessionLocked, judgePasskeyRemoval, nextRevocationTry, passkeyStored, revocationKey, SOCIAL_CODE_TTL_MS, SOCIAL_FLOW_KEEP_MS, SOCIAL_MAX_WRONG_VERIFIERS, SOCIAL_STATE_TTL_MS } from './repository.ts';
+import type { Ceremony, CeremonyKind, Device, DueRevocation, PendingRevocation, FederatedLinkInput, FederatedLinkProvider, FederatedLinkResult, FlowToken, IdentityRepository, OtpRecord, OtpSession, PasskeyRemoval, Restriction, SessionFamily, SocialCodeClaim, SocialCodeInput, SocialCodeTaken, SocialFlow, SocialFlowInput, SocialFlowMode, StepUpRecord, StoredPasskey, UserAccount, UserStatus } from './repository.ts';
 
 /** Column names double as the cipher's context, so a sealed value only opens where it was written. */
 const COL = {
@@ -475,6 +475,30 @@ export class PostgresIdentityRepository implements IdentityRepository {
       [now, limit],
     );
     return r.rows.flatMap(flowToken);
+  }
+
+  // ---- revocations that wait for a new try (T-2169) ----
+
+  async keepRevocation({ partyId, refreshTokenSealed, origin }: PendingRevocation, now: string): Promise<void> {
+    await this.db.query(
+      `insert into identity.social_revocation (link_hash, party_id, origin, refresh_token_sealed, next_try_at) values ($1, $2, $3, $4, $5) on conflict (link_hash) do nothing`,
+      [revocationKey(refreshTokenSealed), partyId, origin, Buffer.from(refreshTokenSealed), nextRevocationTry(now, 0)],
+    );
+  }
+
+  async takeDueRevocations(now: string, limit: number): Promise<readonly DueRevocation[]> {
+    // `skip locked`: of two workers, each row goes to one.
+    const r = await this.db.query<{ party_id: string; origin: DueRevocation['origin']; refresh_token_sealed: Uint8Array; tries: number }>(
+      `with due as materialized (select link_hash from identity.social_revocation where next_try_at <= $1 order by next_try_at limit $2 for update skip locked)
+       update identity.social_revocation r set tries = r.tries + 1, next_try_at = case when r.tries = 0 then $3::timestamptz else $4::timestamptz end
+       from due where r.link_hash = due.link_hash returning r.party_id, r.origin, r.refresh_token_sealed, r.tries`,
+      [now, limit, nextRevocationTry(now, 1), nextRevocationTry(now, 2)],
+    );
+    return r.rows.map((row) => ({ partyId: row.party_id, origin: row.origin, refreshTokenSealed: row.refresh_token_sealed, tries: Number(row.tries) }));
+  }
+
+  async dropRevocation(refreshTokenSealed: Uint8Array): Promise<boolean> {
+    return (await this.db.query(`delete from identity.social_revocation where link_hash = $1`, [revocationKey(refreshTokenSealed)])).rowCount > 0;
   }
 
   async findSocialLink(provider: FederatedLinkProvider, subject: string): Promise<string | undefined> {

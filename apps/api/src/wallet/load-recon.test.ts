@@ -414,6 +414,31 @@ describe('H9: paid_not_booked', () => {
   });
 });
 
+describe('a settle journal counts as booked only while it stands (T-2159, TST-LED-004, TST-LED-001)', () => {
+  /** What a staff correction posts: the reversal of the settle journal under a key of its own. */
+  const correct = async (id: string) => {
+    const key = (await app.services.transfers.get(id))!.idempotencyKey;
+    const j = (await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [settleKey(key)])).rows[0]!;
+    await app.services.ledger.reverse(j.id, `ledger-correction-${key}`);
+  };
+  const found = async (reason: string) => (await breaks(reason)).map((x) => x.payload['transferId']);
+
+  it.each(['settled', 'submitted'] as const)('a %s load, its settle reversed: paid at the provider is paid_not_booked, unpaid is nothing, and neither is booked_not_paid', async (state) => {
+    const paid = await settledLoad();
+    const unpaid = await settledLoad();
+    for (const m of [paid, unpaid]) {
+      await db.query(`update ops.transfer set state = $2 where id = $1`, [m.id, state]);
+      await correct(m.id);
+    }
+    vendor.script = (id) => (id === unpaid.loadId ? { ...vendorLoad(id), status: 'failed', failureCode: 'REFUNDED' } : vendorLoad(id));
+    await recon().run(NOW);
+    expect(await found('paid_not_booked')).toEqual([paid.id]);
+    expect(await found('booked_not_paid')).toEqual([]);
+    // Only a load that has not ended is also a payment on a load that will fail: a settled one did not fail.
+    expect((await kindRows('load_paid_after_failure')).map((x) => x.payload['transferId'])).toEqual(state === 'submitted' ? [paid.id] : []);
+  });
+});
+
 describe('H10: booked_not_paid', () => {
   it('opens one break for a settled load read failed REFUNDED, reverses nothing, and stays quiet once resolved', async () => {
     const m = await settledLoad();

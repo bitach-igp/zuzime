@@ -8,6 +8,7 @@ import { BillingError, SIM_OTP_CODE, SimPasskeyDevice, type BillingPort } from '
 import { SimulatorHost } from '@zuz/simulators';
 import { generateSigningKey } from '../auth/tokens.ts';
 import { createApp, type App } from '../app.ts';
+import { OpsCases, type CaseActor } from '../admin/cases.ts';
 import { CustomerReadModel } from '../admin/customers.ts';
 import { sha256Url } from '../crypto/hash.ts';
 import { dispatch } from '../server.ts';
@@ -571,6 +572,289 @@ describe('one subscription per request, also after an answer that never came (T-
       expect(await rows(second.member)).toMatchObject([{ status: 'cancelled', cancelled_at: null }]);
       expect(await rows(third.member)).toMatchObject([{ status: 'active' }]);
       await sweep(at(HOUR));
+    });
+  });
+
+  // T-2162 (REQ-BIL-002, REQ-ADM-005, TST-BIL-002): finance resolves the case of a request that got no answer in its time.
+  describe('finance ends a request that got no answer in its time (T-2162)', () => {
+    const LATER = 30 * HOUR;
+    const FINANCE: CaseActor = { subject: 'finance-1', partyId: uuidv7(NOW), role: 'finance', roles: ['finance'] };
+    const cases = (audit = app.services.audit, memberships = app.services.memberships) => new OpsCases(db, audit, undefined, memberships);
+    const caseOf = async (membershipId: string) =>
+      (await db.query<{ id: string; status: string }>('select id, status from ops.case where dedupe_key = $1', [`membership-unfinished:${membershipId}`])).rows[0]!;
+    const resolve = async (membershipId: string, on = cases()) => on.decide((await caseOf(membershipId)).id, 'resolved', 'Checked at the provider', FINANCE, at(LATER));
+    const audited = async (membershipId: string) =>
+      (await db.query<{ action: string; actor_role: string; payload: unknown }>('select action, actor_role, payload from audit.entry where subject = $1 order by seq', [(await caseOf(membershipId)).id])).rows;
+    /** A request a day old with its case open. `made`: the provider holds its subscription; otherwise the request never reached it. */
+    async function stale(key: string, made: boolean) {
+      const [member, funder] = [party(), party()];
+      let subscriptions: string[] = [];
+      if (made) subscriptions = (await unfinished(key, NOW, member, funder)).made;
+      else {
+        vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(new BillingError('PROVIDER_UNAVAILABLE', 'no answer'));
+        await expect(make(key, member, funder)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      }
+      vi.restoreAllMocks();
+      await expect(make(key, member, funder, at(23 * HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      return { key, member, funder, subscriptions, id: (await rows(member))[0]!.id };
+    }
+    const untouched = async (id: string, member: string) => {
+      expect(await rows(member)).toMatchObject([{ status: 'incomplete' }]);
+      expect(await refs(member)).toEqual([]);
+      expect(await caseOf(id)).toMatchObject({ status: 'open' });
+      expect(await audited(id)).toEqual([]);
+    };
+    const subscription = async (status: 'active' | 'cancelled') => {
+      const c = await billing.createCustomer({ partyId: party(), email: 'f@example.com' }, `cus-${uuidv7(NOW)}`);
+      const sub = await billing.createSubscription({ customerId: c.customerId, planCode: 'demo-club-us', price: money(4_900n, 'USD'), termMonths: 10, startedAt: NOW.toISOString() }, `sub-${uuidv7(NOW)}`);
+      return { ...sub, status };
+    };
+
+    it('the provider is read by the payer\'s customer and the request\'s key; with none there the request ends and the member can be given a membership', async () => {
+      const u = await stale('t2162-none-0001', false);
+      const read = vi.spyOn(billing, 'subscriptionsByKey');
+      const create = vi.spyOn(billing, 'createSubscription');
+      expect((await resolve(u.id)).status).toBe('resolved');
+      expect(read.mock.calls).toEqual([[await app.services.memberships.customerOf(u.funder), u.key]]);
+      expect(create).not.toHaveBeenCalled();
+      expect(await rows(u.member)).toMatchObject([{ status: 'cancelled', cancelled_at: null }]);
+      expect(await refs(u.member)).toEqual([]);
+      expect(await app.services.memberships.forMember(u.member)).toBeUndefined();
+      expect(await audited(u.id)).toEqual([{ action: 'case.resolved', actor_role: 'finance', payload: { kind: 'membership_orphan_subscription', membershipId: u.id, outcome: 'ended' } }]);
+      await expect(make(u.key, u.member, u.funder, at(LATER))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(create).not.toHaveBeenCalled();
+      expect((await make('t2162-none-0002', u.member, u.funder, at(LATER))).status).toBe('active');
+    });
+
+    it('with one there it is linked and the membership is active; nothing is asked of the provider again', async () => {
+      const u = await stale('t2162-one-00001', true);
+      const create = vi.spyOn(billing, 'createSubscription');
+      const cancel = vi.spyOn(billing, 'cancel');
+      await resolve(u.id);
+      expect(await rows(u.member)).toMatchObject([{ status: 'active' }]);
+      expect(await refs(u.member)).toEqual(u.subscriptions);
+      expect(await audited(u.id)).toMatchObject([{ payload: { membershipId: u.id, outcome: 'linked' } }]);
+      expect(create).not.toHaveBeenCalled();
+      expect(cancel).not.toHaveBeenCalled();
+      expect((await make(u.key, u.member, u.funder, at(LATER))).id).toBe(u.id);
+    });
+
+    it('with more than one the case stays open and the answer says so; with all but one ended there, the live one is linked', async () => {
+      const u = await stale('t2162-two-00001', false);
+      const [a, b] = [await subscription('active'), await subscription('active')];
+      vi.spyOn(billing, 'subscriptionsByKey').mockResolvedValueOnce({ keyed: [a, b], unkeyed: [] });
+      await expect(resolve(u.id)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: expect.stringMatching(/more than one subscription.*case stays open/), extra: { reason: 'more_than_one_subscription' } });
+      await untouched(u.id, u.member);
+      vi.spyOn(billing, 'subscriptionsByKey').mockResolvedValueOnce({ keyed: [{ ...a, status: 'cancelled' }, b], unkeyed: [] });
+      await resolve(u.id);
+      expect(await refs(u.member)).toEqual([b.subscriptionId]);
+    });
+
+    it('a subscription the provider already cancelled is not a subscription: the request ends', async () => {
+      const u = await stale('t2162-gone-0001', true);
+      await billing.cancel(u.subscriptions[0]!, 'now', 't2162-gone-cancel');
+      await resolve(u.id);
+      expect(await rows(u.member)).toMatchObject([{ status: 'cancelled', cancelled_at: null }]);
+      expect(await refs(u.member)).toEqual([]);
+    });
+
+    it('a provider that does not answer leaves the case open and the answer says so', async () => {
+      const u = await stale('t2162-down-0001', true);
+      vi.spyOn(billing, 'subscriptionsByKey').mockRejectedValueOnce(new BillingError('PROVIDER_UNAVAILABLE', 'timeout'));
+      await expect(resolve(u.id)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE', message: expect.stringContaining('the case stays open') });
+      await untouched(u.id, u.member);
+      await resolve(u.id);
+      expect(await refs(u.member)).toEqual(u.subscriptions);
+    });
+
+    it('a request finished before the resolution: the case is resolved and the provider is not read', async () => {
+      const u = await stale('t2162-done-0001', false);
+      await app.services.memberships.setStatus(u.id, 'active', NOW);
+      const read = vi.spyOn(billing, 'subscriptionsByKey');
+      expect((await resolve(u.id)).status).toBe('resolved');
+      expect(read).not.toHaveBeenCalled();
+      expect(await rows(u.member)).toMatchObject([{ status: 'active' }]);
+      expect(await audited(u.id)).toMatchObject([{ payload: { outcome: 'finished' } }]);
+    });
+
+    it.each(['an empty', 'its own'])('a request a call finishes while the provider is being read, the read giving %s answer: the finished membership stands', async (kind) => {
+      const u = await stale(`t2162-meanwhile-${kind}`, false);
+      const real = billing.subscriptionsByKey.bind(billing);
+      vi.spyOn(billing, 'subscriptionsByKey').mockImplementationOnce(async (customerId, key) => {
+        // A call sent within the key's time, answered only now.
+        await make(u.key, u.member, u.funder, at(HOUR));
+        return kind === 'an empty' ? { keyed: [], unkeyed: [] } : real(customerId, key);
+      });
+      await resolve(u.id);
+      expect(await rows(u.member)).toMatchObject([{ status: 'active' }]);
+      expect(await refs(u.member)).toHaveLength(1);
+      expect(await audited(u.id)).toMatchObject([{ payload: { outcome: 'finished' } }]);
+    });
+
+    it('a call answered after the request ended gets no membership and its subscription is ended', async () => {
+      const u = await stale('t2162-late-0001', false);
+      const real = billing.createSubscription.bind(billing);
+      let subscriptionId = '';
+      vi.spyOn(billing, 'createSubscription').mockImplementationOnce(async (input, key) => {
+        await resolve(u.id);
+        subscriptionId = (await real(input, key)).subscriptionId;
+        return (await billing.get(subscriptionId));
+      });
+      await expect(make(u.key, u.member, u.funder, at(HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      expect(await rows(u.member)).toMatchObject([{ status: 'cancelled' }]);
+      expect(await refs(u.member)).toEqual([]);
+      expect((await billing.get(subscriptionId)).status).toBe('cancelled');
+    });
+
+    it.each([false, true])('the end or the link, the case and the audit entry are one transaction (subscription made: %s)', async (made) => {
+      const u = await stale(`t2162-atomic-${made}`, made);
+      await expect(resolve(u.id, cases({ record: async () => { throw new Error('audit down'); } } as never))).rejects.toThrow('audit down');
+      await untouched(u.id, u.member);
+    });
+
+    it('with no membership service the case is not resolved', async () => {
+      const u = await stale('t2162-unwired-01', false);
+      await expect(resolve(u.id, new OpsCases(db, app.services.audit))).rejects.toThrow('no membership service');
+      await untouched(u.id, u.member);
+    });
+
+    it('a dismissal reads nothing and changes nothing at the membership', async () => {
+      const u = await stale('t2162-dismiss-01', true);
+      const read = vi.spyOn(billing, 'subscriptionsByKey');
+      await cases().decide((await caseOf(u.id)).id, 'dismissed', 'Not now', FINANCE, at(LATER));
+      expect(read).not.toHaveBeenCalled();
+      expect(await rows(u.member)).toMatchObject([{ status: 'incomplete' }]);
+      expect(await refs(u.member)).toEqual([]);
+    });
+
+    it('a funder\'s invite: after the request ended it can be cancelled, or accepted again as a new request', async () => {
+      const invites = app.services.funderInvites;
+      const invited = async (token: string) => {
+        const id = uuidv7(NOW);
+        await db.query(
+          `insert into billing.funder_invite (id, idempotency_key, funder_party_id, member_name, contact_kind, contact, plan_code, plan_version, token_hash, status, expires_at, last_sent_at, created_at)
+           values ($1, $2, $3, 'Member', 'phone', $4, 'demo-club-us', 1, $5, 'open', $6, $7, $7)`,
+          [id, `invite-${token}`, people['ben']!.partyId, `+1555${token.slice(-7)}`, sha256Url(token), at(3 * 24 * HOUR), NOW],
+        );
+        const member = party();
+        vi.spyOn(billing, 'createSubscription').mockRejectedValueOnce(new BillingError('PROVIDER_UNAVAILABLE', 'no answer'));
+        await expect(invites.accept(token, member, NOW)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+        vi.restoreAllMocks();
+        const membershipId = (await rows(member))[0]!.id;
+        await expect(app.services.memberships.keyFor(`funder-invite:${id}`)).resolves.toBe(`funder-invite:${id}`);
+        await expect(make(`funder-invite:${id}`, member, people['ben']!.partyId, at(23 * HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        await expect(invites.cancel(people['ben']!.partyId, id, at(LATER))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        await resolve(membershipId);
+        expect((await db.query('select status, membership_id from billing.funder_invite where id = $1', [id])).rows).toEqual([{ status: 'open', membership_id: null }]);
+        return { id, member };
+      };
+      const cancelled = await invited('token-t2162-0000001');
+      expect((await invites.cancel(people['ben']!.partyId, cancelled.id, at(LATER))).status).toBe('cancelled');
+      const again = await invited('token-t2162-0000002');
+      const create = vi.spyOn(billing, 'createSubscription');
+      expect((await invites.accept('token-t2162-0000002', again.member, at(LATER))).membership.status).toBe('active');
+      expect(create.mock.calls.map((c) => c[1])).toEqual([`funder-invite:${again.id}:2`]);
+    });
+
+    it('a request a funder\'s invite made, linked by the resolution, leaves the invite accepted', async () => {
+      const [id, member, token] = [uuidv7(NOW), party(), 'token-t2162-0000003'];
+      await db.query(
+        `insert into billing.funder_invite (id, idempotency_key, funder_party_id, member_name, contact_kind, contact, plan_code, plan_version, token_hash, status, expires_at, last_sent_at, created_at)
+         values ($1, $2, $3, 'Member', 'phone', '+15550000003', 'demo-club-us', 1, $4, 'open', $5, $6, $6)`,
+        [id, `invite-${token}`, people['ben']!.partyId, sha256Url(token), at(3 * 24 * HOUR), NOW],
+      );
+      loseAnswer();
+      await expect(app.services.funderInvites.accept(token, member, NOW)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      vi.restoreAllMocks();
+      await expect(make(`funder-invite:${id}`, member, people['ben']!.partyId, at(23 * HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+      const membershipId = (await rows(member))[0]!.id;
+      await resolve(membershipId);
+      expect((await db.query('select status, member_party_id, membership_id from billing.funder_invite where id = $1', [id])).rows).toEqual([{ status: 'accepted', member_party_id: member, membership_id: membershipId }]);
+    });
+
+    const SETTLED = 23 * HOUR + 30 * MINUTE;
+    it('just inside the settling time after the key\'s own it answers 409 with nothing read; from then on it settles', async () => {
+      const u = await stale('t2162-settling-1', false);
+      const read = vi.spyOn(billing, 'subscriptionsByKey');
+      const early = async (ms: number) => cases().decide((await caseOf(u.id)).id, 'resolved', 'Checked', FINANCE, at(ms));
+      await expect(early(SETTLED - 1)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', extra: { reason: 'request_settling' } });
+      expect(read).not.toHaveBeenCalled();
+      await untouched(u.id, u.member);
+      expect((await early(SETTLED)).status).toBe('resolved');
+      expect(await rows(u.member)).toMatchObject([{ status: 'cancelled' }]);
+    });
+
+    it('a live subscription of the payer with no key and no membership keeps the case open; one a membership holds does not', async () => {
+      const u = await stale('t2162-unkeyed-01', false);
+      const other = await make('t2162-unkeyed-02', party(), u.funder, at(LATER));
+      const held = (await refs(other.memberPartyId))[0]!;
+      vi.spyOn(billing, 'subscriptionsByKey').mockResolvedValueOnce({ keyed: [], unkeyed: [held, 'sub_unaccounted'] });
+      await expect(resolve(u.id)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT', message: expect.stringMatching(/no membership accounts for.*case stays open/), extra: { reason: 'unaccounted_subscription' } });
+      await untouched(u.id, u.member);
+      vi.spyOn(billing, 'subscriptionsByKey').mockResolvedValueOnce({ keyed: [], unkeyed: [held] });
+      await resolve(u.id);
+      expect(await rows(u.member)).toMatchObject([{ status: 'cancelled' }]);
+    });
+
+    describe('over the Stripe adapter', () => {
+      const keys = { secretKey: 'sk_test_fake_key', webhookSecret: 'whsec_fake_signing_secret' };
+      let fakes = 0;
+      /** A request whose answer was lost, its case open. Each fake's ids start elsewhere: they share one database. */
+      async function stripeStale(key: string) {
+        const fake = new FakeStripe(keys);
+        (fake as unknown as { seq: number }).seq = 500_000 + 10_000 * fakes++;
+        const port = new StripeBillingAdapter({ ...keys, planProducts: { 'demo-club-us': 'prod_club' }, fetch: fake.fetch });
+        const service = new MembershipService(db, app.services.plans, port);
+        const [member, funder] = [party(), party()];
+        const customerId = await service.ensureCustomer(funder, 'f@example.com');
+        const real = port.createSubscription.bind(port);
+        let made = '';
+        vi.spyOn(port, 'createSubscription').mockImplementationOnce(async (input, k) => {
+          made = (await real(input, k)).subscriptionId;
+          throw new BillingError('PROVIDER_UNAVAILABLE', 'no answer');
+        });
+        const start = (now: Date) => service.create({ idempotencyKey: key, memberPartyId: member, funderPartyId: funder, funderEmail: 'f@example.com', planCode: 'demo-club-us' }, now);
+        await expect(start(NOW)).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+        const another = (k: string) => real({ customerId, planCode: 'demo-club-us', price: money(4_900n, 'USD'), termMonths: 10, startedAt: NOW.toISOString() }, k);
+        await expect(start(at(23 * HOUR))).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+        const id = (await rows(member))[0]!.id;
+        return { fake, port, member, id, customerId, made, another, settle: () => resolve(id, cases(app.services.audit, service)) };
+      }
+      /** A subscription made with no metadata at all, as by hand at the provider. */
+      const byHand = async (fake: FakeStripe, customer: string) => {
+        const body = new URLSearchParams({ customer, 'items[0][price_data][currency]': 'usd', 'items[0][price_data][product]': 'prod_club', 'items[0][price_data][unit_amount]': '4900' }).toString();
+        const res = await fake.fetch('https://api.stripe.com/v1/subscriptions', { method: 'POST', headers: { authorization: `Bearer ${keys.secretKey}` }, body });
+        return ((await res.json()) as { id: string }).id;
+      };
+
+      it('the key is written on the subscription and found again behind a full page of the customer\'s others', async () => {
+        const t = await stripeStale('t2162-stripe-0001');
+        expect(t.fake.calls.find((c) => c.path === '/v1/subscriptions' && c.idempotencyKey === 't2162-stripe-0001')!.form['metadata']).toMatchObject({ requestKey: 't2162-stripe-0001' });
+        for (let i = 0; i < 100; i++) await t.another(`t2162-other-${i}`);
+        await t.settle();
+        expect(t.fake.calls.filter((c) => c.method === 'GET' && c.path === '/v1/subscriptions')).toHaveLength(2);
+        expect(await refs(t.member)).toEqual([t.made]);
+      });
+
+      it('a live subscription with no key keeps the case open until it is ended at the provider', async () => {
+        const t = await stripeStale('t2162-stripe-0002');
+        await t.port.cancel(t.made, 'now', 't2162-stripe-0002-cancel');
+        const [hand, expired] = [await byHand(t.fake, t.customerId), await byHand(t.fake, t.customerId)];
+        t.fake.expireSubscription(expired);
+        await expect(t.settle()).rejects.toMatchObject({ extra: { reason: 'unaccounted_subscription' } });
+        await untouched(t.id, t.member);
+        await t.fake.fetch(`https://api.stripe.com/v1/subscriptions/${hand}`, { method: 'DELETE', headers: { authorization: `Bearer ${keys.secretKey}` } });
+        await t.settle();
+        expect(await rows(t.member)).toMatchObject([{ status: 'cancelled' }]);
+      });
+
+      it('an incomplete_expired subscription is not live: with the request\'s key it is not linked, and the request ends', async () => {
+        const t = await stripeStale('t2162-stripe-0003');
+        t.fake.expireSubscription(t.made);
+        await t.settle();
+        expect(await rows(t.member)).toMatchObject([{ status: 'cancelled' }]);
+        expect(await refs(t.member)).toEqual([]);
+      });
     });
   });
 

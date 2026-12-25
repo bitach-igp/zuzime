@@ -13,6 +13,7 @@ import { createLogger, createMetrics, Secret, uuidv7, type LogFields } from '@zu
 import { createPiiCipher } from '@zuz/api/crypto/pii';
 import { linkRef } from '@zuz/api/ops/external-ref';
 import type { Transfer } from '@zuz/api/transfers/service';
+import { SocialTokenRevoker } from '@zuz/api/auth/social';
 import { PERDIEM_ACCOUNT_REF } from '@zuz/api/wallet/member-accounts';
 import { NoticeGate, type GateNotice } from '@zuz/api/notify/gate';
 import { PostgresPreferenceStore } from '@zuz/api/notify/preferences';
@@ -21,6 +22,7 @@ import { runLoad } from '@zuz/api/wallet/loads';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildJobs, CATALOGUE_CONFIG, catalogueConfigSchema, crowdedFundingMarkets, JOB_EXCLUSIONS, loadCatalogueConfig, NIGHTLY, cardSweepRecorded, pgCycleLog, pgRunLog } from './jobs.ts';
+import { ClosureMendJob } from './wallet/closure-mend-job.ts';
 import { AllowancePendingJob } from './institutions/allowance-pending-job.ts';
 import { LoadNoticesStep } from './wallet/load-notices.ts';
 import { LoadWorkflow } from './wallet/load-workflow.ts';
@@ -169,6 +171,29 @@ describe('buildJobs (T-0022)', () => {
     const proof = jobs.find((j) => j.name === 'balance-proof')!;
     expect(typeof (await proof.run())).toBe('symbol'); // IDLE: already ran today
     expect((await db.query(`select 1 from ops.case where kind = 'balance_break'`)).rowCount).toBe(0);
+  });
+
+  it('closure-mend also sweeps the sign-in tokens that wait for their revoke, with the flag off; the report has counts only (T-2169, TST-AUTH-005)', () => {
+    expect(results.get('closure-mend')).toMatchObject({ errors: 0, social: { flows: 0, retried: 0, revoked: 0, cases: 0, waiting: 0, errors: 0 } });
+  });
+
+  it('the two parts of closure-mend each run when the other fails, and the errors of both are on its line (T-2169, TST-AUTH-005)', async () => {
+    const job = jobs.find((j) => j.name === 'closure-mend')!;
+    const mend = vi.spyOn(ClosureMendJob.prototype, 'run');
+    const sweep = vi.spyOn(SocialTokenRevoker.prototype, 'sweep');
+    try {
+      mend.mockRejectedValueOnce(new Error('mend failed'));
+      await expect(job.run()).rejects.toThrow('mend failed');
+      expect(sweep).toHaveBeenCalledTimes(1);
+      sweep.mockRejectedValueOnce(new Error('sweep failed'));
+      await expect(job.run()).rejects.toThrow('sweep failed');
+      expect(mend).toHaveBeenCalledTimes(2);
+      sweep.mockResolvedValueOnce({ flows: 0, retried: 2, revoked: 0, cases: 0, waiting: 0, errors: 2 });
+      expect(await printedLine(job)).toMatchObject({ job: 'closure-mend', errors: 2 });
+    } finally {
+      mend.mockRestore();
+      sweep.mockRestore();
+    }
   });
 
   it('the load sweep answers its own report with the notice counts beside it, and the load notices have no job of their own (T-1783)', () => {

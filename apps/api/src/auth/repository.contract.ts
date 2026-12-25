@@ -915,6 +915,82 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       });
     });
 
+    describe('a revocation that waits for a new try (T-2169, TST-AUTH-005)', () => {
+      const sec = (s: number): string => new Date(Date.parse(T0) + s * 1000).toISOString();
+      const item = (t: number, origin: 'closure' | 'link' | 'flow' = 'link') => ({ partyId: randomUUID(), refreshTokenSealed: Uint8Array.from([...randomBytes(16), t]), origin });
+      const plain = (rows: readonly { partyId: string; refreshTokenSealed: Uint8Array; origin: string; tries: number }[]) => rows.map((r) => [r.partyId, r.origin, r.tries, ...r.refreshTokenSealed]).sort();
+      const due = (repo: IdentityRepository, at: number, limit = 1000) => repo.takeDueRevocations(sec(at), limit);
+      /** What other tests left on a shared schema. */
+      const drain = async (repo: IdentityRepository) => {
+        for (const r of await due(repo, 10_000_000)) await repo.dropRevocation(r.refreshTokenSealed);
+      };
+
+      it('is taken 10 minutes after it was kept, then an hour after that try, then six hours after the next', async () => {
+        const repo = await make();
+        await drain(repo);
+        const a = item(1, 'closure');
+        await repo.keepRevocation(a, sec(0));
+        expect(await due(repo, 599)).toEqual([]);
+        expect(plain(await due(repo, 600))).toEqual(plain([{ ...a, tries: 1 }]));
+        expect(await due(repo, 600 + 3599)).toEqual([]);
+        expect(plain(await due(repo, 600 + 3600))).toEqual(plain([{ ...a, tries: 2 }]));
+        expect(await due(repo, 4200 + 21_599)).toEqual([]);
+        expect(plain(await due(repo, 4200 + 21_600))).toEqual(plain([{ ...a, tries: 3 }]));
+      });
+
+      it('one that is kept already stays as it is, and a dropped one is gone', async () => {
+        const repo = await make();
+        await drain(repo);
+        const [a, b] = [item(1, 'flow'), item(2)];
+        await repo.keepRevocation(a, sec(0));
+        await repo.keepRevocation(b, sec(0));
+        await due(repo, 600);
+        await repo.keepRevocation(a, sec(600));
+        expect(await due(repo, 1200)).toEqual([]);
+        expect(await repo.dropRevocation(a.refreshTokenSealed)).toBe(true);
+        expect(await repo.dropRevocation(a.refreshTokenSealed)).toBe(false);
+        expect(plain(await due(repo, 4200))).toEqual(plain([{ ...b, tries: 2 }]));
+      });
+
+      it('gives each to one of two workers at once, up to the limit', async () => {
+        const repo = await make();
+        await drain(repo);
+        const kept = [item(1), item(2), item(3)];
+        for (const k of kept) await repo.keepRevocation(k, sec(0));
+        expect(await due(repo, 600, 0)).toEqual([]);
+        const [x, y] = await Promise.all([due(repo, 600, 2), due(repo, 600, 2)]);
+        const got = [...x, ...y, ...(await due(repo, 600))];
+        expect(plain(got)).toEqual(plain(kept.map((k) => ({ ...k, tries: 1 }))));
+        expect(x.length).toBeLessThanOrEqual(2);
+      });
+
+      it('is kept, or not, with the transaction that kept it', async () => {
+        const repo = await make();
+        await drain(repo);
+        const a = item(1);
+        await expect(repo.withTransaction(async (tx) => {
+          await tx.keepRevocation(a, sec(0));
+          throw new Error('roll back');
+        })).rejects.toThrow('roll back');
+        expect(await due(repo, 600)).toEqual([]);
+      });
+
+      it('two workers at once take each expired flow once', async () => {
+        const repo = await make();
+        await repo.takeStaleFlowTokens(sec(1_000_000), 1000);
+        const partyIds = [randomUUID(), randomUUID(), randomUUID()];
+        for (const partyId of partyIds) {
+          const f = { flowId: randomUUID(), state: `state-${randomUUID()}`, mode: 'link' as const, provider: 'apple' as const, deviceId: 'd1', challenge: 'c', nonce: 'n', partyId, sessionId: randomUUID() };
+          await repo.saveSocialFlow(f, sec(0));
+          await repo.takeSocialState(f.state, sec(1));
+          await repo.saveSocialCode(f.flowId, { code: `code-${f.flowId}`, subject: 's', refreshTokenSealed: Uint8Array.from([4]) }, sec(5));
+        }
+        const [x, y] = await Promise.all([repo.takeStaleFlowTokens(sec(65), 2), repo.takeStaleFlowTokens(sec(65), 2)]);
+        const rest = await repo.takeStaleFlowTokens(sec(65), 1000);
+        expect([...x, ...y, ...rest].map((t) => t.partyId).sort()).toEqual([...partyIds].sort());
+      });
+    });
+
     // T-1914: reading and ending a member's Apple and Google links.
     describe('the end of a link (TST-AUTH-013)', () => {
       const linked = async (repo: IdentityRepository, provider: 'apple' | 'google', token?: number[]) => {

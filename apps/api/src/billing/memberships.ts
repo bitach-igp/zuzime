@@ -3,11 +3,12 @@
 // T-2025: the request is on record as `incomplete` before the vendor is asked, and is finished (`active`, linked) by its caller or by the
 // worker's sweep, always with the parameters on the row. A refused one is kept as `cancelled` with no `cancelled_at`: it never was a
 // membership. Neither reads as a membership (`A_MEMBERSHIP`).
+// T-2162: a request whose key the vendor no longer keeps has a case; finance's resolution reads the vendor and links or ends it.
 // T-0310 (REQ-BIL-004): the funder lists the memberships they pay for and cancels one at the end of the paid period;
 // until then it stays active and reads as ending on `cancelAt`, and the member keeps every unit of money loaded.
 import { createHash } from 'node:crypto';
 import { DomainError, isUuidShape, uuidv7, type Currency, type Money } from '@zuz/domain';
-import { BillingError, type BillingPort } from '@zuz/ports';
+import { BillingError, type BillingPort, type SubscriptionsByKey } from '@zuz/ports';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
 import { linkRef, refOf } from '../ops/external-ref.ts';
@@ -48,6 +49,11 @@ const LOST_KEY_KIND = 'membership_lost_key';
 /** The ops case of a subscription that is, or may be (T-2025: a request never confirmed), at the billing provider with no membership here. */
 export const ORPHAN_SUBSCRIPTION_CASE = 'membership_orphan_subscription';
 
+/** The reason on the case of a request that got no answer in its time (T-2025). */
+export const UNCONFIRMED_REASON = 'REQUEST_UNCONFIRMED';
+/** What the resolution of such a case did at the membership; `finished` when the request was no longer open (T-2162). */
+export type UnconfirmedOutcome = 'linked' | 'ended' | 'finished';
+
 /** The rows of billing.membership that are memberships: not a request still unfinished, nor one the provider refused (T-2025). */
 export const A_MEMBERSHIP = `status <> 'incomplete' and (status <> 'cancelled' or cancelled_at is not null)`;
 
@@ -56,6 +62,13 @@ const SWEEP_AFTER_MS = 2 * 60_000;
 /** The provider keeps a key for 24 hours; from this age on nothing is sent under it again. */
 const KEY_KEPT_MS = 23 * 3_600_000;
 const SWEEP_BATCH = 100;
+/** The longest one request to the billing provider takes (the adapter's time limit). */
+const CALL_LIMIT_MS = 15_000;
+/**
+ * T-2162: finance settles a request only from this age. A sweep judges its whole batch by the time it started and sends the requests
+ * in turn, so the last may go out a batch of slow calls after the key's time; 5 minutes more for that call and for clocks apart.
+ */
+const SETTLE_FROM_MS = KEY_KEPT_MS + SWEEP_BATCH * CALL_LIMIT_MS + 5 * 60_000;
 /** Failures that say the provider made nothing. */
 const REFUSALS: ReadonlySet<BillingError['code']> = new Set(['CARD_DECLINED', 'UNKNOWN_CUSTOMER', 'UNKNOWN_PLAN', 'INVALID_REQUEST']);
 const REFUSED = 'The billing provider refused that request; use a new Idempotency-Key';
@@ -148,21 +161,11 @@ export class MembershipService {
       if (!(e instanceof BillingError)) throw e;
       // UNKNOWN_PLAN is the adapter's own answer, given without asking the vendor: it says nothing about an earlier call under the key.
       if (!REFUSALS.has(e.code) || (e.code === 'UNKNOWN_PLAN' && !first)) throw new DomainError('PROVIDER_UNAVAILABLE', 'Billing did not confirm the request; send it again with the same Idempotency-Key');
-      await this.db.query(`update billing.membership set status = 'cancelled', updated_at = $2 where id = $1 and status = 'incomplete'`, [row.id, now]);
+      await this.end(this.db, row.id, now);
       throw mapBillingError(e);
     }
 
-    // A request made by accepting a funder's invite (T-0307) leaves it accepted, whoever finishes it.
-    const named = /^funder-invite:([^:]+)/.exec(row.idempotency_key)?.[1];
-    const inviteId = named && isUuidShape(named) ? named : undefined;
-    await this.db.transaction(async (tx) => {
-      // The invite before the membership, the order an acceptance takes them in (its hold, then its insert), so neither waits on the other.
-      if (inviteId) await tx.query('select 1 from billing.funder_invite where id = $1 and funder_party_id = $2 for update', [inviteId, row.funder_party_id]);
-      const made = await tx.query(`update billing.membership set status = 'active', updated_at = $2 where id = $1 and status = 'incomplete'`, [row.id, now]);
-      if (!made.rowCount) return;
-      await tx.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('membership', $1, 'stripe', $2)`, [row.id, subscriptionId]);
-      if (inviteId) await tx.query(`update billing.funder_invite set status = 'accepted', member_party_id = $3, membership_id = $4, decided_at = $5 where id = $1 and funder_party_id = $2 and status = 'open'`, [inviteId, row.funder_party_id, row.member_party_id, row.id, now]);
-    });
+    await this.db.transaction((tx) => this.link(tx, row, subscriptionId, now));
     const done = (await this.rowByKey(row.idempotency_key))!;
     // Another call under this key was refused meanwhile: there is no membership for the subscription this one was answered.
     if (isRefused(done)) {
@@ -170,6 +173,61 @@ export class MembershipService {
       throw new DomainError('IDEMPOTENCY_CONFLICT', REFUSED);
     }
     return toMembership(done);
+  }
+
+  /** Ends an open request as a refused one ends: it never was a membership, and the member is free. False when it was no longer open. */
+  private async end(client: SqlClient, id: string, now: Date): Promise<boolean> {
+    return !!(await client.query(`update billing.membership set status = 'cancelled', updated_at = $2 where id = $1 and status = 'incomplete'`, [id, now])).rowCount;
+  }
+
+  /** Makes an open request `active` with its subscription, in the caller's transaction. False when it was no longer open. */
+  private async link(tx: SqlClient, row: Row, subscriptionId: string, now: Date): Promise<boolean> {
+    // A request made by accepting a funder's invite (T-0307) leaves it accepted, whoever finishes it.
+    const named = /^funder-invite:([^:]+)/.exec(row.idempotency_key)?.[1];
+    const inviteId = named && isUuidShape(named) ? named : undefined;
+    // The invite before the membership, the order an acceptance takes them in (its hold, then its insert), so neither waits on the other.
+    if (inviteId) await tx.query('select 1 from billing.funder_invite where id = $1 and funder_party_id = $2 for update', [inviteId, row.funder_party_id]);
+    const made = await tx.query(`update billing.membership set status = 'active', updated_at = $2 where id = $1 and status = 'incomplete'`, [row.id, now]);
+    if (!made.rowCount) return false;
+    await tx.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('membership', $1, 'stripe', $2)`, [row.id, subscriptionId]);
+    if (inviteId) await tx.query(`update billing.funder_invite set status = 'accepted', member_party_id = $3, membership_id = $4, decided_at = $5 where id = $1 and funder_party_id = $2 and status = 'open'`, [inviteId, row.funder_party_id, row.member_party_id, row.id, now]);
+    return true;
+  }
+
+  /**
+   * T-2162: the resolution of a request that got no answer in its time. The provider is read here, outside any transaction, and the
+   * answered step settles the request inside the caller's: with no subscription under its key it ends, with one it is linked and
+   * active. A subscription that has ended there is not counted. Too early a resolution, no answer, more than one, or a live one
+   * with no key that no membership holds, throws and settles nothing. A call that is answered after the request ended finds it
+   * ended, and ends its own subscription (`finish`).
+   */
+  async settlerFor(membershipId: string, now: Date): Promise<(tx: SqlClient, now: Date) => Promise<UnconfirmedOutcome>> {
+    const row = isUuidShape(membershipId) ? (await this.db.query<Row>(`select * from billing.membership where id = $1 and status = 'incomplete'`, [membershipId])).rows[0] : undefined;
+    if (!row) return async () => 'finished';
+    if (now.getTime() - new Date(row.created_at).getTime() < SETTLE_FROM_MS) {
+      throw new DomainError('IDEMPOTENCY_CONFLICT', 'A call to the billing provider for this request may still be on its way; resolve it a little later', { reason: 'request_settling' });
+    }
+    const customerId = await this.customerOf(row.funder_party_id);
+    if (!customerId) throw new Error('A recorded membership request has no billing customer');
+    let found: SubscriptionsByKey;
+    try {
+      found = await this.billing.subscriptionsByKey(customerId, row.idempotency_key);
+    } catch (e) {
+      if (!(e instanceof BillingError)) throw e;
+      throw new DomainError('PROVIDER_UNAVAILABLE', 'The billing provider could not be read, so the case stays open');
+    }
+    // A live one with no key, held by no membership, may be this request's: the member is not freed beside it.
+    const unaccounted = await this.db.query(
+      `select 1 from unnest($1::text[]) u(id) where not exists (select 1 from ops.external_ref x where x.entity_type = 'membership' and x.provider = 'stripe' and x.external_id = u.id) limit 1`,
+      [found.unkeyed],
+    );
+    if (unaccounted.rows.length) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The billing provider holds a subscription of this customer that no membership accounts for, so the case stays open', { reason: 'unaccounted_subscription' });
+    const [live, ...more] = found.keyed.filter((s) => s.status !== 'cancelled');
+    if (more.length) throw new DomainError('IDEMPOTENCY_CONFLICT', 'The billing provider holds more than one subscription for this request, so the case stays open', { reason: 'more_than_one_subscription' });
+    return async (tx, now) => {
+      if (live) return (await this.link(tx, row, live.subscriptionId, now)) ? 'linked' : 'finished';
+      return (await this.end(tx, row.id, now)) ? 'ended' : 'finished';
+    };
   }
 
   /**
@@ -198,7 +256,7 @@ export class MembershipService {
   }
 
   private openUnfinishedCase(row: Row, now: Date): Promise<boolean> {
-    return openCase(this.db, { kind: ORPHAN_SUBSCRIPTION_CASE, dedupeKey: `${UNFINISHED_CASE_KEY}${row.id}`, severity: 'high', payload: { membershipId: row.id, memberPartyId: row.member_party_id, funderPartyId: row.funder_party_id, reason: 'REQUEST_UNCONFIRMED' }, now });
+    return openCase(this.db, { kind: ORPHAN_SUBSCRIPTION_CASE, dedupeKey: `${UNFINISHED_CASE_KEY}${row.id}`, severity: 'high', payload: { membershipId: row.id, memberPartyId: row.member_party_id, funderPartyId: row.funder_party_id, reason: UNCONFIRMED_REASON }, now });
   }
 
   /** Whether a request under this name (the key, or its next tries) is still unfinished. */

@@ -1,7 +1,7 @@
 // A12 Ops queue (T-0931, REQ-ADM-005): every ops case that is not a compliance alert, grouped by kind in plain
 // words, filtered by kind, status and "assigned to me". Each case opens on its own page to be worked.
 import { getAdminData } from '../../src/data/index.ts';
-import { filterFrom, groupByKind, KIND_WORDS, KINDS, STATUS_WORDS, STATUSES } from '../../src/ops/view.ts';
+import { filterFrom, groupByKind, hintOf, KIND_WORDS, KINDS, STATUS_WORDS, STATUSES } from '../../src/ops/view.ts';
 import { currentActor } from '../../src/ui/actor.ts';
 
 export default async function OpsQueuePage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
@@ -47,7 +47,11 @@ export default async function OpsQueuePage({ searchParams }: { searchParams: Pro
           <h2>
             {KIND_WORDS[g.kind].label} · {g.cases.length}
           </h2>
-          <p className="muted">{KIND_WORDS[g.kind].hint}</p>
+          {[...new Set(g.cases.map(hintOf))].map((hint) => (
+            <p key={hint} className="muted">
+              {hint}
+            </p>
+          ))}
           <table>
             <thead>
               <tr>
