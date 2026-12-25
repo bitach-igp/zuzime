@@ -14,7 +14,7 @@ Nothing here was run: no build has been made, no store was contacted, no device 
 | The staging apex `staging.zuzime.com` needs the same apply and the same `app-ids.ts` values for the `review` build | The review build's passkeys and links | owner apply (T-1178 built) |
 | The reviewer's sign-in needs a real passkey ceremony on staging: the API side is built (staging runs the WebAuthn leg on `staging.zuzime.com`), but the app cannot create a passkey until native passkeys exist, and staging needs its first apply and the real ids (section 8) | **Blocks the store submission** | T-1175 (design), T-1210 to T-1214 (built), T-0059, T-0060, T-0058 ids |
 | Before any process binds a non-simulated sign-in code leg, the End User Messaging protect configuration's country rule set and the account's monthly text message spend limit must be set, and the sender registered for every country a member's number is in where that country requires it (setting names: `docs/setup/notify-aws.md`, "Sign-in codes"). The `production` build binds `PROVIDER_AUTH_OTP=eum-sms` with the real passkey leg (the T-1176 guard accepts no simulated `auth` port there); staging keeps `PROVIDER_AUTH_OTP=sim` for the store reviewer (R2). Migrations `identity/0019` and `identity/0020` are applied and verified on a fresh Postgres | Any process that binds `eum-sms`, so any `production` build | T-1176, T-1692 (#1194), T-1700 (#1200) |
-| The AASA file and the Android filter must claim the same paths (settled by T-1270: both cover `/r`, `/r/*`, `/invite`, `/join`, `/link` (the funding link, screen `apps/mobile/app/(auth)/link.tsx`) and `/connect/*` only; served after the next web deploy) | Consistency; before T-0059 tests links | T-1270 (supersedes T-1177) |
+| The AASA file and the Android filter must claim the same paths (settled by T-1270: both cover `/r`, `/r/*`, `/invite`, `/join`, `/link` (the funding link, screen `apps/mobile/app/(auth)/link.tsx`), `/connect/*` and `/auth/social` (the return of a browser sign-in, T-2128) only; served after the next web deploy) | Consistency; before T-0059 tests links | T-1270 (supersedes T-1177) |
 
 Plan context: `docs/ops/phase-1-rollout-plan.md` workstreams W2 and W3. Native bindings (passkeys, secure store, push) are T-0059 and
 are **not** in a build made from this card; a build from here cannot sign in with a real passkey yet.
@@ -30,7 +30,7 @@ are **not** in a build made from this card; a build from here cannot sign in wit
 | Launch domain | `zuzime.com` | associated domains below |
 | API (production) | `https://api.zuzime.com` | `eas.json` `production`, enforced by `src/config.ts` |
 | iOS associated domains | `webcredentials:zuzime.com`, `applinks:zuzime.com` | `expo.ios.associatedDomains` |
-| Android app link | `https://zuzime.com` paths `/r`, `/r/*`, `/invite`, `/join`, `/link`, `/connect/*`, auto-verified | `expo.android.intentFilters` |
+| Android app link | `https://zuzime.com` paths `/r`, `/r/*`, `/invite`, `/join`, `/link`, `/connect/*`, `/auth/social`, auto-verified | `expo.android.intentFilters` |
 
 A test (`apps/mobile/src/config.test.ts`) fails if `app.json` and `apps/web/src/app-ids.ts` disagree on the two ids, or if the
 associated domains drift from the two above. The Expo `slug` is `zuz` (set by the product rename, #477; no EAS project exists yet, so it is still free to
@@ -107,7 +107,8 @@ It is deliberately **not** set in `eas.json`: it must be the apex (`https://zuzi
 the apex serves nothing until the T-1178 apply and a web deploy. Set it per profile once it does.
 
 Both platforms claim exactly the deep-link paths of `APP_LINK_PATHS` (`apps/mobile/src/deep-links.ts`): `/r` and `/r/*` (the request link,
-`/r#token`), `/invite`, `/join`, `/link` (the funding link, `/link?token=`) and `/connect/*`, and nothing else (**T-1270**, which supersedes T-1177). Android lists them in the intent
+`/r#token`), `/invite`, `/join`, `/link` (the funding link, `/link?token=`), `/connect/*` and `/auth/social` (the return of a browser
+sign-in, section 7), and nothing else (**T-1270**, which supersedes T-1177; **T-2128**). Android lists them in the intent
 filter in `app.json`; iOS in the AASA `components` (`apps/web/src/well-known.ts`).
 
 ## 3. Build profiles (`apps/mobile/eas.json`)
@@ -355,6 +356,10 @@ these modules were added does not hold them: make a new one before running this 
 The return address is `zuz://auth/social`, the fixed address the API sends the browser to (`SOCIAL_APP_ADDRESS` in
 `apps/api/src/auth/social-flow.ts`). It uses the `zuz` scheme already in `app.json`. It is not a page: as a link it moves nothing in an
 open app, and an app launched by it starts at home. What is registered at Apple and Google is the API's own callback, never this address.
+
+The app also claims the https address `https://zuzime.com/auth/social` (T-2128), that exact path, and as a link it does the same: nothing,
+with or without a query. Where the app does not take the link, the site serves a static page there (`apps/web/app/auth/social/page.tsx`)
+that says to go back to the app and try again.
 
 The buttons show only while the API lists both providers (`auth.social.enabled`) and never on the web build.
 

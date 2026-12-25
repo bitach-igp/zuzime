@@ -2,6 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { APP_LINK_PATHS } from '../../mobile/src/deep-links.ts';
 import { GET, generateStaticParams } from '../app/.well-known/[file]/route.ts';
 import { APP_IDS, appIdProblems, type AppIds } from './app-ids.ts';
 import { JOIN_APP_URL, loadBuildConfig, SiteConfigError, SUPPORT_EMAIL } from './site-config.ts';
@@ -30,7 +31,9 @@ describe('the domain-association files come from the one ids module (T-0048)', (
       applinks: { details: { appIDs: string[]; components: Record<string, unknown>[] }[] };
     };
     expect(parsed.applinks.details[0]?.appIDs).toEqual(['ABCDE12345.test.fixture.club']);
-    expect(parsed.applinks.details[0]?.components).toEqual([{ '/': '/r' }, { '/': '/r/*' }, { '/': '/invite' }, { '/': '/join' }, { '/': '/link' }, { '/': '/connect/*' }]);
+    expect(parsed.applinks.details[0]?.components).toEqual([{ '/': '/r' }, { '/': '/r/*' }, { '/': '/invite' }, { '/': '/join' }, { '/': '/link' }, { '/': '/connect/*' }, { '/': '/auth/social' }]);
+    // The same paths as the app claims, in the same order (T-2128).
+    expect(parsed.applinks.details[0]?.components).toEqual(APP_LINK_PATHS.map((e) => ({ '/': e.kind === 'prefix' ? `${e.path}*` : e.path })));
   });
 
   it('assetlinks.json grants links and credentials to the Android package and fingerprint', () => {

@@ -357,6 +357,7 @@ describe('app.json and the web site agree (T-0058, owner decision 2026-12-03)', 
       { scheme: 'https', host: 'zuzime.com', path: '/join' },
       { scheme: 'https', host: 'zuzime.com', path: '/link' },
       { scheme: 'https', host: 'zuzime.com', pathPrefix: '/connect/' },
+      { scheme: 'https', host: 'zuzime.com', path: '/auth/social' },
     ]);
     expect(filters[0]?.data).toEqual(
       APP_LINK_PATHS.map((e) => ({ scheme: 'https', host: LINK_HOST, ...(e.kind === 'exact' ? { path: e.path } : { pathPrefix: e.path }) })),
