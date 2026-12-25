@@ -1501,7 +1501,7 @@ const flush = async () => {
  * A screen may close before the answer, and then hears nothing. Lost and garbled KEYS are left out, and a restart forgets what only
  * memory could show: the record on the device is all a new run has.
  */
-async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web') {
+async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web', ended?: (recorded: ReadonlyMap<string, string>) => void) {
   const AMOUNTS = ['2500', '900'];
   const d = device();
   const locks = browserLocks();
@@ -1552,16 +1552,19 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web') {
   const tabs: Tab[] = on === 'phone' ? [load()] : [load(), load()];
   const who = (t: Tab) => (t.session.accessToken() === jwt(OTHER) ? OTHER : MEMBER);
   /** A run can know of an earlier run's send only from the signed-in member's record, once the store gives it. */
-  const read = (t: Tab) => {
-    // As the layout does at the start of a run and at a sign-in.
-    t.sends.refresh();
+  const known = (t: Tab) => {
     if (d.fault.read) return;
     for (const [paid, was] of t.unread) {
       if (!paid.startsWith(who(t))) continue;
       t.unread.delete(paid);
-      // What was paid while the record could not be read is not this tab's to have known.
+      // What was paid before the record could be read is not this tab's to have known.
       if (d.items.get(`zuz.openSend.${who(t)}`) === was.key) t.owed.set(paid, { key: was.key, base: was.base + server.count(paid) - was.seen });
     }
+  };
+  /** As the layout does at the start of a run and at a sign-in. */
+  const read = (t: Tab) => {
+    t.sends.refresh();
+    known(t);
   };
   const all = (t: Tab, member: string) => [...t.owed.keys()].filter((p) => p.startsWith(member)).forEach((p) => t.owed.delete(p));
   /** The member reads an outcome or a list on this tab's screen. */
@@ -1672,6 +1675,8 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web') {
       read(t!);
     }
     if (s.do === 'fault') d.fault[s.fault] = s.on;
+    // A store that answers again: the next press reads the record itself, so nothing is read for it here.
+    if (s.do === 'fault' && s.fault === 'read' && !s.on) tabs.forEach(known);
     await flush();
     expect(broken).toEqual([]);
   }
@@ -1687,6 +1692,7 @@ async function play(steps: readonly Step[], on: 'web' | 'phone' = 'web') {
     await look(last);
   }
   expect(['free', 'unreadable']).toContain(last.sends.refresh().state);
+  ended?.(server.recorded);
 }
 
 /** Orders of events that once broke the rule, each run as it is and as the start of a search around it. */
@@ -1746,7 +1752,7 @@ const FIXED: readonly (readonly [string, readonly Step[]])[] = [
   ],
   ['after a restart, a send of a member who was not signed in holds their purse once their record is read (T-2063)', [...ANOTHERS, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }]],
   ['once read at a sign-in, it holds the purse though the store then fails (T-2063)', [...ANOTHERS, SIGN_OTHER, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }]],
-  ['and with that record never read by this run, the store does not keep them from the purse (T-2063)', [...ANOTHERS, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }]],
+  ['and a store that answers again holds it at the purse, with no sign-in in between (T-2063)', [...ANOTHERS, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'fault', fault: 'read', on: false }, { do: 'purse', tab: 0, intent: 0, late: false }]],
 ];
 
 type Edit = { kind: 'insert' | 'replace' | 'remove'; at: number; step: Step };
@@ -1765,6 +1771,12 @@ describe('TST-PAY-005 any order of taps, answers, closed screens, restarts, sign
 
   it.each(FIXED)('%s', async (_, steps) => {
     await play(steps);
+  });
+
+  it('with a record this run never read, a store that fails does not keep that member from the purse (T-2063)', async () => {
+    let paid = false;
+    await play([...ANOTHERS, { do: 'fault', fault: 'read', on: true }, SIGN_OTHER, { do: 'purse', tab: 0, intent: 0, late: false }], 'phone', (recorded) => (paid = recorded.has('purse-1')));
+    expect(paid).toBe(true);
   });
 
   it('on a phone, one tab and no look-first to lean on (T-2031)', { timeout: 240_000 }, async () => {
