@@ -1415,4 +1415,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2114](T-2114.md) | INS | A provider payment counts for one US fee only; seen on another fee it opens a case (after T-2105; reviewer-money) | REQ-INS-023 | BUILT 2026-12-24 (#1541). |
 | [T-2118](T-2118.md) | INS | The allowance resume pass ends a per-diem payment that can no longer start, so its run finishes (after T-2112; reviewer-money) | REQ-INS-003, REQ-INS-029 | BUILT 2026-12-24 (#1546). |
 | [T-2119](T-2119.md) | UX | The Home and Settings state tests have the time they need on a loaded runner (after T-2056; reviewer) | REQ-UX-001 | BUILT 2026-12-24 (#1551). |
-| [T-2200](T-2200.md) | APP | The member app asks for no location (reviewer) | — | READY 2026-12-25 (build-ready). |
+| [T-2200](T-2200.md) | APP | The member app asks for no location (reviewer) | — | BUILT 2026-12-25 (#1560). |
