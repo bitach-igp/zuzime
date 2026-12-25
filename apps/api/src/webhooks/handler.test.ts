@@ -13,7 +13,7 @@ import { AccountService } from '../ledger/accounts.ts';
 import { PostgresLedger } from '../ledger/post.ts';
 import { createTestDatabase, type TestDatabase } from '../test-db.ts';
 import { WebhookRouter } from './handler.ts';
-import { InboundEventStore } from './store.ts';
+import { InboundEventStore, UNKNOWN_SUBSCRIPTION_WAIT_MS } from './store.ts';
 import { simulatorVerifier, type WebhookVerifier } from './verify.ts';
 
 let db: TestDatabase;
@@ -227,5 +227,25 @@ describe('webhook.rejected (T-0689)', () => {
     const { res, lines } = await rejected('simulator', { 'x-sim-signature': 'sim' }, { eventId: 'evt-ok-metric', amountMinor: '5' });
     expect(res.status).toBe(200);
     expect(lines).toEqual([]);
+  });
+});
+
+describe('events of a subscription no membership is linked to (T-2160)', () => {
+  it('are counted apart, and reach the lag only after their 24 hours', async () => {
+    const il = new InboundEventStore(db, 'IL');
+    const receivedAt = new Date(now.getTime() - 3_600_000);
+    const later = new Date(receivedAt.getTime() + UNKNOWN_SUBSCRIPTION_WAIT_MS);
+    const record = (eventId: string, event: Record<string, unknown>) => il.record({ provider: 'stripe', eventId, signatureOk: true, payload: { event }, receivedAt });
+    const before = await il.lagMs(now);
+    await record('evt-nobody-invoice', { type: 'invoice.paid', subscriptionId: 'sub_nobody_a' });
+    await record('evt-nobody-updated', { type: 'subscription.updated', subscription: { subscriptionId: 'sub_nobody_b' } });
+    expect(await il.waitingForMembership()).toBe(2);
+    expect(await il.lagMs(now, 'stripe')).toBe(before);
+    expect(await il.lagMs(later, 'stripe')).toBe(0);
+    expect(await il.lagMs(new Date(later.getTime() + 1), 'stripe')).toBe(UNKNOWN_SUBSCRIPTION_WAIT_MS + 1);
+    // Once a membership is linked to the subscription, its event counts like any other.
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('membership', $1, 'stripe', 'sub_nobody_b')`, [uuidv7()]);
+    expect(await il.waitingForMembership()).toBe(1);
+    expect(await il.lagMs(now, 'stripe')).toBe(3_600_000);
   });
 });

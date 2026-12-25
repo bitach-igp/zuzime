@@ -49,10 +49,11 @@ export interface BillingPort {
   parseWebhook(headers: Record<string, string>, rawBody: string): Promise<BillingEvent>;
 }
 
+/** `occurredAt` (ISO 8601) is when the provider made the event, `invoiceId` the invoice it is about; each is absent where the vendor does not say. */
 export type BillingEvent =
-  | { eventId: string; type: 'invoice.paid'; subscriptionId: string; amount: Money }
-  | { eventId: string; type: 'invoice.payment_failed'; subscriptionId: string; attempt: number }
-  | { eventId: string; type: 'subscription.updated'; subscription: Subscription };
+  | { eventId: string; type: 'invoice.paid'; subscriptionId: string; amount: Money; invoiceId?: string; occurredAt?: string }
+  | { eventId: string; type: 'invoice.payment_failed'; subscriptionId: string; attempt: number; invoiceId?: string; occurredAt?: string }
+  | { eventId: string; type: 'subscription.updated'; subscription: Subscription; occurredAt?: string };
 
 export type BillingErrorCode = 'UNKNOWN_CUSTOMER' | 'UNKNOWN_SUBSCRIPTION' | 'UNKNOWN_PLAN' | 'CARD_DECLINED' | 'INVALID_REQUEST' | 'BAD_SIGNATURE' | 'INVALID_STATE' | 'PROVIDER_UNAVAILABLE';
 

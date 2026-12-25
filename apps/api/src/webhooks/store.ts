@@ -9,6 +9,18 @@ import { guarded, stdoutMetrics, uuidv7, webhookRejectReason, type Metrics } fro
 import type { Market } from '@zuz/ports';
 import { isPgError, PG, type Database } from '../db.ts';
 
+/**
+ * How long an event of a subscription no membership is linked to waits for the link (T-2025). The backlog measure counts it
+ * only after that (T-2160).
+ */
+export const UNKNOWN_SUBSCRIPTION_WAIT_MS = 24 * 60 * 60_000;
+
+/** The subscription a stored billing event names; null for every other row. */
+const SUBSCRIPTION = `coalesce(e.payload->'event'->>'subscriptionId', e.payload->'event'->'subscription'->>'subscriptionId')`;
+const UNLINKED = `(e.provider = 'stripe' and ${SUBSCRIPTION} is not null and not exists (select 1 from ops.external_ref x where x.entity_type = 'membership' and x.provider = 'stripe' and x.external_id = ${SUBSCRIPTION}))`;
+/** The provider's time of the event; a row stored without it stands at its arrival. */
+const HAPPENED = `coalesce((e.payload->'event'->>'occurredAt')::timestamptz, e.received_at)`;
+
 export interface InboundEvent {
   provider: string;
   eventId: string;
@@ -94,9 +106,39 @@ export class InboundEventStore {
     return r.rows.map(toEvent);
   }
 
+  /**
+   * The pending billing events one run takes (T-2160). Each subscription's come in the provider's order, then as received; every
+   * subscription's first comes before any subscription's second, so the events waiting behind one leave places for the others.
+   * Subscriptions no membership is linked to take at most a quarter of `limit`.
+   */
+  async pendingBilling(limit: number): Promise<(InboundEvent & { subscriptionId?: string })[]> {
+    const r = await this.db.query<Row & { subscription_id: string | null }>(
+      `select * from (
+         select p.*, row_number() over (partition by p.unlinked order by p.in_subscription, p.happened, p.received_at, p.event_id) as in_pool from (
+           select e.*, ${SUBSCRIPTION} as subscription_id, ${UNLINKED} as unlinked, ${HAPPENED} as happened,
+                  row_number() over (partition by coalesce(${SUBSCRIPTION}, e.event_id) order by ${HAPPENED}, e.received_at, e.event_id) as in_subscription
+             from ops.inbound_event e where e.signature_ok and e.processed_at is null and e.provider = 'stripe' and e.market = $1
+         ) p
+       ) q where not q.unlinked or q.in_pool <= $2
+       order by q.unlinked desc, q.in_subscription, q.happened, q.received_at, q.event_id limit $3`,
+      [this.market, Math.floor(limit / 4), limit],
+    );
+    return r.rows.map((row) => ({ ...toEvent(row), ...(row.subscription_id !== null ? { subscriptionId: row.subscription_id } : {}) }));
+  }
+
+  /** How many pending billing events name a subscription no membership is linked to (T-2160). */
+  async waitingForMembership(): Promise<number> {
+    const r = await this.db.query<{ n: number }>(`select count(*)::int as n from ops.inbound_event e where e.signature_ok and e.processed_at is null and e.market = $1 and ${UNLINKED}`, [this.market]);
+    return r.rows[0]?.n ?? 0;
+  }
+
   /** Age of the oldest unprocessed verified event in ms (RUN-05 webhook backlog alert: over 5 minutes pages). */
-  async lagMs(now: Date): Promise<number> {
-    const r = await this.db.query<{ oldest: string | Date | null }>('select min(received_at) as oldest from ops.inbound_event where signature_ok and processed_at is null and market = $1', [this.market]);
+  async lagMs(now: Date, provider?: string): Promise<number> {
+    const r = await this.db.query<{ oldest: string | Date | null }>(
+      `select min(e.received_at) as oldest from ops.inbound_event e
+        where e.signature_ok and e.processed_at is null and e.market = $1 and ($2::text is null or e.provider = $2) and not (${UNLINKED} and e.received_at >= $3)`,
+      [this.market, provider ?? null, new Date(now.getTime() - UNKNOWN_SUBSCRIPTION_WAIT_MS)],
+    );
     const oldest = r.rows[0]?.oldest;
     return oldest ? now.getTime() - new Date(oldest).getTime() : 0;
   }

@@ -1433,3 +1433,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2128](T-2128.md) | AUTH | The site and the app claim one https address for the return of a browser sign-in (reviewer-money) | REQ-AUTH-004 | BUILT 2026-12-25 (#1570). |
 | [T-2214](T-2214.md) | UX | Help cases wait for a sign-in only while the app is in front (reviewer) | — | BUILT 2026-12-25 (#1569). |
 | [T-2138](T-2138.md) | CRD | The app shows an inactive physical card without its digits (reviewer) | REQ-CRD-009 | BUILT 2026-12-25 (#1571). |
+| [T-2160](T-2160.md) | BIL | The billing events of one membership are applied in the order they came (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | READY 2026-12-25 (build-ready). |
