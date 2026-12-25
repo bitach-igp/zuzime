@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { money, uuidv7 } from '@zuz/domain';
-import { BillingSimulator, NotifyError, NotifySimulator, type NotifyPort } from '@zuz/ports';
+import { BillingError, BillingSimulator, NotifyError, NotifySimulator, type NotifyPort } from '@zuz/ports';
 import { InMemoryIdentityRepository } from '@zuz/api/auth/repository';
 import { MAX_TRIES, NoticeGate } from '@zuz/api/notify/gate';
 import { MembershipService } from '@zuz/api/billing/memberships';
@@ -151,14 +151,17 @@ describe('dunning', () => {
     expect(readFileSync(new URL('./dunning.ts', import.meta.url), 'utf8')).not.toContain('members.zuz.example');
   });
 
-  it('the third failure pauses the vendor with key dunning-pause:{id}:3', async () => {
+  it('the third failure pauses the vendor with key dunning-pause:{id}:{eventId}', async () => {
     const { m, sub } = await activeMembership();
     const pause = vi.spyOn(billing, 'pause');
+    let third = '';
     for (let attempt = 1; attempt <= 3; attempt++) {
       const hook = failed(sub, attempt);
-      await dunning.onBillingEvent(await billing.parseWebhook(hook.headers, hook.rawBody), t0);
+      const e = await billing.parseWebhook(hook.headers, hook.rawBody);
+      third = e.eventId;
+      await dunning.onBillingEvent(e, t0);
     }
-    expect(pause).toHaveBeenCalledWith(sub, `dunning-pause:${m.id}:3`);
+    expect(pause).toHaveBeenCalledWith(sub, `dunning-pause:${m.id}:${third}`);
     pause.mockRestore();
   });
 });
@@ -309,5 +312,91 @@ describe('T-1854: billing notices go through the gate (REQ-NOT-001)', () => {
     expect(warn.mock.calls).toEqual([[JSON.stringify({ level: 'warn', event: 'notice_not_sent', template: 'billing.payment_failed' })]]);
     warn.mockRestore();
     expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 1 });
+  });
+});
+
+describe('T-2160: a paid invoice takes no further failure (REQ-BIL-002, REQ-BIL-003)', () => {
+  const parse = (hook: { headers: Record<string, string>; rawBody: string }) => billing.parseWebhook(hook.headers, hook.rawBody);
+
+  it('the three failures that pause, with a payment between each pair, do not pause; a repeat of each event changes nothing', async () => {
+    const { m, sub } = await activeMembership();
+    const pause = vi.spyOn(billing, 'pause');
+    const events = [];
+    for (const make of [failed, paid, failed, paid, failed] as const) {
+      const e = await parse(make(sub, 1));
+      events.push(e);
+      await dunning.onBillingEvent(e, t0);
+    }
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 1 });
+    const told = notify.sent.length;
+    for (const e of events) await dunning.onBillingEvent(e, t0);
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 1 });
+    expect(notify.sent).toHaveLength(told);
+    expect(pause).not.toHaveBeenCalled();
+    pause.mockRestore();
+  });
+
+  it('a failure of a paid invoice under a new event id is recorded and changes nothing, also where it would be the third', async () => {
+    const { m, sub } = await activeMembership();
+    const first = await parse(failed(sub, 1));
+    await dunning.onBillingEvent(first, t0);
+    await dunning.onBillingEvent(await parse(paid(sub)), t0);
+    // The next invoice fails twice.
+    for (let attempt = 1; attempt <= 2; attempt += 1) await dunning.onBillingEvent(await parse(failed(sub, attempt)), t0);
+    const told = notify.sent.length;
+    const pause = vi.spyOn(billing, 'pause');
+    if (first.type !== 'invoice.payment_failed') throw new Error('expected a failure');
+    const late = { ...first, eventId: `evt_late_${m.id}`, attempt: 3 };
+    expect(await dunning.onBillingEvent(late, t0)).toMatchObject({ status: 'past_due', attempt: 2 });
+    expect(pause).not.toHaveBeenCalled();
+    pause.mockRestore();
+    expect(notify.sent).toHaveLength(told);
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 2 });
+    expect((await db.query(`select 1 from ops.inbound_event where event_id = $1`, [`dunning:${late.eventId}`])).rowCount).toBe(1);
+  });
+
+  it('a payment of an active membership\'s invoice is kept too: a failure of it that comes later leaves the membership active', async () => {
+    const { m, sub } = await activeMembership();
+    const e = await parse(paid(sub));
+    await dunning.onBillingEvent(e, t0);
+    if (e.type !== 'invoice.paid') throw new Error('expected a payment');
+    expect(e.invoiceId).toBeDefined();
+    await dunning.onBillingEvent({ type: 'invoice.payment_failed', eventId: `evt_after_${m.id}`, subscriptionId: sub, attempt: 1, invoiceId: e.invoiceId! }, t0);
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'active', dunningAttempts: 0 });
+  });
+});
+
+describe('T-2160: a call the provider has no more to do for is done (REQ-BIL-002)', () => {
+  const parse = (hook: { headers: Record<string, string>; rawBody: string }) => billing.parseWebhook(hook.headers, hook.rawBody);
+  const refusal = () => new BillingError('INVALID_STATE', 'refused');
+
+  it('the tenth payment of a subscription ended at the provider is applied', async () => {
+    const { m, sub } = await activeMembership();
+    for (let i = 1; i <= 9; i++) await dunning.onBillingEvent(await parse(paid(sub)), t0);
+    await billing.cancel(sub, 'now', `ended-${m.id}`);
+    expect(await dunning.onBillingEvent(await parse(paid(sub)), t0)).toMatchObject({ paidInvoices: 10 });
+  });
+
+  it('a refused pause of a subscription that is still collecting leaves the event to be applied again', async () => {
+    const { m, sub } = await activeMembership();
+    for (let attempt = 1; attempt <= 2; attempt++) await dunning.onBillingEvent(await parse(failed(sub, attempt)), t0);
+    const pause = vi.spyOn(billing, 'pause').mockRejectedValueOnce(refusal());
+    await expect(dunning.onBillingEvent(await parse(failed(sub, 3)), t0)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    pause.mockRestore();
+    expect(await memberships.get(m.id)).toMatchObject({ status: 'past_due', dunningAttempts: 2 });
+  });
+
+  it('a refused resume of a subscription that is still paused, and a refused term end of one that goes on, leave the event to be applied again', async () => {
+    const { m, sub } = await activeMembership();
+    for (let attempt = 1; attempt <= 3; attempt++) await dunning.onBillingEvent(await parse(failed(sub, attempt)), t0);
+    const resume = vi.spyOn(billing, 'resume').mockRejectedValueOnce(refusal());
+    await expect(dunning.onBillingEvent(await parse(paid(sub)), t0)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    resume.mockRestore();
+    expect((await memberships.get(m.id))!.status).toBe('paused');
+    const other = await activeMembership();
+    for (let i = 1; i <= 9; i++) await dunning.onBillingEvent(await parse(paid(other.sub)), t0);
+    const cancel = vi.spyOn(billing, 'cancel').mockRejectedValueOnce(refusal());
+    await expect(dunning.onBillingEvent(await parse(paid(other.sub)), t0)).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    cancel.mockRestore();
   });
 });

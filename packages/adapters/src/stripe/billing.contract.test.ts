@@ -127,6 +127,15 @@ describe('StripeBillingAdapter specifics', () => {
     expect(updates[1]!.form['pause_collection']).toBe('');
   });
 
+  it('a subscription ended while its collection was paused reads as cancelled (T-2160)', async () => {
+    const { port } = harness();
+    const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
+    const s = await port.createSubscription({ customerId: c.customerId, planCode: 'club', price, termMonths: 10, startedAt }, 'k2');
+    await port.pause(s.subscriptionId, 'k3');
+    expect((await port.cancel(s.subscriptionId, 'now', 'k4')).status).toBe('cancelled');
+    expect((await port.get(s.subscriptionId)).status).toBe('cancelled');
+  });
+
   it('a paid-invoice webhook carries the amount as Money and subscription events map the subscription', async () => {
     const { fake, port } = harness();
     const c = await port.createCustomer({ partyId: 'p1', email: 'f@example.com' }, 'k1');
@@ -136,6 +145,22 @@ describe('StripeBillingAdapter specifics', () => {
     const updated = await port.parseWebhook(...tuple(fake.subscriptionUpdated(s.subscriptionId)));
     expect(updated.type).toBe('subscription.updated');
     if (updated.type === 'subscription.updated') expect(updated.subscription.subscriptionId).toBe(s.subscriptionId);
+  });
+
+  it('reads the invoice id and the provider\'s time of an event, and leaves out what the event does not state (T-2160)', async () => {
+    const { fake, port } = harness();
+    const parse = async (body: Record<string, unknown>) => {
+      const raw = JSON.stringify({ object: 'event', ...body });
+      return port.parseWebhook(fake.sign(raw), raw);
+    };
+    /* Stripe's own wire JSON: amount_paid is a plain integer there. */
+    const invoice = { ...(JSON.parse('{"amount_paid":4900}') as Record<string, unknown>), id: 'in_1', object: 'invoice', subscription: 'sub_1', currency: 'usd', attempt_count: 1 };
+    const created = Date.UTC(2026, 8, 3, 7) / 1000;
+    for (const type of ['invoice.paid', 'invoice.payment_failed']) {
+      expect(await parse({ id: `evt_${type}`, type, created, data: { object: invoice } })).toMatchObject({ invoiceId: 'in_1', occurredAt: '2026-09-03T07:00:00.000Z' });
+    }
+    const bare = await parse({ id: 'evt_bare', type: 'invoice.payment_failed', data: { object: { subscription: 'sub_1' } } });
+    expect(bare).toEqual({ eventId: 'evt_bare', type: 'invoice.payment_failed', subscriptionId: 'sub_1', attempt: 1 });
   });
 
   it('stale webhooks (older than 5 minutes) and unhandled event types are refused', async () => {
