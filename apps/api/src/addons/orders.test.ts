@@ -299,7 +299,7 @@ describe('replays, races and a re-checked charge (T-0548, follow-up of T-0542)',
   });
 });
 
-describe('the loser of a same-key create gives its credit back (T-0557, TST-MKT-001)', () => {
+describe('the order\'s row and the credit it uses are written together (T-0557, T-2173, TST-MKT-001)', () => {
   const sku = 'esim:airalo:IL-5GB-30D';
   const planCode = 'club-plus';
   beforeAll(async () => {
@@ -317,7 +317,7 @@ describe('the loser of a same-key create gives its credit back (T-0557, TST-MKT-
   const used = async (membershipId: string) => (await db.query<{ n: string }>(`select coalesce(sum(used), 0)::text as n from billing.entitlement_usage where membership_id = $1`, [membershipId])).rows[0]!.n;
   const chargeJournals = async (id: string) => (await db.query<{ n: number }>(`select count(*)::int as n from ledger.journal where idempotency_key = $1`, [`addon:${id}:charge`])).rows[0]!.n;
 
-  it('two creates with one key at once: one order, one charge journal, one order\'s units used, the loser\'s consumption net zero', async () => {
+  it('two creates with one key at once: one order, one charge journal, one order\'s units used, nothing used by the other', async () => {
     const { memberPartyId, membership } = await plusMember();
     const input = { idempotencyKey: 'c-1-race-key', memberPartyId, membership, sku };
     const [a, b] = await Promise.all([orders.create(input, now), orders.create(input, now)]);
@@ -326,11 +326,11 @@ describe('the loser of a same-key create gives its credit back (T-0557, TST-MKT-
     expect((await db.query(`select 1 from addons.addon_order where idempotency_key = 'c-1-race-key'`)).rows).toHaveLength(1);
     expect(await chargeJournals(a.id)).toBe(1);
     expect(await used(membership.id)).toBe('5'); // one order's units, bigint-safe as text
-    expect(await consumed(membership.id)).toBe('5'); // the loser's +5 and its -5 cancel
+    expect(await consumed(membership.id)).toBe('5');
     expect((await entitlements.can(membership, 'esim.dataGb', 1n, now)).remaining).toBe(15n);
-    // The winner's consumption is the order's, and it is the only one left standing.
+    // The order's consumption is the only one there is: the other request wrote none, so it has nothing to hand back.
     expect((await db.query(`select 1 from billing.entitlement_consumption where idempotency_key = $1`, [`addon:${a.id}`])).rows).toHaveLength(1);
-    expect((await db.query(`select 1 from billing.entitlement_consumption where membership_id = $1 and idempotency_key like '%:refund'`, [membership.id])).rows).toHaveLength(1);
+    expect((await db.query(`select 1 from billing.entitlement_consumption where membership_id = $1`, [membership.id])).rows).toHaveLength(1);
   });
 
   it('a loser that finds the credit already used up by the winner returns the winner\'s order, not LIMIT_EXCEEDED', async () => {
@@ -344,31 +344,63 @@ describe('the loser of a same-key create gives its credit back (T-0557, TST-MKT-
     expect(await chargeJournals(a.id)).toBe(1);
   });
 
-  it('an order insert that fails for another reason hands the credit back and leaves no order', async () => {
-    const { memberPartyId, membership } = await plusMember();
-    let calls = 0;
-    const real = db.transaction.bind(db);
-    // Call 1 is the credit consumption, call 2 the order insert.
-    const spy = vi.spyOn(db, 'transaction').mockImplementation(((fn: Parameters<typeof real>[0]) => (++calls === 2 ? Promise.reject(new Error('disk full')) : real(fn))) as typeof real);
-    await expect(orders.create({ idempotencyKey: 'c-3-insert-fails', memberPartyId, membership, sku }, now)).rejects.toThrow('disk full');
-    spy.mockRestore();
-    expect(await orders.byKey('c-3-insert-fails')).toBeUndefined();
-    expect(await consumed(membership.id)).toBe('0');
+  const consumptionKeys = async (membershipId: string) => (await db.query<{ k: string }>(`select idempotency_key as k from billing.entitlement_consumption where membership_id = $1 order by idempotency_key`, [membershipId])).rows.map((r) => r.k);
+
+  /**
+   * The next order insert fails. With `thenDown`, the database answers nothing after it, as for a process that stopped there:
+   * no later step of the same request can put anything right.
+   */
+  function failOrderInsert(message: string, thenDown = false) {
+    const realTransaction = db.transaction.bind(db);
+    const realQuery = db.query.bind(db);
+    let failed = false;
+    const lost = () => Promise.reject(new Error(message));
+    const spies = [
+      vi.spyOn(db, 'query').mockImplementation(((text: string, params?: readonly unknown[]) => (failed && thenDown ? lost() : realQuery(text, params))) as typeof db.query),
+      vi.spyOn(db, 'transaction').mockImplementation(((fn: Parameters<typeof realTransaction>[0]) =>
+        failed && thenDown
+          ? lost()
+          : realTransaction((tx) =>
+              fn({
+                query: ((text: string, params?: readonly unknown[]) => {
+                  if (failed || !text.includes('insert into addons.addon_order (')) return tx.query(text, params);
+                  failed = true;
+                  return lost();
+                }) as typeof tx.query,
+              }),
+            )) as typeof db.transaction),
+    ];
+    return () => spies.forEach((s) => s.mockRestore());
+  }
+
+  it.each([
+    ['the insert fails', false],
+    ['the request stops at the insert, with nothing run after it', true],
+  ])('an order that is not written uses no credit: %s (TST-MKT-001, TST-ESIM-002)', async (_name, thenDown) => {
+    const { memberPartyId, membership, wallet } = await plusMember();
+    const key = `c-3-insert-${String(thenDown)}`;
+    const restore = failOrderInsert('disk full', thenDown);
+    await expect(orders.create({ idempotencyKey: key, memberPartyId, membership, sku }, now).finally(restore)).rejects.toThrow('disk full');
+    expect(await orders.byKey(key)).toBeUndefined();
+    expect(await consumptionKeys(membership.id)).toEqual([]);
     expect(await used(membership.id)).toBe('0');
-    // A retry with the same key starts clean and spends the credit once.
-    const retry = await orders.create({ idempotencyKey: 'c-3-insert-fails', memberPartyId, membership, sku }, now);
-    expect(retry.state).toBe('charged');
+    // A retry with the same key starts clean: the credit is used once, under the order it went to, and the amounts and the journal are the order's.
+    const retry = await orders.create({ idempotencyKey: key, memberPartyId, membership, sku }, now);
+    expect(retry).toMatchObject({ state: 'charged', cost: money(2000n, 'USD'), listPrice: money(2500n, 'USD'), credit: money(2500n, 'USD'), price: money(0n, 'USD') });
+    expect(await consumptionKeys(membership.id)).toEqual([`addon:${retry.id}`]);
     expect(await used(membership.id)).toBe('5');
+    expect(await chargeJournals(retry.id)).toBe(1);
+    expect(-(await ledger.balance(wallet, 'USD'))).toBe(10_000n);
   });
 
   it('an insert that commits but whose reply is lost keeps the credit: the order exists, so nothing is refunded and it is charged once', async () => {
     const { memberPartyId, membership } = await plusMember();
     let calls = 0;
     const real = db.transaction.bind(db);
-    // Call 1 is the credit consumption; call 2 is the order insert, which commits and then reports a lost connection.
+    // Call 1 writes the credit and the order: it commits and then reports a lost connection.
     const spy = vi.spyOn(db, 'transaction').mockImplementation((async (fn: Parameters<typeof real>[0]) => {
       const out = await real(fn);
-      if (++calls === 2) throw new Error('connection lost on the commit reply');
+      if (++calls === 1) throw new Error('connection lost on the commit reply');
       return out;
     }) as typeof real);
     const o = await orders.create({ idempotencyKey: 'c-6-commit-lost', memberPartyId, membership, sku }, now).finally(() => spy.mockRestore());
@@ -387,7 +419,8 @@ describe('the loser of a same-key create gives its credit back (T-0557, TST-MKT-
     const o = await orders.create({ idempotencyKey: 'c-4-replay', memberPartyId, membership, sku }, now);
     const rows = async () => (await db.query<{ n: number }>(`select count(*)::int as n from billing.entitlement_consumption where membership_id = $1`, [membership.id])).rows[0]!.n;
     expect(await rows()).toBe(1);
-    expect((await orders.create({ idempotencyKey: 'c-4-replay', memberPartyId, membership, sku }, now)).id).toBe(o.id);
+    expect(o.credit).toEqual(money(2500n, 'USD'));
+    expect(await orders.create({ idempotencyKey: 'c-4-replay', memberPartyId, membership, sku }, now)).toEqual(o);
     expect(await rows()).toBe(1);
     expect(await used(membership.id)).toBe('5');
   });
