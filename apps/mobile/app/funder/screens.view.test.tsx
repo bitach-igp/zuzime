@@ -6,6 +6,7 @@ import { mobileTheme } from '@zuz/tokens';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { ApiProvider, type Api } from '../../src/api.ts';
+import { ApiError, type ApiProblem } from '@zuz/sdk';
 import { Person } from '../../src/components/Person.tsx';
 import { fitFontSize } from '../../src/fit-text.ts';
 import { COPY, LocaleProvider, t, type Locale } from '../../src/i18n.ts';
@@ -403,5 +404,30 @@ describe.each(['en', 'he'] as const)('TST-CRD-009 an inactive card as a funder s
     cleanup();
     await mount(<FunderControlsView model={controls([() => card]).model} />, locale);
     expect(screen.getAllByRole('heading')[0]!.textContent).toBe(t('member.card', locale, { last4: '4242' }));
+  });
+});
+
+describe.each(['en', 'he'] as const)('T-2123 an unfreeze refused in the recovery hold, %s', (locale) => {
+  const UNTIL = '2026-12-10T09:00:00Z';
+
+  it('is read out with its end, and the button can be pressed again', async () => {
+    const setStatus = async () => {
+      throw new ApiError(403, { type: 'about:blank', title: 'RECOVERY_HOLD', status: 403, code: 'RECOVERY_HOLD', restrictedUntil: UNTIL } as ApiProblem);
+    };
+    const api = { cards: { funderControls: async () => ({ ...card, status: 'frozen' }), setStatus } } as unknown as Api;
+    await mount(
+      <ApiProvider value={api}>
+        <ParamsProvider value={{ card: 'c1' }}>
+          <FunderControlsScreen />
+        </ParamsProvider>
+      </ApiProvider>,
+      locale,
+    );
+    await press('controls-unfreeze');
+    const until = new Date(UNTIL).toLocaleString(locale === 'he' ? 'he-IL' : 'en-US', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+    expect(id('controls-error').getAttribute('role')).toBe('alert');
+    expect(id('controls-error').textContent).toContain(t('common.recoveryHold', locale, { until }));
+    expect(id('controls-unfreeze').getAttribute('aria-busy')).not.toBe('true');
+    expect(id('controls-unfreeze').getAttribute('aria-disabled')).not.toBe('true');
   });
 });
