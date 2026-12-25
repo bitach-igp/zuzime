@@ -3,6 +3,10 @@
 // about the last name is stored, so a lookup (T-0530) can name a recipient without identifying a stranger.
 // Both parts are personal data (class P1): sealed by the PII cipher under their column's name, never written
 // or logged in plaintext. The member's own text: shown as text, never interpreted. Bearer only.
+//
+// A display name is a plain person's name (T-2168): at most two combining marks on a letter (three on a Hebrew letter), no letter or mark
+// that draws nothing, a first name of at most three words, and neither the club's name nor a word for its support, team or security. A
+// stored name that breaks the rule is not shown: its member reads as one who set none.
 import { DomainError } from '@zuz/domain';
 import type { PiiCipher } from '../crypto/pii.ts';
 import type { Database } from '../db.ts';
@@ -12,8 +16,68 @@ export const FIRST_NAME_MAX = 40;
 const FIRST = 'identity.member_display_name.first_name';
 const INITIAL = 'identity.member_display_name.last_initial';
 const LAST_NAME_MAX = 80;
-/** Letters (any script), combining marks, spaces, hyphens, apostrophes and Hebrew geresh/gershayim; it starts with a letter. */
-const NAME = /^\p{L}[\p{L}\p{M}' \-׳״’.]*$/u;
+const FIRST_NAME_WORDS_MAX = 3;
+/** A letter of any script with its combining marks: up to three on a Hebrew letter (shin or sin dot, dagesh and vowel), else two. */
+const LETTER = '(?:(?=\\p{Script=Hebrew})\\p{L}\\p{M}{0,3}|(?!\\p{Script=Hebrew})\\p{L}\\p{M}{0,2})';
+/** Letters, spaces, hyphens, apostrophes and Hebrew geresh/gershayim; it starts with a letter. */
+const NAME = new RegExp(`^${LETTER}(?:${LETTER}|[' \\-׳״’.])*$`, 'u');
+/** Letters and marks that draw nothing: blank fillers, joiners, variation selectors. */
+const BLANK = /\p{Default_Ignorable_Code_Point}/u;
+
+/** What a name may not hold: the club's name, and the words for its support, team and security. */
+const RESERVED = { club: ['zuz', 'זוז'], roles: ['support', 'team', 'security', 'תמיכה', 'צוות', 'אבטחה'] };
+/** One or more of the words, written together, each with or without the Hebrew article. */
+const madeOf = (words: readonly string[]): RegExp => new RegExp(`^(?:ה?(?:${words.join('|')}))+$`, 'u');
+const CLUB = madeOf(RESERVED.club);
+const ANY_RESERVED = madeOf([...RESERVED.club, ...RESERVED.roles]);
+/** Letters that read as other letters, under the letters they read as. A capital is listed by itself: its small letter may look different. */
+const LOOKALIKES: Record<string, string> = {
+  a: 'АаΑαɑᴀ',
+  c: 'Ссᴄ',
+  e: 'ЕеΕεҽᴇ',
+  i: 'ІіӀΙιıɪ',
+  m: 'МмΜᴍ',
+  o: 'ОоΟοՕօᴏ',
+  p: 'РрΡρᴘ',
+  r: 'Ггᴦʀ',
+  s: 'Ѕѕꜱ',
+  t: 'ТтΤτᴛ',
+  u: 'Սսυᴜ',
+  y: 'УуҮүΥγʏ',
+  z: 'Ζᴢ',
+  וו: '\u05F0', // double vav
+};
+const READS_AS = new Map(Object.entries(LOOKALIKES).flatMap(([as, letters]) => [...letters].map((letter) => [letter, as] as const)));
+
+/** An apostrophe or geresh does not end a word ("ז׳וז׳ו" is one), except before a final English "s": "Team's" holds "team". */
+const APOSTROPHES = /['’ʼ׳](?!s(?![\p{Ll}\p{Lo}]))/gu;
+/** A final nun reads as a vav. */
+const EVERY_FINAL_NUN = /ן/g;
+/** The same, leaving one that ends a longer word as it is written. */
+const INNER_FINAL_NUN = /^ן|ן(?!$)/g;
+
+/** The words of a name as they read: compatibility forms opened, marks dropped, look-alikes and case folded. */
+const wordsOf = (name: string, finalNun = EVERY_FINAL_NUN): string[] =>
+  Array.from(name.normalize('NFKD').replace(/\p{M}/gu, ''), (c) => READS_AS.get(c) ?? c)
+    .join('')
+    .toLowerCase()
+    .replace(APOSTROPHES, '')
+    .split(/[^\p{L}]+|\p{Lm}+/u)
+    .filter(Boolean)
+    .map((word) => word.replace(finalNun, 'ו'));
+
+/** True when a run of whole words, written together, matches: "Z u Z" does, "Zuzana" does not. */
+const holds = (words: readonly string[], term: RegExp): boolean => words.some((_, from) => words.slice(from).some((__, more) => term.test(words.slice(from, from + more + 1).join(''))));
+
+/**
+ * The initial counts towards the club's name only: a first name such as "Téa" with an M after it is a person's. So is "זן" with a ז after
+ * it: beside the initial, a final nun that ends a word stays a nun.
+ */
+const isReserved = (firstName: string, lastInitial: string | undefined): boolean =>
+  holds(wordsOf(firstName), ANY_RESERVED) || holds(wordsOf(`${firstName} ${lastInitial ?? ''}`, INNER_FINAL_NUN), CLUB);
+
+const isPlain = (part: string): boolean => NAME.test(part) && !BLANK.test(part);
+const isFirstName = (firstName: string): boolean => isPlain(firstName) && firstName.split(' ').length <= FIRST_NAME_WORDS_MAX;
 
 export interface DisplayName {
   /** "Avi E.", or "Avi" with no last name; absent until the member sets one. */
@@ -31,9 +95,10 @@ export function parseName(input: { firstName?: unknown; lastName?: unknown }): {
   const tidy = (v: unknown) => (typeof v === 'string' ? v.normalize('NFC').replace(/\s+/g, ' ').trim() : '');
   const firstName = tidy(input.firstName);
   const lastName = tidy(input.lastName);
-  if (!firstName || firstName.length > FIRST_NAME_MAX || !NAME.test(firstName)) throw new DomainError('VALIDATION_FAILED', `firstName must be 1 to ${FIRST_NAME_MAX} letters`, { field: 'firstName' });
-  if (lastName && (lastName.length > LAST_NAME_MAX || !NAME.test(lastName))) throw new DomainError('VALIDATION_FAILED', 'lastName must be letters', { field: 'lastName' });
+  if (!firstName || firstName.length > FIRST_NAME_MAX || !isFirstName(firstName)) throw new DomainError('VALIDATION_FAILED', `firstName must be 1 to ${FIRST_NAME_MAX} letters`, { field: 'firstName' });
+  if (lastName && (lastName.length > LAST_NAME_MAX || !isPlain(lastName))) throw new DomainError('VALIDATION_FAILED', 'lastName must be letters', { field: 'lastName' });
   const initial = lastName ? [...lastName][0]!.toLocaleUpperCase() : undefined;
+  if (isReserved(firstName, initial)) throw new DomainError('VALIDATION_FAILED', 'choose another name', { field: 'firstName' });
   return { firstName, ...(initial ? { lastInitial: initial } : {}) };
 }
 
@@ -68,6 +133,7 @@ export class DisplayNameService {
     if (!row) return {};
     const firstName = this.pii.open(row.first_name, FIRST);
     const lastInitial = row.last_initial ? this.pii.open(row.last_initial, INITIAL) : undefined;
+    if (!isFirstName(firstName) || (lastInitial && !isPlain(lastInitial)) || isReserved(firstName, lastInitial)) return {};
     return { displayName: formatDisplayName(firstName, lastInitial), firstName, ...(lastInitial ? { lastInitial } : {}), updatedAt: new Date(row.updated_at).toISOString() };
   }
 

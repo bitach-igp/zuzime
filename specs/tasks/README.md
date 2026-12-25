@@ -1459,3 +1459,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2161](T-2161.md) | BIL | A billing answer that decides nothing about the request leaves it open (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | BUILT 2026-12-25 (#1601). |
 | [T-2206](T-2206.md) | PAY | Small steps of paying: one key per cancel, a late refusal, a note that reads as a note, no cancel on an old answer (after T-2120, T-2138; reviewer-money) | REQ-PAY-003, REQ-PAY-004, REQ-PAY-005, REQ-PO-001 | BUILT 2026-12-25 (#1600). |
 | [T-2205](T-2205.md) | OPS | The store declarations of the qualification features come before their flags (after T-2128, T-2129, T-2200; reviewer) | — | BUILT 2026-12-25 (#1599). |
+| [T-2168](T-2168.md) | P2P | A display name is a plain person's name, and a request compares people by id (after T-2127; reviewer-money) | REQ-PAY-008, REQ-PAY-001 | READY 2026-12-25 (build-ready). |
