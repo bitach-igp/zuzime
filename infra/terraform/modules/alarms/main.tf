@@ -578,6 +578,26 @@ resource "aws_cloudwatch_metric_alarm" "auth_alert_undelivered" {
   tags                = var.tags
 }
 
+# ---- RUN-05: notices that failed (T-2188) -----------------------------------------------------------------------------------------
+# The worker's notice-release puts one dimensionless count for each stored notice whose try failed, or that was dropped undelivered (the template
+# is in its log line). A failed try is made again by itself, so five or more in 15 minutes over all templates open a ticket. No data is healthy.
+
+resource "aws_cloudwatch_metric_alarm" "notice_failed" {
+  alarm_name          = "${var.name}-notice-failed"
+  alarm_description   = "Notices failed (ticket): 5 or more tries of stored member notices failed in 15 minutes, over all templates. Runbook RUN-05 (Webhook backlog: Notices that failed)."
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  evaluation_periods  = 1
+  datapoints_to_alarm = 1
+  namespace           = local.namespace
+  metric_name         = "notice.failed"
+  statistic           = "Sum"
+  period              = 900
+  threshold           = 5
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [local.tickets_arn]
+  tags                = var.tags
+}
+
 # ---- RUN-02: the database ----------------------------------------------------------------------------------------------
 
 resource "aws_cloudwatch_metric_alarm" "rds_cpu" {
@@ -961,6 +981,44 @@ resource "aws_cloudwatch_dashboard" "money_path" {
             [for k, _ in local.money_jobs : [local.namespace, "job.failure", "job", k, { stat = "Sum", label = k }]],
             [for p in var.provider_ports : [local.namespace, "provider.error", "port", p, { stat = "Sum", label = p }]],
           )
+        }
+      },
+      {
+        type   = "metric"
+        x      = 0
+        y      = 18
+        width  = 12
+        height = 6
+        properties = {
+          title   = "Webhook deliveries (RUN-05)"
+          region  = local.region
+          view    = "timeSeries"
+          stacked = false
+          period  = 300
+          metrics = [
+            [local.namespace, "webhook.delivery_succeeded", { stat = "Sum", label = "succeeded" }],
+            [local.namespace, "webhook.delivery_failed", { stat = "Sum", label = "failed, sent again" }],
+            [local.namespace, "webhook.delivery_exhausted", { stat = "Sum", label = "ended, not sent again" }],
+            [local.namespace, "webhook.delivery_deferred", { stat = "Sum", label = "waiting for the secret" }],
+          ]
+        }
+      },
+      {
+        type   = "metric"
+        x      = 12
+        y      = 18
+        width  = 12
+        height = 6
+        properties = {
+          title   = "Failed notices (RUN-05)"
+          region  = local.region
+          view    = "timeSeries"
+          stacked = false
+          period  = 900
+          metrics = [[local.namespace, "notice.failed", { stat = "Sum", label = "failed" }]]
+          annotations = {
+            horizontal = [{ label = "ticket", value = 5 }]
+          }
         }
       },
     ]
