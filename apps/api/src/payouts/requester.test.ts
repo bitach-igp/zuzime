@@ -615,3 +615,185 @@ describe('the case of a payout not allowed, and one with no requester (T-2102, T
     expect([p.asked(), await p.journals(), await p.cases(), await p.balances()]).toEqual([0, [], [], { institution_master: FUNDS }]);
   });
 });
+
+describe('the requester\'s own approval of an institution\'s payout is written only while they still may (T-2166, TST-PO-002, TST-INS-011)', () => {
+  /** What can stop holding between the request and its approval: how it is taken and given back, the check that names it and the refusal. */
+  const LOSSES = ['inactive_row', 'other_institution', 'lost_role', 'kyb_not_approved', 'institution_on_hold', 'recovery_hold', 'account_changed'] as const;
+  type Loss = (typeof LOSSES)[number];
+  const SAID: Record<Loss, [Block, string]> = {
+    inactive_row: ['not_finance_staff', 'FORBIDDEN'],
+    other_institution: ['not_finance_staff', 'FORBIDDEN'],
+    lost_role: ['not_finance_staff', 'FORBIDDEN'],
+    kyb_not_approved: ['kyb_closed', 'FEATURE_OFF'],
+    institution_on_hold: ['kyb_closed', 'FEATURE_OFF'],
+    recovery_hold: ['recovery_hold', 'RECOVERY_HOLD'],
+    account_changed: ['account_changed', 'IDEMPOTENCY_CONFLICT'],
+  };
+  const lose = async (p: Payout, loss: Loss): Promise<void> => {
+    if (loss === 'inactive_row') await db.query('update org.staff set active = false where party_id = $1', [p.a]);
+    else if (loss === 'other_institution') {
+      const other = uuidv7();
+      await db.query(`insert into org.institution (id, name, market) values ($1, 'Another Yeshiva', 'IL')`, [other]);
+      await db.query('update org.staff set institution_id = $2 where party_id = $1', [p.a, other]);
+    } else if (loss === 'institution_on_hold') {
+      await db.query(`insert into org.kyb_check (id, institution_id, kind, result, provider, evidence_ref, checked_at) values ($1, $2, 'sanctions', 'hit', 'compliance', 'test fixture', $3)`, [uuidv7(), p.party, now]);
+    } else await p.block(loss === 'lost_role' ? 'not_finance_staff' : loss === 'kyb_not_approved' ? 'kyb_closed' : loss);
+  };
+  const giveBack = async (p: Payout, loss: Loss): Promise<void> => {
+    if (loss === 'inactive_row') await db.query('update org.staff set active = true where party_id = $1', [p.a]);
+    else if (loss === 'other_institution') await db.query('update org.staff set institution_id = $2 where party_id = $1', [p.a, p.party]);
+    else if (loss === 'institution_on_hold') {
+      const [hit] = await rows<{ id: string }>(`select id from org.kyb_check where institution_id = $1 and kind = 'sanctions'`, [p.party]);
+      await db.query(`insert into org.kyb_disposition (id, check_id, outcome, note, decided_by, decided_at) values ($1, $2, 'false_positive', 'test fixture', $3, $4)`, [uuidv7(), hit!.id, uuidv7(), now]);
+    } else await p.unblock(loss === 'lost_role' ? 'not_finance_staff' : loss === 'kyb_not_approved' ? 'kyb_closed' : loss);
+  };
+  /** The payout's transfer is written and its approval is not: asked for, and no more. */
+  const askedOnly = () => stopWhen(() => start(SMALL), async () => true);
+  const nothingWritten = async (p: Payout) => expect([await p.request(), await p.decisions(), await p.journals(), p.asked(), await p.balances()]).toEqual([undefined, [], [], 0, { institution_master: FUNDS }]);
+  const ended = async (p: Payout) => expect(await p.live()).toMatchObject({ state: 'failed', failureCode: 'PAYOUT_FAILED' });
+  /** What was taken is given back: the refused payout stays ended, to the sweep and to a repeat of its key. */
+  const neverSent = async (p: Payout, loss: Loss) => {
+    await ended(p);
+    await giveBack(p, loss);
+    advance(6 * MIN);
+    expect(await p.sweep()).toBeUndefined();
+    expect(await p.ask()).toMatchObject({ state: 'failed' });
+    expect(await p.ask(p.b)).toMatchObject({ state: 'failed' });
+    await nothingWritten(p);
+  };
+
+  it.each(LOSSES)('%s after asking, met by the sweep: the payout ends at once with no approval row, and is never sent', async (loss) => {
+    const p = await askedOnly();
+    await lose(p, loss);
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ transfer: { state: 'failed', failureCode: 'PAYOUT_FAILED' } });
+    await nothingWritten(p);
+    await neverSent(p, loss);
+  });
+
+  // A closed KYB refuses a repeat before it reaches the payout.
+  it.each(LOSSES.filter((l) => SAID[l][0] !== 'kyb_closed'))('%s after asking, met by a repeat: refused, the payout ends at once, and is never sent', async (loss) => {
+    const p = await askedOnly();
+    await lose(p, loss);
+    await expect(p.ask(p.b)).rejects.toMatchObject({ code: SAID[loss][1] });
+    await nothingWritten(p);
+    await neverSent(p, loss);
+  });
+
+  it.each(['inactive_row', 'other_institution', 'lost_role', 'recovery_hold'] as const)('%s at the first request: refused with no approval row, and never sent', async (loss) => {
+    const p = await start(SMALL);
+    await lose(p, loss);
+    await expect(p.ask()).rejects.toMatchObject({ code: SAID[loss][1] });
+    await nothingWritten(p);
+    await neverSent(p, loss);
+  });
+
+  it('a payout another run approved first is not ended by a run whose check does not hold', async () => {
+    const p = await askedOnly();
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => {
+      // The other run stops right after the approval.
+      await runPayout(service(2).payouts, p.input(), p.key, now).catch(() => undefined);
+      await lose(p, 'lost_role');
+      return transaction(fn);
+    });
+    try {
+      expect(await p.ask(p.b)).toMatchObject({ state: 'awaiting_second_approval' });
+    } finally {
+      spy.mockRestore();
+    }
+    expect([await p.request(), (await p.live()).state, p.asked()]).toMatchObject([{ requestedBy: p.a, approvals: 1 }, 'created', 0]);
+  });
+
+  it('a run whose check holds writes no approval for a payout another run has just refused and ended', async () => {
+    const p = await askedOnly();
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => {
+      await lose(p, 'lost_role');
+      await expect(p.ask(p.b)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      await giveBack(p, 'lost_role');
+      return transaction(fn);
+    });
+    try {
+      expect(await p.ask(p.b)).toMatchObject({ state: 'failed' });
+    } finally {
+      spy.mockRestore();
+    }
+    await ended(p);
+    await nothingWritten(p);
+  });
+
+  it('a request with no approval on it is closed as its refused payout ends', async () => {
+    const p = await askedOnly();
+    await db.query(`insert into ops.approval_request (id, kind, subject, payload, amount_minor, currency, required, scope, requested_by, status, expires_at, created_at) values ($1, 'payout', $2, '{}', $3, 'ILS', 1, $4, $5, 'pending', $6, $7)`, [uuidv7(), (await p.live()).id, SMALL.toString(), p.party, p.a, new Date(now.getTime() + 7 * DAY), now]);
+    await lose(p, 'lost_role');
+    await expect(p.ask(p.b)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    await ended(p);
+    expect([await p.request(), await p.decisions()]).toMatchObject([{ status: 'expired', approvals: 0 }, []]);
+  });
+
+  it('one with money set aside and no approval is not ended: it waits, goes to a person after a day, and is sent once the check holds', async () => {
+    const p = await askedOnly();
+    await service().payouts.reserve(await p.live(), p.input(), now);
+    await lose(p, 'lost_role');
+    await expect(p.ask(p.b)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed', blocked: 'not_finance_staff', transfer: { state: 'created' } });
+    expect([await p.request(), await p.journals()]).toEqual([undefined, ['reserve']]);
+    advance(24 * HOUR);
+    await p.sweep();
+    expect(await p.cases()).toMatchObject([{ reason: 'not_allowed', check: 'not_finance_staff' }]);
+    await giveBack(p, 'lost_role');
+    await p.sweep();
+    expect([p.asked(), await p.journals()]).toEqual([1, ['reserve', 'settle']]);
+  });
+
+  it('a role lost as the approval\'s transaction starts is seen by it', async () => {
+    const p = await askedOnly();
+    const transaction = db.transaction.bind(db);
+    const spy = vi.spyOn(db, 'transaction').mockImplementationOnce(async (fn) => {
+      await lose(p, 'lost_role');
+      return transaction(fn);
+    });
+    try {
+      await expect(p.ask(p.b)).rejects.toMatchObject({ code: 'FORBIDDEN' });
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    await nothingWritten(p);
+  });
+
+  it('the role, under a lock, and the KYB decision with its hold are read in the transaction that writes the approval, before it', async () => {
+    const p = await start(SMALL);
+    const transaction = db.transaction.bind(db);
+    const ran: string[][] = [];
+    const spy = vi.spyOn(db, 'transaction').mockImplementation((fn) => transaction((tx) => {
+      const sql: string[] = [];
+      ran.push(sql);
+      return fn({ query: (t, args) => (sql.push(t), tx.query(t, args)) });
+    }));
+    try {
+      await p.ask();
+    } finally {
+      spy.mockRestore();
+    }
+    const writing = ran.filter((sql) => sql.some((t) => t.includes('insert into ops.approval_decision')));
+    expect(writing).toHaveLength(1);
+    const written = writing[0]!.findIndex((t) => t.includes('insert into ops.approval_request'));
+    for (const read of [/from org\.staff .* for share/, /from org\.kyb_decision/, /from org\.kyb_check/]) {
+      const at = writing[0]!.findIndex((t) => read.test(t));
+      expect(at, String(read)).toBeGreaterThanOrEqual(0);
+      expect(at, String(read)).toBeLessThan(written);
+    }
+  });
+
+  it('a member\'s own approval is written as before: their hold is read when the payout is sent', async () => {
+    const p = await stopWhen(() => start(SMALL, { member: true, known: true }), async (q) => (await rows(`select 1 as n from ops.workflow_marker where kind = 'payout_payee' and subject_id = $1`, [(await q.live()).id])).length === 1);
+    expect(await p.request()).toBeUndefined();
+    await p.block('recovery_hold');
+    advance(6 * MIN);
+    expect(await p.sweep()).toMatchObject({ waiting: 'not_allowed', blocked: 'recovery_hold' });
+    expect([await p.request(), p.asked()]).toMatchObject([{ requestedBy: p.party, approvals: 1 }, 0]);
+  });
+});

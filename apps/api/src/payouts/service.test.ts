@@ -4,7 +4,7 @@
 // awaiting_second_approval; a settled webhook settles once; a failed webhook reverses the journal once
 // and queues a push to the payer.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { money, toWire, uuidv7 } from '@zuz/domain';
+import { money, toWire, uuidv7, type DomainError } from '@zuz/domain';
 import { decideKyb, verifiedPayoutAccount } from '../test-institution.ts';
 import { fixedClock, PayoutError, SIM_OTP_CODE, SimPasskeyDevice, type AdvanceableClock, type NotifySimulator, type PayoutPort, type PayoutSimulator } from '@zuz/ports';
 import { SimulatorHost } from '@zuz/simulators';
@@ -510,7 +510,7 @@ describe('T-0540: a payout that waits has its funds reserved (REQ-PO-001, REQ-WA
     const input = { partyId: party, source: { kind: 'member' as const }, payeeId, payee: { iban: IL, name: 'Yeshivat Example' }, amount: money(300_000n, 'ILS'), reference: 'ended' };
     const payouts = app.services.payouts;
     const stale = await payouts.coolOff(await payouts.begin(input, key, now), now); // nothing reserved
-    await payouts.fail(stale, 'CANCELLED_BY_TEST', now, 'ended');
+    await payouts.fail(stale, 'PAYOUT_FAILED', now, 'ended');
     expect(await payouts.reserve(stale, input, now)).toBeUndefined();
     expect(await journals(reserveKey(key))).toBe(0);
     expect(await purse(party)).toEqual({ available: 500_000n, holds: 0n });
@@ -669,6 +669,20 @@ describe('T-0556: a member cancels a payout that is still cooling off (REQ-PO-00
   });
 });
 
+/** A provider's reason for a failed payout, and the code of ours it reads as (T-2166). */
+const REASONS: [name: string, said: string | undefined, code: string][] = [
+  ['ACCOUNT_CLOSED', 'ACCOUNT_CLOSED', 'ACCOUNT_CLOSED'],
+  ['INVALID_PAYEE', 'INVALID_PAYEE', 'INVALID_PAYEE'],
+  ['PROVIDER_UNAVAILABLE', 'PROVIDER_UNAVAILABLE', 'PROVIDER_UNAVAILABLE'],
+  ['an unknown one', 'R04 account 12-345-678 of Noa Levi is frozen', 'PROVIDER_REFUSED'],
+  ['a name of our own code', 'REJECTED', 'PROVIDER_REFUSED'],
+  ['an empty one', '', 'PROVIDER_REFUSED'],
+  ['none', undefined, 'PROVIDER_REFUSED'],
+  ['500 characters', 'x'.repeat(500), 'PROVIDER_REFUSED'],
+];
+/** The rail's message that a payout failed, with its reason. */
+const failureMessage = (payoutId: string, amount: Transfer['amount'], said: string | undefined) => ({ provider: 'payout', eventId: `evt-${uuidv7()}`, receivedAt: now.toISOString(), signatureOk: true, payload: { payout: { payoutId, status: 'failed' as const, amount: toWire(amount), ...(said !== undefined ? { failureReason: said } : {}) } } });
+
 describe('T-0554: an institution payout whose approval is rejected or runs out ends (REQ-PO-001, REQ-INS-020)', () => {
   const requester = uuidv7(NOW);
   const finance2 = { partyId: uuidv7(NOW), role: 'finance' };
@@ -791,6 +805,17 @@ describe('T-0554: an institution payout whose approval is rejected or runs out e
     expect([await owned(inst), await reservedOf(inst)]).toEqual([1_000_000n, 0n]);
     expect(await journalCount(`${settleKey(key)}:reversal`)).toBe(1);
     expect(await journalCount(`${key}:unreserve`)).toBe(1);
+  });
+
+  it.each(REASONS)('T-2166, TST-PO-002: the institution\'s list shows our code for the provider\'s reason (%s)', async (_name, said, code) => {
+    const inst = await funded(1_000_000n);
+    const key = `po-inst-reason-${inst}`;
+    await ask(inst, key, 100_000n);
+    const t = (await app.services.transfers.byKey(key))!;
+    await app.services.payouts.applyWebhook(failureMessage((await vendorPayoutOf(t.id))!, t.amount, said), now);
+    const [item] = (await app.services.payouts.listForInstitution(inst, requester, undefined, 20)).items;
+    expect(item!.transfer).toMatchObject({ state: 'failed', failureCode: code });
+    expect(await owned(inst)).toBe(1_000_000n);
   });
 
   // T-0770: the payee link of a payout. `store` is the one place that names where the link lives: ops.workflow_marker (kind payout_payee,
@@ -993,6 +1018,39 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
     expect(told('money.payout_failed')).toEqual([{ amount: text[language], reason: 'ACCOUNT_CLOSED', transferId: t.id }]);
   });
 
+  it.each(REASONS)('T-2166, TST-PO-002: the member\'s view and notice carry our code for the provider\'s reason (%s)', async (_name, said, code) => {
+    const { partyId, t, told } = await atRail('en');
+    await app.services.payouts.applyWebhook(failureMessage((await vendorPayoutOf(t.id))!, t.amount, said), now);
+    expect(await app.services.payouts.memberPayout(partyId, t.id)).toMatchObject({ state: 'reversed', failureCode: code });
+    expect(told('money.payout_failed')).toEqual([{ amount: text.en, reason: code, transferId: t.id }]);
+  });
+
+  it('T-2166, TST-PO-002: the text of a refusal reaches no answer and no payout event; a payee problem is one of the port\'s', async () => {
+    const { partyId } = await atRail('en');
+    const words = 'Noa Levi, account 12-345-678';
+    const refusals = [new PayoutError('INVALID_PAYEE', `NAME_MISMATCH,${words}`), new PayoutError('VALIDATION_FAILED', words)];
+    const answers = [];
+    for (const [i, refusal] of refusals.entries()) {
+      vi.spyOn(sim(), 'createPayout').mockRejectedValueOnce(refusal);
+      const key = `t2166-refusal-${i}-${partyId}`;
+      const e = await app.services.payouts.request(partyId, { payee: { iban: IL2, name: 'FAIL' }, amount: { minor: '1000', currency: 'ILS' }, reference: 'tuition' }, key, now).catch((x: unknown) => x as DomainError);
+      expect(e).toMatchObject({ code: 'VALIDATION_FAILED' });
+      answers.push((e as DomainError).toProblem('trace'));
+      const t = (await app.services.transfers.byKey(key))!;
+      expect(JSON.stringify(await app.services.transfers.history(t.id))).not.toContain(words);
+    }
+    vi.spyOn(sim(), 'validatePayee').mockResolvedValueOnce({ valid: false, reasons: ['BANK_UNKNOWN', words as never] });
+    answers.push(((await app.services.payouts.request(partyId, { payee: { iban: IL3, name: 'Yeshivat Example' }, amount: { minor: '1000', currency: 'ILS' }, reference: 'tuition' }, `t2166-payee-${partyId}`, now).catch((x: unknown) => x)) as DomainError).toProblem('trace'));
+    expect(answers).toMatchObject([{ problems: ['NAME_MISMATCH'] }, {}, { problems: ['BANK_UNKNOWN'] }]);
+    expect(JSON.stringify(answers)).not.toContain(words);
+    // Any other error of the port: the message a sweep would report is ours.
+    for (const code of ['UNKNOWN_PAYOUT', 'BAD_SIGNATURE'] as const) {
+      vi.spyOn(sim(), 'createPayout').mockRejectedValueOnce(new PayoutError(code, words));
+      const other = await app.services.payouts.request(partyId, { payee: { iban: IL2, name: 'FAIL' }, amount: { minor: '1000', currency: 'ILS' }, reference: 'tuition' }, `t2166-${code}-${partyId}`, now).catch((x: unknown) => x as PayoutError);
+      expect(other).toMatchObject({ code, message: `The payout provider answered ${code}` });
+    }
+  });
+
   it('a notice that throws leaves the hold in place', async () => {
     const { t } = await atRail('en');
     const down = vi.spyOn(notifySim(), 'send').mockRejectedValue(new Error('no channel'));
@@ -1086,10 +1144,11 @@ describe('T-1848: a payout notice carries the amount as text (REQ-NOT-001)', () 
       expect(warn.mock.calls).toEqual(['money.payout_checking', 'money.payout_failed'].map((template) => [JSON.stringify({ level: 'warn', event: 'notice_not_sent', template })]));
     });
 
-    it("the provider's own words for a reason are not passed on: the payer is told with a code", async () => {
+    it('a stored code that is not one of ours is told as PAYOUT_FAILED', async () => {
       const { t, told } = await atRail('en');
       const words = 'Refused: see https://bank.example/r?account=IL070108000000012345678 (fee USD 5)';
-      expect(await app.services.payouts.fail(t, words, now)).toMatchObject({ state: 'failed', failureCode: words });
+      const failed = await app.services.transfers.apply(t.id, 'fail', now, { failureCode: words });
+      expect(await app.services.payouts.tellFailed(failed, now)).toBe(true);
       expect(told('money.payout_failed')).toEqual([{ amount: text.en, reason: 'PAYOUT_FAILED', transferId: t.id }]);
     });
 

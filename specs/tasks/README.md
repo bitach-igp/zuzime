@@ -1479,3 +1479,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2217](T-2217.md) | PLT | Remove code of the member app that nothing uses (after T-2202, T-2208; reviewer) | REQ-ESIM-001, REQ-WAL-015 | BUILT 2026-12-25 (#1622). |
 | [T-2158](T-2158.md) | WAL | A member reads one of their own loads without a passkey (reviewer-money) | REQ-WAL-002, REQ-WAL-003 | BUILT 2026-12-25 (#1620). |
 | [T-2175](T-2175.md) | NOT | A finished notice is kept for 90 days with nothing personal in it, and a push key names its device's token (reviewer-money) | REQ-NOT-001 | BUILT 2026-12-25 (#1621). |
+| [T-2166](T-2166.md) | PO | An institution's payout is approved by its requester only while they still may, and a failure has one of our codes (after T-2124, T-2163; reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-INS-011 | READY 2026-12-25 (build-ready). |
