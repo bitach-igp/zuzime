@@ -12,6 +12,8 @@
 // - A removal also ends the person's open grants here (T-1932). The staff row, a grant's decision and the audit line
 //   are one transaction, under the person's lock; the token role follows after the commit, and the same request sent
 //   again completes it.
+// - A grant, its approval and an accepted invite are refused for a closed account (T-2121), read under the person's
+//   lock. An acceptance in a caller's transaction reads it behind the account row the caller holds shared.
 // - Lock order of a grant's approval: the institution's admin lock (T-2120; here, not from the admin console), the
 //   person's lock, the grant's row, then the `org.staff` rows of its approvers and of the person, in ascending id
 //   (`approvals/standing.ts`), so two approvals that touch each other's people take turns; the audit chain's lock last.
@@ -26,7 +28,7 @@ import { requireStepUp, type StepUpService } from '../auth/step-up.ts';
 import type { Database, SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler, type HttpRequest } from '../http.ts';
 import { institutionStaff, type StaffOf } from './staff-role.ts';
-import { approvedBy, followStaffRole, inTx, lockInstitutionAdmins, lockStaffPerson, otherActiveAdmins, refuseRemovedSince, removeStaffRow, STAFF_ROLES, writeOrgRole, type StaffRole } from '../admin/institutions.ts';
+import { approvedBy, followStaffRole, inTx, lockInstitutionAdmins, lockStaffPerson, otherActiveAdmins, refuseClosedAccount, refuseRemovedSince, removeStaffRow, STAFF_ROLES, writeOrgRole, type StaffRole } from '../admin/institutions.ts';
 import { approvalBody } from '../admin/handlers.ts';
 import { iso } from '../dates.ts';
 import { contactLanguage } from '../notify/language.ts';
@@ -207,31 +209,49 @@ export class InstitutionTeam {
   }
 
   private async acceptWhere(where: 'i.token_hash = $1' | 'i.id = $1', key: string, partyId: string, now: Date, tx?: Database): Promise<{ staff: TeamMember; grant?: ApprovalRequest; settle?: () => Promise<ApprovalRequest | undefined> }> {
-    const db = tx ?? this.d.db;
-    const { invite: inv, staffHere } = await this.openInvite(where, key, partyId, now, db);
-    if (!inv.party_id) {
-      const claimed = await db.query('insert into org.staff_invite_acceptance (invite_id, party_id, accepted_at) values ($1, $2, $3) on conflict do nothing', [inv.id, partyId, now]);
-      // A concurrent acceptance committed between the read and the insert: it wins, and only its own party may carry on.
-      if (!claimed.rowCount) {
-        const won = await db.query<{ party_id: string }>('select party_id from org.staff_invite_acceptance where invite_id = $1', [inv.id]);
-        if (won.rows[0]?.party_id !== partyId) throw refusedInvite('accepted');
+    /** The acceptance itself; `current` is the row of someone already staff here. */
+    const claim = async (db: Database) => {
+      await refuseClosedAccount(db, partyId);
+      const { invite: inv, staffHere } = await this.openInvite(where, key, partyId, now, db);
+      if (!inv.party_id) {
+        const claimed = await db.query('insert into org.staff_invite_acceptance (invite_id, party_id, accepted_at) values ($1, $2, $3) on conflict do nothing', [inv.id, partyId, now]);
+        // A concurrent acceptance committed between the read and the insert: it wins, and only its own party may carry on.
+        if (!claimed.rowCount) {
+          const won = await db.query<{ party_id: string }>('select party_id from org.staff_invite_acceptance where invite_id = $1', [inv.id]);
+          if (won.rows[0]?.party_id !== partyId) throw refusedInvite('accepted');
+        }
       }
-    }
-    const current = staffHere ? await this.member(inv.institution_id, partyId, tx) : undefined;
-    const staff = current ?? (await this.apply(inv.institution_id, partyId, 'staff', { partyId, role: 'org_staff' }, 'Accepted a staff invite', now, undefined, tx));
-    const grant = () => this.propose(inv.institution_id, partyId, inv.role, { partyId: inv.invited_by, role: 'org_admin' }, `invite:${inv.id}`, 'Invited with this role', now);
+      return { inv, current: staffHere ? await this.member(inv.institution_id, partyId, db) : undefined };
+    };
+    const grant = (inv: OpenInvite) => this.propose(inv.institution_id, partyId, inv.role, { partyId: inv.invited_by, role: 'org_admin' }, `invite:${inv.id}`, 'Invited with this role', now);
+    const joining = { partyId, role: 'org_staff' };
+    const joined = 'Accepted a staff invite';
     if (tx) {
+      // The caller holds the account row shared, which a closure takes for update. The person's lock is not taken here: a closure takes it
+      // before that row.
+      const { inv, current } = await claim(tx);
+      const staff = current ?? (await this.apply(inv.institution_id, partyId, 'staff', joining, joined, now, undefined, tx));
       return {
         staff,
         settle: async () => {
           await this.healOrRefuse(partyId);
-          return inv.role === 'staff' ? undefined : grant();
+          return inv.role === 'staff' ? undefined : grant(inv);
         },
       };
     }
-    if (current) await this.healOrRefuse(partyId);
+    const { inv, current } = await this.d.db.transaction(async (sql) => {
+      await lockStaffPerson(sql, partyId);
+      const claimed = await claim(inTx(sql));
+      if (!claimed.current) await this.seat(claimed.inv.institution_id, partyId, 'staff', now, inTx(sql));
+      return claimed;
+    });
+    // The token role is written outside SQL, after the commit, and the row is looked at again (T-1199): a removal that landed since is
+    // honoured, and no grant audit line is written.
+    await this.healOrRefuse(partyId, current ? undefined : removedMember);
+    if (!current) await this.recordGrant(inv.institution_id, partyId, 'staff', joining, joined, now);
+    const staff = current ?? (await this.member(inv.institution_id, partyId))!;
     if (inv.role === 'staff') return { staff };
-    return { staff, grant: await grant() };
+    return { staff, grant: await grant(inv) };
   }
 
   /** An admin's change: a role, or removal. Staff applies at once; finance and admin open a grant. */
@@ -313,6 +333,7 @@ export class InstitutionTeam {
     const done = await this.d.db.transaction(async (tx) => {
       await lockInstitutionAdmins(tx, institutionId);
       await lockStaffPerson(tx, p.partyId);
+      await refuseClosedAccount(tx, p.partyId);
       const grant = await this.d.approvals.decide(grantId, { partyId: admin, role: 'org_admin' }, 'approve', now, { expectedKind: 'staff_grant', tx, check: refuseRemovedSince });
       if (grant.status !== 'approved') return { grant };
       // A grant to another role takes an admin's seat: refused for the last one, and the decision rolls back with it.
@@ -323,11 +344,12 @@ export class InstitutionTeam {
     return done;
   }
 
-  /** Proposed only for someone who is active staff here once the person's lock is held: a removal ends it, or comes first and refuses it. */
+  /** Proposed only for an open account that is active staff here once the person's lock is held: a removal ends it, or comes first and refuses it. */
   private async propose(institutionId: string, partyId: string, role: StaffRole, by: Approver, key: string, reason: string, now: Date): Promise<ApprovalRequest> {
     const payload: GrantPayload = { institutionId, partyId, role, reason };
     return this.d.db.transaction(async (tx) => {
       await lockStaffPerson(tx, partyId);
+      await refuseClosedAccount(tx, partyId);
       if (!(await this.member(institutionId, partyId, inTx(tx)))?.active) throw removedMember();
       let grant = await this.d.approvals.request({ kind: 'staff_grant', subject: `staff:${institutionId}:${partyId}:${role}:${key}`, scope: `institution:${institutionId}`, requestedBy: by, payload: { ...payload } }, now, { tx });
       if (grant.approvals === 0) {
@@ -338,9 +360,16 @@ export class InstitutionTeam {
     });
   }
 
-  /** Writes the staff row and its audit line (with no `tx`, the token role too); nobody moves between institutions. */
-  private async apply(institutionId: string, partyId: string, role: StaffRole, actor: Approver, reason: string, now: Date, grantId?: string, tx?: Database): Promise<TeamMember> {
-    const r = await (tx ?? this.d.db).query(
+  /** Writes the staff row and its audit line in `tx`; the caller settles the token role after the commit. */
+  private async apply(institutionId: string, partyId: string, role: StaffRole, actor: Approver, reason: string, now: Date, grantId: string | undefined, tx: Database): Promise<TeamMember> {
+    await this.seat(institutionId, partyId, role, now, tx);
+    await this.recordGrant(institutionId, partyId, role, actor, reason, now, grantId, tx);
+    return (await this.member(institutionId, partyId, tx))!;
+  }
+
+  /** The staff row; nobody moves between institutions. */
+  private async seat(institutionId: string, partyId: string, role: StaffRole, now: Date, tx: Database): Promise<void> {
+    const r = await tx.query(
       `insert into org.staff (party_id, institution_id, role, active, created_at) values ($1, $2, $3, true, $4)
        on conflict (party_id) do update set institution_id = excluded.institution_id, role = excluded.role, active = true
          where org.staff.institution_id = excluded.institution_id or not org.staff.active
@@ -348,11 +377,10 @@ export class InstitutionTeam {
       [partyId, institutionId, role, now],
     );
     if (!r.rowCount) throw refusedInvite('other_institution');
-    // Outside a transaction the role is written and looked at again (T-1199): a removal that landed since the upsert is honoured, and no grant audit line is written.
-    // Inside a transaction the caller settles the role after the commit (`acceptById`, `change`, `approve`).
-    if (!tx) await this.healOrRefuse(partyId, removedMember);
+  }
+
+  private async recordGrant(institutionId: string, partyId: string, role: StaffRole, actor: Approver, reason: string, now: Date, grantId?: string, tx?: Database): Promise<void> {
     await this.d.audit.record({ actorId: actor.partyId, actorRole: actor.role, action: 'institution.staff.grant', subject: partyId, reason, after: { institutionId, role, active: true }, payload: { institutionId, role, ...(grantId ? { grantId } : {}) } }, now, tx);
-    return (await this.member(institutionId, partyId, tx))!;
   }
 
   /** The last active admin stays: someone must be able to approve and manage the team. Read in the change's transaction, behind `lockInstitutionAdmins`. */

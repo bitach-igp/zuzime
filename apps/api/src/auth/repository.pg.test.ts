@@ -606,7 +606,8 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
     const out = await w.race(change, other, USER_SHARE);
     expect(out[0]).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
     expect(out[1]).toMatchObject(refused);
-    expect((await w.live()).sessions).toEqual(['iphone-1']);
+    expect((await w.repo.listSessions(w.partyId)).map((x) => x.deviceId)).toEqual(['iphone-1']);
+    expect((await w.live()).sessions).toEqual([]); // a closure ends every session (T-2121)
   });
 
   it('a sign-in first, then a closure: the closure waits for the session, then closes the account', async () => {
@@ -615,7 +616,8 @@ run('T-1889 account-locked writes under concurrency on real Postgres', () => {
     const out = await w.race(other, change, USER_LOCK);
     expect(out[0]).toMatchObject(done);
     expect(out[1]).toMatchObject({ status: 'fulfilled', value: { state: 'closed' } });
-    expect((await w.live()).sessions).toEqual(['iphone-1', 'iphone-s']);
+    expect((await w.repo.listSessions(w.partyId)).map((x) => x.deviceId).sort()).toEqual(['iphone-1', 'iphone-s']);
+    expect((await w.live()).sessions).toEqual([]); // the session the closure waited for ends with the rest (T-2121)
     expect((await w.repo.findUser(w.partyId))?.status).toBe('closed');
   });
 

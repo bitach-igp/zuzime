@@ -17,7 +17,7 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import { isPgError, PG, type Database, type SqlClient } from '../db.ts';
 import { created, ok, requireIdempotencyKey, requirePrincipal, route, type Handler } from '../http.ts';
 import { openCase } from '../ops/cases.ts';
-import { ORG_ROLE } from '../admin/institutions.ts';
+import { followStaffRole, lockStaffPerson, refuseClosedAccount } from '../admin/institutions.ts';
 import { checkPayee, maskIban } from '../payouts/iban.ts';
 import type { InstitutionKyb, KybStatus, PersonRole } from './kyb.ts';
 import { sameHolder } from './payout-account.ts';
@@ -161,6 +161,9 @@ export class InstitutionApplications {
     const id = uuidv7(now);
     try {
       await this.d.db.transaction(async (tx) => {
+        // Ahead of every write, as a staff grant (T-2121): a closure takes this lock too, and no closed account becomes an admin.
+        await lockStaffPerson(tx, applicant);
+        await refuseClosedAccount(tx, applicant);
         await tx.query('insert into org.institution (id, name, market, created_at) values ($1, $2, $3, $4)', [institutionId, a.legalName, a.market, now]);
         await tx.query('insert into org.institution_onboarding (idempotency_key, institution_id, created_by, created_at) values ($1, $2, $3, $4)', [`apply:${key}`, institutionId, applicant, now]);
         await tx.query('insert into org.institution_application (id, institution_id, applicant_party_id, idempotency_key, legal_name, registration_number, address, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8)', [id, institutionId, applicant, key, a.legalName, a.registrationNumber, JSON.stringify(a.address), now]);
@@ -181,8 +184,7 @@ export class InstitutionApplications {
       }
       throw e;
     }
-    const user = await this.d.identity.findUser(applicant);
-    if (user) await this.d.identity.setUserRoles(applicant, [...user.roles.filter((r) => !r.startsWith('org_')), ORG_ROLE.admin]);
+    await followStaffRole(this.d.db, this.d.identity, applicant);
     return this.view(id);
   }
 
