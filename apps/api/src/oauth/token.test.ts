@@ -6,7 +6,8 @@
 // - refresh rotates; a replayed refresh token revokes the grant, and the validator then refuses its access token;
 // - a grant revoked from the grants screen refreshes nothing; the endpoint takes a form body and answers OAuth's
 //   own JSON errors; with mcp.enabled off, 404;
-// - a blocked client's code and refresh token trade for nothing (T-1873).
+// - a blocked client's code and refresh token trade for nothing (T-1873);
+// - the grant a reused code or refresh token revokes takes its pending proposals with it (TST-AGT-001, TST-AGT-006, T-2172).
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SIM_OTP_CODE, SimPasskeyDevice } from '@zuz/ports';
@@ -124,6 +125,25 @@ describe('TST-AGT-011: the token endpoint (T-1016)', () => {
     expect((await form({ grant_type: 'refresh_token', refresh_token: first.refresh_token, client_id: CLIENT })).body).toMatchObject({ error: 'invalid_grant' });
     expect(await validator.validate(`Bearer ${second.access_token}`, NOW)).toMatchObject({ ok: false });
     expect((await form({ grant_type: 'refresh_token', refresh_token: second.refresh_token, client_id: CLIENT })).body).toMatchObject({ error: 'invalid_grant' });
+  });
+
+  it.each(['a reused code', 'a replayed refresh token'])('the grant ended by %s declines its pending proposals only (TST-AGT-001, TST-AGT-006, T-2172)', async (how) => {
+    const c = await approvedCode();
+    const first = (await trade(c)).body as { refresh_token: string };
+    await form({ grant_type: 'refresh_token', refresh_token: first.refresh_token, client_id: CLIENT });
+    const propose = async (grantId: string, status: 'pending' | 'approved', expiresAt = new Date(NOW.getTime() + 3_600_000)) => {
+      const id = uuidv7();
+      await db.query(`insert into agent.pending_intent (id, grant_id, party_id, kind, payload, status, expires_at) values ($1, $2, $3, 'p2p', '{}', $4, $5)`, [id, grantId, member.partyId, status, expiresAt]);
+      return id;
+    };
+    const statusOf = async (id: string) => (await db.query<{ status: string }>('select status from agent.pending_intent where id = $1', [id])).rows[0]!.status;
+    const waiting = await propose(c.grantId, 'pending');
+    const lapsed = await propose(c.grantId, 'pending', new Date(NOW.getTime() - 1));
+    const approved = await propose(c.grantId, 'approved');
+    const elsewhere = await propose(uuidv7(), 'pending');
+    const again = how === 'a reused code' ? await trade(c) : await form({ grant_type: 'refresh_token', refresh_token: first.refresh_token, client_id: CLIENT });
+    expect(again.body).toMatchObject({ error: 'invalid_grant' });
+    expect([await statusOf(waiting), await statusOf(lapsed), await statusOf(approved), await statusOf(elsewhere)]).toEqual(['rejected', 'expired', 'approved', 'pending']);
   });
 
   it('a grant revoked from the grants screen refreshes nothing; another client cannot use the refresh token', async () => {

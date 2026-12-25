@@ -9,7 +9,7 @@ import { STAFF_MAIL_TEMPLATES } from '../config.ts';
 import { RECOVERY_HOLD_MS } from '../auth/recovery.ts';
 import { webLinks } from '../web-links.ts';
 import { noticeAmount } from './amount.ts';
-import { loadNoticeCopy, parseNoticeCopy, placeholders, REVIEW_MARK, textsOf, type NoticeCopy, type NoticeText } from './copy.ts';
+import { loadNoticeCopy, parseNoticeCopy, placeholders, REVIEW_MARK, templatesFor, textsOf, type NoticeCopy, type NoticeText } from './copy.ts';
 import { ELSEWHERE, ROOT, sends, sendsOf, type Send } from './copy-scan.ts';
 
 const copy = loadNoticeCopy();
@@ -87,6 +87,14 @@ describe('TST-NOT-001 the words of the SMS, push notices and emails', () => {
 
   it('every template a sender names, on every channel it is sent on, has copy in both languages', () => {
     expect(missing(sent, copy)).toEqual([]);
+  });
+
+  it('the names a channel has are read from the file, and each template a sender names is among them', () => {
+    const t = { en: 'a', he: 'b' };
+    const mail = { subject: 's', html: 'h' };
+    const file = parseNoticeCopy(JSON.stringify({ review: 'x', staffMails: ['a.staff'], templates: { 'a.text': { sms: t }, 'a.both': { push: { title: t, body: t }, email: { en: mail, he: mail } } } }));
+    expect([templatesFor(file, 'sms'), templatesFor(file, 'push'), templatesFor(file, 'email')]).toEqual([['a.text'], ['a.both'], ['a.both']]);
+    for (const s of copied(sent)) expect(templatesFor(copy, s.channel as NoticeText['channel']), at(s)).toContain(s.template);
   });
 
   it('a new sender without copy fails', () => {
