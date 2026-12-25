@@ -241,11 +241,13 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
   const releaseNotices = async () => {
     const gate = new NoticeGate({ db, identity: s.identity, port: registry.resolve<NotifyPort>('notify', market), optOuts: s.phoneOptOuts, clock });
     const report = { sent: 0, dropped: 0, moved: 0, failed: 0 };
-    for (const { id, template, outcome } of await gate.release(clock(), NOTICE_RELEASE_BATCH)) {
+    // Each notice as it ends, so a run that stops part way has its lines and counts.
+    await gate.release(clock(), NOTICE_RELEASE_BATCH, ({ id, template, outcome, undelivered }) => {
       report[outcome] += 1;
+      if (outcome === 'failed' || undelivered) metrics.put({ 'notice.failed': 1 });
       // The id, the template and the outcome only: never the party, an address or the data.
       console.log(JSON.stringify({ level: 'info', event: 'notice_released', noticeId: id, template, outcome }));
-    }
+    });
     return report;
   };
   // Founding-code alert (T-1503): one mail to STAFF_ALERT_EMAIL per founding invite the bootstrap issued, then `announced_at`.
@@ -390,7 +392,9 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
     if (allowance.status === 'rejected') throw allowance.reason;
     if (fees.status === 'rejected') throw fees.reason;
     const { paid, stopped, errors } = fees.value;
-    return { ...allowance.value, ...(paid + stopped + Object.keys(errors).length > 0 ? { fees: fees.value } : {}) };
+    // Their number at the top level too, where the scheduler's log line takes its counts from; each class stays in `fees.errors`.
+    const feeErrors = Object.values(errors).reduce((sum, n) => sum + n, 0);
+    return { ...allowance.value, ...(paid + stopped + feeErrors > 0 ? { fees: fees.value } : {}), ...(feeErrors > 0 ? { feeErrors } : {}) };
   };
 
   return [
@@ -413,8 +417,9 @@ export function buildJobs({ app, db, registry, market, clock, runs, catalogue, m
       run: async () => {
         const report = await loads.sweep();
         const followed = await followRefunds({ ...s.loads.closedRefundDeps, port: registry.resolve<FundingPort>('funding', market), closure: s.closure }, clock());
-        // Their number at the top level, where the scheduler's log line takes its counts from; each code stays in `followed.errors`.
-        return { ...report, followed, ...(followed.errors.length ? { followErrors: followed.errors.length } : {}), notices: await loadNotices.run(clock()) };
+        const notices = await loadNotices.run(clock());
+        // Their numbers at the top level, where the scheduler's log line takes its counts from; each code stays in `followed.errors`.
+        return { ...report, followed, ...(followed.errors.length ? { followErrors: followed.errors.length } : {}), notices, ...('sent' in notices ? { noticesSent: notices.sent, noticesFailed: notices.failed } : {}) };
       },
     },
     { name: 'send-sweep', scope: 'club', everyMs: SEND_SWEEP_CYCLE_MS, run: () => sends.sweep() },

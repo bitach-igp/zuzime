@@ -161,8 +161,9 @@ describe('TST-WAL-003 load notices in the worker (T-1783)', () => {
     await w.load(true);
     const money_ = await new LoadWorkflow(w.app.services.loads, w.built.registry.resolve('funding', 'US'), () => now).sweep();
     w.channel.throwAll = true;
-    const { notices, followed, ...report } = await w.cycle();
+    const { notices, followed, noticesSent, noticesFailed, ...report } = await w.cycle();
     expect(report).toEqual(money_);
+    expect([noticesSent, noticesFailed]).toEqual([0, 1]);
     expect(followed).toMatchObject({ taken: 0, errors: [] });
     expect(notices).toEqual(counts({ scanned: 1, failed: 1 }));
     expect(w.errors()).toEqual(['notify']);
