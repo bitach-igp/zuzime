@@ -1464,6 +1464,26 @@ export interface paths {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/admin/mobile-releases": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Release a mobile held for a party or an enrolment
+         * @description REQ-INS-022, REQ-PAY-001, REQ-ADM-001, REQ-AUTH-006 (T-2052). Releases a mobile that a refused open left claimed, for a party (the funding binding) or an enrolment (the per-diem binding, in the institution's home). The provider binding decides what may be released. `released: false` means nothing was held for the one named and nothing changed; a repeat of a release answers so, and the operation takes no Idempotency-Key. A mobile the provider still holds a contact with answers IDEMPOTENCY_CONFLICT (409); a release that cannot be confirmed, PROVIDER_UNAVAILABLE (503), whose outcome is unknown; a binding that cannot release, or an institution with no per-diem home, FEATURE_OFF (404); an unknown enrolment, NOT_FOUND (404). Each request and its answer are audited without the mobile, and a `reason` that contains a phone number is refused. Staff token only, with the ops or admin role. Requires a staff step-up younger than 5 minutes.
+         */
+        readonly post: operations["releaseAdminMobile"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/admin/payout-accounts/{id}/approve": {
         readonly parameters: {
             readonly query?: never;
@@ -6082,6 +6102,21 @@ export interface components {
             readonly reversesId?: string;
             /** Format: uuid */
             readonly transferId?: string;
+        };
+        /** @description Exactly one of partyId and enrolmentId. */
+        readonly AdminMobileRelease: {
+            /** Format: uuid */
+            readonly enrolmentId?: string;
+            /** @description E.164. Passed to the provider binding; never stored in the audit or a log */
+            readonly mobile: string;
+            /** Format: uuid */
+            readonly partyId?: string;
+            /** @description Kept in the audit record; a reason that contains a phone number is refused */
+            readonly reason: string;
+        };
+        readonly AdminMobileReleaseResult: {
+            /** @description False when this call released nothing */
+            readonly released: boolean;
         };
         /** @description One pending request, with what the reviewer needs. The text fields are the member's own untrusted plain text. */
         readonly AdminQualification: {
@@ -11520,6 +11555,35 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["LegalProposal"];
+                };
+            };
+            readonly 401: components["responses"]["Problem"];
+            readonly default: components["responses"]["Problem"];
+        };
+    };
+    readonly releaseAdminMobile: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                /** @description Step-up token from stepUp (member operations) or stepUpStaff (admin operations, bound to the staff session), younger than 5 minutes (REQ-AUTH-006). */
+                readonly "X-Step-Up": components["parameters"]["StepUp"];
+            };
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["AdminMobileRelease"];
+            };
+        };
+        readonly responses: {
+            /** @description Whether this call released the mobile */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AdminMobileReleaseResult"];
                 };
             };
             readonly 401: components["responses"]["Problem"];
