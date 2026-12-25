@@ -13,7 +13,7 @@ export function StatementDownloads({ month, currency, locale }: { month: string;
     setMessage(undefined);
     const r = await exportStatement(month, currency, format);
     setBusy(false);
-    if (!r.ok) return setMessage({ ok: false, text: t(r.code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic', locale) });
+    if (!r.ok) return setMessage({ ok: false, text: t(r.code === 'UNAUTHENTICATED' ? 'error.signedOut' : r.code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic', locale) });
     const url = URL.createObjectURL(new Blob([decodeExport(r.value) as BlobPart], { type: r.value.contentType }));
     const a = document.createElement('a');
     a.href = url;

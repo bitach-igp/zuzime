@@ -288,15 +288,35 @@ describe('callback relay', () => {
     expect(shape(await relay(browser(`?code=c&state=${STATE}`)))).toEqual(refused);
   });
 
-  it.each([200, 303, 404, 500])('status %s gives the refused result', async (status) => {
+  it.each([200, 303, 401, 404, 429])('status %s gives the refused result', async (status) => {
     answer.status = status;
     expect(shape(await relay(browser(`?code=c&state=${STATE}`)))).toEqual(refused);
   });
 
-  it('a 302 with no location, or an API that does not answer, gives the refused result', async () => {
+  it('a 302 with no location gives the refused result', async () => {
     answer = { status: 302, headers: {} };
     expect(shape(await relay(browser(`?code=c&state=${STATE}`)))).toEqual(refused);
-    expect(shape(await relay(browser(`?code=c&state=${STATE}`), 'staging', 'http://127.0.0.1:1/v1'))).toEqual(refused);
+  });
+
+  /** The API's answer did not come: the same address, cookie clear and headers as a refusal, saying something else. */
+  const unanswered = { ...refused, location: '/sso/return#error=unanswered' };
+
+  it.each([500, 502, 503, 504])('status %s is no answer (T-2210, TST-AUTH-008)', async (status) => {
+    answer.status = status;
+    expect(shape(await relay(browser(`?code=c&state=${STATE}`)))).toEqual(unanswered);
+  });
+
+  it('an API that cannot be reached is no answer (T-2210)', async () => {
+    expect(shape(await relay(browser(`?code=c&state=${STATE}`), 'staging', 'http://127.0.0.1:1/v1'))).toEqual(unanswered);
+  });
+
+  it('an API that does not answer in 10 seconds is no answer (T-2210)', async () => {
+    const soon = AbortSignal.timeout.bind(AbortSignal);
+    const limit = vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => soon(50));
+    vi.stubGlobal('fetch', ((_url: unknown, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason as Error)))) as typeof fetch);
+    expect(shape(await relay(browser(`?code=c&state=${STATE}`)))).toEqual(unanswered);
+    expect(limit).toHaveBeenCalledWith(10_000);
   });
 
   it('passes on no cookie but the clear of this binding', async () => {
@@ -366,6 +386,7 @@ describe('return', () => {
   it.each([
     ['#error=refused', 'refused'],
     ['#error=unavailable', 'unavailable'],
+    ['#error=unanswered', 'unavailable'],
     ['#error=anything-else', 'refused'],
   ])('%s reads as %s, makes no call and ends the verifier', async (hash, outcome) => {
     hold();
@@ -395,6 +416,7 @@ describe('return', () => {
     [`#code=${CODE}`, problem(503, 'PROVIDER_UNAVAILABLE'), 'sso.unavailable', 1],
     [`#code=${CODE}`, problem(404, 'FEATURE_OFF'), 'sso.off', 1],
     ['#error=refused', 'down' as const, 'sso.refused', 0],
+    ['#error=unanswered', 'down' as const, 'sso.unavailable', 0],
   ])('the page removes %s from the address at once, says one line and offers sign-in', async (hash, answered, key, made) => {
     hold();
     reply = answered;
@@ -494,6 +516,14 @@ describe('link', () => {
     expect((screen.getByTestId('team-link-sso') as HTMLButtonElement).disabled).toBe(false);
   });
 
+  it('a confirmation that finds the sign-in ended starts nothing and says so (T-2210, TST-AUTH-008)', async () => {
+    const started = vi.fn();
+    const stepUp = async (signedOut: () => void) => (signedOut(), false);
+    expect(await beginLink({ stepUp, start: started, storage: window.sessionStorage, go: () => {} })).toBe('signed_out');
+    expect(started).not.toHaveBeenCalled();
+    expect(window.sessionStorage.length).toBe(0);
+  });
+
   it.each([
     [problem(409, 'IDEMPOTENCY_CONFLICT'), 'sso.link.already'],
     [problem(429, 'RATE_LIMITED'), 'sso.link.tooMany'],
@@ -502,6 +532,7 @@ describe('link', () => {
     [problem(503, 'PROVIDER_UNAVAILABLE'), 'sso.link.unavailable'],
     ['down' as const, 'sso.link.unavailable'],
     [problem(401, 'STEP_UP_REQUIRED'), 'sso.link.refused'],
+    [problem(401, 'UNAUTHENTICATED'), 'error.signedOut'],
     [problem(422, 'VALIDATION_FAILED'), 'sso.link.refused'],
   ] as const)('an answer of %j reads as the line %s, and keeps no attempt', async (answered, key) => {
     signedInAs('staff');
@@ -545,7 +576,7 @@ describe('link', () => {
 
   it('the action makes no call without a staff session or with a challenge that is not one', async () => {
     reply = started();
-    expect(await startSsoLink(CHALLENGE)).toEqual({ ok: false, error: 'refused' });
+    expect(await startSsoLink(CHALLENGE)).toEqual({ ok: false, error: 'signed_out' });
     page.headers = { [LANDING_HEADER]: encodeLanding({ kind: 'no_access' }), [ACCESS_HEADER]: ACCESS };
     expect(await startSsoLink(CHALLENGE)).toEqual({ ok: false, error: 'refused' });
     signedInAs('staff');
@@ -585,6 +616,7 @@ describe('link', () => {
   it.each([
     ['#error=refused', 'down' as const, 'link_refused'],
     ['#error=unavailable', 'down' as const, 'link_unavailable'],
+    ['#error=unanswered', 'down' as const, 'link_unconfirmed'],
     [`#code=${CODE}`, problem(401, 'UNAUTHENTICATED'), 'link_unconfirmed'],
     [`#code=${CODE}`, problem(429, 'RATE_LIMITED'), 'link_unconfirmed'],
     [`#code=${CODE}`, problem(404, 'FEATURE_OFF'), 'link_unconfirmed'],
@@ -625,6 +657,7 @@ describe('link', () => {
   it.each([
     ['#error=refused', 'down' as const, 'sso.link.refused'],
     ['#error=unavailable', 'down' as const, 'sso.link.unavailable'],
+    ['#error=unanswered', 'down' as const, 'sso.link.unconfirmed'],
     [`#code=${CODE}`, problem(401, 'UNAUTHENTICATED'), 'sso.link.unconfirmed'],
     [`#code=${CODE}`, 'down' as const, 'sso.link.unconfirmed'],
   ])('the return page of a link attempt with %s, answered %j, says %s and leads back to the team page', async (hash, answered, key) => {

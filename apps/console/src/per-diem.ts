@@ -6,7 +6,7 @@ import type { MyInstitution } from './api.ts';
 import { canSend } from './funder-link.ts';
 import { t, type Locale } from './i18n.ts';
 
-export type PerDiemAnswer = { kind: 'opened' | 'already' | 'rejected' | 'details' | 'eligibility' | 'gone' | 'retry' | 'unknown' | 'hidden' };
+export type PerDiemAnswer = { kind: 'opened' | 'already' | 'rejected' | 'details' | 'eligibility' | 'gone' | 'retry' | 'unknown' | 'signed_out' | 'hidden' };
 
 export const FLAG = 'wallet.perDiem';
 
@@ -23,6 +23,7 @@ export const answerOfOpened = (r: { status: 'open' | 'owner_rejected'; created: 
 export function answerOfError(e: ApiError): PerDiemAnswer {
   if (e.status === 404 || e.code === 'FEATURE_OFF') return { kind: 'hidden' };
   if (e.status >= 500) return { kind: 'unknown' };
+  if (e.code === 'UNAUTHENTICATED') return { kind: 'signed_out' };
   if (e.status === 403) return { kind: 'gone' };
   if (e.status === 422 && e.problem['detailsRequired'] === true) return { kind: 'details' };
   if (e.status === 422 && e.problem['eligibilityRequired'] === true) return { kind: 'eligibility' };
@@ -32,7 +33,7 @@ export function answerOfError(e: ApiError): PerDiemAnswer {
 /** The one line an answer reads as; nothing for a hidden card. */
 export function lineOf(a: PerDiemAnswer, locale: Locale): { text: string; error: boolean } | undefined {
   if (a.kind === 'hidden') return undefined;
-  return { text: t(`perDiem.${a.kind}`, locale), error: a.kind !== 'opened' && a.kind !== 'already' };
+  return { text: t(a.kind === 'signed_out' ? 'error.signedOut' : `perDiem.${a.kind}`, locale), error: a.kind !== 'opened' && a.kind !== 'already' };
 }
 
 /** One press, one key: kept across a retry of the same press, new for the next. */
@@ -43,4 +44,4 @@ export interface Press {
 export const pressFor = (last: Press | undefined, memberId: string, newKey: () => string): Press => (last && last.memberId === memberId ? last : { memberId, key: newKey() });
 
 /** A press is settled once the API said what happened; an unknown outcome or a "try again" keeps its key. */
-export const settled = (a: PerDiemAnswer): boolean => a.kind !== 'unknown' && a.kind !== 'retry';
+export const settled = (a: PerDiemAnswer): boolean => a.kind !== 'unknown' && a.kind !== 'retry' && a.kind !== 'signed_out';

@@ -74,5 +74,6 @@ describe('T-0633 I01 org onboarding', () => {
     expect(errorKey('FEATURE_OFF')).toBe('apply.off');
     expect(errorKey('IDEMPOTENCY_CONFLICT')).toBe('apply.conflict');
     expect(errorKey('INTERNAL')).toBe('error.generic');
+    expect(errorKey('UNAUTHENTICATED')).toBe('error.signedOut');
   });
 });

@@ -27,5 +27,5 @@ export async function stopSchedule(scheduleId: string): Promise<StopOutcome> {
       return stopRefusal(e);
     }
   });
-  return r.ok ? r.value : { kind: 'refused' };
+  return r.ok ? r.value : { kind: r.code === 'UNAUTHENTICATED' ? 'signed_out' : 'refused' };
 }

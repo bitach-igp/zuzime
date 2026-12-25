@@ -55,7 +55,7 @@ describe('add-on order history (T-1838)', () => {
       order('o1', 'refunded', charged),
     ]);
     expect(got.map((x) => said(x.subtitle))).toEqual([
-      'Nov 1, 2026 · On its way',
+      'Nov 1, 2026 · Not paid',
       'Nov 1, 2026 · On its way',
       'Nov 1, 2026 · On its way',
       'Nov 1, 2026 · Ready',
@@ -64,6 +64,26 @@ describe('add-on order history (T-1838)', () => {
     ]);
     // An order nothing was taken for yet shows no amount paid.
     expect(got.map((x) => x.trailing && said(x.trailing))).toEqual([undefined, '−$15.00', '−$15.00', '−$15.00', '−$15.00', '−$15.00']);
+  });
+
+  it.each([
+    ['created', 'Not paid', 'On its way'],
+    ['charged', 'Not paid', 'On its way'],
+    ['fulfilling', 'Not paid', 'On its way'],
+    ['fulfilled', 'Ready', 'Ready'],
+    ['failed', 'Could not be bought', 'Could not be bought, refund on its way'],
+    ['refunded', 'Could not be bought', 'Refunded +$15.00'],
+  ] as const)('%s reads %s with nothing taken and %s after a charge', async (state, without, after) => {
+    const [a, b] = await lines([order('o1', state), order('o2', state, charged)]);
+    expect([said(a!.subtitle), said(b!.subtitle)]).toEqual([`Nov 1, 2026 · ${without}`, `Nov 1, 2026 · ${after}`]);
+  });
+
+  it('a charge of zero is no charge; an order with nothing to pay is on its way once past created', async () => {
+    const [zero] = await lines([order('o1', 'charged', { charged: usd('0') })]);
+    expect(said(zero!.subtitle)).toBe('Nov 1, 2026 · Not paid');
+    const credited = { price: usd('0'), creditApplied: usd('1500') };
+    const got = await lines([order('o3', 'created', credited), order('o2', 'charged', credited), order('o1', 'fulfilling', credited)]);
+    expect(got.map((x) => said(x.subtitle).split(' · ')[1])).toEqual(['Not paid', 'On its way', 'On its way']);
   });
 
   it('money comes back only where money was taken', async () => {
@@ -179,7 +199,7 @@ describe('add-on order history (T-1838)', () => {
   });
 
   it('every state word is in both languages', () => {
-    for (const key of ['orders.state.onItsWay', 'orders.state.ready', 'orders.state.refundDue', 'orders.state.refunded', 'orders.state.notBought'] as const) {
+    for (const key of ['orders.state.notPaid', 'orders.state.onItsWay', 'orders.state.ready', 'orders.state.refundDue', 'orders.state.refunded', 'orders.state.notBought'] as const) {
       expect(COPY.en[key], key).toBeTruthy();
       expect(COPY.he[key], key).toMatch(/[א-ת]/);
     }

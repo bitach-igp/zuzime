@@ -10,7 +10,7 @@ import * as actions from './actions.ts';
 
 const deps: PayoutDeps = { create: actions.createPayout, approve: actions.approvePayout, reject: actions.rejectPayout, stepUp: passkeyStepUp, newKey: () => crypto.randomUUID() };
 
-const errorKey = (code: string): CopyKey => (code === 'INSUFFICIENT_FUNDS' ? 'payouts.insufficient' : code === 'FORBIDDEN' || code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic');
+const errorKey = (code: string): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'INSUFFICIENT_FUNDS' ? 'payouts.insufficient' : code === 'FORBIDDEN' || code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic');
 
 function Problem({ outcome, locale }: { outcome: Outcome | undefined; locale: Locale }) {
   if (!outcome || outcome.kind === 'done') return null;

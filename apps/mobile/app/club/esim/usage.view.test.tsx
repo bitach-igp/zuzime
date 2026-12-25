@@ -120,3 +120,18 @@ describe('M28 in Hebrew (T-1950)', () => {
     expect(screen.getByTestId('usage-back').textContent).toBe(t('common.back', 'he'));
   });
 });
+
+describe('TST-ESIM-001 the install steps are offered for an order ready or on its way (T-2208)', () => {
+  it.each([
+    ['created', false],
+    ['charged', true],
+    ['fulfilling', true],
+    ['fulfilled', true],
+    ['failed', false],
+    ['refunded', false],
+  ] as const)('%s: install steps in the footer: %s; another plan is always offered', async (state, offered) => {
+    await open(async () => ({ ...order('899'), state }) as AddonOrderDetail);
+    expect(screen.queryByTestId('usage-install') !== null).toBe(offered);
+    expect(screen.getByTestId('usage-buy-another')).toBeTruthy();
+  });
+});

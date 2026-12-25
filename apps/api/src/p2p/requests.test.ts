@@ -468,6 +468,57 @@ describe('who is asking (T-1751, REQ-PAY-008)', () => {
   });
 });
 
+describe('TST-PAY-008 TST-PAY-001: people are compared by id, and named in good standing (T-2168)', () => {
+  // The Postgres directory: it reads an id in any spelling, as the database does.
+  async function world() {
+    const pii = createPiiCipher({ dataKey: new Secret(randomBytes(32).toString('base64')), indexKey: new Secret(randomBytes(32).toString('base64')) });
+    const identity = new PostgresIdentityRepository(db, pii);
+    const s = createApp({ db, registry: host.registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => now, flags: new StaticFlags(undefined, { 'wallet.enabled': true, 'p2p.enabled': true }), pii, identity }).services;
+    let n = 0;
+    const member = async (firstName: string) => {
+      const partyId = uuidv7(now);
+      await identity.createUser({ partyId, phone: `+9725040021${String(n++).padStart(2, '0')}`, status: 'active', roles: ['member'], createdAt: now.toISOString() });
+      await s.displayNames.set(partyId, { firstName }, now);
+      return partyId;
+    };
+    return { s, identity, member };
+  }
+
+  it('the caller\'s own id in another spelling is still the caller, and one payer in two spellings is one payer', async () => {
+    const { s, member } = await world();
+    const [me, other] = [await member('Avi'), await member('Tal')];
+    const owed = async (requester: string) => (await db.query<{ payer_party_id: string }>('select payer_party_id from ops.payment_request where requester_party_id = $1', [requester])).rows.map((r) => r.payer_party_id);
+
+    await expect(s.requests.create(me, { payerPartyId: me.toUpperCase(), amount: ils('5000') }, `self-${me}`, now)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: 'You cannot request money from yourself' });
+    await expect(s.requests.split(me, { total: ils('5000'), participants: [me.toUpperCase()] }, `selfsplit-${me}`, now)).rejects.toMatchObject({ code: 'VALIDATION_FAILED', message: 'A split needs at least one other participant' });
+    expect(await owed(me)).toEqual([]);
+
+    const split = await s.requests.split(me, { total: ils('9000'), participants: [me.toUpperCase(), other, other.toUpperCase()] }, `twice-${me}`, now);
+    expect(split.share).toEqual(ils('4500'));
+    expect(split.requests.map((r) => r.payerPartyId)).toEqual([other]);
+    const one = await s.requests.create(me, { payerPartyId: other.toUpperCase(), amount: ils('100') }, `upper-${me}`, now);
+    expect(one.payerPartyId).toBe(other);
+    expect(await owed(me)).toEqual([other, other]);
+  });
+
+  it('a requester in the recovery hold is not named until it ends; a restricted one with no hold, or a closed one, is not named', async () => {
+    const { s, identity, member } = await world();
+    const [payer, held, unheld, closed] = [await member('Noa'), await member('Avi'), await member('Tal'), await member('Gil')];
+    const ids = new Map<string, string>();
+    for (const [i, from] of [held, unheld, closed].entries()) ids.set((await s.requests.create(from, { payerPartyId: payer, amount: ils('5000') }, `standing-${i}-${from}`, now)).id, from);
+    const names = async (at: Date) => Object.fromEntries((await s.requests.inbox(payer, at)).items.map((x) => [ids.get(x.id), x.requesterName]));
+    expect(await names(now)).toEqual({ [held]: 'Avi', [unheld]: 'Tal', [closed]: 'Gil' });
+
+    const until = new Date(now.getTime() + 3_600_000);
+    await identity.setRestriction(held, until.toISOString(), 'otp_recovery');
+    await identity.setUserStatus(held, 'restricted');
+    await identity.setUserStatus(unheld, 'restricted');
+    await identity.setUserStatus(closed, 'closed');
+    expect(await names(new Date(until.getTime() - 1))).toEqual({ [held]: undefined, [unheld]: undefined, [closed]: undefined });
+    expect(await names(until)).toEqual({ [held]: 'Avi', [unheld]: undefined, [closed]: undefined });
+  });
+});
+
 describe('a key and the request it names (T-1993, REQ-PAY-004)', () => {
   let n = 200;
   const next = () => register(`+972504000${++n}`);

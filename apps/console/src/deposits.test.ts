@@ -75,6 +75,7 @@ describe('T-0630 Deposits', () => {
     expect(errorKey('NOT_FOUND')).toBe('error.forbidden');
     expect(errorKey('FEATURE_OFF')).toBe('deposits.off');
     expect(errorKey('VALIDATION_FAILED')).toBe('error.generic');
+    expect(errorKey('UNAUTHENTICATED')).toBe('error.signedOut');
   });
 
   it('only a US institution\'s finance staff see Deposits', () => {

@@ -20,7 +20,10 @@ function useDeps(): RunDeps {
   );
 }
 
-const errorKey = (code: string): CopyKey => (code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic');
+const errorKey = (code: string): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'FORBIDDEN' ? 'error.forbidden' : 'error.generic');
+
+/** After the sign-in ended the page is not loaded again: that would go to the sign-in and take the words with it. */
+const signedOut = (view: RunView): boolean => view.kind === 'error' && view.code === 'UNAUTHENTICATED';
 
 function Outcome({ view, locale }: { view: RunView; locale: Locale }) {
   switch (view.kind) {
@@ -59,7 +62,7 @@ export function RunPanel({ scheduleId, defaultDate, locale, canRun, runs }: { sc
     const view = await executeRun(deps, scheduleId, date);
     setOutcome(view);
     setBusy(false);
-    router.refresh();
+    if (!signedOut(view)) router.refresh();
   };
 
   return (
@@ -116,7 +119,7 @@ export function ApproveButton({ scheduleId, runDate, locale }: { scheduleId: str
   const [outcome, setOutcome] = useState<RunView | undefined>();
   return (
     <>
-      <button className="primary" type="button" disabled={busy || !!outcome} onClick={async () => { setBusy(true); setOutcome(await executeRun(deps, scheduleId, runDate)); setBusy(false); router.refresh(); }} data-testid={`approve-${scheduleId}-${runDate}`}>
+      <button className="primary" type="button" disabled={busy || !!outcome} onClick={async () => { setBusy(true); const view = await executeRun(deps, scheduleId, runDate); setOutcome(view); setBusy(false); if (!signedOut(view)) router.refresh(); }} data-testid={`approve-${scheduleId}-${runDate}`}>
         {t('allowances.approve', locale)}
       </button>
       {outcome ? <Outcome view={outcome} locale={locale} /> : null}
