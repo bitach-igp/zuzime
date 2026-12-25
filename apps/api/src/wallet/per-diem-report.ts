@@ -21,6 +21,7 @@ import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
 import type { DisplayNameService } from '../me/display-name.ts';
 import { PERDIEM_ACCOUNT_REF, PER_DIEM_FLAG, perDiemAccountOf } from './member-accounts.ts';
+import { namesUnlessClosed } from './member-closed.ts';
 import { legOf, ownMemos, ownSends, type OwnMemo, type RowLeg } from './per-diem-row-legs.ts';
 
 /** At most this many rows are answered; a longer month sets `truncated` and the totals still cover every row read. */
@@ -183,7 +184,9 @@ export class PerDiemReportService {
       return mine?.key !== undefined && legOf(mine, r.kind) ? [mine.key] : [];
     });
     const sends = await ownSends(this.d.db, partyId, legKeys);
-    const names = await this.namesOf([...new Set([...sends.values()].map((s) => s.otherPartyId))]);
+    // A closed counterparty is not named, as on a purse.
+    const others = [...new Set([...sends.values()].map((s) => s.otherPartyId))];
+    const names = this.d.displayNames ? await namesUnlessClosed(this.d.db, this.d.displayNames, others) : new Map<string, { displayName?: string }>();
     const rows = page.map((r): PerDiemReportRow => {
       const base = { kind: r.kind, amount: r.amount, postedAt: r.postedAt };
       if (!withMemo) return base;
@@ -208,22 +211,6 @@ export class PerDiemReportService {
       rows,
       ...(newest.length > REPORT_ROW_LIMIT ? { truncated: true as const } : {}),
     };
-  }
-
-  /**
-   * T-1737: the set names of these counterparties: one read of the account statuses, then one of the names. A closed account is not named, as on a
-   * purse; a party with no user row is not closed. If either read fails the page is answered whole, without names.
-   */
-  private async namesOf(partyIds: readonly string[]): Promise<Map<string, { displayName?: string }>> {
-    const none = new Map<string, { displayName?: string }>();
-    if (!this.d.displayNames || partyIds.length === 0) return none;
-    try {
-      const r = await this.d.db.query<{ party_id: string }>(`select party_id::text as party_id from identity.user_account where party_id = any($1::uuid[]) and status::text = 'closed'`, [partyIds]);
-      const closed = new Set(r.rows.map((x) => x.party_id));
-      return await this.d.displayNames.getMany(partyIds.filter((id) => !closed.has(id)));
-    } catch {
-      return none;
-    }
   }
 }
 
