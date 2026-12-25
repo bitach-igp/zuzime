@@ -10,12 +10,13 @@ import { RouterProvider, memoryRouter } from '../../src/navigation.ts';
 import { SessionProvider, memorySession } from '../../src/session.ts';
 import { ApiProvider, type Api, type AuthApi, type SocialApi } from '../../src/api.ts';
 import { BrowserSignInProvider, type BrowserSignIn } from '../../src/browser-sign-in.ts';
-import { LocaleProvider, type Locale } from '../../src/i18n.ts';
+import { COPY, LocaleProvider, type Locale } from '../../src/i18n.ts';
 import { ConsentGateProvider, createConsentGate } from '../../src/consent.ts';
 import { DeviceProvider, fakeDevice } from '../../src/device.ts';
 import type * as signinModel from './signin.model.ts';
 import { createSignInModel } from './signin.model.ts';
-import { SignInView, useSignInModel } from './sign-in.tsx';
+import { SupportProvider } from '../../src/support.ts';
+import SignInScreen, { SignInView, useSignInModel } from './sign-in.tsx';
 
 const phone = vi.hoisted(() => ({ scheme: 'light' as 'light' | 'dark' }));
 vi.mock('react-native', async (orig) => ({ ...(await orig<typeof ReactNative>()), useColorScheme: () => phone.scheme }));
@@ -283,5 +284,61 @@ describe('phone numbers in Hebrew (T-1949)', () => {
     await act(async () => model.setPhone('+972501234567'));
     await act(async () => model.sendCode());
     expect(view.container.textContent).toContain('\u2066+972501234567\u2069');
+  });
+});
+
+describe('the Emergency link (T-2137, TST-UX-001)', () => {
+  const STEPS = ['passkey', 'recovery', 'signup', 'verify', 'locked', 'enrol', 'done'] as const;
+  function mount(locale: Locale, emergency: string | undefined) {
+    cleanup();
+    vi.mocked(createSignInModel).mockClear();
+    const router = memoryRouter('/(auth)/sign-in');
+    render(
+      <LocaleProvider value={locale}>
+        <SupportProvider value={{ email: 'support@zuzime.com', ...(emergency ? { emergency } : {}) }}>
+          <DeviceProvider value={fakeDevice({ platform: 'web' })}>
+            <ApiProvider value={{ auth: api, legal: {}, recipientProfile: {}, status: { get: async () => ({}) } } as unknown as Api}>
+              <AuthenticatorProvider value={fakeAuthenticator()}>
+                <SessionProvider value={memorySession('test-install')}>
+                  <RouterProvider value={router}>
+                    <ConsentGateProvider value={createConsentGate()}>
+                      <SignInScreen />
+                    </ConsentGateProvider>
+                  </RouterProvider>
+                </SessionProvider>
+              </AuthenticatorProvider>
+            </ApiProvider>
+          </DeviceProvider>
+        </SupportProvider>
+      </LocaleProvider>,
+    );
+    const model = vi.mocked(createSignInModel).mock.results.at(-1)!.value as ReturnType<typeof createSignInModel>;
+    return { router, model };
+  }
+
+  it.each(['en', 'he'] as const)('is in every step and opens the emergency screen (%s)', async (locale) => {
+    for (const mode of STEPS) {
+      const { router, model } = mount(locale, '+97239999999');
+      await act(async () => model.store.patch({ mode }));
+      const link = screen.getByRole('button', { name: COPY[locale]['help.emergency'] });
+      expect(link.getAttribute('data-testid'), mode).toBe('signin-emergency');
+      fireEvent.click(link);
+      expect(router.history, mode).toEqual(['/(auth)/sign-in', '/help/emergency']);
+    }
+  });
+
+  it('can be pressed while a step is busy', async () => {
+    const { router, model } = mount('en', '+97239999999');
+    await act(async () => model.store.patch({ busy: true }));
+    fireEvent.click(screen.getByTestId('signin-emergency'));
+    expect(router.current()).toBe('/help/emergency');
+  });
+
+  it.each(['en', 'he'] as const)('is absent from every step when the build has no emergency number (%s)', async (locale) => {
+    for (const mode of STEPS) {
+      const { model } = mount(locale, undefined);
+      await act(async () => model.store.patch({ mode }));
+      expect(screen.queryByTestId('signin-emergency'), mode).toBeNull();
+    }
   });
 });

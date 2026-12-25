@@ -426,6 +426,264 @@ describe('a consent that is owed keeps the member on the consent screen (T-0062)
   });
 });
 
+describe('the emergency screen opens with no session (T-2137, TST-UX-001)', () => {
+  const SIGN_IN = '/(auth)/sign-in';
+  const EMERGENCY = '/help/emergency';
+  const number = '+97239999999';
+  const support = { email: 'support@zuzime.com', emergency: number };
+  const AT = ['help', 'emergency'];
+  const pair = { accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' };
+  const signInAt = ['(auth)', 'sign-in'];
+
+  /** The built app with the screens of this flow, over an API that records every call and answers the ones given. */
+  async function app(answers: Record<string, unknown> = {}) {
+    const { RootLayoutView, createRootDeps, guard } = await layoutFor('preview');
+    const EmergencyScreen = (await import('./help/emergency.tsx')).default;
+    const SignInScreen = (await import('./(auth)/sign-in.tsx')).default;
+    const fetch = vi.fn(() => Promise.reject(new Error('offline')));
+    const deps = createRootDeps({ ...config, support }, { fetch });
+    const asked: string[] = [];
+    deps.api = new Proxy({}, {
+      get: (_t, area: string) => new Proxy({}, {
+        get: (_u, op: string) => (...args: unknown[]) => {
+          asked.push(`${area}.${op}`);
+          const answer = answers[`${area}.${op}`] as ((...a: unknown[]) => unknown) | undefined;
+          return answer ? answer(...args) : Promise.reject(new Error('no call is expected'));
+        },
+      }),
+    }) as typeof deps.api;
+    const opened: string[] = [];
+    deps.opener = { openURL: async (u) => void opened.push(u), openSettings: async () => undefined };
+    const view = (router: ReturnType<typeof memoryRouter>, segments: string[], extra: { restoring?: boolean; params?: Record<string, string> } = {}) => (
+      <RootLayoutView deps={deps} router={router} segments={segments} {...extra}>
+        {segments.join('/') === 'help/emergency' ? <EmergencyScreen /> : segments.join('/') === '(auth)/sign-in' ? <SignInScreen /> : null}
+      </RootLayoutView>
+    );
+    return { deps, asked, opened, fetch, view, guard };
+  }
+
+  it('signed out, the emergency screen stays and every other help screen goes to sign-in; a consent owed does not move it either', async () => {
+    const { guard } = await layoutFor('preview');
+    expect(guard(false, AT)).toBeUndefined();
+    for (const segments of [['help'], ['help', 'cases'], ['help', 'case']]) expect(guard(false, segments), segments.join('/')).toBe(SIGN_IN);
+    expect(guard(true, AT)).toBeUndefined();
+    expect(guard(true, AT, '/connect/x')).toBeUndefined();
+    expect(guard(true, AT, undefined, true)).toBeUndefined();
+    expect(guard(true, ['help', 'cases'], undefined, true)).toContain('/(auth)/consent');
+  });
+
+  it('signed out it shows the build\'s number and a back button, no tab bar, and makes no request', async () => {
+    const s = await app();
+    const router = memoryRouter(EMERGENCY);
+    render(s.view(router, AT));
+    await act(async () => undefined);
+    expect(router.history).toEqual([EMERGENCY]);
+    expect(screen.getByTestId('emergency-number').textContent).toContain(number);
+    expect(screen.queryByTestId('tab-bar')).toBeNull();
+    fireEvent.click(screen.getByTestId('emergency-call'));
+    expect(s.opened).toEqual([`tel:${number}`]);
+    fireEvent.click(screen.getByTestId('screen-back'));
+    expect(router.history).toEqual([SIGN_IN]);
+    expect(s.asked).toEqual([]);
+    expect(s.fetch).not.toHaveBeenCalled();
+  });
+
+  it('a session that expires while it is open leaves the member on it', async () => {
+    const s = await app({ 'preferences.get': async () => ({ theme: 'system' }) });
+    s.deps.session.signIn(pair);
+    const router = memoryRouter(EMERGENCY);
+    const { rerender } = render(s.view(router, AT));
+    await act(async () => undefined);
+    s.deps.sessionExpired = () => true;
+    s.deps.session.signOut();
+    rerender(s.view(router, AT));
+    await act(async () => undefined);
+    expect(router.history).toEqual([EMERGENCY]);
+    expect(screen.getByTestId('emergency-call')).toBeTruthy();
+    expect(screen.queryByTestId('tab-bar')).toBeNull();
+  });
+
+  it('a launch that is still restoring covers it only until the restore is over', async () => {
+    const s = await app();
+    const router = memoryRouter(EMERGENCY);
+    const { rerender } = render(s.view(router, AT, { restoring: true }));
+    expect(screen.getByTestId('appearance-held')).toBeTruthy();
+    rerender(s.view(router, AT));
+    expect(screen.queryByTestId('appearance-held')).toBeNull();
+    expect(router.history).toEqual([EMERGENCY]);
+  });
+
+  it.each([
+    ['a roster invite', ['(auth)', 'invite'], { token: 'tok-1' }, '/(auth)/invite?token=tok-1'],
+    ['a consent request', ['connect', '[id]'], { id: 'req-1' }, '/connect/req-1'],
+  ] as const)('%s held for after sign-in is still held', async (_name, segments, params, held) => {
+    const s = await app();
+    const router = memoryRouter('/');
+    const { rerender } = render(s.view(router, [...segments], { params }));
+    for (const at of [signInAt, AT, signInAt]) rerender(s.view(router, at));
+    s.deps.session.signIn(pair);
+    rerender(s.view(router, signInAt));
+    expect(router.current()).toBe(held);
+  });
+
+  it('coming back keeps the step and the phone number typed, and the code', async () => {
+    const s = await app({ 'auth.startOtp': async () => ({ otpId: 'o', expiresAt: '2030-01-01T00:00:00Z', attemptsAllowed: 5 }) });
+    const router = memoryRouter(SIGN_IN);
+    const { rerender } = render(s.view(router, signInAt));
+    const roundTrip = () => {
+      fireEvent.click(screen.getByTestId('signin-emergency'));
+      expect(router.current()).toBe(EMERGENCY);
+      rerender(s.view(router, AT));
+      fireEvent.click(screen.getByTestId('screen-back'));
+      expect(router.current()).toBe(SIGN_IN);
+      rerender(s.view(router, signInAt));
+    };
+    fireEvent.click(screen.getByTestId('signin-cant-use-passkey'));
+    fireEvent.change(screen.getByTestId('signin-phone'), { target: { value: '+972501234567' } });
+    roundTrip();
+    expect(screen.getByTestId('screen-recovery')).toBeTruthy();
+    expect((screen.getByTestId('signin-phone') as HTMLInputElement).value).toBe('+972501234567');
+
+    await act(async () => void fireEvent.click(screen.getByTestId('signin-send-code')));
+    fireEvent.change(screen.getByTestId('otp'), { target: { value: '123' } });
+    roundTrip();
+    expect((screen.getByTestId('otp') as HTMLInputElement).value).toBe('123');
+    roundTrip(); // and a second time
+    expect((screen.getByTestId('otp') as HTMLInputElement).value).toBe('123');
+
+    // Left any other way, the sign-in screen starts over.
+    rerender(s.view(router, ['(auth)', 'invite']));
+    rerender(s.view(router, signInAt));
+    expect(screen.getByTestId('screen-signin')).toBeTruthy();
+  });
+
+  /** A passkey sign-in pressed on the sign-in screen, the emergency screen opened while its answer is out. `finish` answers it. */
+  async function leftWhileSigningIn(answers: Record<string, unknown> = {}, before: (s: Awaited<ReturnType<typeof app>>) => void = () => undefined) {
+    let answer = (_: unknown): void => undefined;
+    const s = await app({
+      'auth.authenticatePasskey': async (input: { response?: unknown }) => (input.response ? new Promise((resolve) => (answer = resolve)) : { options: {} }),
+      'legal.mine': async () => ({ pending: [] }),
+      'preferences.get': async () => ({ theme: 'system' }),
+      ...answers,
+    });
+    s.deps.authenticator = { get: async () => ({}), create: async () => ({}) } as never;
+    before(s);
+    const router = memoryRouter(SIGN_IN);
+    const { rerender } = render(s.view(router, signInAt));
+    await flush();
+    await act(async () => void fireEvent.click(screen.getByTestId('signin-passkey')));
+    fireEvent.click(screen.getByTestId('signin-emergency'));
+    rerender(s.view(router, AT));
+    const finish = async () => {
+      await act(async () => answer({ tokens: { ...pair, restrictedUntil: '2030-01-01T00:00:00Z' } }));
+      await flush();
+    };
+    const back = async () => {
+      fireEvent.click(screen.getByTestId('screen-back'));
+      expect(router.current()).toBe(SIGN_IN);
+      rerender(s.view(router, signInAt));
+      await flush();
+    };
+    return { s, router, rerender, finish, back };
+  }
+  const flush = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+
+  it.each([
+    ['home', null, '/'],
+    ['the profile step it owes', { category: null }, '/(auth)/profile?returnTo=%2F'],
+  ])('a sign-in that finishes while it is open leaves the member on it, and back leads to %s', async (_name, profile, next) => {
+    const t = await leftWhileSigningIn(profile ? { 'recipientProfile.get': async () => profile } : {});
+    await t.finish();
+    expect(t.s.deps.session.accessToken()).toBeDefined();
+    expect(t.router.current()).toBe(EMERGENCY);
+    // The layout looks again, as it does when one of its own reads answers.
+    t.rerender(t.s.view(t.router, AT));
+    await flush();
+    expect(t.router.current()).toBe(EMERGENCY);
+    expect(screen.getByTestId('emergency-call')).toBeTruthy();
+    await t.back();
+    expect(t.router.current()).toBe(next);
+  });
+
+  it.each([
+    ['the consent it owes', [{}], null, `/(auth)/consent?returnTo=${encodeURIComponent('/(auth)/profile?returnTo=%2F')}`],
+    ['the profile step it owes', [], { category: null }, '/(auth)/profile?returnTo=%2F'],
+  ])('a link that leads away from it while that sign-in is still out does not hold back %s', async (_name, pending, profile, next) => {
+    let terms = (_: unknown): void => undefined;
+    const t = await leftWhileSigningIn({
+      'legal.mine': () => new Promise((resolve) => (terms = resolve)),
+      ...(profile ? { 'recipientProfile.get': async () => profile } : {}),
+    });
+    await t.finish();
+    t.router.push('/connect/x');
+    t.rerender(t.s.view(t.router, ['connect', '[id]'], { params: { id: 'x' } }));
+    await flush();
+    expect(t.router.current()).toBe('/connect/x');
+    await act(async () => terms({ pending }));
+    await flush();
+    expect(t.router.current()).toBe(next);
+  });
+
+  it('a request link held through that sign-in is claimed only once the member has left it', async () => {
+    const base = 'https://app.example.test';
+    const t = await leftWhileSigningIn(
+      { 'kyc.status': async () => ({ status: 'approved' }), 'requestLinks.claim': async () => ({ id: 'req-1' }) },
+      (s) => {
+        s.deps.linkBase = base;
+        s.deps.urls = { initial: async () => `${base}/r#abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ`, subscribe: () => () => undefined };
+      },
+    );
+    await t.finish();
+    t.rerender(t.s.view(t.router, AT));
+    await flush();
+    expect(t.s.asked).not.toContain('requestLinks.claim');
+    expect(t.router.current()).toBe(EMERGENCY);
+    await t.back();
+    t.rerender(t.s.view(t.router, ['(tabs)', 'home']));
+    await flush();
+    expect(t.s.asked).toContain('requestLinks.claim');
+  });
+
+  it('a sign-in that finished while it was open is not brought back after a sign-out', async () => {
+    const t = await leftWhileSigningIn();
+    await t.finish();
+    t.s.deps.session.signOut();
+    await t.back();
+    expect(t.router.current()).toBe(SIGN_IN);
+    expect(screen.getByTestId('screen-signin')).toBeTruthy();
+    expect(screen.queryByTestId('recovery-hold')).toBeNull();
+  });
+
+  it('a code that is answered after a sign-in does not bring its step or number back after a sign-out', async () => {
+    let code = (_: unknown): void => undefined;
+    let terms = (_: unknown): void => undefined;
+    const s = await app({
+      'auth.startOtp': () => new Promise((resolve) => (code = resolve)),
+      'auth.authenticatePasskey': async (input: { response?: unknown }) => (input.response ? { tokens: pair } : { options: {} }),
+      'legal.mine': () => new Promise((resolve) => (terms = resolve)),
+      'preferences.get': async () => ({ theme: 'system' }),
+    });
+    s.deps.authenticator = { get: async () => ({}), create: async () => ({}) } as never;
+    const router = memoryRouter(SIGN_IN);
+    const { rerender } = render(s.view(router, signInAt));
+    fireEvent.click(screen.getByTestId('signin-cant-use-passkey'));
+    fireEvent.change(screen.getByTestId('signin-phone'), { target: { value: '+972501234567' } });
+    fireEvent.click(screen.getByTestId('signin-send-code'));
+    fireEvent.click(screen.getByRole('button', { name: COPY_EN['common.back'] }));
+    await act(async () => void fireEvent.click(screen.getByTestId('signin-passkey')));
+    // Signed in, with the steps owed still being walked: the screen and its link are there.
+    fireEvent.click(screen.getByTestId('signin-emergency'));
+    rerender(s.view(router, AT));
+    await act(async () => code({ otpId: 'o', expiresAt: '2030-01-01T00:00:00Z', attemptsAllowed: 5 }));
+    await act(async () => terms({ pending: [] }));
+    await flush();
+    s.deps.session.signOut();
+    rerender(s.view(router, signInAt));
+    expect(screen.queryByTestId('screen-verify')).toBeNull();
+    expect(screen.getByTestId('screen-signin')).toBeTruthy();
+  });
+});
+
 describe('the app binds no emergency case operation (T-1856)', () => {
   it('the built API has no concierge entry', async () => {
     const { createRootDeps } = await layoutFor('preview');
@@ -1814,6 +2072,19 @@ describe('a request link opens the app (T-1136)', () => {
     expect(s.router.current()).not.toContain(TOKEN.slice(0, 10));
     fireEvent.click(screen.getByText(COPY_EN['pay.link.dismiss']));
     expect(screen.queryByTestId('link-notice')).toBeNull();
+  });
+
+  it('signed out, opening the emergency screen keeps it held (T-2137)', async () => {
+    const s = await setup();
+    const { rerender } = render(s.view(['(auth)', 'sign-in']));
+    await flush();
+    rerender(s.view(['help', 'emergency']));
+    await flush();
+    rerender(s.view(['(auth)', 'sign-in']));
+    s.deps.session.signIn({ accessToken: 'at', refreshToken: 'rt', accessExpiresAt: '2026-11-01T09:10:00Z' });
+    rerender(s.view(HOME));
+    await flush();
+    expect(s.claimed).toEqual([TOKEN]);
   });
 
   it('an owed consent and the sign-up screens come first; T1 not yet approved waits and claims later', async () => {
