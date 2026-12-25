@@ -41,6 +41,12 @@ describe('the way back of each kind of route', () => {
     expect(backParent(segments, false)).toBeUndefined();
   });
 
+  it('the emergency screen leads to sign-in signed out and to Help signed in (T-2137)', () => {
+    expect(backParent(['help', 'emergency'], false)).toBe('/(auth)/sign-in');
+    expect(backParent(['help', 'emergency'], true)).toBe('/help');
+    for (const segments of [['help'], ['help', 'cases'], ['help', 'case'], ['help', 'emergency', 'more'], ['emergency']]) expect(backParent(segments, false), segments.join('/')).toBeUndefined();
+  });
+
   it('only the five first screens are tab roots', () => {
     expect(TABS.map((t) => isTabRoot(t.key === 'home' ? ['(tabs)', 'home'] : [t.root]))).toEqual([true, true, true, true, true]);
     for (const route of ['pay/amount', 'card/controls', 'club/esim', 'help/cases', 'wallet', 'settings', '(auth)/kyc']) expect(isTabRoot(route.split('/')), route).toBe(false);

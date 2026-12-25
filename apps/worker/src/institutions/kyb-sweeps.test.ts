@@ -18,6 +18,7 @@ import { createRegistry } from '@zuz/api/registry';
 import { createTestDatabase, type TestDatabase } from '@zuz/api/test-db';
 import { decideKyb, verifiedPayoutAccount } from '@zuz/api/test-institution';
 import { KybRefresh, KybRescreen } from './kyb-sweeps.ts';
+import { approvalsAsGiven } from '@zuz/api/test-approvals';
 
 let db: TestDatabase;
 let app: App;
@@ -71,7 +72,7 @@ async function schedule(inst: string, amountMinor: bigint): Promise<string> {
 
 beforeAll(async () => {
   db = await createTestDatabase();
-  app = createApp({ db, registry: createRegistry('sim').registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'institutions.money': true, 'payouts.nium': true, 'institutions.kyb.checks': true }) });
+  app = approvalsAsGiven(createApp({ db, registry: createRegistry('sim').registry, market: 'IL', signingKey: await generateSigningKey(), issuer: 'https://api.zuz.example', clock: () => NOW, flags: new StaticFlags(undefined, { 'institutions.money': true, 'payouts.nium': true, 'institutions.kyb.checks': true }) }));
   const s = app.services;
   activities = new PostgresAllowanceActivities(db, s.ledger, s.accounts, s.approvals, s.transfers, s.institutionCredit, () => NOW);
 }, 60_000);

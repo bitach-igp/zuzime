@@ -28,6 +28,13 @@ Expo app: member mode and funder mode. Screens M01-M34 and P01-P18 (Tab 2).
 | T-0730 | M31 help hub, M32 emergency (one button that calls the emergency line) | `app/help/` |
 | T-1006 | Assistants: grants, one-tap revoke, rate-limit copy | `app/settings/assistants/` |
 
+## Emergency with no session (T-2137)
+
+`/help/emergency` opens signed out and while a consent is owed: it shows the build's emergency number and asks the API for nothing.
+Sign-in links to it from every step when the build has `EXPO_PUBLIC_EMERGENCY_PHONE`, and coming back keeps the step and what was typed.
+A sign-in that finishes while it is open leaves the member on it, and going back leads into the app.
+Every other help screen needs a session.
+
 ## Run it in a browser (T-0033)
 
 The Expo project (`app.json`, `metro.config.js`, `app/_layout.tsx`) serves the app with Expo web against
@@ -40,7 +47,7 @@ EXPO_PUBLIC_API_URL=http://localhost:3000 EXPO_PUBLIC_APP_ENV=development pnpm -
 
 On Windows PowerShell, set `$env:EXPO_PUBLIC_API_URL` and `$env:EXPO_PUBLIC_APP_ENV` first.
 
-- Open <http://localhost:8081>. Signed out, the root layout routes to sign-in; signed in, to home.
+- Open <http://localhost:8081>. Signed out, the root layout routes to sign-in (the emergency screen excepted); signed in, to home.
 - Both variables are read at build time and are required. `src/config.ts` refuses a non-`https` API URL
   unless the host is `localhost` (or `127.0.0.1`, `[::1]`). The demo API answers CORS for localhost
   origins only.
