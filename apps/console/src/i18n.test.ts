@@ -6,7 +6,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { createElement, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { COPY, t, type CopyKey } from './i18n.ts';
+import { COPY, localeFrom, t, type CopyKey } from './i18n.ts';
 
 const page = vi.hoisted(() => ({ landing: {} as Record<string, unknown>, begin: vi.fn() }));
 
@@ -67,6 +67,16 @@ describe('Hebrew console copy (T-0678)', () => {
   });
 });
 
+describe('the language a browser asks for (T-2211)', () => {
+  it.each(['he', 'he-IL,he;q=0.9', 'iw', 'iw-IL', 'IW-il;q=0.8', ' iw,en;q=0.5'])('%s is Hebrew', (header) => {
+    expect(localeFrom(header)).toBe('he');
+  });
+
+  it.each(['en-US,iw;q=0.5', 'hex', 'iwk', 'her-IL', 'iwx-IL', '', undefined])('%s is English', (header) => {
+    expect(localeFrom(header)).toBe('en');
+  });
+});
+
 describe('the sign-in and home pages in Hebrew (T-1860)', () => {
   afterEach(cleanup);
 
@@ -111,6 +121,14 @@ describe('the sign-in and home pages in Hebrew (T-1860)', () => {
     expect(dir).toBe('rtl');
     expect(words.replace('IL', '').match(ENGLISH)).toBeNull();
     for (const k of [key, 'home.role', 'home.market', 'home.paymentReference', 'home.paymentReference.hint', 'home.signOut'] as const) expect(words).toContain(t(k, 'he'));
+  });
+
+  it('the payment reference is written left to right in the Hebrew page', async () => {
+    page.landing = { kind: 'dashboard', institution: { id: 'i1', name: 'ישיבה', market: 'IL' }, role: 'finance', paymentReference: 'ZUZ-7M4QX2HD' };
+    const doc = new DOMParser().parseFromString(renderToStaticMarkup(await Home()), 'text/html');
+    const reference = doc.querySelector('[data-testid="payment-reference"]');
+    expect(reference?.textContent).toBe('ZUZ-7M4QX2HD');
+    expect(reference?.getAttribute('dir')).toBe('ltr');
   });
 
   it('the page title is in the browser language', async () => {

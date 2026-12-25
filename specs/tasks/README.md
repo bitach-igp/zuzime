@@ -1465,7 +1465,10 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2215](T-2215.md) | PLT | The demo recordings add money the way the web app does (reviewer) | REQ-WAL-002 | BUILT 2026-12-25 (#1608). |
 | [T-2201](T-2201.md) | AUTH | A request has a time limit, and goes out as the member who made it (reviewer-money) | REQ-AUTH-007, REQ-PAY-005 | BUILT 2026-12-25 (#1607). |
 | [T-2207](T-2207.md) | WAL | Add money: words and method follow what is offered (after T-2206; reviewer-money) | REQ-WAL-002 | BUILT 2026-12-25 (#1605). |
+| [T-2202](T-2202.md) | AUTH | A new passkey keeps its device name, and sign-in ends cleanly (after T-2137, T-2201; reviewer-money) | REQ-AUTH-001, REQ-AUTH-003, REQ-AUTH-004 | BUILT 2026-12-25 (#1614). |
+| [T-2190](T-2190.md) | AGT | Staff see which members gave an assistant client access (after T-2172; reviewer-money) | REQ-AGT-001, REQ-ADM-005 | BUILT 2026-12-25 (#1613). |
 | [T-2178](T-2178.md) | FX | Every open rate proposal is on the list, and its proposer can withdraw it (after T-2124; reviewer-money) | REQ-ADM-003, REQ-ADM-002, REQ-FX-003 | BUILT 2026-12-25 (#1612). |
 | [T-2210](T-2210.md) | INS | An institution console action says when the sign-in has ended (after T-2201; reviewer-money) | REQ-AUTH-008, REQ-INS-020 | BUILT 2026-12-25 (#1610). |
 | [T-2208](T-2208.md) | ESIM | eSIM and order screens say what is known (after T-2207; reviewer-money) | REQ-ESIM-001, REQ-ESIM-002, REQ-MKT-001 | BUILT 2026-12-25 (#1611). |
 | [T-2209](T-2209.md) | CRD | Card screens read again on return, and their words match the rules (after T-2123, T-2138, T-2208; reviewer-money) | REQ-CRD-001, REQ-CRD-002, REQ-CRD-008, REQ-CRD-009, REQ-CRD-010 | BUILT 2026-12-25 (#1616). |
+| [T-2211](T-2211.md) | INS | Allowances and small words of the institution console (after T-2210; reviewer-money) | REQ-INS-003, REQ-INS-004 | BUILT 2026-12-25 (#1615). |

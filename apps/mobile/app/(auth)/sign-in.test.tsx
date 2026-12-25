@@ -18,8 +18,17 @@ import { createSignInModel } from './signin.model.ts';
 import { SupportProvider } from '../../src/support.ts';
 import SignInScreen, { SignInView, useSignInModel } from './sign-in.tsx';
 
-const phone = vi.hoisted(() => ({ scheme: 'light' as 'light' | 'dark' }));
-vi.mock('react-native', async (orig) => ({ ...(await orig<typeof ReactNative>()), useColorScheme: () => phone.scheme }));
+const phone = vi.hoisted(() => ({ scheme: 'light' as 'light' | 'dark', os: 'web', back: [] as (() => boolean)[] }));
+vi.mock('react-native', async (orig) => {
+  const real = await orig<typeof ReactNative>();
+  return {
+    ...real,
+    useColorScheme: () => phone.scheme,
+    Platform: { ...real.Platform, get OS() { return phone.os; } },
+    // The phone's own back: the newest listener that answers true takes the press.
+    BackHandler: { addEventListener: (_: string, l: () => boolean) => (phone.back.push(l), { remove: () => void phone.back.splice(phone.back.indexOf(l), 1) }) },
+  };
+});
 
 // Spy on the factory (the real one still runs) to see what the screen's hook hands the model.
 vi.mock('./signin.model.ts', async (orig) => {
@@ -157,6 +166,29 @@ describe('the device name on the sign-in model (T-1254)', () => {
     expect(deps.browser).toBe(browser);
     expect(deps.social).toBe(social);
     expect('browser' in mount(fakeDevice({ platform: 'web' }), undefined, undefined, social)).toBe(false);
+  });
+
+  it('the model ends an unused session with the app\'s sign-out call (T-2202)', async () => {
+    const signOut = vi.fn(async () => undefined);
+    vi.mocked(createSignInModel).mockClear();
+    const Probe = () => (useSignInModel(), null);
+    render(
+      <DeviceProvider value={fakeDevice({ platform: 'web' })}>
+        <ApiProvider value={{ auth: api, legal: {}, recipientProfile: {}, status: { get: async () => ({}) }, session: { signOut } } as unknown as Api}>
+          <AuthenticatorProvider value={fakeAuthenticator()}>
+            <SessionProvider value={memorySession('test-install')}>
+              <RouterProvider value={memoryRouter()}>
+                <ConsentGateProvider value={createConsentGate()}>
+                  <Probe />
+                </ConsentGateProvider>
+              </RouterProvider>
+            </SessionProvider>
+          </AuthenticatorProvider>
+        </ApiProvider>
+      </DeviceProvider>,
+    );
+    await vi.mocked(createSignInModel).mock.calls.at(-1)![0].endSession!('rt-unused');
+    expect(signOut).toHaveBeenCalledWith('rt-unused', expect.any(AbortSignal));
   });
 
   it('on web there is no model name, so the model gets no deviceName key at all', () => {
@@ -340,5 +372,55 @@ describe('the Emergency link (T-2137, TST-UX-001)', () => {
       await act(async () => model.store.patch({ mode }));
       expect(screen.queryByTestId('signin-emergency'), mode).toBeNull();
     }
+  });
+});
+
+describe('the words about a hold stay until Continue (T-2202, TST-AUTH-003)', () => {
+  const restricted: AuthApi = { ...api, authenticatePasskey: async ({ response }) => (response ? { tokens: { accessToken: 'a', refreshToken: 'r', accessExpiresAt: '2030-01-01T00:00:00Z', restrictedUntil: '2030-01-01T00:00:00Z' } } : { options: {} as Record<string, never> }) };
+  async function signedIn(locale: Locale, auth: AuthApi = restricted) {
+    cleanup();
+    const router = memoryRouter('/(auth)/sign-in');
+    const model = createSignInModel({ api: auth, authenticator: fakeAuthenticator(), session: memorySession('test-install'), router, now: () => new Date(), locale });
+    render(
+      <LocaleProvider value={locale}>
+        <SignInView model={model} onEmergency={() => undefined} />
+      </LocaleProvider>,
+    );
+    await act(async () => model.signInWithPasskey());
+    return { model, router };
+  }
+
+  it.each(['en', 'he'] as const)('shows the words and Continue, with no other way off but Emergency (%s)', async (locale) => {
+    const { router } = await signedIn(locale);
+    expect(screen.getByTestId('recovery-hold').textContent).toContain(COPY[locale]['verify.recoveryHold']);
+    expect(screen.getAllByRole('button').map((b) => b.getAttribute('data-testid'))).toEqual(['hold-continue', 'signin-emergency']);
+    expect(screen.getByRole('button', { name: COPY[locale]['common.continue'] })).toBe(screen.getByTestId('hold-continue'));
+    expect(router.history).toEqual(['/(auth)/sign-in']);
+    await act(async () => void fireEvent.click(screen.getByTestId('hold-continue')));
+    expect(router.current()).toBe('/');
+  });
+
+  it('says that connected assistants were disconnected, in both languages', () => {
+    expect(COPY.en['verify.recoveryHold']).toMatch(/connected assistants were disconnected/i);
+    expect(COPY.he['verify.recoveryHold']).toMatch(/עוזרים.*נותקו/);
+  });
+
+  it('Back does not skip them: the phone\'s back is taken while they show, and only then', async () => {
+    phone.os = 'android';
+    try {
+      const { model, router } = await signedIn('en');
+      expect(phone.back.at(-1)?.()).toBe(true);
+      expect(screen.getByTestId('recovery-hold')).toBeTruthy();
+      expect(router.history).toEqual(['/(auth)/sign-in']);
+      await act(async () => model.backToPasskey());
+      expect(phone.back).toEqual([]);
+      await signedIn('en', api);
+      expect(phone.back).toEqual([]);
+    } finally {
+      phone.os = 'web';
+      phone.back.length = 0;
+    }
+    await signedIn('en');
+    expect(phone.back).toEqual([]);
   });
 });
