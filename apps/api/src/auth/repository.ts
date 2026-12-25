@@ -2,6 +2,7 @@
 // identity.device). The interface is what the Postgres implementation must satisfy; the in-memory
 // implementation backs unit tests and the preview simulators. PII fields are kept to what REQ-AUTH
 // needs (constitution art. 9); the phone is stored once, as E.164.
+import { createHash } from 'node:crypto';
 import { DomainError } from '@zuz/domain';
 import { credentialIdHint } from '../admin/staff-passkeys.ts';
 import { sha256Url } from '../crypto/hash.ts';
@@ -186,6 +187,22 @@ export interface FlowToken {
   refreshTokenSealed: Uint8Array;
 }
 
+/** An Apple token whose revocation has no answer yet (T-2169). `origin` says which column it was sealed for and which keys it goes out under. */
+export interface PendingRevocation {
+  partyId: string;
+  refreshTokenSealed: Uint8Array;
+  origin: 'closure' | 'link' | 'flow';
+}
+/** One a worker took; `tries` counts the worker's tries, this one included. */
+export type DueRevocation = PendingRevocation & { tries: number };
+
+/** The wait before each try of the worker, the first counted from the call that got no answer and each next from the try before (T-2169). */
+export const REVOCATION_WAITS_MS = [10 * 60_000, 60 * 60_000, 6 * 60 * 60_000] as const;
+/** When the try after `tries` of them is due. */
+export const nextRevocationTry = (now: string, tries: number): string => new Date(Date.parse(now) + (REVOCATION_WAITS_MS[tries] ?? REVOCATION_WAITS_MS[2])).toISOString();
+/** The key of a kept token: one per link, since a sealed token is new at every link. */
+export const revocationKey = (sealed: Uint8Array): string => createHash('sha256').update(sealed).digest('hex');
+
 export interface IdentityRepository {
   findUserByPhone(phone: string): Promise<UserAccount | undefined>;
   findUser(partyId: string): Promise<UserAccount | undefined>;
@@ -347,6 +364,13 @@ export interface IdentityRepository {
   /** Removes up to `limit` flows that hold a token and whose code has expired, whoever's, each for exactly one caller, who revokes it (T-1918). */
   takeStaleFlowTokens(now: string, limit: number): Promise<readonly FlowToken[]>;
 
+  /** Keeps a token for a new try, due `REVOCATION_WAITS_MS[0]` after `now`; one that is kept already stays as it is (T-2169). */
+  keepRevocation(r: PendingRevocation, now: string): Promise<void>;
+  /** Takes up to `limit` that are due, each for exactly one caller: counts the try and sets when the next one is due (T-2169). */
+  takeDueRevocations(now: string, limit: number): Promise<readonly DueRevocation[]>;
+  /** Removes a kept token, its revocation being finished with; true when there was one (T-2169). */
+  dropRevocation(refreshTokenSealed: Uint8Array): Promise<boolean>;
+
   /** The member linked to this IdP subject, if any. */
   findSocialLink(provider: FederatedLinkProvider, subject: string): Promise<string | undefined>;
   /** The providers the member is linked to, `apple` before `google`. */
@@ -393,6 +417,7 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   private readonly federatedLinks = new Map<string, string>(); // `${partyId}|${provider}` -> subject
   private readonly federatedTokens = new Map<string, Uint8Array>();
   private readonly socialFlows = new Map<string, SocialFlowRow>();
+  private readonly revocations = new Map<string, DueRevocation & { nextTryAt: string }>();
   /**
    * The undo log of the transaction this object is bound to (T-1238). Set only on the object `withTransaction` derives, so only writes
    * made through it are undone on failure; a write another caller makes meanwhile is not touched (unless it is to the same key).
@@ -691,6 +716,21 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   }
   async takeStaleFlowTokens(now: string, limit: number) {
     return this.removeFlows([...this.socialFlows.values()].filter((row) => row.code?.refreshTokenSealed && row.code.expiresAt <= now).slice(0, limit));
+  }
+  async keepRevocation({ partyId, refreshTokenSealed, origin }: PendingRevocation, now: string) {
+    const key = revocationKey(refreshTokenSealed);
+    if (!this.revocations.has(key)) this.put(this.revocations, key, { partyId, origin, refreshTokenSealed: Uint8Array.from(refreshTokenSealed), tries: 0, nextTryAt: nextRevocationTry(now, 0) });
+  }
+  async takeDueRevocations(now: string, limit: number) {
+    const due = [...this.revocations].filter(([, r]) => r.nextTryAt <= now).sort(([, a], [, b]) => a.nextTryAt.localeCompare(b.nextTryAt)).slice(0, limit);
+    return due.map(([key, { nextTryAt: _, ...row }]) => {
+      const taken = { ...row, tries: row.tries + 1 };
+      this.put(this.revocations, key, { ...taken, nextTryAt: nextRevocationTry(now, taken.tries) });
+      return taken;
+    });
+  }
+  async dropRevocation(refreshTokenSealed: Uint8Array) {
+    return this.del(this.revocations, revocationKey(refreshTokenSealed));
   }
   private removeFlows(rows: readonly SocialFlowRow[]): FlowToken[] {
     for (const row of rows) this.del(this.socialFlows, row.flow.flowId);

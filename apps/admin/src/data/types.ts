@@ -175,11 +175,15 @@ export interface StaffGrantRow {
   requestedBy: string;
   status: 'pending' | 'awaiting_second_approval' | 'approved' | 'rejected' | 'expired';
   expiresAt: string;
+  /** The asker said the role may leave the institution with no active admin (T-2155). */
+  leavesNoAdmin?: boolean | undefined;
 }
 export interface AddStaffInput {
   partyId: string;
   role: InstitutionStaffRole;
   reason: string;
+  /** Go ahead although the institution is left with no active admin (T-2155). */
+  leavesNoAdmin?: boolean | undefined;
 }
 
 export interface DepositInput {
@@ -535,8 +539,8 @@ export interface AdminData {
   getInstitution(id: string, by: AdminActor): Promise<InstitutionDetail | undefined>;
   /** Zuz admins (T-1801): `staff` applies at once and `finance` or `admin` answers a grant; the same key answers the same grant. */
   assignInstitutionStaff(institutionId: string, input: AddStaffInput, key: string, by: AdminActor, now: Date): Promise<{ staff?: InstitutionStaffRow; grant?: StaffGrantRow }>;
-  /** Removing someone already removed succeeds. */
-  removeInstitutionStaff(institutionId: string, partyId: string, reason: string, by: AdminActor, now: Date): Promise<void>;
+  /** Removing someone already removed succeeds. The only active admin is removed only with `leavesNoAdmin` (T-2155). */
+  removeInstitutionStaff(institutionId: string, partyId: string, reason: string, by: AdminActor, now: Date, leavesNoAdmin?: boolean): Promise<void>;
   /** Ends their institution sign-in link and every session of theirs (T-1817); `unlinked` is false when the link had ended before. */
   unlinkInstitutionStaffSso(institutionId: string, partyId: string, reason: string, by: AdminActor, now: Date): Promise<{ unlinked: boolean; sessionsRevoked: number }>;
   /** An admin other than the asker; `applied` is false while the grant still needs another approval. */

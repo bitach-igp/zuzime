@@ -65,6 +65,8 @@ const idp = () => host.simulators['federated-idp'];
 const count = async (sql: string, params: unknown[] = []) => Number((await raw.query<{ n: string }>(sql, params)).rows[0]!.n);
 const flowsOf = (partyId: string) => count('select count(*) as n from identity.social_flow where party_id = $1', [partyId]);
 const cases = async (partyId: string) => (await raw.query<{ dedupe_key: string; status: string; payload: { failure: string } }>(`select dedupe_key, status, payload from ops.case where kind = 'apple_revoke_failed' and payload->>'partyId' = $1 order by opened_at, id`, [partyId])).rows;
+/** The tokens of a member that wait for a new try (T-2169). */
+const kept = (partyId: string) => count('select count(*) as n from identity.social_revocation where party_id = $1', [partyId]);
 const events = async (partyId: string) => (await app.services.authEvents.list(partyId)).filter((e) => e.type.startsWith('sign_in_method_'));
 const linksOf = (partyId: string) => app.services.identity.listSocialLinks(partyId);
 /** An answer without its trace id: what a caller can tell one refusal from another by. */
@@ -283,7 +285,7 @@ describe('refusals (T-1918, TST-AUTH-013)', () => {
 });
 
 describe('the Apple token of a link that is not made is revoked (T-1918, TST-AUTH-005)', () => {
-  it('refused at the completion: revoked once, and a failed revoke leaves one open case and the same answer', async () => {
+  it('refused at the completion: revoked once, and an unanswered revoke keeps the token, with the same answer', async () => {
     const [m, unlucky] = [await member(), await member()];
     const [c, d] = [await m.app.code('apple', m.name), await unlucky.app.code('apple', unlucky.name)];
     await hold(m.partyId);
@@ -291,12 +293,10 @@ describe('the Apple token of a link that is not made is revoked (T-1918, TST-AUT
     const revokes = watchRevokes();
     expect(await m.app.complete(c)).toMatchObject(answer(403, 'RECOVERY_HOLD'));
     expect(revokes.asked).toEqual([{ token: `rt_apple_${m.name}`, key: expect.stringMatching(/^link:[0-9a-f]{64}:apple-revoke$/), open: 0 }]);
-    expect((await cases(m.partyId)).map((x) => x.status)).toEqual(['resolved']);
-    revokes.spy.mockRejectedValueOnce(new FederatedIdPError('PROVIDER_UNAVAILABLE', `down: rt_apple_${unlucky.name}`));
+    expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 0]);
+    revokes.spy.mockRejectedValue(new FederatedIdPError('PROVIDER_UNAVAILABLE', `down: rt_apple_${unlucky.name}`));
     expect(await unlucky.app.complete(d)).toMatchObject(answer(403, 'RECOVERY_HOLD'));
-    const left = await cases(unlucky.partyId);
-    expect(left.map((x) => x.status)).toEqual(['open']);
-    expect(JSON.stringify(left)).not.toContain(unlucky.name);
+    expect([await cases(unlucky.partyId), await kept(unlucky.partyId)]).toEqual([[], 1]);
   });
 
   it('left behind by its member: the next link start of any member revokes it once its code has expired, and not before', async () => {
@@ -310,7 +310,7 @@ describe('the Apple token of a link that is not made is revoked (T-1918, TST-AUT
     await next.app.started('google');
     expect(revokes.asked).toMatchObject([{ token: `rt_apple_${m.name}`, open: 0 }]);
     expect(await flowsOf(m.partyId)).toBe(0);
-    expect((await cases(m.partyId)).map((x) => x.status)).toEqual(['resolved']);
+    expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 0]);
   });
 
   it('ended by a recovery or by a closure', async () => {
@@ -321,13 +321,13 @@ describe('the Apple token of a link that is not made is revoked (T-1918, TST-AUT
     await recover(m.phone);
     expect(await app.services.closure.close(leaver.partyId, now)).toMatchObject({ state: 'closed' });
     expect(revokes.asked).toMatchObject([{ token: `rt_apple_${m.name}`, open: 0 }, { token: `rt_apple_${leaver.name}`, open: 0 }]);
-    for (const who of [m, leaver]) expect((await cases(who.partyId)).map((x) => x.status)).toEqual(['resolved']);
+    for (const who of [m, leaver]) expect([await cases(who.partyId), await kept(who.partyId)]).toEqual([[], 0]);
   });
 
-  it('a stop between the end of a stored flow and the revoke leaves one open case', async () => {
+  it('a stop between the end of a stored flow and the revoke keeps its token for the worker', async () => {
     const [stale, recovered, closed, next] = [await member(), await member(), await member(), await member()];
     for (const m of [recovered, closed]) await m.app.code('apple', m.name);
-    vi.spyOn(SocialTokenRevoker.prototype, 'revokeFlow').mockResolvedValue(undefined);
+    vi.spyOn(SocialTokenRevoker.prototype, 'revokeFlow').mockResolvedValue('waiting');
     await app.services.closure.close(closed.partyId, now);
     await recover(recovered.phone);
     await stale.app.code('apple', stale.name);
@@ -335,7 +335,7 @@ describe('the Apple token of a link that is not made is revoked (T-1918, TST-AUT
     await next.app.started('google');
     for (const m of [stale, recovered, closed]) {
       expect(await flowsOf(m.partyId)).toBe(0);
-      expect((await cases(m.partyId)).map((x) => [x.status, x.payload.failure])).toEqual([['open', 'REVOKE_PENDING']]);
+      expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 1]);
     }
   });
 
@@ -355,7 +355,8 @@ describe('the Apple token of a link that is not made is revoked (T-1918, TST-AUT
     expect(await social.callback({ state: late.state, code: 'ok:late' })).toBe(`${RETURN}?error=unavailable`);
     arrive({ provider: 'apple', subject: 'apple:late', refreshToken: 'rt_apple_late' });
     await vi.waitFor(() => expect(revokes.tokens()).toEqual([`rt_apple_${m.name}`, 'rt_apple_late']));
-    await vi.waitFor(async () => expect((await cases(slow.partyId)).map((x) => x.status)).toEqual(['resolved']));
+    await vi.waitFor(async () => expect(await kept(slow.partyId)).toBe(0));
+    expect(await cases(slow.partyId)).toEqual([]);
   });
 });
 
@@ -395,11 +396,11 @@ describe('unlinking (T-1918, TST-AUTH-013)', () => {
     expect(await cases(m.partyId)).toEqual([]);
   });
 
-  it('a failed revoke opens one case and the link is gone; a case that cannot be written keeps the link for another try', async () => {
+  it('a refused revoke opens one case and the link is gone; a case that cannot be written keeps the link for another try', async () => {
     const m = await member();
     await m.app.link('apple', m.name);
     const sealed = (await app.services.identity.findFederatedToken(m.partyId, 'apple'))!;
-    const spy = vi.spyOn(idp(), 'revoke').mockRejectedValue(new FederatedIdPError('PROVIDER_UNAVAILABLE', `down: rt_apple_${m.name}`));
+    const spy = vi.spyOn(idp(), 'revoke').mockRejectedValue(new FederatedIdPError('INVALID_CODE', `refused: rt_apple_${m.name}`));
     const query = options.db.query;
     const broken = vi.spyOn(options.db, 'query').mockImplementation((t, p) => (t.includes('insert into ops.case') ? Promise.reject(new Error('connection lost')) : query(t, p)));
     expect((await m.app.unlink('apple')).status).toBe(500);
@@ -408,7 +409,24 @@ describe('unlinking (T-1918, TST-AUTH-013)', () => {
     expect((await m.app.unlink('apple')).status).toBe(204);
     expect(spy).toHaveBeenCalledTimes(2);
     expect(await linksOf(m.partyId)).toEqual([]);
-    expect(await cases(m.partyId)).toEqual([{ dedupe_key: `apple-revoke:link:${createHash('sha256').update(sealed).digest('hex')}`, status: 'open', payload: { partyId: m.partyId, provider: 'apple', failure: 'PROVIDER_UNAVAILABLE' } }]);
+    expect(await cases(m.partyId)).toEqual([{ dedupe_key: `apple-revoke:link:${createHash('sha256').update(sealed).digest('hex')}`, status: 'open', payload: { partyId: m.partyId, provider: 'apple', failure: 'INVALID_CODE', lastTriedAt: T0.toISOString() } }]);
+    expect(await kept(m.partyId)).toBe(0);
+  });
+
+  it('a revoke with no answer ends the link at once and keeps the token, with no case yet; a token that cannot be kept keeps the link (T-2169)', async () => {
+    const m = await member();
+    await m.app.link('apple', m.name);
+    const spy = vi.spyOn(idp(), 'revoke').mockRejectedValue(new FederatedIdPError('PROVIDER_UNAVAILABLE', `down: rt_apple_${m.name}`));
+    const query = options.db.query;
+    const broken = vi.spyOn(options.db, 'query').mockImplementation((t, p) => (t.includes('insert into identity.social_revocation') ? Promise.reject(new Error('connection lost')) : query(t, p)));
+    expect((await m.app.unlink('apple')).status).toBe(500);
+    expect(await linksOf(m.partyId)).toEqual(['apple']);
+    broken.mockRestore();
+    spy.mockClear();
+    expect((await m.app.unlink('apple')).status).toBe(204);
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect(await linksOf(m.partyId)).toEqual([]);
+    expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 1]);
   });
 
   it('link, remove, link again and remove again revokes two tokens under two keys, with an event for each change', async () => {
@@ -429,7 +447,7 @@ describe('unlinking (T-1918, TST-AUTH-013)', () => {
     await m.app.link('apple', m.name);
     const revokes = watchRevokes();
     const { identity } = app.services;
-    revokes.spy.mockRejectedValueOnce(new FederatedIdPError('PROVIDER_UNAVAILABLE', 'down'));
+    revokes.spy.mockRejectedValueOnce(new FederatedIdPError('INVALID_CODE', 'refused'));
     const cut = vi.spyOn(identity, 'endSocialLink').mockRejectedValue(new Error('process stopped'));
     expect((await m.app.unlink('apple')).status).toBe(500);
     expect((await cases(m.partyId)).map((x) => x.status)).toEqual(['open']);
@@ -475,14 +493,15 @@ describe('unlinking (T-1918, TST-AUTH-013)', () => {
     expect((await events(m.partyId)).filter((e) => e.type === 'sign_in_method_removed')).toHaveLength(1);
   });
 
-  it('a revoke the provider does not answer in time is a failed one', async () => {
+  it('a revoke the provider does not answer in time is one with no answer: asked three times, then kept', async () => {
     const m = await member();
     await m.app.link('apple', m.name);
-    vi.spyOn(idp(), 'revoke').mockReturnValue(new Promise(() => undefined));
+    const spy = vi.spyOn(idp(), 'revoke').mockReturnValue(new Promise(() => undefined));
     const revoker = new SocialTokenRevoker({ db: options.db, links: app.services.socialLinks, port: idp, providerWaitMs: 20 });
     const sealed = (await app.services.identity.findFederatedToken(m.partyId, 'apple'))!;
     await revoker.revokeLinked(m.partyId, sealed, now);
-    expect((await cases(m.partyId)).map((x) => [x.status, x.payload.failure])).toEqual([['open', 'PROVIDER_UNAVAILABLE']]);
+    expect(spy).toHaveBeenCalledTimes(3);
+    expect([await cases(m.partyId), await kept(m.partyId)]).toEqual([[], 1]);
   });
 });
 

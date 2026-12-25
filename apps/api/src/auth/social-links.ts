@@ -7,8 +7,7 @@
 // this service trusts its caller to have made it.
 import { DomainError } from '@zuz/domain';
 import type { PiiCipher } from '../crypto/pii.ts';
-import type { SqlClient } from '../db.ts';
-import type { FederatedLinkProvider, FlowToken, IdentityRepository } from './repository.ts';
+import type { DueRevocation, FederatedLinkProvider, FlowToken, IdentityRepository, PendingRevocation } from './repository.ts';
 
 /** The cipher's associated data: a sealed token only opens in this column. */
 export const FEDERATED_TOKEN_COLUMN = 'identity.federated_token.refresh_token_sealed';
@@ -45,12 +44,30 @@ export class SocialLinks {
   }
 
   /** Removes the flows `take` names and answers their tokens; `record` runs for each in the same transaction, so none leaves its row unrecorded (T-1918). */
-  async takeFlows(take: (tx: IdentityRepository) => Promise<readonly FlowToken[]>, record: (sql: SqlClient, token: FlowToken) => Promise<void>): Promise<readonly FlowToken[]> {
-    return this.d.identity.withTransaction(async (tx, sql) => {
+  async takeFlows(take: (tx: IdentityRepository) => Promise<readonly FlowToken[]>, record: (tx: IdentityRepository, token: FlowToken) => Promise<void>): Promise<readonly FlowToken[]> {
+    return this.d.identity.withTransaction(async (tx) => {
       const tokens = await take(tx);
-      if (sql) for (const token of tokens) await record(sql, token);
+      for (const token of tokens) await record(tx, token);
       return tokens;
     });
+  }
+
+  /** The link's sealed token, unopened; undefined when none is stored. */
+  async storedToken(partyId: string, provider: FederatedLinkProvider): Promise<Uint8Array | undefined> {
+    return this.d.identity.findFederatedToken(partyId, provider);
+  }
+
+  /** Keeps a token for a new try (T-2169). `on` as in `link`. */
+  async keepRevocation(r: PendingRevocation, now: Date, on: IdentityRepository = this.d.identity): Promise<void> {
+    await on.keepRevocation(r, now.toISOString());
+  }
+
+  async takeDueRevocations(now: Date, limit: number): Promise<readonly DueRevocation[]> {
+    return this.d.identity.takeDueRevocations(now.toISOString(), limit);
+  }
+
+  async dropRevocation(sealed: Uint8Array): Promise<void> {
+    await this.d.identity.dropRevocation(sealed);
   }
 
   /** Opens a sealed token read from the link's own row: for a caller that read it and then ended the link (T-1917). */
