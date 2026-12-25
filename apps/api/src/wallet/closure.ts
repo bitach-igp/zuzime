@@ -471,10 +471,28 @@ export class ClosureService {
 
   /**
    * The closing step after a refund that was paid by hand, with all its gates: a Close asked for before the member's latest account recovery
-   * leaves the account open. A second run of it posts nothing.
+   * leaves the account open, and so does an account that was used since the payment was recorded. A second run of it posts nothing.
    */
   async closeByHand(refund: Transfer, now: Date): Promise<void> {
-    await this.settle(refund.fromPartyId!, now, refund);
+    await this.settle(refund.fromPartyId!, now, refund, false, true);
+  }
+
+  /**
+   * T-2134: whether the member's account was used since this refund was settled: a posting on an account of theirs, or an event of a transfer
+   * from or to them, that came after it and is not of a refund of their closure. Ordered by the ids of the settle's own posting and event.
+   */
+  private async usedSince(tx: SqlClient, refund: Transfer): Promise<boolean> {
+    const r = await tx.query(
+      `select 1 from ledger.account a join ledger.posting p on p.account_id = a.id join ledger.journal j on j.id = p.journal_id left join ops.transfer t on t.id = j.transfer_id
+        where a.owner_party_id = $1 and coalesce(t.idempotency_key, '') not like $2
+          and p.id > (select max(s.id) from ledger.posting s join ledger.journal sj on sj.id = s.journal_id where sj.idempotency_key = $3)
+       union all
+       select 1 from ops.transfer t join ops.transfer_event e on e.transfer_id = t.id
+        where (t.from_party_id = $1 or t.to_party_id = $1) and t.idempotency_key not like $2 and e.id > (select max(id) from ops.transfer_event where transfer_id = $4)
+       limit 1`,
+      [refund.fromPartyId, `${closureRefundPrefix(refund.fromPartyId!)}%`, refundSettleKey(refund.idempotencyKey), refund.id],
+    );
+    return r.rows.length > 0;
   }
 
   private async readRefund(refundId: string): Promise<Refund> {
@@ -812,13 +830,13 @@ export class ClosureService {
    *
    * `followed` (T-2014) is the refund that the worker settled, or the oldest that the member's read found under way: a closing that is not the member's
    * Close. Under the user row, which a recovery takes before it writes its hold, a recovery since that refund was made leaves the account open, also
-   * after its hold. `byWorker` is for the audit entry alone.
+   * after its hold. `byWorker` is for the audit entry alone. `byHand` (T-2134): `followed` was paid by hand, and an account used since stays open.
    *
    * Why the pair is race-free: a start that reaches the bank holds `for share` on the member's row from before its bank call until the call's
    * outcome is written, and its leg row (or ref) is written before that. If it commits first, step 2 or 3 sees its ref or unended leg and blocks.
    * If this commit comes first, the start's `for share` read sees `closed` and refuses before any bank call (T-1336).
    */
-  private async settle(partyId: string, now: Date, followed?: Transfer, byWorker = false): Promise<ClosureView> {
+  private async settle(partyId: string, now: Date, followed?: Transfer, byWorker = false, byHand = false): Promise<ClosureView> {
     const refunds = await this.refundTransfers(partyId);
     if (refunds.some(isOpen)) return this.view(partyId, 'refunding', now);
     const found = await this.balances(partyId);
@@ -836,6 +854,7 @@ export class ClosureService {
         if (!row) throw new DomainError('NOT_FOUND', 'Account not found');
         if (row.status === 'closed') return 'already';
         if (followed && (await this.recoveredSince(tx, followed))) return 'left_open';
+        if (followed && byHand && (await this.usedSince(tx, followed))) return 'left_open';
         const held = await this.adminSeat(tx, partyId, ' for share');
         if (held && held !== seat) return 'left_open';
         if (held && !(await otherActiveAdmins(tx, held, partyId))) return 'last_admin';
@@ -1059,7 +1078,7 @@ export class ClosureService {
    * from the instrument; its refunds so far, under every key of the load, are counted on both sides. A load is refunded once: only one whose
    * refunds were all cancelled, never sent, or ended by finance with the amount back in the wallet (T-2133), is refunded again, under its key
    * with the next number. A load with a journal out of force is left out
-   * (T-2013): a correction gave its money back.
+   * (T-2013): a correction gave its money back. So is one with a refund returned by hand that the provider may still pay (T-2134).
    */
   private async refundableLoads(partyId: string, currency: Currency): Promise<RefundableLoad[]> {
     const r = await this.d.db.query<{ id: string; amount_minor: string; currency: Currency; received_minor: string | null; fx_rate_id: string | null; fx_rate_version: number | null; fx_rate_scaled: string | null; refunded: string; refunded_source: string; tries: number; final: boolean }>(
@@ -1079,8 +1098,9 @@ export class ClosureService {
     );
     const open = r.rows.filter((x) => !x.final);
     const corrected = await this.corrected(open.map((x) => x.id));
+    const payable = await this.returnedStillPayable(partyId, open.map((x) => x.id));
     return open
-      .filter((x) => !corrected.has(x.id))
+      .filter((x) => !corrected.has(x.id) && !payable.has(x.id))
       .map((x): RefundableLoad => {
         const credited = BigInt(x.received_minor ?? x.amount_minor);
         const first = refundKey(partyId, x.id);
@@ -1089,6 +1109,29 @@ export class ClosureService {
         return { ...base, converted: { credited, paid: money(BigInt(x.amount_minor), x.currency), paidRemaining: BigInt(x.amount_minor) - BigInt(x.refunded_source), rateId: x.fx_rate_id, rateVersion: x.fx_rate_version, rateScaled: BigInt(x.fx_rate_scaled) } };
       })
       .filter((l) => l.refundable > 0n);
+  }
+
+  /**
+   * T-2134: those of these loads with a refund returned by hand that holds a provider reference not read as `failed`, such as one kept after
+   * finance's approval by a call that was in flight. It asks the provider, so no lock or transaction is held.
+   */
+  private async returnedStillPayable(partyId: string, loadIds: readonly string[]): Promise<Set<string>> {
+    const r = await this.d.db.query<{ id: string; key: string }>(
+      `select f.id, f.idempotency_key as key from ops.transfer f where f.from_party_id = $1 and f.kind = 'refund' and f.idempotency_key like $2
+          and exists (select 1 from ledger.journal n where n.transfer_id = f.id and n.kind = 'reversal' and n.metadata->>'byHand' = 'true')
+          and exists (select 1 from ops.external_ref x where x.entity_type = 'refund' and x.entity_id = f.id)`,
+      [partyId, `${closureRefundPrefix(partyId)}%`],
+    );
+    const out = new Set<string>();
+    for (const refund of r.rows) {
+      const load = loadOfRefund(refund.key);
+      if (!loadIds.includes(load) || out.has(load)) continue;
+      await this.byHandReferences(refund.id).catch((e: unknown) => {
+        if (!(e instanceof DomainError) || e.code !== 'IDEMPOTENCY_CONFLICT') throw e;
+        out.add(load);
+      });
+    }
+    return out;
   }
 
   /** The member's closure refunds, without the cancelled ones: those were never sent. */

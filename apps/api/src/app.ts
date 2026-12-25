@@ -78,6 +78,7 @@ import { memberActivityHandlers } from './oauth/activity.ts';
 import { caseHandlers, OpsCases } from './admin/cases.ts';
 import { adminAddonOrderHandlers, AdminAddonOrderReads } from './admin/addon-orders.ts';
 import { adminAddonResolutionHandlers, AddonResolutions } from './admin/addon-resolution.ts';
+import { adminClosureRefundHandlers, ClosureRefunds } from './admin/closure-refunds.ts';
 import { InstitutionAdmin, institutionAdminHandlers } from './admin/institutions.ts';
 import { InstitutionApplications, applicationHandlers } from './institutions/application.ts';
 import { dashboardHandlers, InstitutionDashboard } from './institutions/dashboard.ts';
@@ -669,6 +670,7 @@ export function createApp(o: AppOptions): App {
     ...priceRuleHandlers(new PriceRules(o.db, s.approvals, s.audit)),
     ...adminAddonOrderHandlers(new AdminAddonOrderReads(o.db, o.market)),
     ...adminAddonResolutionHandlers(new AddonResolutions({ db: o.db, approvals: s.approvals, audit: s.audit, orders: s.orders, pii: s.pii, market: o.market })),
+    ...adminClosureRefundHandlers(new ClosureRefunds({ db: o.db, approvals: s.approvals, audit: s.audit, closure: s.closure, transfers: s.transfers, market: o.market })),
     ...planCatalogueHandlers(s.planCatalogue),
     ...funderInviteHandlers(s.funderInvites),
     ...fundingLinkInviteHandlers(s.fundingLinkInvites),

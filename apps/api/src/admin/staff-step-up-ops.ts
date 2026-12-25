@@ -32,6 +32,8 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'rejectAdminRiskTier',
   'approveAdminAddonResolution',
   'rejectAdminAddonResolution',
+  'approveAdminClosureRefundResolution',
+  'rejectAdminClosureRefundResolution',
   // The two-person proposals and the decisions on them.
   'proposeFlagFlip',
   'proposeAdminFxRate',
@@ -48,6 +50,7 @@ export const STAFF_STEP_UP_OPS: readonly string[] = [
   'proposeAdminCreditLimit',
   'proposeAdminRiskTier',
   'proposeAdminAddonResolution',
+  'proposeAdminClosureRefundResolution',
   'decideAdminKyb',
   'recordAdminPayoutAccount',
   'decideAdminQualification',
