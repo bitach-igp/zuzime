@@ -57,9 +57,13 @@ export async function price(d: PricingDeps, input: LoadInput, now: Date, workflo
 
 const unusableQuote = (quoteId: string): DomainError => new DomainError('QUOTE_EXPIRED', 'This quote is no longer available; get a fresh one', { quoteId });
 
+/** `spent_key` of a quote refused to a load: shorter than any Idempotency-Key, so it names none. */
+const REFUSED = 'refused';
+
 /**
  * The price of the load quote the payer accepted (T-2059): theirs, for this member, amount and purse, live, and not charged by another load.
- * `claimQuote` spends it with the transfer's insert.
+ * `claimQuote` spends it with the transfer's insert. A refusal spends it too (T-2060): another request under this key, which looked while the
+ * quote still stood, must not charge it after the payer was told it is gone.
  */
 async function quotedPrice(db: Database, input: LoadInput, purse: Currency, workflowId: string, now: Date): Promise<TransferConversion> {
   const quoteId = input.quoteId!;
@@ -69,7 +73,11 @@ async function quotedPrice(db: Database, input: LoadInput, purse: Currency, work
         and expires_at >= $7 and (spent_key is null or spent_key = $8)`,
     [quoteId, input.payerPartyId, input.memberPartyId, input.amount.minor.toString(), input.amount.currency, purse, now, workflowId],
   )).rows[0];
-  if (!q) throw unusableQuote(quoteId);
+  if (!q) {
+    // The payer's own quote only. It waits for a claim in progress, and then leaves that claim standing.
+    await db.query('update ops.fx_quote set spent_key = $3, spent_at = $4 where id = $1 and party_id = $2 and spent_key is null', [quoteId, input.payerPartyId, REFUSED, now]);
+    throw unusableQuote(quoteId);
+  }
   return { received: money(BigInt(q.total_minor), q.to_currency), rateId: q.rate_id, rateVersion: q.rate_version, rateScaled: BigInt(q.rate_scaled), markupBps: BigInt(q.markup_bps) };
 }
 
@@ -82,6 +90,11 @@ export const claimQuote = (quoteId: string, workflowId: string, now: Date) => as
 /** Whether this load's key is the one that spent the quote: a replay that names another quote names another load. */
 export async function quoteSpentBy(db: Database, quoteId: string, workflowId: string): Promise<boolean> {
   return (await db.query('select 1 from ops.fx_quote where id = $1 and spent_key = $2', [quoteId, workflowId])).rowCount > 0;
+}
+
+/** Whether this load's key spent a load quote of the payer's: a repeat that names none names another load (T-2060). */
+export async function loadedByQuote(db: Database, payerPartyId: string, workflowId: string): Promise<boolean> {
+  return (await db.query('select 1 from ops.fx_quote where party_id = $1 and spent_key = $2 and load_member_party_id is not null', [payerPartyId, workflowId])).rowCount > 0;
 }
 
 /**

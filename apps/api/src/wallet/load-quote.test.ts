@@ -125,7 +125,7 @@ describe('the shown markup and total are the charged ones', () => {
   });
 
   it('a quote refused to a load makes no transfer afterwards, under that key or another', async () => {
-    const q = await quoted('q-void');
+    const q = await quoted('q-refused');
     expect((await load({ quoteId: q.quoteId }, 'load-void', later(31_000))).body).toMatchObject({ code: 'QUOTE_EXPIRED' });
     // A request of the same key that looked at its clock before the quote expired.
     expect((await load({ quoteId: q.quoteId }, 'load-void')).body).toMatchObject({ code: 'QUOTE_EXPIRED' });

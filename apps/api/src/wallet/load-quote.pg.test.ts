@@ -132,9 +132,11 @@ run('TST-WAL-006: loads that share a quote take turns on real Postgres (T-2060)'
     const r = await round();
     const key = r.key();
     const [a, b] = await inTurn(CLAIM, { key, now: NOW, input: r.input }, { key, now: AFTER, input: r.input });
-    expect(a.code).toBeUndefined();
-    expect(b.code).toBeUndefined();
-    expect(b.value?.transfer.id).toBe(a.value?.transfer.id);
+    // Once the claim commits both go on together, so either may meet the load mid-step (409 IDEMPOTENCY_CONFLICT): never a quote's refusal.
+    for (const code of [a.code, b.code]) expect([undefined, 'IDEMPOTENCY_CONFLICT']).toContain(code);
+    const again = await runLoad(service(appDb), r.input, key, AFTER);
+    expect(again.transfer.state).toBe('settled');
+    for (const seen of [a.value, b.value]) if (seen) expect(seen.transfer.id).toBe(again.transfer.id);
     expect(await r.made()).toEqual([key]);
   });
 
