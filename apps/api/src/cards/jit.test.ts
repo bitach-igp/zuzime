@@ -15,7 +15,7 @@ import { CARD_SPEND_ENTITLEMENT, DECISION_BUDGET_MS, firstSpendLimitHit, holdKey
 import { endAgentPurchasesFor } from '../intents/purchase-end.ts';
 import { AGENT_PURCHASE_ACTION, agentGrantIdFor } from '../intents/service.ts';
 import { provisionAuthorisationSystemAccounts } from '../ledger/accounts.ts';
-import { HOLD_RELEASE_MS } from './settlement.ts';
+import { endKey, HOLD_RELEASE_MS, lateKey } from './settlement.ts';
 import { controlsToWire, DEFAULT_VIRTUAL_CONTROLS } from './service.ts';
 
 let db: TestDatabase;
@@ -867,6 +867,17 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
   const at = (ms: number) => new Date(N.getTime() + ms);
   const LIM = 'LIMIT_EXCEEDED';
 
+  /** What an approved ledger correction posts: of the authorisation's hold, or of the journal under `key`. */
+  const correct = async (authId: string, key = holdKey(authId)) => {
+    const target = (await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [key])).rows[0]!;
+    return app.services.ledger.reverse(target.id, `fix:${target.id}`);
+  };
+  /** The processor's clearing event for the authorisation. */
+  const claim = async (authId: string, minor: bigint, now: Date) => {
+    const signed = sim.clear(authId, { minor, currency: 'ILS' });
+    expect((await dispatch(app, { method: 'POST', url: '/v1/hooks/card-issuing', headers: signed.headers, rawBody: signed.rawBody, now })).status).toBe(200);
+  };
+
   async function member(limits: { daily?: bigint; monthly?: bigint }) {
     const party = uuidv7(NOW);
     const s = await app.services.kyc.start(party, 'T2', `kyc:${party}`, NOW);
@@ -974,8 +985,9 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
     expect(log).toEqual([]);
   });
 
-  // The limits count what was approved in the window. What ends a hold later moves the money and never the count, on one card or on two.
-  it.each([['on one card', false], ['after the card is replaced', true]])('a smaller clearing, a release and a correction give the money back and leave the count: %s', async (_name, replaced) => {
+  // The limits count what was approved in the window. A clearing or a release moves the money and never the count; a corrected hold is in no
+  // limit (T-2170). On one card or on two.
+  it.each([['on one card', false], ['after the card is replaced', true]])('cleared, released and corrected holds side by side: all but the corrected one count: %s', async (_name, replaced) => {
     const m = await member({ monthly: 1_000n });
     const start = new Date('2026-11-02T12:00:00Z');
     const auths = [await m.spend(400n, start), await m.spend(300n, start), await m.spend(300n, start)];
@@ -987,13 +999,69 @@ describe('a replaced card keeps the spend of the cards before it (T-1777, TST-CR
     expect((await dispatch(app, { method: 'POST', url: '/v1/hooks/card-issuing', headers: cleared.headers, rawBody: cleared.rawBody, now: new Date(start.getTime() + 120_000) })).status).toBe(200);
     expect(await bal(m.purse)).toBe(99_250n);
 
-    const hold = (await db.query<{ id: string }>(`select id from ledger.journal where idempotency_key = $1`, [holdKey(auths[1]!.authId)])).rows[0]!;
-    await app.services.ledger.reverse(hold.id, `fix:${hold.id}`);
+    await correct(auths[1]!.authId);
     expect(await bal(m.purse)).toBe(99_550n);
 
     const after = new Date(start.getTime() + HOLD_RELEASE_MS + 1);
     await app.services.settlement.releaseExpired(after, 5_000);
     expect(await bal(m.purse)).toBe(99_850n);
+    // 400 cleared and 300 released are still counted.
+    expect((await m.spend(301n, after)).answer).toBe(LIM);
+    expect((await m.spend(300n, after)).answer).toBe('APPROVED');
     expect((await m.spend(1n, after)).answer).toBe(LIM);
+  });
+
+  it.each([['daily', 'on one card', false], ['daily', 'after the card is replaced', true], ['monthly', 'on one card', false], ['monthly', 'after the card is replaced', true]] as const)(
+    'a hold at the %s limit, corrected, leaves room for a second payment of the same amount: %s (TST-CRD-005, T-2170)',
+    async (window, _name, replaced) => {
+      const m = await member({ [window]: 1_000n });
+      const first = await m.spend(1_000n, N);
+      expect(first.answer).toBe('APPROVED');
+      if (replaced) await m.replace(at(60_000));
+      expect((await m.spend(1_000n, at(120_000))).answer).toBe(LIM);
+      await correct(first.authId);
+      expect((await m.spend(1_000n, at(130_000))).answer).toBe('APPROVED');
+      expect((await m.spend(1n, at(140_000))).answer).toBe(LIM);
+    },
+  );
+
+  it.each(['daily', 'monthly'] as const)('a corrected hold that is claimed late counts in the %s limit at the amount held, while that claim is in force (T-2170)', async (window) => {
+    const m = await member({ [window]: 1_000n });
+    const first = await m.spend(600n, N);
+    await correct(first.authId);
+    await claim(first.authId, 450n, at(60_000));
+    expect(await bal(m.purse)).toBe(99_550n);
+    expect((await m.spend(401n, at(120_000))).answer).toBe(LIM);
+    const undone = await correct(first.authId, lateKey(first.authId));
+    expect((await m.spend(1_000n, at(130_000))).answer).toBe('APPROVED');
+    // The claim put back in force counts the hold again.
+    await app.services.ledger.reverse(undone.id, `back:${undone.id}`);
+    const probe = await firstSpendLimitHit(db, { cardId: (await m.live()).id, pendingAccount: await app.services.accounts.memberAccount(m.party, 'pending', 'ILS'), now: at(140_000), amount: money(1n, 'ILS'), dailyLimit: money(1_600n, 'ILS') });
+    expect(probe).toBe('daily');
+  });
+
+  it('a hold whose clearing was corrected, and then the hold, was not claimed late: it is in no limit (T-2170)', async () => {
+    const m = await member({ monthly: 1_000n });
+    const first = await m.spend(1_000n, N);
+    await claim(first.authId, 1_000n, at(60_000));
+    await correct(first.authId, endKey(first.authId));
+    await correct(first.authId);
+    expect((await m.spend(1_000n, at(120_000))).answer).toBe('APPROVED');
+  });
+
+  it('a corrected hold is not one of the tries of the per-minute rule (T-2170)', async () => {
+    const m = await member({});
+    const authIds: string[] = [];
+    for (let i = 0; i < VELOCITY_LIMIT_PER_MINUTE; i++) authIds.push((await m.spend(1n, at(i))).authId);
+    expect((await m.spend(1n, at(1_000))).answer).toBe(LIM);
+    await correct(authIds[0]!);
+    expect((await m.spend(1n, at(2_000))).answer).toBe('APPROVED');
+    expect((await m.spend(1n, at(3_000))).answer).toBe(LIM);
+    // A late claim makes a corrected hold a try again, until the claim is corrected.
+    await correct(authIds[1]!);
+    await claim(authIds[1]!, 1n, at(4_000));
+    expect((await m.spend(1n, at(5_000))).answer).toBe(LIM);
+    await correct(authIds[1]!, lateKey(authIds[1]!));
+    expect((await m.spend(1n, at(6_000))).answer).toBe('APPROVED');
   });
 });
