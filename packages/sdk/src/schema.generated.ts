@@ -4039,7 +4039,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Load a member's purse by card, Apple Pay, Google Pay, ACH or a payment page
-         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused quote. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
+         * @description REQ-WAL-002/003. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Starts the LoadWorkflow keyed by the Idempotency-Key. `hosted` (T-1430) loads your own purse on the bank's payment page: it needs `funding.ach` on, `consent: true` and a readable network address (taken from the connection, never the body), and answers requires_action with `action`, the page to open; a replay under the same key returns the same page while it is pending. A payer enrolled at more than one institution names the one to pay through in `enrolmentId` (T-1780); without it the answer is 422 with `enrolmentRequired: true`. An id that is not a usable enrolment of the caller is 422 with field `enrolmentId`, whatever the reason; a replay under the same key names the same enrolment or none, and another one is 409 IDEMPOTENCY_CONFLICT. A load with `quoteId` is charged at that quote; 409 QUOTE_EXPIRED means no transfer exists or will be made under this Idempotency-Key from that quote (it may already have been used under another key), and the refusal spends the payer's own unused quote. The answer carries `quoteSpent: true` when this server has spent or voided that quote and nothing exists or will be made under this key from it; without the field, conclude neither. 422 VALIDATION_FAILED for an amount too large to store, as asked or once converted. A replay names the same `quoteId`: another one, or none, is 409 IDEMPOTENCY_CONFLICT.
          */
         readonly post: operations["createLoad"];
         readonly delete?: never;
@@ -6904,6 +6904,11 @@ export interface components {
             readonly markup: components["schemas"]["Money"];
             readonly markupBps: number;
             /**
+             * Format: uuid
+             * @description A load quote only, also on replay: the member it was priced for, in lower case. Absent on a conversion's quote (and from an older server)
+             */
+            readonly memberPartyId?: string;
+            /**
              * Format: date-time
              * @description When the server priced the quote (T-0533). The lock lasts expiresAt − quotedAt; a client counts that down from when the quote arrived, never against its own clock, which may be off by any amount.
              */
@@ -8175,6 +8180,8 @@ export interface components {
             }[];
             /** @description INSUFFICIENT_FUNDS on an allowance run: what this run needs */
             readonly needed?: components["schemas"]["Money"];
+            /** @description QUOTE_EXPIRED on createLoad: true when this server has spent or voided the quote, and nothing exists or will be made under this Idempotency-Key from it. Absent: not known */
+            readonly quoteSpent?: boolean;
             /** @description FEATURE_OFF on listMyPerDiems: true when a per-diem send of the caller, in any state, was created in the last 24 hours. Absent: not known (REQ-PAY-005) */
             readonly recentPerDiemSends?: boolean;
             /** @description INSUFFICIENT_FUNDS on an allowance run: what runs already started still owe */

@@ -38,6 +38,7 @@ import type { TransferService, Transfer } from '../transfers/service.ts';
 import type { TransferState } from '../transfers/state-machine.ts';
 import { requireWalletOn } from '../wallet/flag.ts';
 import type { LoadService, LoadView } from '../wallet/loads.ts';
+import { AGENT_PURCHASE_ACTION } from './purchase-end.ts';
 
 export const INTENT_TTL_MS = 24 * 3_600_000;
 const INTENT_KEY_PREFIX = 'intent:';
@@ -110,9 +111,9 @@ interface Row {
  * Agent purchases (T-0406, REQ-CRD-008). A processor-side agentic token has no MCP grant, so its
  * intents carry a stable id derived from the token until the agentic-token grant model lands in the
  * ports; `kind` stays `limit_change` (the one-off exception to a card control) because the intent
- * table's kinds are fixed by migration. The payload's `action` tells the two apart.
+ * table's kinds are fixed by migration. The payload's `action` tells the two apart. An account recovery ends them (`purchase-end.ts`).
  */
-export const AGENT_PURCHASE_ACTION = 'agent_purchase';
+export { AGENT_PURCHASE_ACTION };
 /** How long an approved purchase stays usable by the retrying agent. */
 export const AGENT_PURCHASE_APPROVAL_TTL_MS = 60 * 60_000;
 
@@ -320,20 +321,24 @@ export class IntentService {
 
   /**
    * Spends an approval for one authorisation, in one conditional update: of two racing authorisations exactly one gets true. The same
-   * authorisation asking again gets true (it already holds the approval); a second authorisation needs a new approval.
+   * authorisation asking again gets true (it already holds the approval); a second authorisation needs a new approval. The update reads the
+   * status too: one that is no longer approved (an account recovery ends it) is not taken.
    */
   async consumeAgentPurchase(intentId: string, authId: string): Promise<boolean> {
     const r = await this.db.query(
       `update agent.pending_intent set payload = payload || jsonb_build_object('consumedAuthId', $2::text)
-        where id = $1 and (payload->>'consumedAuthId' is null or payload->>'consumedAuthId' = $2)`,
+        where id = $1 and status = 'approved' and (payload->>'consumedAuthId' is null or payload->>'consumedAuthId' = $2)`,
       [intentId, authId],
     );
     return r.rowCount > 0;
   }
 
-  /** Gives the approval back when the hold it was spent for was refused: only the authorisation that spent it can. */
+  /**
+   * Gives the approval back when the hold it was spent for was refused: only the authorisation that spent it can. One that an account
+   * recovery found spent stays with that authorisation.
+   */
   async releaseAgentPurchase(intentId: string, authId: string): Promise<void> {
-    await this.db.query(`update agent.pending_intent set payload = payload - 'consumedAuthId' where id = $1 and payload->>'consumedAuthId' = $2`, [intentId, authId]);
+    await this.db.query(`update agent.pending_intent set payload = payload - 'consumedAuthId' where id = $1 and payload->>'consumedAuthId' = $2 and payload->>'keptAtRecovery' is null`, [intentId, authId]);
   }
 
   /**

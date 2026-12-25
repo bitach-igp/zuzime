@@ -3,12 +3,14 @@
 // no agent grants. THR-01 (SIM swap) is the threat this answers.
 // T-1917 (REQ-AUTH-013): it also ends the Apple and Google links, so the new passkey is the only way in; the hold also stops linking one (T-1918).
 // T-1991 (REQ-AGT-008): it ends the member's assistants too; the member lets each in again after the hold.
+// T-2126 (REQ-CRD-008): it ends their card purchases too, pending or approved and unused; a purchase then needs a new proposal and approval.
 // T-2008: it clears the push token of every device of the account; a device registers its own again after its sign-in.
 // T-2122 (REQ-CRD-004/005): in the hold no card is unfrozen and no card limit is raised.
 import { DomainError } from '@zuz/domain';
 import type { Clock, NotifyPort, PasskeyRegistrationOptions, PasskeyRegistrationResponse } from '@zuz/ports';
 import type { SqlClient } from '../db.ts';
 import type { Principal } from '../http.ts';
+import { endAgentPurchasesFor } from '../intents/purchase-end.ts';
 import { memberLanguageWithin } from '../notify/language.ts';
 import { endGrantsFor } from '../oauth/grants.ts';
 import type { OtpService } from './otp.ts';
@@ -95,7 +97,8 @@ export class RecoveryService {
    * Lock order (closure.ts holds the whole list): the `identity.otp_session` row, the `identity.user_account` row `for update`, then that
    * member's session and passkey rows, the Apple and Google link rows of `ops.external_ref` with their `identity.federated_token` rows,
    * their `identity.social_flow` rows, the new `ops.case` row of each revoke (a key of its own token only),
-   * the member's `agent.grant` rows (T-1991), the new passkey row, and the member's device rows (T-2008).
+   * the member's `agent.grant` rows (T-1991), the member's card-purchase rows of `agent.pending_intent` in id order (T-2126: the user row
+   * first, then the intents in id order), the new passkey row, and the member's device rows (T-2008).
    */
   async recover(input: RecoverInput): Promise<{ options?: PasskeyRegistrationOptions; tokens?: TokenPair }> {
     const now = this.clock.now();
@@ -132,6 +135,8 @@ export class RecoveryService {
       if (sql) for (const token of [...(appleToken ? [appleToken] : []), ...flowTokens.map((f) => f.refreshTokenSealed)]) await this.revoker?.().openEndedCase(sql, partyId, token, now);
       // T-1991: from the commit on every token and waiting proposal of these grants reads them as revoked. In memory there is no SQL to join and they stay.
       if (sql) await endGrantsFor(sql, partyId, now);
+      // T-2126: from the commit on no card purchase asked for before it is approved or used, other than one an authorisation holds. In memory they stay, as the grants do.
+      if (sql) await endAgentPurchasesFor(sql, partyId, now);
 
       await tx.addPasskey({ credentialId: cred.credentialId, partyId, publicKey: cred.publicKey, counter: cred.counter, deviceId, deviceName, createdAt: at });
       // T-2008: the recovering device's own row too. A token is set only under a share of the account row, so none is written after this read.

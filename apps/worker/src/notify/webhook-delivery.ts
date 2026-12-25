@@ -25,7 +25,7 @@ export interface WebhookDeliveryRun {
   exhausted: number;
   /** With no outcome written, posted or not. */
   unrecorded: number;
-  /** Handed back with no request made, because the signing secret could not be read; due again after one lease. */
+  /** Handed back with no request made, because the signing secret could not be read; due again later. */
   deferred: number;
   /** The class of the error that ended the run; absent when it ran to its end. */
   deliveryError?: string;

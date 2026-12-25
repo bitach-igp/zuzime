@@ -246,7 +246,7 @@ describe('outbox-publish delivers due webhooks (T-1826)', () => {
     expect(h.requests.map((r) => r.url)).toEqual(['https://hooks.example/ok']);
   });
 
-  it('45 due rows of a failing endpoint hold up a later row of another for two runs at most, retries included', async () => {
+  it('45 due rows of a failing endpoint do not keep a later row of another out of the first run (T-2167)', async () => {
     const h = harness();
     await h.endpoint('fail', ORG_MANY);
     await h.due(45, ORG_MANY);
@@ -258,8 +258,8 @@ describe('outbox-publish delivers due webhooks (T-1826)', () => {
       answers.push(await h.job.run());
       h.clock.advance(OUTBOX_PUBLISH_CYCLE_MS);
     }
-    // The third run takes the last five first deliveries, the other endpoint's, and then retries.
-    expect(answers).toEqual([{ ...NOTHING, retried: 20 }, { ...NOTHING, retried: 20 }, { ...NOTHING, delivered: 1, retried: 19 }]);
+    // The third run takes the last six first deliveries, and then retries.
+    expect(answers).toEqual([{ ...NOTHING, delivered: 1, retried: 19 }, { ...NOTHING, retried: 20 }, { ...NOTHING, retried: 20 }]);
   });
 
   it('a delivery that cannot be claimed is counted and logged by its error class, and the job succeeds', async () => {

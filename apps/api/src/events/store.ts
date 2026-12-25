@@ -5,7 +5,7 @@
 // Lock order: a claim, an outcome and a hand-back lock the delivery and only read the endpoint; a deletion locks the endpoint and then
 // its deliveries. Whoever holds a delivery never waits for the endpoint, so none of them can deadlock with a deletion.
 import { randomUUID } from 'node:crypto';
-import type { ClaimedDelivery, ClaimRef, Ladder, NewAttempt, StoredEndpoint, StoredMessage, WebhookStore } from '@zuz/adapters';
+import { ENDPOINT_SHARE, type ClaimedDelivery, type ClaimRef, type Ladder, type NewAttempt, type StoredEndpoint, type StoredMessage, type WebhookStore } from '@zuz/adapters';
 import type { AttemptStatus, DeliveryAttempt, EventsTx, OutboundEventType } from '@zuz/ports';
 import type { Database, SqlClient } from '../db.ts';
 
@@ -26,10 +26,14 @@ interface DueRow {
   position: number;
   give_up_at: string | Date | null;
   body: string;
+  created_at: string | Date;
 }
 
 const COLUMNS = 'attempt_id, message_id, endpoint_id, attempt_number, status, response_status, at, next_retry_at';
 const NEXT_NUMBER = '(select coalesce(max(attempt_number), 0) + 1 from notify.webhook_attempt where message_id = $1 and endpoint_id = $2)';
+const DUE_COLUMNS = 'd.message_id, d.endpoint_id, d.position, d.give_up_at, m.body, m.created_at';
+/** Whether the attempt row `r` is the outcome of a hand-back. */
+const handBack = (r: string) => `${r}.kind = 'outcome' and ${r}.status = 'pending'`;
 const iso = (t: string | Date): string => new Date(t).toISOString();
 
 const attemptOf = (r: AttemptRow): DeliveryAttempt => ({
@@ -111,19 +115,8 @@ export class PostgresWebhookStore implements WebhookStore {
   async claimDue(limit: number, now: Date, ladder: Ladder): Promise<ClaimedDelivery[]> {
     const failed: string[] = [];
     const taken = await this.db.transaction(async (tx) => {
-      const due = await tx.query<DueRow>(
-        `select d.message_id, d.endpoint_id, d.position, d.give_up_at, m.body
-           from notify.webhook_delivery d
-           join notify.webhook_endpoint e on e.endpoint_id = d.endpoint_id and e.active
-           join notify.webhook_message m on m.message_id = d.message_id
-          where d.next_attempt_at <= $1
-          order by d.next_attempt_at, d.message_id, d.endpoint_id
-          limit $2
-          for update of d skip locked`,
-        [now.toISOString(), limit],
-      );
       const claimed: ClaimedDelivery[] = [];
-      for (const row of due.rows) {
+      for (const row of await this.lockDue(tx, limit, now)) {
         await tx.query('savepoint webhook_claim');
         try {
           claimed.push(await this.claim(tx, row, now, ladder));
@@ -147,6 +140,42 @@ export class PostgresWebhookStore implements WebhookStore {
     return taken;
   }
 
+  /**
+   * Locks and answers what one claim takes, passing over what another caller holds, so each endpoint's share is counted
+   * from what is free. The shares lock each endpoint's own, also those the limit then leaves out, until the batch commits.
+   */
+  private async lockDue(tx: SqlClient, limit: number, now: Date): Promise<DueRow[]> {
+    const { rows: share } = await tx.query<DueRow>(
+      `select ${DUE_COLUMNS}, row_number() over (partition by d.endpoint_id order by d.next_attempt_at, d.message_id) as turn
+         from notify.webhook_endpoint e
+        cross join lateral (
+          select w.message_id, w.endpoint_id, w.position, w.give_up_at, w.next_attempt_at from notify.webhook_delivery w
+           where w.endpoint_id = e.endpoint_id and w.next_attempt_at <= $1
+           order by w.next_attempt_at, w.message_id
+           limit $3
+           for update skip locked) d
+         join notify.webhook_message m on m.message_id = d.message_id
+        where e.active
+        order by turn, d.next_attempt_at, d.message_id, d.endpoint_id
+        limit $2`,
+      [now.toISOString(), limit, Math.min(limit, ENDPOINT_SHARE)],
+    );
+    if (share.length >= limit) return share;
+    const { rows: over } = await tx.query<DueRow>(
+      `select ${DUE_COLUMNS}
+         from notify.webhook_delivery d
+         join notify.webhook_endpoint e on e.endpoint_id = d.endpoint_id and e.active
+         join notify.webhook_message m on m.message_id = d.message_id
+        where d.next_attempt_at <= $1
+          and not exists (select 1 from unnest($3::text[], $4::text[]) as s(message_id, endpoint_id) where s.message_id = d.message_id and s.endpoint_id = d.endpoint_id)
+        order by d.next_attempt_at, d.message_id, d.endpoint_id
+        limit $2
+        for update of d skip locked`,
+      [now.toISOString(), limit - share.length, share.map((r) => r.message_id), share.map((r) => r.endpoint_id)],
+    );
+    return [...share, ...over];
+  }
+
   private async claim(tx: SqlClient, row: DueRow, now: Date, ladder: Ladder): Promise<ClaimedDelivery> {
     const at = now.getTime();
     const position = row.position + 1;
@@ -155,13 +184,23 @@ export class PostgresWebhookStore implements WebhookStore {
     const next = wait !== undefined && at + ladder.leaseMs + wait < Date.parse(giveUpAt) ? new Date(at + ladder.leaseMs + wait).toISOString() : null;
     const attemptId = `att_${randomUUID()}`;
     await lockNumbers(tx, row.message_id, row.endpoint_id);
+    // The hand-backs since the last claim that was not one.
+    const before = await tx.query<{ n: number }>(
+      `select count(*)::int as n from notify.webhook_attempt o
+        where o.message_id = $1 and o.endpoint_id = $2 and ${handBack('o')}
+          and o.attempt_number > coalesce((
+            select max(c.attempt_number) from notify.webhook_attempt c
+             where c.message_id = $1 and c.endpoint_id = $2 and c.kind = 'claim'
+               and not exists (select 1 from notify.webhook_attempt h where h.message_id = $1 and h.endpoint_id = $2 and h.attempt_number = c.attempt_number and ${handBack('h')})), 0)`,
+      [row.message_id, row.endpoint_id],
+    );
     await tx.query(
       `insert into notify.webhook_attempt (message_id, endpoint_id, attempt_number, kind, position, attempt_id, status, at)
        values ($1, $2, ${NEXT_NUMBER}, 'claim', $3, $4, 'pending', $5)`,
       [row.message_id, row.endpoint_id, position, attemptId, now.toISOString()],
     );
     await tx.query(`update notify.webhook_delivery set status = 'pending', position = $3, next_attempt_at = $4, give_up_at = $5 where message_id = $1 and endpoint_id = $2`, [row.message_id, row.endpoint_id, position, next, giveUpAt]);
-    return { messageId: row.message_id, endpointId: row.endpoint_id, attemptId, position, giveUpAt, body: row.body };
+    return { messageId: row.message_id, endpointId: row.endpoint_id, attemptId, position, giveUpAt, body: row.body, messageCreatedAt: iso(row.created_at), handedBack: before.rows[0]!.n };
   }
 
   async recordDelivery(claim: ClaimRef, attempt: NewAttempt): Promise<DeliveryAttempt | undefined> {

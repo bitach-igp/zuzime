@@ -17,13 +17,15 @@ Related: REQ-LED-003, REQ-NOT-002; every port that sends webhooks (`/hooks/{prov
 
 ## Outbound: deliveries are deferred
 `webhook.delivery_deferred` (and `deferred` on the `outbox-publish` line) counts outbound deliveries handed back because the endpoint's signing
-secret could not be read. No request was made and nothing is lost: each keeps its place on the retry ladder and is due again after one minute.
+secret could not be read. No request was made: each keeps its place on the retry ladder and is due again after 1, 5, 30 and then every 120
+minutes. One whose secret still cannot be read 72 hours after its message was made ends as `exhausted`; a staff replay sends it again.
 
 - One count now and then can be a single slow or refused read. A count that rises run after run means the secret store does not answer the worker: check its status, and
   the worker role's permission to read the webhook secrets.
-- A small steady count while other deliveries go out means one endpoint's stored secret cannot be read. It is tried every minute until it can.
+- A small count that keeps coming back while other deliveries go out means one endpoint's stored secret cannot be read.
 - A staff replay answers 503 meanwhile and records nothing: repeat it once deferrals stop.
-- When reads work again the deferred deliveries go out by themselves, at most 20 a run. There is nothing to replay.
+- When reads work again the deferred deliveries go out by themselves at their next try, up to 120 minutes later, at most 20 a run. Replay only
+  those that ended as `exhausted`.
 
 ## Crowded: events we missed
 The facts about the sender here are stated by the vendor 2026-12-22, not yet observed.
