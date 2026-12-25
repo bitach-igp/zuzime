@@ -2,7 +2,7 @@
 // reason, release, and the agent-purchases key that only the funder may set.
 import { describe, expect, it } from 'vitest';
 import { money } from '@zuz/domain';
-import { applyPatch, patchedKeys, validatePatch } from './controls.ts';
+import { applyPatch, isRaise, patchedKeys, validatePatch } from './controls.ts';
 import { DEFAULT_VIRTUAL_CONTROLS } from './service.ts';
 
 const base = DEFAULT_VIRTUAL_CONTROLS;
@@ -63,5 +63,31 @@ describe('applyPatch (TST-CRD-005)', () => {
     expect(locked.lockedByFunder).toEqual(['dailyLimit']);
     expect(locked.changed.sort()).toEqual(['atm', 'dailyLimit']);
     expect(applyPatch(locked.controls, locked.lockedByFunder, { atm: true }, 'member').controls.atm).toBe(true);
+  });
+});
+
+describe('which change of controls is a raise (T-2122, TST-CRD-005)', () => {
+  const ils = (minor: bigint) => money(minor, 'ILS');
+  describe.each(['dailyLimit', 'monthlyLimit'] as const)('%s', (key) => {
+    const limited = { ...base, [key]: ils(1_000n) };
+    it.each([
+      ['higher', limited, { ...base, [key]: ils(1_001n) }, true],
+      ['equal', limited, { ...base, [key]: ils(1_000n) }, false],
+      ['lower', limited, { ...base, [key]: ils(999n) }, false],
+      ['taken away', limited, base, true],
+      ['a first limit', base, limited, false],
+      ['none before or after', base, base, false],
+      ['another currency with a higher number', limited, { ...base, [key]: money(1_001n, 'USD') }, true],
+      ['another currency with a lower number', limited, { ...base, [key]: money(1n, 'USD') }, true],
+    ])('%s', (_name, current, next, raise) => {
+      expect(isRaise(current, next)).toBe(raise);
+    });
+  });
+
+  it('one raised limit makes the whole change a raise, whatever else it lowers', () => {
+    const current = { ...base, dailyLimit: ils(1_000n), monthlyLimit: ils(5_000n) };
+    expect(isRaise(current, { ...current, dailyLimit: ils(500n), monthlyLimit: ils(6_000n) })).toBe(true);
+    expect(isRaise(current, { ...current, dailyLimit: ils(2_000n), monthlyLimit: ils(4_000n) })).toBe(true);
+    expect(isRaise(current, { ...current, dailyLimit: ils(500n), online: false })).toBe(false);
   });
 });

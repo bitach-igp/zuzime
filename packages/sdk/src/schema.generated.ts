@@ -2395,7 +2395,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Change card controls; funder-set controls are locked for members
-         * @description REQ-CRD-004/005. Idempotent. The owner of the card, or the funder of the owner's membership while it is active, past_due or paused (404 otherwise); a member who funds themselves is the owner. The owner is answered Card, the funder FunderCard. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`.
+         * @description REQ-CRD-004/005. Idempotent. The owner of the card, or the funder of the owner's membership while it is active, past_due or paused (404 otherwise); a member who funds themselves is the owner. The owner is answered Card, the funder FunderCard. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, a raise answers 403 RECOVERY_HOLD with `restrictedUntil` and nothing of the patch is applied. A raise is a daily or monthly limit that becomes higher, is taken away or changes currency, against the card as it stands; a first limit on a card with none is not one. Lowering a limit works in the hold.
          */
         readonly patch: operations["updateCardControls"];
         readonly trace?: never;
@@ -2451,7 +2451,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Freeze, unfreeze or close (lost or stolen) a card
-         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent.
+         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`; freezing and closing work.
          */
         readonly post: operations["setCardStatus"];
         readonly delete?: never;
@@ -3879,7 +3879,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Approve an agent's pending intent with a passkey step-up
-         * @description REQ-AGT-006. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Idempotent: the money runs under the key `intent:{id}`, the same path as POST /transfers or POST /loads, so a refusal leaves the intent pending and a second approval replays the first. A load intent names no funding method, so its approval carries one (T-1009); a second approval reuses the first approval's choice. A send that ended failed with nothing posted refuses the approval with the code its transfer holds (IDEMPOTENCY_CONFLICT when that is not an error code) and `reason: send_ended`, on that approval and on each repeat: the key is fixed, so the proposal cannot send, and it stays pending until declined or expired. A refusal without that reason can be tried again. A send that failed after its money was held is an approval: 200, with `transfer.state` failed.
+         * @description REQ-AGT-006. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). Idempotent: the money runs under the key `intent:{id}`, the same path as POST /transfers or POST /loads, so a refusal leaves the intent pending and a second approval replays the first. A load intent names no funding method, so its approval carries one (T-1009); a second approval reuses the first approval's choice. A send that ended failed with nothing posted refuses the approval with the code its transfer holds (IDEMPOTENCY_CONFLICT when that is not an error code) and `reason: send_ended`, on that approval and on each repeat: the key is fixed, so the proposal cannot send, and it stays pending until declined or expired. A refusal without that reason can be tried again. A send that failed after its money was held is an approval: 200, with `transfer.state` failed. While the member's account is in the 24-hour recovery hold (REQ-AUTH-003), a send, an unfreeze and a raise of a card limit (as updateCardControls defines it) answer 403 RECOVERY_HOLD with `restrictedUntil` and the proposal stays pending; a proposal that lowers a limit or sets a first one can be approved.
          */
         readonly post: operations["approveIntent"];
         readonly delete?: never;
@@ -5127,7 +5127,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Freeze or unfreeze my per-diem card
-         * @description REQ-CRD-005. Freezing is immediate and needs no step-up; unfreezing (status active) requires a step-up token younger than 5 minutes (REQ-AUTH-006). Closing, lost and stolen are not offered here. Behind wallet.perDiem. Idempotent.
+         * @description REQ-CRD-005. Freezing is immediate and needs no step-up; unfreezing (status active) requires a step-up token younger than 5 minutes (REQ-AUTH-006). Closing, lost and stolen are not offered here. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), unfreezing answers 403 RECOVERY_HOLD with `restrictedUntil`; freezing works. Behind wallet.perDiem. Idempotent.
          */
         readonly post: operations["setPerDiemCardStatus"];
         readonly delete?: never;

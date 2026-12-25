@@ -8,13 +8,15 @@
 import { createHash } from 'node:crypto';
 import { DomainError, fromWire, isUuidShape, toWire, uuidv7, type Money } from '@zuz/domain';
 import { CardIssuingError, type Card, type CardControls, type CardIssuingErrorCode, type CardIssuingPort, type CardShipTo, type CardStatus, type CardType } from '@zuz/ports';
+import { assertNotRestricted } from '../auth/recovery.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database } from '../db.ts';
+import type { Principal } from '../http.ts';
 import type { KycService } from '../kyc/service.ts';
 import { provisionPendingAccounts } from '../ledger/accounts.ts';
 import { putMarker } from '../ops/workflow-marker.ts';
 import type { InboundEvent } from '../webhooks/store.ts';
-import { applyPatch, type Actor, type ControlsPatch } from './controls.ts';
+import { applyPatch, isRaise, type Actor, type ControlsPatch } from './controls.ts';
 import { iso } from '../dates.ts';
 
 export const ISSUE_FLAG = 'card.virtual';
@@ -112,6 +114,12 @@ interface Row {
   issued_at: string | Date;
 }
 
+
+/**
+ * Who asks for a change: an unfreeze or a raise is judged by their recovery hold. Every change names one. A freeze names one too and is
+ * never held, nor is a lower or first limit.
+ */
+export type Caller = Pick<Principal, 'restrictedUntil'>;
 
 /** The membership states under which a funder reads and changes a member's card. */
 const FUNDING = `('active', 'past_due', 'paused')`;
@@ -282,12 +290,17 @@ export class CardService {
     return funder.rows.length ? { card, by: 'funder' } : undefined;
   }
 
-  /** Applies a patch for the member or the funder, tells the processor, records the result. Idempotent by key. */
-  async updateControls(partyId: string, cardId: string, patch: ControlsPatch, idempotencyKey: string, now: Date): Promise<CardView> {
+  /**
+   * Applies a patch for the member or the funder, tells the processor, records the result. Idempotent by key. A raise against the
+   * card as it stands is refused in the caller's recovery hold, the whole patch with it.
+   */
+  async updateControls(partyId: string, cardId: string, patch: ControlsPatch, idempotencyKey: string, now: Date, caller: Caller): Promise<CardView> {
     const who = await this.actorFor(partyId, cardId);
     if (!who) throw new DomainError('NOT_FOUND', 'Card not found');
     if (who.card.status === 'closed') throw new DomainError('VALIDATION_FAILED', 'Card is closed');
-    const applied = applyPatch(controlsFromWire(who.card.controls), who.card.locked_by_funder, patch, who.by);
+    const current = controlsFromWire(who.card.controls);
+    const applied = applyPatch(current, who.card.locked_by_funder, patch, who.by);
+    if (isRaise(current, applied.controls)) assertNotRestricted(caller, 'card_limit_raise', now);
     const card = await this.provider(() => this.port.updateControls(who.card.processor_card_id, applied.controls, idempotencyKey));
     const r = await this.db.query<Row>(`update cards.card set controls = $2, locked_by_funder = $3, updated_at = $4 where id = $1 and status <> 'closed' returning *`, [cardId, JSON.stringify(controlsToWire(card.controls)), applied.lockedByFunder, now]);
     // Closed while the processor answered: a closed card keeps the controls its replacement carries over.
@@ -299,12 +312,14 @@ export class CardService {
    * Freeze or unfreeze (REQ-CRD-004). A freeze reaches the processor, our record, and every active
    * wallet token, which is suspended under the marker `card.frozen`; an unfreeze revives only the
    * tokens that marker suspended, never one the processor or the wallet suspended on its own.
+   * An unfreeze is refused in the caller's recovery hold.
    */
-  async setStatus(partyId: string, cardId: string, status: 'frozen' | 'active', idempotencyKey: string, now: Date): Promise<CardView> {
+  async setStatus(partyId: string, cardId: string, status: 'frozen' | 'active', idempotencyKey: string, now: Date, caller: Caller): Promise<CardView> {
     const who = await this.actorFor(partyId, cardId);
     if (!who) throw new DomainError('NOT_FOUND', 'Card not found');
     if (who.card.status === 'closed' || who.card.status === 'inactive') throw new DomainError('VALIDATION_FAILED', `A ${who.card.status} card cannot be ${status === 'frozen' ? 'frozen' : 'unfrozen'}`);
     if (who.card.status === status) return this.view(who.card);
+    if (status === 'active') assertNotRestricted(caller, 'card_unfreeze', now);
     const card = await this.provider(() => this.port.setStatus(who.card.processor_card_id, status, idempotencyKey));
     return this.db.transaction(async (tx) => {
       const r = await tx.query<Row>(`update cards.card set status = $2, updated_at = $3 where id = $1 and status <> 'closed' returning *`, [cardId, card.status, now]);

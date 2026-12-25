@@ -248,4 +248,27 @@ describe('ledger grants and PUBLIC (real Postgres)', { skip: SKIP_REASON }, () =
       await app.query('rollback');
     }
   });
+
+  test('help message markers: club_app deletes one 12 months old and is refused a younger one (T-2131)', async () => {
+    const app = await connect('club_app');
+    await app.query('begin');
+    try {
+      const put = (kind, subject, age) => app.query(`insert into ops.workflow_marker (kind, subject_id, value, created_at) values ($1, $2, 'x', now() - $3::interval)`, [kind, subject, age]);
+      const del = (subject) => app.query('delete from ops.workflow_marker where subject_id = $1', [subject]);
+      const old = uuidv7();
+      const young = uuidv7();
+      for (const kind of ['help_message', 'help_message_sent']) {
+        await put(kind, old, '12 months 1 day');
+        await put(kind, young, '11 months 27 days');
+      }
+      assert.equal((await del(old)).rowCount, 2);
+      await assert.rejects(del(young), (e) => {
+        assert.notEqual(e.code, '42501', `the guard ran, not a privilege check: ${e.message}`);
+        assert.match(e.message, /a help message marker may be deleted only after 12 months/);
+        return true;
+      });
+    } finally {
+      await app.query('rollback');
+    }
+  });
 });
