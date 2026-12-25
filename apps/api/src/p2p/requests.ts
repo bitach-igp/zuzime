@@ -19,6 +19,7 @@
 // the write is committed. The replay of a create or a split tells the payers an earlier run did not reach. A claimed link, a cancel and an
 // expiry tell nobody.
 import { DomainError, fromWire, isUuidShape, money, toWire, uuidv7, type Currency, type Money } from '@zuz/domain';
+import { inGoodStanding } from '../auth/recovery.ts';
 import type { IdentityRepository } from '../auth/repository.ts';
 import { sha256Buf } from '../crypto/hash.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -269,7 +270,7 @@ export class PaymentRequestService {
 
   /**
    * GET /requests: what the member owes and what they asked for, open first, newest first. A request the member is asked to pay, in any
-   * state, says who asked (T-1751) when the requester has set a name and their account is not closed.
+   * state, says who asked (T-1751) when the requester has set a name and is in good standing, by the rule of a request link (T-2168).
    */
   async inbox(partyId: string, now: Date): Promise<{ items: PaymentRequestView[] }> {
     // Before the expiry, so a request let go past its time reads expired.
@@ -284,7 +285,10 @@ export class PaymentRequestService {
     const requests = r.rows.map(toRequest);
     const asked = (x: PaymentRequest): boolean => x.payerPartyId === partyId && x.requesterPartyId !== partyId;
     // A name that cannot be read is left out: the member still sees what they are asked to pay.
-    const names = await this.namesOf(requests.filter(asked).map((x) => x.requesterPartyId)).catch(() => undefined);
+    const names = await this.namesOf(requests.filter(asked).map((x) => x.requesterPartyId), now).catch((e: unknown) => {
+      console.warn(JSON.stringify({ level: 'warn', event: 'request_names_unread', error: e instanceof Error ? e.name : 'unknown' }));
+      return undefined;
+    });
     return {
       items: requests.map((x) => {
         const name = asked(x) ? names?.get(x.requesterPartyId)?.displayName : undefined;
@@ -362,10 +366,11 @@ export class PaymentRequestService {
 
   // ---- internals ----
 
-  /** The set names of these requesters: one read of the accounts, then one of the names. A closed account is not named, as in the recipient lookup. */
-  private async namesOf(partyIds: readonly string[]): ReturnType<DisplayNameService['getMany']> {
-    const users = await this.identity.findUsers(partyIds);
-    return this.names.getMany([...users.values()].filter((u) => u.status !== 'closed').map((u) => u.partyId));
+  /** The set names of the requesters in good standing at `now` (T-2127): one read of the accounts, then one of the names. */
+  private async namesOf(partyIds: readonly string[], now: Date): ReturnType<DisplayNameService['getMany']> {
+    const users = [...(await this.identity.findUsers(partyIds)).values()];
+    const good = await Promise.all(users.map((u) => inGoodStanding(this.identity, u, now)));
+    return this.names.getMany(users.filter((_, i) => good[i]).map((u) => u.partyId));
   }
 
   private async mine(requestId: string, partyId: string, role: 'payer' | 'requester'): Promise<PaymentRequest> {
@@ -376,9 +381,11 @@ export class PaymentRequestService {
 
   private async member(v: unknown, field: string): Promise<string> {
     if (typeof v !== 'string' || !isUuidShape(v)) throw new DomainError('VALIDATION_FAILED', `${field} must be a member id`);
-    const u = await this.identity.findUser(v);
+    // One spelling of an id, so two ids are equal when they name one person.
+    const id = v.toLowerCase();
+    const u = await this.identity.findUser(id);
     if (!u || u.status === 'closed') throw new DomainError('NOT_FOUND', 'Member not found');
-    return v;
+    return id;
   }
 
   private async insert(i: { key: string; requester: string; payer: string; amount: Money; note?: string | undefined; now: Date; splitId?: string }, tx: SqlClient = this.db): Promise<PaymentRequest> {

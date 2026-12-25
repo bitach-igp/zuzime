@@ -585,17 +585,20 @@ describe('the rows add up to the balance (TST-WAL-008, T-1891)', () => {
       expect(text).toContain(transfer.id);
     });
 
-    it('a stored name with markup or right-to-left marks is answered as it is; a name taken away, or of a closed account, is not named and the row stays', async () => {
+    it('a stored name with markup or right-to-left marks, a name taken away, or of a closed account, is not named and the row stays', async () => {
       const [from, to] = await pair();
       await noted(from, to, 4_000n, 'lunch');
       const stored = '<img src=x>\u202Eevil\u202C';
       const cipher = (il.services.displayNames as unknown as { pii: { seal(text: string, column: string): Uint8Array } }).pii;
       await named(to, 'Avi');
-      await store.query('update identity.member_display_name set first_name = $2 where party_id = $1', [to.partyId, cipher.seal(stored, 'identity.member_display_name.first_name')]);
       const [row] = await p2p(from);
-      expect(row).toMatchObject({ counterparty: stored, untrusted: { note: 'lunch' } });
+      expect(row).toMatchObject({ counterparty: 'Avi', untrusted: { note: 'lunch' } });
 
       const { counterparty: _name, ...unnamed } = row!;
+      // T-2168: a stored name that breaks the rule of a display name is not shown.
+      await store.query('update identity.member_display_name set first_name = $2 where party_id = $1', [to.partyId, cipher.seal(stored, 'identity.member_display_name.first_name')]);
+      expect(await p2p(from)).toEqual([unnamed]);
+      await named(to, 'Avi');
       const status = async (value: 'closed' | 'active') => il.services.identity.setUserStatus(to.partyId, value);
       await status('closed');
       expect(await p2p(from)).toEqual([unnamed]);
