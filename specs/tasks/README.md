@@ -1443,4 +1443,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2139](T-2139.md) | CRD | The API leaves the last four digits out of an inactive physical card (after T-2138; reviewer-money) | REQ-CRD-009 | BUILT 2026-12-25 (#1581). |
 | [T-2123](T-2123.md) | CRD | Unfreezing a card and raising its limits wait out the recovery hold: the app says until when (after T-2122; reviewer) | REQ-AUTH-003, REQ-CRD-004 | BUILT 2026-12-25 (#1577). |
 | [T-2171](T-2171.md) | INS | A US fee collection is told apart from a page of another contact, and the owed total covers every fee (reviewer-money) | REQ-INS-023, REQ-INS-026 | BUILT 2026-12-25 (#1590). |
+| [T-2170](T-2170.md) | CRD | A corrected card hold counts nowhere: not in a limit, the activity list or a family's spending (reviewer-money) | REQ-CRD-005, REQ-WAL-008, REQ-WAL-009 | BUILT 2026-12-25 (#1587). |
+| [T-2173](T-2173.md) | MKT | An add-on order and the credit it uses are written together (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-25 (#1588). |
+| [T-2183](T-2183.md) | PLT | Four test suites say the same thing on every run (reviewer) | REQ-ADM-005, REQ-NOT-001 | BUILT 2026-12-25 (#1589). |
 | [T-2177](T-2177.md) | INS | Linking a US account holds no lock of the institution while the bank is asked (reviewer-money) | REQ-INS-022, REQ-INS-011 | BUILT 2026-12-25 (#1586). |

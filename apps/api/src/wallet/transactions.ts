@@ -4,9 +4,10 @@
 // from this purse's side (a credit-normal wallet: a positive posting is money out), the amount always positive, and
 // when. The exception is a card authorisation, which is one row together with the journals that end it: its amount is
 // what the purse gave in the end (the amount held until then, or when nothing cleared), and its state follows the
-// card's life: pending while held, settled once cleared, reversed once released and not cleared. So rows in less rows
-// out, without the reversed card spends, is the wallet's balance. A card spend carries its merchant category and
-// country; the ledger keeps no merchant text.
+// card's life: pending while held, settled once cleared, reversed once released and not cleared, or once a correction
+// reversed its hold and no late claim is in force (T-2170; the correction is a row of its own). So rows in less rows
+// out, without the card spends released and not cleared, is the wallet's balance. A card spend carries its merchant
+// category and country; the ledger keeps no merchant text.
 //
 // A P2P row's state follows its send (T-1748): pending until the send settles, a hold included, and reversed once it is
 // cancelled, failed or reversed; the journal that gives the money back is a row of its own. Only the member's own page
@@ -25,6 +26,7 @@ import { DomainError, isUuidShape, money, toWire, type Currency } from '@zuz/dom
 import type { IdentityRepository } from '../auth/repository.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import { RECENT_SEND_MS } from '../cards/per-diem-card-handlers.ts';
+import { lateClaimed } from '../cards/jit.ts';
 import { CLEARING_JOURNAL_KIND, RELEASE_JOURNAL_KIND } from '../cards/settlement.ts';
 import type { Database } from '../db.ts';
 import { ok, requirePrincipal, route, type Handler } from '../http.ts';
@@ -63,16 +65,18 @@ export const OFF_WALLET: readonly string[] = ['load_hold', 'load_member_closed',
 const P2P = Object.keys(KIND).filter((k) => KIND[k] === 'p2p');
 /** The journals that credit a load to the wallet. */
 const LOADS = Object.keys(KIND).filter((k) => KIND[k] === 'load');
+/** The journals whose row reads reversed once a correction has put them out of force, a card hold only while no late claim is in force. */
+const CORRECTABLE = [...LOADS, 'auth_hold'];
 
 /**
  * What ended the card authorisation whose hold is the journal `hold`, as `s`: whether it cleared, whether it was
- * released, and what those journals posted to the account `wallet` (both are SQL from the caller's own query). They are
- * the journals settlement keys `{hold key}:end` and `{hold key}:late`, so each is found by the unique index on the key.
- * A ledger correction has its own key and stays its own row.
+ * released, what those journals posted to the account `wallet` (both are SQL from the caller's own query), and of that what a
+ * late claim posted (`late`). They are the journals settlement keys `{hold key}:end` and `{hold key}:late`, so each is found
+ * by the unique index on the key. A ledger correction has its own key and stays its own row.
  */
 export const cardEnd = (hold: string, wallet: string): string => `left join lateral (
   select coalesce(bool_or(e.kind = '${CLEARING_JOURNAL_KIND}'), false) as cleared, coalesce(bool_or(e.kind = '${RELEASE_JOURNAL_KIND}'), false) as released,
-         coalesce(sum(q.amount_minor), 0) as moved
+         coalesce(sum(q.amount_minor), 0) as moved, coalesce(sum(q.amount_minor) filter (where e.idempotency_key = ${hold}.idempotency_key || ':late'), 0) as late
     from ledger.journal e left join ledger.posting q on q.journal_id = e.id and q.account_id = ${wallet}
    where ${hold}.kind = 'auth_hold' and e.idempotency_key in (${hold}.idempotency_key || ':end', ${hold}.idempotency_key || ':late')
 ) s on true`;
@@ -149,7 +153,7 @@ interface Row {
   released: boolean;
   /** A P2P journal's transfer; null on every other row. */
   transfer_state: TransferState | null;
-  /** A load journal that is out of force; false on every other row. */
+  /** A load or card hold journal that is out of force, a hold with no late claim in force; false on every other row. */
   corrected: boolean;
 }
 
@@ -176,7 +180,7 @@ function decodeCursor(cursor: string | undefined): { at: Date; id: string } | un
 function toTransaction(r: Row): Transaction {
   const signed = BigInt(r.amount_minor);
   const kind: TransactionKind = r.reverses_id ? 'reversal' : (KIND[r.kind] ?? 'reversal');
-  const state: Transaction['state'] = r.kind === 'auth_hold' ? (r.cleared ? 'settled' : r.released ? 'reversed' : 'pending') : r.transfer_state ? P2P_STATE[r.transfer_state] : r.corrected ? 'reversed' : 'settled';
+  const state: Transaction['state'] = r.corrected ? 'reversed' : r.kind === 'auth_hold' ? (r.cleared ? 'settled' : r.released ? 'reversed' : 'pending') : r.transfer_state ? P2P_STATE[r.transfer_state] : 'settled';
   const mcc = typeof r.metadata['mcc'] === 'string' ? r.metadata['mcc'] : undefined;
   const country = typeof r.metadata['country'] === 'string' ? r.metadata['country'] : undefined;
   return {
@@ -313,6 +317,7 @@ export class TransactionService {
       `select p.id, p.kind, p.reverses_id, p.effective_at, p.metadata, (${CHARGED})::text as amount_minor, p.currency, s.cleared, s.released, t.state as transfer_state,
               case when p.kind = any($8::text[]) and p.reverses_id is null then
                 (with recursive line(id, n) as (select p.id, 0 union all select r.id, l.n + 1 from line l join ledger.journal r on r.reverses_id = l.id) select max(n) % 2 = 1 from line)
+                and not ${lateClaimed('p')}
               else false end as corrected${columns}
          from (select j.id, j.idempotency_key, j.kind, j.reverses_id, j.transfer_id, j.effective_at, j.metadata, p.amount_minor, p.currency
                  from ledger.journal j join ledger.posting p on p.journal_id = j.id
@@ -324,7 +329,7 @@ export class TransactionService {
          ${cardEnd('p', '$1')}
          left join ops.transfer t on p.kind = any($7::text[]) and t.id = p.transfer_id
         order by p.effective_at desc, p.id desc`,
-      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null, P2P, LOADS],
+      [accountId, FOLDED, after?.at ?? null, after?.id ?? null, limit + 1, since ?? null, P2P, CORRECTABLE],
     );
     const rows = r.rows.slice(0, limit);
     const last = rows.at(-1);
