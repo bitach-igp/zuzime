@@ -1048,6 +1048,7 @@ const en = {
   'close.blocked.NO_REFUND_SOURCE.payout': 'We could not find where this money came from to refund it. You can pay out your shekels to a bank account first.',
   'close.blocked.REFUND_FAILED': 'A refund did not go through. Contact support to finish closing.',
   'close.blocked.PER_DIEM_OPEN': 'Your per-diem account from your institution is still open, or money is still on its way to or from it. Our team has been told and will help close it. Then you can close here.',
+  'close.blocked.LAST_INSTITUTION_ADMIN': 'You are the only admin of your institution. Name another admin first, then close your account.',
   'close.stepUp': 'Confirm with your passkey to close your account.',
   'close.inProgress': 'Your account is already closing. Here is where it stands.',
   'close.payout': 'Pay out your shekels',
@@ -2812,6 +2813,7 @@ const he: Record<CopyKey, string> = {
   'close.blocked.REFUND_FAILED': 'החזר לא עבר. פנו לתמיכה כדי לסיים את הסגירה.',
   // DRAFT, unreviewed (T-1334): joins the open Hebrew copy review.
   'close.blocked.PER_DIEM_OPEN': 'חשבון הפר-דיאם שלכם מהמוסד עדיין פתוח, או שכסף עדיין בדרך אליו או ממנו. הצוות שלנו קיבל הודעה ויעזור לסגור אותו. אחר כך תוכלו לסגור כאן.',
+  'close.blocked.LAST_INSTITUTION_ADMIN': 'רק לכם יש הרשאת מנהל במוסד. מנו מנהל נוסף, ואז סגרו את החשבון.',
   'close.stepUp': 'אשרו עם מפתח הגישה כדי לסגור את החשבון.',
   'close.inProgress': 'החשבון שלכם כבר בסגירה. הנה המצב.',
   'close.payout': 'משיכת השקלים לבנק',

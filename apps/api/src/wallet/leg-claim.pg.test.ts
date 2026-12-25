@@ -2,6 +2,7 @@
 // (`createPgDatabase` -> `overridesFromConfig` -> the Crowded per-diem adapter -> the Postgres vendor key ledger) against the fake bank.
 // The vendor key ledger uses its own bounded connections, a wait for a connection is a retryable error, the claim transaction may stay idle
 // for as long as the bank call takes, and a claim that loses its connection rejects the work; a replay under the same key makes one payment.
+// A US banking link has no transaction open while the bank is asked (T-2177); one that loses its connection while writing links on the replay.
 // Runs only when TEST_PG_URL (owner: ends backends) and TEST_PG_URL_APP name a migrated Postgres 16; CI's `postgres` job runs it.
 import { randomBytes, randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -11,6 +12,7 @@ import { fixedClock, InstitutionBankingSimulator, MemberAccountSimulator, type A
 import { AuditService } from '../audit/service.ts';
 import { StaticFlags } from '../billing/capabilities.ts';
 import { InstitutionUsBanking, US_BANKING_FLAG } from '../institutions/us-banking.ts';
+import type { Database, QueryResult } from '../db.ts';
 import { createPgDatabase, type PooledPgDatabase, type PgOptions } from '../pg.ts';
 import { createRegistry, overridesFromConfig } from '../registry.ts';
 import { freshSimulatorIds } from '../test-sim-ids.ts';
@@ -349,7 +351,7 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
     expect(paid(before)).toBe(1n);
   }, 30_000);
 
-  // The other transactions that wait on the bank: opening a per-diem account and linking an institution's US banking.
+  // Two more calls to the bank: opening a per-diem account, inside a transaction, and linking an institution's US banking, with none open (T-2177).
   const slow = <T,>(value: Promise<T>): Promise<T> => new Promise<void>((r) => setTimeout(r, 900)).then(() => value);
   const institution = async (): Promise<string> => {
     const id = uuidv7();
@@ -378,21 +380,6 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
       eligible: async () => true,
     });
     await expect(service.open({ enrolmentId }, NOW)).resolves.toMatchObject({ created: true, status: 'open' });
-  }, 30_000);
-
-  it('lets a US banking link wait on the bank past the idle limit of the session', async () => {
-    const p = processOf({}, { idle_in_transaction_session_timeout: '300' });
-    class SlowBank extends InstitutionBankingSimulator {
-      override createEntity(...args: Parameters<InstitutionBankingSimulator['createEntity']>) {
-        return slow(super.createEntity(...args));
-      }
-    }
-    const port = new SlowBank(fixedClock(NOW.toISOString()) as AdvanceableClock);
-    freshSimulatorIds([port]);
-    const registry = { resolve: () => port, bindingFor: () => ({ provider: 'simulator' }) } as unknown as ProviderRegistry;
-    const service = new InstitutionUsBanking({ db: p.db, flags: new StaticFlags(undefined, { [US_BANKING_FLAG]: true }), audit: new AuditService(p.db), kyb: undefined as never, registry, platformEntityRef: () => undefined });
-    const body = { holder: 'institution', usEntity: { legalName: 'Example Friends', ein: '12-3456789' } };
-    await expect(service.link(await institution(), uuidv7(), body, `link-${uuidv7()}`, '203.0.113.7', NOW)).resolves.toMatchObject({ holder: 'institution' });
   }, 30_000);
 
   /** A bank answer held until `release`, so the claim can be ended while the call is out. */
@@ -442,33 +429,77 @@ run('T-1905 a bank call under a leg claim on real Postgres', () => {
     await expect(service.open({ enrolmentId }, NOW)).resolves.toMatchObject({ created: true, status: 'open' });
   }, 30_000);
 
-  it('rejects a US banking link that loses its connection while the bank call is out, and the replay links it', async () => {
-    const p = processOf();
+  /** A US banking link whose first entity call is held until `release`; `db` is what the service runs on. */
+  async function usLink(p: { db: PooledPgDatabase }, db: Database = p.db) {
     const held = parked();
-    let lose = true;
+    let first = true;
     class ParkedBank extends InstitutionBankingSimulator {
       override createEntity(...args: Parameters<InstitutionBankingSimulator['createEntity']>) {
         const out = super.createEntity(...args);
-        if (!lose) return out;
-        lose = false;
+        if (!first) return out;
+        first = false;
         return held.park(out);
       }
     }
     const port = new ParkedBank(fixedClock(NOW.toISOString()) as AdvanceableClock);
     freshSimulatorIds([port]);
     const registry = { resolve: () => port, bindingFor: () => ({ provider: 'simulator' }) } as unknown as ProviderRegistry;
-    const service = new InstitutionUsBanking({ db: p.db, flags: new StaticFlags(undefined, { [US_BANKING_FLAG]: true }), audit: new AuditService(p.db), kyb: undefined as never, registry, platformEntityRef: () => undefined });
+    const service = new InstitutionUsBanking({ db, flags: new StaticFlags(undefined, { [US_BANKING_FLAG]: true }), audit: new AuditService(db), kyb: undefined as never, registry, platformEntityRef: () => undefined });
     const body = { holder: 'institution', usEntity: { legalName: 'Example Friends', ein: '12-3456789' } };
     const id = await institution();
     const key = `link-${uuidv7()}`;
-    const first = service.link(id, uuidv7(), body, key, '203.0.113.7', NOW).then(
+    const link = () => service.link(id, uuidv7(), body, key, '203.0.113.7', NOW);
+    const linked = async () => (await admin.query<{ events: number; refs: number }>(`select (select count(*)::int from org.institution_us_banking_event where institution_id = $1) as events, (select count(*)::int from ops.external_ref where entity_type = 'institution_us_banking' and entity_id = $1) as refs`, [id])).rows[0];
+    return { link, linked, entered: held.entered, release: held.release };
+  }
+
+  it('holds no transaction while the bank is asked to link US banking, so the idle limit and a lost connection do not reach the link', async () => {
+    const p = processOf({}, { idle_in_transaction_session_timeout: '300' });
+    const us = await usLink(p);
+    const first = us.link().then(
       (r) => r,
       (e: unknown) => e,
     );
-    await held.entered;
-    await endClaim(p.name);
-    held.release();
-    expect(await first).toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
-    await expect(service.link(id, uuidv7(), body, key, '203.0.113.7', NOW)).resolves.toMatchObject({ holder: 'institution' });
+    await us.entered;
+    try {
+      const open = await admin.query(`select 1 from pg_stat_activity where application_name = $1 and state like 'idle in transaction%'`, [p.name]);
+      expect(open.rowCount).toBe(0);
+      // Every connection of the process ends while the call is out, past the idle limit of its sessions.
+      await new Promise((r) => setTimeout(r, 600));
+      expect((await admin.query('select pg_terminate_backend(pid) from pg_stat_activity where application_name = $1', [p.name])).rowCount).toBeGreaterThan(0);
+      await new Promise((r) => setTimeout(r, 100));
+    } finally {
+      us.release();
+    }
+    expect(await first).toMatchObject({ status: 'pending', holder: 'institution' });
+    expect(await us.linked()).toEqual({ events: 1, refs: 1 });
+  }, 30_000);
+
+  it('rejects a US banking link that loses its connection while it writes the result, and the replay links it', async () => {
+    const p = processOf();
+    let lose = true;
+    /** The process's database, whose connection ends right after the link's status row is put in its transaction. */
+    const losing: Database = {
+      query: (t, params) => p.db.query(t, params),
+      transaction: (fn) =>
+        p.db.transaction((tx) =>
+          fn({
+            query: async <R,>(t: string, params?: readonly unknown[]): Promise<QueryResult<R>> => {
+              const r = await tx.query<R>(t, params);
+              if (lose && /insert into org\.institution_us_banking_event/.test(t)) {
+                lose = false;
+                await endClaim(p.name);
+              }
+              return r;
+            },
+          }),
+        ),
+    };
+    const us = await usLink(p, losing);
+    us.release();
+    await expect(us.link()).rejects.toMatchObject({ code: 'DATABASE_UNAVAILABLE' });
+    expect(await us.linked()).toEqual({ events: 0, refs: 0 });
+    await expect(us.link()).resolves.toMatchObject({ holder: 'institution' });
+    expect(await us.linked()).toEqual({ events: 1, refs: 1 });
   }, 30_000);
 });

@@ -118,6 +118,15 @@ describe('closing the account (T-1958)', () => {
   });
 });
 
+describe('the last admin of an institution (T-2120)', () => {
+  it.each(['en', 'he'] as const)('says to name another admin first, with nothing to press (%s)', async (locale) => {
+    await open(closure({ state: 'blocked', blockedReason: 'LAST_INSTITUTION_ADMIN' }), locale);
+    expect(screen.getByTestId('screen-close').textContent).toContain(t('close.blocked.LAST_INSTITUTION_ADMIN', locale));
+    expect(screen.queryByTestId('close-confirm')).toBeNull();
+    expect(screen.queryByTestId('close-refund')).toBeNull();
+  });
+});
+
 describe('Close account in the app\u2019s look (T-1954)', () => {
   it('with large text a long amount gets smaller, so no number is broken, and what each line says is unchanged', async () => {
     const big = { minor: '9999999999', currency: 'ILS' as const };
