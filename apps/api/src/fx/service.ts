@@ -247,6 +247,7 @@ export class FxService {
   /**
    * POST /fx/quotes: the member's plan sets the markup; the purse must cover the amount now. A quote for a load (`memberPartyId`, T-2059)
    * takes the markup of the member to be loaded, under the load's permission check, and no purse is read. Idempotent by key.
+   * An amount of which nothing would be received after rounding is VALIDATION_FAILED on `amount`, and no quote is stored.
    */
   async quote(partyId: string, body: unknown, key: string, now: Date): Promise<FxQuoteView> {
     if (!(await this.d.flags.isOn(FX_FLAG))) throw new DomainError('FEATURE_OFF', 'Currency conversion is not enabled');
@@ -265,7 +266,10 @@ export class FxService {
     const gross = money(applyRate(from.minor, rate.rateScaled), to);
     if (gross.minor > MAX_MINOR) throw tooLarge();
     const markup = applyBps(gross, markupBps);
-    const quote: FxQuote = { quoteId: `cq_${uuidv7(now)}`, from, to, rateScaled: rate.rateScaled, markupBps, total: sub(gross, markup), markup, expiresAt: new Date(now.getTime() + QUOTE_TTL_MS).toISOString() };
+    const total = sub(gross, markup);
+    // Every leg of a conversion carries money: a gross of zero, or a fee as large as the gross, leaves nothing to receive.
+    if (total.minor <= 0n) throw new DomainError('VALIDATION_FAILED', 'The amount is too small to convert', { field: 'amount' });
+    const quote: FxQuote = { quoteId: `cq_${uuidv7(now)}`, from, to, rateScaled: rate.rateScaled, markupBps, total, markup, expiresAt: new Date(now.getTime() + QUOTE_TTL_MS).toISOString() };
     await this.d.db.query(
       `insert into ops.fx_quote (id, party_id, idempotency_key, from_minor, from_currency, to_currency, rate_scaled, markup_bps, total_minor, markup_minor, rate_id, rate_version, market, expires_at, created_at, load_member_party_id)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) on conflict (party_id, idempotency_key) do nothing`,
@@ -1073,7 +1077,7 @@ export class FxService {
   /**
    * One journal, balanced per currency: the member's `from` purse pays into the FX position; the FX position
    * pays out the gross in `to` at the club rate, the member's `to` purse receives the total and fee income
-   * the markup. The vendor fill (its rate and amount) rides the metadata: the gap between it and the club
+   * the markup, when above zero. The vendor fill (its rate and amount) rides the metadata: the gap between it and the club
    * gross is fx_position's gain or loss, which reconciliation watches against the vendor's statement.
    */
   private async post(partyId: string, q: FxQuote, held: HeldQuote, conversionId: string, vendorRateScaled: bigint, vendorTotal: Money, transferId: string, key: string, now: Date, leg: { provider: string; attempt: number }) {
@@ -1083,7 +1087,6 @@ export class FxService {
     const walletTo = await this.d.accounts.memberAccount(partyId, 'wallet', total.currency);
     const positionFrom = await this.d.accounts.systemAccount('fx_position', from.currency);
     const positionTo = await this.d.accounts.systemAccount('fx_position', total.currency);
-    const feeIncome = await this.d.accounts.systemAccount('fee_income', total.currency);
     const gross = add(total, markup);
     return this.d.ledger.post(
       {
@@ -1096,7 +1099,7 @@ export class FxService {
           { accountId: positionFrom, currency: from.currency, amountMinor: -from.minor },
           { accountId: positionTo, currency: total.currency, amountMinor: gross.minor },
           { accountId: walletTo, currency: total.currency, amountMinor: -total.minor },
-          { accountId: feeIncome, currency: total.currency, amountMinor: -markup.minor },
+          ...(markup.minor > 0n ? [{ accountId: await this.d.accounts.systemAccount('fee_income', total.currency), currency: total.currency, amountMinor: -markup.minor }] : []),
         ],
         metadata: {
           fx_markup_bps: Number(markupBps),
