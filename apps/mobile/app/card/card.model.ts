@@ -296,26 +296,31 @@ export function createCardModel(deps: CardDeps): CardModel {
     store.patch({ busy: false, ...(next === 'routed' ? { error: undefined } : { error: next.key, errorVars: next.vars }) });
     return true;
   };
+  /** T-2123: an unfreeze and a raise wait out a recovery hold, and the refusal says until when. */
+  const held = (e: unknown, returnTo: Href): boolean => errorIs(e, { code: 'RECOVERY_HOLD' }) && gated(e, returnTo);
   const act = async (fn: () => Promise<Card>, notice?: CopyKey) => {
     store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
     try {
       replace(await fn());
       store.patch({ busy: false, ...(notice ? { notice } : {}) });
     } catch (e) {
-      fail(e);
+      if (!held(e, '/card')) fail(e);
     }
   };
   const patchControls = (patch: CardControlsPatch) => {
     const card = selected();
     if (!card) return Promise.resolve();
-    store.patch({ busy: true, error: undefined, notice: undefined });
+    store.patch({ busy: true, needsStepUp: false, error: undefined, notice: undefined });
     return deps.cards
       .updateControls(card.id, patch, deps.newKey())
       .then((c) => {
         replace(c);
         store.patch({ busy: false, notice: 'card.controls.saved' });
       })
-      .catch((e: unknown) => (errorIs(e, { code: 'FORBIDDEN' }) ? store.patch({ busy: false, error: 'card.locked.refused' }) : fail(e)));
+      .catch((e: unknown) => {
+        if (errorIs(e, { code: 'FORBIDDEN' })) return store.patch({ busy: false, error: 'card.locked.refused' });
+        if (!held(e, '/card/controls')) fail(e);
+      });
   };
 
   /** The order landed: the card is on its way and the address is no longer needed. */
