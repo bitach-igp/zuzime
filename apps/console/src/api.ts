@@ -13,7 +13,7 @@ export type TokenPair = Schemas['TokenPair'];
  * The calls `institutionApi` makes on its `unlimited` client are not on this clock, and those on its `patient` one have their own.
  */
 export const API_TIMEOUT_MS = 20_000;
-/** A withdrawal, a bank pull (T-2222) and a new schedule (T-2223): under the load balancer's 60 seconds, so that the browser gets this server's answer. */
+/** A withdrawal, a bank pull (T-2222), a new schedule (T-2223) and a fee bill (T-2224): under the load balancer's 60 seconds, so that the browser gets this server's answer. */
 export const WRITE_TIMEOUT_MS = 50_000;
 
 /** What the session needs from the API; tests pass a fake. */
@@ -73,7 +73,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     },
   };
   const c = createClient({ ...options, timeoutMs: API_TIMEOUT_MS });
-  // No limit of the client's own: a fee bill waits for the API's answer, and a US collection ends at the longer signal its caller gives.
+  // No limit of the client's own: a US collection ends at the longer signal its caller gives.
   const unlimited = createClient(options);
   const patient = createClient({ ...options, timeoutMs: WRITE_TIMEOUT_MS });
   return {
@@ -85,7 +85,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     runAllowance: (id: string, body: Schemas['AllowanceRunRequest'], idempotencyKey: string) => c.post('/institutions/{id}/allowance-runs', { path: { id }, body, idempotencyKey }),
     stepUp: (response?: unknown) => c.post('/auth/step-up', { body: response ? { response: response as Record<string, never> } : {} }),
     collections: (id: string, month: string) => c.get('/institutions/{id}/collections', { path: { id }, query: { month } }),
-    billMembers: (id: string, body: Schemas['FeeBillRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/fee-items', { path: { id }, body, idempotencyKey }),
+    billMembers: (id: string, body: Schemas['FeeBillRequest'], idempotencyKey: string) => patient.post('/institutions/{id}/fee-items', { path: { id }, body, idempotencyKey }),
     /** T-1813: the body holds the funders' contacts; they are in nothing else of the call. */
     collectFeeBatchInUs: (id: string, batchId: string, funders: { feeItemId: string; name: string; email: string; mobile: string }[], idempotencyKey: string, signal: AbortSignal) =>
       unlimited.post('/institutions/{id}/fee-batches/{batchId}/us-collection', { path: { id, batchId }, body: { funders }, idempotencyKey, signal }),
