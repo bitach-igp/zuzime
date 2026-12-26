@@ -1,22 +1,20 @@
 'use client';
 // I09's interactive half (T-0612): the withdrawal form and the second member's approve / reject. The
-// decisions (amount check, step-up retry, a reject's reason) live in src/payouts.ts; this renders them.
+// decisions (amount check, step-up retry, a reject's reason, the key a withdrawal keeps) live in src/payouts.ts; this renders them.
 import { useRouter } from 'next/navigation';
 import { useState } from 'react';
 import { t, type CopyKey, type Locale } from '../../src/i18n.ts';
-import { approvePayout, rejectPayout, submitPayout, type Draft, type Outcome, type PayoutDeps } from '../../src/payouts.ts';
+import type { Kept } from '../../src/keyed.ts';
+import { approvePayout, noteKey, rejectPayout, submitPayout, type Draft, type Outcome, type PayoutDeps } from '../../src/payouts.ts';
 import { passkeyStepUp } from '../step-up-flow.ts';
 import * as actions from './actions.ts';
 
 const deps: PayoutDeps = { create: actions.createPayout, approve: actions.approvePayout, reject: actions.rejectPayout, stepUp: passkeyStepUp, newKey: () => crypto.randomUUID() };
 
-const errorKey = (code: string): CopyKey => (code === 'UNAUTHENTICATED' ? 'error.signedOut' : code === 'INSUFFICIENT_FUNDS' ? 'payouts.insufficient' : code === 'FORBIDDEN' || code === 'NOT_FOUND' ? 'error.forbidden' : 'error.generic');
-
-function Problem({ outcome, locale }: { outcome: Outcome | undefined; locale: Locale }) {
+function Problem({ outcome, of, locale }: { outcome: Outcome | undefined; of: 'withdrawal' | 'decision'; locale: Locale }) {
   if (!outcome || outcome.kind === 'done') return null;
-  if (outcome.kind === 'cancelled') return <p role="alert" className="error" data-testid="payout-cancelled">{t('payouts.cancelled', locale)}</p>;
   if (outcome.kind === 'invalid') return <>{outcome.problems.map((p) => <p key={p} role="alert" className="error" data-testid={`payout-problem-${p}`}>{t(`payouts.form.problem.${p}`, locale)}</p>)}</>;
-  return <p role="alert" className="error" data-testid="payout-error">{t(errorKey(outcome.code), locale)}</p>;
+  return <p role="alert" className="error" data-testid={`payout-${outcome.kind}`}>{t(noteKey(outcome, of), locale)}</p>;
 }
 
 export function NewPayout({ available, locale }: { available: string; locale: Locale }) {
@@ -24,6 +22,7 @@ export function NewPayout({ available, locale }: { available: string; locale: Lo
   const [draft, setDraft] = useState<Draft>({ amountText: '', reference: '' });
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | undefined>();
+  const [kept] = useState<Kept>(() => new Map());
   const field = (k: keyof Draft, label: CopyKey, extra: Record<string, string> = {}) => (
     <label style={{ display: 'block', marginBottom: 8 }}>
       {t(label, locale)}
@@ -33,7 +32,7 @@ export function NewPayout({ available, locale }: { available: string; locale: Lo
   );
   const submit = async () => {
     setBusy(true);
-    const o = await submitPayout(deps, draft, BigInt(available));
+    const o = await submitPayout(deps, draft, BigInt(available), kept);
     setBusy(false);
     setOutcome(o);
     if (o.kind === 'done') router.push('/payouts');
@@ -43,7 +42,7 @@ export function NewPayout({ available, locale }: { available: string; locale: Lo
       {field('amountText', 'payouts.form.amount', { inputMode: 'decimal', dir: 'ltr' })}
       {field('reference', 'payouts.form.reference')}
       <button className="primary" type="button" disabled={busy} onClick={() => void submit()} data-testid="payout-submit">{t('payouts.form.submit', locale)}</button>
-      <Problem outcome={outcome} locale={locale} />
+      <Problem outcome={outcome} of="withdrawal" locale={locale} />
     </div>
   );
 }
@@ -66,7 +65,7 @@ export function Decide({ payoutId, locale }: { payoutId: string; locale: Locale 
       <input placeholder={t('payouts.reject.reason', locale)} value={reason} onChange={(e) => setReason(e.target.value)} data-testid={`reason-${payoutId}`} style={{ padding: 6 }} />
       <button type="button" disabled={busy} onClick={() => void run(() => rejectPayout(deps, payoutId, reason))} data-testid={`reject-${payoutId}`}>{t('payouts.reject', locale)}</button>
       {/* The only invalid decision is a reject without its reason. */}
-      {outcome?.kind === 'invalid' ? <p role="alert" className="error" data-testid={`reason-needed-${payoutId}`}>{t('payouts.reject.reason', locale)}</p> : <Problem outcome={outcome} locale={locale} />}
+      {outcome?.kind === 'invalid' ? <p role="alert" className="error" data-testid={`reason-needed-${payoutId}`}>{t('payouts.reject.reason', locale)}</p> : <Problem outcome={outcome} of="decision" locale={locale} />}
     </div>
   );
 }

@@ -255,6 +255,7 @@ export interface IdentityRepository {
   removePasskey(partyId: string, hint: string): Promise<PasskeyRemoval>;
 
   upsertDevice(d: Device): Promise<{ isNew: boolean }>;
+  /** A device whose stored push token cannot be read is answered without one, with a warning that names nothing (T-2242). */
   listDevices(partyId: string): Promise<readonly Device[]>;
   /**
    * Sets (or, with null, clears) the push token of one existing device row (T-1257); false when the party has no such row, and
@@ -266,6 +267,7 @@ export interface IdentityRepository {
    * Compare-and-clear (T-1646): sets the push token of the party's own device row to null only when the row still holds exactly `token`;
    * `true` when it cleared. A newer registration on the device (another token), a row already cleared and an unknown device all answer false
    * and write nothing. It never touches another party's row on the same device id (unlike `setPushToken`, which moves a token between parties).
+   * A stored value that cannot be read is left as it is and answers false (T-2242).
    */
   clearPushTokenIf(partyId: string, deviceId: string, token: string): Promise<boolean>;
   /**
@@ -273,6 +275,11 @@ export interface IdentityRepository {
    * being readable. For a caller that holds the account row `for update`, which a registration shares: nothing newer can be overwritten.
    */
   dropPushToken(partyId: string, deviceId: string): Promise<void>;
+  /**
+   * `dropPushToken` that answers what the row held, in one step (T-2242), for a caller that tells the device. Undefined when there was no
+   * token, no row, or a value that cannot be read, which is cleared all the same. The same caller's lock as `dropPushToken`.
+   */
+  takePushToken(partyId: string, deviceId: string): Promise<string | undefined>;
 
   createSession(s: SessionFamily): Promise<void>;
   findSession(sessionId: string): Promise<SessionFamily | undefined>;
@@ -570,6 +577,11 @@ export class InMemoryIdentityRepository implements IdentityRepository {
   async dropPushToken(partyId: string, deviceId: string) {
     const own = this.devices.get(`${partyId}|${deviceId}`);
     if (own?.pushToken) this.put(this.devices, `${partyId}|${deviceId}`, { partyId: own.partyId, deviceId: own.deviceId, firstSeenAt: own.firstSeenAt, lastSeenAt: own.lastSeenAt });
+  }
+  async takePushToken(partyId: string, deviceId: string) {
+    const token = this.devices.get(`${partyId}|${deviceId}`)?.pushToken;
+    await this.dropPushToken(partyId, deviceId);
+    return token;
   }
 
   async createSession(s: SessionFamily) {
