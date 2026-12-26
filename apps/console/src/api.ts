@@ -10,9 +10,11 @@ export type TokenPair = Schemas['TokenPair'];
 
 /**
  * How long a call to the API waits for its answer, reads included (T-2201); a shorter signal of a caller's own still ends first.
- * The calls `institutionApi` makes on its `unlimited` client are not on this clock.
+ * The calls `institutionApi` makes on its `unlimited` client are not on this clock, and those on its `patient` one have their own.
  */
 export const API_TIMEOUT_MS = 20_000;
+/** A withdrawal and a bank pull (T-2222): under the load balancer's 60 seconds, so that the browser gets this server's answer. */
+export const WRITE_TIMEOUT_MS = 50_000;
 
 /** What the session needs from the API; tests pass a fake. */
 export interface ConsoleApi {
@@ -71,9 +73,10 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     },
   };
   const c = createClient({ ...options, timeoutMs: API_TIMEOUT_MS });
-  // No limit of the client's own: a new schedule, a fee bill, a withdrawal and a bank pull wait for the API's answer, and a US
-  // collection ends at the longer signal its caller gives.
+  // No limit of the client's own: a new schedule and a fee bill wait for the API's answer, and a US collection ends at the longer
+  // signal its caller gives.
   const unlimited = createClient(options);
+  const patient = createClient({ ...options, timeoutMs: WRITE_TIMEOUT_MS });
   return {
     schedules: (id: string) => c.get('/institutions/{id}/allowance-schedules', { path: { id } }),
     createSchedule: (id: string, body: Schemas['AllowanceScheduleRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/allowance-schedules', { path: { id }, body, idempotencyKey }),
@@ -90,7 +93,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     exportCollections: (id: string, month: string, format: 'csv' | 'xlsx') => c.get('/institutions/{id}/collections/export', { path: { id }, query: { month, format } }),
     payouts: (id: string, cursor?: string) => c.get('/institutions/{id}/payouts', { path: { id }, query: cursor ? { cursor } : {} }),
     payoutAccount: (id: string) => c.get('/institutions/{id}/payout-account', { path: { id } }),
-    createPayout: (id: string, body: Schemas['InstitutionPayoutRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/payouts', { path: { id }, body, idempotencyKey }),
+    createPayout: (id: string, body: Schemas['InstitutionPayoutRequest'], idempotencyKey: string) => patient.post('/institutions/{id}/payouts', { path: { id }, body, idempotencyKey }),
     approvePayout: (id: string, idempotencyKey: string) => c.post('/payouts/{id}/approve', { path: { id }, idempotencyKey }),
     rejectPayout: (id: string, reason: string, idempotencyKey: string) => c.post('/payouts/{id}/reject', { path: { id }, body: { reason }, idempotencyKey }),
     achPulls: (id: string) => c.get('/institutions/{id}/ach-pulls', { path: { id } }),
@@ -103,7 +106,7 @@ export function institutionApi(baseUrl: string, accessToken: string, stepUpToken
     placeInCohort: (id: string, cohortId: string, memberIds: string[], idempotencyKey: string) => c.post('/institutions/{id}/cohorts/{cohortId}/members', { path: { id, cohortId }, body: { memberIds }, idempotencyKey }),
     importRoster: (id: string, body: Schemas['RosterImportRequest'], idempotencyKey: string) => c.post('/institutions/{id}/rosters', { path: { id }, body, idempotencyKey }),
     createCohort: (id: string, body: { name: string; startsOn: string; endsOn: string }, idempotencyKey: string) => c.post('/institutions/{id}/cohorts', { path: { id }, body, idempotencyKey }),
-    createAchPull: (id: string, body: Schemas['InstitutionAchPullRequest'], idempotencyKey: string) => unlimited.post('/institutions/{id}/ach-pulls', { path: { id }, body, idempotencyKey }),
+    createAchPull: (id: string, body: Schemas['InstitutionAchPullRequest'], idempotencyKey: string) => patient.post('/institutions/{id}/ach-pulls', { path: { id }, body, idempotencyKey }),
     usBanking: (id: string, signal?: AbortSignal) => c.get('/institutions/{id}/us-banking', { path: { id }, ...(signal ? { signal } : {}) }),
     startUsBanking: (id: string, body: { holder: 'platform' | 'institution'; usEntity?: { legalName: string; ein: string } }, idempotencyKey: string) => c.post('/institutions/{id}/us-banking', { path: { id }, body, idempotencyKey }),
     usFunding: (id: string) => c.get('/institutions/{id}/us-funding', { path: { id } }),

@@ -483,6 +483,27 @@ export function identityRepositoryContract(name: string, make: () => Promise<Ide
       expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[same]']);
     });
 
+    it("takePushToken clears the party's own row and answers what it held, and leaves another person's row on the device id (T-2242, TST-AUTH-003, TST-NOT-001)", async () => {
+      const repo = await make();
+      const [a, b] = [randomUUID(), randomUUID()];
+      const row = (partyId: string, deviceId: string, pushToken?: string) => ({ partyId, deviceId, firstSeenAt: at(0), lastSeenAt: at(0), ...(pushToken ? { pushToken } : {}) });
+      await repo.upsertDevice(row(a, 'shared', 'ExponentPushToken[mine]'));
+      await repo.upsertDevice(row(a, 'bare'));
+      await repo.upsertDevice(row(b, 'shared', 'ExponentPushToken[theirs]'));
+      const undone = repo.withTransaction(async (tx) => {
+        expect(await tx.takePushToken(a, 'shared')).toBe('ExponentPushToken[mine]');
+        throw new Error('undone');
+      });
+      await expect(undone).rejects.toThrow('undone');
+      expect(await repo.takePushToken(a, 'shared')).toBe('ExponentPushToken[mine]');
+      expect(await repo.takePushToken(a, 'shared')).toBeUndefined();
+      expect(await repo.takePushToken(a, 'bare')).toBeUndefined();
+      expect(await repo.takePushToken(a, 'nope')).toBeUndefined();
+      expect(await repo.takePushToken(randomUUID(), 'shared')).toBeUndefined();
+      expect((await repo.listDevices(a)).map((d) => [d.deviceId, d.pushToken]).sort()).toEqual([['bare', undefined], ['shared', undefined]]);
+      expect((await repo.listDevices(b)).map((d) => d.pushToken)).toEqual(['ExponentPushToken[theirs]']);
+    });
+
     // T-2151: ending a session and clearing the push token of a device nothing is signed in on, as one step.
     describe('endSession (TST-AUTH-007, TST-NOT-001)', () => {
       const family = (partyId: string, deviceId: string, expiresAt = at(60 * 24 * 30)): SessionFamily => ({ sessionId: randomUUID(), partyId, deviceId, roles: ['member'], currentRefreshHash: randomUUID(), rotatedHashes: [], createdAt: at(0), refreshExpiresAt: expiresAt });

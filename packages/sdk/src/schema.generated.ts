@@ -103,7 +103,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Buy an add-on; entitlement credits apply automatically
-         * @description REQ-MKT-001, REQ-ESIM-001/002, REQ-INSR-001 (T-0542). Needs a fresh step-up (STEP_UP_REQUIRED, 401). Idempotent; starts the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it charges nothing, so an order not yet charged is answered as created.
+         * @description REQ-MKT-001, REQ-ESIM-001/002, REQ-INSR-001 (T-0542). Needs a fresh step-up (STEP_UP_REQUIRED, 401). Idempotent; starts the AddonWorkflow keyed by the Idempotency-Key, which names one request: the same member, sku and quantity, otherwise IDEMPOTENCY_CONFLICT (409). The wallet must hold the price after credit, otherwise INSUFFICIENT_FUNDS (422): nothing is charged and no credit is spent, and once an order was made a replay of the key answers the same. The quantity is a whole number from 1 to 10, and 1 for an eSIM, otherwise VALIDATION_FAILED (422). A new order for an item whose provider's flag is off answers FEATURE_OFF (404) and leaves nothing. A replay is answered with its order whatever the flag; while the flag is off it charges nothing, so an order not yet charged is answered as created. A new order is never made at a price after credit higher than `expectedPrice`, or without it the price read at the start of the request: it answers QUOTE_EXPIRED (409) with the price now in `price` (a string of minor units) and its `currency`, charges nothing, uses no credit and keeps no order, so the same key may be sent again with the new price. A lower price goes through at the lower price. A key that has its order is answered with it whatever `expectedPrice` says. A negative or malformed `expectedPrice`, or one in another currency than the item's, is VALIDATION_FAILED (422).
          */
         readonly post: operations["createAddonOrder"];
         readonly delete?: never;
@@ -5915,6 +5915,8 @@ export interface components {
         readonly AddonOrderRequest: {
             /** @description Required for insurance (REQ-INSR-001) */
             readonly disclosuresAcknowledged?: boolean;
+            /** @description The price after credit the member was shown, for the whole quantity, zero or more, in the item's currency. A higher price now is QUOTE_EXPIRED. */
+            readonly expectedPrice?: components["schemas"]["Money"];
             /** @default 1 */
             readonly quantity: number;
             readonly sku: string;

@@ -174,8 +174,7 @@ export class TokenService {
         return;
       }
       await this.revokeDevice(partyId, deviceId, 'signed_out', tx);
-      const pushToken = (await tx.listDevices(partyId)).find((d) => d.deviceId === deviceId)?.pushToken;
-      if (pushToken) await tx.clearPushTokenIf(partyId, deviceId, pushToken);
+      await tx.dropPushToken(partyId, deviceId);
     });
   }
 
@@ -193,17 +192,25 @@ export class TokenService {
   }
 
   /**
-   * `on` is the repository to revoke through: a transaction's (T-1884, recovery), so the revocations commit with it; this service's own by default.
-   * Each session is ended with its device's push token (T-2151), except by a recovery, which clears the tokens itself afterwards and tells the
-   * devices whose token it cleared (T-2008).
+   * Ends every session of the member, each with its device's push token (T-2151), whatever the reason. `on` is the repository to revoke
+   * through: a transaction's, so the revocations commit with it; this service's own by default.
    */
   async revokeAll(partyId: string, reason: string, on: IdentityRepository = this.repo): Promise<number> {
     const at = this.clock.now().toISOString();
+    return this.endLive(partyId, on, (sessionId) => on.endSession(sessionId, reason, at));
+  }
+
+  /** The sessions alone, for a recovery: it clears the push tokens itself and tells the devices whose token it cleared (T-2008). */
+  async revokeSessionsOnly(partyId: string, reason: string, on: IdentityRepository = this.repo): Promise<number> {
+    const at = this.clock.now().toISOString();
+    return this.endLive(partyId, on, (sessionId) => on.revokeSession(sessionId, reason, at));
+  }
+
+  private async endLive(partyId: string, on: IdentityRepository, end: (sessionId: string) => Promise<void>): Promise<number> {
     let n = 0;
     for (const s of await on.listSessions(partyId)) {
       if (!s.revokedAt) {
-        if (reason === 'otp_recovery') await on.revokeSession(s.sessionId, reason, at);
-        else await on.endSession(s.sessionId, reason, at);
+        await end(s.sessionId);
         n += 1;
       }
     }
