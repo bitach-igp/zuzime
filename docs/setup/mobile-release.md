@@ -146,8 +146,7 @@ release `production` before then. The staging twin is `api.staging.zuzime.com`, 
 The WAF's large-body exemption for roster imports names `api-il.<domain>` only, so an import over 8 KB through `api.<domain>` is refused; mobile and web do not import rosters.
 
 **Node version (T-1904).** Every profile sets `node` to the version the repository's Dockerfiles use, so the EAS builder does not
-pick its own: the iOS prebuild loads `plist` 5, an ES module, with `require` (T-1728), which needs Node 22.12 or later. A test
-compares the pin with `apps/api/Dockerfile`; bump them together.
+pick its own. A test compares the pin with `apps/api/Dockerfile`; bump them together.
 
 **The development client (T-1904).** `expo-dev-client` is a dependency of `apps/mobile`, so a `development` build from a clean clone
 needs no install step. Its launcher and menu are compiled into Debug builds only, and only `developmentClient: true` (the

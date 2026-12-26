@@ -1494,3 +1494,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2213](T-2213.md) | ADM | Ops case hints name every case, and a form total fits the request limit (after T-2135; reviewer) | REQ-ADM-005 | BUILT 2026-12-25 (#1635). |
 | [T-2165](T-2165.md) | ADM | The console has a page where finance ends a held payout (after T-2164; reviewer-money) | REQ-PO-002, REQ-ADM-002, REQ-ADM-005 | BUILT 2026-12-25 (#1639). |
 | [T-2204](T-2204.md) | ADM | A staff page whose read fails still shows what the last action did (after T-2203; reviewer) | REQ-ADM-003, REQ-ADM-004, REQ-ADM-007 | BUILT 2026-12-25 (#1640). |
+| [T-2184](T-2184.md) | PLT | The lockfile takes the patched versions of its packages (reviewer-money) | REQ-ADM-005 | READY 2026-12-25 (build-ready). |
