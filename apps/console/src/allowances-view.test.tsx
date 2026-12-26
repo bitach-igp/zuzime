@@ -2,6 +2,7 @@
 // TST-INS-003 and TST-INS-004 at the screen (T-2211): the keyboard stays with the stop question and returns to the button that asked;
 // a run whose answer never comes leaves the page usable and says so; a waiting run of a stopped schedule is not offered for approval.
 // The buttons are driven with the real server actions over a stubbed `fetch`.
+// T-2223: a new schedule with no answer keeps its key and frees its button; a run that is still paying says so.
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,11 +20,12 @@ vi.mock('next/navigation', () => ({
 }));
 vi.mock('../app/step-up-flow.ts', () => ({ passkeyStepUp: vi.fn(async () => true) }));
 
+import { NewSchedule } from '../app/allowances/Allowances.tsx';
 import AllowancesPage from '../app/allowances/page.tsx';
 import { ApproveButton, RunPanel } from '../app/allowances/RunPanel.tsx';
 import { StopSchedule } from '../app/allowances/StopSchedule.tsx';
-import { API_TIMEOUT_MS } from './api.ts';
-import { COPY, type Locale } from './i18n.ts';
+import { API_TIMEOUT_MS, WRITE_TIMEOUT_MS } from './api.ts';
+import { COPY, t, type CopyKey, type Locale } from './i18n.ts';
 import { encodeLanding } from './session.ts';
 
 const SCHEDULE = '0190a0a0-0000-7000-8000-0000000000c1';
@@ -37,6 +39,7 @@ const waiting = (scheduleId: string) => ({ workflowId: `allowance:${scheduleId}:
 type Reply = { status: number; body: unknown } | 'silent';
 let reply: Reply = 'silent';
 let previewReply: Reply = { status: 200, body: preview };
+let keys: (string | null)[] = [];
 const click = (id: string) =>
   act(async () => {
     fireEvent.click(screen.getByTestId(id));
@@ -45,6 +48,7 @@ const click = (id: string) =>
 beforeEach(() => {
   reply = 'silent';
   previewReply = { status: 200, body: preview };
+  keys = [];
   state.refresh.mockReset();
   state.push.mockReset();
   state.landing = encodeLanding({ kind: 'dashboard', institution: { id: 'i1', name: 'Yeshiva', market: 'IL' }, role: 'finance', paymentReference: 'ZUZ-7M4QX2HD' });
@@ -56,6 +60,7 @@ beforeEach(() => {
     if (String(init?.body).includes('"dryRun":true')) return answer(previewReply);
     if (init?.method === 'GET' && String(url).endsWith('/allowance-schedules')) return json(200, { items: [{ id: SCHEDULE, name: 'Weekly', amount: ils('15000'), cadence: 'weekly', cohort: { kind: 'all', memberCount: 1 } }] });
     if (init?.method === 'GET') return json(200, { items: [waiting(SCHEDULE), waiting(STOPPED)] });
+    keys.push(new Headers(init?.headers).get('idempotency-key'));
     return answer(reply);
   });
 });
@@ -233,5 +238,108 @@ describe('a preview that fails (T-2211, REQ-INS-003)', () => {
   it('the words make no claim about a payment', () => {
     expect(COPY.en['allowances.preview.failed']).not.toMatch(/paid|pay/i);
     expect(COPY.he['allowances.preview.failed']).not.toMatch(/שולם|שולמו|תשלום|שילם/);
+  });
+});
+
+describe('a new schedule whose action throws (T-2223, REQ-INS-003, TST-INS-003)', () => {
+  const button = () => screen.getByTestId('schedule-submit') as HTMLButtonElement;
+  const wait = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(WRITE_TIMEOUT_MS);
+    });
+
+  it.each(['en', 'he'] as const)('frees the button, says the outcome is not confirmed, and pressing again is the same request (%s)', async (locale: Locale) => {
+    vi.useFakeTimers();
+    render(<NewSchedule market="IL" today="2026-11-10" locale={locale} />);
+    fireEvent.change(screen.getByTestId('schedule-name'), { target: { value: 'Weekly' } });
+    fireEvent.change(screen.getByTestId('schedule-amountText'), { target: { value: '150' } });
+    await click('schedule-submit');
+    expect(button().disabled).toBe(true);
+    await wait();
+    expect(button().disabled).toBe(false);
+    const said = screen.getByTestId('schedule-unknown');
+    expect(said.textContent).toBe(COPY[locale]['allowances.form.unknown']);
+    expect(said.getAttribute('role')).toBe('alert');
+    expect(screen.queryByTestId('schedule-error')).toBeNull();
+    await click('schedule-submit');
+    await wait();
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[0]).toBeTruthy();
+    expect(state.push).not.toHaveBeenCalled();
+  });
+});
+
+describe('a new schedule while it is sent and once it is made (T-2223, REQ-INS-003, TST-INS-003)', () => {
+  const element = (id: string) => screen.getByTestId(id) as HTMLInputElement;
+  const fields = () => ['schedule-name', 'schedule-amountText', 'schedule-cadence'].map((id) => element(id).disabled);
+  const fill = () => {
+    render(<NewSchedule market="IL" today="2026-11-10" locale="en" />);
+    fireEvent.change(screen.getByTestId('schedule-name'), { target: { value: 'Weekly' } });
+    fireEvent.change(screen.getByTestId('schedule-amountText'), { target: { value: '150' } });
+  };
+
+  it('once made, a second press while the list opens sends nothing', async () => {
+    reply = { status: 201, body: { id: SCHEDULE, name: 'Weekly', amount: ils('15000'), cadence: 'weekly', cohort: { kind: 'all', memberCount: 1 } } };
+    fill();
+    await click('schedule-submit');
+    expect(state.push.mock.calls).toEqual([['/allowances']]);
+    await click('schedule-submit');
+    expect(keys).toHaveLength(1);
+    expect(element('schedule-submit').disabled).toBe(true);
+    expect(fields()).toEqual([true, true, true]);
+  });
+
+  it('the fields are closed while it is sent, and open again with no answer', async () => {
+    vi.useFakeTimers();
+    fill();
+    expect(fields()).toEqual([false, false, false]);
+    await click('schedule-submit');
+    expect(fields()).toEqual([true, true, true]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(WRITE_TIMEOUT_MS);
+    });
+    expect(screen.getByTestId('schedule-unknown')).toBeTruthy();
+    expect(fields()).toEqual([false, false, false]);
+  });
+});
+
+describe('the words of a run that is still paying (T-2223, REQ-INS-004, TST-INS-004)', () => {
+  const running = (extra: { pending?: number } = {}): Reply => ({ status: 200, body: { workflowId: `allowance:${SCHEDULE}:${DATE}`, status: 'running', memberCount: 5, total: ils('20000'), failures: 0, ...extra } });
+  const cases = (['en', 'he'] as const).flatMap((locale) => [
+    [locale, 'with the payments that wait', { pending: 3 }, 'allowances.run.running.pending'],
+    [locale, 'with no number', {}, 'allowances.run.running'],
+    [locale, 'with no payment waiting', { pending: 0 }, 'allowances.run.running'],
+  ] as const);
+
+  const said = (locale: Locale, key: CopyKey) => {
+    expect(screen.getByTestId('run-running').textContent).toBe(t(key, locale, { pending: 3 }));
+    expect(screen.getByTestId('run-running').getAttribute('role')).toBe('status');
+    expect(screen.queryByTestId('run-done')).toBeNull();
+  };
+
+  it.each(cases)('from the run button, %s: %s', async (locale, _name, extra, key) => {
+    reply = running(extra);
+    render(<RunPanel scheduleId={SCHEDULE} defaultDate={DATE} locale={locale} canRun runs={[]} />);
+    await click('run-preview');
+    await click('run-go');
+    said(locale, key);
+    expect((screen.getByTestId('run-preview') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  // The list is not loaded again: a running run has no Approve button, so a load would take the words with it.
+  it.each(cases)('from the approve button, %s: %s', async (locale, _name, extra, key) => {
+    reply = running(extra);
+    render(<ApproveButton scheduleId={SCHEDULE} runDate={DATE} locale={locale} />);
+    await click(`approve-${SCHEDULE}-${DATE}`);
+    said(locale, key);
+    expect(state.refresh).not.toHaveBeenCalled();
+  });
+
+  it('the words say it is still paying and point to the run history, in both languages', () => {
+    for (const key of ['allowances.run.running', 'allowances.run.running.pending'] as const) {
+      expect(COPY.en[key]).toMatch(/still paying.*run history/);
+      expect(COPY.he[key]).toMatch(/עדיין משלמת.*היסטוריית ההרצות/);
+    }
   });
 });

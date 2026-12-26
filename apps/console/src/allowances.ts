@@ -3,12 +3,15 @@
 // ₪5,000 it waits for a second finance member, and the requester is never offered Approve on their own run;
 // a run that already happened shows its result instead of a Run button; FEATURE_OFF is the off state.
 // A new schedule (T-0627) is checked before the call (a name, an amount above zero and at most 10,000.00 a
-// member) and shows the dates it would run; it pays every active member, and takes a step-up as a run does.
+// member) and shows the dates it would run; it pays every active member, and takes a step-up as a run does. Its key stays with the
+// name, the amount and the cadence until there is a clear answer (src/keyed.ts, T-2223), so pressing again is the same schedule.
+// Only a run the API answers as completed reads as paid: a running one is still paying.
 // Finance stops a schedule from its page (T-1812): asked once to confirm, and an answer that did not arrive is said as such.
 import { format, fromWire, type Money } from '@zuz/domain';
 import { ApiError, type components, type Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
 import { intlLocale, t, type CopyKey, type Locale } from './i18n.ts';
+import { press, type Kept } from './keyed.ts';
 import { parseShekels } from './payouts.ts';
 import { withStepUp } from './step-up.ts';
 
@@ -48,7 +51,7 @@ export type PreviewView = { kind: 'preview'; run: RunResult; total: Money } | { 
 
 export type RunView =
   | { kind: 'completed' | 'failed'; run: RunResult }
-  | { kind: 'waiting'; run: RunResult }
+  | { kind: 'waiting' | 'running'; run: RunResult }
   | { kind: 'cancelled' }
   | { kind: 'off' }
   | { kind: 'unknown' }
@@ -94,7 +97,9 @@ export async function executeRun(d: RunDeps, scheduleId: string, date: string): 
   );
   if (!r.ok) return r.code === RUN_UNKNOWN ? { kind: 'unknown' } : r.code === 'STEP_UP_CANCELLED' ? { kind: 'cancelled' } : r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
   if (r.value.status === 'awaiting_second_approval') return { kind: 'waiting', run: r.value };
-  return { kind: r.value.status === 'failed' ? 'failed' : 'completed', run: r.value };
+  const { status } = r.value;
+  if (status === 'completed' || status === 'failed' || status === 'running') return { kind: status, run: r.value };
+  return { kind: 'unknown' };
 }
 
 /** The API's ceiling, a typo guard: 10,000.00 a member a run. */
@@ -134,7 +139,7 @@ export function runDates(cadence: Cadence, today: string): string[] {
   return [today, isoDate(new Date(Date.UTC(y, m, Math.min(d, last))))];
 }
 
-export type ScheduleOutcome = { kind: 'done'; schedule: Schedule } | { kind: 'invalid'; problems: ScheduleProblem[] } | { kind: 'cancelled' } | { kind: 'off' } | { kind: 'error'; code: string };
+export type ScheduleOutcome = { kind: 'done'; schedule: Schedule } | { kind: 'invalid'; problems: ScheduleProblem[] } | { kind: 'cancelled' } | { kind: 'off' } | { kind: 'unknown' } | { kind: 'error'; code: string };
 
 export interface ScheduleDeps {
   create(body: ScheduleRequest, idempotencyKey: string): Promise<Result<Schedule>>;
@@ -143,13 +148,17 @@ export interface ScheduleDeps {
   newKey(): string;
 }
 
-/** Checks the draft, then creates the schedule once per attempt key; one step-up and one retry when the API asks. */
-export async function createSchedule(d: ScheduleDeps, draft: ScheduleDraft, market: 'IL' | 'US'): Promise<ScheduleOutcome> {
+/**
+ * Checks the draft, then creates the schedule, with one step-up when asked. `kept` is the form's own, for as long as it is on the page: the
+ * key stays with what is sent until it has a clear answer. A passkey call that fails makes nothing.
+ */
+export async function createSchedule(d: ScheduleDeps, draft: ScheduleDraft, market: 'IL' | 'US', kept: Kept): Promise<ScheduleOutcome> {
   const checked = checkSchedule(draft, market);
   if (!checked.ok) return { kind: 'invalid', problems: checked.problems };
-  const key = d.newKey();
-  const r = await withStepUp(() => d.create(checked.body, key), d.stepUp);
-  if (r.ok) return { kind: 'done', schedule: r.value };
+  const { body } = checked;
+  const r = await press(kept, JSON.stringify(body), d.newKey, (key) => withStepUp(() => d.create(body, key), () => d.stepUp().catch(() => false)));
+  if (r.kind === 'done') return { kind: 'done', schedule: r.value };
+  if (r.kind === 'unknown') return r;
   if (r.code === 'STEP_UP_CANCELLED') return { kind: 'cancelled' };
   return r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
 }
