@@ -1497,6 +1497,7 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2204](T-2204.md) | ADM | A staff page whose read fails still shows what the last action did (after T-2203; reviewer) | REQ-ADM-003, REQ-ADM-004, REQ-ADM-007 | BUILT 2026-12-25 (#1640). |
 | [T-2184](T-2184.md) | PLT | The lockfile takes the patched versions of its packages (reviewer-money) | REQ-ADM-005 | BUILT 2026-12-26 (#1643). |
 | [T-2212](T-2212.md) | ADM | Staff forms keep what was typed when they are refused (after T-2203, T-2204; reviewer-money) | REQ-ADM-004, REQ-INS-008 | BUILT 2026-12-26 (#1642). |
+| [T-2235](T-2235.md) | CMP | Transaction monitoring covers fee payments (reviewer-money) | REQ-CMP-001, REQ-INS-006 | BUILT 2026-12-26 (#1648). |
 | [T-2242](T-2242.md) | AUTH | A sign-in, a sign-out and a recovery go through whatever is stored as a device's push token (reviewer-money) | REQ-AUTH-003, REQ-AUTH-007, REQ-NOT-001 | BUILT 2026-12-26 (#1647). |
 | [T-2220](T-2220.md) | BIL | A paid invoice counts once, and only the payment that settles the last failure restores a membership (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | BUILT 2026-12-26 (#1646). |
 | [T-2222](T-2222.md) | INS | An institution's withdrawal or bank pull with no answer is said as not confirmed, and pressing again is the same request (reviewer-money) | REQ-PO-001, REQ-INS-009 | BUILT 2026-12-26 (#1644). |
