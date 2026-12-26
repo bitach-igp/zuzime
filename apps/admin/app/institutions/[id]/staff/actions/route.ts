@@ -3,7 +3,7 @@
 // Remove and approve answer 303 back to the page with a closed code: a second remove answers the same and a second approve is refused,
 // so the person looks at the list and presses again if it still shows. An add that did not go through is answered in place, so the
 // attempt key and what was typed stay: problem+json for the page's script (the form is still on screen), the form itself for a plain post.
-// Ending a link with no clear answer is answered in place the same way, so it can be pressed again.
+// Ending a link with no clear answer, or refused for too many requests, is answered in place the same way, so it can be pressed again.
 // It lives under /actions because Next.js serves a page or a route handler at one path, not both.
 import { isUuidShape } from '@zuz/domain';
 import { getAdminData } from '../../../../../src/data/index.ts';
@@ -52,7 +52,10 @@ async function endSsoLink(request: Request, id: string, form: (name: string) => 
     return to(`${back}?done=${unlinked ? 'sso_unlinked' : 'sso_already_ended'}&sessions=${sessionsRevoked}`);
   } catch (e) {
     if (!(e instanceof AdminDataError)) throw e;
-    if (e instanceof StaffOutcomeUnknownError) return inPlace(request, 503, 'OUTCOME_UNKNOWN', UNLINK_UNKNOWN_WORDS, () => endLinkRetryPage(back, parsed.partyId, parsed.reason, UNLINK_UNKNOWN_WORDS));
+    const stay = (status: number, code: string, words: string): Response => inPlace(request, status, code, words, () => endLinkRetryPage(back, parsed.partyId, parsed.reason, words));
+    if (e instanceof StaffOutcomeUnknownError) return stay(503, 'OUTCOME_UNKNOWN', UNLINK_UNKNOWN_WORDS);
+    // The list may show no link while sessions are still open, so the press stays reachable for another try.
+    if (e.field === 'rate') return stay(429, e.code, staffErrorWords('RATE')!);
     return to(`${back}?error=${staffRefusal(e.code, e.field)}`);
   }
 }
