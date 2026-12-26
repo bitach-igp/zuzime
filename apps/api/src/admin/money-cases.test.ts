@@ -535,6 +535,17 @@ describe('load cases in the ops queue (T-1765)', () => {
     }
   }, TIMEOUT);
 
+  it('load_paid_after_failure: the summary of a load with a reversed journal names that reason; an ended load keeps its own words (T-2232)', async () => {
+    const t = await newLoad();
+    await openPaidAfterFailureCase(db, t, 'ld_1', 'succeeded', ['p:1'], LATER, 'journal_reversed');
+    const { id } = await caseBy(paidAfterFailureKey(t.id));
+    expect((await list(SUPPORT)).find((c) => c.id === id)?.summary).toBe(`payment on a load with a reversed journal · USD 2500 · succeeded · 1 payment · ${t.id}`);
+    const ended = await newLoad({ state: 'failed', failureCode: 'VENDOR_FAILED' });
+    await openPaidAfterFailureCase(db, ended, 'ld_2', 'succeeded', ['p:2'], LATER);
+    const other = await caseBy(paidAfterFailureKey(ended.id));
+    expect((await list(SUPPORT)).find((c) => c.id === other.id)?.summary).toBe(`payment on an ended load · USD 2500 · VENDOR_FAILED · succeeded · 1 payment · ${ended.id}`);
+  });
+
   it('a refund that only stays unconfirmed does not reopen its decided case, and its refund stays submitted', async () => {
     const t = await newLoad();
     const made = await transfers.create({ idempotencyKey: closedRefundKey(t.id), kind: 'refund', fromPartyId: t.toPartyId!, amount: t.amount }, NOW);

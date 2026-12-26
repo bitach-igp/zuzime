@@ -331,7 +331,7 @@ describe('TST-WAL-003', () => {
     expect(await purse(party)).toEqual({ available: 0n, holds: 0n, settled: 0n });
   });
 
-  it('a release is refused when the hold was already reversed: no release journal is posted behind a return', async () => {
+  it('no release journal is posted behind a return that reversed the hold and has not failed the load', async () => {
     const party = uuidv7(MONDAY);
     const key = `ach-reversed-${party}`;
     now = MONDAY;
@@ -339,13 +339,33 @@ describe('TST-WAL-003', () => {
     // The return reversed the hold but the row is still in its hold (the process died before the fail).
     await new PostgresLedger(db).reverse(run.transfer.journalId!, `${holdKey(key)}:reversal`);
     now = THURSDAY;
-    await expect(loads.release((await transfers.get(run.transfer.id))!, now)).rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect(await loads.release((await transfers.get(run.transfer.id))!, now)).toMatchObject({ state: 'pending_hold' });
     expect(await journals(releaseKey(key))).toBe(0);
     expect(await purse(party)).toEqual({ available: 0n, holds: 0n, settled: 0n });
     // The fail that never happened is finished by the next pass, and nothing is posted twice.
     expect(await loads.fail((await transfers.get(run.transfer.id))!, 'VENDOR_FAILED', now)).toMatchObject({ state: 'failed' });
     expect(await journals(`${holdKey(key)}:reversal`)).toBe(1);
     expect(await purse(party)).toEqual({ available: 0n, holds: 0n, settled: 0n });
+  });
+
+  it('a held load whose hold is reversed gives no error on any run, and the other loads of the run are released (T-2232)', async () => {
+    const [a, b] = [uuidv7(MONDAY), uuidv7(MONDAY)];
+    now = MONDAY;
+    const stuck = await runLoad(loads, ach(a, 1_300n), `rev-a-${a}`, now);
+    const other = await runLoad(loads, ach(b, 1_400n), `rev-b-${b}`, now);
+    await new PostgresLedger(db).reverse(stuck.transfer.journalId!, `${holdKey(`rev-a-${a}`)}:reversal`);
+    now = THURSDAY;
+    expect(await job.run()).toMatchObject({ attempted: 2, released: 1, errors: [] });
+    expect(await transfers.get(other.transfer.id)).toMatchObject({ state: 'settled' });
+    now = new Date(THURSDAY.getTime() + 60_000);
+    expect(await job.run()).toMatchObject({ attempted: 1, released: 0, errors: [] });
+    expect(await transfers.get(stuck.transfer.id)).toMatchObject({ state: 'pending_hold' });
+    expect(await journals(releaseKey(`rev-a-${a}`))).toBe(0);
+    expect(await purse(a)).toEqual({ available: 0n, holds: 0n, settled: 0n });
+    const cases = await db.query(`select 1 from ops.case where kind = 'load_paid_after_failure' and payload->>'transferId' = $1 and payload->>'reason' = 'journal_reversed'`, [stuck.transfer.id]);
+    expect(cases.rows).toHaveLength(1);
+    // The provider's failure ends it; nothing of it stays for the runs of the tests that follow.
+    await loads.fail((await transfers.get(stuck.transfer.id))!, 'VENDOR_FAILED', now);
   });
 
   it('an institution\'s ACH pull is held in its own hold account and released into its own account on Thursday (T-0617)', async () => {
