@@ -1502,3 +1502,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2220](T-2220.md) | BIL | A paid invoice counts once, and only the payment that settles the last failure restores a membership (reviewer-money) | REQ-BIL-002, REQ-BIL-003 | BUILT 2026-12-26 (#1646). |
 | [T-2222](T-2222.md) | INS | An institution's withdrawal or bank pull with no answer is said as not confirmed, and pressing again is the same request (reviewer-money) | REQ-PO-001, REQ-INS-009 | BUILT 2026-12-26 (#1644). |
 | [T-2225](T-2225.md) | MKT | An add-on order is not made at a higher price than the one it was asked at (reviewer-money) | REQ-MKT-001, REQ-ESIM-002 | BUILT 2026-12-26 (#1645). |
+| [T-2254](T-2254.md) | FND | Two tests do not fail because a test runner is busy | — | READY 2026-12-26 (build-ready). |
