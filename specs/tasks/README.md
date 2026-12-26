@@ -1497,3 +1497,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2204](T-2204.md) | ADM | A staff page whose read fails still shows what the last action did (after T-2203; reviewer) | REQ-ADM-003, REQ-ADM-004, REQ-ADM-007 | BUILT 2026-12-25 (#1640). |
 | [T-2184](T-2184.md) | PLT | The lockfile takes the patched versions of its packages (reviewer-money) | REQ-ADM-005 | BUILT 2026-12-26 (#1643). |
 | [T-2212](T-2212.md) | ADM | Staff forms keep what was typed when they are refused (after T-2203, T-2204; reviewer-money) | REQ-ADM-004, REQ-INS-008 | BUILT 2026-12-26 (#1642). |
+| [T-2231](T-2231.md) | PO | A payout ended by hand is recorded as it ended, and a repeat refused at the KYB check ends an unapproved one (reviewer-money) | REQ-PO-001, REQ-PO-002, REQ-ADM-002, REQ-INS-011 | READY 2026-12-26 (build-ready). |
