@@ -1517,3 +1517,4 @@ Scoped 2026-11-30 from `docs/ops/phase-1-decisions.md` (section C: buildable wit
 | [T-2243](T-2243.md) | CRD | A card change that another change overtook can be sent again from the app, for an assistant's proposal and for a funder (after T-2226; reviewer-money) | REQ-CRD-004, REQ-CRD-005, REQ-AGT-006 | BUILT 2026-12-26 (#1661). |
 | [T-2241](T-2241.md) | CRD | A replacement physical card keeps the limits, the funder's locks and the counted spend of the one it replaces (after T-2240; reviewer-money) | REQ-CRD-005, REQ-CRD-009, REQ-CRD-003 | BUILT 2026-12-26 (#1660). |
 | [T-2224](T-2224.md) | INS | A fee bill with no answer is not sent twice, and a partial list of owed fees says so (after T-2222, T-2223; reviewer-money) | REQ-INS-006, REQ-INS-023 | BUILT 2026-12-26 (#1659). |
+| [T-2255](T-2255.md) | WAL | The closure-first admin cases run in one known order (tests only; after T-2120; reviewer-money) | REQ-WAL-005, REQ-INS-020 | READY 2026-12-26 (build-ready). |
