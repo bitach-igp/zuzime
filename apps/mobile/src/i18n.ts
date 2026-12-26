@@ -130,6 +130,7 @@ const en = {
   'esim.failed': 'That eSIM purchase failed. No eSIM was bought.',
   'esim.notConfirmed': 'Your eSIM order is not confirmed. Nothing was charged.',
   'esim.price.changed': 'The price of this order is {price}. This is not the price shown first.',
+  'esim.price.refused': 'The price changed. Nothing was charged.',
   'esim.unconfirmed': 'We could not confirm your eSIM purchase. Contact support before you buy again.',
   'esim.full': 'Too many eSIM purchases are still waiting for an answer. Choose one of those plans to finish it.',
   'esim.credit.badge': 'Covered by your credit',
@@ -1784,6 +1785,8 @@ const he: Record<CopyKey, string> = {
   'esim.notConfirmed': 'הזמנת ה-eSIM לא אושרה. לא ירד כסף מהארנק שלכם.',
   // DRAFT, unreviewed (T-2208): joins the open Hebrew copy review.
   'esim.price.changed': 'המחיר של ההזמנה הזו הוא \u2068{price}\u2069. זה לא המחיר שהוצג בהתחלה.',
+  // DRAFT, unreviewed (T-2226): joins the open Hebrew copy review.
+  'esim.price.refused': 'המחיר השתנה. לא ירד כסף מהארנק שלכם.',
   'esim.unconfirmed': 'לא הצלחנו לאשר את רכישת ה-eSIM. פנו לתמיכה לפני שתקנו שוב.',
   'esim.full': 'יותר מדי רכישות eSIM עדיין מחכות לתשובה. בחרו אחת מהחבילות האלה כדי להשלים אותה.',
   'esim.credit.badge': 'מכוסה בזיכוי שלכם',
