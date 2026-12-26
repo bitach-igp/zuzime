@@ -75,6 +75,15 @@ const FOR_UPDATE = /from ops\.transfer where id = \$1 for update/;
 const rowOf = (id: string): Match => (sql, params) => FOR_UPDATE.test(sql) && params?.[0] === id;
 const ON_ROW = '%from ops.transfer where id = $1 for update%';
 const ON_WALLET = '%pg_advisory_xact_lock%';
+/**
+ * The refund's row as one statement takes it, where a test is about that taker: the record of a provider call (T-2230) takes the row of a submitted
+ * refund too, before the refund's end and its case.
+ */
+const taking = (statement: string, id: string): Match => (sql, params) => sql === `${statement} from ops.transfer where id = $1 for update` && params?.[0] === id;
+/** The case of a refund that stays under way. */
+const CASE_OF = 'select state, updated_at';
+/** An end of a refund (`transfers.apply`). */
+const END_OF = 'select *';
 
 run('TST-WAL-005, TST-LED-001: the sweep of refunds takes turns on real Postgres (T-2014)', { timeout: TEST_MS }, () => {
   let owner: PgDatabase;
@@ -100,13 +109,15 @@ run('TST-WAL-005, TST-LED-001: the sweep of refunds takes turns on real Postgres
 
   const quiet = <T,>(p: Promise<T>): Promise<T> => (p.catch(() => undefined), p);
   const funding = () => host.simulators.funding;
-  /** A run of the sweep `after` this test's instant, optionally with a provider that answers otherwise. */
-  const sweep = (after: number, port: Partial<FundingPort> = {}) => (db: Database) => {
+  /** One side's services with a provider that may answer otherwise. */
+  const answering = (db: Database, port: Partial<FundingPort>) => {
     const { loads, closure } = appOn(db).services;
     const asked = Object.assign(Object.create(funding()) as FundingPort, port);
     const own = (closure as unknown as { d: ConstructorParameters<typeof ClosureService>[0] }).d;
-    return quiet(followRefunds({ ...loads.closedRefundDeps, port: asked, closure: new ClosureService({ ...own, port: asked }) }, new Date(now.getTime() + after)));
+    return { ...loads.closedRefundDeps, port: asked, closure: new ClosureService({ ...own, port: asked }) };
   };
+  /** A run of the sweep `after` this test's instant, optionally with a provider that answers otherwise. */
+  const sweep = (after: number, port: Partial<FundingPort> = {}) => (db: Database) => quiet(followRefunds(answering(db, port), new Date(now.getTime() + after)));
   const down = () => Promise.reject(new FundingError('PROVIDER_UNAVAILABLE', 'down'));
   const DOWN: Partial<FundingPort> = { refund: down, getRefund: down };
 
@@ -230,23 +241,54 @@ run('TST-WAL-005, TST-LED-001: the sweep of refunds takes turns on real Postgres
 
   it("the case of a refund has the refund's row and its settle waits: the case is opened, and the refund settles", async () => {
     const { m, l, id } = await stopped('submitted');
-    // The Close linked the provider's answer before it waits: at 10 days that is a case too.
-    const [swept, closed] = await turns(rowOf(id), 1, sweep(10 * DAY, DOWN), m.close, ON_ROW);
+    // The Close wrote its call down (T-2230) and is at the provider. It links the answer while the case holds the row, and only then waits: at 10
+    // days that is a case too.
+    const names = roundNames('t2014', 'first', 'second');
+    let atProvider!: () => void;
+    const asked = new Promise<void>((r) => (atProvider = r));
+    let answer!: () => void;
+    const answered = new Promise<void>((r) => (answer = r));
+    const held: Partial<FundingPort> = { refund: async (input, key) => (atProvider(), await answered, funding().refund(input, key)) };
+    const closing = quiet(answering(side(appDb, names.second), held).closure.close(m.party, now));
+    const p = park(taking(CASE_OF, id), 1);
+    let sweeping: ReturnType<ReturnType<typeof sweep>> | undefined;
+    try {
+      await Promise.race([asked, closing.then(() => { throw new Error('answered before it asked the provider'); })]);
+      sweeping = sweep(10 * DAY, DOWN)(side(appDb, names.first, p.after));
+      await Promise.race([p.entered, sweeping.then(() => { throw new Error('answered before it had the lock'); })]);
+      answer();
+      await waitForLockWait(owner, { like: ON_ROW, waiter: names.second, holder: names.first });
+    } finally {
+      answer();
+      p.release();
+      await Promise.allSettled([sweeping, closing]);
+    }
+    const [swept, closed] = await Promise.allSettled([sweeping!, closing]);
     expect(swept).toMatchObject({ value: { open: 1, cases: 1, errors: [{ code: 'PROVIDER_UNAVAILABLE' }] } });
     clean(closed);
     expect(await casesOf(id)).toEqual([{ reason: 'refund_stuck', status: 'open' }]);
     expect([await ending(l), await m.status()]).toEqual([REFUNDED, 'closed']);
   });
 
+  it("the case of a refund has the refund's row and a Close that has not asked waits: the case is of a refund with no answer kept, and the refund settles", async () => {
+    const { m, l, id } = await stopped('submitted');
+    // The Close writes its call down under the row before it asks (T-2230), so no answer is kept when the case is opened.
+    const [swept, closed] = await turns(taking(CASE_OF, id), 1, sweep(10 * DAY, DOWN), m.close, ON_ROW);
+    expect(swept).toMatchObject({ value: { open: 1, cases: 1, errors: [{ code: 'PROVIDER_UNAVAILABLE' }] } });
+    clean(closed);
+    expect(await casesOf(id)).toEqual([{ reason: 'refund_unlinked', status: 'open' }]);
+    expect([await ending(l), await m.status()]).toEqual([REFUNDED, 'closed']);
+  });
+
   it("the end of a refund has the refund's row and the case waits: the refund ended first, so no case is opened", async () => {
-    // Refused by the provider, and sent before amounts were set aside (T-2011): no journal comes before its end, which is the Close's only lock of the row.
+    // Refused by the provider, and sent before amounts were set aside (T-2011): no journal comes before its end, which the Close holds here.
     const m = await member();
     const l = await m.load(80_000n, 'pm_norefund');
     const { transfers } = seed.services;
     const { id } = await transfers.create({ idempotencyKey: l.refund, kind: 'refund', fromPartyId: m.party, amount: money(80_000n, 'ILS') }, now);
     await transfers.apply(id, 'submit', now);
     await markRefundRead(owner, id, now);
-    const [closed, swept] = await turns(rowOf(id), 1, m.close, sweep(10 * DAY, DOWN), ON_ROW);
+    const [closed, swept] = await turns(taking(END_OF, id), 1, m.close, sweep(10 * DAY, DOWN), ON_ROW);
     expect(closed).toMatchObject({ value: { state: 'blocked', blockedReason: 'REFUND_FAILED' } });
     expect(swept).toMatchObject({ value: { taken: 1, open: 1, cases: 0, errors: [{ code: 'PROVIDER_UNAVAILABLE' }] } });
     expect((await transfers.get(id))!.state).toBe('failed');

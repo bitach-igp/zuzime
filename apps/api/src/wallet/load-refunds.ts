@@ -34,6 +34,22 @@ export const byHandCaseKey = (refundTransferId: string): string => `${BY_HAND_CA
 export const paidByHand = async (db: SqlClient, refundTransferId: string): Promise<boolean> => (await getMarker(db, BY_HAND_MARKER, refundTransferId)) !== undefined;
 
 /**
+ * T-2230: each call of the provider for a closure's refund is a write-once marker on the refund's transfer, numbered from 1 and written before the
+ * provider is asked. A reference answers every call of the key. A final refusal is a marker under the number of the call it answered; no refund was
+ * or will be made under the key, so it answers the earlier calls too. `PROVIDER_UNAVAILABLE` answers none. While a call has no answer the provider
+ * may still pay the refund: finance do not end it, and it is asked again under the same key, also when it is marked to be paid by hand.
+ */
+export const CALL_MARKER = 'closure_refund_call';
+export const REFUSED_MARKER = 'closure_refund_refused';
+/** SQL: whether the refund whose transfer id `refundId` names (a column or a parameter) has a call with no answer. */
+export const unansweredCall = (refundId: string): string =>
+  `exists (select 1 from ops.workflow_marker c where c.kind = '${CALL_MARKER}' and c.subject_id = ${refundId}
+      and not exists (select 1 from ops.workflow_marker a where a.kind = '${REFUSED_MARKER}' and a.subject_id = c.subject_id and a.seq >= c.seq)
+      and not exists (select 1 from ops.external_ref x where x.entity_type = 'refund' and x.entity_id = c.subject_id))`;
+export const callUnanswered = async (db: Pick<SqlClient, 'query'>, refundTransferId: string): Promise<boolean> =>
+  (await db.query<{ unanswered: boolean }>(`select ${unansweredCall('$1')} as unanswered`, [refundTransferId])).rows[0]!.unanswered;
+
+/**
  * T-2133: whether two finance members ended this refund. The journal they posted, its settle or the return of its set-aside, says `byHand`.
  * A provider that has such a refund after all is a case under `PROVIDER_AFTER_HAND`, and no statement or journal of the refund counts as matched.
  */

@@ -12,8 +12,8 @@
 // One that is still under way after its time gets one case, and the sweep goes on asking. That transaction takes the refund's row and then writes the
 // case, as `openUnconfirmedRefundCase` does; it takes no load row and no balance row.
 //
-// A closure's refund that is to be paid by hand (T-2132) is finance's: with no reference at a provider the sweep does not take it; with one it is read
-// as any other. The sweep opens no case for it either way.
+// A closure's refund that is to be paid by hand (T-2132) is finance's: with no reference at a provider the sweep does not take it, unless a call of it
+// has no answer (T-2230), which is asked again; with a reference it is read as any other. The sweep opens no case for it either way.
 import { toWire } from '@zuz/domain';
 import type { SqlClient } from '../db.ts';
 import { openCase } from '../ops/cases.ts';
@@ -21,7 +21,7 @@ import type { Transfer } from '../transfers/service.ts';
 import { TERMINAL_STATES, type TransferState } from '../transfers/state-machine.ts';
 import type { ClosureService } from './closure.ts';
 import { followClosedRefund, markRefundRead, openUnconfirmedRefundCase, REFUND_UNCONFIRMED_AFTER_MS, type ClosedDeps } from './load-closed.ts';
-import { BY_HAND_MARKER, CLOSED_REFUND_PREFIX, CLOSURE_REFUND_PREFIX, loadOfRefund, paidByHand, refundCaseKey, STUCK_REFUND_REASONS, type StuckRefundReason } from './load-refunds.ts';
+import { BY_HAND_MARKER, CLOSED_REFUND_PREFIX, CLOSURE_REFUND_PREFIX, loadOfRefund, paidByHand, refundCaseKey, STUCK_REFUND_REASONS, unansweredCall, type StuckRefundReason } from './load-refunds.ts';
 import { REFUND_STUCK_AFTER_MS } from './refund-recon.ts';
 
 /** How many refunds one run takes. */
@@ -106,7 +106,8 @@ async function dueRefunds(d: FollowDeps, now: Date, limit: number): Promise<Tran
         and (t.idempotency_key like $4 or t.idempotency_key like $5
           and not exists (select 1 from ops.external_ref r where r.entity_type = 'refund' and r.entity_id = t.id and r.provider = $6))
         and not (exists (select 1 from ops.workflow_marker m where m.kind = $8 and m.subject_id = t.id)
-          and not exists (select 1 from ops.external_ref r where r.entity_type = 'refund' and r.entity_id = t.id))
+          and not exists (select 1 from ops.external_ref r where r.entity_type = 'refund' and r.entity_id = t.id)
+          and not ${unansweredCall('t.id')})
       order by lc.last_asked_at asc nulls first, t.created_at, t.id limit $7`,
     [d.transfers.market, ago(FOLLOW_AFTER_MS), ago(YOUNG_MS), `${CLOSURE_REFUND_PREFIX}%`, `${CLOSED_REFUND_PREFIX}%`, d.provider, limit, BY_HAND_MARKER],
   );
