@@ -2,9 +2,11 @@
 // student, and the month's export. Fees only: the console shows no spend detail for any student, consented
 // or not, because no API serves it yet (REQ-INS-005 lets staff see it only with consent; that screen comes
 // with its own API). The export arrives as a base64 envelope and leaves as the exact bytes the API wrote.
-// Billing (T-0629): finance bills a fee to every active member; the amount and the due date are checked first.
+// Billing (T-0629): finance bills a fee to every active member; the amount and the due date are checked first. The bill's key stays with the
+// description, the amount and the due date until there is a clear answer (src/keyed.ts, T-2224), so pressing again is the same bill.
 import type { Schemas } from '@zuz/sdk';
 import type { Result } from './api.ts';
+import { press, type Kept } from './keyed.ts';
 import { parseShekels } from './payouts.ts';
 
 export type Collections = Schemas['Collections'];
@@ -27,14 +29,19 @@ const add = (totals: Map<string, bigint>, m: Money) => totals.set(m.currency, (t
 const asMap = (list: readonly Money[]) => new Map(list.map((m) => [m.currency, BigInt(m.minor)]));
 const same = (a: Map<string, bigint>, b: Map<string, bigint>) => a.size === b.size && [...a].every(([k, v]) => b.get(k) === v);
 
+/** How many owed fees are listed out of how many are owed, when the list holds fewer; the totals cover every owed fee. */
+export function partialOwed(c: Collections): { shown: number; count: number } | undefined {
+  const count = c.owedCount ?? 0;
+  return c.owed.length < count ? { shown: c.owed.length, count } : undefined;
+}
+
 /** True when the totals the API sent equal the sums of their rows, per currency, in bigint. An owed list shorter than `owedCount` cannot add up to its total, which is over every owed fee. */
 export function totalsMatch(c: Collections): boolean {
   const paid = new Map<string, bigint>();
   const owed = new Map<string, bigint>();
   for (const i of c.items) add(paid, i.amount);
   for (const o of c.owed) add(owed, o.amount);
-  const short = c.owed.length < (c.owedCount ?? 0);
-  return same(paid, asMap(c.total)) && (short || same(owed, asMap(c.owedTotal)));
+  return same(paid, asMap(c.total)) && (partialOwed(c) !== undefined || same(owed, asMap(c.owedTotal)));
 }
 
 /** One row per student and currency: what they owe, what they paid this month, and the receipts. */
@@ -104,19 +111,20 @@ export function checkBill(d: BillDraft, market: 'IL' | 'US', today: string): { o
   return { ok: true, body: { description, amount: { minor: minor.toString(), currency }, dueDate: d.dueDate, members: { kind: 'all' } } };
 }
 
-export type BillOutcome = { kind: 'done'; batch: FeeBatch } | { kind: 'invalid'; problems: BillProblem[] } | { kind: 'off' } | { kind: 'error'; code: string };
+export type BillOutcome = { kind: 'done'; batch: FeeBatch } | { kind: 'invalid'; problems: BillProblem[] } | { kind: 'off' } | { kind: 'unknown' } | { kind: 'error'; code: string };
 
 export interface BillDeps {
   create(body: FeeBillRequest, idempotencyKey: string): Promise<Result<FeeBatch>>;
   newKey(): string;
 }
 
-/** Checks the draft, then bills once per attempt key. */
-export async function billMembers(d: BillDeps, draft: BillDraft, market: 'IL' | 'US', today: string): Promise<BillOutcome> {
+/** Checks the draft, then bills. `kept` is the form's own, for as long as it is on the page: the key stays with what is sent until it has a clear answer. */
+export async function billMembers(d: BillDeps, draft: BillDraft, market: 'IL' | 'US', today: string, kept: Kept): Promise<BillOutcome> {
   const checked = checkBill(draft, market, today);
   if (!checked.ok) return { kind: 'invalid', problems: checked.problems };
-  const r = await d.create(checked.body, d.newKey());
-  if (r.ok) return { kind: 'done', batch: r.value };
+  const { body } = checked;
+  const r = await press(kept, JSON.stringify(body), d.newKey, (key) => d.create(body, key));
+  if (r.kind === 'done') return { kind: 'done', batch: r.value };
+  if (r.kind === 'unknown') return r;
   return r.code === 'FEATURE_OFF' ? { kind: 'off' } : { kind: 'error', code: r.code };
 }
-

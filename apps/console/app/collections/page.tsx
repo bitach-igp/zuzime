@@ -1,11 +1,12 @@
 // I08 Collections (T-0611, REQ-INS-006): a month's paid fees with receipts, who still owes, per student,
 // and the month's export. Fees only: no spend detail for any student (REQ-INS-005; see src/collections.ts).
-// Finance gets Bill members (T-0629); finance and admins get Collect in the US for a USD batch (T-1813).
+// Finance gets Bill members (T-0629); finance and admins get Collect in the US for a USD batch (T-1813). A list that holds fewer owed fees than
+// are owed says so (T-2224).
 import Link from 'next/link';
 import { redirect } from 'next/navigation';
 import { institutionApi, memberApi } from '../../src/api.ts';
 import { fmt } from '../../src/allowances.ts';
-import { byStudent, monthOf, shiftMonth, totalsMatch } from '../../src/collections.ts';
+import { byStudent, monthOf, partialOwed, shiftMonth, totalsMatch } from '../../src/collections.ts';
 import { getConfig } from '../../src/config.ts';
 import { t } from '../../src/i18n.ts';
 import { requestContext } from '../../src/request.ts';
@@ -44,6 +45,7 @@ export default async function CollectionsPage({ searchParams }: { searchParams: 
       </>
     );
   }
+  const partial = partialOwed(c);
   const students = byStudent(c);
   const batches = usBatches(c.owed);
   const usOffered = batches.length > 0 && (await offered(landing.role, (signal) => memberApi(getConfig().CONSOLE_API_URL, access).capabilities(signal)));
@@ -51,6 +53,7 @@ export default async function CollectionsPage({ searchParams }: { searchParams: 
   return (
     <>
       {header}
+      {partial ? <p className="card" role="status" data-testid="collections-partial">{t('collections.partial', locale, partial)}</p> : null}
       <h2>{t('collections.students', locale)}</h2>
       {students.length === 0 ? <p className="muted">{t('collections.students.none', locale)}</p> : (
         <table data-testid="collections-students">
