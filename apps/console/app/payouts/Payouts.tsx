@@ -27,15 +27,16 @@ export function NewPayout({ available, locale }: { available: string; locale: Lo
     <label style={{ display: 'block', marginBottom: 8 }}>
       {t(label, locale)}
       <br />
-      <input value={draft[k]} onChange={(e) => setDraft({ ...draft, [k]: e.target.value })} data-testid={`payout-${k}`} style={{ width: '100%', padding: 6 }} {...extra} />
+      <input value={draft[k]} onChange={(e) => setDraft({ ...draft, [k]: e.target.value })} data-testid={`payout-${k}`} disabled={busy} style={{ width: '100%', padding: 6 }} {...extra} />
     </label>
   );
   const submit = async () => {
     setBusy(true);
     const o = await submitPayout(deps, draft, BigInt(available), kept);
-    setBusy(false);
     setOutcome(o);
+    // A withdrawal that was made leaves the form disabled until the page is left.
     if (o.kind === 'done') router.push('/payouts');
+    else setBusy(false);
   };
   return (
     <div className="card">

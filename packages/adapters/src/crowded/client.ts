@@ -1,6 +1,7 @@
 // Crowded HTTP client (T-0648). Base URL and bearer token are passed in (there is no production default); a 15 s
 // timeout; the `data` envelope is unwrapped; lists page with `pagination[limit]` / `pagination[offset]` until the
-// total is reached or a page comes back short. No retries here: 429 and 5xx are the calling workflow's to retry.
+// total is reached or a page comes back short. A list may be given a limit on its pages and its time: past it, it throws.
+// No retries here: 429 and 5xx are the calling workflow's to retry.
 // The token lives in a closure and is never in an error, a log line or a thrown message.
 import { isRecord } from './map.ts';
 
@@ -62,6 +63,14 @@ export class CrowdedTransportError extends Error {
   }
 }
 
+/** A limit on one list: its pages, and its whole time, requests and the reader's work between them included. */
+export interface ListBound {
+  maxPages: number;
+  maxMs: number;
+}
+
+const cutShort = (): CrowdedTransportError => new CrowdedTransportError('Crowded listing was cut short before its end');
+
 export interface CrowdedResponse {
   status: number;
   data: unknown;
@@ -86,8 +95,8 @@ export class CrowdedClient {
     this.onAuthFailure = opts.onAuthFailure;
   }
 
-  get(path: string, query: Record<string, string | number | undefined> = {}): Promise<CrowdedResponse> {
-    return this.request('GET', path, query);
+  get(path: string, query: Record<string, string | number | undefined> = {}, timeoutMs = this.timeoutMs): Promise<CrowdedResponse> {
+    return this.request('GET', path, query, undefined, timeoutMs);
   }
 
   /** The body goes inside the `data` envelope, as Crowded's request bodies are. */
@@ -100,20 +109,28 @@ export class CrowdedClient {
    * Two answer shapes are read (T-1665): a flat `{ data: [...], meta }` (counterparties, chapters, contacts), and the nested
    * `{ data: { data: [...], meta } }` the accounts list answers (observed on the sandbox 2026-12-17), whose pagination sits in
    * `data.meta`, else in the top-level `meta`. Anything else yields nothing.
+   * With a `bound`, a list not at its end within it throws `CrowdedTransportError`, so it is never taken for a list read to its end.
    */
-  async *list(path: string, query: Record<string, string | number | undefined> = {}, limit = 100): AsyncGenerator<unknown> {
-    for (let offset = 0; ; ) {
-      const r = await this.get(path, { ...query, 'pagination[limit]': limit, 'pagination[offset]': offset });
+  async *list(path: string, query: Record<string, string | number | undefined> = {}, limit = 100, bound?: ListBound): AsyncGenerator<unknown> {
+    const deadline = bound ? globalThis.performance.now() + bound.maxMs : Infinity;
+    const timeLeft = (): number => deadline - globalThis.performance.now();
+    for (let offset = 0, pages = 1; ; pages++) {
+      const timeout = bound ? Math.max(1, Math.min(this.timeoutMs, Math.ceil(timeLeft()))) : this.timeoutMs;
+      const r = await this.get(path, { ...query, 'pagination[limit]': limit, 'pagination[offset]': offset }, timeout);
       const { items, meta } = listPage(r);
-      yield* items;
+      for (const item of items) {
+        if (timeLeft() <= 0) throw cutShort();
+        yield item;
+      }
       offset += items.length;
       const pg = isRecord(meta['pagination']) ? meta['pagination'] : isRecord(r.meta['pagination']) ? r.meta['pagination'] : undefined;
       const total = pg && typeof pg['total'] === 'number' ? pg['total'] : undefined;
       if (items.length === 0 || (total !== undefined ? offset >= total : items.length < limit)) return;
+      if (bound && (pages >= bound.maxPages || timeLeft() <= 0)) throw cutShort();
     }
   }
 
-  private async request(method: string, path: string, query: Record<string, string | number | undefined>, body?: unknown): Promise<CrowdedResponse> {
+  private async request(method: string, path: string, query: Record<string, string | number | undefined>, body?: unknown, timeoutMs = this.timeoutMs): Promise<CrowdedResponse> {
     const qs = Object.entries(query)
       .filter(([, v]) => v !== undefined)
       .map(([k, v]) => `${encodeURIComponent(k).replace(/%5B/gi, '[').replace(/%5D/gi, ']')}=${encodeURIComponent(String(v))}`)
@@ -124,7 +141,7 @@ export class CrowdedClient {
         method,
         headers: { Authorization: this.authorization(), Accept: 'application/json', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: globalThis.AbortSignal.timeout(this.timeoutMs),
+        signal: globalThis.AbortSignal.timeout(timeoutMs),
       });
     } catch {
       throw new CrowdedTransportError('Crowded could not be reached');

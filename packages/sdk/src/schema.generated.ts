@@ -2591,7 +2591,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Short-lived token for the processor's PCI component that shows the card details
-         * @description REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the PAN; the token is minted by the processor and expires within a minute.
+         * @description REQ-CRD-002. Requires a step-up token younger than 5 minutes (REQ-AUTH-006). The API never sees the PAN; the token is minted by the processor and expires within a minute. Given for an active or a frozen card; for an inactive (not yet activated) or a closed card the answer is 422 VALIDATION_FAILED and the processor is not asked.
          */
         readonly post: operations["cardDetailsToken"];
         readonly delete?: never;
@@ -2631,7 +2631,7 @@ export interface paths {
         readonly put?: never;
         /**
          * Freeze, unfreeze or close (lost or stolen) a card
-         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`; freezing and closing work.
+         * @description REQ-CRD-004/009. Freezing is immediate and needs no step-up; unfreezing and closing require a step-up token younger than 5 minutes (REQ-AUTH-006). A freeze suspends every wallet token; closing deletes them and frees the member to order a replacement. The funder of the owner's membership may freeze and unfreeze while it is active, past_due or paused (404 otherwise) and is answered FunderCard; a member who funds themselves is the owner. Closing is the owner's. A change that has been made answers 200 even when the shipment of a physical card cannot be read, and then carries no `shipping`. Idempotent. While the caller's account is in the 24-hour recovery hold (REQ-AUTH-003), owner or funder, unfreezing a frozen card answers 403 RECOVERY_HOLD with `restrictedUntil`, and unfreezing a card that reads active answers it as it stands without asking the card processor; freezing and closing work. Outside the hold, freezing and unfreezing ask the card processor whatever status the card reads.
          */
         readonly post: operations["setCardStatus"];
         readonly delete?: never;

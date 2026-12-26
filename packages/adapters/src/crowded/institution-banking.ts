@@ -5,13 +5,15 @@
 //
 // What Crowded's API does not give us, and how this adapter covers it:
 // - Organization, chapter, collection and contact creates take no idempotency key. A create first looks the object up
-//   by name (organizations, chapters, collections) and reuses an exact match; and a KeyLedger remembers key -> result
+//   by name (organizations, chapters, collections) and reuses a match; and a KeyLedger remembers key -> result
 //   (and body, so the same key with another body is IDEMPOTENCY_CONFLICT). The default ledger is in memory: production
 //   wires one that persists (T-0650). Creates that do take a key (sub-accounts, payments) send a UUIDv5 of ours.
 // - Crowded does not keep anything of ours but a name: an organization takes an ein or metadata without complaint and
 //   returns neither (checked against the sandbox, T-0657), and two organizations may share a name. So an organization
-//   and its chapter are named `<legal name> [<our institution id>]` and found again by that exact name (a search on the
-//   id, then an exact match), never by the legal name alone; two institutions with the same legal name stay two. A
+//   and its chapter are named `<legal name> [<our institution id>]` and found again by that closing tag (a search on the
+//   id, then a match on the end of the name), never by the legal name: an institution has one entity whatever legal name
+//   a retry gives, and two institutions with the same legal name stay two. The search for an entity or a sub-account is
+//   bounded in pages and time (T-2236): one cut short is PROVIDER_UNAVAILABLE and nothing is created. A
 //   collection's title is payer-facing and capped at 50, so it carries no tag: a retry reuses a same-titled, same-amount
 //   collection that no other key has claimed (the claim is noted in the ledger), so two fee items that look alike get
 //   two collections. With the ledger lost entirely, two look-alike fee items cannot be told apart (the objects are
@@ -51,7 +53,7 @@ import {
   type InstitutionBankingPort,
   type WebhookResult,
 } from '@zuz/ports';
-import { CrowdedApiError, CrowdedTransportError, type CrowdedClient } from './client.ts';
+import { CrowdedApiError, CrowdedTransportError, type CrowdedClient, type ListBound } from './client.ts';
 import { achStatus, applicationStatus, collectedStatus, date, fromCents, isRecord, last4, parseRef, ref, rowText, splitName, str, toCents, uuidFromKey } from './map.ts';
 
 /** Remembers key -> result (with the body it was made for) so a retry answers the same object. */
@@ -108,6 +110,8 @@ export interface CrowdedInstitutionBankingOptions {
   verifyWebhookSignature?: (headers: Record<string, string>, rawBody: string) => boolean | Promise<boolean>;
 }
 
+/** The limit of one search made before an entity or sub-account create: with its calls, well inside the time a link's claim lasts. */
+const SEARCH_BOUND: ListBound = { maxPages: 10, maxMs: 20_000 };
 const bigintJson = (_k: string, v: unknown): unknown => (typeof v === 'bigint' ? v.toString() : v);
 /** Crowded's smallest collection and ACH: $1.00. */
 const MIN_CENTS = 100n;
@@ -238,7 +242,7 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
   }
 
   private async findByName(path: string, search: string, query: Record<string, string>, matches: (item: Record<string, unknown>) => boolean): Promise<string | undefined> {
-    for await (const item of this.c.list(path, { search, ...query })) {
+    for await (const item of this.c.list(path, { search, ...query }, 100, SEARCH_BOUND)) {
       if (isRecord(item) && matches(item)) return str(item['id']);
     }
     return undefined;
@@ -251,7 +255,7 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
    * parent cannot be told, is not ours. A match another key has claimed is VALIDATION_FAILED, never handed to this key.
    */
   private async findSubAccount(parent: string, name: string, key: string): Promise<string | undefined> {
-    for await (const item of this.c.list('/chapters', { search: name })) {
+    for await (const item of this.c.list('/chapters', { search: name }, 100, SEARCH_BOUND)) {
       if (!isRecord(item) || item['name'] !== name) continue;
       const id = str(item['id']);
       if (!(await this.isSubAccountOf(item, id, parent))) continue;
@@ -289,7 +293,8 @@ export class CrowdedInstitutionBankingAdapter implements InstitutionBankingPort 
     const tag = ` [${input.institutionId}]`;
     const name = `${legal}${tag}`;
     if (name.length > 255) throw new InstitutionBankingError('VALIDATION_FAILED', 'The legal name is too long once our id is added');
-    const ours = (o: Record<string, unknown>) => o['name'] === name;
+    // Ours by the closing tag alone: our id holds no bracket or space, so another id's name cannot end with it.
+    const ours = (o: Record<string, unknown>) => String(o['name']).endsWith(tag);
     return this.call(() =>
       this.idem('entity', input.idempotencyKey, input, async () => {
         const orgId = (await this.findByName('/organizations', input.institutionId, {}, ours)) ?? str(((await this.c.post('/organizations', { name })).data as Record<string, unknown>)['id']);
