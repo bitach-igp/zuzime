@@ -140,6 +140,8 @@ export function EsimPlansView({ model }: { model: EsimModel }) {
         />
       ) : null}
       {s.status === 'error' && s.error ? <Banner tone="warning" body={t(s.error, locale)} action={{ label: t('common.retry', locale), onPress: () => void model.loadPlans() }} /> : null}
+      {/* Said of a purchase whose plans were read again (T-2226). */}
+      {s.status !== 'error' && s.error ? <Banner tone="danger" body={t(s.error, locale)} /> : null}
       {s.status === 'ready' && s.credit && s.credit.remaining > 0 ? <Badge label={t('esim.credit.left', locale, { n: s.credit.remaining, unit: s.credit.unit })} tone="success" /> : null}
       {s.status === 'ready' ? (
         <Card>

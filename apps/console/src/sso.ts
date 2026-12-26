@@ -94,7 +94,7 @@ export async function beginLink(d: {
   return begin(true, d.start, d.storage, d.go);
 }
 
-export type ReturnOutcome = 'signed_in' | 'linked' | 'link_refused' | 'link_unavailable' | 'link_unconfirmed' | 'start_again' | SsoError;
+export type ReturnOutcome = 'signed_in' | 'linked' | 'link_refused' | 'link_unavailable' | 'link_unconfirmed' | 'link_tooMany' | 'start_again' | SsoError;
 
 /**
  * What /sso/return does with its fragment. A `code` is exchanged only with the verifier this tab holds. The verifier ends with any
@@ -116,7 +116,8 @@ export async function finishReturn(d: {
   if (!code) {
     // The console's own callback had no answer from the API (`relayCallback`): a link may already be written.
     if (error === 'unanswered') return link ? 'link_unconfirmed' : 'unavailable';
-    const reason = error === 'unavailable' ? 'unavailable' : 'refused';
+    // The API's limit answers before anything is written, so a limited link attempt linked nothing.
+    const reason = error === 'unavailable' || error === 'tooMany' ? error : 'refused';
     return link ? `link_${reason}` : reason;
   }
   if (!verifier) return 'start_again';
@@ -144,9 +145,10 @@ function isOwnReturn(location: string, host: string | null, environment: string)
 /**
  * GET /v1/sso/callback on the console: `code`, `state`, `error` and this state's binding cookie go to the API's callback, and its 302
  * and cookie clear come back only when they lead to the console's own return page. No answer in time, or a 5xx, is the unanswered
- * result; anything else is the refused result.
+ * result; a 429 is too many tries; anything else is the refused result. `clientIp`, when there is one, goes with the call for the API's
+ * per-address limit (T-2253); it is never returned, logged or stored.
  */
-export async function relayCallback(request: Request, cfg: { apiUrl: string; environment: string }): Promise<Response> {
+export async function relayCallback(request: Request, cfg: { apiUrl: string; environment: string; clientIp?: string | undefined }): Promise<Response> {
   const query = new URL(request.url).searchParams;
   const name = await bindingName(query.get('state') ?? '');
   const binding = (request.headers.get('cookie') ?? '').split(';').map((c) => c.trim()).find((c) => c.startsWith(`${name}=`));
@@ -156,16 +158,18 @@ export async function relayCallback(request: Request, cfg: { apiUrl: string; env
       // The same three headers the proxy sets on the pages: this path does not pass through it.
       headers: { location, 'cache-control': 'no-store', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', ...(clear ? { 'set-cookie': clear } : {}) },
     });
-  const failed = (error: 'refused' | 'unanswered'): Response => answer(`${SSO_RETURN_PATH}#error=${error}`, `${name}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax`);
+  const failed = (error: 'refused' | 'unanswered' | 'tooMany'): Response => answer(`${SSO_RETURN_PATH}#error=${error}`, `${name}=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Lax`);
   try {
     const url = new URL(`${cfg.apiUrl.replace(/\/$/, '')}/sso/callback`);
     for (const key of ['code', 'state', 'error']) {
       const value = query.get(key);
       if (value !== null) url.searchParams.set(key, value);
     }
-    const res = await fetch(url, { redirect: 'manual', headers: binding ? { cookie: binding } : {}, signal: AbortSignal.timeout(CALLBACK_TIMEOUT_MS) });
+    const headers = { ...(binding ? { cookie: binding } : {}), ...(cfg.clientIp ? { 'x-forwarded-for': cfg.clientIp } : {}) };
+    const res = await fetch(url, { redirect: 'manual', headers, signal: AbortSignal.timeout(CALLBACK_TIMEOUT_MS) });
     const location = res.headers.get('location');
     if (res.status >= 500) return failed('unanswered');
+    if (res.status === 429) return failed('tooMany');
     if (res.status !== 302 || !location || !isOwnReturn(location, request.headers.get('host'), cfg.environment)) return failed('refused');
     return answer(location, res.headers.getSetCookie().find((c) => c.startsWith(`${name}=;`) && /;\s*Max-Age=0\s*(;|$)/.test(c)));
   } catch {
