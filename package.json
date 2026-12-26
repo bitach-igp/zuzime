@@ -30,18 +30,16 @@
   "pnpm": {
     "overrides": {
       "cross-spawn": "^7.1.0",
-      "node-forge": "^1.4.1",
-      "ua-parser-js@^0.7.33": "0.7.41",
+      "node-forge": "^1.4.4",
       "ws@^7": "^7.5.14",
       "ws@^8": "^8.23.0",
       "parse5@^8": "^8.1.1",
-      "plist@^3": "^5.0.1"
+      "minimatch@^10": "^11.0.10",
+      "glob@^13": "^14.0.6"
     },
     "auditConfig": {
       "ignoreGhsas": [
-        "GHSA-vfj7-8cjw-p6xm",
-        "GHSA-mrhx-c7xc-m3w5",
-        "GHSA-fc5q-39xc-vjpf"
+        "GHSA-mrhx-c7xc-m3w5"
       ]
     }
   }
