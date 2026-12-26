@@ -397,9 +397,9 @@ describe('the bank is asked with nothing held (T-2177, TST-INS-022)', () => {
     expect(await outcome(linkAs(inst, ownBody('Stopped Friends'), 'stopped-0001'))).toBe('IDEMPOTENCY_CONFLICT');
     await age(inst, 15);
     expect(await linkAs(inst, ownBody('Stopped Friends'), 'stopped-0001')).toMatchObject({ status: 'pending', formUrl: expect.any(String) });
+    // The entity was held before the process stopped: the next try goes on with it (T-2236).
     const answers = await Promise.all(made.mock.results.map((r) => r.value as Promise<{ entityRef: string }>));
-    expect(answers).toHaveLength(2);
-    expect(answers[1]).toEqual(answers[0]);
+    expect(answers).toHaveLength(1);
     expect(await refs(inst)).toEqual([{ external_id: answers[0]!.entityRef }]);
     expect(await rows(inst)).toEqual([{ status: 'pending', holder: 'institution' }]);
     made.mockRestore();
@@ -536,6 +536,79 @@ describe('the bank is asked with nothing held (T-2177, TST-INS-022)', () => {
     expect([await rows(theirs), await refs(theirs)]).toEqual([[], []]);
     made.mockRestore();
     form.mockRestore();
+  });
+
+  /** A first link whose entity is made and whose form then fails; answers the entity. */
+  async function formFails(inst: string, legalName: string, key: string): Promise<string> {
+    const made = vi.spyOn(sim(host), 'createEntity');
+    const form = vi.spyOn(sim(host), 'startApplication').mockImplementationOnce(() => Promise.reject(new InstitutionBankingError('PROVIDER_UNAVAILABLE', 'down')));
+    expect(await outcome(linkAs(inst, ownBody(legalName), key))).toBe('PROVIDER_UNAVAILABLE');
+    const { entityRef } = await (made.mock.results[0]!.value as Promise<{ entityRef: string }>);
+    made.mockRestore();
+    form.mockRestore();
+    return entityRef;
+  }
+  const renamed = { holder: 'institution', usEntity: { legalName: 'Renamed Friends', ein: '66-7777777' } };
+
+  it('a retry after the form failed makes no second entity, whatever name and EIN it gives: the form of the first opens and it is linked (T-2236)', async () => {
+    for (const [i, retry] of [renamed, { holder: 'institution' }].entries()) {
+      const [inst, other] = [await school(), await school()];
+      const entity = await formFails(inst, `First Name Friends ${i}`, 'one-entity-0001');
+      const made = vi.spyOn(sim(host), 'createEntity');
+      const form = vi.spyOn(sim(host), 'startApplication');
+      // What is held for one institution is not another's: it gets its own.
+      expect(await linkAs(other, ownBody(`Neighbour Friends ${i}`), 'one-entity-0001')).toMatchObject({ status: 'pending' });
+      expect((await refs(other))[0]!.external_id).not.toBe(entity);
+      made.mockClear();
+      form.mockClear();
+      expect(await linkAs(inst, retry, 'one-entity-0002')).toMatchObject({ status: 'pending', formUrl: expect.any(String) });
+      expect(made).not.toHaveBeenCalled();
+      expect(form.mock.calls.map((c) => c[0].entityRef)).toEqual([entity]);
+      expect(await refs(inst)).toEqual([{ external_id: entity }]);
+      expect(await rows(inst)).toEqual([{ status: 'pending', holder: 'institution' }]);
+      made.mockRestore();
+      form.mockRestore();
+    }
+  });
+
+  it('two such retries at once make no second entity and link the first (T-2236)', async () => {
+    const inst = await school();
+    const entity = await formFails(inst, 'Twice Retried Friends', 'two-retries-0001');
+    const made = vi.spyOn(sim(host), 'createEntity');
+    const answers = await Promise.all([linkAs(inst, renamed, 'two-retries-0002'), linkAs(inst, ownBody('Third Name Friends'), 'two-retries-0003')].map(outcome));
+    expect(answers).toContain('linked');
+    for (const a of answers) expect(['linked', 'IDEMPOTENCY_CONFLICT']).toContain(a);
+    expect(made).not.toHaveBeenCalled();
+    expect(await refs(inst)).toEqual([{ external_id: entity }]);
+    expect(await rows(inst)).toHaveLength(1);
+    made.mockRestore();
+  });
+
+  it('an entity held for an institution and linked to another is refused; a retry goes on only with one that is its own (T-2236)', async () => {
+    const [theirs, mine] = [await school(), await school()];
+    await db.query(`insert into ops.external_ref (entity_type, entity_id, provider, external_id) values ('institution_us_banking', $1, 'simulator', 'ent_linked_elsewhere')`, [theirs]);
+    const made = vi.spyOn(sim(host), 'createEntity').mockResolvedValueOnce({ entityRef: 'ent_linked_elsewhere' });
+    const form = vi.spyOn(sim(host), 'startApplication');
+    expect(await outcome(linkAs(mine, ownBody('Elsewhere Friends'), 'elsewhere-0001'))).toBe('IDEMPOTENCY_CONFLICT');
+    // The bank hands back the same one: refused again.
+    made.mockResolvedValueOnce({ entityRef: 'ent_linked_elsewhere' });
+    expect(await outcome(linkAs(mine, renamed, 'elsewhere-0002'))).toBe('IDEMPOTENCY_CONFLICT');
+    expect(form).not.toHaveBeenCalled();
+    expect([await rows(mine), await refs(mine)]).toEqual([[], []]);
+    // An entity of its own links.
+    expect(await linkAs(mine, renamed, 'elsewhere-0003')).toMatchObject({ status: 'pending' });
+    expect((await refs(mine))[0]!.external_id).not.toBe('ent_linked_elsewhere');
+    made.mockRestore();
+    form.mockRestore();
+  });
+
+  it('an entity held at another provider is not asked of the bound one (T-2236)', async () => {
+    const inst = await school();
+    await db.query(`insert into ops.workflow_marker (kind, subject_id, seq, value, claim) values ('us_banking_entity', $1, 1000, 'held', 'elsewhere:ent_of_another_provider')`, [inst]);
+    const made = vi.spyOn(sim(host), 'createEntity');
+    expect(await linkAs(inst, ownBody('Another Provider Friends'), 'other-provider-0001')).toMatchObject({ status: 'pending' });
+    expect(made).toHaveBeenCalledTimes(1);
+    made.mockRestore();
   });
 });
 

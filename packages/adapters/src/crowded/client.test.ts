@@ -1,6 +1,6 @@
 // T-0648 client tests (REQ-INS-022): the base URL and token are required, the `data` envelope is unwrapped, lists page to
 // their total, Crowded's errors keep their status, and a token never appears in an error.
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CrowdedApiError, CrowdedClient, CrowdedTransportError } from './client.ts';
 
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
@@ -122,6 +122,73 @@ describe('CrowdedClient', () => {
     it('`get` still returns the envelope as sent: data is the record, meta is the top-level one', async () => {
       const r = await client(async () => json(200, { data: { data: [1], meta: { pagination: { total: 1 } } } })).get('/things');
       expect(r).toEqual({ status: 200, data: { data: [1], meta: { pagination: { total: 1 } } }, meta: {} });
+    });
+  });
+
+  describe('a list with a limit (T-2236, REQ-INS-022)', () => {
+    let clock = 0;
+    const BOUND = { maxPages: 3, maxMs: 1_000 };
+    /** `rows` two a page, each page taking `ms`. */
+    const pager = (rows: unknown[], ms = 0, total = true) =>
+      vi.fn(async (u: string | URL | Request) => {
+        clock += ms;
+        const off = Number(new URL(String(u)).searchParams.get('pagination[offset]'));
+        return json(200, { data: rows.slice(off, off + 2), ...(total ? { meta: { pagination: { total: rows.length } } } : {}) });
+      });
+    const read = async (f: typeof globalThis.fetch, bound?: { maxPages: number; maxMs: number }, each: () => void = () => undefined) => {
+      const got: unknown[] = [];
+      for await (const x of client(f).list('/things', {}, 2, bound)) {
+        got.push(x);
+        each();
+      }
+      return got;
+    };
+    const upTo = (n: number) => Array.from({ length: n }, (_, i) => i);
+    beforeEach(() => {
+      clock = 0;
+      vi.spyOn(globalThis.performance, 'now').mockImplementation(() => clock);
+    });
+    afterEach(() => vi.restoreAllMocks());
+
+    it('reads to its end when the end is on the last allowed page', async () => {
+      const f = pager(upTo(6));
+      expect(await read(f, BOUND)).toEqual(upTo(6));
+      expect(f).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([true, false])('past its page limit is cut short, never read as ended (total given: %s)', async (total) => {
+      const f = pager(upTo(7), 0, total);
+      await expect(read(f, BOUND)).rejects.toBeInstanceOf(CrowdedTransportError);
+      expect(f).toHaveBeenCalledTimes(3);
+    });
+
+    it('past its time is cut short, between pages and between items', async () => {
+      const slow = pager(upTo(6), 600);
+      await expect(read(slow, BOUND)).rejects.toBeInstanceOf(CrowdedTransportError);
+      expect(slow).toHaveBeenCalledTimes(2);
+      // The reader is slow over an item: the next one is not handed out.
+      let seen = 0;
+      await expect(read(pager(upTo(2)), BOUND, () => ((seen += 1), (clock += 1_000)))).rejects.toBeInstanceOf(CrowdedTransportError);
+      expect(seen).toBe(1);
+      // The time goes on a page's last item: no further page is asked for.
+      let handed = 0;
+      const two = pager(upTo(4));
+      await expect(read(two, BOUND, () => void (++handed === 2 && (clock += 1_000)))).rejects.toBeInstanceOf(CrowdedTransportError);
+      expect(two).toHaveBeenCalledTimes(1);
+    });
+
+    it('gives each request no longer than the time left', async () => {
+      const spy = vi.spyOn(AbortSignal, 'timeout');
+      await read(pager(upTo(4), 300), BOUND);
+      expect(spy.mock.calls.map((c) => c[0])).toEqual([1_000, 700]);
+    });
+
+    it('a list without a limit reads every page, however long it takes, with the client\'s own timeout', async () => {
+      const spy = vi.spyOn(AbortSignal, 'timeout');
+      const f = pager(upTo(30), 60_000);
+      expect(await read(f)).toEqual(upTo(30));
+      expect(f).toHaveBeenCalledTimes(15);
+      expect(new Set(spy.mock.calls.map((c) => c[0]))).toEqual(new Set([15_000]));
     });
   });
 
