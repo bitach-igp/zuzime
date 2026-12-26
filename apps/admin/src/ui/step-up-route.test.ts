@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { exportJWK, generateKeyPair } from 'jose';
 import ts from 'typescript';
 import { staffSigner } from '../auth/staff-token.ts';
-import { STEP_UP_PROMPT_HEADER } from './step-up-copy.ts';
+import { STEP_UP_PROMPT_HEADER, UNKNOWN_WORDS_HEADER } from './step-up-copy.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ADMIN = path.resolve(HERE, '../..');
@@ -173,6 +173,66 @@ describe('a route handler that calls a guarded operation', () => {
       cookie = FRESH;
       expect(location(await POST(form(fields), ctx))).toBe(`${back}?done=${done}`);
     }
+  });
+
+  it('TST-INS-008: the credit limits route (T-2212) answers a refused proposal in place: the typed values and the key stay, and no address holds them', async () => {
+    const POST = await load('institutions/[id]/credit-limits/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const typed = { currency: 'USD', amount: ' 1,250.50 ', reason: 'Term opens <early> & "soon"', key: 'form-key-1' };
+    const fields = { action: 'propose', ...typed };
+    cookie = FRESH;
+    for (const [name, sent, answer, status, code, words] of [
+      ['an amount the console cannot read', { ...fields, amount: '1,50' }, undefined, 422, 'VALIDATION_FAILED', 'Enter the limit as an amount'],
+      ['422', fields, () => problemOf(422, 'VALIDATION_FAILED'), 422, 'INVALID', 'Check the amount and the reason'],
+      ['429', fields, () => problemOf(429, 'RATE_LIMITED'), 429, 'RATE_LIMITED', 'Wait a minute'],
+      ['credit closed', fields, () => problemOf(404, 'FEATURE_OFF'), 409, 'KYB_CLOSED', 'Credit is closed'],
+      ['403', fields, () => problemOf(403, 'FORBIDDEN'), 403, 'FORBIDDEN', 'Only Zuz admins'],
+      ['500', fields, () => problemOf(500, 'INTERNAL'), 503, 'PROPOSE_UNKNOWN', 'we do not know whether'],
+      ['no answer', fields, () => Promise.reject(new TypeError('fetch failed')), 503, 'PROPOSE_UNKNOWN', 'we do not know whether'],
+    ] as const) {
+      override = answer && ((method) => (method === 'POST' ? answer() : undefined));
+      seen = [];
+      const res = await POST(form(sent), ctx);
+      expect([res.status, location(res)], name).toEqual([status, null]);
+      expect(res.headers.get('cache-control'), name).toBe('no-store');
+      const page = await res.text();
+      expect(page, name).toContain(words);
+      expect(page, name).toContain(`action="/institutions/${YESHIVA}/credit-limits/actions"`);
+      expect(page, name).toContain('name="action" value="propose"');
+      expect(page, name).toContain('name="key" value="form-key-1"');
+      expect(page, name).toContain('value="USD" selected');
+      expect(page, name).toContain(`name="amount" required maxlength="26" inputmode="decimal" autocomplete="off" value="${sent.amount}"`);
+      expect(page, name).toContain('value="Term opens &lt;early&gt; &amp; &quot;soon&quot;"');
+      const prompted = await POST(form(sent, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx);
+      expect([prompted.status, location(prompted)], name).toEqual([status, null]);
+      expect(prompted.headers.get(UNKNOWN_WORDS_HEADER), name).toBe(code === 'PROPOSE_UNKNOWN' ? '1' : null);
+      expect(await prompted.json(), name).toMatchObject({ code, detail: expect.stringContaining(words) });
+      // The same form again is the same attempt.
+      expect(seen.filter((c) => c.method === 'POST').map((c) => c.idem), name).toEqual(answer ? ['form-key-1', 'form-key-1'] : []);
+    }
+    // A key that already proposed another limit cannot go through by pressing again: a fresh form, with the code only.
+    override = (method) => (method === 'POST' ? problemOf(409, 'IDEMPOTENCY_CONFLICT') : undefined);
+    expect(location(await POST(form(fields), ctx))).toBe(`/institutions/${YESHIVA}/credit-limits?error=PROPOSE_CONFLICT`);
+  });
+
+  it('TST-ADM-004: the staff route (T-2212) answers too many requests to end a sign-in link in place, with the button for another try', async () => {
+    const POST = await load('institutions/[id]/staff/actions/route.ts');
+    const ctx = params({ id: YESHIVA });
+    const fields = { action: 'unlink', partyId: MEMBER, reason: 'Left the identity provider' };
+    cookie = FRESH;
+    override = (method) => (method === 'POST' ? problemOf(429, 'RATE_LIMITED') : undefined);
+    const res = await POST(form(fields), ctx);
+    expect([res.status, location(res)]).toEqual([429, null]);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const page = await res.text();
+    expect(page).toContain('Too many tries');
+    expect(page).toContain('name="action" value="unlink"');
+    expect(page).toContain(`name="partyId" value="${MEMBER}"`);
+    expect(page).toContain('value="Left the identity provider"');
+    expect(page).toContain('<button type="submit">End the link</button>');
+    const prompted = await POST(form(fields, { [STEP_UP_PROMPT_HEADER]: '1' }), ctx);
+    expect([prompted.status, location(prompted)]).toEqual([429, null]);
+    expect(await prompted.json()).toMatchObject({ detail: expect.stringContaining('Too many tries') });
   });
 
   it('the institution staff route (T-1801, T-1817) asks for the step-up on all four actions', async () => {

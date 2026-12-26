@@ -3,8 +3,9 @@
 // once and sends the SAME form (same idempotency key) once more; a cancelled ceremony or a second refusal says so and sends nothing else.
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { problem } from './actor.ts';
 import { ONE_SHOT_EVENT, ONE_SHOT_HEADER, ONE_SHOT_LOST_COPY } from './one-shot.ts';
-import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER, STEP_UP_UNKNOWN_COPY } from './step-up-copy.ts';
+import { STEP_UP_CANCELLED_COPY, STEP_UP_CONFIRMED_COPY, STEP_UP_ERROR, STEP_UP_FAILED_COPY, STEP_UP_NEEDED_COPY, STEP_UP_PROMPT_HEADER, STEP_UP_UNKNOWN_COPY, UNKNOWN_WORDS_HEADER } from './step-up-copy.ts';
 
 const passkeyStepUp = vi.fn<() => Promise<boolean>>();
 vi.mock('../auth/passkey.ts', () => ({ passkeyStepUp: () => passkeyStepUp() }));
@@ -276,6 +277,31 @@ describe('StepUpPrompt lost answer (TST-AUTH-006, T-2109)', () => {
     await sendTyped();
     saysUnknown();
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  // T-2212: the action marks an answer whose words are about an outcome that is not known.
+  const words = 'No clear answer came back, so this person may or may not have been added. Press Add staff again without changing anything.';
+  const marked = { [UNKNOWN_WORDS_HEADER]: '1' };
+
+  it.each(['OUTCOME_UNKNOWN', 'PROPOSE_UNKNOWN'])('a 503 the action marked (%s) shows its words, with the form kept', async (code) => {
+    fetchMock.mockResolvedValueOnce(problem(503, code, words));
+    await sendTyped();
+    expect(line()).toBe(words);
+    expect(amount().value).toBe('250.00');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(reload).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the action’s 503 that is not about an unknown outcome', () => problem(503, 'UNAVAILABLE', words)],
+    ['an unmarked 503 with the unknown code and words', () => Response.json({ code: 'OUTCOME_UNKNOWN', detail: words }, { status: 503 })],
+    ['a marked 503 with HTML', () => new Response('<html></html>', { status: 503, headers: marked })],
+    ['a marked 503 with an empty body', () => new Response(null, { status: 503, headers: marked })],
+  ])('%s: the general line', async (_kind, answer) => {
+    fetchMock.mockResolvedValueOnce(answer());
+    await sendTyped();
+    saysUnknown();
   });
 
   it.each([

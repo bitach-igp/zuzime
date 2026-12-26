@@ -4003,7 +4003,7 @@ export interface paths {
         readonly head?: never;
         /**
          * Rotate an endpoint's signing secret
-         * @description REQ-NOT-002 (T-0688). Institution admins only. Body `{ "rotateSecret": true }` is the only change supported: the new secret is in this response once, and the previous one stays valid for 24 hours. Another institution's endpoint, or a deleted one, is 404.
+         * @description REQ-NOT-002 (T-0688). Institution admins only. Body `{ "rotateSecret": true }` is the only change supported: the answer holds the new secret and `rotatedAt`, the time of the rotation, and the previous secret stays valid for 24 hours. A rotation with another Idempotency-Key inside those 24 hours ends the older secret at once. A repeat of a key used in the last 24 hours rotates nothing (the last 100 keys of an endpoint are remembered): it answers the current secret and the time of the rotation that made it. Another institution's endpoint, or a deleted one, is 404.
          */
         readonly patch: operations["updateWebhookEndpoint"];
         readonly trace?: never;
@@ -5835,7 +5835,7 @@ export interface components {
         readonly AcceptedFundingLink: {
             /** Format: uuid */
             readonly linkId: string;
-            /** @description The other party's display name */
+            /** @description The other party's display name, absent when unset */
             readonly otherName?: string;
             /**
              * @description The caller's side of the link
@@ -6150,7 +6150,7 @@ export interface components {
             readonly resolvedBy?: string;
             /** @enum {string} */
             readonly status: "open" | "acknowledged" | "resolved" | "withdrawn";
-            /** @description Member text; render */
+            /** @description Member text; render, never interpret */
             readonly summary: string;
         };
         readonly AdminCustomer: components["schemas"]["AdminCustomerSummary"] & {
@@ -6239,7 +6239,7 @@ export interface components {
                 /** @enum {string} */
                 readonly status: "none" | "pending" | "verified" | "rejected";
                 /**
-                 * @description The highest approved tier
+                 * @description The highest approved tier, present when verified
                  * @enum {string}
                  */
                 readonly tier?: "T1" | "T2";
@@ -6291,7 +6291,7 @@ export interface components {
         readonly AdminCustomerSummary: {
             /** Format: date-time */
             readonly createdAt: string;
-            /** @description Roster name when known */
+            /** @description Roster name when known, otherwise "Member •••• 4567" */
             readonly displayName: string;
             /** @enum {string} */
             readonly locale: "en" | "he";
@@ -6299,7 +6299,7 @@ export interface components {
             readonly mode: "member" | "funder" | "both";
             /** Format: uuid */
             readonly partyId: string;
-            /** @description Last four digits only */
+            /** @description Last four digits only, e.g. "•••• 4567" */
             readonly phoneMasked: string;
             /** @enum {string} */
             readonly status: "pending" | "active" | "restricted" | "closed";
@@ -6530,7 +6530,7 @@ export interface components {
         readonly AgentConsentRedirect: {
             /**
              * Format: uri
-             * @description The client's redirect URI with code or error
+             * @description The client's redirect URI with code or error, state and iss
              */
             readonly redirect: string;
         };
@@ -7027,7 +7027,7 @@ export interface components {
             readonly dueDate: string;
             /** Format: uuid */
             readonly id: string;
-            /** @description Fee items made */
+            /** @description Fee items made, one per member */
             readonly memberCount: number;
             readonly total: components["schemas"]["Money"];
         };
@@ -7134,12 +7134,12 @@ export interface components {
         readonly FundingLinkInvitePreview: {
             /** Format: date-time */
             readonly expiresAt: string;
-            /** @description A funder's invite; the sender's display name */
+            /** @description A funder's invite; the sender's display name, absent when unset */
             readonly funderName?: string;
             readonly institutionName?: string;
             /** @enum {string} */
             readonly kind: "from_funder" | "from_institution";
-            /** @description A funder's invite - as the funder typed it (untrusted text); an institution's - the member's first name and last initial */
+            /** @description A funder's invite - as the funder typed it (untrusted text); an institution's - the member's first name and last initial, absent when unset */
             readonly memberName?: string;
             /** @description An institution's link; true while the caller has not passed T1 */
             readonly needsVerification?: boolean;
@@ -7158,7 +7158,7 @@ export interface components {
         readonly FundingLinkSide: {
             /** Format: uuid */
             readonly linkId: string;
-            /** @description The other party's display name */
+            /** @description The other party's display name, absent when unset */
             readonly name?: string;
             /** Format: date-time */
             readonly since: string;
@@ -7247,7 +7247,7 @@ export interface components {
             readonly createdAt: string;
             /** Format: uuid */
             readonly id: string;
-            /** @description ILS per one USD */
+            /** @description ILS per one USD, six decimal places; a display string, money never flows through it */
             readonly mid: string;
             /** @enum {string} */
             readonly pair: "USD/ILS";
@@ -7353,11 +7353,11 @@ export interface components {
             readonly amount: components["schemas"]["Money"];
             /** Format: date-time */
             readonly createdAt: string;
-            /** @description Why it failed */
+            /** @description Why it failed, such as an ACH return during the hold */
             readonly failureCode?: string;
             /**
              * Format: date
-             * @description While on hold
+             * @description While on hold, the day the money becomes the institution's to spend
              */
             readonly holdUntil?: string;
             /** Format: uuid */
@@ -7382,7 +7382,7 @@ export interface components {
             readonly address: components["schemas"]["ApplicationAddress"];
             /** Format: date-time */
             readonly createdAt: string;
-            /** @description A draft */
+            /** @description A draft, or sent back for more information */
             readonly editable: boolean;
             /** Format: uuid */
             readonly id: string;
@@ -7415,13 +7415,13 @@ export interface components {
             readonly registrationNumber: string;
         };
         readonly InstitutionDashboard: {
-            /** @description The master account per currency */
+            /** @description The master account per currency, what payouts, allowances and credit headroom can use */
             readonly available: readonly components["schemas"]["Money"][];
-            /** @description What the institution owns per currency */
+            /** @description What the institution owns per currency, the master account plus its payout reserve (T-0555) */
             readonly balances: readonly components["schemas"]["Money"][];
-            /** @description Fee items still due */
+            /** @description Fee items still due, per currency */
             readonly feesDue: readonly components["schemas"]["Money"][];
-            /** @description The payout reserve per currency */
+            /** @description The payout reserve per currency, set aside for payouts waiting on their approver */
             readonly reserved: readonly components["schemas"]["Money"][];
             readonly roster: {
                 readonly active: number;
@@ -7433,7 +7433,7 @@ export interface components {
                 /** Format: date */
                 readonly date: string;
                 readonly memberCount: number;
-                /** @description The schedule's name */
+                /** @description The schedule's name, as staff wrote it */
                 readonly name: string;
                 /** Format: uuid */
                 readonly scheduleId: string;
@@ -7457,7 +7457,7 @@ export interface components {
             readonly note?: string;
             /** @enum {string} */
             readonly rail: "masav" | "wire" | "ach";
-            /** @description True for the recorder */
+            /** @description True for the recorder, who cannot approve it */
             readonly recordedByMe: boolean;
             /** @enum {string} */
             readonly status: "pending" | "posted" | "rejected";
@@ -7469,7 +7469,7 @@ export interface components {
             readonly approvedBy: readonly components["schemas"]["StaffName"][];
             /**
              * Format: date-time
-             * @description Set while a new payee over ₪2
+             * @description Set while a new payee over ₪2,000 cools off
              */
             readonly coolOffEndsAt?: string;
             /** Format: date-time */
@@ -7485,7 +7485,7 @@ export interface components {
             /** @description Staff-entered text */
             readonly reference: string;
             readonly requestedBy?: components["schemas"]["StaffName"];
-            /** @description True for the payout's requester */
+            /** @description True for the payout's requester, who cannot approve it */
             readonly requestedByMe: boolean;
             /** @description Approvals the payout needs: 1, or 2 above ₪5,000. Known from the request, through any cool-off (T-0628) */
             readonly requiredApprovals: number;
@@ -7527,14 +7527,14 @@ export interface components {
             readonly currency: "ILS" | "USD";
             readonly month: string;
             readonly opening: components["schemas"]["Money"];
-            /** @description Of the closing balance */
+            /** @description Of the closing balance, the part set aside for payouts waiting on their approver (T-0555); still the institution's money, not available */
             readonly reserved: components["schemas"]["Money"];
             readonly rows: readonly {
                 readonly amount: components["schemas"]["Money"];
                 readonly balance: components["schemas"]["Money"];
                 /** Format: date */
                 readonly date: string;
-                /** @description Text people typed */
+                /** @description Text people typed, or the kind in words */
                 readonly description: string;
                 /** Format: uuid */
                 readonly journalId: string;
@@ -7628,11 +7628,11 @@ export interface components {
             readonly status: "verified" | "active";
         };
         readonly InvitePreview: {
-            /** @description Institution text */
+            /** @description Institution text, shown as text */
             readonly institutionName: string;
-            /** @description The name on the roster row this invite is for. Institution text */
+            /** @description The name on the roster row this invite is for. Institution text, shown as text. */
             readonly memberName: string;
-            /** @description The roster row's programme */
+            /** @description The roster row's programme, when the roster has one */
             readonly programme?: string;
             /** @enum {string} */
             readonly status: "open" | "expired" | "accepted";
@@ -7699,7 +7699,7 @@ export interface components {
             readonly institutionId: string;
             readonly pendingApproval?: components["schemas"]["ApprovalRequest"];
             readonly people: readonly components["schemas"]["KybPerson"][];
-            /** @description With pendingApproval */
+            /** @description With pendingApproval, true for the compliance member who proposed it, who cannot approve it (T-0926) */
             readonly proposedByMe?: boolean;
         };
         readonly KycSession: {
@@ -7707,7 +7707,7 @@ export interface components {
             readonly decidedAt?: string;
             /** Format: date-time */
             readonly expiresAt: string;
-            /** @description Provider reason codes */
+            /** @description Provider reason codes, no PII */
             readonly reasons: readonly string[];
             readonly sessionId: string;
             /** Format: date-time */
@@ -7718,7 +7718,7 @@ export interface components {
             readonly tier: "T1" | "T2";
         };
         readonly KycSessionStarted: components["schemas"]["KycSession"] & {
-            /** @description For the provider's capture SDK; short-lived */
+            /** @description For the provider's capture SDK; short-lived, returned once */
             readonly clientToken: string;
         };
         readonly KycStatus: {
@@ -7830,7 +7830,7 @@ export interface components {
             readonly action?: components["schemas"]["LoadAction"];
             readonly amount: components["schemas"]["Money"];
             readonly clientSecret?: string;
-            /** @description What the purse receives when the load converts into the other currency */
+            /** @description What the purse receives when the load converts into the other currency, after the purse owner's plan markup */
             readonly credited?: components["schemas"]["Money"];
             /** Format: date */
             readonly holdUntil?: string;
@@ -7939,7 +7939,7 @@ export interface components {
             readonly recipient?: {
                 /** Format: uuid */
                 readonly partyId: string;
-                /** @description The last four digits of their phone */
+                /** @description The last four digits of their phone, for example "•••• 0101" */
                 readonly phoneMasked?: string;
             };
             /**
@@ -7953,11 +7953,11 @@ export interface components {
             readonly untrusted: {
                 /** @description The assistant's name as its client registration gives it */
                 readonly clientName?: string;
-                /** @description The merchant on a card purchase */
+                /** @description The merchant on a card purchase, as the card processor sent it */
                 readonly merchantName?: string;
                 /** @description The assistant's note on a send */
                 readonly note?: string;
-                /** @description The recipient's name from an institution roster */
+                /** @description The recipient's name from an institution roster, when there is one */
                 readonly recipientName?: string;
             };
         };
@@ -8111,7 +8111,7 @@ export interface components {
             readonly note?: string;
             /** Format: date-time */
             readonly openedAt: string;
-            /** @description What opened the case */
+            /** @description What opened the case, as the job wrote it; may quote a remitter's text, which is data */
             readonly payload: {
                 readonly [key: string]: unknown;
             };
@@ -8212,7 +8212,7 @@ export interface components {
         };
         readonly PaymentRequestCreate: {
             readonly amount: components["schemas"]["Money"];
-            /** @description Member text; rendered */
+            /** @description Member text; rendered, never interpreted */
             readonly note?: string;
             /** Format: uuid */
             readonly payerPartyId: string;
@@ -8273,7 +8273,7 @@ export interface components {
             readonly status: "active" | "frozen" | "closed" | "lost" | "stolen";
         };
         readonly PerDiemRecipient: {
-            /** @description The first name and last initial the recipient set; absent when they set none. Member text */
+            /** @description The first name and last initial the recipient set; absent when they set none. Member text, shown as text. */
             readonly displayName?: string;
             /** Format: uuid */
             readonly partyId: string;
@@ -8577,7 +8577,7 @@ export interface components {
         /** @description Who the sender says the recipient is (T-1105). The sender's own words about another person: plain text, untrusted, sealed at rest, never logged, never treated as instructions. Used by nothing that decides money. */
         readonly RecipientContext: {
             readonly category: components["schemas"]["RecipientCategory"];
-            /** @description One line of plain text */
+            /** @description One line of plain text, at most 280 code points after NFC and trim; no control, bidi or zero-width characters */
             readonly israelConnection?: string;
             /** @description T-1184. The id of one of the organizations GET /p2p/organizations lists. Required with the send wizard; accepted and ignored otherwise. Nothing that decides money reads it. */
             readonly organizationId?: string;
@@ -8609,7 +8609,7 @@ export interface components {
             readonly invite: components["schemas"]["RecipientInvite"];
             readonly recipient: {
                 readonly canReceive: boolean;
-                /** @description The first name and last initial they set; member text */
+                /** @description The first name and last initial they set; member text, shown as text */
                 readonly displayName?: string;
                 /**
                  * Format: uuid
@@ -8648,11 +8648,11 @@ export interface components {
         };
         /** @description What a code has brought in. Counts only; nobody who signed up is ever named. */
         readonly ReferralCounts: {
-            /** @description Of those */
+            /** @description Of those, how many have a settled person-to-person send of their own */
             readonly firstTransfer: number;
             /** @description New members who signed up carrying the code */
             readonly signUps: number;
-            /** @description Of those */
+            /** @description Of those, how many hold an approved T1 identity check or higher */
             readonly verified: number;
         };
         /** @description A request link the caller made. Never carries the token after it was created. */
@@ -8664,11 +8664,11 @@ export interface components {
             readonly expiresAt: string;
             /** Format: uuid */
             readonly id: string;
-            /** @description Untrusted member text */
+            /** @description Untrusted member text, shown as text */
             readonly note?: string;
             /**
              * Format: uuid
-             * @description The ordinary payment request
+             * @description The ordinary payment request, once claimed
              */
             readonly requestId?: string;
             /**
@@ -8695,7 +8695,7 @@ export interface components {
         readonly ResolvedRecipient: {
             /** @description False until the recipient has passed T1 verification */
             readonly canReceive: boolean;
-            /** @description The first name and last initial the recipient set; absent when they set none. Member text */
+            /** @description The first name and last initial the recipient set; absent when they set none. Member text, shown as text. */
             readonly displayName?: string;
             /** Format: uuid */
             readonly partyId: string;
@@ -8808,7 +8808,7 @@ export interface components {
                 readonly "growth.referral": boolean;
             };
             readonly incident?: {
-                /** @description Plain text */
+                /** @description Plain text, shown as written; never a link */
                 readonly body: string;
                 /** Format: date-time */
                 readonly since: string;
@@ -8918,7 +8918,7 @@ export interface components {
             /** @description Passkey registration options */
             readonly options?: Record<string, never>;
             readonly session?: components["schemas"]["StaffSession"];
-            /** @description Shown once */
+            /** @description Shown once, in the answer that creates the session */
             readonly sessionSecret?: string;
         };
         readonly StaffInvite: {
@@ -8964,7 +8964,7 @@ export interface components {
             readonly nickname?: string;
         };
         readonly StaffPasskeyAddRequest: {
-            /** @description A name for the new passkey */
+            /** @description A name for the new passkey, taken from the call that carries `response` */
             readonly nickname?: string;
             /** @description The authenticator's registration response; omit to receive options */
             readonly response?: Record<string, never>;
@@ -9000,10 +9000,10 @@ export interface components {
             readonly response?: Record<string, never>;
         };
         readonly StaffSignInResult: {
-            /** @description Passkey authentication options (discoverable credential */
+            /** @description Passkey authentication options (discoverable credential, empty allow-list) */
             readonly options?: Record<string, never>;
             readonly session?: components["schemas"]["StaffSession"];
-            /** @description Shown once */
+            /** @description Shown once, in the answer that creates the session */
             readonly sessionSecret?: string;
         };
         /** @description base64url (no padding) of the SHA-256 of a verifier the console generated (S256 only, so exactly 43 characters); stored with the state and carried to the exchange code */
@@ -9028,7 +9028,7 @@ export interface components {
         readonly StaffSsoStart: {
             /** Format: date-time */
             readonly expiresAt: string;
-            /** @description One-time and opaque */
+            /** @description One-time and opaque, at least 256 bits; the IdP echoes it to the callback */
             readonly state: string;
             /**
              * Format: uri
@@ -9166,11 +9166,11 @@ export interface components {
         readonly TransferPreview: {
             /** @description What leaves the sender's purse */
             readonly amount: components["schemas"]["Money"];
-            /** @description The club rate the send converts at */
+            /** @description The club rate the send converts at, before the recipient's plan fee; decimal string for display only. Absent when nothing converts */
             readonly rate?: string;
             /** @description The club rate version it was priced from */
             readonly rateVersion?: number;
-            /** @description What lands in the recipient's purse */
+            /** @description What lands in the recipient's purse, after their plan fee when it converts */
             readonly received: components["schemas"]["Money"];
         };
         readonly TransferRequest: {
@@ -9255,7 +9255,12 @@ export interface components {
             readonly eventTypes: readonly components["schemas"]["WebhookEventType"][];
             /** Format: date-time */
             readonly previousSecretValidUntil?: string;
-            /** @description Standard Webhooks signing secret, shown only in this response. */
+            /**
+             * Format: date-time
+             * @description When the rotation that made this secret happened; in the answer of a rotation only.
+             */
+            readonly rotatedAt?: string;
+            /** @description Standard Webhooks signing secret. Never listed: only the answer of the creation or a rotation, and of a repeat of its Idempotency-Key, holds it. */
             readonly secret: string;
             readonly url: string;
         };
@@ -11082,7 +11087,7 @@ export interface operations {
         readonly requestBody: {
             readonly content: {
                 readonly "application/json": {
-                    /** @description ILS per one USD */
+                    /** @description ILS per one USD, a decimal with up to six places */
                     readonly mid: string;
                     /**
                      * @default USD/ILS
@@ -11307,7 +11312,7 @@ export interface operations {
                     readonly "application/json": {
                         readonly balances: readonly components["schemas"]["Money"][];
                         readonly items: readonly components["schemas"]["InstitutionDeposit"][];
-                        /** @description What the institution quotes on its transfers */
+                        /** @description What the institution quotes on its transfers, e.g. ZUZ-7M4QX2HD */
                         readonly paymentReference: string;
                     };
                 };
@@ -11333,7 +11338,7 @@ export interface operations {
             readonly content: {
                 readonly "application/json": {
                     readonly amount?: components["schemas"]["Money"];
-                    /** @description The statement line's reference; compared without spaces */
+                    /** @description The statement line's reference; compared without spaces, upper case */
                     readonly bankReference?: string;
                     /**
                      * Format: uuid
@@ -11483,7 +11488,7 @@ export interface operations {
                     readonly fullName: string;
                     /**
                      * Format: uuid
-                     * @description The member
+                     * @description The member, once they have signed up
                      */
                     readonly partyId?: string;
                     readonly roles: readonly ("board" | "control" | "signatory")[];
@@ -12278,7 +12283,7 @@ export interface operations {
         readonly requestBody: {
             readonly content: {
                 readonly "application/json": {
-                    /** @description International form */
+                    /** @description International form, like +972501234567. Spaces, dashes and brackets are stripped. */
                     readonly phone: string;
                 };
             };
@@ -14096,7 +14101,7 @@ export interface operations {
                     /** Format: email */
                     readonly email?: string;
                     readonly memberName: string;
-                    /** @description International form; give a phone or an email */
+                    /** @description International form; give a phone or an email, not both */
                     readonly phone?: string;
                 };
             };
@@ -14631,7 +14636,7 @@ export interface operations {
                 readonly "application/json": {
                     readonly fullName: string;
                     readonly roles: readonly ("board" | "control" | "signatory")[];
-                    /** @description The applicant themselves */
+                    /** @description The applicant themselves, linked to their member identity */
                     readonly self?: boolean;
                 };
             };
@@ -15063,7 +15068,7 @@ export interface operations {
                         readonly email: string;
                         /** Format: uuid */
                         readonly feeItemId: string;
-                        /** @description International format */
+                        /** @description International format, digits only after an optional plus */
                         readonly mobile: string;
                         readonly name: string;
                     }[];
@@ -17124,11 +17129,11 @@ export interface operations {
                 content: {
                     readonly "application/json": {
                         readonly items: readonly (components["schemas"]["Membership"] & {
-                            /** @description The member's display name */
+                            /** @description The member's display name, on a funder's rows */
                             readonly memberName?: string;
                             /** Format: uuid */
                             readonly memberPartyId: string;
-                            /** @description The plan's name */
+                            /** @description The plan's name, to be shown in place of its code */
                             readonly planName?: string;
                             /** @enum {string} */
                             readonly role: "funder" | "member";
@@ -17437,7 +17442,7 @@ export interface operations {
                 readonly "application/json": {
                     readonly amountHint?: components["schemas"]["Money"];
                     readonly category?: components["schemas"]["RecipientCategory"];
-                    /** @description International form */
+                    /** @description International form, like +972501234567. Spaces, dashes and brackets are stripped. */
                     readonly phone: string;
                 };
             };
@@ -17524,7 +17529,7 @@ export interface operations {
                 readonly "application/json": {
                     /** Format: uuid */
                     readonly memberId?: string;
-                    /** @description International form */
+                    /** @description International form, like +972501234567 */
                     readonly phone?: string;
                 };
             };
@@ -18206,7 +18211,7 @@ export interface operations {
                 readonly "application/json": {
                     /** Format: uuid */
                     readonly memberId?: string;
-                    /** @description International form */
+                    /** @description International form, like +972501234567 */
                     readonly phone?: string;
                 };
             };

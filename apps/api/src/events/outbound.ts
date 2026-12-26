@@ -2,7 +2,7 @@
 // Webhooks deliveries through the EventsPort (Svix or in-house), with the port's retry ladder
 // (5 s … 24 h, 72 h) and a replay tool for ops. Payloads are thin: ids and a type.
 import { DomainError, isUuidShape, uuidv7 } from '@zuz/domain';
-import { EventsError, type DeliveryAttempt, type Endpoint, type EventsErrorCode, type EventsPort, type OutboundEventType } from '@zuz/ports';
+import { EventsError, type DeliveryAttempt, type Endpoint, type EventsErrorCode, type EventsPort, type OutboundEventType, type RotatedEndpoint } from '@zuz/ports';
 import type { AuditService } from '../audit/service.ts';
 import type { FeatureFlags } from '../billing/capabilities.ts';
 import type { Database, SqlClient } from '../db.ts';
@@ -201,7 +201,7 @@ export class OutboundEventsService implements OutboxSink {
     return ep;
   }
 
-  async rotateSecret(endpointId: string, now: Date, idempotencyKey?: string): Promise<Endpoint> {
+  async rotateSecret(endpointId: string, now: Date, idempotencyKey?: string): Promise<RotatedEndpoint> {
     const ep = await this.port.rotateSecret(endpointId, `rotate:${endpointId}:${idempotencyKey ?? now.getTime()}`).catch((e: unknown) => {
       throw toDomain(e);
     });
@@ -343,7 +343,7 @@ export function webhookHandlers(d: WebhookHandlerDeps): Record<string, Handler> 
     if (admin && staff.role !== 'admin') throw new DomainError('FORBIDDEN', 'Only institution admins manage webhook endpoints');
     return { institutionId, partyId: p.partyId };
   };
-  const secretBody = (ep: Endpoint) => ({ endpointId: ep.endpointId, url: ep.url, eventTypes: ep.eventTypes, secret: ep.secret, ...(ep.previousSecretValidUntil ? { previousSecretValidUntil: ep.previousSecretValidUntil } : {}) });
+  const secretBody = (ep: Endpoint & { rotatedAt?: string }) => ({ endpointId: ep.endpointId, url: ep.url, eventTypes: ep.eventTypes, secret: ep.secret, ...(ep.previousSecretValidUntil ? { previousSecretValidUntil: ep.previousSecretValidUntil } : {}), ...(ep.rotatedAt ? { rotatedAt: ep.rotatedAt } : {}) });
   return {
     createWebhookEndpoint: route(async (req) => {
       const { institutionId, partyId } = await own(req, true);

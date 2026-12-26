@@ -1,11 +1,14 @@
 // The credit limits page's actions (T-1799, REQ-INS-008): propose a limit, or give a proposal its second approval. The API
-// holds every rule, and a refusal comes back on the redirect as a code the page puts in words. The redirect carries codes
-// only. The route lives under /actions because Next.js serves a page or a route handler at one path, not both.
+// holds every rule. A redirect carries codes only, which the page puts in words. A refused proposal is answered in place, so the
+// attempt key and what was typed stay: problem+json for the page's script (the form is still on screen), the form itself for a
+// plain post. Typed text never goes into an address. The route lives under /actions because Next.js serves a page or a route
+// handler at one path, not both.
 import { getAdminData } from '../../../../../src/data/index.ts';
 import { AdminDataError, CreditLimitOutcomeUnknownError } from '../../../../../src/data/types.ts';
-import { isOpen, parseLimitForm } from '../../../../../src/institutions/credit-limits.ts';
-import { currentActor } from '../../../../../src/ui/actor.ts';
+import { isOpen, limitProblemWords, parseLimitForm, proposeRefusal, proposeRetryPage } from '../../../../../src/institutions/credit-limits.ts';
+import { currentActor, problem } from '../../../../../src/ui/actor.ts';
 import { field } from '../../../../../src/ui/handler.ts';
+import { STEP_UP_PROMPT_HEADER } from '../../../../../src/ui/step-up-copy.ts';
 import { withStepUpRoute } from '../../../../../src/ui/step-up-route.ts';
 
 function errorCode(action: 'propose' | 'approve', e: AdminDataError): string {
@@ -26,15 +29,28 @@ async function post(request: Request, ctx: { params: Promise<{ id: string }> }):
   const data = await getAdminData();
   const action = field(form, 'action');
   if (action === 'propose') {
+    const raw = (name: string): string | undefined => {
+      const v = form.get(name);
+      return typeof v === 'string' ? v : undefined;
+    };
+    const typed = { currency: raw('currency'), amount: raw('amount'), reason: raw('reason'), key: raw('key') };
+    const stay = (status: number, code: string, words: string): Response =>
+      request.headers.get(STEP_UP_PROMPT_HEADER)
+        ? problem(status, code, words)
+        : new Response(proposeRetryPage(back, typed, words), { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } });
     const parsed = parseLimitForm({ currency: field(form, 'currency'), amount: field(form, 'amount'), reason: field(form, 'reason'), key: field(form, 'key') });
-    if (!parsed.ok) return to(`problem=${parsed.problems.join(',')}`);
+    if (!parsed.ok) return stay(422, 'VALIDATION_FAILED', parsed.problems.map(limitProblemWords).join(' '));
     try {
       // A retry of the same form answers the first proposal, which may have been decided or have expired since.
       const answered = await data.proposeCreditLimit(id, parsed.input, by, now);
       return to(isOpen(answered, now) ? 'done=proposed' : 'error=PROPOSE_SETTLED');
     } catch (e) {
-      if (e instanceof AdminDataError) return to(`error=${errorCode('propose', e)}`);
-      throw e;
+      if (!(e instanceof AdminDataError)) throw e;
+      const code = errorCode('propose', e);
+      // This form's key already proposed a different limit, so pressing it again cannot go through: a fresh form.
+      if (code === 'PROPOSE_CONFLICT') return to(`error=${code}`);
+      const { status, words } = proposeRefusal(code);
+      return stay(status, code, words);
     }
   }
   if (action !== 'approve') return to('error=NOT_FOUND');
