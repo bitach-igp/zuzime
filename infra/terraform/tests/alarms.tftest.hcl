@@ -22,6 +22,12 @@ mock_provider "aws" {
   }
 }
 
+# The tickets topic has its own ARN, so a page and a ticket differ by value.
+override_resource {
+  target = aws_sns_topic.this["tickets"]
+  values = { arn = "arn:aws:sns:il-central-1:111111111111:zuz-test-tickets" }
+}
+
 variables {
   name                   = "zuz-test"
   pager_endpoint         = "https://events.pager.example/integration/test/enqueue"
@@ -206,7 +212,7 @@ run "staff_sso_link_alarms_page_on_any_occurrence" {
 
 # T-1117: the WorkOS removal path. Counts are pinned: 2 refusal alarms (one per paging reason), 1 guard ticket, 1 standing-guard page,
 # 1 abandoned page and 1 lag ticket, i.e. 6 alarms on staff.deprovision_* and staff.drift_* (T-1117 added no job; the job_stale count is pinned in dead_worker_pages).
-# The mocked topics share one ARN, so page versus ticket is pinned textually by apps/api/src/alarms-contract.test.ts (local.pages_arn / local.tickets_arn).
+# Page versus ticket is pinned here by ARN, and textually by apps/api/src/alarms-contract.test.ts (local.pages_arn / local.tickets_arn).
 run "staff_removal_path_alarms" {
   command = apply
 
@@ -255,6 +261,56 @@ run "dead_worker_pages" {
   assert {
     condition     = aws_cloudwatch_metric_alarm.job_stale["balance-proof"].period == 3600 && aws_cloudwatch_metric_alarm.job_stale["balance-proof"].evaluation_periods == 30 && aws_cloudwatch_metric_alarm.job_stale["load-sweep"].period == 300
     error_message = "daily jobs alarm over a 30 hour window, minute sweeps over five minutes"
+  }
+}
+
+# T-2188 (TST-NOT-001, TST-NOT-002).
+run "failed_notices_open_a_ticket_and_the_dashboard_shows_deliveries" {
+  command = apply
+
+  module {
+    source = "./modules/alarms"
+  }
+
+  assert {
+    condition     = aws_sns_topic.this["tickets"].arn != aws_sns_topic.this["pages"].arn && toset(aws_cloudwatch_metric_alarm.notice_failed.alarm_actions) == toset([aws_sns_topic.this["tickets"].arn]) && try(length(aws_cloudwatch_metric_alarm.notice_failed.ok_actions), 0) == 0
+    error_message = "failed notices go to the tickets topic and to nothing else"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.notice_failed.namespace == "Zuz" && aws_cloudwatch_metric_alarm.notice_failed.metric_name == "notice.failed" && try(length(aws_cloudwatch_metric_alarm.notice_failed.dimensions), 0) == 0
+    error_message = "the alarm reads the dimensionless notice.failed series, so it counts every template"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.notice_failed.statistic == "Sum" && aws_cloudwatch_metric_alarm.notice_failed.period == 900 && aws_cloudwatch_metric_alarm.notice_failed.threshold == 5 && aws_cloudwatch_metric_alarm.notice_failed.comparison_operator == "GreaterThanOrEqualToThreshold" && aws_cloudwatch_metric_alarm.notice_failed.evaluation_periods == 1 && aws_cloudwatch_metric_alarm.notice_failed.datapoints_to_alarm == 1
+    error_message = "five or more failed notices in 15 minutes raise the alarm"
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.notice_failed.treat_missing_data == "notBreaching"
+    error_message = "no data is healthy: the metric is sent only for a failed notice"
+  }
+
+  assert {
+    condition = anytrue([
+      for w in jsondecode(aws_cloudwatch_dashboard.money_path.dashboard_body).widgets :
+      jsonencode([for m in w.properties.metrics : [m[0], m[1], try(m[2].stat, "a dimension")]]) == jsonencode([for k in ["succeeded", "failed", "exhausted", "deferred"] : ["Zuz", "webhook.delivery_${k}", "Sum"]])
+    ])
+    error_message = "one widget shows the webhook deliveries that succeeded, failed, ended and waited, as sums with no dimension"
+  }
+
+  assert {
+    condition = anytrue([
+      for w in jsondecode(aws_cloudwatch_dashboard.money_path.dashboard_body).widgets :
+      jsonencode([for m in w.properties.metrics : [m[0], m[1], try(m[2].stat, "a dimension")]]) == jsonencode([["Zuz", "notice.failed", "Sum"]])
+    ])
+    error_message = "one widget shows the failed notices, as a sum with no dimension"
+  }
+
+  assert {
+    condition     = length(distinct([for w in jsondecode(aws_cloudwatch_dashboard.money_path.dashboard_body).widgets : "${w.x},${w.y}"])) == length(jsondecode(aws_cloudwatch_dashboard.money_path.dashboard_body).widgets)
+    error_message = "no two widgets share a place on the dashboard"
   }
 }
 

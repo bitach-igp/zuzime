@@ -15,6 +15,16 @@ Related: REQ-LED-003, REQ-NOT-002; every port that sends webhooks (`/hooks/{prov
 - If a provider's signature verification is what failed (a rotated secret), rotate ours in the secrets manager and replay; the stored body is intact for forensics.
 - A lag that grows without a worker crash can mean a workflow body is looping: find the looping transfer by its idempotency key and read its row in `ops.transfer`; the sweep picks it up by its key.
 
+## Outbound: the deliveries widget
+The money path dashboard shows "Webhook deliveries": sums over 5 minutes of what the worker's `outbox-publish` job did. It has no alarm. Look first at:
+
+- `webhook.delivery_succeeded`: the endpoint took it. No line at all means nothing was due, or `webhooks.outbound` is off; with
+  the flag on and events being made, check the `outbox-publish` job.
+- `webhook.delivery_failed`: a try the endpoint did not take; it is sent again by itself. Look at which endpoints: one is its owner's to repair,
+  many at once point to our side (the worker's way out to the internet).
+- `webhook.delivery_exhausted`: ended, and not sent again. Read the attempts of the message, have the endpoint's owner repair it, then replay it.
+- `webhook.delivery_deferred`: waiting, because the signing secret could not be read. See the next section.
+
 ## Outbound: deliveries are deferred
 `webhook.delivery_deferred` (and `deferred` on the `outbox-publish` line) counts outbound deliveries handed back because the endpoint's signing
 secret could not be read. No request was made: each keeps its place on the retry ladder and is due again after 1, 5, 30 and then every 120
@@ -26,6 +36,16 @@ minutes. One whose secret still cannot be read 72 hours after its message was ma
 - A staff replay answers 503 meanwhile and records nothing: repeat it once deferrals stop.
 - When reads work again the deferred deliveries go out by themselves at their next try, up to 120 minutes later, at most 20 a run. Replay only
   those that ended as `exhausted`.
+
+## Notices that failed
+Alert: `Notices failed (ticket)` (`notice.failed`, 5 or more in 15 minutes over all templates; alarm `<env>-notice-failed`, tickets topic, no page).
+The dashboard shows the same count in "Failed notices". It counts tries, so one notice can count more than once. No data is the healthy state.
+
+1. Look first at the worker's `notice_released` log lines with `outcome` `failed` or `dropped`: each has the notice id and the `template`. One
+   template points to that notice; many templates point to the `notify` provider (RUN-01).
+2. A `failed` notice stays queued and is tried again by itself, up to 8 tries with a longer wait after each. Nothing to replay: when the
+   provider answers again, the queue goes out.
+3. A `dropped` notice is not sent again. One the member turned off also ends as `dropped`, and is not in the count. Give the ticket the count and the templates; copy no member data into it.
 
 ## Crowded: events we missed
 The facts about the sender here are stated by the vendor 2026-12-22, not yet observed.
