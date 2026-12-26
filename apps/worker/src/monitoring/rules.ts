@@ -2,6 +2,7 @@
 // structuring (many sends each kept just under the P2P hold line), velocity (too many or too much
 // out of one purse in a day) and fan-in / fan-out (one party facing many counterparties in a day).
 // An add-on order is a movement with no second party: velocity counts it, the other rules pass over it.
+// A fee payment to an institution is counted by velocity too; the other rules are for sends between people.
 // A finding names the party, the rule, the window and the transfer and order ids and carries a dedupe
 // key anchored on the first movement of the pattern, so the same data always yields the same key and a
 // re-run opens nothing twice. Member notes never reach a rule: a movement is ids, kind, amount, time.
@@ -69,7 +70,7 @@ export const THRESHOLDS: Thresholds = {
 export const lookbackMs = (t: Thresholds = THRESHOLDS): number => Math.max(t.structuring.windowMs, t.velocity.windowMs, t.fanIn.windowMs, t.fanOut.windowMs);
 
 /** Money leaving a member's purse by their own hand. Loads come in, allowances are the institution's. */
-const OUTGOING: ReadonlySet<MovementKind> = new Set(['p2p', 'payout', 'addon']);
+const OUTGOING: ReadonlySet<MovementKind> = new Set(['p2p', 'payout', 'addon', 'fee']);
 
 const byTime = (a: Movement, b: Movement): number => a.at.getTime() - b.at.getTime() || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 

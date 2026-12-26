@@ -88,7 +88,7 @@ describe('CrowdedInstitutionBankingAdapter over the fake', () => {
       expect(h.fake.names('chapters')).toEqual([`American Friends of Yeshiva Or [${A}]`, `American Friends of Yeshiva Or [${B}]`]);
     });
 
-    it('a retry after a lost response finds its own organization and chapter even with a namesake present; nothing is made twice; the same id under another legal name is another entity, as the port contract says', async () => {
+    it('a retry after a lost response finds its own organization and chapter even with a namesake present; nothing is made twice; the same id under another legal name is the same entity (T-2236)', async () => {
       const h = harness();
       const a = await h.adapter.createEntity(as(A, 'key-entity-000A'));
       const b = await h.adapter.createEntity(as(B, 'key-entity-000B'));
@@ -96,7 +96,34 @@ describe('CrowdedInstitutionBankingAdapter over the fake', () => {
       expect(await fresh().createEntity(as(A, 'key-entity-000A'))).toEqual(a);
       expect(await fresh().createEntity(as(B, 'key-entity-000B'))).toEqual(b);
       expect([h.fake.count('organizations'), h.fake.count('chapters')]).toEqual([2, 2]);
-      expect((await fresh().createEntity(as(A, 'key-entity-000C', 'American Friends of Yeshiva Or, Inc.'))).entityRef).not.toBe(a.entityRef);
+      expect(await fresh().createEntity(as(A, 'key-entity-000C', 'American Friends of Yeshiva Or, Inc.'))).toEqual(a);
+      expect([h.fake.count('organizations'), h.fake.count('chapters')]).toEqual([2, 2]);
+    });
+
+    it.each(['/organizations', '/chapters'])('the answer to the create on %s is lost: a retry under another legal name gets the same entity (T-2236)', async (lost) => {
+      const h = harness();
+      let drop = true;
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const res = await h.fake.fetch(input, init);
+        if (drop && init?.method === 'POST' && String(input).endsWith(lost)) {
+          drop = false;
+          throw new TypeError('fetch failed');
+        }
+        return res;
+      };
+      const adapter = new CrowdedInstitutionBankingAdapter({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch }), ledger: new InMemoryKeyLedger() });
+      await expect(adapter.createEntity(as(A, 'key-entity-000A'))).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+      const { entityRef } = await adapter.createEntity(as(A, 'key-entity-000B', 'Another Legal Name'));
+      expect([h.fake.count('organizations'), h.fake.count('chapters')]).toEqual([1, 1]);
+      expect(await adapter.createEntity(as(A, 'key-entity-000C', 'A Third Name'))).toEqual({ entityRef });
+    });
+
+    it('another institution\'s tag inside a legal name does not match (T-2236)', async () => {
+      const h = harness();
+      const inside = await h.adapter.createEntity(as(B, 'key-entity-000B', `Friends [${A}] Trust`));
+      const atEnd = await h.adapter.createEntity(as('other-institution-0003', 'key-entity-000D', `Friends [${A}]`));
+      const a = await h.adapter.createEntity(as(A, 'key-entity-000A'));
+      expect(new Set([a.entityRef, inside.entityRef, atEnd.entityRef]).size).toBe(3);
     });
 
     it('an id that is not a plain identifier, or a name too long once the id is added, is refused before anything is sent', async () => {
@@ -882,5 +909,103 @@ describe('only a conflict is read for the key it names (T-2171, TST-INS-023)', (
     const entityRef = await approvedEntity(h);
     const b = restarted(h, (url, init) => (init?.method === 'POST' && url.endsWith('/quotes/ach') ? json(400, { type: 'ValidationError', message: 'Idempotency key must be a valid UUID v4' }) : undefined));
     await expect(b.quoteAch({ entityRef, amount: money(10_000n, 'USD') })).rejects.toMatchObject({ code: 'VALIDATION_FAILED' });
+  });
+});
+
+describe('the search before a create is bounded (T-2236, TST-INS-022)', () => {
+  const ID = '0190a0a0-0000-7000-8000-00000000000a';
+  const INPUT = { holder: 'institution' as const, institutionId: ID, legalName: 'American Friends of Yeshiva Or', ein: '12-3456789', idempotencyKey: 'key-entity-000A' };
+  // The fake answers two items a page, so ten pages hold twenty.
+  const ALLOWED = 20;
+  const raw = (fake: FakeCrowded) => new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: fake.fetch });
+  const made = async (fake: FakeCrowded, path: string, body: unknown) => String(((await raw(fake).post(path, body)).data as { id: string }).id);
+  /** Objects a search on the id lists and that are not ours: the id is in the name, the closing tag is not. */
+  const fill = async (fake: FakeCrowded, path: string, n: number, body: Record<string, unknown>, name: (i: number) => string) => {
+    for (let i = 0; i < n; i++) await made(fake, path, { ...body, name: name(i) });
+  };
+  const posts = (fake: FakeCrowded, since: number) => fake.calls.slice(since).filter((c) => c.method === 'POST').map((c) => c.path);
+  const unavailable = async (h: ReturnType<typeof harness>, call: () => Promise<unknown>) => {
+    const since = h.fake.calls.length;
+    await expect(call()).rejects.toMatchObject({ code: 'PROVIDER_UNAVAILABLE' });
+    expect(posts(h.fake, since)).toEqual([]);
+  };
+
+  it('a match on the last allowed page of organizations and of chapters is found', async () => {
+    const h = harness();
+    await fill(h.fake, '/organizations', ALLOWED - 1, {}, (i) => `[${ID}] copy ${i}`);
+    const organizationId = await made(h.fake, '/organizations', { name: `Old Name [${ID}]` });
+    const chapter = { organizationId, businessVertical: 'EducationalServices' };
+    await fill(h.fake, '/chapters', ALLOWED - 1, chapter, (i) => `[${ID}] copy ${i}`);
+    const chapterId = await made(h.fake, '/chapters', { ...chapter, name: `Old Name [${ID}]` });
+    const since = h.fake.calls.length;
+    expect(await h.adapter.createEntity(INPUT)).toEqual({ entityRef: chapterId });
+    expect(posts(h.fake, since)).toEqual([]);
+  });
+
+  it('organizations listed past the page limit answer PROVIDER_UNAVAILABLE and nothing is created', async () => {
+    const h = harness();
+    await fill(h.fake, '/organizations', ALLOWED + 1, {}, (i) => `[${ID}] copy ${i}`);
+    await unavailable(h, () => h.adapter.createEntity(INPUT));
+  });
+
+  it('chapters listed past the page limit answer PROVIDER_UNAVAILABLE and no chapter is created', async () => {
+    const h = harness();
+    const organizationId = await made(h.fake, '/organizations', { name: `Old Name [${ID}]` });
+    await fill(h.fake, '/chapters', ALLOWED + 1, { organizationId, businessVertical: 'EducationalServices' }, (i) => `[${ID}] copy ${i}`);
+    await unavailable(h, () => h.adapter.createEntity(INPUT));
+  });
+
+  const platform = async (h: ReturnType<typeof harness>) => {
+    const { entityRef } = await h.adapter.createEntity({ holder: 'platform', institutionId: 'platform-setup-0001', legalName: 'Israel Global Pay, LLC', ein: '98-7654321', idempotencyKey: 'key-entity-000P' });
+    h.fake.decide(entityRef);
+    return entityRef;
+  };
+  const sub = (entityRef: string) => ({ entityRef, institutionId: ID, idempotencyKey: 'key-sub-00001' });
+  const subFillers = async (h: ReturnType<typeof harness>, n: number) => {
+    const organizationId = await made(h.fake, '/organizations', { name: 'Fillers' });
+    await fill(h.fake, '/chapters', n, { organizationId, businessVertical: 'EducationalServices' }, (i) => `Institution ${ID} (${i})`);
+  };
+
+  it('a sub-account on the last allowed page is found; one page further the create answers PROVIDER_UNAVAILABLE with no sub-account made', async () => {
+    const h = harness();
+    const entityRef = await platform(h);
+    await subFillers(h, ALLOWED - 1);
+    const existing = await made(h.fake, `/chapters/${entityRef}/subaccounts`, { name: `Institution ${ID}`, email: 'ops@zuz.example', idempotencyKey: '7d2f9a4e-1c3b-4e5a-9f10-2a3b4c5d6e7f' });
+    const since = h.fake.calls.length;
+    expect((await h.adapter.createSubAccount(sub(entityRef))).subAccountRef).toBe(existing);
+    expect(posts(h.fake, since)).toEqual([]);
+
+    const past = harness();
+    const parent = await platform(past);
+    await subFillers(past, ALLOWED + 1);
+    await unavailable(past, () => past.adapter.createSubAccount(sub(parent)));
+  });
+
+  it.each([
+    ['the entity', async (h: ReturnType<typeof harness>) => {
+      await fill(h.fake, '/organizations', 8, {}, (i) => `[${ID}] copy ${i}`);
+      return (a: CrowdedInstitutionBankingAdapter) => a.createEntity(INPUT);
+    }],
+    ['the sub-account', async (h: ReturnType<typeof harness>) => {
+      const entityRef = await platform(h);
+      await subFillers(h, 8);
+      return (a: CrowdedInstitutionBankingAdapter) => a.createSubAccount(sub(entityRef));
+    }],
+  ])('a search for %s that runs past its time answers PROVIDER_UNAVAILABLE and nothing is created', async (_what, setUp) => {
+    const h = harness();
+    const call = await setUp(h);
+    let clock = 0;
+    const spy = vi.spyOn(globalThis.performance, 'now').mockImplementation(() => clock);
+    // Each search page takes 7 seconds: well under the page limit, past the time one.
+    const slow: typeof globalThis.fetch = async (input, init) => {
+      const res = await h.fake.fetch(input, init);
+      if (String(input).includes('search=')) clock += 7_000;
+      return res;
+    };
+    const adapter = new CrowdedInstitutionBankingAdapter({ client: new CrowdedClient({ baseUrl: BASE, token: TOKEN, fetch: slow }), ledger: new InMemoryKeyLedger(), subAccountEmail: 'ops@zuz.example' });
+    const since = h.fake.calls.length;
+    await unavailable(h, () => call(adapter));
+    expect(h.fake.calls.slice(since).filter((c) => c.query['search'] !== undefined)).toHaveLength(3);
+    spy.mockRestore();
   });
 });
